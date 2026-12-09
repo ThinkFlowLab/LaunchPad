@@ -113,6 +113,7 @@ export function roleStorageV2(s: Store) {
   s.db.exec(`
   CREATE TABLE IF NOT EXISTS role_config_revisions(repository_id TEXT NOT NULL,revision INTEGER NOT NULL,config TEXT NOT NULL,hash TEXT NOT NULL,actor TEXT,created_at TEXT NOT NULL,PRIMARY KEY(repository_id,revision));
   CREATE TABLE IF NOT EXISTS skill_bundle_revisions(repository_id TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,source TEXT NOT NULL,files TEXT NOT NULL,content_hash TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(repository_id,id,revision));
+  CREATE INDEX IF NOT EXISTS skill_bundle_revisions_hash ON skill_bundle_revisions(repository_id,id,content_hash,revision DESC);
   CREATE TABLE IF NOT EXISTS role_snapshots(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,role TEXT NOT NULL,config_revision INTEGER NOT NULL,role_revision INTEGER NOT NULL,snapshot TEXT NOT NULL,created_at TEXT NOT NULL);
   `);
   skillLibraryStorage(s);

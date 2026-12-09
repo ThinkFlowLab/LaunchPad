@@ -19,6 +19,7 @@ import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { readFileSync } from 'node:fs';
 import { createHmac } from 'node:crypto';
 import { modelConnectivity } from '../../../../dist/roles/backends.js';
+import { pinRepositorySkillEntries, roleSkills } from '../../../../dist/roles/skill-defaults.js';
 import { ingest } from '../../../../dist/app/webhook.js';
 import { managementStorage } from '../../../../dist/management/storage.js';
 import { ManagementService } from '../../../../dist/management/service.js';
@@ -627,29 +628,87 @@ test('repository task history pages read tasks_repo_created in order without a t
 
 // Production: a model's connectivity (the roles page, get_effective_config) read through model_request_repo_date
 // (repository_id=? AND requested_at>?) and checked every request of the project since the model changed for its model id:
-// 13–34 s per model that the project had not used lately.
-test("model connectivity seeks the project's latest finished request to that model", t => {
+// 13–34 s per model that the project had not used lately. Later, filtering on non-existent state literals ('succeeded','failed')
+// forced LIMIT 1 to walk all 483k historical rows on model_request_repo_model (59–60 s/call, ~151 s stall on /roles).
+test("model connectivity seeks the project's latest finished request to that model with real states and bounded tail scan", t => {
   const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
   store.db.exec('PRAGMA foreign_keys=OFF');
   const request = (id, repository, model, requestedAt, state, finishedAt = null, status = null) => store.run(
     'INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state) VALUES(?,?,?,?,?,?,?,?,?)',
     id, repository, id, model, model, requestedAt, finishedAt, status, state);
-  request('before-change', '101', 'm1', '2026-11-02T00:00:00.000Z', 'succeeded', '2026-11-02T00:00:01.000Z', 200);
-  request('failed', '101', 'm1', '2026-11-10T10:00:00.000Z', 'failed', '2026-11-10T10:00:05.000Z', 502);
-  request('same-time', '101', 'm1', '2026-11-10T10:00:00.000Z', 'succeeded', '2026-11-10T10:00:09.000Z', 200);
+  request('before-change', '101', 'm1', '2026-11-02T00:00:00.000Z', 'received', '2026-11-02T00:00:01.000Z', 200);
+  request('failed-http', '101', 'm1', '2026-11-10T10:00:00.000Z', 'http_error', '2026-11-10T10:00:05.000Z', 502);
+  request('same-time-ok', '101', 'm1', '2026-11-10T10:00:00.000Z', 'received', '2026-11-10T10:00:09.000Z', 200);
   request('pending', '101', 'm1', '2026-11-10T11:00:00.000Z', 'pending');
-  request('other-model', '101', 'm2', '2026-11-11T00:00:00.000Z', 'failed', '2026-11-11T00:00:01.000Z', 401);
-  request('other-project', '202', 'm1', '2026-11-12T00:00:00.000Z', 'failed', '2026-11-12T00:00:01.000Z', 401);
+  request('other-model', '101', 'm2', '2026-11-11T00:00:00.000Z', 'http_error', '2026-11-11T00:00:01.000Z', 401);
+  request('other-project', '202', 'm1', '2026-11-12T00:00:00.000Z', 'http_error', '2026-11-12T00:00:01.000Z', 401);
+  // m3: newest row is already a real error (`transport_error`), so the LIMIT 1 fast path hits in 1 row without fallback.
+  request('m3-err', '101', 'm3', '2026-11-10T12:00:00.000Z', 'transport_error', '2026-11-10T12:00:02.000Z', null);
+  // m4: 100 trailing `pending` rows after an old `received` row -> bounded tail scan (<= 64 rows) returns untested without scanning full history.
+  request('m4-old-ok', '101', 'm4', '2026-11-04T00:00:00.000Z', 'received', '2026-11-04T00:00:01.000Z', 200);
+  for (let i = 0; i < 100; i++) {
+    const ts = new Date(Date.parse('2026-11-10T00:00:00.000Z') + i * 1000).toISOString();
+    request(`m4-pending-${i}`, '101', 'm4', ts, 'pending');
+  }
+
+  const seen = [], get = store.get.bind(store), all = store.all.bind(store);
+  store.get = (sql, ...args) => { seen.push({ sql, args }); return get(sql, ...args); };
+  store.all = (sql, ...args) => { seen.push({ sql, args }); return all(sql, ...args); };
+  const cache = new Map();
+  const status1 = modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  const queriesAfterM1 = seen.length;
+  const status1Cached = modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  const status2 = modelConnectivity(store, '101', { id: 'm2', model_name: 'm2', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  const status3 = modelConnectivity(store, '101', { id: 'm3', model_name: 'm3', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  const status4 = modelConnectivity(store, '101', { id: 'm4', model_name: 'm4', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  store.get = get; store.all = all;
+
+  // The newest finished request of this model in this project; on equal times the later row; pending skipped.
+  assert.deepEqual([status1.state, status1.source, status1.checked_at, status1.http_status], ['ok', 'relay', '2026-11-10T10:00:09.000Z', 200]);
+  assert.deepEqual(status1Cached, status1);
+  assert.deepEqual([status2.state, status2.source, status2.http_status, status2.error], ['failed', 'relay', 401, 'HTTP 401']);
+  assert.deepEqual([status3.state, status3.source, status3.http_status, status3.error], ['failed', 'relay', null, 'transport_error']);
+  assert.equal(status4.state, 'untested', 'bounded tail scan stops after 64 pending rows instead of walking unbounded history');
+  assert.equal(seen.slice(queriesAfterM1).filter(q => /FROM model_requests/.test(q.sql) && q.args[1] === 'm1').length, 0, 'cache hit issues zero model_requests queries');
+
+  const modelQueries = seen.filter(q => /FROM model_requests/.test(q.sql));
+  assert.ok(modelQueries.length >= 4);
+  for (const { sql, args } of modelQueries) {
+    const plan = store.all('EXPLAIN QUERY PLAN ' + sql, ...args).map(row => row.detail).join(' | ');
+    assert.match(plan, /SEARCH model_requests USING INDEX model_request_repo_model \(repository_id=\? AND model_id=\? AND requested_at>\?\)/, plan);
+    assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+  }
+});
+
+// Production: skill_bundle_revisions had only PK(repository_id,id,revision) with large `files` JSON before `content_hash`.
+// Looking up content_hash walked 1,240+ x 200 KB overflow pages (7-18 s main-thread stall on every new commit).
+test('skill_bundle_revisions content_hash lookups use covering index without reading files overflow pages', t => {
+  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  store.db.exec('PRAGMA foreign_keys=OFF');
+  const files = { '.agents/skills/ops/SKILL.md': '---\nname: ops\ndescription: Ops.\n---\n' + 'x'.repeat(2048) };
+  for (let i = 1; i <= 20; i++) {
+    store.run(
+      'INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)',
+      '101', '@role-skills/manager', i, JSON.stringify({ type: 'role_skills', role: 'manager' }),
+      JSON.stringify([{ path: 'repository/ops/SKILL.md', content: 'y'.repeat(4096) }]), `old-hash-${i}`, '2026-11-26T00:00:00.000Z',
+    );
+  }
   const seen = [], get = store.get.bind(store);
-  store.get = (sql, ...args) => { seen.push(sql); return get(sql, ...args); };
-  const status = modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 });
+  store.get = (sql, ...args) => { seen.push({ sql, args }); return get(sql, ...args); };
+  const pinnedRepo = pinRepositorySkillEntries(store, '101', 'a'.repeat(40), files, true);
+  const pinnedRole = roleSkills(store, '101', { id: 'manager', kind: 'controller' }, [], true, { sha: 'a'.repeat(40), files });
+  const reusedRole = roleSkills(store, '101', { id: 'manager', kind: 'controller' }, [], true, { sha: 'b'.repeat(40), files });
   store.get = get;
-  // The newest finished request of this model in this project; on equal times the later row.
-  assert.deepEqual([status.state, status.source, status.checked_at, status.http_status], ['ok', 'relay', '2026-11-10T10:00:09.000Z', 200]);
-  const [sql] = seen.filter(sql => /FROM model_requests/.test(sql));
-  const plan = store.all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | ');
-  assert.match(plan, /SEARCH model_requests USING INDEX model_request_repo_model \(repository_id=\? AND model_id=\? AND requested_at>\?\)/, plan);
-  assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+
+  assert.ok(pinnedRepo && pinnedRole && reusedRole);
+  assert.equal(reusedRole.revision, pinnedRole.revision, 'different commit SHA with identical skill files reuses revision');
+  const hashQueries = seen.filter(q => /FROM skill_bundle_revisions/.test(q.sql) && /content_hash=\?/.test(q.sql));
+  assert.equal(hashQueries.length, 3);
+  for (const { sql, args } of hashQueries) {
+    const plan = store.all('EXPLAIN QUERY PLAN ' + sql, ...args).map(row => row.detail).join(' | ');
+    assert.match(plan, /SEARCH skill_bundle_revisions USING COVERING INDEX skill_bundle_revisions_hash \(repository_id=\? AND id=\? AND content_hash=\?\)/, plan);
+    assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+  }
 });
 
 // Production: the webhook's subscription fallback asked whether its delivery had already queued a pending dispatch event
