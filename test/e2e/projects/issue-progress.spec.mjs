@@ -188,7 +188,6 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
       await page.setViewportSize({ width, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    await page.setViewportSize({ width: 390, height: 844 });
 
     // Basic settings needs_human_label field saves cleanly
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -199,10 +198,11 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await consoleSave(page).click();
     await expect.poll(async () => (await admin('/api/repositories/101/policy')).value.policy.needs_human_label).toBe('triage-human');
 
-    // Capture mobile basic settings labels card
+    // The saved label is visible after reloading on mobile.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(h.admin + '/#/projects/101/basic');
-    await page.getByLabel('需人工标签').scrollIntoViewIfNeeded();
+    await page.reload();
+    await expect(nhInput).toBeVisible();
+    await expect(nhInput).toHaveValue('triage-human');
 
     // Verify project_admin role view & scope isolation (cannot see repo 202) in an isolated context
     const memberCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
