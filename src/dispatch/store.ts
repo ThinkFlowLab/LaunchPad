@@ -75,6 +75,7 @@ export function dispatchStorage(store: Store) {
   // the only two-column match for the fallback check, so the planner cannot fall back to a project index.
   store.db.exec(`CREATE INDEX IF NOT EXISTS dispatch_events_thread ON dispatch_events(thread_key,state,created_at);
     CREATE INDEX IF NOT EXISTS dispatch_events_filtered_created ON dispatch_events(state,created_at) WHERE state='filtered';
+    CREATE INDEX IF NOT EXISTS dispatch_events_repo_ignore ON dispatch_events(repository_id,created_at DESC) WHERE decision='ignore';
     CREATE INDEX IF NOT EXISTS dispatch_events_delivery ON dispatch_events(delivery_id,repository_id);`);
 }
 

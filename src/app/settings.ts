@@ -1,4 +1,5 @@
 import { type Store } from '../storage/database.js';
+import { type ReadStore } from '../storage/sql-telemetry.js';
 import { type Actor, superAdmin } from './auth.js';
 import { fail, fields, type Json } from '../core/security.js';
 import type { Manager } from '../projects/service.js';
@@ -17,11 +18,11 @@ export function concurrencyValue(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) < concurrencyBounds[0] || (value as number) > concurrencyBounds[1]) return fail(400, 'invalid_task_concurrency');
   return value as number;
 }
-export function defaultConcurrency(store: Store): number {
+export function defaultConcurrency(store: ReadStore): number {
   const value = Number(store.get('SELECT value FROM settings WHERE key=?', concurrencyKey)?.value);
   return Number.isSafeInteger(value) && value >= concurrencyBounds[0] && value <= concurrencyBounds[1] ? value : 1;
 }
-export function repositoryConcurrency(store: Store, repositoryId: string): number {
+export function repositoryConcurrency(store: ReadStore, repositoryId: string): number {
   const own = store.get('SELECT task_concurrency FROM policies WHERE repository_id=?', repositoryId)?.task_concurrency;
   return own == null ? defaultConcurrency(store) : Number(own);
 }

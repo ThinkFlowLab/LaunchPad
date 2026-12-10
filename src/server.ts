@@ -19,6 +19,7 @@ import { models } from './app/models.js';
 import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
+import { workbenchApi } from './board/workbench.js';
 import { overviewApi } from './caretaking/api.js';
 import { costsApi } from './metrics/api.js';
 import { acceptWebhook } from './app/webhook.js';
@@ -753,6 +754,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? serviceRolesApi(store, user, method, path, input)
       ?? trustedOrganizationsApi(store, user, method, path, input)
       ?? await boardApi(store, user, method, url, input)
+      ?? await workbenchApi(store, user, method, url)
       ?? overviewApi(store, user, method, url, input)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
       ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))

@@ -327,6 +327,69 @@ export class TaskCommands {
       assertGrantable(this.store,String(input.repository_id),writes.filter(write=>write!=='pull_request'),sourceTiers(this.store,created));
       });this.hooks.tick?.();return {id};
     }
+    const respondDecision = /^\/api\/tasks\/([^/]+)\/respond-decision$/.exec(url.pathname);
+    if (respondDecision && method === 'POST') {
+      fields(input, ['option_id', 'option_title', 'instruction']);
+      const filter = scope(user, 'repository_id');
+      const task = this.store.get(`SELECT * FROM tasks WHERE id=? AND ${filter.sql}`, respondDecision[1]!, ...filter.args);
+      if (!task) return fail(404, 'task_not_found');
+      const optionId = input.option_id !== undefined && input.option_id !== null
+        ? (typeof input.option_id === 'string' ? input.option_id.trim() : '')
+        : '';
+      const optionTitle = input.option_title !== undefined && input.option_title !== null
+        ? (typeof input.option_title === 'string' ? input.option_title.trim().slice(0, 120) : '')
+        : '';
+      const instruction = input.instruction !== undefined && input.instruction !== null
+        ? (typeof input.instruction === 'string' ? input.instruction.trim() : '')
+        : '';
+      if ((input.option_id !== undefined && input.option_id !== null && (typeof input.option_id !== 'string' || optionId.length > 64))
+        || (input.option_title !== undefined && input.option_title !== null && typeof input.option_title !== 'string')
+        || (input.instruction !== undefined && input.instruction !== null && (typeof input.instruction !== 'string' || instruction.length > 16000))) {
+        fail(400, 'invalid_decision_response');
+      }
+      if (!optionId && !instruction) fail(400, 'decision_response_required');
+      if (this.hooks.active?.(task.id) || ['queued', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'].includes(task.status)) {
+        fail(409, 'task_already_running');
+      }
+      if (!['needs_help', 'needs_replan'].includes(task.status)) {
+        fail(409, 'task_not_awaiting_decision');
+      }
+      const composed = optionId && instruction
+        ? `人工决策已选定方案 ${optionId}${optionTitle ? `（${optionTitle}）` : ''}：${instruction}`
+        : optionId
+          ? `人工决策已选定方案 ${optionId}${optionTitle ? `（${optionTitle}）` : ''}，请按该方案继续执行。`
+          : `人工决策补充指示：${instruction}`;
+      const records = new TaskRecords(this.store);
+      const now = new Date().toISOString();
+      this.store.transaction(() => {
+        records.history(task.id, 'human_decision_response', {
+          option_id: optionId || null,
+          option_title: optionTitle || null,
+          instruction: instruction || null,
+          actor: user.id,
+        });
+        records.history(task.id, 'supplemental_instruction', {
+          instruction: composed,
+          ...(optionId ? { option_id: optionId } : {}),
+          actor: user.id,
+        });
+        const wrote = !!this.store.get("SELECT 1 FROM github_effects WHERE task_id=? AND state<>'pending'", task.id);
+        if (task.status === 'needs_replan' && !wrote) {
+          this.store.run("UPDATE tasks SET phase='prepare',workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,attempt=attempt+1 WHERE id=?", task.id);
+          this.store.run('DELETE FROM development_candidates WHERE task_id=?', task.id);
+        }
+        this.store.run("UPDATE tasks SET status='queued',error_code=NULL,next_run_at=0,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL,updated_at=? WHERE id=?", now, task.id);
+        traceEvent(this.store, task.id, 'intervention', {
+          action: 'respond_decision',
+          ...(optionId ? { option_id: optionId } : {}),
+          ...(optionTitle ? { option_title: optionTitle } : {}),
+          ...(instruction ? { instruction } : {}),
+        }, null, 'user:' + user.id);
+        this.store.audit(user.id, 'task.respond_decision', task.id, task.repository_id);
+      });
+      this.hooks.tick?.();
+      return { ok: true, task_id: task.id, status: 'queued' };
+    }
     const match=/^\/api\/tasks\/([^/]+)\/retry$/.exec(url.pathname);if(!match||method!=='POST')return undefined;
     fields(input,[]);const filter=scope(user,'repository_id');let task=this.store.get(`SELECT * FROM tasks WHERE id=? AND ${filter.sql}`,match[1]!,...filter.args);
     if(!task)return fail(404,'task_not_found');

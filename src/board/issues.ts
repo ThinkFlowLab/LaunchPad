@@ -5,6 +5,7 @@ import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { ceilingTitles, covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
 import { readDispatchThread } from '../dispatch/threads.js';
+import { synthesizeHumanDecision } from './decision.js';
 
 export type IssueDevStatus =
   | 'pr_opened'
@@ -56,7 +57,7 @@ function parseJson(raw: unknown): any {
   try { return JSON.parse(raw); } catch { return null; }
 }
 
-interface PrInfo {
+export interface PrInfo {
   number: number;
   url: string | null;
   github_state: string | null;
@@ -65,7 +66,7 @@ interface PrInfo {
   checks: { total: number; passed: number; failed: number; running: number } | null;
 }
 
-function deriveIssueRow(
+export function deriveIssueRow(
   obj: Row,
   review: Row | undefined,
   dev: Row | undefined,
@@ -201,6 +202,31 @@ function deriveIssueRow(
     .sort()
     .at(-1) || String(obj.last_seen || '');
 
+  const humanDecision = (status === 'human_decision_required' || status === 'needs_information') && review
+    ? synthesizeHumanDecision({
+        humanDecisionJson: review.human_decision_json,
+        conclusion: review.conclusion,
+        humanAction: review.human_action,
+        recommendation: review.recommendation,
+        sourceUrl: issueUrl,
+      })
+    : status === 'blocked' && dev && (
+        ['needs_help', 'needs_replan'].includes(devStatus)
+        || (devStatus === 'completed' && Number(dev.no_changes) === 1 && !effectivePr)
+        || !!(progress?.stopped?.human_action || progress?.stopped?.options?.length)
+      )
+      ? synthesizeHumanDecision({
+          humanDecisionJson: dev.human_decision_json,
+          humanAction: dev.human_action,
+          recommendation: dev.recommendation,
+          stopped: progress?.stopped ?? null,
+          taskStatus: devStatus,
+          taskSummary: dev.summary,
+          noChanges: devStatus === 'completed' && Number(dev.no_changes) === 1 && !effectivePr,
+          sourceUrl: issueUrl,
+        })
+      : null;
+
   return {
     repository_id: repoId,
     full_name: fullName,
@@ -212,6 +238,7 @@ function deriveIssueRow(
     reason,
     next_step: nextStep,
     last_activity: lastActivity,
+    human_decision: humanDecision as unknown as Json,
     pr: effectivePr,
     review: review
       ? {
@@ -270,7 +297,7 @@ function groupObjectNumbersByRepo(objects: Row[]): Map<string, number[]> {
   return byRepo;
 }
 
-function loadContextMaps(store: ReadStore, objects: Row[]) {
+export function loadContextMaps(store: ReadStore, objects: Row[]) {
   const numbersByRepo = groupObjectNumbersByRepo(objects);
   const uniqueRepos = [...numbersByRepo.keys()];
   const ceilings = new Map<string, Ceiling>();

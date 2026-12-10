@@ -21,6 +21,7 @@ import type { PublicBoards } from '../public-board/service.js';
 import { executeTaskBoardDataWrite } from '../public-board/task-data.js';
 import { executeTaskWorkflowDispatch } from './workflow-dispatch.js';
 import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
+import { humanDecisionSchema, validateHumanDecision, type HumanDecisionCard } from '../board/decision.js';
 
 /** A task's github_write route (#1540): the task's live tier covers it, unless a scheduled check's Issue flag decides it. */
 export function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): boolean {
@@ -131,6 +132,7 @@ export const postReviewTool = fn(
     media: commentMediaSchema,
     recommendation: { type: 'string' },
     conclusion: { type: 'string', enum: [...reviewConclusions] },
+    human_decision: humanDecisionSchema,
     overlapping_work: {
       type: 'array',
       maxItems: 10,
@@ -200,6 +202,7 @@ export interface NormalizedReviewDelivery {
   media?: StoredMedia[];
   recommendation?: string;
   conclusion?: string;
+  human_decision?: HumanDecisionCard;
   overlapping_work?: ReviewOverlapReport[];
 }
 
@@ -216,6 +219,7 @@ const allowedReviewKeys = new Set([
   'media',
   'recommendation',
   'conclusion',
+  'human_decision',
   'overlapping_work',
   'key',
 ]);
@@ -389,6 +393,15 @@ export function validateReviewDelivery(
     }
   }
 
+  let humanDecision: HumanDecisionCard | undefined;
+  if (args.human_decision !== undefined) {
+    const checkedDecision = validateHumanDecision(args.human_decision);
+    if (!checkedDecision.ok) {
+      return { ok: false, error: { error: 'invalid_arguments', detail: `${checkedDecision.detail} Nothing was sent.` } };
+    }
+    humanDecision = checkedDecision.value;
+  }
+
   return {
     ok: true,
     value: {
@@ -401,6 +414,7 @@ export function validateReviewDelivery(
       ...(mediaPaths.length ? { media_paths: mediaPaths } : {}),
       ...(typeof args.recommendation === 'string' && args.recommendation.trim() ? { recommendation: args.recommendation.trim() } : {}),
       ...(typeof args.conclusion === 'string' && args.conclusion.trim() ? { conclusion: args.conclusion.trim() } : {}),
+      ...(humanDecision ? { human_decision: humanDecision } : {}),
       ...(overlappingWork.length ? { overlapping_work: overlappingWork } : {}),
     },
   };
@@ -509,6 +523,7 @@ export async function publishReviewDelivery(
       ...(behaviorChanges.length ? { behavior_changes: behaviorChanges } : {}),
       ...(normalized.recommendation ? { recommendation: normalized.recommendation } : {}),
       ...(normalized.conclusion ? { conclusion: normalized.conclusion } : {}),
+      ...(normalized.human_decision ? { human_decision: normalized.human_decision } : {}),
     };
 
     const outputs = await publisher.review(reviewPayload, files, { language, target: normalized.target });
@@ -552,6 +567,7 @@ export async function publishReviewDelivery(
       summary_url: summaryCommentOut?.html_url ?? null,
       resolved_threads: summaryCommentOut?.resolved_threads ?? [],
       labels_applied: appliedLabels,
+      ...(normalized.human_decision ? { human_decision: normalized.human_decision } : {}),
       ...(normalized.overlapping_work?.length ? { overlapping_work: normalized.overlapping_work } : {}),
       outputs,
     };

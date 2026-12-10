@@ -4,9 +4,11 @@ import { type Actor, repository, scope } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { readDispatchThread } from '../dispatch/threads.js';
+import { synthesizeHumanDecision } from './decision.js';
 
 export type PrProgressStatus =
   | 'needs_attention'
+  | 'ready_for_human_review'
   | 'revising'
   | 'reviewing'
   | 'reviewed'
@@ -15,6 +17,7 @@ export type PrProgressStatus =
 
 export const prProgressStatuses: { id: PrProgressStatus; name: string; tone: string }[] = [
   { id: 'needs_attention', name: '需人工处理', tone: 'danger' },
+  { id: 'ready_for_human_review', name: '待人工检视', tone: 'warning' },
   { id: 'revising', name: '跟进修改中', tone: 'info' },
   { id: 'reviewing', name: '检视中', tone: 'info' },
   { id: 'reviewed', name: '已检视', tone: 'success' },
@@ -47,7 +50,7 @@ function clip(value: unknown, limit = 240): string {
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
 }
 
-interface CheckSummary {
+export interface CheckSummary {
   total: number;
   passed: number;
   failed: number;
@@ -55,12 +58,13 @@ interface CheckSummary {
   failed_names: string[];
 }
 
-interface BotPrInfo {
+export interface BotPrInfo {
   branch: string | null;
   sha: string | null;
   revisions: number;
   source_task_id: string | null;
   source_issue_number: number | null;
+  head_updated_at?: string | null;
 }
 
 function checkSummaryLabel(checks: CheckSummary | null): string {
@@ -88,7 +92,7 @@ function preferSourceDevTask(src: Row, existing: Row): boolean {
   return String(src.created_at || '') > String(existing.created_at || '');
 }
 
-function derivePrRow(
+export function derivePrRow(
   obj: Row,
   review: Row | undefined,
   dev: Row | undefined,
@@ -128,11 +132,20 @@ function derivePrRow(
     ['needs_information', 'human_decision_required'].includes(String(review.conclusion ?? ''))
     || (!!review.human_action && !['ready_for_development', 'no_code_change'].includes(String(review.conclusion ?? '')))
   );
+  const devCompletedNewerThanReview = !!dev && doneStates.has(devStatus) && devNewerThanReview;
 
-  const isInitialSourcePr = !!dev && !!botPr && String(dev.task_id) === botPr.source_task_id && botPr.revisions === 0 && !review;
+  const rawDiffCount = dev?.diff_files_count ?? review?.diff_files_count ?? null;
+  const diffFilesCount = rawDiffCount !== null && rawDiffCount !== undefined && Number.isSafeInteger(Number(rawDiffCount))
+    ? Number(rawDiffCount)
+    : null;
+  const workflowsTouched = Number(dev?.workflows_touched ?? 0) === 1 || Number(review?.workflows_touched ?? 0) === 1;
+  const deliveredAt = (dev?.delivered_at ? String(dev.delivered_at) : null)
+    || (dev && doneStates.has(devStatus) ? devTime : null)
+    || (botPr?.head_updated_at ? String(botPr.head_updated_at) : null)
+    || (obj.last_seen ? String(obj.last_seen) : null);
 
   let status: PrProgressStatus = isDraft ? 'draft' : 'pending';
-  let reason = isDraft ? '草稿 PR，bot 默认不触发自动检视' : '尚未开始检视';
+  let reason = isDraft ? '草稿 PR，bot 默认不触发自动检视' : '等待 AI 检视';
   let nextStep: string | null = null;
 
   if (dev && activeDevStates.has(devStatus)) {
@@ -160,21 +173,57 @@ function derivePrRow(
       ? `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）：${preview}`
       : `必需检查存在 ${checks.failed} 项失败（共 ${checks.total} 项）`;
     nextStep = botPr ? '查看失败日志，可由维护者处理或指示 bot 继续修复' : '查看 GitHub Actions 失败检查并推送修复提交';
-  } else if (dev && doneStates.has(devStatus) && devNewerThanReview && !isInitialSourcePr) {
-    if (isDraft) {
-      status = 'draft';
-      reason = '草稿 PR，已完成跟进修改，转为 Ready for review 后将重新检视';
-    } else {
-      status = 'pending';
-      const ciLabel = checkSummaryLabel(checks);
-      reason = ciLabel ? `已完成跟进修改，等待重新检视（${ciLabel}）` : '已完成跟进修改，等待重新检视';
-    }
-  } else if (reviewNeedsHuman && review) {
+  } else if (reviewNeedsHuman && review && !devCompletedNewerThanReview) {
     status = 'needs_attention';
     const humanAction = review.human_action ? clip(review.human_action, 220) : '';
     const rec = review.recommendation ? clip(review.recommendation, 220) : '';
     reason = humanAction || rec || 'PR 检视指出需要人工决定或补充说明';
     nextStep = '在 PR 中确认方案或处理检视意见';
+  } else if (isDraft) {
+    status = 'draft';
+    if (devCompletedNewerThanReview) {
+      reason = '草稿 PR，已完成跟进修改，转为 Ready for review 后将重新检视';
+    } else if (review && doneStates.has(reviewStatus)) {
+      const rec = review.recommendation ? clip(review.recommendation, 200) : '';
+      const ciLabel = checkSummaryLabel(checks);
+      reason = rec
+        ? (ciLabel ? `${rec}（${ciLabel}）` : rec)
+        : (ciLabel ? `已完成检视（${ciLabel}）` : '已完成检视');
+      nextStep = '草稿 PR 转为 Ready for review 后将按最新提交继续检视';
+    } else {
+      reason = '草稿 PR，bot 默认不触发自动检视';
+    }
+  } else if (!isClosed && !!botPr) {
+    // Open, non-draft Bot PR with no active task, no failure/blocker, no failed CI, and no pending human decision
+    // is explicitly ready for human review & merge (instead of falling into "pending" AI review).
+    status = 'ready_for_human_review';
+    const ciLabel = checkSummaryLabel(checks);
+    const notes: string[] = [];
+    if (workflowsTouched) notes.push('含 CI 改动 · 须人工合入');
+    if (ciLabel) notes.push(ciLabel);
+    if (review && doneStates.has(reviewStatus) && review.recommendation) {
+      const rec = clip(review.recommendation, 180);
+      reason = notes.length ? `${rec}（${notes.join('，')}）` : rec;
+    } else if (intakeDispatch && (String(intakeDispatch.state) === 'filtered' || String(intakeDispatch.decision) === 'ignore') && intakeDispatch.reason) {
+      const noteText = [clip(intakeDispatch.reason, 120), ...notes].join('，');
+      reason = `已由 bot 交付，待人工检视（${noteText}）`;
+    } else if (dev && devStatus === 'cancelled' && autoStopCodes.has(String(dev.error_code ?? ''))) {
+      const cancelNote = String(dev.error_code ?? '') === 'user_cancel'
+        ? '跟进任务已由人工取消'
+        : String(dev.error_code ?? '') === 'manager_cancel'
+          ? '跟进任务已由项目 Manager 取消'
+          : '跟进任务已自动停止';
+      reason = notes.length ? `${cancelNote}，待人工检视（${notes.join('，')}）` : `${cancelNote}，待人工检视`;
+    } else {
+      reason = notes.length ? `已由 bot 交付，待人工检视与合入（${notes.join('，')}）` : '已由 bot 交付，待人工检视与合入';
+    }
+    nextStep = workflowsTouched
+      ? '该 PR 修改了 .github/workflows/，请人工检视并在 GitHub 合入'
+      : '前往 GitHub 检视改动并决定是否合入';
+  } else if (devCompletedNewerThanReview) {
+    status = 'pending';
+    const ciLabel = checkSummaryLabel(checks);
+    reason = ciLabel ? `已完成跟进修改，等待重新检视（${ciLabel}）` : '已完成跟进修改，等待重新检视';
   } else if (review && doneStates.has(reviewStatus)) {
     status = 'reviewed';
     const rec = review.recommendation ? clip(review.recommendation, 200) : '';
@@ -182,10 +231,6 @@ function derivePrRow(
     reason = rec
       ? (ciLabel ? `${rec}（${ciLabel}）` : rec)
       : (ciLabel ? `已完成检视（${ciLabel}）` : '已完成检视');
-    if (isDraft) nextStep = '草稿 PR 转为 Ready for review 后将按最新提交继续检视';
-  } else if (isDraft) {
-    status = 'draft';
-    reason = '草稿 PR，bot 默认不触发自动检视';
   } else if (dev && devStatus === 'cancelled' && autoStopCodes.has(String(dev.error_code ?? ''))) {
     status = 'pending';
     reason = String(dev.error_code ?? '') === 'user_cancel'
@@ -201,11 +246,26 @@ function derivePrRow(
   } else if (intakeDispatch && String(intakeDispatch.decision) === 'ignore') {
     status = 'pending';
     reason = clip(intakeDispatch.reason, 220) || 'Manager 暂未启动检视';
-  } else if (isInitialSourcePr && doneStates.has(devStatus)) {
-    status = 'pending';
-    const ciLabel = checkSummaryLabel(checks);
-    reason = ciLabel ? `已由 bot 打开 PR，等待检视（${ciLabel}）` : '已由 bot 打开 PR，等待检视';
   }
+
+  const humanDecision = reviewNeedsHuman && review && !devCompletedNewerThanReview
+    ? synthesizeHumanDecision({
+        humanDecisionJson: review.human_decision_json,
+        conclusion: review.conclusion,
+        humanAction: review.human_action,
+        recommendation: review.recommendation,
+        sourceUrl: prUrl,
+      })
+    : devBlocked && dev && ['needs_help', 'needs_replan'].includes(devStatus)
+      ? synthesizeHumanDecision({
+          humanDecisionJson: dev.human_decision_json,
+          humanAction: dev.human_action,
+          recommendation: dev.recommendation,
+          taskStatus: devStatus,
+          taskSummary: dev.summary,
+          sourceUrl: prUrl,
+        })
+      : null;
 
   const lastActivity = [obj.last_seen, reviewTime, devTime, governingDispatch?.decided_at || governingDispatch?.created_at]
     .filter((v): v is string => typeof v === 'string' && !!v)
@@ -225,6 +285,10 @@ function derivePrRow(
     next_step: nextStep,
     last_activity: lastActivity,
     is_bot_pr: !!botPr,
+    diff_files_count: diffFilesCount,
+    workflows_touched: workflowsTouched,
+    delivered_at: deliveredAt,
+    human_decision: humanDecision as unknown as Json,
     bot_pr: botPr
       ? {
           branch: botPr.branch,
@@ -242,6 +306,8 @@ function derivePrRow(
           conclusion: review.conclusion ? String(review.conclusion) : null,
           recommendation: review.recommendation ? String(review.recommendation) : null,
           human_action: review.human_action ? String(review.human_action) : null,
+          findings_count: Number(review.findings_count ?? 0),
+          actionable_findings_count: Number(review.actionable_findings_count ?? 0),
           updated_at: String(review.updated_at || review.created_at),
         }
       : null,
@@ -251,6 +317,10 @@ function derivePrRow(
           status: devStatus,
           error_code: dev.error_code ? String(dev.error_code) : null,
           no_changes: Number(dev.no_changes) === 1,
+          summary: dev.summary ? String(dev.summary) : null,
+          diff_files_count: dev.diff_files_count !== undefined && dev.diff_files_count !== null ? Number(dev.diff_files_count) : null,
+          workflows_touched: Number(dev.workflows_touched ?? 0) === 1,
+          delivered_at: dev.delivered_at ? String(dev.delivered_at) : null,
           updated_at: String(dev.updated_at || dev.created_at),
         }
       : null,
@@ -292,7 +362,7 @@ function groupObjectNumbersByRepo(objects: Row[]): Map<string, number[]> {
   return byRepo;
 }
 
-function loadPrContextMaps(store: ReadStore, objects: Row[]) {
+export function loadPrContextMaps(store: ReadStore, objects: Row[]) {
   const numbersByRepo = groupObjectNumbersByRepo(objects);
   const latestReview = new Map<string, Row>();
   const latestDev = new Map<string, Row>();
@@ -331,27 +401,42 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
   const missingSourcePrsByTaskId = new Map<string, Array<{ key: string; repoId: string }>>();
   if (store.hasTable('bot_pull_requests')) {
     const hasIssueTasks = store.hasTable('board_issue_tasks');
+    const hasPrStates = store.hasTable('bot_pr_states');
     for (const [repoId, nums] of numbersByRepo.entries()) {
       for (const batch of chunkArray(nums)) {
         const numMarks = batch.map(() => '?').join(',');
         const botRows = store.all(
           hasIssueTasks
             ? `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
+                      ${hasPrStates ? 'ps.head_updated_at' : 'NULL'} AS head_updated_at,
                       it.object_number AS source_issue_number,
                       it.task_id AS source_it_task_id, it.status AS source_it_status,
                       it.error_code AS source_it_error_code, it.no_changes AS source_it_no_changes,
+                      it.diff_files_count AS source_it_diff_files_count,
+                      it.workflows_touched AS source_it_workflows_touched,
+                      it.delivered_at AS source_it_delivered_at,
+                      it.human_action AS source_it_human_action,
+                      it.human_decision_json AS source_it_human_decision_json,
                       it.summary AS source_it_summary, it.created_at AS source_it_created_at,
                       it.updated_at AS source_it_updated_at
                FROM bot_pull_requests p
+               ${hasPrStates ? 'LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number' : ''}
                LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'
                WHERE p.repository_id=? AND p.number IN (${numMarks})`
             : `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
+                      ${hasPrStates ? 'ps.head_updated_at' : 'NULL'} AS head_updated_at,
                       NULL AS source_issue_number,
                       NULL AS source_it_task_id, NULL AS source_it_status,
                       NULL AS source_it_error_code, NULL AS source_it_no_changes,
+                      NULL AS source_it_diff_files_count,
+                      0 AS source_it_workflows_touched,
+                      NULL AS source_it_delivered_at,
+                      NULL AS source_it_human_action,
+                      NULL AS source_it_human_decision_json,
                       NULL AS source_it_summary, NULL AS source_it_created_at,
                       NULL AS source_it_updated_at
                FROM bot_pull_requests p
+               ${hasPrStates ? 'LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number' : ''}
                WHERE p.repository_id=? AND p.number IN (${numMarks})`,
           repoId,
           ...batch,
@@ -366,6 +451,7 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
             revisions: Number(r.revisions ?? 0),
             source_task_id: sourceTaskId,
             source_issue_number: r.source_issue_number ? Number(r.source_issue_number) : null,
+            head_updated_at: r.head_updated_at ? String(r.head_updated_at) : null,
           });
           if (sha) shaByPr.set(key, { repoId: String(r.repository_id), sha });
           if (r.source_it_task_id) {
@@ -375,6 +461,11 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
               status: String(r.source_it_status),
               error_code: r.source_it_error_code ?? null,
               no_changes: Number(r.source_it_no_changes ?? 0),
+              diff_files_count: r.source_it_diff_files_count ?? null,
+              workflows_touched: Number(r.source_it_workflows_touched ?? 0),
+              delivered_at: r.source_it_delivered_at ?? null,
+              human_action: r.source_it_human_action ?? null,
+              human_decision_json: r.source_it_human_decision_json ?? null,
               summary: r.source_it_summary ?? null,
               created_at: String(r.source_it_created_at || ''),
               updated_at: String(r.source_it_updated_at || r.source_it_created_at || ''),
@@ -400,7 +491,18 @@ function loadPrContextMaps(store: ReadStore, objects: Row[]) {
       const idMarks = batch.map(() => '?').join(',');
       const srcRows = store.all(
         `SELECT id AS task_id, repository_id, status, error_code, head_sha, summary,
-                0 AS no_changes, created_at, coalesce(nullif(updated_at,''), created_at) AS updated_at
+                0 AS no_changes,
+                CASE WHEN json_valid(result) THEN coalesce(
+                  CASE WHEN typeof(json_extract(result,'$.diff_files_count'))='integer' THEN json_extract(result,'$.diff_files_count') END,
+                  CASE WHEN typeof(json_extract(result,'$.changed_files_count'))='integer' THEN json_extract(result,'$.changed_files_count') END
+                ) END AS diff_files_count,
+                CASE WHEN json_valid(result) AND (
+                  json_extract(result,'$.workflows_touched')=1
+                  OR json_extract(result,'$.workflows_touched')='true'
+                  OR (json_type(result,'$.workflow_files')='array' AND json_array_length(result,'$.workflow_files')>0)
+                ) THEN 1 ELSE 0 END AS workflows_touched,
+                CASE WHEN status IN ('succeeded','completed','pr_opened') THEN coalesce(nullif(updated_at,''), created_at) END AS delivered_at,
+                created_at, coalesce(nullif(updated_at,''), created_at) AS updated_at
          FROM tasks
          WHERE id IN (${idMarks})`,
         ...batch,
@@ -591,6 +693,7 @@ export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): J
     const counts: Record<string, number> = {
       all: 0,
       needs_attention: 0,
+      ready_for_human_review: 0,
       revising: 0,
       reviewing: 0,
       reviewed: 0,
