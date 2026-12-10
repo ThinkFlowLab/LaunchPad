@@ -19,25 +19,31 @@ async function login(page,h,password,username='administrator',hash='#/projects/1
 }
 const metric=(page,key)=>page.locator(`[data-task-group=${key}] strong`);
 
-test('project defaults to repository overview and switches cleanly to role and task views with real totals and pagination',async({page})=>{
+test('project defaults to collaboration workbench and switches cleanly to health, role and task views with real totals and pagination',async({page})=>{
   const {h,password,seed}=await fixture(),errors=[];page.on('pageerror',e=>errors.push(e.message));
   try {
     await login(page,h,password);
-    // Default project view is Repository Overview (#1564)
-    await expect(page.locator('[data-workbench-view="summary"]')).toHaveAttribute('aria-current','page');
-    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+    // Default project view is Collaboration Workbench
+    await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current','page');
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
     await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
 
-    // Switch to Role View (#952)
-    await page.locator('[data-workbench-view="roles"]').click();
+    // Switch to Health & Roadmap View (#1564)
+    await page.locator('[data-workbench-view="health"]').click();
+    await expect(page).toHaveURL(/overview\/health$/);
+    await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current','page');
+    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+
+    // Switch to Role View (#952) via footer quick link
+    await page.locator('.workbench-quick-links').getByRole('link',{name:'角色视图 →',exact:true}).click();
     await expect(page).toHaveURL(/overview\/roles$/);
-    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
+    await expect(page.locator('.wb-drill-bar [data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-role-board')).toBeVisible();
     await expect(page.locator('[data-role-row="manager"]')).toContainText('排队 12');
 
-    // Switch to Task View
-    await page.locator('[data-workbench-view="tasks"]').click();
+    // Switch to Task View via drill bar
+    await page.locator('.wb-drill-bar [data-workbench-view="tasks"]').click();
     await expect(page).toHaveURL(/overview\/tasks$/);
     await expect(metric(page,'all')).toHaveText('92');await expect(metric(page,'active')).toHaveText('2');
     await expect(metric(page,'queued')).toHaveText('12');await expect(metric(page,'attention')).toHaveText('2');
@@ -83,13 +89,12 @@ test('overview deep links, live permissions and late responses retain scope acro
   const {h,admin}=await fixture(),password=testPassword();
   await admin('/api/users','POST',{username:'overview-member',password,repository_ids:['101']});
   try {
-    await login(page,h,password,'overview-member');
-    await expect(page.locator('[data-workbench-view="tasks"]')).toContainText('92');
+    await login(page,h,password,'overview-member','#/projects/101/overview/tasks');
+    await expect(page.locator('.wb-drill-bar [data-workbench-view="tasks"]')).toContainText('92');
     for(const width of [320,390,768,1024,1440,1920]) {
       await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     }
     await page.setViewportSize({width:390,height:844});
-    await page.locator('[data-workbench-view="tasks"]').click();
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
     await page.evaluate(()=>scrollTo(0,0));
     await page.setViewportSize({width:1440,height:900});

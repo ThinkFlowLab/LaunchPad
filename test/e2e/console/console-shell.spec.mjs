@@ -118,11 +118,11 @@ test('attention uses real tasks, does not count queued work, and handles failure
     await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
     await page.keyboard.press('Escape');await expect(page.locator('#task-view')).not.toBeVisible();
     await expect(page.getByRole('button',{name:'查看任务',exact:true})).toBeFocused();
-    await page.route('**/api/tasks?attention=*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
+    await page.route('**/api/workbench*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
     await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
     await expect(page.getByRole('heading',{name:'待处理事项未能读取'})).toBeVisible();
     await expect(page.locator('.console-state')).toContainText('尚不能判断');
-    await page.unroute('**/api/tasks?attention=*');
+    await page.unroute('**/api/workbench*');
     await page.getByRole('button',{name:'重新加载',exact:true}).click();await expect(page.locator('.console-attention-row')).toHaveCount(1);
     h.store.run("UPDATE tasks SET status='succeeded' WHERE id='blocked'");
     await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
@@ -155,7 +155,7 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.goto(h.admin+'/#/settings/users');await expect(page.locator('#settings-panel')).toBeHidden();
     await page.goto(h.admin+'/#/projects/202/inbox');await expect(page.locator('.console-state')).toContainText('403');
     let release;const gate=new Promise(resolve=>{release=resolve;});
-    await page.route('**/api/tasks?attention=*',async route=>{await gate;await route.continue();});
+    await page.route('**/api/workbench*',async route=>{await gate;await route.continue();});
     await page.goto(h.admin+'/#/inbox');await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();
     await page.locator('#console-mobile-nav').getByRole('link',{name:'用量与成本',exact:true}).click();
     release();await expect(page.getByRole('heading',{name:'用量与成本',exact:true})).toBeVisible();

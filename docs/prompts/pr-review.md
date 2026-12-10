@@ -157,7 +157,10 @@ that those changes need a human decision, and they never take effect for the cur
 
 When a finding needs a human decision (design trade-off, unclear requirement, `.agents/skills/`
 change, or competing fixes), set `requires_human_decision: true` and a concise `human_action`
-(naming the recommended option when comparing). Explain the background in the body; for multiple
+(naming the recommended option when comparing), and provide a structured `human_decision` object
+(`kind`, `question`, `context`, and `options` with one `recommended: true` when comparing
+alternatives, or `missing_items`, plus optional `resume_hint`) so the console action board surfaces
+the decision cleanly. Explain the background in the body; for multiple
 viable options, list candidate options with one recommended option and pros and cons of each
 (state single-path actions directly without inventing alternatives).
 

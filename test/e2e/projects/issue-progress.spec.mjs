@@ -123,8 +123,9 @@ test('Issue Progress view displays clear auto-dev statuses, filters, expandable 
     await login(page, h, password);
 
     // Tab active and counts accurate
-    await expect(page.locator('[data-workbench-view="issues"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-view="issues"] .workbench-tab-count')).toHaveText('6');
+    await expect(page.locator('[data-workbench-view="objects"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-workbench-subview="issues"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-workbench-subview="issues"] .workbench-tab-count')).toHaveText('6');
     await expect(page.locator('[data-issue-group="all"] strong')).toHaveText('6');
     await expect(page.locator('[data-issue-group="pr_opened"] strong')).toHaveText('1');
     await expect(page.locator('[data-issue-group="developing"] strong')).toHaveText('1');

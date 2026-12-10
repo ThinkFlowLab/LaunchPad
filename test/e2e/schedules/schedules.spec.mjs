@@ -57,7 +57,8 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
     store.run("UPDATE tasks SET status='completed' WHERE id=?", timed);
 
     await page.goto(f.h.admin + '/#/projects/101/overview');
-    await page.getByRole('link', { name: /^任务视图/ }).click();
+    await page.getByRole('link', { name: '全部任务表 →', exact: true }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
     const badge = page.getByRole('button', { name: /^定时触发/ });
     const manualRow = page.locator(`.workbench-task-row[data-task-id="${manual}"]`);
     const timedRow = page.locator(`.workbench-task-row[data-task-id="${timed}"]`);

@@ -36,7 +36,10 @@ language your brief uses:
 - `completed`, right before `create_pull_request`: the key points of the change and the tests you ran with what they
   showed. The control plane adds the pull request link once it exists.
 - `stopped`, when stopping without a PR: state the background, blocker, `human_action`, and
-  `options` (recommended option + pros and cons) only when multiple paths are viable.
+  `options` (recommended option + pros and cons) only when multiple paths are viable. When reporting
+  through `report_development_milestone` or `finish_coordination`, also populate structured
+  `human_decision` (`kind`, `question`, `context`, `options` or `missing_items`, and `resume_hint`)
+  so a human can decide and resume directly from the console.
 
 Report what you found and decided, never activity such as "developing" or "running tests". Reporting a milestone
 again replaces it: do so only when the plan really changed.
@@ -100,6 +103,7 @@ Stop and leave the decision to a human instead of continuing when the change:
 - on a revision, meets review comments that question the approach rather than the code
 
 To stop, report `stopped` when offered, restore the working tree and call `create_pull_request`
+(or `finish_coordination` with structured `human_decision` when offered)
 with a summary stating the background and blocker; when multiple viable options exist, list
 candidate options with one recommended option and pros and cons of each (omit alternatives for
 a single-path blocker). An unchanged tree publishes nothing. Do not guess.

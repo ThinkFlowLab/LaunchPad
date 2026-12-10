@@ -78,7 +78,7 @@ test('a late inbox refresh after closing cannot replace a new page or steal its 
   const { h } = await prepared(page); let release;
   try {
     let entered = 0; const gate = new Promise(resolve => { release = resolve; });
-    await page.route('**/api/tasks?attention=*', async route => { const response = await route.fetch(); entered += 1; await gate; await route.fulfill({ response }); });
+    await page.route('**/api/workbench*', async route => { const response = await route.fetch(); entered += 1; await gate; await route.fulfill({ response }); });
     await open(page).click(); await expect(detail(page)).toBeVisible();
     expect(entered, 'opening the task must not refresh the inbox').toBe(0);
     await page.keyboard.press('Escape');
@@ -211,7 +211,7 @@ test.describe('inbox-empty-cta', () => {
       await switchConsoleProject(page, '101');
       await expect(page).toHaveURL(/#\/projects\/101\/inbox$/);
       await expect(empty.getByRole('heading', { name: '当前范围没有待处理任务', exact: true })).toBeVisible();
-      await expect(page.locator('.console-inbox-next').getByRole('link', { name: '查看项目总览', exact: true })).toHaveAttribute('href', '#/projects/101/overview/tasks');
+      await expect(page.locator('.console-inbox-next').getByRole('link', { name: '查看项目总览', exact: true })).toHaveAttribute('href', '#/projects/101/overview');
       const newTask = page.locator('.console-inbox-next').getByRole('link', { name: '新建任务', exact: true });
       await expect(newTask).toHaveAttribute('href', '#/projects/101/new-task');
       await newTask.click();

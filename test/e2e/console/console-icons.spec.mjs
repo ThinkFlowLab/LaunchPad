@@ -88,7 +88,7 @@ test('#554 侧栏与移动端底栏使用线性图标，1440 与 390 可识别�
       await page.goto(h.admin + '/#/inbox');
       // Pages keep other (hidden) list states in the DOM since #553; read the one on screen. Phones use a 24px mark.
       await stateIcon('.console-state-empty:visible', 'tray', width === 390 ? 24 : 32);
-      await page.route('**/api/tasks?attention=*', route => route.fulfill({ status: 500, json: { error: 'internal_error' } }));
+      await page.route('**/api/workbench*', route => route.fulfill({ status: 500, json: { error: 'internal_error' } }));
       await page.reload();
       await stateIcon('.console-state-error:visible', 'alert', width === 390 ? 24 : 32);
     }

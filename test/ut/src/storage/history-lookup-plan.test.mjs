@@ -14,6 +14,7 @@ import { revisionFacts } from '../../../../dist/review/queue.js';
 import { roleBoard, roleCapacity } from '../../../../dist/roles/board.js';
 import { listBoardPrs, boardPrDetail } from '../../../../dist/board/prs.js';
 import { listBoardIssues, boardIssueDetail } from '../../../../dist/board/issues.js';
+import { queryRepoWorkbench, queryRepoWorkbenchStatus, queryGlobalWorkbench } from '../../../../dist/board/workbench.js';
 import { beginRun, endRun, traceEvent } from '../../../../dist/tasks/trace.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { readFileSync } from 'node:fs';
@@ -812,4 +813,47 @@ test('management history pagination and stream polling use indexes without full 
   assert.match(plan(activeChecks[0]), /SEARCH m USING (?:COVERING )?INDEX management_messages_active/, plan(activeChecks[0]));
   // streamPoll never fetches 100 history message rows.
   assert.equal(seen.some(sql => /SELECT \* FROM management_messages/.test(sql)), false);
+});
+
+test('collaboration workbench queries read tasks, commit_checks, and ignored dispatch_events via indexes without full table scans', t => {
+  const store = new Store(':memory:', Buffer.alloc(32, 11));
+  t.after(() => store.close());
+  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','A','bot_account',NULL,'{}','2026-01-01')");
+  store.run("INSERT INTO repositories VALUES('101','org/repo','10','a')");
+  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  const now = new Date().toISOString();
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-run','101','task.request','running','Running task',1,?,?)", now, now);
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-blk','101','review.issue','failed','Failed task',2,?,?)", now, now);
+  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-done','101','review.issue','succeeded','Done task',3,?,?)", now, now);
+  store.run("INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at) VALUES('ev-1','101','k1','issues.opened','github','issue',4,'Issue 4','{}','[]','decided','ignore','Duplicate issue',?,?)", now, now);
+  store.run("INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ci:unit','unit','completed','success','',?)", now);
+
+  const seen = [], all = store.all.bind(store), get = store.get.bind(store);
+  store.all = (sql, ...args) => { seen.push(sql); return all(sql, ...args); };
+  store.get = (sql, ...args) => { seen.push(sql); return get(sql, ...args); };
+
+  queryRepoWorkbench(store, { repoId: '101', canWriteTasks: true, activityFilter: 'all', activityLimit: 20, activityOffset: 0, nowMs: Date.now() });
+  queryRepoWorkbenchStatus(store, { repoId: '101' });
+  queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null });
+  store.all = all; store.get = get;
+
+  const plan = sql => all('EXPLAIN QUERY PLAN ' + sql).map(row => row.detail).join(' | ');
+  const taskQueries = seen.filter(sql => /FROM tasks\b/.test(sql));
+  assert.ok(taskQueries.length >= 4, `expected workbench task queries, got ${taskQueries.length}`);
+  for (const sql of taskQueries) {
+    const p = plan(sql);
+    assert.doesNotMatch(p, /\bSCAN (?:tasks|t)\b(?! USING)/, `${sql}\n${p}`);
+  }
+  const ignoreQueries = seen.filter(sql => /FROM dispatch_events\b/.test(sql) && /decision='ignore'/.test(sql));
+  assert.ok(ignoreQueries.length >= 2);
+  for (const sql of ignoreQueries) {
+    const p = plan(sql);
+    assert.match(p, /SEARCH dispatch_events USING (?:COVERING )?INDEX dispatch_events_(?:repo_ignore|repository)/, `${sql}\n${p}`);
+  }
+  const checkQueries = seen.filter(sql => /FROM commit_checks\b/.test(sql));
+  assert.ok(checkQueries.length >= 1);
+  for (const sql of checkQueries) {
+    const p = plan(sql);
+    assert.doesNotMatch(p, /\bSCAN commit_checks\b(?! USING)/, `${sql}\n${p}`);
+  }
 });

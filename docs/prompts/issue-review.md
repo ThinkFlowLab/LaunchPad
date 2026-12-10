@@ -90,13 +90,17 @@ allows: a feature request has no reproduction, and a question needs no change.
       recommended change is bounded and clearly better than the alternatives, and nothing is left
       to a person.
     - `needs_information`: what is missing keeps you from confirming the problem or choosing the
-      change.
+      change. Populate structured `human_decision` (`kind: "missing_info"`, concise `question`,
+      `context`, `missing_items`, and optional `resume_hint`) alongside `human_action`.
     - `human_decision_required`: alters design/architecture, conflicts with existing behavior, or
       needs a product trade-off. Record it in a finding (`requires_human_decision: true`, concise
       `human_action` naming the decision and recommended option if comparing) whose body states the
       background and, when multiple viable options exist, lists candidate options with one
       recommended option and pros and cons of each (for a single-path blocker, state the
-      prerequisite directly without inventing alternatives). Return the repository's discussion
+      prerequisite directly without inventing alternatives). Also supply structured `human_decision`
+      (`kind: "decision"` when comparing options with `options` including one `recommended: true`, or
+      `kind: "confirmation"`/`"escalation"` for a single-path gate, plus `question`, `context`, and
+      optional `resume_hint`). Return the repository's discussion
       label in `labels` (`labels.md`).
     - `no_code_change`: a question, a misunderstanding, or a request already met.
 

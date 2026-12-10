@@ -247,7 +247,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
   await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
   try {
     // Activate octo/hello as a managed project and seed a project_admin scoped to repo 101.
-    const overviewUrl = f.h.admin + '/#/projects/101/overview';
+    const overviewUrl = f.h.admin + '/#/projects/101/overview/health';
     const overviewBoard = page.getByRole('region', { name: '公开看板', exact: true });
     const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
     expect(activated.status).toBe(201);

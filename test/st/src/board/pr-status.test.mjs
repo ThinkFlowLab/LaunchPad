@@ -19,15 +19,15 @@ function seedPr(store, repo, number, title, { state = 'open', draft = 0, lastSee
   );
 }
 
-test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, filters, detail chain and scope isolation (#1222)', async t => {
+test('board prs projects all 7 statuses including ready_for_human_review, Bot PR source Issue link, CI checks, filters, detail chain and scope isolation (#1222)', async t => {
   const { h, admin } = await fixture(t);
   const store = h.store;
 
-  // #10: reviewed Bot PR with source Issue #1 and passing CI
+  // #10: ready_for_human_review Bot PR with source Issue #1, diff stats, workflows_touched and passing CI
   seedPr(store, '101', 10, 'Fix cache eviction crash', { lastSeen: '2026-11-20T11:30:00.000Z' });
   store.run(
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-iss-1','101','development.issue','pr_opened','开发 Issue #1','{}',?,1,'2026-11-20T09:00:00.000Z','2026-11-20T09:30:00.000Z')`,
-    JSON.stringify({ pr_number: 10, pr_url: 'https://github.com/org/repo/pull/10' }),
+    JSON.stringify({ pr_number: 10, pr_url: 'https://github.com/org/repo/pull/10', diff_files_count: 3, workflows_touched: true }),
   );
   store.run(
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',10,'pr-10','999','101','bot/issue-1','1111111111111111111111111111111111111111','t-iss-1',1)`,
@@ -94,6 +94,13 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   // #16: pending PR (never reviewed)
   seedPr(store, '101', 16, 'Add unit test for utils', { lastSeen: '2026-11-20T10:20:00.000Z' });
 
+  // #18: reviewed human PR
+  seedPr(store, '101', 18, 'Human docs improvement', { lastSeen: '2026-11-20T10:25:00.000Z' });
+  store.run(
+    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES('t-pr-rev-18','101','review.pr','succeeded','检视 PR #18',?,18,'2026-11-20T10:20:00.000Z','2026-11-20T10:25:00.000Z')`,
+    JSON.stringify({ conclusion: 'ready_for_development', recommendation: 'Docs look clean and clear.' }),
+  );
+
   // #17: closed PR (excluded by default)
   seedPr(store, '101', 17, 'Merged old PR', { state: 'closed', lastSeen: '2026-11-20T09:00:00.000Z' });
 
@@ -103,7 +110,8 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   const list = await admin('/api/board/prs?repository_id=101');
   assert.equal(list.status, 200);
   assert.deepEqual(list.value.counts, {
-    all: 7,
+    all: 8,
+    ready_for_human_review: 1,
     needs_attention: 2,
     revising: 1,
     reviewing: 1,
@@ -114,8 +122,10 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   });
 
   const byNum = new Map(list.value.prs.map(p => [p.number, p]));
-  assert.equal(byNum.get(10).status, 'reviewed');
+  assert.equal(byNum.get(10).status, 'ready_for_human_review');
   assert.equal(byNum.get(10).is_bot_pr, true);
+  assert.equal(byNum.get(10).diff_files_count, 3);
+  assert.equal(byNum.get(10).workflows_touched, true);
   assert.equal(byNum.get(10).bot_pr.source_issue_number, 1);
   assert.equal(byNum.get(10).checks.passed, 1);
   assert.equal(byNum.get(11).status, 'revising');
@@ -129,6 +139,7 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   assert.match(byNum.get(14).reason, /保留兼容字段/);
   assert.equal(byNum.get(15).status, 'draft');
   assert.equal(byNum.get(16).status, 'pending');
+  assert.equal(byNum.get(18).status, 'reviewed');
 
   // bot_only filter
   const botOnly = await admin('/api/board/prs?repository_id=101&bot_only=1');
@@ -137,7 +148,8 @@ test('board prs projects all 6 statuses, Bot PR source Issue link, CI checks, fi
   assert.equal(botOnly.value.counts.all, 2);
 
   // include_closed, status filter & search
-  assert.equal((await admin('/api/board/prs?repository_id=101&include_closed=1')).value.counts.all, 8);
+  assert.equal((await admin('/api/board/prs?repository_id=101&include_closed=1')).value.counts.all, 9);
+  assert.deepEqual((await admin('/api/board/prs?repository_id=101&status=ready_for_human_review')).value.prs.map(p => p.number), [10]);
   assert.deepEqual((await admin('/api/board/prs?repository_id=101&status=draft')).value.prs.map(p => p.number), [15]);
   assert.deepEqual((await admin('/api/board/prs?repository_id=101&q=%2314')).value.prs.map(p => p.number), [14]);
   assert.deepEqual((await admin('/api/board/prs?repository_id=101&q=eviction')).value.prs.map(p => p.number), [10]);
@@ -319,10 +331,10 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
   assert.equal(list1.value.counts.revising, 2);
   assert.equal(list1.value.counts.needs_attention, 0);
 
-  assert.equal(byNum1.get(2153).status, 'pending');
-  assert.match(byNum1.get(2153).reason, /已由 bot 打开 PR，等待检视（CI 1\/1 通过）/);
-  assert.equal(byNum1.get(2154).status, 'pending');
-  assert.equal(byNum1.get(2154).reason, '规则跳过自动检视');
+  assert.equal(byNum1.get(2153).status, 'ready_for_human_review');
+  assert.match(byNum1.get(2153).reason, /已由 bot 交付，待人工检视与合入（CI 1\/1 通过）/);
+  assert.equal(byNum1.get(2154).status, 'ready_for_human_review');
+  assert.match(byNum1.get(2154).reason, /规则跳过自动检视/);
 
   assert.equal(byNum1.get(2155).status, 'revising');
   assert.equal(byNum1.get(2155).development.task_id, 't-sched-2155');

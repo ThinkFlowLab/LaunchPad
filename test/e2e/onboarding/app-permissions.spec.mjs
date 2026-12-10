@@ -133,11 +133,11 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('[data-workbench-view="roles"] .workbench-tab-count')).toHaveText(/\d+/);
+    await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current', 'page');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
