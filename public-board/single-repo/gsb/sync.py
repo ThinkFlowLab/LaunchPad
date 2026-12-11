@@ -50,13 +50,13 @@ class Budget:
         return self.call("graphql", *a, **kw)
 
     def paginate(self, path, params=None, *, key=None, max_pages=None):
-        # max_pages from the old collector is intentionally not a retention cap.
+        # max_pages from the old collector is intentionally not a retention cap unless explicitly provided.
         out, page = [], 1
         while True:
             data = self.get(path, {**(params or {}), "per_page": 100, "page": page})
             rows = data[key] if key else data
             out.extend(rows)
-            if len(rows) < 100:
+            if len(rows) < 100 or (max_pages is not None and page >= max_pages):
                 return out
             page += 1
 
@@ -88,6 +88,10 @@ class Sync:
             raise ValueError("sync state belongs to a different repository or schema")
         self.base = f"/repos/{repo}"
         self.cfg = Config.from_env(repo=repo)
+        self.workflow_catalog = read_json(self.history.root / ".sync/workflow-catalog.json", {
+            "schema": 1, "repository": repo, "fetched": False, "workflows": []})
+        self.workflow_defs = read_json(self.history.root / ".sync/workflow-defs.json", {})
+        self.workflows_changed = False
         if not self.state.get("migrated"):
             old = read_json(self.history.root / "site/data/snapshot.json", {})
             source = (old.get("repository") or {}).get("name", "")
@@ -359,10 +363,62 @@ class Sync:
                 job["tries"] += 1
                 job.update(error=err.kind, due=stamp(self.now + timedelta(seconds=min(86400, 60 * 2 ** min(job["tries"], 10)))))
 
+    def fetch_workflows(self):
+        """Fetch complete Actions workflow catalog metadata (`/actions/workflows`)."""
+        rows = self.gh.paginate(self.base + "/actions/workflows", key="workflows", max_pages=10)
+        normalized = sorted(
+            [
+                {
+                    "id": w.get("id"),
+                    "name": w.get("name"),
+                    "path": w.get("path"),
+                    "state": w.get("state"),
+                    "html_url": w.get("html_url"),
+                    "created_at": w.get("created_at"),
+                    "updated_at": w.get("updated_at"),
+                }
+                for w in rows
+                if isinstance(w, dict) and w.get("id") is not None
+            ],
+            key=lambda w: (w["id"], w.get("path") or ""),
+        )
+        doc = {"schema": 1, "repository": self.repo, "fetched": True, "workflows": normalized}
+        if doc != self.workflow_catalog:
+            self.workflow_catalog = doc
+            self.workflows_changed = True
+            self.history.changed[".sync/workflow-catalog.json"] = encode(doc)
+        else:
+            self.workflow_catalog = doc
+
     def scheduled_workflows(self):
-        """Workflows that run on a schedule: some stored run of theirs was triggered by one."""
+        """Workflows that run on a schedule: observed `schedule` runs or YAML `schedule` definitions."""
         if getattr(self, "_scheduled", None) is None:
-            self._scheduled = {row.get("workflow_id") for _, row in self.history.rows("runs") if row.get("event") == "schedule"}
+            ids = {row.get("workflow_id") for _, row in self.history.rows("runs") if row.get("event") == "schedule"}
+            defs = self.workflow_defs if isinstance(self.workflow_defs, dict) else {}
+            files = defs.get("files") if isinstance(defs.get("files"), dict) else {}
+            blobs = defs.get("blobs") if isinstance(defs.get("blobs"), dict) else {}
+            sched_paths = set()
+            for raw_path, fmeta in files.items():
+                if not isinstance(fmeta, dict):
+                    continue
+                sha = fmeta.get("sha")
+                parsed = (blobs.get(sha) if isinstance(sha, str) else None) or fmeta.get("inline") or {}
+                triggers = parsed.get("triggers") if isinstance(parsed, dict) else []
+                if isinstance(triggers, list) and any(isinstance(t, dict) and t.get("event") == "schedule" for t in triggers):
+                    norm = str(fmeta.get("path") or raw_path).strip().lstrip("/")
+                    if norm.startswith("./"):
+                        norm = norm[2:]
+                    sched_paths.add(norm)
+            if sched_paths and isinstance(self.workflow_catalog, dict):
+                for w in self.workflow_catalog.get("workflows") or []:
+                    if not isinstance(w, dict) or w.get("id") is None:
+                        continue
+                    norm = str(w.get("path") or "").strip().lstrip("/")
+                    if norm.startswith("./"):
+                        norm = norm[2:]
+                    if norm in sched_paths:
+                        ids.add(w["id"])
+            self._scheduled = ids
         return self._scheduled
 
     def scheduled(self, row):
@@ -386,9 +442,12 @@ class Sync:
     def collect(self, changed_runs=()):
         self.changed_jobs = []
         self._scheduled = None
+        self.workflows_changed = False
+        self.workflow_defs = read_json(self.history.root / ".sync/workflow-defs.json", {})
         self.meta = self.gh.get(self.base)
         if (self.meta.get("private") or self.meta.get("visibility", "public") != "public") and not self.cfg.allow_private:
             raise ValueError("public dashboard requires a public source")
+        self.guarded("workflows", self.fetch_workflows)
         self.guarded("reruns", lambda: self.refresh_changed_runs(changed_runs))
         self.guarded("rerun_details", lambda: self.pending(count=20, priority={"run:" + key for _, key in self.changed_jobs}, only_priority=True))
         # Fair lane budgets prevent a large initial backfill starving live data.

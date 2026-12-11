@@ -392,6 +392,7 @@ export class PublicBoards {
     repositoryId: string,
     prevDir: string | undefined,
     extraRemoveSlugs: readonly string[] = [],
+    stagingDir?: string,
   ): Promise<string[]> {
     const skip = new Set<string>(RETIRED_PREV_PATHS);
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
@@ -405,6 +406,45 @@ export class PublicBoards {
         if (!ext || !ext.enabled || !hasIndependentOrigin) {
           skip.add(`board/apps/${slug}`);
         }
+      }
+      // Drop obsolete per-workflow CI shards (e.g. removed branch lines or deleted YAML-only workflows)
+      // whenever a newly built Schema >= 6 snapshot is staged.
+      if (stagingDir && (await regularFileExists(join(stagingDir, 'board/data/snapshot.json')))) {
+        try {
+          const snap = JSON.parse(await readFile(join(stagingDir, 'board/data/snapshot.json'), 'utf8'));
+          const activeShards = new Set<string>();
+          const collectShards = (ciData: any) => {
+            const map = ciData?.workflow_shards;
+            if (!map || typeof map !== 'object') return;
+            for (const val of Object.values(map)) {
+              if (typeof val === 'string' && val.startsWith('./data/ci/')) {
+                activeShards.add(`board/${val.slice(2)}`);
+              }
+            }
+          };
+          if (typeof snap?.schema_version === 'number' && snap.schema_version >= 6) {
+            collectShards(snap?.sections?.ci?.data);
+            if (snap?.line_sections && typeof snap.line_sections === 'object') {
+              for (const lineSec of Object.values(snap.line_sections)) {
+                collectShards((lineSec as any)?.ci?.data);
+              }
+            }
+            const walkPrevCi = async (dir: string, relPrefix: string): Promise<void> => {
+              let entries;
+              try { entries = await readdir(dir, { withFileTypes: true }); }
+              catch (err) { if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return; throw err; }
+              for (const entry of entries) {
+                const rel = `${relPrefix}/${entry.name}`;
+                if (entry.isDirectory()) {
+                  await walkPrevCi(join(dir, entry.name), rel);
+                } else if (entry.isFile() && !activeShards.has(rel)) {
+                  skip.add(rel);
+                }
+              }
+            };
+            await walkPrevCi(join(prevDir, 'board/data/ci'), 'board/data/ci');
+          }
+        } catch { /* ignore malformed snapshot here; finalizer validates it */ }
       }
     }
     return [...skip];
@@ -639,7 +679,7 @@ export class PublicBoards {
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
           const redactor = boardRedactorForRepo(this.store, String(repo.repository_id), github.redactor);
           const seedCaches = await this.collectSeedCaches(String(repo.repository_id), prevDirectory, root);
-          const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory);
+          const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory, [], staging!);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
 

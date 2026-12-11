@@ -18,11 +18,18 @@ def channel(run, rules):
     return "ci"
 
 
+def _actor_login(raw):
+    if isinstance(raw, dict):
+        return raw.get("login")
+    return raw if isinstance(raw, str) and raw else None
+
+
 def slim_run(run, rules):
     return {"id": run["id"], "name": run.get("name"), "workflow_id": run.get("workflow_id"),
             "channel": channel(run, rules), "event": run.get("event"), "status": run.get("status"),
             "conclusion": run.get("conclusion"), "branch": run.get("head_branch"), "sha": run.get("head_sha"),
-            "attempt": run.get("run_attempt", 1), "created_at": run.get("created_at"),
+            "attempt": run.get("run_attempt", 1), "actor": _actor_login(run.get("actor")),
+            "created_at": run.get("created_at"),
             "started_at": run.get("run_started_at"), "updated_at": run.get("updated_at"), "url": run.get("html_url"),
             "pull_requests": [p["number"] for p in run.get("pull_requests", [])],
             # Fork PR runs carry no pull_requests; the head repository lets

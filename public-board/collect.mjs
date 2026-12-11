@@ -3,7 +3,8 @@ import { promisify } from 'node:util';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { collectRepo } from './scripts/collect.mjs';
-import { GitHubClient } from './scripts/lib/github.mjs';
+import { collectWorkflowDefs } from './scripts/workflow-catalog.mjs';
+import { GitHubClient, RateLimitError } from './scripts/lib/github.mjs';
 import { loadConfig } from './scripts/lib/config.mjs';
 
 async function loadBoardConfig() {
@@ -41,6 +42,25 @@ const writeAtomic = async (name, value) => {
   await writeFile(tmp, JSON.stringify(value));
   await rename(tmp, target);
 };
+const githubClient = new GitHubClient({
+  token: process.env.GITHUB_TOKEN,
+  apiBase: process.env.BOT_GITHUB_API_URL,
+  // When running behind the platform's unified GitHub gateway, fail fast on 429/exhaustion
+  // so PublicBoards reschedules public_board_jobs.next_attempt cleanly instead of sleeping in-process.
+  ...(process.env.BOT_GITHUB_API_URL ? { maxWaitMs: 0 } : {}),
+});
+try {
+  await collectWorkflowDefs({
+    fullName: full,
+    stateDir: state,
+    client: githubClient,
+    boardConfig,
+    now: new Date(),
+  });
+} catch (error) {
+  if (error instanceof RateLimitError) throw error;
+  // Non-rate-limit catalog hiccups degrade gracefully; collect.py still collects runs & API workflows.
+}
 await promisify(execFile)('python3', [path.resolve('collect.py'), full, output, state],
   { timeout: 11 * 60_000, maxBuffer: 1024 * 1024 });
 process.env.MONITOR_REPOS = full;
@@ -63,13 +83,7 @@ cfg.config.internalContributors = {
 const summary = await collectRepo(
   { owner, name, fullName: full },
   cfg,
-  new GitHubClient({
-    token: process.env.GITHUB_TOKEN,
-    apiBase: process.env.BOT_GITHUB_API_URL,
-    // When running behind the platform's unified GitHub gateway, fail fast on 429/exhaustion
-    // so PublicBoards reschedules public_board_jobs.next_attempt cleanly instead of sleeping in-process.
-    ...(process.env.BOT_GITHUB_API_URL ? { maxWaitMs: 0 } : {}),
-  }),
+  githubClient,
   new Date(),
   () => {},
   {

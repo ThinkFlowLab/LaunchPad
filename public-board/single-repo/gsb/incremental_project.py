@@ -5,8 +5,10 @@ the repository's public maintenance views. Nothing depends on how a repository l
 """
 from collections import Counter
 from datetime import timedelta
+import hashlib
 
 from .board import BoardStore
+from .ci_catalog import build_ci_panorama_and_shards
 from .ci_lanes import ZONE, build_lanes, is_scheduled
 from .collectors import parse_ts, Context, collect_ci, summarize_issues, summarize_prs, days_between
 from .history import read_json, encode
@@ -18,15 +20,29 @@ from .sync import stamp
 
 # 2: before #938 (lanes, gates, tests and coverage). 3: generic sections only. 4: scheduled runs and their results.
 # 5: calendar of Actions runs, grouped by trigger.
-SCHEMA_VERSION = 5
+# 6: dual-source workflow catalog + trigger/dependency topology + per-workflow shards.
+SCHEMA_VERSION = 6
 
 
-def _stored_ci(history, index):
-    """collect_ci's GitHub reads answered from the stored runs of one line."""
+def _stored_ci(history, index, workflow_catalog=None):
+    """collect_ci's GitHub reads answered from stored runs and the real `/actions/workflows` catalog."""
+    api_rows = workflow_catalog.get("workflows", []) if isinstance(workflow_catalog, dict) else []
+    wf_map = {}
+    for w in api_rows:
+        if isinstance(w, dict) and w.get("id") is not None:
+            wf_map[w["id"]] = {
+                "id": w["id"], "name": w.get("name"), "path": w.get("path"),
+                "state": w.get("state"), "html_url": w.get("html_url"),
+            }
+    for r in index.values():
+        wf_id = r.get("workflow_id")
+        if wf_id is not None and wf_id not in wf_map:
+            wf_map[wf_id] = {"id": wf_id, "name": r.get("name"), "path": None, "state": "removed" if api_rows else "active", "html_url": r.get("url")}
+
     class StoredCI:
         def get(self, path, params=None):
             if path.endswith("/actions/workflows"):
-                return {"workflows": list({r["workflow_id"]: {"id": r["workflow_id"], "name": r["name"], "html_url": r["url"]} for r in index.values()}.values())}
+                return {"workflows": list(wf_map.values())}
             ident = path.split("/runs/")[1].split("/")[0]
             row = index.get(int(ident))
             record = history.get("runs", history_key(row)) if row else None
@@ -36,6 +52,24 @@ def _stored_ci(history, index):
                      "html_url": r["url"], "run_started_at": r.get("started_at"), "display_title": r.get("title")}
                     for r in sorted(index.values(), key=lambda r: (r["created_at"], r["id"]), reverse=True)]
     return StoredCI()
+
+
+def _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks):
+    stable = {
+        "catalog": {
+            "fetched": bool((workflow_catalog or {}).get("fetched")),
+            "workflows": (workflow_catalog or {}).get("workflows") or [],
+        },
+        "defs": {
+            "default_branch": (workflow_defs or {}).get("default_branch"),
+            "required_checks": (workflow_defs or {}).get("required_checks") or [],
+            "files": (workflow_defs or {}).get("files") or {},
+            "branch_files": (workflow_defs or {}).get("branch_files") or {},
+            "blobs": (workflow_defs or {}).get("blobs") or {},
+        },
+        "required_checks": sorted(set(required_checks or [])),
+    }
+    return hashlib.sha256(encode(stable).encode("utf-8")).hexdigest()[:24]
 
 
 def _failing_jobs(history, rows, limit=100):
@@ -79,10 +113,21 @@ def _scheduled(history, rows, scheduled_workflows, limit=60):
     return sorted(out, key=lambda w: (w["name"] or "", w["workflow_id"] or 0))
 
 
-def build_snapshot(sync, old_snapshot=None):
+def build_snapshot_bundle(sync, old_snapshot=None, *, require_shards=False):
     history, state, meta = sync.history, sync.state, sync.meta
     old = old_snapshot if old_snapshot is not None else read_json(history.root / "site/data/snapshot.json", {})
     supplements = read_json(history.root / ".sync/supplements.json", {})
+    workflow_catalog = getattr(sync, "workflow_catalog", None)
+    if not isinstance(workflow_catalog, dict):
+        workflow_catalog = read_json(history.root / ".sync/workflow-catalog.json", {})
+    workflow_defs = getattr(sync, "workflow_defs", None)
+    if not isinstance(workflow_defs, dict):
+        workflow_defs = read_json(history.root / ".sync/workflow-defs.json", {})
+    ops_required = ((((supplements.get("ops") or {}).get("data") or {}).get("branches") or {}).get("protection") or {}).get("required_checks") or []
+    defs_required = workflow_defs.get("required_checks") if isinstance(workflow_defs.get("required_checks"), list) else []
+    required_checks = sorted({str(c).strip() for c in [*defs_required, *ops_required] if isinstance(c, str) and c.strip()})
+    catalog_hash = _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks)
+
     midnight = sync.now.replace(hour=0, minute=0, second=0)
     cutoff = stamp(midnight - timedelta(days=30))
     progress = sync.progress()
@@ -97,15 +142,16 @@ def build_snapshot(sync, old_snapshot=None):
     title_label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
     desired_config = {"stale_days": stale_days, "review_sla_days": review_sla_days, "pr_idle_days": pr_idle_days}
     desired_deployment = {"label": title_label} if title_label else None
-    # A successful poll with no changed records or repository metadata does not manufacture a new snapshot.
+    # A successful poll with no changed records, workflow definitions, or repository metadata does not manufacture a new snapshot.
     # Daily aging, board configuration and health metadata still trigger a rebuild, and an older layout is rebuilt once.
     generated = parse_ts(old.get("generated_at"))
-    if (not history.changed and old.get("schema_version") == SCHEMA_VERSION and old.get("lines") == lines
-            and old.get("config") == desired_config and old.get("deployment") == desired_deployment
-            and old.get("sync") == progress and old_repo == repo
+    if (not require_shards and not history.changed and not getattr(sync, "workflows_changed", False)
+            and old.get("schema_version") == SCHEMA_VERSION and old.get("ci_catalog_hash") == catalog_hash
+            and old.get("lines") == lines and old.get("config") == desired_config
+            and old.get("deployment") == desired_deployment and old.get("sync") == progress and old_repo == repo
             and generated and generated.date() == midnight.date()
             and generated.astimezone(ZONE).date() == sync.now.astimezone(ZONE).date()):
-        return old
+        return old, None
     cfg = sync.cfg
     cfg.stale_days = stale_days
     cfg.review_sla_days = review_sla_days
@@ -170,21 +216,46 @@ def build_snapshot(sync, old_snapshot=None):
         supplements = {"day": day, "ops": supplements["ops"]}
         state["supplements_changed"] = True
         history.changed[".sync/supplements.json"] = encode(supplements)
+        ops_required = ((((supplements.get("ops") or {}).get("data") or {}).get("branches") or {}).get("protection") or {}).get("required_checks") or []
+        required_checks = sorted({str(c).strip() for c in [*defs_required, *ops_required] if isinstance(c, str) and c.strip()})
+        catalog_hash = _ci_catalog_hash(workflow_catalog, workflow_defs, required_checks)
     # A finished backfill covers the repository from its creation. While it is still
     # paging backwards, earlier days are unknown, including when no run has arrived.
-    collected_since = (meta["created_at"] if progress["backfill"].get("runs", {}).get("complete")
+    runs_backfill_complete = bool(progress["backfill"].get("runs", {}).get("complete"))
+    collected_since = (meta["created_at"] if runs_backfill_complete
                        else min((row["created_at"] for row in index.values() if row.get("created_at")), default=None))
+    generated_at = stamp(sync.now)
     views = {}
+    all_ci_shards: dict[str, dict] = {}
     for line in lines:
         key = line["key"]
         line_meta = {**meta, "default_branch": line["ref"]}
         line_index = {ident: project_run(row) for ident, row in index.items() if run_line[ident] == key}
-        ci = collect_ci(Context(_stored_ci(history, line_index), cfg, midnight, line_meta))
+        ci = collect_ci(Context(_stored_ci(history, line_index, workflow_catalog), cfg, midnight, line_meta))
         rows = line_index.values()
         scheduled_workflows = {r["workflow_id"] for r in rows if r.get("event") == "schedule" and r.get("workflow_id") is not None}
         ci["lanes"] = build_lanes(rows, meta["default_branch"], scheduled_workflows, sync.now, collected_since)
         for workflow in ci["workflows"]:
             workflow.update(_failing_jobs(history, [row for row in line_index.values() if row.get("workflow_id") == workflow["id"]]))
+        panorama, line_shards = build_ci_panorama_and_shards(
+            repo=sync.repo,
+            repo_url=meta["html_url"],
+            line_key=key,
+            line_ref=line["ref"],
+            is_default_line=bool(line.get("default")),
+            default_branch=meta["default_branch"],
+            history=history,
+            line_index=line_index,
+            workflow_catalog_doc=workflow_catalog,
+            workflow_defs_doc=workflow_defs,
+            required_checks=required_checks,
+            now=sync.now,
+            collected_since=collected_since,
+            backfill_runs_complete=runs_backfill_complete,
+            generated_at=generated_at,
+        )
+        ci.update(panorama)
+        all_ci_shards.update(line_shards)
         runs = [project_run(row) for row in history.select("runs", lambda r, key=key: run_line.get(r["id"]) == key and r["attempt"] == index[r["id"]]["attempt"], limit=100)]
         views[key] = {"ci": wrap(ci), "runs": runs, "scheduled": wrap({"workflows": _scheduled(history, rows, scheduled_workflows)})}
     main = views[lines[0]["key"]]
@@ -192,10 +263,10 @@ def build_snapshot(sync, old_snapshot=None):
     releases = history.select("releases", limit=30)
     for release in releases:
         release["validation_run_ids"] = [r["id"] for r in runs if r["sha"] == release["sha"] and r["channel"] == "release"]
-    doc = {"schema_version": SCHEMA_VERSION, "generated_at": stamp(sync.now), "repo": sync.repo, "repo_url": meta["html_url"],
+    doc = {"schema_version": SCHEMA_VERSION, "ci_catalog_hash": catalog_hash, "generated_at": generated_at, "repo": sync.repo, "repo_url": meta["html_url"],
            "repository": {"name": sync.repo, "url": meta["html_url"], **repo}, "sync": progress,
            "history": {"manifest": "./data/history/manifest.json", "totals": history.manifest["totals"]},
-           "issues": issues, "prs": prs, "quality": {"runs": runs, "required_checks": old.get("quality", {}).get("required_checks"),
+           "issues": issues, "prs": prs, "quality": {"runs": runs, "required_checks": required_checks or old.get("quality", {}).get("required_checks"),
                "workflows": main["ci"]["data"]["workflows"], "status": "available"}, "releases": releases, "notices": [],
            "sections": {"repo": wrap(repo), "issues": wrap(issues), "prs": wrap(prs), "ci": main["ci"], "scheduled": main["scheduled"],
                         "ops": supplements.get("ops", wrap({}))},
@@ -208,7 +279,12 @@ def build_snapshot(sync, old_snapshot=None):
     doc["board"] = BoardStore(cfg, persist=False).payload(doc)
     doc["details"] = {f"{kind}:{r['number']}": {"body": r.get("body", ""), "cross_references": []}
                       for kind, rows in (("issue", issues["items"] + issues["closed_recent"]), ("pr", prs["items"] + prs["recent_merged"] + prs["recent_closed_unmerged"])) for r in rows}
-    return doc
+    return doc, all_ci_shards
+
+
+def build_snapshot(sync, old_snapshot=None):
+    snapshot, _ = build_snapshot_bundle(sync, old_snapshot=old_snapshot)
+    return snapshot
 
 
 def history_key(row):

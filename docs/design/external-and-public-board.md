@@ -43,9 +43,10 @@ launchpad 放弃对外部 GitHub Pages 仓库与 `PRIVATE_SOURCE_TOKEN` 的依�
   - 每次采集写入干净的临时 `staging` 目录，不再整目录深度拷贝历史分片；单仓 Python 采集器仅写回变更分片与变化后的 `snapshot.json`（全部原子写替换），多仓社区采集器按 `dirty_scopes` 与 `sort=updated&direction=desc` / `since` 增量拉取并合并变更项（同时保留 24 小时兜底全量对账，通过 `BOT_PUBLIC_BOARD_RECONCILE_MS` 配置，接受 `0` 关闭定时对账或整数 `>= 60000`，启动时强校验并在 `docker/compose.yaml` 透传，防止漂移）。
   - 导出校验、脱敏与历史分片复用全部在 `node:worker_threads` 独立 Worker 线程（`src/public-board/redaction-worker.ts`）内执行，仅通过进程内内存传递已登记凭据集合（绝不落盘或入日志），避免阻塞控制面主事件循环。
   - 控制面为已登记部署凭据集合计算单向 SHA-256 指纹（`redaction_fingerprint`）：当指纹未变时，未变更的历史分片直接硬链接复用（跨设备或超硬链上限自动退回拷贝，保证旧快照 60 秒延迟清理期间的并发读不可变），跳过重复 `JSON.parse` 与正则脱敏；一旦凭据集合变化，自动退回全量重新脱敏并写出新文件，HTTP 读取亦在指纹失配时实时兜底脱敏，安全红线不退化。
-- **通用 GitHub 原生指标采集器**：
+- **通用 GitHub 原生指标采集器与双源 CI 全景分片（Schema v6）**：
   - Dashboard React 前端、单仓静态页与纯标准库 Python 增量采集器随镜像一并构建，数据落盘在数据库旁的 `public-boards/` 目录；
   - 仅采集任何仓库通用的 GitHub 原生数据（Issue/PR/贡献者/Release/近 30 天 Actions 运行态势与各 workflow/job 耗时统计），并对定时 workflow 自动解析 Check Run Markdown 表格、JUnit XML 或标准 JSON 指标产物，不依赖仓库私有门禁格式。
+  - **双源 Workflow 目录与按 Workflow 分片**：采集入口 `public-board/collect.mjs` 在调用 `collect.py` 前先由纯 Node 模块 `public-board/scripts/workflow-catalog.mjs`（复用根仓 `yaml@2.9.0`、零新增权限）按 Git Blob SHA 增量解析 `.github/workflows/*.yml`（抽取 `on` 触发规则、声明分支/标签/路径、UTC→`Asia/Shanghai` Cron 换算与周期、`workflow_call`/`workflow_run` 链及单文件坏 YAML 隔离）并缓存至 `state/.sync/workflow-defs.json`；`gsb/sync.py` 同步拉取完整 `/actions/workflows` 元数据落盘 `state/.sync/workflow-catalog.json`。`gsb/ci_catalog.py` 与 `gsb/incremental_project.py`（`SCHEMA_VERSION = 6`）将双源元数据与运行历史合并为各 Workflow 独立计算的 `sections.ci.data.{catalog,topology,alerts,workflow_shards}`（保留旧字段并由 `ci-view.js` 对 Schema ≤ 5 快照自动平滑回退旧视图），并输出按 Workflow 隔离的分片 `board/data/ci/[<line>/]wf-<key>.json`；未变更分片由 `redaction-worker.ts` 离主线程硬链复用并随凭据指纹统一脱敏，已删除分支线或移除的纯 YAML 分片在发布合并前自动清理。
 - **HTTP 托管（`src/public-board/serve.ts`）**：从当前已发布快照读取聚合和单仓资源，处理重定向、响应头和读取时脱敏。兼容入口 `PublicBoards.serve()` 转发请求，快照采集、队列与发布仍由 `src/public-board/service.ts` 管理。
 - **单仓坏数据隔离**：聚合输出 `/dashboard/data/index.json` 与 `/boards/` 时逐仓容错，单个仓库快照损坏或缺失仅记入 `unavailable`（不暴露内部路径），绝不拖垮整个 Dashboard。
 - **项目独立看板脚本目录与自定义静态站标签构建引擎（`src/public-board/scripts.ts`、`extensions.ts`、`extension-runner.ts`、`extension-triggers.ts`、`security-scan.ts`）**：

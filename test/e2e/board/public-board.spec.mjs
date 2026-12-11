@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { nextFrames } from '../helpers/settle.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { calendarRuns, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
+import { calendarRuns, panoramaWorkflows, publicBoardFixture, scheduledNightly } from '../../fixtures/public-board-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
 
@@ -57,23 +57,24 @@ test('public dashboard and repository board show generic data without console lo
     await capture('board-overview');
     await page.locator('[data-tab="ci"]').click();
     await expect(page.locator('#tab-ci')).toBeVisible();
-    await expect(page.locator('#tab-ci')).toContainText('Workflow 健康');
-    // Each workflow's duration spread and the job that fails most often.
-    const nightlyRow = page.locator('#tab-ci tr', { hasText: 'Nightly' }).first();
-    await expect(nightlyRow).toContainText('unit ×1');
+    await expect(page.locator('#tab-ci')).toContainText('触发与依赖全景图');
+    await expect(page.locator('#tab-ci')).toContainText('全景运行日历');
     await expect(page.locator('#tab-ci')).not.toContainText('质量门禁');
-    // The scheduled workflow's runs: the first reported metric over the runs, a ring for the failed one, the runs below.
-    const scheduled = page.locator('#tab-ci .card', { has: page.locator('[data-sched-chart]') });
-    await expect(scheduled).toContainText('Nightly');
-    await expect(scheduled.locator('svg circle.trend-dot')).toHaveCount(7);
-    await expect(scheduled.locator('svg circle.sched-miss')).toHaveCount(1);
-    await expect(scheduled.locator('select[data-sched-metric]')).toHaveValue('m:tests');
-    await expect(scheduled.locator('tbody tr').first()).toContainText('1,222');
-    await scheduled.locator('select[data-sched-metric]').selectOption('duration');
-    await expect(page.locator('#tab-ci .card', { has: page.locator('[data-sched-chart]') }).locator('thead')).toContainText('运行耗时');
-    await page.locator('#tab-ci select[data-sched-metric]').selectOption('m:tests');
-    await capture('board-ci', page.locator('#tab-ci [data-sched-chart]'));
-    await capture('board-ci-workflows', page.locator('#tab-ci h2', { hasText: 'Workflow 健康' }));
+    await capture('board-ci-panorama', page.locator('#tab-ci .ci-cal-card'));
+    // Drill down into the scheduled Nightly workflow: exclusive job health, metric trend chart, and metric selector.
+    await page.locator('#tab-ci .ci-sidebar [data-ci-select="40"]').click();
+    await expect(page.locator('#tab-ci [data-ci-mode="single"]')).toBeVisible();
+    await expect(page.locator('#tab-ci')).toContainText('Nightly 专属 Job 健康');
+    await expect(page.locator('#tab-ci .ci-job-table')).toContainText('npm test ×1');
+    const metricChart = page.locator('#tab-ci [data-wf-chart="40"]');
+    await expect(metricChart.locator('svg circle.trend-dot')).toHaveCount(7);
+    await expect(metricChart.locator('svg circle.sched-miss')).toHaveCount(1);
+    const metricSelect = page.locator('#tab-ci select[data-wf-metric="40"]');
+    await expect(metricSelect).toHaveValue('m:tests');
+    await metricSelect.selectOption('duration');
+    await expect(metricChart.locator('svg')).toHaveAttribute('aria-label', /运行耗时/);
+    await metricSelect.selectOption('m:tests');
+    await capture('board-ci-single', metricChart);
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
@@ -86,9 +87,13 @@ test('the Actions calendar shows run details and keeps the date a reader scrolle
     f.state.failRunBackfill = true;
     calendarRuns(f.state);
     await f.hook('run-calendar'); await f.boards.drain();
-    // An existing board can serve a schema 2 snapshot until its next collection.
+    // An existing board can serve a schema 2 snapshot (no ci.catalog) until its next collection.
     const legacy = (await f.get('/boards/octo/hello/data/snapshot.json')).data;
     legacy.schema_version = 2;
+    delete legacy.sections.ci.data.catalog;
+    delete legacy.sections.ci.data.topology;
+    delete legacy.sections.ci.data.alerts;
+    delete legacy.sections.ci.data.workflow_shards;
     legacy.sections.ci.data.lanes = { zone: 'Asia/Shanghai', days: ['2026-01-01'], lanes: {}, order: [] };
     await page.route('**/data/snapshot.json?*', async route => {
       await firstSnapshot.promise;
@@ -100,12 +105,15 @@ test('the Actions calendar shows run details and keeps the date a reader scrolle
     await page.locator('[data-tab="ci"]').click();
     await expect(page.locator('[data-tab="ci"]')).toHaveAttribute('aria-current', 'page');
     firstSnapshot.resolve();
-    const calendar = page.getByRole('table', { name: '近 30 天运行记录' });
+    const legacyCalendar = page.getByRole('table', { name: '近 30 天运行记录' });
     await expect(page.locator('#tab-ci')).toContainText('Workflow 健康');
     expect(errors).toEqual([]);
-    await expect(calendar).toHaveCount(0);
+    await expect(legacyCalendar).toHaveCount(0);
     await page.getByRole('button', { name: '刷新视图' }).click();
-    await expect(calendar.getByRole('rowheader')).toHaveText(['PR', '合并队列', 'Daily', '版本', '主干', '其他']);
+    const calendar = page.getByRole('table', { name: '全景运行日历' });
+    await expect(calendar).toBeVisible();
+    // Switch to 30-day window so uncollected days and horizontal scroll retention are exercised.
+    await page.locator('#tab-ci [data-ci-win="30"]').click();
     const latestAttempt = calendar.getByRole('link', { name: /Build packages · pull_request/ });
     await expect(latestAttempt).toHaveText('45s');
     await expect(latestAttempt).toHaveClass(/success/);
@@ -116,22 +124,22 @@ test('the Actions calendar shows run details and keeps the date a reader scrolle
     await page.keyboard.press('Shift+Tab');
     await expect(latestAttempt).toBeFocused();
     await expect(page.locator('#tooltip')).toContainText('23:59:00（Asia/Shanghai）');
-    await expect(calendar.locator('.ci-run.failure').first()).toBeVisible();
+    await expect(calendar.locator('.ci-pill.failure').first()).toBeVisible();
     await expect(calendar.locator('td.uncollected').first()).toBeVisible();
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-      await page.locator('.ci-calendar').scrollIntoViewIfNeeded();
+      await page.locator('.ci-cal-card').scrollIntoViewIfNeeded();
       await page.mouse.move(1, 1);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await latestAttempt.hover();
       await expect(page.locator('#tooltip')).toBeVisible();
     }
-    const scroll = page.locator('.ci-lanes-scroll');
-    await expect.poll(() => scroll.evaluate(el => el.scrollWidth > el.clientWidth && el.scrollLeft === 0)).toBe(true);
-    await scroll.hover();
-    await page.mouse.wheel(-200, 0);
-    await expect.poll(() => scroll.evaluate(el => el.scrollLeft)).toBeLessThan(-50);
+    const scroll = page.locator('.ci-panorama-scroll');
+    await expect.poll(() => scroll.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    const initialRight = await scroll.evaluate(el => el.scrollLeft);
+    await scroll.evaluate(el => { el.scrollLeft = Math.max(0, Math.floor(el.scrollLeft / 2)); });
     const away = await scroll.evaluate(el => el.scrollLeft);
+    expect(away).toBeLessThan(initialRight);
     const oldTable = await calendar.elementHandle();
     await page.getByRole('button', { name: '刷新视图' }).click();
     await expect.poll(() => oldTable.evaluate(el => el.isConnected)).toBe(false);
@@ -809,6 +817,158 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     expect((await fetch(`${boardOrigin}/boards/octo/hello/`)).status).toBe(404);
     expect((await fetch(`${boardOrigin}/boards/octo/hello/apps/prod-metrics/`)).status).toBe(404);
     expect((await fetch(`${f.h.webhook}/dashboard/`)).status).toBe(404);
+
+    expect(errors).toEqual([]);
+  } finally { for (const fn of cleanup.reverse()) await fn(); }
+});
+
+test('CI panorama displays trigger topology, expandable calendar, single workflow drill-down and Schema 5 fallback at 1440px and 390px', async ({ page }) => {
+  const cleanup = [];
+  const f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => ['127.0.0.1', 'localhost'].includes(new URL(route.request().url()).hostname) ? route.continue() : route.abort());
+  const contrastRatio = (fg, bg) => {
+    const parseRgb = (css) => {
+      const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(css || '');
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const lum = ([r, g, b]) => {
+      const [rl, gl, bl] = [r, g, b].map(v => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+    };
+    const l1 = lum(parseRgb(fg)), l2 = lum(parseRgb(bg));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  try {
+    panoramaWorkflows(f.state);
+    await f.hook('panorama-e2e');
+    await f.boards.drain();
+
+    // 1. Schema 5 legacy snapshot gracefully degrades without throwing.
+    const liveSnap = (await f.get('/boards/octo/hello/data/snapshot.json')).data;
+    const schema5 = structuredClone(liveSnap);
+    schema5.schema_version = 5;
+    delete schema5.sections.ci.data.catalog;
+    delete schema5.sections.ci.data.topology;
+    delete schema5.sections.ci.data.alerts;
+    delete schema5.sections.ci.data.workflow_shards;
+    await page.route('**/data/snapshot.json?*', route => route.fulfill({ json: schema5 }), { times: 1 });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.boardOrigin + '/boards/octo/hello/#ci');
+    await expect(page.locator('#tab-ci')).toContainText('Workflow 健康');
+    await expect(page.locator('#tab-ci .ci-shell')).toHaveCount(0);
+
+    // 2. Live Schema 6 Panorama at 1440px.
+    await page.getByRole('button', { name: '刷新视图' }).click();
+    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="panorama"]')).toBeVisible();
+    const sidebar = page.locator('#tab-ci .ci-sidebar');
+    await expect(sidebar.locator('.ci-side-all')).toHaveAttribute('aria-current', 'page');
+    await expect(sidebar).toContainText('CI Checks');
+    await expect(sidebar).toContainText('Nightly E2E');
+    await expect(sidebar).toContainText('_reusable-unit.yml');
+    await expect(sidebar).toContainText('Stale Check');
+    await expect(sidebar).toContainText('Legacy Bench');
+
+    // Top CI alert strip shows independent Nightly E2E main streak + disabled_inactivity Stale Check + isolated YAML error badge.
+    const alerts = page.locator('#tab-ci .ci-alert-strip');
+    await expect(alerts).toContainText('Nightly E2E');
+    await expect(alerts).toContainText('连败 2 次');
+    await expect(alerts).toContainText('Stale Check');
+    await expect(alerts).toContainText('1 个 YAML 解析异常');
+
+    // Compact SVG topology renders 3 columns, supports filter + collapse/expand + hover linkage.
+    const topoSvg = page.locator('#tab-ci .ci-topo-svg');
+    await expect(topoSvg).toBeVisible();
+    await expect(topoSvg).toContainText('workflow_call');
+    await expect(topoSvg).toContainText('workflow_run');
+    await page.locator('#tab-ci .ci-topo-card [data-ci-topo-filter="scheduled"]').click();
+    await expect(topoSvg.locator('.topo-wf[data-wf-key="102"]')).toHaveCount(1);
+    await expect(topoSvg.locator('.topo-wf[data-wf-key="101"]')).toHaveCount(0);
+    await page.locator('#tab-ci .ci-topo-card [data-ci-topo-filter="all"]').click();
+    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
+    await expect(topoSvg).toHaveCount(0);
+    await page.locator('#tab-ci [data-ci-topo-toggle]').click();
+    await expect(topoSvg).toBeVisible();
+
+    // Panorama calendar: Nightly E2E auto-expanded with event x branch sub-rows and inline aligned Publish Report downstream row.
+    const cal = page.locator('#tab-ci .ci-panorama-table');
+    await expect(cal.locator('.ci-sub-row[data-parent-wf="102"]')).toHaveCount(3);
+    await expect(cal.locator('.ci-sub-downstream[data-parent-wf="102"]')).toContainText('Publish Report');
+    await expect(cal).toContainText('Docs Preview');
+    await expect(cal).toContainText('近 30 天未触发');
+
+    // Switch grouping to by-branch and flat, then back to trigger.
+    await page.locator('#tab-ci [data-ci-group="branch"]').click();
+    await expect(cal).toContainText('release/2.0');
+    await page.locator('#tab-ci [data-ci-group="flat"]').click();
+    await expect(cal.locator('.ci-cal-row')).toHaveCount(8);
+    await page.locator('#tab-ci [data-ci-group="trigger"]').click();
+
+    // Sidebar search and quick filter chips.
+    await sidebar.locator('[data-ci-search]').fill('nightly');
+    await expect(sidebar.locator('.ci-side-item')).toHaveCount(1);
+    await sidebar.locator('[data-ci-search]').fill('');
+    await sidebar.locator('[data-ci-sfilter="gate"]').click();
+    await expect(sidebar.locator('.ci-side-item')).toHaveCount(1);
+    await expect(sidebar.locator('.ci-side-item')).toContainText('CI Checks');
+    await sidebar.locator('[data-ci-sfilter="all"]').click();
+
+    // Verify WCAG AA contrast on active sidebar item & run pills.
+    const contrastSample = await page.evaluate(() => {
+      const sideAll = document.querySelector('#tab-ci .ci-side-all.active');
+      const okPill = document.querySelector('#tab-ci .ci-pill.success');
+      const badPill = document.querySelector('#tab-ci .ci-pill.failure');
+      const read = (el) => {
+        if (!el) return null;
+        const s = getComputedStyle(el);
+        return { fg: s.color, bg: s.backgroundColor };
+      };
+      return { sideAll: read(sideAll), okPill: read(okPill), badPill: read(badPill) };
+    });
+    expect(contrastRatio(contrastSample.sideAll.fg, contrastSample.sideAll.bg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(contrastSample.okPill.fg, contrastSample.okPill.bg)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(contrastSample.badPill.fg, contrastSample.badPill.bg)).toBeGreaterThanOrEqual(4.5);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // 3. Drill into Single Workflow Detail (Nightly E2E -> #ci/102).
+    await sidebar.locator('[data-ci-select="102"]').click();
+    await expect(page).toHaveURL(/#ci\/102$/);
+    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="single"]')).toBeVisible();
+    await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('每日 02:00');
+    await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('uses: _reusable-unit.yml');
+    await expect(page.locator('#tab-ci .ci-wf-header')).toContainText('触发 → Publish Report');
+    await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('2次');
+    await expect(page.locator('#tab-ci .ci-job-table')).toContainText('e2e-real-scenarios');
+    await expect(page.locator('#tab-ci .ci-job-table')).toContainText('Run scenario suite ×2');
+    await expect(page.locator('#tab-ci [data-wf-chart="102"] svg')).toBeVisible();
+    await expect(page.locator('#tab-ci .ci-run-detail-row')).toHaveCount(1);
+
+    // Filter Single Workflow by branch release/2.0 -> KPIs and calendar update dynamically to 100% / 0 streak.
+    await page.locator('#tab-ci [data-ci-dbranch="release/2.0"]').click();
+    await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('100.0%');
+    await expect(page.locator('#tab-ci .ci-wf-kpis')).toContainText('0次');
+    await page.locator('#tab-ci [data-ci-dbranch=""]').click();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    // 4. Narrow screen 390px: zero horizontal overflow, mobile switcher >= 44px, drawer toggles cleanly across both views.
+    for (const [width, height] of [[390, 844], [390, 640]]) {
+      await page.setViewportSize({ width, height });
+      await nextFrames(page, 2);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `single-${width}x${height}`).toBe(true);
+      const mobileToggle = page.locator('#tab-ci [data-ci-mobile-drawer]');
+      await expect(mobileToggle).toBeVisible();
+      const box = await mobileToggle.boundingBox();
+      expect(box.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.locator('#tab-ci [data-ci-mobile-drawer]').click();
+    await expect(sidebar).toBeVisible();
+    await sidebar.locator('.ci-side-all').click();
+    await expect(page.locator('#tab-ci .ci-shell[data-ci-mode="panorama"]')).toBeVisible();
+    await nextFrames(page, 2);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'panorama-390').toBe(true);
 
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }

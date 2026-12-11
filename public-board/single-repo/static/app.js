@@ -246,10 +246,24 @@
     const runLink = (r) => (r ? ` ${link(r.url, '查看运行')}` : '');
     // Unreadable data is unknown, never healthy.
     [[ci, 'CI', '#ci'], [prs, 'PR', '#prs'], [iss, 'Issue', '#issues']].forEach(([value, name, href]) => { if (!value) items.push(['warn', `${name} 数据暂不可读取，状态未知`, href]); });
-    if (ci?.red_streak_main) items.push(['critical', `默认分支 CI 连续失败 ${ci.red_streak_main} 次；失败 job：${esc((ci.latest_main?.jobs || []).filter((j) => j.conclusion === 'failure').map((j) => j.name).join('、') || '—')}`, '#ci']);
-    else if (main?.conclusion === 'failure') items.push(['critical', `默认分支最近一次 CI 失败（${date(main.created_at)}）${runLink(main)}`, '#ci']);
-    if (scheduled?.conclusion === 'failure') items.push(['critical', `定时运行 ${esc(scheduled.name)} 最近一次失败（${date(scheduled.created_at)}）${runLink(scheduled)}`, '#ci']);
-    else if (scheduled && hoursSince(scheduled.created_at) > 36) items.push(['warn', `定时运行 ${esc(scheduled.name)} 已 ${Math.floor(hoursSince(scheduled.created_at))} 小时没有运行`, '#ci']);
+    if (Array.isArray(ci?.alerts)) {
+      ci.alerts.slice(0, 6).forEach((a) => {
+        const href = `#ci/${encodeURIComponent(a.workflow_key)}`;
+        if (a.type === 'branch_streak') {
+          const jobs = a.failing_jobs?.length ? `；失败 job：${esc(a.failing_jobs.join('、'))}` : '';
+          items.push(['critical', `${esc(a.workflow_name)}（<code>${esc(a.branch)}</code>）${a.streak >= 2 ? `连续失败 ${a.streak} 次` : '最近一次运行失败'}${jobs}`, href]);
+        } else if (a.type === 'disabled_inactivity') {
+          items.push(['warn', `定时 Workflow ${esc(a.workflow_name)} 已自动停用（${esc(a.reason || '60 天无触发暂停')}）`, href]);
+        } else if (a.type === 'schedule_overdue') {
+          items.push(['warn', `定时 Workflow ${esc(a.workflow_name)} ${a.hours_since_last_run != null ? `已 ${Math.floor(a.hours_since_last_run)} 小时没有运行` : '尚未按计划运行'}`, href]);
+        }
+      });
+    } else {
+      if (ci?.red_streak_main) items.push(['critical', `默认分支 CI 连续失败 ${ci.red_streak_main} 次；失败 job：${esc((ci.latest_main?.jobs || []).filter((j) => j.conclusion === 'failure').map((j) => j.name).join('、') || '—')}`, '#ci']);
+      else if (main?.conclusion === 'failure') items.push(['critical', `默认分支最近一次 CI 失败（${date(main.created_at)}）${runLink(main)}`, '#ci']);
+      if (scheduled?.conclusion === 'failure') items.push(['critical', `定时运行 ${esc(scheduled.name)} 最近一次失败（${date(scheduled.created_at)}）${runLink(scheduled)}`, '#ci']);
+      else if (scheduled && hoursSince(scheduled.created_at) > 36) items.push(['warn', `定时运行 ${esc(scheduled.name)} 已 ${Math.floor(hoursSince(scheduled.created_at))} 小时没有运行`, '#ci']);
+    }
     const releaseURL = `${snap.repo_url}/releases`, latestRelease = releases[0], releaseRun = latestRelease && validation(latestRelease);
     if (latestRelease && !releaseRun) items.push(['warn', `版本 ${esc(latestRelease.tag)} 没有找到提交一致的版本验证运行`, latestRelease.url || releaseURL]);
     else if (releaseRun && releaseRun.status === 'completed' && releaseRun.conclusion !== 'success') items.push(['critical', `版本 ${esc(latestRelease.tag)} 的验证运行${esc(CONCLUSION_NAME[releaseRun.conclusion] || releaseRun.conclusion)}${runLink(releaseRun)}`, releaseRun.url || latestRelease.url || releaseURL]);
@@ -277,7 +291,8 @@
     html += sectionHead('流水线', workflows.length ? `运行最多的 workflow：最近一次运行的结论，以及最近 ${n(ci.runs_sampled)} 次运行中的成功率 = 成功 ÷（成功 + 失败）${(snap.lines || []).length > 1 ? `；此处为 ${esc(snap.lines[0].ref)} 分支线，其他分支线在 CI 页切换` : ''}` : '');
     html += workflows.length ? tiles(workflows.map((w) => {
       const last = w.last_run, state = last ? last.conclusion || last.status : null;
-      return { label: w.name, value: last ? esc(CONCLUSION_NAME[state] || state) : '暂无运行', tone: CONCLUSION_TONE[state] ?? '', href: '#ci',
+      const wfHref = Array.isArray(ci?.catalog) && w.id != null ? `#ci/${encodeURIComponent(String(w.id))}` : '#ci';
+      return { label: w.name, value: last ? esc(CONCLUSION_NAME[state] || state) : '暂无运行', tone: CONCLUSION_TONE[state] ?? '', href: wfHref,
         sub: `${last ? `${ago(last.created_at)} · <code>${esc(last.branch)}</code><br>` : ''}成功率 ${pct(w.all.success_rate)}（${n(w.all.total)} 次）${w.all.median_duration_s != null ? ` · 中位耗时 ${dur(w.all.median_duration_s)}` : ''}` };
     })) : `<div class="card">${empty('近期没有 workflow 运行')}</div>`;
 
@@ -951,13 +966,50 @@
   // The scrollport starts at its right edge (the newest day). A redraw replaces
   // the table, so retain the reader's offset even while the CI tab is hidden.
   let calendarOffset = 0;
+  let panoramaScrollOffset = null;
   function restoreCalendarOffset() {
     const calendar = $('.ci-lanes-scroll');
     if (calendar?.clientWidth) calendar.scrollLeft = calendarOffset;
+    const panorama = $('.ci-panorama-scroll');
+    if (panorama?.clientWidth) {
+      if (panoramaScrollOffset != null) {
+        panorama.scrollLeft = panoramaScrollOffset;
+      } else if (panorama.scrollWidth > panorama.clientWidth) {
+        panorama.scrollLeft = panorama.scrollWidth - panorama.clientWidth;
+      }
+    }
   }
   document.addEventListener('scroll', ({ target }) => {
     if (target.classList?.contains('ci-lanes-scroll') && target.clientWidth) calendarOffset = target.scrollLeft;
+    if (target.classList?.contains('ci-panorama-scroll') && target.clientWidth) panoramaScrollOffset = target.scrollLeft;
   }, true);
+
+  function renderCiTab() {
+    const snap = STATE.snap;
+    const panel = $('#tab-ci');
+    if (!snap || !panel) return;
+    const enabledSet = new Set(visibleTabs().map((t) => t.id));
+    if (!enabledSet.has('ci')) return;
+    const line = currentLine(snap);
+    const ciSec = lineSection(snap, 'ci');
+    try {
+      if (Array.isArray(ciSec?.data?.catalog) && window.GSBCiView) {
+        panel.innerHTML = lineBar(snap) + sectionState(ciSec, 'CI') + window.GSBCiView.render(ciSec, line, snap, {
+          hashSection: STATE.tab === 'ci' ? STATE.hashSection : null,
+          rerender: renderCiTab,
+        });
+        restoreCalendarOffset();
+        window.GSBCiView.drawCharts();
+      } else {
+        panel.innerHTML = lineBar(snap) + renderCI(ciSec, line) + renderScheduled(lineSection(snap, 'scheduled'));
+        restoreCalendarOffset();
+        drawScheduled();
+      }
+    } catch (err) {
+      console.error(err);
+      panel.innerHTML = `<div class="banner error"><span class="icon">⛔</span><div><div class="title">该标签页渲染出错</div><div class="mono">${esc(err && err.stack ? err.stack.split('\n').slice(0, 2).join(' | ') : String(err))}</div><div class="hint">其他标签页不受影响；请把这行反馈给维护者。</div></div></div>`;
+    }
+  }
 
   function renderTabs() {
     const snap = STATE.snap;
@@ -977,8 +1029,7 @@
     safe('overview', () => renderOverview(snap));
     safe('issues', () => renderIssues(snap.sections.issues));
     safe('prs', () => renderPRs(snap.sections.prs));
-    const line = currentLine(snap);
-    safe('ci', () => lineBar(snap) + renderCI(lineSection(snap, 'ci'), line) + renderScheduled(lineSection(snap, 'scheduled')));
+    renderCiTab();
     for (const extMeta of manifestExtensions()) {
       if (!enabledSet.has(extMeta.slug)) continue;
       renderSingleExtension(extMeta);
@@ -988,6 +1039,7 @@
     mountBoard();
     drawTrends();
     drawScheduled();
+    window.GSBCiView?.drawCharts?.();
   }
 
   function renderAll() { renderShell(); renderTabs(); }
@@ -1165,6 +1217,10 @@
     renderShell();
     mountBoard();
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', !t.hidden && t.id === `tab-${STATE.tab}`));
+    if (STATE.tab === 'ci' && STATE.snap) {
+      panoramaScrollOffset = null;
+      renderCiTab();
+    }
     const activeExt = manifestExtensions().find((e) => e.slug === STATE.tab);
     if (activeExt) {
       renderSingleExtension(activeExt);
@@ -1172,6 +1228,7 @@
     restoreCalendarOffset();
     drawTrends();
     drawScheduled();
+    window.GSBCiView?.drawCharts?.();
   }
   window.addEventListener('hashchange', onLocationRouteChange);
   window.addEventListener('popstate', onLocationRouteChange);
@@ -1202,7 +1259,7 @@
   });
   document.addEventListener('focusout', () => tipEl.classList.add('hidden'));
   let trendResize = null;
-  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); }, 150); });
+  window.addEventListener('resize', () => { clearTimeout(trendResize); trendResize = setTimeout(() => { drawTrends(); drawScheduled(); window.GSBCiView?.drawCharts?.(); }, 150); });
   // Trend controls: range presets, custom dates and series toggles redraw only that chart.
   document.addEventListener('click', (ev) => {
     const control = ev.target.closest('[data-trend-kind] button');
@@ -1238,6 +1295,7 @@
   });
   // Shared helpers for the board module (static/board.js).
   window.GSB = { esc, ago, days, date, n, badge, labelChips, link, codeify, conclusionBadge, tip, empty, kv, CONCLUSION_NAME, refresh, snapshot:()=>STATE.snap, ageBucketOf, AGE_BUCKETS, ageFilter:()=>STATE.ageFilter, setAgeFilter };
+  window.GSBCiView?.bindEvents?.(() => renderCiTab);
   STATE.tab = activeTab();
   load();
 })();
