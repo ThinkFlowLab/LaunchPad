@@ -158,10 +158,10 @@ async function copyTable(sql: TransactionSql, table: ImportedTable, batches: Ite
   if (!first) return;
   const columns = Object.keys(first[0]!);
   const text = (column: string, value: unknown) => {
+    if (table.json?.includes(column)) return JSON.stringify(value);
     if (typeof value === 'string' || typeof value === 'number') return String(value);
     if (value instanceof Date) return value.toISOString();
     if (typeof value === 'boolean') return value ? 't' : 'f';
-    if (table.json?.includes(column)) return JSON.stringify(value);
     throw new Error(`COPY ${table.table}.${column}: expected text, a number, a time, a boolean or a jsonb value`);
   };
   function* encode() {

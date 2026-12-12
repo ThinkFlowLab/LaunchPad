@@ -159,6 +159,8 @@ docker compose up -d
 
 ### 从 SQLite 切换到 PostgreSQL
 
+标签自动部署会在替换 Compose、写入 `.env` 或请求停机前检查现有安装。旧 Compose 缺少 PostgreSQL 服务、业务容器不可检查、旧库文件仍在但对应库缺少 `sqlite_import` 时均会停止发布。首次切换必须由运维人员停写后执行。全新 PostgreSQL 安装没有旧库时不要求导入标记。
+
 先运行最后一个 SQLite 版本，确认历史正文已外置，旧助手记忆已搬到持久助手 HOME。安全停机并停止控制面与 manager 后，备份源库、对应的数据卷和加密密钥。使用切换版本的镜像和 Compose，在启动业务服务前运行导入。只执行仍持有 SQLite 源库的服务对应的命令。
 
 ```sh
@@ -171,7 +173,7 @@ docker compose run --rm --no-deps db-init
 docker compose up -d
 ```
 
-最后一次 `db-init` 读取导入后的项目，准备 manager 恢复容器要挂载的工具结果子目录。每个导入器只写入其对应的空 PostgreSQL 库，抽样回读后在同一事务提交迁移标记，报告每张表读取、写入和跳过的行。包含原始 NUL 字符的 SQLite TEXT 会使导入在写入前失败。旧库留在原处供核验，轨迹、Blob、工具结果与加密密钥继续使用已有卷。源库仍在时，业务服务要求相应的 PostgreSQL 迁移标记才启动。
+最后一次 `db-init` 读取导入后的项目，准备 manager 恢复容器要挂载的工具结果子目录。每个导入器只写入其对应的空 PostgreSQL 库，抽样回读后在同一事务提交迁移标记，报告每张表读取、写入和跳过的行。包含原始 NUL 字符的 SQLite TEXT 会使导入在写入前失败。任务 JSON 内的普通代码文本 `\\u0000` 可以迁移，解码后的真实空字符会导致失败。任务及关联表行数不齐、Manager 操作缺少输入引用、摘要或完成结果引用时，出错的库不会提交完成标记。即使旧迁移显示已结束，也要在旧版本修复残留记录，再对未完成的库重新执行导入。不要删除账本行或手工补标记。旧库留在原处供核验，轨迹、Blob、工具结果与加密密钥继续使用已有卷。源库仍在时，业务服务要求相应的 PostgreSQL 迁移标记才启动。
 
 ### 安全停机（更新前暂停在途工作）
 
@@ -249,6 +251,9 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 | 卷名 | 内容与重要性 |
 | --- | --- |
 | `bot-data` | 控制面轨迹文件 `trajectories/`、Webhook 正文 `webhook-bodies/`（每条被接受的投递一个文件，数据库只存位置与哈希）、角色意见箱 `feedback/`（明文 gzip 压缩 `.json.gz`）、共享 `blobs/`、文件同步对象缓存 `sync-blobs/`（可按权威卷重建的暂存与读透 CAS 缓存）、Git 镜像缓存、公开看板快照、飞书加密附件 `channel-resources/` 与历史浏览器证据 |
+| `postgres-data` | 中心端两个库或节点端的 Manager 库。物理备份必须配套下列同一部署的数据库密码卷 |
+| `database-keys-postgres`、`database-keys-bot`、`database-keys-manager` | 中心端超级用户及两个业务角色密码卷，需加密备份并限制访问 |
+| `database-keys` | 独立计算节点的数据库密码卷，和该节点自身的 `postgres-data` 一起保管 |
 | `bot-keys` | AES-256-GCM 加密主密钥（**丢了主密钥将无法解密任何已存凭据**） |
 | `internal-keys` | 控制面与 manager 内部认证材料及部署 ID 种子 |
 | `manager-data` | manager 轨迹文件与项目知识物理文件（`project-notes/` 及版本历史）；manager 状态（项目电脑、运行调用账本、轨迹索引、预编译镜像等）在 PostgreSQL 数据库 `bot_manager`，位于 `postgres-data` 卷 |
@@ -262,7 +267,10 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 ### 备份与恢复要点
 
-- **停写一致备份**：备份前先停止 `bot` 和 `manager`，用 `docker compose exec postgres pg_dump -U postgres -Fc bot` 与 `… -Fc bot_manager` 导出两个数据库（或在 PostgreSQL 也停止后备份 `postgres-data` 卷），并保持 `trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与控制面 PostgreSQL 数据库一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败。
+- **停写一致备份**。先安全停机并停止 `bot`、`manager`，独立节点另停 `node-agent`。保留完整的 `bot-data`、`manager-data` 和密钥卷，确保 `trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与控制面 PostgreSQL 数据库一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败。
+- **物理备份与恢复**。再停止 `postgres`，确认数据库正常关闭。按上表分别保存中心端、各独立节点的数据卷和配套密码卷，记录 PostgreSQL 主版本及卷权限。恢复到同主版本的空环境，在首次启动 `key-init` 或 `postgres` 前还原整组卷及权限。缺少原超级用户密码时，重新生成的值无法登录旧集群，`db-init` 也就无法更新应用密码。缺卷应停止恢复，找回原凭据或使用逻辑备份。不要用新卷覆盖原件。
+- **逻辑备份与恢复**。保持数据库运行和业务停写，在受保护的目录执行 `docker compose exec -T postgres pg_dump -U postgres -Fc bot > bot.dump` 和 `docker compose exec -T postgres pg_dump -U postgres -Fc bot_manager > manager.dump`，逐个确认成功。节点仅导出 `bot_manager`，用户为 `bot_manager`。恢复到新集群时，先还原业务文件和加密主密钥，中心端启动 `postgres` 并运行一次 `db-init` 创建角色和空库。分别执行 `docker compose exec -T postgres pg_restore -U postgres -d bot --exit-on-error --single-transaction < bot.dump` 和对应的 `-d bot_manager < manager.dump`。节点由其 Compose 初始化角色与空库，用 `-U bot_manager` 恢复节点自己的备份。
+- **恢复验证**。在隔离环境核对两个库的迁移版本、保留源文件时的导入标记、任务和操作账本数量。中心端再次运行 `db-init`，确认应用角色连接、加密数据解密和轨迹抽样读取正常后再开放写入。
 - **知识卷恢复（`note_move_uncertain`）**：若项目知识文件因异常移动进入 `note_move_uncertain` 只读保护，切勿手工删除 `.write-history` 里的 pending journal、改 file ID 或直接降级镜像。标准恢复步骤：① 停止该项目的任务派发、项目电脑与访问该卷的 manager 操作；② 对当前整个笔记卷（含 `.write-history`、历史索引与 blob）做只读备份；③ 选取移动前停写状态下生成的整卷备份，在同版 manager/runner 隔离环境中验证目录、正文与历史可读；④ 在停写状态下用验证过的完整备份替换原卷（备份后的新增改动对照第 ② 步通过正常保存接口补录）；⑤ 恢复同版服务并验证读正常后再开放写入。
 - **全局存储与按天数清理（「系统设置 → 存储与清理」）**：超级管理员可查看整机/Launchpad/项目空间占比（含 `feedback/` 角色意见箱目录、`caretaking/` 仓库概览与看护目录、`sync-blobs/` 文件同步对象缓存目录与 `webhook-bodies/` Webhook 正文目录），配置轨迹文件、manager 重复正文（默认 2 天）、已完成/失败任务工作区（默认 1 天 / 7 天）、Webhook 正文、角色意见箱保留天数（`feedback_days`，默认永久保留，支持 1–3650 天，每日清理同步回收超过 1 小时的孤儿 `.json.gz`/`.tmp` 文件；`caretaking/` 同步随轨迹清理保留最新 60 次及受目标引用的快照并回收孤儿临时文件）以及 **项目知识 `.write-history` 保留策略**（默认每文件至少保留 50 个版本且保留最近 30 天，满足两者的并集并始终保留最新版本后安全清理孤立 blob）的保留参数，每日清理与「立即回收」亦会同步清理超龄的 `memory_consolidation_runs` 记录，以及 `sync_conflicts`（30 天 / 单范围 1000 条上限）、超龄暂存/缓存 `sync_blob_refs`、已过期/吊销 7 天以上的 `sync_tokens` 与 `sync-blobs/` 中无引用对象及残留 `.tmp-*` 文件（删除项目或清空助手 HOME 时亦自动级联清理对应同步记录与无引用缓存对象）；项目电脑区域同步列出各未结束任务当前持有的工作区目录数（区分在用与待清理目录），便于定位长时间循环的任务；飞书群聊与私聊记录的保留天数及手工清理在「飞书会话」页（`#/conversations`）按会话配置（仅超管），存储页做汇总展示。存储页同时为超级管理员提供「运行阻塞与慢查询」诊断卡片，展示近 24 小时的事件循环阻塞和 PostgreSQL 慢查询统计，以及按累计耗时排序的脱敏 SQL 指纹。数据库明细提供两个库的大小、控制面连接数、临时文件、死锁、最大的表和待自动回收行数。
 - **轨迹索引与存储页用量**：备份或切换 PostgreSQL 时，随数据库保留原有轨迹、Blob 与工具结果目录。升级前须在旧版本完成控制面的历史载荷外置。存储页的轨迹用量每 10 秒批量更新，异常停机可能丢失最后一次写入后的用量增量，已写入的批次重启后不会重复计入。

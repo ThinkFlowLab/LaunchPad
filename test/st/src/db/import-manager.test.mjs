@@ -55,9 +55,7 @@ test('a finished SQLite manager imports with its conversions, reports what it sk
     insert(sqlite, 'resources', ['101', 2, 'sha256:aaa']);
     insert(sqlite, 'operations',
       ['op-1', '101', 'execute', 2, '{"type":"command"}', 'completed', null, 'f1:0:10:h1', 'f1:10:5:h2', 'h1'],
-      ['op-2', '101', 'start', 2, '{}', 'running', null, 'f1:15:3:h3', null, 'h3'],
-      // Older than the ledger migration's end: its body was never moved, and nothing refers to it any more.
-      ['op-old', '101', 'execute', 1, '{"type":"command"}', 'completed', '{"ok":true}', null, null, null]);
+      ['op-2', '101', 'start', 2, '{}', 'running', null, 'f1:15:3:h3', null, 'h3']);
     insert(sqlite, 'computer_storage', ['101', 2, '2026-12-01T00:00:00.000Z', '{"total_bytes":1000}']);
     insert(sqlite, 'trajectory_files',
       ['f1', '101', null, '101/f1.jsonl', '2026-12-01T00:00:00.000Z', '2026-12-01T01:00:00.000Z', 18, 3, 'h3', '{"input":2}', null, null],
@@ -70,7 +68,7 @@ test('a finished SQLite manager imports with its conversions, reports what it sk
   assert.deepEqual(summary, [
     { table: 'projects', source_rows: 2, written: 1, skipped: [{ row: '102', reason: 'state "sleeping" is not a project state' }] },
     { table: 'resources', source_rows: 1, written: 1, skipped: [] },
-    { table: 'operations', source_rows: 3, written: 2, skipped: [{ row: 'op-old', reason: 'its input was never moved to a trajectory file' }] },
+    { table: 'operations', source_rows: 2, written: 2, skipped: [] },
     { table: 'computer_storage', source_rows: 1, written: 1, skipped: [] },
     { table: 'trajectory_files', source_rows: 2, written: 1, skipped: [{ row: 'f2', reason: 'created_at is not a time: "yesterday"' }] },
     { table: 'trajectory_usage', source_rows: 1, written: 1, skipped: [] },
@@ -109,6 +107,29 @@ test('the import refuses a manager that has not finished the last SQLite version
   const ledger = await setup(t, sqlite => { migrated(sqlite); insert(sqlite, 'operations', ['op', '101', 'execute', 1, '{}', 'completed', '{"ok":true}', null, null, null]); });
   await assert.rejects(importManager(ledger.source, ledger.db), /the ledger migration of the last SQLite version has not finished/);
   assert.equal((await ledger.db.sql`SELECT count(*) AS n FROM operations`)[0].n, 0, 'a refused import writes nothing');
+});
+
+test('a finished scan with residual operations cannot discard replay protection for the current generation', async t => {
+  const { source, db } = await setup(t, sqlite => {
+    migrated(sqlite);
+    insert(sqlite, 'settings', ['trajectory_migration', JSON.stringify({ phases: { operations: { finished_at: '2026-11-01T00:00:00Z', failed: 1 } } })]);
+    insert(sqlite, 'projects', ['101', 2, 'ready', 'ready', null, null, 1, null, 0, null, null, null, null, 1, 0, null, null, 0]);
+    insert(sqlite, 'operations', ['stop-current', '101', 'stop', 2, '{}', 'completed', '{"ok":true}', null, null, null]);
+  });
+  for (const refs of [[null, null, null], ['file:0', '', 'file:1'], ['file:0', 'hash', null]]) {
+    const sqlite = new DatabaseSync(source);
+    sqlite.prepare('UPDATE operations SET input_ref=?,input_sha256=?,result_ref=?').run(...refs);
+    sqlite.close();
+    await assert.rejects(importManager(source, db), /incomplete manager ledger: operation stop-current/);
+    assert.equal((await db.sql`SELECT key FROM settings WHERE key='sqlite_import'`).length, 0);
+    assert.equal((await db.sql`SELECT id FROM operations`).length, 0);
+  }
+  const sqlite = new DatabaseSync(source);
+  sqlite.exec("UPDATE operations SET input_ref='file:0',input_sha256='hash',result_ref='file:1',result=NULL");
+  sqlite.close();
+  await importManager(source, db);
+  assert.deepEqual([...await db.sql`SELECT id,generation,state,input_sha256,result_ref FROM operations`],
+    [{ id: 'stop-current', generation: 2, state: 'completed', input_sha256: 'hash', result_ref: 'file:1' }]);
 });
 
 test('the manager does not start over a manager.sqlite that was never imported', async t => {

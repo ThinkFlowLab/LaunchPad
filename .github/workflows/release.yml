@@ -218,6 +218,48 @@ jobs:
           remote() { ssh deploy-target "$@"; }
           dir=$(printf %q "$DEPLOY_PATH")
 
+          # First cutover is always manual. Inspect the running installation before changing its
+          # Compose definition, writing .env, pulling images or requesting a safe shutdown.
+          remote "bash -s -- $dir" <<'DATABASE_PREFLIGHT'
+          set -euo pipefail
+          refuse() {
+            echo "::error::Cannot confirm PostgreSQL cutover for $1. Follow the SQLite cutover steps in docs/features/deployment-and-operations.md before deploying." >&2
+            exit 1
+          }
+          if [ ! -e "$1" ]; then exit 0; fi
+          cd "$1"
+          if [ ! -f compose.yaml ]; then
+            # An existing installation with a missing or differently named file needs inspection.
+            [ -z "$(find . -mindepth 1 -maxdepth 1 -print -quit)" ] || refuse 'existing deployment'
+            exit 0
+          fi
+          services=$(docker compose config --services </dev/null) || refuse 'Compose'
+          for name in postgres db-init bot manager; do
+            grep -Fxq "$name" <<<"$services" || refuse "$name"
+          done
+          for name in bot manager; do
+            # Match the two startup checks. A new PostgreSQL installation has no SQLite file or import marker.
+            source_state=$(docker compose exec -T "$name" node -e '
+              const bot = process.argv[1] === "bot";
+              if (!process.env[bot ? "BOT_DATABASE_URL" : "MANAGER_DATABASE_URL"]) process.exit(1);
+              const file = bot ? process.env.BOT_DATABASE_PATH || "/data/control.sqlite"
+                : require("node:path").join(process.env.BOT_MANAGER_DATA_DIR || "/data", "manager.sqlite");
+              const stat = require("node:fs").statSync(file, { throwIfNoEntry: false });
+              console.log(stat ? "legacy" : "fresh");
+            ' "$name" </dev/null) || refuse "$name"
+            case "$source_state" in
+              fresh) continue ;;
+              legacy) ;;
+              *) refuse "$name" ;;
+            esac
+            db=bot
+            if [ "$name" = manager ]; then db=bot_manager; fi
+            marker=$(docker compose exec -T postgres psql -X -U postgres -d "$db" -v ON_ERROR_STOP=1 -Atc \
+              "SELECT 1 FROM public.settings WHERE key='sqlite_import'" </dev/null) || refuse "$name"
+            [ "$marker" = 1 ] || refuse "$name"
+          done
+          DATABASE_PREFLIGHT
+
           # The compose.yaml of the release replaces the server's; local changes belong in .env or compose.override.yaml.
           remote "mkdir -p $dir && cat > $dir/compose.yaml.next && mv $dir/compose.yaml.next $dir/compose.yaml" < docker/compose.yaml
           remote "bash -s -- $dir $(printf %q "$TAG")" <<'SCRIPT'

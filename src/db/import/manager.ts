@@ -70,8 +70,8 @@ const resources: Convert = row => ({ repository_id: row.repository_id, generatio
 const operations: Convert = row => {
   if (!actions.has(String(row.action))) return `action ${JSON.stringify(row.action)} is not a manager action`;
   if (!operationStates.has(String(row.state))) return `state ${JSON.stringify(row.state)} is not an operation state`;
-  if (!row.input_ref || !row.input_sha256) return 'its input was never moved to a trajectory file';
-  if (row.state === 'completed' && !row.result_ref) return 'completed without a result ref';
+  if (!String(row.input_ref ?? '').trim() || !String(row.input_sha256 ?? '').trim()) return 'its input was never moved to a trajectory file';
+  if (row.state === 'completed' && !String(row.result_ref ?? '').trim()) return 'completed without a result ref';
   const input = importJson(row.input);
   if (!input || input.value === null) return notJson('input');
   return { id: row.id, repository_id: row.repository_id, action: row.action, generation: Number(row.generation), input: input.value,
@@ -119,10 +119,15 @@ const tables: { table: string; key: string[]; json?: string[]; copy?: boolean; q
 
 /** The ledger migration of the last SQLite version (#436) moved every older body into a file and marked when it finished. */
 function requireLedgerMigration(source: DatabaseSync): void {
-  if (!hasSourceTable(source, 'operations') || !source.prepare('SELECT 1 FROM operations WHERE input_ref IS NULL LIMIT 1').get()) return;
+  if (!hasSourceTable(source, 'operations')) return;
+  const residual = source.prepare(`SELECT id FROM operations WHERE coalesce(trim(input_ref),'')=''
+    OR coalesce(trim(input_sha256),'')='' OR (state='completed' AND coalesce(trim(result_ref),'')='') LIMIT 1`).get();
+  if (!residual) return;
   const state = importJson((source.prepare("SELECT value FROM settings WHERE key='trajectory_migration'").get() as { value?: string } | undefined)?.value)?.value as
     { phases?: { operations?: { finished_at?: unknown } } } | null | undefined;
   if (!state?.phases?.operations?.finished_at) throw new Error('the ledger migration of the last SQLite version has not finished: let the manager of that version finish it before the import');
+  // The old cursor reached the end even if individual rows failed. Losing an id allows a destructive replay.
+  throw new Error(`incomplete manager ledger: operation ${residual.id} is missing its input reference, digest or completed result reference`);
 }
 
 export const managerImport: ImportStep = {
@@ -137,6 +142,8 @@ export const managerImport: ImportStep = {
         let rows: Record<string, unknown>[] = [];
         for (const row of source.prepare(spec.query).iterate() as Iterable<SourceRow>) {
           const out = spec.convert(row);
+          if (typeof out === 'string' && spec.table === 'operations')
+            throw new Error(`incomplete manager ledger: operation ${row.id}: ${out}`);
           if (typeof out === 'string') { skipped.push({ row: spec.key.map(column => String(row[column])).join(':'), reason: out }); continue; }
           rows.push(out);
           if (rows.length === batchSize) { yield rows; rows = []; }

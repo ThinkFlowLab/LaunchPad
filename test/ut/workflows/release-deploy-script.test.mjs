@@ -27,6 +27,15 @@ case "$*" in
   *) printf '%s\\n' "$*" >> "$fake/calls.log" ;;
 esac
 case "$*" in
+  "compose config --services") printf '%s\\n' bot manager; [ "$INSTALL" = sqlite ] || printf '%s\\n' postgres db-init ;;
+  "compose exec -T bot node -e "*|"compose exec -T manager node -e "*)
+    case "$INSTALL" in stopped) exit 1 ;; fresh) echo fresh ;; *) echo legacy ;; esac ;;
+  "compose exec -T postgres psql "*)
+    case "$*" in
+      *"-d bot_manager "*) [ "$INSTALL" = missing-manager ] || echo 1 ;;
+      *"-d bot "*) [ "$INSTALL" = missing-bot ] || echo 1 ;;
+      *) exit 1 ;;
+    esac ;;
   *"safe-shutdown.js --wait"*) exit "$(cat "$fake/drain-exit")" ;;
   "compose up "*) code=$(cat "$fake/up-exit"); [ "$code" != 0 ] || touch "$fake/recreated"; exit "$code" ;;
   "compose ps -q bot") if [ -e "$fake/recreated" ]; then echo new-bot; else echo old-bot; fi ;;
@@ -36,19 +45,43 @@ esac
 exit 0
 `;
 
-function deploy(t, { drain = 0, up = 0 } = {}) {
+function deploy(t, { drain = 0, up = 0, install = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'release-deploy-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'), server = join(root, 'server'), script = join(root, 'deploy.sh');
   mkdirSync(bin);
+  if (install) {
+    mkdirSync(server);
+    writeFileSync(join(server, 'compose.yaml'), 'old definition');
+    writeFileSync(join(server, '.env'), 'BOT_IMAGE_TAG=v1.0.0\n');
+  }
   for (const [name, body] of [['ssh', ssh], ['docker', docker]]) { writeFileSync(join(bin, name), body); chmodSync(join(bin, name), 0o755); }
   writeFileSync(join(bin, 'drain-exit'), String(drain)); writeFileSync(join(bin, 'up-exit'), String(up));
   writeFileSync(script, step.run);
   // Actions runs a step that names no shell as `bash -e {0}`, in the checkout: the step sends docker/compose.yaml first.
   const result = spawnSync('bash', ['-e', script], { encoding: 'utf8', timeout: 60_000,
-    env: { PATH: `${bin}:${process.env.PATH}`, DEPLOY_PATH: server, TAG: 'v9.9.9' } });
+    env: { INSTALL: install || '', PATH: `${bin}:${process.env.PATH}`, DEPLOY_PATH: server, TAG: 'v9.9.9' } });
   return { status: result.status, output: `${result.stdout}${result.stderr}`, server,
     calls: readFileSync(join(bin, 'calls.log'), 'utf8').trim().split('\n') };
+}
+
+for (const install of ['sqlite', 'missing-bot', 'missing-manager', 'stopped']) {
+  test(`Deploy refuses ${install} before replacing Compose or stopping either service`, t => {
+    const run = deploy(t, { install });
+    assert.notEqual(run.status, 0);
+    assert.match(run.output, /Cannot confirm PostgreSQL cutover/);
+    assert.equal(readFileSync(join(run.server, 'compose.yaml'), 'utf8'), 'old definition');
+    assert.equal(readFileSync(join(run.server, '.env'), 'utf8'), 'BOT_IMAGE_TAG=v1.0.0\n');
+    assert.ok(!run.calls.some(call => /safe-shutdown|compose (pull|up)/.test(call)));
+  });
+}
+for (const install of ['fresh', 'imported']) {
+  test(`Deploy accepts a verified ${install} PostgreSQL installation`, t => {
+    const run = deploy(t, { install });
+    assert.equal(run.status, 0, run.output);
+    assert.equal(run.calls.filter(call => call.includes('postgres psql')).length, install === 'fresh' ? 0 : 2);
+    assert.ok(run.calls.some(call => call.startsWith('compose up ')));
+  });
 }
 
 // The safe shutdown succeeds (0), fails, as on a version without the command (1), or reaches its limit (3); none of them

@@ -246,11 +246,6 @@ INSERT INTO tasks(id,repository_id,kind,status,summary,input,next_run_at,created
 INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,created_at,updated_at,claim_token) VALUES('t-run','101','develop','running','Develop',
   '{"target":{"type":"issue","number":6}}','{"ok":true}','2026-03-06T09:00:00.000Z','2026-03-06T09:30:00.000Z','claim-1');
 INSERT INTO task_metrics VALUES('t-run',5000,1772787600000,0);
--- Skipped: a project that did not import, input that is not JSON, JSON PostgreSQL refuses, an unknown priority.
-INSERT INTO tasks(id,repository_id,kind,status,summary,created_at) VALUES('t-orphan','102','review','queued','Orphan','2026-03-06T08:00:00.000Z');
-INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at) VALUES('t-text','101','review','failed','Text','not json','2026-03-06T08:00:00.000Z');
-INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at) VALUES('t-nul','101','review','failed','Nul','{"a":"\u0000"}','2026-03-06T08:00:00.000Z');
-INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,priority) VALUES('t-urgent','101','review','queued','Urgent','2026-03-06T08:00:00.000Z','P9');
 -- Creation times that do not read: the update time stands in, then the first audit entry naming the project, then the epoch.
 INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-undated','101','review','completed','Undated','','2026-03-07T08:00:00.000Z');
 INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-registered','106','review','completed','Registered','yesterday','');
@@ -266,21 +261,16 @@ INSERT INTO project_memory_migrations VALUES('memory-2','101',NULL,'skipped','20
 INSERT INTO project_memory_migrations VALUES('memory-3','101',NULL,'skipped','later');
 INSERT INTO task_queue_counter VALUES(1,9);
 INSERT INTO task_records(task_id,contract,completed) VALUES('t-review','{"goal":"Review #5","scope":[]}','["read"]');
-INSERT INTO task_records(task_id,contract) VALUES('t-orphan','{"goal":"Orphan"}');
 -- Not imported: the first start takes back what was running.
 INSERT INTO task_claims VALUES('t-run','101','claim-1','2026-03-06T09:00:00.000Z');
 INSERT INTO task_children VALUES('t-review','t-run','2026-03-06T09:00:00.000Z');
 INSERT INTO task_child_events VALUES(5,'t-review','t-run','running',NULL,'2026-03-06T09:00:00.000Z');
-INSERT INTO task_child_events VALUES(6,'t-text','t-run','failed','bad','2026-03-06T09:00:00.000Z');
 INSERT INTO task_merge_requests VALUES('t-review','abc','squash','octo',1,'waiting',0,NULL,'2026-03-06T08:00:00.000Z');
--- Epochs are unique per task: a second scope with the same one is skipped.
+-- Epochs are unique per task.
 INSERT INTO role_run_leases VALUES('scope-a','t-run',1,'run-1','claim-1','2026-03-06T09:00:00.000Z');
-INSERT INTO role_run_leases VALUES('scope-b','t-run',1,'run-2',NULL,'2026-03-06T09:00:00.000Z');
 INSERT INTO role_run_tokens VALUES('token-1','hash-1','github.com:9001','101','t-run','run-1',1,'developer','["github.read"]',1772787600000,1772791200000,NULL,NULL);
 INSERT INTO task_history VALUES(10,'t-review','created','{"status":"queued"}','2026-03-06T08:00:00.000Z',NULL,'system',NULL,'[]',1);
 INSERT INTO task_history VALUES(11,'t-review','progress','{"status":"queued","phase":"prepare"}','2026-03-06T08:00:01.000Z',NULL,'engine',NULL,'[{"id":10}]',1);
-INSERT INTO task_history VALUES(12,'t-text','created','{}','2026-03-06T08:00:00.000Z',NULL,'system',NULL,'[]',1);
-INSERT INTO task_history VALUES(13,'t-run','created','{}','yesterday',NULL,'system',NULL,'[]',1);
 -- Logs keep their rowid order, which their ids do not have.
 INSERT INTO task_logs VALUES('log-b','t-run','first','2026-03-06T09:00:00.000Z',NULL,'run-1','developer');
 INSERT INTO task_logs VALUES('log-a','t-run','second','2026-03-06T09:00:01.000Z',NULL,'run-1','developer');

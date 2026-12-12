@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Database, databaseConfigFromEnv, isRetryable } from '../../../../dist/db/database.js';
+import { MemoryView } from '../../../../dist/db/memory-view.js';
 import { Notifications } from '../../../../dist/db/notify.js';
 import { testDatabase } from '../../../fixtures/postgres.mjs';
 
@@ -38,6 +39,76 @@ test('a function using db.sql joins the transaction of its caller, and a rollbac
   await assert.rejects(db.transaction(async () => { await insert('b'); throw new Error('boom'); }), /boom/);
   assert.equal(db.inTransaction, false);
   assert.deepEqual((await db.sql`SELECT id FROM items ORDER BY id`).map(r => r.id), ['a']);
+});
+
+test('a sibling cannot commit writes or hooks into an open savepoint that later rolls back', async t => {
+  const { db } = await open(t);
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const hooks = [], pending = [];
+  await db.transaction(async () => {
+    const first = db.transaction(async sql => {
+      await sql`INSERT INTO items(id) VALUES ('first')`;
+      await db.afterCommit(() => hooks.push('first'));
+      db.beforeCommit(async rows => pending.push(...rows), 'first');
+      started.resolve();
+      await release.promise;
+      throw new Error('rollback first');
+    });
+    await started.promise;
+    try {
+      await assert.rejects(db.transaction(async sql => {
+        await sql`INSERT INTO items(id) VALUES ('sibling')`;
+        await db.afterCommit(() => hooks.push('sibling'));
+      }), /overlapping sibling savepoints/);
+    } finally {
+      release.resolve();
+      await assert.rejects(first, /rollback first/);
+    }
+    await db.transaction(() => db.transaction(async sql => {
+      await sql`INSERT INTO items(id) VALUES ('kept')`;
+      await db.afterCommit(() => hooks.push('kept'));
+      db.beforeCommit(async rows => pending.push(...rows), 'kept');
+    }));
+  });
+  assert.deepEqual((await db.sql`SELECT id FROM items`).map(row => row.id), ['kept']);
+  assert.deepEqual(hooks, ['kept']);
+  assert.deepEqual(pending, ['kept']);
+});
+
+test('a failed post-commit refresh fails closed and recovers without a second write, stop cancels retries', async t => {
+  const { db } = await open(t);
+  await db.sql`INSERT INTO items(id,n) VALUES ('node',1)`;
+  const recovered = Promise.withResolvers();
+  let fail = false, reads = 0;
+  class View extends MemoryView {
+    async read(sql) {
+      reads++;
+      if (fail) throw new Error('transient read failure');
+      const [row] = await sql`SELECT n FROM items WHERE id='node'`;
+      return () => { this.value = row.n; };
+    }
+    get() { this.ready(); return this.value; }
+    notified() { recovered.resolve(); }
+  }
+  const view = new View(db, 'items', ['nodes'], 'fixture');
+  await view.refreshAll();
+  assert.equal(view.get(), 1);
+  fail = true;
+  await db.transaction(async sql => {
+    await sql`UPDATE items SET n=2`;
+    await view.changed('nodes', ['node']);
+  });
+  assert.throws(() => view.get(), /stale/);
+  fail = false;
+  const timeout = setTimeout(() => recovered.reject(new Error('view did not refresh')), 5000);
+  try { await recovered.promise; } finally { clearTimeout(timeout); }
+  assert.equal(view.get(), 2);
+  fail = true;
+  await assert.rejects(view.refreshAll(), /transient/);
+  const before = reads;
+  await view.stop();
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(reads, before);
 });
 
 test('a nested transaction is a savepoint: its failure undoes only its own writes and drops only its own hooks', async t => {

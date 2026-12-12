@@ -29,6 +29,21 @@ async function setup(t,handler){
  return {path,key,get s(){return s;},records:()=>new TaskRecords(s),async reopen(){s.close();s=await openStore(path,key);return s;}};
 }
 
+for(const ids of [['a','b'],['a','b','independent']]){
+ test(`concurrent wait declarations reject exactly one edge of a ${ids.length}-task cycle`,async t=>{
+  const {s}=await setup(t,()=>{throw new Error('unexpected model call');});
+  const results=await Promise.all(ids.map((id,index)=>waitForCoordinatedTasks(s,{id,repository_id:'r'},{
+   task_ids:[ids[(index+1)%ids.length]],condition:'delivered',reason:'wait for delivery',
+  })));
+  assert.equal(results.filter(result=>result.waiting===true).length,ids.length-1);
+  assert.deepEqual(results.filter(result=>result.error),[{error:'coordination_dependency_cycle'}]);
+  for(const [index,id] of ids.entries()){
+   const {waiting_dependencies}=await coordinationContext(s,id);
+   assert.deepEqual(waiting_dependencies.map(d=>d.task_id),results[index].error?[]:[ids[(index+1)%ids.length]]);
+  }
+ });
+}
+
 test('Manager exposes list_project_tasks, read_project_task, and wait_for_tasks without retired advisory coordination tools',async t=>{
  let turn=0;
  const f=await setup(t,body=>{

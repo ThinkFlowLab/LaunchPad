@@ -45,6 +45,14 @@ export function importControl(sourcePath: string, db: Database, options: { steps
     steps,
     migrations: options.migrations ?? loadMigrations(migrationsDir('control')),
     sample: options.sample,
-    finish: options.steps ? undefined : recordImport,
+    finish: options.steps ? undefined : async (sql, report) => {
+      // Diagnostic subsets may report rejected rows, but a cutover must not certify an incomplete task graph.
+      const incomplete = report.tables.find(t => t.step === 'tasks' && t.written !== t.source_rows);
+      if (incomplete) {
+        const first = incomplete.skipped[0];
+        throw new Error(`incomplete task import: ${incomplete.table} row ${first?.row} (${first?.reason})`);
+      }
+      await recordImport(sql, report);
+    },
   });
 }

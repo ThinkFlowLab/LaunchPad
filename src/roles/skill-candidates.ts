@@ -19,8 +19,8 @@ import {
 
 // Experimental skill candidates (RSI evolution step 3, docs/design/evaluation-and-rsi.md): a
 // proposal to add one new version on top of an existing skill library entry. This knife ships the
-// entity, the three-level scope enforcement and the fail-closed API; evaluation hooks and the
-// promotion gate are later knives and have no trigger path here.
+// entity, the three-level scope enforcement and the fail-closed API. Pairing is separately gated
+// in skill-candidate-evals.ts. Promotion has no trigger path here.
 //
 // Red lines pinned by tests (test/ut/src/roles/skill-candidates.test.mjs,
 // test/st/src/roles/skill-candidates-api.test.mjs):

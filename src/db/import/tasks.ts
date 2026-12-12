@@ -4,8 +4,8 @@ import type { ImportStep, ImportedTable } from './control.js';
 import { hasSourceTable, importBool, importJson, importOptionalTime, importTime, notJson, notTime, requirePayloadMigration } from './convert.js';
 
 // The task engine's tables (design/postgresql W2 §6). The timeline, logs, ledgers and task inputs are large, so every
-// table is read batch by batch while the import writes it. A task that does not convert is skipped with every row that
-// references it: the tasks are converted once up front to learn which ones the import writes.
+// table is read batch by batch. Diagnostic imports report conversion failures and dependent rows, while a full import
+// rolls back on any missing task-domain row before it can mark the conversion complete.
 //
 // What moves as it is: queue tickets, the ids of the timeline and of child events (cursors such as
 // `task_child_waits.after_event_id` and `tasks.review_update_cursor` point at them), the order of runs and logs (their
@@ -33,8 +33,12 @@ const payloadPhases: [phase: string, table: string][] = [['task_runs', 'task_run
   ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
   ['tasks_input_values', 'tasks'], ['task_execution_configs', 'task_execution_configs'], ['task_history_large_bodies', 'task_history']];
 
-/** JSON text that holds \u0000, which PostgreSQL JSON refuses. */
-const jsonNul = (value: unknown) => typeof value === 'string' && value.includes('\\u0000');
+// Inspect decoded keys and values: a literal backslash followed by "u0000" is valid code, not a NUL.
+function jsonNul(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('\0');
+  return value !== null && typeof value === 'object' &&
+    Object.entries(value).some(([key, inner]) => key.includes('\0') || jsonNul(inner));
+}
 /** The first text value PostgreSQL would refuse (it holds a NUL character). */
 const withNul = (row: Record<string, unknown>) => Object.keys(row).find(column => typeof row[column] === 'string' && (row[column] as string).includes('\0'));
 
@@ -73,11 +77,16 @@ export const tasksImport: ImportStep = {
       }
       return out;
     };
-    const jsonColumns = (row: SourceRow, columns: string[]) => each(row, columns, (row, column) => {
-      if (jsonNul(row[column])) return `${column} holds \\u0000, which PostgreSQL JSON refuses`;
-      const converted = importJson(row[column]);
-      return converted ? converted.value : notJson(column);
-    });
+    const jsonColumns = (row: SourceRow, columns: string[]) => {
+      const out: Record<string, unknown> = {};
+      for (const column of columns) {
+        const converted = importJson(row[column]);
+        if (!converted) return notJson(column);
+        if (jsonNul(converted.value)) return `${column} holds \\u0000, which PostgreSQL JSON refuses`;
+        out[column] = converted.value;
+      }
+      return out;
+    };
 
     // A task whose creation time does not read takes its update time, then the first audit entry that names its project
     // (the nearest record of its registration: no table keeps that time), then the epoch. Every task arrives (W2 §6).

@@ -81,6 +81,7 @@ type Hook = (() => unknown) & { gather?: { key: object; batch: unknown } };
 /** An item `beforeCommit` queued for `write`, which receives every item queued with it at once. */
 interface Pending { write: (items: unknown[]) => Promise<unknown>; item: unknown }
 interface TransactionState {
+  saving?: boolean;
   sql: TransactionSql;
   /** Hooks of the transaction and of each open savepoint, innermost last. */
   hooks: Hook[][];
@@ -227,11 +228,14 @@ export class Database {
   }
 
   private async savepoint<T>(outer: TransactionState, fn: (sql: TransactionSql) => Promise<T>): Promise<T> {
+    // PostgreSQL rolls back all younger savepoints too. Reject a sibling before it can promise a false success.
+    if (outer.saving) throw new Error('overlapping sibling savepoints: await the previous nested transaction first');
+    outer.saving = true;
     const hooks: Hook[] = [], pending: Pending[] = [];
     outer.hooks.push(hooks);
     outer.pending.push(pending);
     try {
-      const result = await outer.sql.savepoint(sp => this.context.run({ ...outer, sql: sp }, () => fn(sp)));
+      const result = await outer.sql.savepoint(sp => this.context.run({ ...outer, sql: sp, saving: false }, () => fn(sp)));
       outer.hooks.pop(); outer.pending.pop();
       outer.hooks.at(-1)!.push(...hooks);
       outer.pending.at(-1)!.push(...pending);
@@ -240,7 +244,7 @@ export class Database {
       // The savepoint rolled back, and with it whatever its hooks were meant to follow and what it queued.
       outer.hooks.pop(); outer.pending.pop();
       throw error;
-    }
+    } finally { outer.saving = false; }
   }
 
   /** Writes what `beforeCommit` queued, one call per `write`; a write that queues more is followed by another round. */

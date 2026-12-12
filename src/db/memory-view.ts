@@ -22,6 +22,10 @@ export abstract class MemoryView<Part extends string> {
   private running: Promise<void> | undefined;
   private unlisten: (() => Promise<void>) | undefined;
   private loaded = false;
+  private stale = false;
+  private stopped = false;
+  private retry?: NodeJS.Timeout;
+  private delay = 100;
 
   constructor(protected readonly db: Database, private readonly channel: string, private readonly parts: readonly Part[], private readonly name: string) {}
 
@@ -34,13 +38,18 @@ export abstract class MemoryView<Part extends string> {
 
   /** Loads the view and follows the writes of every process; resolves once loaded. */
   async follow(notifications: Notifications): Promise<void> {
+    this.stopped = false;
     this.unlisten ??= await notifications.listen(this.channel, payload => {
       const named = this.parse(payload);
       void (named ? this.refresh(named[0], [named[1]]) : this.refreshAll()).then(() => this.notified(), this.report);
     }, () => void this.refreshAll().then(() => this.notified(), this.report));
-    await this.refreshAll();
+    try { await this.refreshAll(); }
+    catch (error) { await this.stop(); throw error; }
   }
   async stop(): Promise<void> {
+    this.stopped = true;
+    clearTimeout(this.retry);
+    this.retry = undefined;
     const unlisten = this.unlisten; this.unlisten = undefined;
     await unlisten?.();
   }
@@ -61,8 +70,21 @@ export abstract class MemoryView<Part extends string> {
   refresh(part: Part, keys: readonly string[]): Promise<void> { this.want(part, new Set(keys)); return this.drain(); }
   refreshAll(): Promise<void> { for (const part of this.parts) this.want(part, 'all'); return this.drain(); }
 
-  /** Throws when read before the first load: a reader that runs before the store started is a bug. */
-  protected ready(): void { if (!this.loaded) throw new Error(`the ${this.name} view was read before it was loaded`); }
+  /** Routing and grant decisions require a complete, current view. */
+  protected ready(): void {
+    if (this.stale) throw new Error(`the ${this.name} view is stale after a failed refresh`);
+    if (!this.loaded) throw new Error(`the ${this.name} view was read before it was loaded`);
+  }
+
+  private scheduleRetry(): void {
+    if (this.retry || this.stopped) return;
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      void this.drain().catch(this.report);
+    }, this.delay);
+    this.retry.unref();
+    this.delay = Math.min(this.delay * 2, 30_000);
+  }
 
   private want(part: Part, wanted: Wanted): void {
     const current = this.pending.get(part);
@@ -90,12 +112,20 @@ export abstract class MemoryView<Part extends string> {
               return out;
             }, { isolation: 'repeatable read', readOnly: true }));
           } catch (error) {
-            // The next request reads them again.
+            // Lost notifications must not leave permissions or routing stale until the next write.
+            this.stale = true;
+            this.scheduleRetry();
             for (const [part, wanted] of round) this.want(part, wanted);
             throw error;
           }
           for (const apply of applies) apply();
+          const recovered = this.stale;
+          this.stale = false;
+          clearTimeout(this.retry);
+          this.retry = undefined;
+          this.delay = 100;
           if (round.length === this.parts.length && round.every(([, wanted]) => wanted === 'all')) this.loaded = true;
+          if (recovered && this.loaded && !this.stopped) this.notified();
         }
       } finally { if (this.running === run) this.running = undefined; }
     })();

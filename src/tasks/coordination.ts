@@ -34,16 +34,20 @@ export async function coordinationDependencies(s:Store,id:string){
 
 export async function waitForCoordinatedTasks(s:Store,task:Row,a:any){
  if(!a||!Array.isArray(a.task_ids)||!a.task_ids.length||a.task_ids.length>20||!['delivered','merged'].includes(a.condition)||!text(a.reason))return {error:'invalid_coordination_dependency'};
- for(const id of a.task_ids)if(typeof id!=='string'||id===task.id||!(await s.pg.sql`SELECT id FROM tasks WHERE id=${id} AND repository_id=${task.repository_id}`).length)return {error:'coordination_task_out_of_scope'};
- const seen=new Set<string>(),walk=async(id:string):Promise<boolean>=>{if(id===task.id)return true;if(seen.has(id))return false;seen.add(id);
-  for(const d of (await inputOf(s,id)).coordination_wait_for??[])if(await walk(d.task_id))return true;return false;};
- for(const id of a.task_ids)if(await walk(id))return {error:'coordination_dependency_cycle'};
- await s.pg.transaction(async()=>{
-  const input=taskInput(s,(await readTask(s,task.id,true))!.input);
+ return s.pg.transaction(async sql=>{
+  // Serialize the graph, not just the source row. Under READ COMMITTED each walk sees the previous writer.
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'coordination:'+task.repository_id},0))`;
+  const current=await readTask(s,task.id,true);
+  if(!current||current.repository_id!==task.repository_id)return {error:'coordination_task_out_of_scope'};
+  for(const id of a.task_ids)if(typeof id!=='string'||id===task.id||!(await s.pg.sql`SELECT id FROM tasks WHERE id=${id} AND repository_id=${task.repository_id}`).length)return {error:'coordination_task_out_of_scope'};
+  const seen=new Set<string>(),walk=async(id:string):Promise<boolean>=>{if(id===task.id)return true;if(seen.has(id))return false;seen.add(id);
+   for(const d of (await inputOf(s,id)).coordination_wait_for??[])if(await walk(d.task_id))return true;return false;};
+  for(const id of a.task_ids)if(await walk(id))return {error:'coordination_dependency_cycle'};
+  const input=taskInput(s,current.input);
   await updateTask(s,task.id,{input:await storedInput(s,{...input,coordination_wait_for:[...new Set(a.task_ids)].map(task_id=>({task_id,condition:a.condition}))},String(task.repository_id))});
   await traceEvent(s,task.id,'coordination_dependency',{task_ids:a.task_ids,condition:a.condition,reason:a.reason},task.trace_run_id,'role:manager');
+  return {waiting:(await coordinationDependencies(s,task.id)).some((d:any)=>!d.ready)};
  });
- return {waiting:(await coordinationDependencies(s,task.id)).some((d:any)=>!d.ready)};
 }
 
 /** Read-only view of declared task dependencies. */
@@ -110,25 +114,25 @@ export async function readProjectTask(s:Store,repositoryId:string,a:any){
 
 /** Wakes tasks waiting on declared `wait_for_tasks` dependencies once ready or blocked, and unblocks any pre-#1218 advisory waits. */
 export async function resumeCoordinatedTasks(s:Store,active:(id:string)=>boolean){
- // The input is written back from this read: the update applies only while the task still waits as it was read.
- const resume=(t:Row,input:Record<string,any>|null,reason:string)=>s.pg.transaction(async()=>{
-  const resumed=await updateTask(s,t.id,{...(input?{input:await storedInput(s,input,String(t.repository_id))}:{}),status:'queued',phase:'model',error_code:null,next_run_at:0,
-   attempt:expr(sql=>sql`attempt+1`),updated_at:new Date().toISOString()},sql=>sql`status='waiting_coordination' AND error_code IS DISTINCT FROM 'task_children_pending'`);
-  if(resumed)await traceEvent(s,t.id,'coordination_resumed',{reason},null,'framework');
- });
- for(const t of oldRows(await s.pg.sql`SELECT * FROM tasks WHERE status='waiting_coordination'`) as Row[]){
-  if(active(t.id)||t.error_code==='task_children_pending')continue;
-  const dependencies=await coordinationDependencies(s,t.id);
-  if(dependencies.length){
-   if(dependencies.some((d:any)=>!d.ready)&&!dependencies.some((d:any)=>d.blocked))continue;
-   const input=taskInput(s, t.input);
-   await resume(t,{...input,coordination_wait_for:[],coordination_dependency_result:dependencies},'Declared task dependencies resolved; resuming task under Manager');
-   continue;
-  }
-  // Pre-#1218 task left waiting on retired Task Coordinator advice: wake cleanly so upgrades never strand active work.
-  const input=taskInput(s, t.input);
-  const changed='coordination_update' in input;if(changed)delete input.coordination_update;
-  await resume(t,changed?input:null,'Task Coordinator retired; resuming task under Manager');
+ for(const {id,repository_id} of await s.pg.sql`SELECT id,repository_id FROM tasks WHERE status='waiting_coordination'`){
+  if(active(id))continue;
+  await s.pg.transaction(async sql=>{
+   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'coordination:'+repository_id},0))`;
+   const t=await readTask(s,id,true);
+   if(!t||t.status!=='waiting_coordination'||t.error_code==='task_children_pending'||active(id))return;
+   const dependencies=await coordinationDependencies(s,id);
+   if(dependencies.some(d=>!d.ready)&&!dependencies.some(d=>d.blocked))return;
+   const input=taskInput(s,t.input);
+   const changed=dependencies.length>0||'coordination_update' in input;
+   if(dependencies.length){
+    input.coordination_wait_for=[];
+    input.coordination_dependency_result=dependencies;
+   }else delete input.coordination_update;
+   const resumed=await updateTask(s,id,{...(changed?{input:await storedInput(s,input,String(repository_id))}:{}),status:'queued',phase:'model',error_code:null,next_run_at:0,
+    attempt:expr(sql=>sql`attempt+1`),updated_at:new Date().toISOString()});
+   const reason=dependencies.length?'Declared task dependencies resolved; resuming task under Manager':'Task Coordinator retired; resuming task under Manager';
+   if(resumed)await traceEvent(s,id,'coordination_resumed',{reason},null,'framework');
+  });
  }
 }
 

@@ -193,9 +193,57 @@ test('the audit and the project memory ledger stream through COPY with their tim
     { memory_id: 'memory-2', repository_id: '101', note_path: null, status: 'skipped', migrated_at: new Date('2026-03-01T08:00:01.000Z') }]);
 });
 
-test('the task tables import with their tickets, ids and order; a task that does not convert goes with its rows, one without a creation time does not', async t => {
+test('literal code survives task and child JSON, real NULs and invalid child rows prevent cutover', async t => {
   const { source, db } = await setup(t);
+  const literal = '\\u0000';
+  const input = { nested: [{ [literal]: literal }] };
+  const update = (table, column, where, value) => {
+    const sqlite = new DatabaseSync(source);
+    try { sqlite.prepare(`UPDATE ${table} SET ${column}=? WHERE ${where}`).run(JSON.stringify(value)); }
+    finally { sqlite.close(); }
+  };
+  const refuse = async pattern => {
+    await assert.rejects(importControl(source, db), pattern);
+    for (const table of ['tasks', 'task_records', 'task_history', 'settings'])
+      assert.equal((await db.sql`SELECT count(*) AS n FROM ${db.sql(table)}`)[0].n, 0, table);
+  };
+  for (const invalid of [{ nested: ['\0'] }, { nested: [{ ['a\0b']: 1 }] }]) {
+    update('tasks', 'input', "id='t-review'", invalid);
+    await refuse(/incomplete task import: tasks row t-review .*input holds/);
+  }
+  update('tasks', 'input', "id='t-review'", input);
+  update('task_records', 'contract', "task_id='t-review'", { goal: '\0' });
+  await refuse(/incomplete task import: task_records row t-review/);
+  update('task_records', 'contract', "task_id='t-review'", { goal: literal });
+  update('task_history', 'caused_by', 'id=10', [literal]);
   const report = await importControl(source, db);
+  for (const table of report.tables.filter(t => t.step === 'tasks')) assert.equal(table.written, table.source_rows, table.table);
+  const [row] = await db.sql`SELECT input, contract, caused_by FROM tasks t JOIN task_records r ON r.task_id=t.id
+    JOIN task_history h ON h.task_id=t.id WHERE t.id='t-review' AND h.id=10`;
+  assert.deepEqual(row.input, input);
+  assert.deepEqual(row.contract, { goal: literal });
+  assert.deepEqual(row.caused_by, [literal]);
+  assert.equal((await db.sql`SELECT key FROM settings WHERE key='sqlite_import'`).length, 1);
+});
+
+test('diagnostic steps still report rejected tasks and child rows without marking cutover complete', async t => {
+  const { source, db } = await setup(t);
+  const sqlite = new DatabaseSync(source);
+  sqlite.exec(String.raw`
+INSERT INTO tasks(id,repository_id,kind,status,summary,created_at) VALUES('t-orphan','102','review','queued','Orphan','2026-03-06T08:00:00.000Z');
+INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at) VALUES('t-text','101','review','failed','Text','not json','2026-03-06T08:00:00.000Z');
+INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at) VALUES('t-nul','101','review','failed','Nul','{"a":"\u0000"}','2026-03-06T08:00:00.000Z');
+INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,priority) VALUES('t-urgent','101','review','queued','Urgent','2026-03-06T08:00:00.000Z','P9');
+INSERT INTO task_records(task_id,contract) VALUES('t-orphan','{"goal":"Orphan"}');
+INSERT INTO task_child_events VALUES(6,'t-text','t-run','failed','bad','2026-03-06T09:00:00.000Z');
+INSERT INTO role_run_leases VALUES('scope-b','t-run',1,'run-2',NULL,'2026-03-06T09:00:00.000Z');
+INSERT INTO task_history VALUES(12,'t-text','created','{}','2026-03-06T08:00:00.000Z',NULL,'system',NULL,'[]',1);
+INSERT INTO task_history VALUES(13,'t-run','created','{}','yesterday',NULL,'system',NULL,'[]',1);
+`);
+  sqlite.close();
+  await assert.rejects(importControl(source, db), /incomplete task import: tasks row t-orphan/);
+  const report = await importControl(source, db, { steps: controlImportSteps });
+  assert.equal((await db.sql`SELECT key FROM settings WHERE key='sqlite_import'`).length, 0);
   const gone = task => `task "${task}" was not imported`;
   assert.deepEqual(report.tables.filter(table => table.step === 'tasks'), [
     { step: 'tasks', table: 'tasks', source_rows: 9, written: 5, sampled: 5, skipped: [{ row: 't-orphan', reason: 'repository "102" was not imported' },
@@ -408,7 +456,16 @@ test('streams skill versions , bundles and candidate proposals with their origin
     created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT);
   CREATE TABLE skill_candidate_events(id TEXT PRIMARY KEY, candidate_id TEXT, event TEXT, from_status TEXT, to_status TEXT,
     detail TEXT, actor TEXT, created_at TEXT);
-  INSERT INTO settings(key,value) VALUES('eval.skill_candidates_ui','1');`);
+  INSERT INTO settings(key,value) VALUES('eval.skill_candidates_ui','1'),('eval.skill_variants_pairing','1');
+  CREATE TABLE skill_candidate_evals AS SELECT 'pair' id, 'draft' candidate_id, '101' repository_id, 'console:101:check' skill_id,
+    'set-1' set_id, 'model-in-sqlite' model_id, 'sample' model_name, 'completed' status, 1 baseline_version,
+    1 tasks_total, 0 tasks_skipped, 1 baseline_scored, 0 baseline_failed, 1 baseline_passed, 1 candidate_scored,
+    0 candidate_failed, 1 candidate_passed, '2026-12-01T08:00:00.000Z' created_at;
+  CREATE TABLE skill_candidate_eval_results AS SELECT 'result' id, 'pair' eval_id, 'task' task_id, 'test' split,
+    'candidate' arm, 'scored' status, 1 passed, 0.8 score, '2026-12-01T08:00:00.000Z' started_at;
+  CREATE TABLE skill_candidate_eval_usage AS SELECT 'usage' id, 'pair' eval_id, 'task' task_id, 'candidate' arm,
+    'model-in-sqlite' model_id, 'sample' model_name, 'req' request_id, 'received' state, 3 input_tokens,
+    '2026-12-01T08:00:00.000Z' requested_at;`);
   const candidate = sqlite.prepare('INSERT INTO skill_candidates VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
   candidate.run('draft', '101', 'console:101:check', 'check', 'console:101:check@1', 1, 'Check', '', files, 2, 22,
     'draft-hash', 'draft', null, created, 'admin', created, 'admin');
@@ -427,6 +484,10 @@ test('streams skill versions , bundles and candidate proposals with their origin
   assert.deepEqual(report.tables.filter(row => row.step === 'skill-candidates').map(row => [row.written, row.skipped.map(skip => skip.row)]),
     [[1, ['foreign']], [1, ['foreign-event']]]);
   assert.equal((await db.sql`SELECT value FROM settings WHERE key='eval.skill_candidates_ui'`)[0].value, true);
+  assert.equal((await db.sql`SELECT value FROM settings WHERE key='eval.skill_variants_pairing'`)[0].value, true);
+  assert.deepEqual([...await db.sql`SELECT e.candidate_id, r.score, u.input_tokens FROM skill_candidate_evals e
+    JOIN skill_candidate_eval_results r ON r.eval_id=e.id JOIN skill_candidate_eval_usage u ON u.eval_id=e.id`],
+    [{ candidate_id: 'draft', score: 0.8, input_tokens: 3 }]);
   assert.deepEqual([...await db.sql`SELECT id, candidate_id, from_status, to_status FROM skill_candidate_events`],
     [{ id: 'event', candidate_id: 'draft', from_status: null, to_status: 'draft' }]);
   for (const table of ['skill_versions', 'skill_bundle_revisions', 'skill_candidates']) {
