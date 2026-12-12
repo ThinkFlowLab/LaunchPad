@@ -57,6 +57,17 @@ export const EVAL_SKILL_VARIANTS_PAIRING_KEY = 'eval.skill_variants_pairing';
 export function evalSkillVariantsPairingEnabled(store: Store): boolean {
   return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_VARIANTS_PAIRING_KEY)?.value === '1';
 }
+// The promotion gate (RSI step 4) ships dark the same way: one super-admin switch in the settings
+// table, the key being absent reads as off. While off every promotion, rejection and rollback
+// endpoint fails closed (409 skill_promotion_disabled) and an evaluating candidate stays frozen
+// exactly as before — evaluating candidates only resolve through this stage, so the switch keeps
+// the whole pipeline parked without changing any pre-existing behavior. Like the other two
+// switches it surfaces only through the super-admin /api/auth/me payload; the /api/settings view
+// keeps its exact shape.
+export const EVAL_SKILL_PROMOTION_KEY = 'eval.skill_promotion';
+export function evalSkillPromotionEnabled(store: Store): boolean {
+  return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_PROMOTION_KEY)?.value === '1';
+}
 // The default computer resources live in the manager, which applies them; computer_defaults is null while it cannot be read.
 // assistant_computers (#457): the manager keeps the container settings, the control plane the HOME settings; null when the
 // deployment has no assistant computers.
@@ -78,13 +89,14 @@ export async function settingsApi(store: Store, user: Actor, method: string, pat
     assistant_computers: await assistants?.settingsView().catch(() => null) ?? null }, version: runningVersion(imageTag) });
   if (method === 'GET') return view();
   if (method !== 'PATCH') return undefined;
-  fields(input, ['task_concurrency', 'project_tools_quota_gb', 'eval_task_bank_ui', 'eval_skill_candidates_ui', 'eval_skill_variants_pairing', 'computer_defaults', 'assistant_computers']);
-  if (input.task_concurrency === undefined && input.project_tools_quota_gb === undefined && input.eval_task_bank_ui === undefined && input.eval_skill_candidates_ui === undefined && input.eval_skill_variants_pairing === undefined && input.computer_defaults === undefined && input.assistant_computers === undefined) fail(400, 'invalid_settings');
+  fields(input, ['task_concurrency', 'project_tools_quota_gb', 'eval_task_bank_ui', 'eval_skill_candidates_ui', 'eval_skill_variants_pairing', 'eval_skill_promotion', 'computer_defaults', 'assistant_computers']);
+  if (input.task_concurrency === undefined && input.project_tools_quota_gb === undefined && input.eval_task_bank_ui === undefined && input.eval_skill_candidates_ui === undefined && input.eval_skill_variants_pairing === undefined && input.eval_skill_promotion === undefined && input.computer_defaults === undefined && input.assistant_computers === undefined) fail(400, 'invalid_settings');
   const value = input.task_concurrency === undefined ? undefined : concurrencyValue(input.task_concurrency);
   const toolsQuota = input.project_tools_quota_gb === undefined ? undefined : validateProjectToolsQuotaGb(input.project_tools_quota_gb);
   if (input.eval_task_bank_ui !== undefined && typeof input.eval_task_bank_ui !== 'boolean') fail(400, 'invalid_settings');
   if (input.eval_skill_candidates_ui !== undefined && typeof input.eval_skill_candidates_ui !== 'boolean') fail(400, 'invalid_settings');
   if (input.eval_skill_variants_pairing !== undefined && typeof input.eval_skill_variants_pairing !== 'boolean') fail(400, 'invalid_settings');
+  if (input.eval_skill_promotion !== undefined && typeof input.eval_skill_promotion !== 'boolean') fail(400, 'invalid_settings');
   const defaults = input.computer_defaults as Json | undefined;
   if (defaults !== undefined && (!defaults || typeof defaults !== 'object' || Array.isArray(defaults))) fail(400, 'invalid_defaults');
   if (defaults !== undefined && !manager) fail(503, 'manager_not_configured');
@@ -112,6 +124,10 @@ export async function settingsApi(store: Store, user: Actor, method: string, pat
     if (input.eval_skill_variants_pairing !== undefined) {
       store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_SKILL_VARIANTS_PAIRING_KEY, input.eval_skill_variants_pairing ? '1' : '0');
       store.audit(user.id, 'settings.updated', EVAL_SKILL_VARIANTS_PAIRING_KEY);
+    }
+    if (input.eval_skill_promotion !== undefined) {
+      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_SKILL_PROMOTION_KEY, input.eval_skill_promotion ? '1' : '0');
+      store.audit(user.id, 'settings.updated', EVAL_SKILL_PROMOTION_KEY);
     }
     if (computer) store.audit(user.id, 'settings.updated', 'computer.defaults');
   });
