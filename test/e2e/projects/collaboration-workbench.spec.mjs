@@ -229,7 +229,10 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await expect(replyForm).toBeVisible();
     await replyForm.locator('textarea').fill('采用方案 A 并加审计日志');
     await replyForm.getByRole('button', { name: '回复并继续执行', exact: true }).click();
-    await expect.poll(() => copyGet(h.store, "SELECT status FROM tasks WHERE id='t-wb-help'").status).toBe('queued');
+    await expect.poll(async () => {
+      const [task] = await h.store.pg.sql`SELECT status FROM tasks WHERE id='t-wb-help'`;
+      return task.status;
+    }).toBe('queued');
     await expect(decSec.locator('[data-task-id="t-wb-help"]')).toHaveCount(0);
 
     // 4. Tab switching (角色视图, Issue 与 PR, 交付指标, AI 评估与路线图) & legacy overview/summary compatibility
