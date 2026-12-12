@@ -40,11 +40,12 @@ export type SkillCandidateScope = typeof SKILL_CANDIDATE_SCOPES[number];
 export const SKILL_CANDIDATE_STATUSES = ['draft', 'evaluating', 'promoted', 'rejected'] as const;
 export type SkillCandidateStatus = typeof SKILL_CANDIDATE_STATUSES[number];
 
-// Status transitions this pipeline can produce: `created` (draft), `withdrawn` (draft -> rejected)
-// and `eval_started` (draft -> evaluating, the paired-variant evaluation). `promoted` and
-// every transition out of `evaluating` stay reserved for the promotion gate: no API path,
-// no setting and no request field can produce them today.
-const TERMINAL_TRANSITIONS = new Set<string>(['draft:rejected', 'draft:evaluating']);
+// Status transitions this pipeline can produce: `created` (draft), `withdrawn` (draft -> rejected),
+// `eval_started` (draft -> evaluating, the paired-variant evaluation) and, since the promotion
+// stage, `promoted` / `rejected` out of `evaluating` — the two resolutions the promotion gate
+// drives (src/roles/skill-promotion.ts). Everything else stays forbidden: no API path, no setting
+// and no request field can produce it.
+const TERMINAL_TRANSITIONS = new Set<string>(['draft:rejected', 'draft:evaluating', 'evaluating:promoted', 'evaluating:rejected']);
 
 export const SKILL_CANDIDATE_REASON_MAX = 1000;
 
@@ -312,6 +313,23 @@ export function recordSkillCandidateEvent(
   actor: string,
 ): void {
   recordEvent(store, candidateId, event, null, toStatus, detail, actor);
+}
+
+/**
+ * Records one real transition event (from_status set, so the state-machine rule applies): the
+ * promotion gate writes `promoted` / `rejected` out of `evaluating` this way. The caller owns the
+ * status UPDATE — this only appends the guarded event row.
+ */
+export function recordSkillCandidateTransition(
+  store: Store,
+  candidateId: string,
+  event: string,
+  fromStatus: SkillCandidateStatus,
+  toStatus: SkillCandidateStatus,
+  detail: Json,
+  actor: string,
+): void {
+  recordEvent(store, candidateId, event, fromStatus, toStatus, detail, actor);
 }
 
 /**

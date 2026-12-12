@@ -527,6 +527,8 @@ function upsertSkillVersion(
     validated: ReturnType<typeof validateSkillFiles>;
     actor: string;
     expectedVersion?: number;
+    /** Candidate the promotion gate is currently resolving: its own `evaluating` status lifts the freeze for exactly this write. */
+    freezeExemptCandidateId?: string;
   },
 ): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
   const { id, scope_kind, repository_id, slug, origin, source_path, source_meta, validated, actor, expectedVersion } = params;
@@ -564,8 +566,14 @@ function upsertSkillVersion(
     // `evaluating`, its baseline `latest_version` is pinned so a pairing run keeps comparing the
     // variant against the exact version it snapshotted. No candidate can be evaluating unless the
     // pairing switch was explicitly turned on, so with the feature off this scan reads an empty
-    // indexed range and every write path behaves exactly as before.
-    const frozenBy = store.get("SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating' ORDER BY created_at, id LIMIT 1", id);
+    // indexed range and every write path behaves exactly as before. The one exemption is the
+    // candidate the promotion gate is resolving right now: an approved promotion is itself the
+    // freeze lift, and every other still-evaluating candidate keeps the version pinned.
+    const exempt = params.freezeExemptCandidateId;
+    const frozenBy = store.get(
+      `SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating'${exempt ? ' AND id<>?' : ''} ORDER BY created_at, id LIMIT 1`,
+      ...(exempt ? [id, exempt] as const : [id] as const),
+    );
     if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
 
     const nextVersion = latestNum + 1;
@@ -921,6 +929,44 @@ export function updateConsoleSkill(
     store.audit(actor, 'skill.updated', `${skillId}@${result.version.version}`, repositoryId);
   }
   return result;
+}
+
+/**
+ * Promotes a validated candidate proposal as the skill's next immutable version: the write half of
+ * the promotion gate (src/roles/skill-promotion.ts), which owns the decision — this function only
+ * materializes it. The proposal files must already be validated in the library's skill-relative
+ * shape; `expectedVersion` pins the write to the candidate's snapshotted baseline so a skill that
+ * moved after the pairing started cannot be bumped on stale evidence, and `freezeExemptCandidateId`
+ * lifts the baseline freeze for exactly the candidate being resolved (every other still-evaluating
+ * candidate keeps refusing the bump).
+ */
+export function promoteSkillCandidateVersion(
+  store: Store,
+  repositoryId: string,
+  skillId: string,
+  params: {
+    validated: ReturnType<typeof validateSkillFiles>;
+    expectedVersion: number;
+    sourceMeta: Record<string, unknown>;
+    freezeExemptCandidateId: string;
+    actor: string;
+  },
+): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
+  const row = visibleSkillRow(store, repositoryId, skillId);
+  if (!row) fail(404, 'skill_not_found');
+  return upsertSkillVersion(store, {
+    id: skillId,
+    scope_kind: String(row!.scope_kind) as SkillScopeKind,
+    repository_id: row!.repository_id == null ? null : String(row!.repository_id),
+    slug: String(row!.slug),
+    origin: String(row!.origin) as SkillOrigin,
+    source_path: row!.source_path == null ? null : String(row!.source_path),
+    source_meta: params.sourceMeta,
+    validated: params.validated,
+    actor: params.actor,
+    expectedVersion: params.expectedVersion,
+    freezeExemptCandidateId: params.freezeExemptCandidateId,
+  });
 }
 
 /** Checks whether any active role's direct `skill_refs` or legacy skill bundle in the project's current role configuration references `skillId`. */
