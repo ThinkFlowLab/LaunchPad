@@ -3,6 +3,8 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { managementFixture, command } from '../../fixtures/management-fixture.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { randomBytes } from 'node:crypto';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function login(page,h,password,hash,user='administrator') {
  await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#access')).toBeHidden();
@@ -13,8 +15,8 @@ test('a project receipt retains the navigation scope and both back links reopen 
  const f=await managementFixture();try {
   const conversation=(await f.admin('/api/management/conversations','POST',{scope:'project:101'})).value.conversation.id;
   const receipt=(await command(f.admin,'manager.update',{project_id:'101'},{prompt:'Receipt scope regression.'})).value;
-  f.h.store.run('UPDATE management_commands SET source_conversation=?,source_message=? WHERE id=?',conversation,'receipt-source',receipt.id);
-  const before=f.h.store.get('SELECT count(*) n FROM management_commands').n;
+  await seed(f.h.store, 'UPDATE management_commands SET source_conversation=?,source_message=? WHERE id=?',conversation,'receipt-source',receipt.id);
+  const before=copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
   await login(page,f.h,f.password,'#/projects/101/management');await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope','project:101');
   await page.goto(f.h.admin+'/#/management/commands/'+receipt.id);await expect(page.locator('[data-receipt-state]')).toHaveText('已执行');
   await expect(page.locator('#console-project')).toHaveAttribute('data-project-id','101');await expect(page.locator('#console-inbox-link')).toHaveAttribute('href','#/projects/101/inbox');
@@ -25,7 +27,7 @@ test('a project receipt retains the navigation scope and both back links reopen 
    await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope','project:101');await expect(page.getByRole('button',{name:'发送',exact:true})).toBeEnabled();
    await page.goto(f.h.admin+'/#/management/commands/'+receipt.id);await expect(page.locator('[data-receipt-state]')).toBeVisible();
   }
-  expect(f.h.store.get('SELECT count(*) n FROM management_commands').n).toBe(before);
+  expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n).toBe(before);
  }finally{await f.close();}
 });
 
@@ -57,14 +59,9 @@ test('empty and inverted cost dates survive a scope change without sending a def
 test('an authorized project outside the first management directory page opens by target',async({page})=>{
  test.setTimeout(60000);const {h,admin,password,a}=await fixture();try{
   const now=new Date().toISOString();
-  h.store.transaction(()=>{
-   for(let id=1000;id<1100;id++){
-    const sid=String(id),name=`fixture/project-${sid}`;
-    h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?) ON CONFLICT DO NOTHING`,a.id,sid,name,'10','fixture',now);
-    h.store.run(`INSERT INTO repositories VALUES(?,?,?,?)`,sid,name,'10',a.id);
-    h.store.run(`INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES(?,1,0,0,'comment')`,sid);
-   }
-  });
+  for(let id=1000;id<1100;id++)await seed(h.store, `INSERT INTO repositories VALUES(?,?,?,?)`,String(id),`fixture/project-${id}`,'10',a.id);
+  for(let id=1000;id<1100;id++)await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?) ON CONFLICT DO NOTHING`,a.id,String(id),`fixture/project-${id}`,'10','fixture',now);
+  await seed(h.store, "INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) SELECT id,1,0,0,'comment' FROM repositories WHERE length(id)=4 AND id BETWEEN '1000' AND '1099'");
   const first=(await admin('/api/management/query','POST',{operation:'list_projects',target:{},arguments:{limit:100}})).value;
   const target=['101','202',...Array.from({length:100},(_,i)=>String(i+1000))].find(id=>!first.projects.some(p=>p.id===id));expect(first.projects).toHaveLength(100);expect(target).toBeTruthy();
   const seen=[];page.on('request',r=>{if(r.url().endsWith('/api/management/query')&&r.postDataJSON()?.operation==='list_projects')seen.push(r.postDataJSON().target);});

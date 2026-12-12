@@ -7,170 +7,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Store } from '../../../../dist/storage/database.js';
-import {
-  BOT_PR_CLOSED_BRANCH_RETENTION_MS,
-  computeBotPrBranchCleanupPlan,
-  encodeGitRefPath,
-  ensureBotPrBranchCleanupColumns,
-  findActiveTasksBoundToBranch,
-  hasOtherOpenLocalBotPrOnBranch,
-} from '../../../../dist/review/bot-pr-branch-cleanup.js';
+import { openStore, pgPlan, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+import { BOT_PR_CLOSED_BRANCH_RETENTION_MS, computeBotPrBranchCleanupPlan, encodeGitRefPath, findActiveTasksBoundToBranch, hasOtherOpenLocalBotPrOnBranch } from '../../../../dist/review/bot-pr-branch-cleanup.js';
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
-function tempStore(t) {
+async function tempStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bot-pr-branch-cleanup-ut-'));
   const dbPath = join(dir, 'control.sqlite');
-  const store = new Store(dbPath, randomBytes(32));
+  const store = await openStore(dbPath, randomBytes(32));
   t.after(() => {
     try { store.close(); } catch {}
     rmSync(dir, { recursive: true, force: true });
   });
   return { store, dbPath };
 }
-
-test('ensureBotPrBranchCleanupColumns migrates legacy bot_pr_states idempotently and partial index serves due query', t => {
-  const { store } = tempStore(t);
-
-  // Recreate a legacy pre-#1424 bot_pr_states table without the new branch-cleanup columns.
-  store.db.exec(`
-    DROP TABLE IF EXISTS bot_pr_states;
-    CREATE TABLE bot_pr_states(
-      repository_id TEXT NOT NULL,
-      number INTEGER NOT NULL,
-      state TEXT NOT NULL DEFAULT 'open',
-      draft INTEGER NOT NULL DEFAULT 0,
-      base_ref TEXT,
-      base_sha TEXT,
-      head_sha TEXT,
-      mergeable INTEGER,
-      mergeable_state TEXT,
-      title TEXT,
-      html_url TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, number)
-    );
-  `);
-  store.run(
-    "INSERT INTO bot_pr_states VALUES('101',10,'closed',0,'main',?,?,0,'clean','Legacy closed PR',NULL,'2026-10-01T00:00:00.000Z')",
-    'a'.repeat(40),
-    'b'.repeat(40),
-  );
-
-  // A fresh Store instance is not in the module's migrated WeakSet if we open a second Store handle on the same DB.
-  const dir = mkdtempSync(join(tmpdir(), 'bot-pr-branch-cleanup-mig-'));
-  const dbPath = join(dir, 'legacy.sqlite');
-  const key = randomBytes(32);
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-
-  const first = new Store(dbPath, key);
-  first.db.exec(`
-    DROP TABLE bot_pr_states;
-    CREATE TABLE bot_pr_states(
-      repository_id TEXT NOT NULL,
-      number INTEGER NOT NULL,
-      state TEXT NOT NULL DEFAULT 'open',
-      draft INTEGER NOT NULL DEFAULT 0,
-      base_ref TEXT,
-      base_sha TEXT,
-      head_sha TEXT,
-      mergeable INTEGER,
-      mergeable_state TEXT,
-      title TEXT,
-      html_url TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, number)
-    );
-  `);
-  first.run(
-    "INSERT INTO bot_pr_states VALUES('101',10,'closed',0,'main',?,?,0,'clean','Legacy closed PR',NULL,'2026-10-01T00:00:00.000Z')",
-    'a'.repeat(40),
-    'b'.repeat(40),
-  );
-  first.close();
-
-  // Reopening runs botPrWakeStorage -> ensureBotPrBranchCleanupColumns.
-  const reopened = new Store(dbPath, key);
-  t.after(() => { try { reopened.close(); } catch {} });
-  ensureBotPrBranchCleanupColumns(reopened);
-
-  const cols = new Set(reopened.all('PRAGMA table_info(bot_pr_states)').map(c => String(c.name)));
-  for (const col of [
-    'merged',
-    'closed_at',
-    'branch_delete_due_at',
-    'branch_cleanup_status',
-    'branch_cleanup_reason',
-    'branch_cleanup_at',
-    'branch_cleanup_attempts',
-  ]) {
-    assert.ok(cols.has(col), `missing migrated column: ${col}`);
-  }
-
-  // Legacy closed row stays unscheduled at migration time (`branch_cleanup_status = NULL`) so DB open never mass-writes;
-  // bounded legacy backfill incrementally live-verifies and schedules these rows using the partial index below.
-  const legacyRow = reopened.get("SELECT merged,closed_at,branch_delete_due_at,branch_cleanup_status,branch_cleanup_attempts FROM bot_pr_states WHERE repository_id='101' AND number=10");
-  assert.deepEqual({ ...legacyRow }, {
-    merged: 0,
-    closed_at: null,
-    branch_delete_due_at: null,
-    branch_cleanup_status: null,
-    branch_cleanup_attempts: 0,
-  });
-
-  // Verify the due-cleanup query uses the partial covering index rather than a full table scan.
-  const plan = reopened.all(
-    `EXPLAIN QUERY PLAN
-     SELECT s.repository_id, s.number
-     FROM bot_pr_states s
-     JOIN bot_pull_requests b ON b.repository_id=s.repository_id AND b.number=s.number
-     JOIN repositories r ON r.id=s.repository_id
-     WHERE s.branch_cleanup_status='pending'
-       AND s.branch_delete_due_at IS NOT NULL
-       AND s.branch_delete_due_at <= ?
-     ORDER BY s.branch_delete_due_at ASC, s.number ASC`,
-    Date.now(),
-  );
-  assert.ok(
-    plan.some(row => String(row.detail || '').includes('bot_pr_states_branch_cleanup_due')),
-    `expected partial index in query plan, got: ${JSON.stringify(plan)}`,
-  );
-
-  // Verify BOTH legacy-closed backfill queries use the dedicated partial index rather than scanning all closed rows.
-  const legacyRepoPlan = reopened.all(
-    `EXPLAIN QUERY PLAN
-     SELECT DISTINCT s.repository_id
-     FROM bot_pr_states s
-     CROSS JOIN bot_pull_requests b ON b.repository_id=s.repository_id AND b.number=s.number
-     JOIN policies p ON p.repository_id=s.repository_id
-     WHERE p.enabled=1
-       AND lower(s.state)='closed'
-       AND s.branch_cleanup_status IS NULL
-     ORDER BY s.repository_id ASC`,
-  );
-  assert.ok(
-    legacyRepoPlan.some(row => String(row.detail || '').includes('bot_pr_states_branch_cleanup_legacy_closed')),
-    `expected legacy partial index in repo discovery query plan, got: ${JSON.stringify(legacyRepoPlan)}`,
-  );
-
-  const legacyPlan = reopened.all(
-    `EXPLAIN QUERY PLAN
-     SELECT b.*, s.base_ref AS saved_base_ref
-     FROM bot_pr_states s
-     CROSS JOIN bot_pull_requests b ON b.repository_id=s.repository_id AND b.number=s.number
-     WHERE s.repository_id=?
-       AND lower(s.state)='closed'
-       AND s.branch_cleanup_status IS NULL
-     ORDER BY s.number ASC
-     LIMIT 10`,
-    '101',
-  );
-  assert.ok(
-    legacyPlan.some(row => String(row.detail || '').includes('bot_pr_states_branch_cleanup_legacy_closed')),
-    `expected legacy partial index in query plan, got: ${JSON.stringify(legacyPlan)}`,
-  );
-});
 
 test('computeBotPrBranchCleanupPlan handles merged immediate, unmerged 48h retention, reopen cancel, idempotency, and re-close', () => {
   assert.equal(BOT_PR_CLOSED_BRANCH_RETENTION_MS, 2 * DAY);
@@ -337,18 +190,17 @@ test('encodeGitRefPath preserves slash separators while percent-encoding segment
   assert.equal(encodeGitRefPath('bot/issue#42/a b'), 'bot/issue%2342/a%20b');
 });
 
-test('findActiveTasksBoundToBranch and hasOtherOpenLocalBotPrOnBranch isolate active bindings from terminal records', t => {
-  const { store } = tempStore(t);
+test('findActiveTasksBoundToBranch and hasOtherOpenLocalBotPrOnBranch isolate active bindings from terminal records', async t => {
+  const { store } = await tempStore(t);
   const now = '2026-11-28T00:00:00.000Z';
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc','A','bot_account','{}',?)", now);
-  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','fixture/r','10','acc')");
-  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('202','fixture/other','10','acc')");
+  await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc','A','bot_account','{}',?)", now);
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','fixture/r','10','acc')");
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('202','fixture/other','10','acc')");
 
   const owned = { repository_id: '101', number: 88, branch: 'bot/issue-42', source_task_id: 't-src' };
 
-  const addTask = (id, repo, kind, status, objectNumber, input) => {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at) VALUES(?,?,?,?,?,'" + (objectNumber ?? '') + "',?,?,?)",
+  const addTask = async (id, repo, kind, status, objectNumber, input) => {
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at) VALUES(?,?,?,?,?,'" + (objectNumber ?? '') + "',?,?,?)",
       id,
       repo,
       kind,
@@ -358,52 +210,52 @@ test('findActiveTasksBoundToBranch and hasOtherOpenLocalBotPrOnBranch isolate ac
       now,
       now,
     );
-    if (objectNumber == null) store.run('UPDATE tasks SET object_number=NULL WHERE id=?', id);
-    else store.run('UPDATE tasks SET object_number=? WHERE id=?', objectNumber, id);
+    if (objectNumber == null) await seed(store, 'UPDATE tasks SET object_number=NULL WHERE id=?', id);
+    else await seed(store, 'UPDATE tasks SET object_number=? WHERE id=?', objectNumber, id);
   };
 
   // Terminal tasks + corrupt JSON task + other-repo active task must NOT block cleanup.
-  addTask('t-src', '101', 'task.request', 'pr_opened', 42, { target: { type: 'issue', number: 42 } });
-  addTask('t-done', '101', 'task.request', 'completed', 88, { target: { type: 'pr', number: 88 } });
-  addTask('t-failed', '101', 'task.request', 'failed', 88, { branch: 'bot/issue-42' });
-  addTask('t-cancelled', '101', 'development.pr', 'cancelled', 88, { branch: 'bot/issue-42' });
-  addTask('t-corrupt', '101', 'task.request', 'running', null, '{bad-json');
-  addTask('t-other-repo', '202', 'task.request', 'running', 88, { branch: 'bot/issue-42' });
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned), []);
+  await addTask('t-src', '101', 'task.request', 'pr_opened', 42, { target: { type: 'issue', number: 42 } });
+  await addTask('t-done', '101', 'task.request', 'completed', 88, { target: { type: 'pr', number: 88 } });
+  await addTask('t-failed', '101', 'task.request', 'failed', 88, { branch: 'bot/issue-42' });
+  await addTask('t-cancelled', '101', 'development.pr', 'cancelled', 88, { branch: 'bot/issue-42' });
+  await addTask('t-corrupt', '101', 'task.request', 'running', null, '{bad-json');
+  await addTask('t-other-repo', '202', 'task.request', 'running', 88, { branch: 'bot/issue-42' });
+  assert.deepEqual(await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned), []);
 
   // Each active binding mechanism independently blocks cleanup.
-  addTask('t-branch-input', '101', 'task.request', 'queued', null, { target: { type: 'branch', ref: 'bot/issue-42' } });
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned).map(r => r.id), ['t-branch-input']);
-  store.run("UPDATE tasks SET status='completed' WHERE id='t-branch-input'");
+  await addTask('t-branch-input', '101', 'task.request', 'queued', null, { target: { type: 'branch', ref: 'bot/issue-42' } });
+  assert.deepEqual((await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned)).map(r => r.id), ['t-branch-input']);
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id='t-branch-input'");
 
-  addTask('t-bot-branch-owner', '101', 'task.request', 'waiting_environment', null, {});
-  store.run("INSERT INTO bot_branches VALUES('101','bot/issue-42','t-bot-branch-owner')");
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned).map(r => r.id), ['t-bot-branch-owner']);
-  store.run("UPDATE tasks SET status='cancelled' WHERE id='t-bot-branch-owner'");
+  await addTask('t-bot-branch-owner', '101', 'task.request', 'waiting_environment', null, {});
+  await seed(store, "INSERT INTO bot_branches VALUES('101','bot/issue-42','t-bot-branch-owner')");
+  assert.deepEqual((await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned)).map(r => r.id), ['t-bot-branch-owner']);
+  await seed(store, "UPDATE tasks SET status='cancelled' WHERE id='t-bot-branch-owner'");
 
-  addTask('t-cand', '101', 'task.request', 'paused', null, {});
-  store.run("INSERT INTO development_candidates VALUES('t-cand',?)", JSON.stringify({ branch: 'bot/issue-42' }));
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned).map(r => r.id), ['t-cand']);
-  store.run("UPDATE tasks SET status='superseded' WHERE id='t-cand'");
+  await addTask('t-cand', '101', 'task.request', 'paused', null, {});
+  await seed(store, "INSERT INTO development_candidates VALUES('t-cand',?)", JSON.stringify({ branch: 'bot/issue-42' }));
+  assert.deepEqual((await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned)).map(r => r.id), ['t-cand']);
+  await seed(store, "UPDATE tasks SET status='superseded' WHERE id='t-cand'");
 
-  addTask('t-pr-target', '101', 'task.request', 'running', 88, { target: { type: 'pr', number: 88 } });
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned).map(r => r.id), ['t-pr-target']);
-  store.run("UPDATE tasks SET status='succeeded' WHERE id='t-pr-target'");
+  await addTask('t-pr-target', '101', 'task.request', 'running', 88, { target: { type: 'pr', number: 88 } });
+  assert.deepEqual((await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned)).map(r => r.id), ['t-pr-target']);
+  await seed(store, "UPDATE tasks SET status='succeeded' WHERE id='t-pr-target'");
 
-  store.run("UPDATE tasks SET status='implementing' WHERE id='t-src'");
-  assert.deepEqual(findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned).map(r => r.id), ['t-src']);
+  await seed(store, "UPDATE tasks SET status='implementing' WHERE id='t-src'");
+  assert.deepEqual((await findActiveTasksBoundToBranch(store, '101', 88, 'bot/issue-42', owned)).map(r => r.id), ['t-src']);
 
   // Local other open bot PR check: blocks both shared head branch AND stacked open PR whose base_ref is this branch.
-  store.run("INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'t-src',0)", 'a'.repeat(40));
-  store.run("INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-42',?,'t-src',0)", 'a'.repeat(40));
-  store.run("INSERT INTO bot_pull_requests VALUES('101',90,'5090','999','101','bot/stacked-90',?,'t-src',0)", 'b'.repeat(40));
-  store.run("INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',88,'closed',0,'main',?)", now);
-  store.run("INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',89,'closed',0,'main',?)", now);
-  store.run("INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',90,'closed',0,'bot/issue-42',?)", now);
-  assert.equal(hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), false);
-  store.run("UPDATE bot_pr_states SET state='open' WHERE repository_id='101' AND number=89");
-  assert.equal(hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), true);
-  store.run("UPDATE bot_pr_states SET state='closed' WHERE repository_id='101' AND number=89");
-  store.run("UPDATE bot_pr_states SET state='open' WHERE repository_id='101' AND number=90");
-  assert.equal(hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), true);
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'t-src',0)", 'a'.repeat(40));
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-42',?,'t-src',0)", 'a'.repeat(40));
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',90,'5090','999','101','bot/stacked-90',?,'t-src',0)", 'b'.repeat(40));
+  await seed(store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',88,'closed',0,'main',?)", now);
+  await seed(store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',89,'closed',0,'main',?)", now);
+  await seed(store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,updated_at) VALUES('101',90,'closed',0,'bot/issue-42',?)", now);
+  assert.equal(await hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), false);
+  await seed(store, "UPDATE bot_pr_states SET state='open' WHERE repository_id='101' AND number=89");
+  assert.equal(await hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), true);
+  await seed(store, "UPDATE bot_pr_states SET state='closed' WHERE repository_id='101' AND number=89");
+  await seed(store, "UPDATE bot_pr_states SET state='open' WHERE repository_id='101' AND number=90");
+  assert.equal(await hasOtherOpenLocalBotPrOnBranch(store, '101', 'bot/issue-42', 88), true);
 });

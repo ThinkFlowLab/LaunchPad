@@ -2,6 +2,8 @@ import { test, expect } from '@playwright/test';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
 import { testPassword } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function localLogin(page, f, path) {
   await page.goto(f.h.admin + path);
@@ -12,9 +14,9 @@ async function localLogin(page, f, path) {
 async function readyWizard(f) {
   const wizard = new Onboarding(f.h.store);
   const model = (await f.admin('/api/models', 'POST', { repository_id: null, api_url: 'https://model.invalid/v1', model_name: 'fixture', api_key: testPassword() })).value.model;
-  wizard.save('public', { origin: 'https://hooks.invalid', checked_at: new Date().toISOString() });
-  wizard.save('app', { account_id: f.a.id, app_id: '123', slug: 'fixture', installations: 99, settings_url: 'https://github.com/settings/apps/fixture', install_url: 'https://github.com/apps/fixture/installations/new' });
-  wizard.save('model', model.id);
+  await wizard.save('public', { origin: 'https://hooks.invalid', checked_at: new Date().toISOString() });
+  await wizard.save('app', { account_id: f.a.id, app_id: '123', slug: 'fixture', installations: 99, settings_url: 'https://github.com/settings/apps/fixture', install_url: 'https://github.com/apps/fixture/installations/new' });
+  await wizard.save('model', model.id);
   return { wizard, model };
 }
 
@@ -51,17 +53,17 @@ test('completion checks current prerequisites again and local login remains an a
     const finish = page.getByRole('button', { name: '完成向导', exact: true });
     await expect(finish).toBeEnabled();
     await expect(page.locator('.onboarding-progress')).toContainText('1 个有效安装');
-    const key = f.h.store.get('SELECT api_key FROM models WHERE id=?', model.id).api_key;
-    f.h.store.run('UPDATE models SET api_key=NULL WHERE id=?', model.id);
+    const key = copyGet(f.h.store, 'SELECT api_key FROM models WHERE id=?', model.id).api_key;
+    await seed(f.h.store, 'UPDATE models SET api_key=NULL WHERE id=?', model.id);
     await finish.click(); await expect(page.locator('#onboarding-panel [role=alert]').last()).toContainText('接入配置已变化');
     await expect(finish).toBeDisabled();
     await expect(page.getByRole('button', { name: '前往第 5 步：模型', exact: true })).toBeVisible();
     await expect(page.locator('.onboarding-step').nth(4)).toHaveAttribute('data-ready', 'false');
-    expect(f.h.store.get("SELECT value FROM settings WHERE key='onboarding.complete'")).toBeUndefined();
-    f.h.store.run('UPDATE models SET api_key=? WHERE id=?', key, model.id);
+    expect(f.h.store.settings.get('onboarding.complete')).toBeUndefined();
+    await seed(f.h.store, 'UPDATE models SET api_key=? WHERE id=?', key, model.id);
     await page.reload(); await expect(finish).toBeEnabled(); await finish.click();
     await expect(page).toHaveURL(/#\/projects$/);
-    expect(JSON.parse(f.h.store.get("SELECT value FROM settings WHERE key='onboarding.complete'").value)).toBe(true);
+    expect(f.h.store.settings.get('onboarding.complete')).toBe(true);
   } finally { await f.close(); }
 });
 
@@ -74,10 +76,10 @@ test('the installation step uses current effective installations instead of the 
     await expect(page.locator('.onboarding-progress')).toContainText('1 个有效安装');
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => scrollTo(0, 0));
-    f.h.store.run("UPDATE github_installations SET status='suspended'");
+    await seed(f.h.store, "UPDATE github_installations SET status='suspended'");
     await page.reload(); await expect(count).toHaveText('0');
     await expect(page.locator('.onboarding-step').nth(3)).toHaveAttribute('data-ready', 'false');
-    f.h.store.run("UPDATE github_installations SET status='active',scope_pending=1");
+    await seed(f.h.store, "UPDATE github_installations SET status='active',scope_pending=1");
     await page.reload(); await expect(count).toHaveText('0');
   } finally { await f.close(); }
 });
@@ -89,7 +91,7 @@ for(const endpoint of ['onboarding','installations'])test(`a failed ${endpoint} 
     const finish = page.getByRole('button', { name: '完成向导', exact: true }); await expect(finish).toBeEnabled();
     await page.route('**/api/'+endpoint, route => failure ? route.fulfill({ status: 503, json: { error: 'status_unavailable' } }) : route.continue());
     await page.route('**/api/onboarding/complete', route => { writes++; return route.continue(); });
-    f.h.store.run('UPDATE models SET api_key=NULL WHERE id=?', model.id); failure = true; await finish.click();
+    await seed(f.h.store, 'UPDATE models SET api_key=NULL WHERE id=?', model.id); failure = true; await finish.click();
     await expect(page.getByRole('heading', { name: '接入状态待重新核验', exact: true })).toBeVisible();
     await expect(finish).toBeDisabled(); await expect(page.locator('.onboarding-step[data-ready=unknown]')).toHaveCount(7);
     await expect(page.locator('#onboarding-panel [role=alert]').last()).toContainText('status_unavailable');
@@ -108,7 +110,7 @@ for(const endpoint of ['onboarding','installations'])test(`a ${endpoint} respons
     const finish = page.getByRole('button', { name: '完成向导', exact: true }); await expect(finish).toBeEnabled();
     const gate = new Promise(resolve => { release = resolve; });
     await page.route('**/api/'+endpoint, async route => { const response = await route.fetch(); requested = true; await gate; await route.fulfill({ response }); });
-    f.h.store.run('UPDATE models SET api_key=NULL WHERE id=?', model.id); await finish.click(); await expect.poll(() => requested).toBe(true);
+    await seed(f.h.store, 'UPDATE models SET api_key=NULL WHERE id=?', model.id); await finish.click(); await expect.poll(() => requested).toBe(true);
     await page.evaluate(() => { location.hash = '#/projects'; }); await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
     release(); await page.unrouteAll({ behavior: 'wait' });
     await expect(page).toHaveURL(/#\/projects$/); await expect(page.locator('#settings-panel')).toBeHidden();

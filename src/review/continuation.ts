@@ -1,12 +1,15 @@
 import { type Store, type Row } from '../storage/database.js';
-import { storedInput, taskInput } from '../storage/payloads.js';
-import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
-import { randomId } from '../core/security.js';
+import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
+import { dispatchUpdateDataPg, readReviewUpdates } from '../storage/dispatch-payloads.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { traceEvent } from '../tasks/trace.js';
 import { publicationDecision } from '../tasks/publication.js';
-import { heldBy } from '../projects/worktrees.js';
-import { reviewUpdateCursor, reviewUpdateLog, roundUpdatesAfter } from './sessions.js';
+import { enqueueDispatchHandoff } from '../dispatch/handoffs.js';
+import { resumeDispatchHandoffs } from '../dispatch/store.js';
+import { deleteDevelopmentCandidate } from '../storage/task-payload-blobs.js';
+import { expr, updateTask } from '../tasks/repo/tasks.js';
+import { oldRow } from '../tasks/repo/shape.js';
+import { filterKnownHeadUpdates, reviewUpdateCursor, reviewUpdateLog, roundUpdatesAfter } from './sessions.js';
 import { reviewPacingDetail, scheduleReviewContinuation } from './pacing.js';
 
 /**
@@ -23,8 +26,8 @@ const triggerOf = (data: any) => { const { object: _object, comment: _comment, r
  * The updates that give a review a next round: those after what it covers (its update cursor once it has published, which
  * is what its result covered), except a push to a head the review already read.
  */
-export function continuationUpdates(store: Store, task: Row, through = reviewUpdateCursor(store, String(task.id))): { id: number; data: any }[] {
-  return roundUpdatesAfter(store, task, through);
+export async function continuationUpdates(store: Store, task: Row, through?: number): Promise<{ id: number; data: any }[]> {
+  return roundUpdatesAfter(store, task, through ?? await reviewUpdateCursor(store, String(task.id)));
 }
 
 /** What the next round is told about the previous one when its session does not hold it. */
@@ -108,35 +111,34 @@ export function developmentContinuationContext(input: any, head: string, resumed
  * refreshes `task_execution_configs`, clears per-round candidate/acceptance slots, and enforces unified Task Manager
  * orchestration (`executor_role = NULL`).
  */
-export function continueDevelopmentTask(
+export async function continueDevelopmentTask(
   store: Store,
   taskId: string,
   event?: Row,
   merge?: any,
   reason?: string,
-): boolean {
-  return store.transaction(() => {
-    const task = store.get(
-      `SELECT t.* FROM tasks t
-       WHERE t.id=? AND t.kind='task.request' AND t.status IN ('pr_opened','completed')
+): Promise<boolean> {
+  // The task's rows change in PostgreSQL; the SQLite rows of the round (development candidates, the worktree binding)
+  // change right after that commits.
+  return store.pg.transaction(async sql => {
+    const [locked] = await sql`SELECT t.* FROM tasks t
+       WHERE t.id=${taskId} AND t.kind='task.request' AND t.status IN ('pr_opened','completed')
          AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id)
-         AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes)
-           AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request'))`,
-      taskId,
-    );
-    if (!task) return false;
+         AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["pull_request"]')
+       FOR UPDATE OF t`;
+    if (!locked) return false;
+    const task = oldRow(locked);
 
     const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
     const done = Number(input.round || 1);
     const round = done + 1;
     const now = new Date().toISOString();
-    const configuration = store.get('SELECT revision FROM task_execution_configs WHERE task_id=?', taskId)?.revision ?? input.configuration_revision ?? 1;
-    const roundStartedHistoryId = Number(store.get('SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=?', taskId)?.m ?? 0);
+    const configuration = (await sql`SELECT revision FROM task_execution_configs WHERE task_id=${taskId}`)[0]?.revision ?? input.configuration_revision ?? 1;
+    const roundStartedHistoryId = Number((await sql`SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=${taskId}`)[0]?.m ?? 0);
     const roundMinAttempt = Number(task.attempt || 1) + 1;
 
-    const ownedPr = store.hasTable('bot_pull_requests')
-      ? store.get('SELECT number,branch,sha FROM bot_pull_requests WHERE repository_id=? AND source_task_id=? ORDER BY number DESC LIMIT 1', task.repository_id, taskId)
-      : undefined;
+    const [ownedPr] = await sql`SELECT number,branch,sha FROM bot_pull_requests WHERE repository_id=${String(task.repository_id)} AND source_task_id=${taskId}
+      ORDER BY number DESC LIMIT 1`;
     const prNumber =
       event?.object_type === 'pr' && Number(event.object_number) > 0
         ? Number(event.object_number)
@@ -145,12 +147,9 @@ export function continueDevelopmentTask(
           : Number(input.pr_number || input.bot_pr?.number || (input.target?.type === 'pr' ? input.target.number : 0)) || null;
 
     const cursor = Number(task.review_update_cursor || 0);
-    const updates = store.hasTable('review_updates')
-      ? store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor).map(row => ({
-          id: Number(row.id),
-          data: dispatchUpdateData(store, row.data || '{}', () => ({})),
-        }))
-      : [];
+    const updates = await Promise.all((await readReviewUpdates(store, taskId, cursor)).map(async row => ({
+      id: row.id, data: await dispatchUpdateDataPg(store, row.data, () => ({})),
+    })));
     const maxCursor = updates.length ? Math.max(...updates.map(u => u.id)) : cursor;
 
     const latestData = updates.at(-1)?.data ?? merge?.data ?? null;
@@ -260,63 +259,37 @@ export function continueDevelopmentTask(
     };
 
     // Preserve workspace_id and generation so runRequest can advance the existing worktree in place (#1331).
-    const changed = store.run(
-      `UPDATE tasks
-       SET status='queued', phase='prepare', input=?, head_sha=coalesce(?,head_sha),
-           messages=NULL, result=NULL, model_started=0, publication_started=0,
-           review_update_cursor=max(review_update_cursor,?),
-           error_code=NULL, retry_count=0, wait_count=0, retry_error_code=NULL, retry_cycle_started_at=NULL,
-           claim_token=NULL, next_run_at=0, attempt=attempt+1, updated_at=?
-       WHERE id=? AND status IN ('pr_opened','completed')`,
-      storedInput(store, next, String(task.repository_id)),
-      latestHead,
-      maxCursor,
-      now,
-      taskId,
-    );
-    if (Number(changed.changes) !== 1) return false;
+    const changed = await updateTask(store, taskId, {
+      status: 'queued', phase: 'prepare', input: await storedInput(store, next, String(task.repository_id)),
+      head_sha: expr(sql => sql`coalesce(${latestHead}::text,head_sha)`),
+      result: null, model_started: 0, publication_started: 0,
+      review_update_cursor: expr(sql => sql`greatest(review_update_cursor,${maxCursor}::bigint)`),
+      error_code: null, retry_count: 0, wait_count: 0, retry_error_code: null, retry_cycle_started_at: null,
+      claim_token: null, next_run_at: 0, attempt: expr(sql => sql`attempt+1`), updated_at: now,
+    }, sql => sql`status IN ('pr_opened','completed')`);
+    if (!changed) return false;
 
     // Reset per-round candidate/acceptance slots while keeping task_history, model_requests, and role_instances sessions.
-    store.run('UPDATE task_records SET candidate=NULL,acceptance=NULL,pending=NULL,rounds=0 WHERE task_id=?', taskId);
-    if (store.hasTable('development_candidates')) store.run('DELETE FROM development_candidates WHERE task_id=?', taskId);
-    if (store.hasTable('task_origins')) {
-      store.run(
-        "UPDATE task_origins SET executor_role=NULL WHERE task_id=? AND NOT (source_kind='role' AND COALESCE(json_extract(permissions,'$.delegation'),'')<>'allow')",
-        taskId,
-      );
-    }
-    store.run('DELETE FROM task_execution_configs WHERE task_id=?', taskId);
-    captureTaskConfiguration(store, taskId);
+    await sql`UPDATE task_records SET candidate=NULL,acceptance=NULL,pending=NULL,rounds=0 WHERE task_id=${taskId}`;
+    await sql`UPDATE task_origins SET executor_role=NULL WHERE task_id=${taskId}
+      AND NOT (source_kind='role' AND coalesce(CASE WHEN pg_input_is_valid(permissions,'jsonb') THEN permissions::jsonb->>'delegation' END,'')<>'allow')`;
+    await sql`DELETE FROM task_execution_configs WHERE task_id=${taskId}`;
+    await captureTaskConfiguration(store, taskId);
 
-    // If the task's worktree binding was released when the previous round ended, reclaim it now while unheld so
-    // workspace-cleanup retains the worktree across round startup and runRequest can advance it in place.
-    if (task.workspace_id && store.hasTable('worktree_bindings') && store.hasTable('worktrees')) {
-      const openBinding = store.get(
-        'SELECT id FROM worktree_bindings WHERE task_id=? AND workspace_id=? AND released_at IS NULL LIMIT 1',
-        taskId,
-        task.workspace_id,
-      );
-      if (!openBinding) {
-        const lastBinding = store.get(
-          `SELECT b.id, b.worktree_id FROM worktree_bindings b
-           JOIN worktrees w ON w.repository_id=b.repository_id AND w.id=b.worktree_id
-           WHERE b.task_id=? AND b.workspace_id=? AND b.release_reason='task_ended' AND w.state<>'removed'
-           ORDER BY b.id DESC LIMIT 1`,
-          taskId,
-          task.workspace_id,
-        );
-        if (lastBinding && !heldBy(store, String(task.repository_id), String(lastBinding.worktree_id)).length) {
-          store.run('UPDATE worktree_bindings SET released_at=NULL,release_reason=NULL WHERE id=?', lastBinding.id);
-        }
-      }
+    await deleteDevelopmentCandidate(store, taskId);
+    if (task.workspace_id) {
+      const attempt = Number(task.attempt) + 1, key = `round:${taskId}:${attempt}:development`;
+      await enqueueDispatchHandoff(store, key, { kind: 'development_round', taskId, attempt,
+        repositoryId: String(task.repository_id), workspaceId: String(task.workspace_id) });
+      await store.pg.afterCommit(() => resumeDispatchHandoffs(store, key));
     }
 
     const reasons = [...new Set([
       ...(event?.type ? [String(event.type)] : []),
       ...updates.map(u => String(u.data?.wake_type || u.data?.reason || 'update')),
     ])];
-    const logged = (value: unknown) => store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), taskId, JSON.stringify(value), now);
-    logged({
+    const logged = (value: unknown) => insertTaskLog(store, task, JSON.stringify(value), now);
+    await logged({
       type: 'continued',
       round,
       mode: 'development',
@@ -325,8 +298,8 @@ export function continueDevelopmentTask(
       reasons,
       detail: `bot PR${prNumber ? ` #${prNumber}` : ''} 第 ${done} 轮已结束，现作为同一任务的第 ${round} 轮继续（保留工作区与角色会话，统一由 Task Manager 编排）。`,
     });
-    for (const update of updates) logged(reviewUpdateLog(update.data));
-    traceEvent(
+    for (const update of updates) await logged(reviewUpdateLog(update.data));
+    await traceEvent(
       store,
       taskId,
       'task_continued',
@@ -352,49 +325,59 @@ export function continueDevelopmentTask(
  * is still held by the run that just finished it (that run's engine calls this again once it has let go). The round runs on
  * the project's current configuration, as a new task would, and is fenced like a retry: a new attempt, a new claim.
  */
-export function continueFinishedReview(store: Store, taskId: string): boolean {
-  return store.transaction(() => {
-    // Checked on the hot columns first: a task's input can be large, and every finished review run asks.
-    if (!store.get(`SELECT 1 FROM tasks t WHERE t.id=? AND t.kind='task.request'
-      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='review'))
-      AND t.status='succeeded' AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id)
-      AND EXISTS (SELECT 1 FROM review_updates u WHERE u.task_id=t.id AND u.id>t.review_update_cursor)`, taskId)) return false;
-    const task = store.get('SELECT * FROM tasks WHERE id=?', taskId)!, updates = continuationUpdates(store, task);
-    // Only pushes of heads the review already read: they are answered, and need no round.
-    if (!updates.length) { store.run('UPDATE tasks SET review_update_cursor=(SELECT max(id) FROM review_updates WHERE task_id=?) WHERE id=?', taskId, taskId); return false; }
+export async function continueFinishedReview(store: Store, taskId: string): Promise<boolean> {
+  return store.pg.transaction(async sql => {
+    const [held] = await sql`SELECT t.* FROM tasks t WHERE t.id=${taskId} AND t.kind='task.request'
+      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["review"]')
+      AND t.status='succeeded' AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=t.id) FOR UPDATE OF t`;
+    if (!held) return false;
+    const task = oldRow(held), cursor = Number(task.review_update_cursor || 0);
+    const rows = await readReviewUpdates(store, taskId, cursor);
+    if (!rows.length) return false;
+    const through = rows.at(-1)!.id;
+    const observed = await Promise.all(rows.map(async row => ({ id: row.id, data: await dispatchUpdateDataPg(store, row.data) })));
+    const updates = filterKnownHeadUpdates(store, task, observed);
+    // Pushes of heads the review already read count as observed, including any at the end of the batch.
+    if (!updates.length) {
+      await updateTask(store, taskId, { review_update_cursor: through });
+      return false;
+    }
     const input = taskInput(store, task.input), done = Number(input.round || 1), round = done + 1, now = new Date().toISOString();
-    const configuration = store.get('SELECT revision FROM task_execution_configs WHERE task_id=?', taskId)?.revision ?? input.configuration_revision ?? 1;
-    const roundStartedHistoryId = Number(store.get('SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=?', taskId)?.m ?? 0);
+    const configuration = (await sql`SELECT revision FROM task_execution_configs WHERE task_id=${taskId}`)[0]?.revision ?? input.configuration_revision ?? 1;
+    const roundStartedHistoryId = Number((await sql`SELECT coalesce(max(id),0) AS m FROM task_history WHERE task_id=${taskId}`)[0]?.m ?? 0);
     // The round is shaped like a review the updates would have created: the latest update a person made is its trigger (the
     // summary comment answers that person; a push asks nobody's question) and the others are merged into it. What the
     // earlier round answered is in its reopened Pi session, or in previous_result.
     const askedIndex = updates.map(update => update.data?.reason !== 'pushed').lastIndexOf(true), asked = askedIndex < 0 ? null : updates[askedIndex]!.data;
     const latestPushSha = [...updates].reverse().map(update => update.data?.after).find(sha => typeof sha === 'string' && /^[a-f0-9]{40}$/.test(sha)) ?? null;
-    const schedule = scheduleReviewContinuation(store, task, updates);
+    const schedule = await scheduleReviewContinuation(store, task, updates);
     const { comment: _comment, trigger: _trigger, merged_updates: _merged, wait_for_review: _wait, delivery: _delivery, executor_role: _executorRole, debounce_started_at: _debounce, ...kept } = input;
     const next = { ...kept, ...(kept.generic ? { delivery: null } : {}), ...(kept.target && latestPushSha ? { target: { ...kept.target, ref: latestPushSha }, move_to_sha: latestPushSha } : {}), round, round_started_history_id: roundStartedHistoryId, previous_result: previousResult(task, done), ...(asked ? { trigger: triggerOf(asked) } : {}),
       ...(asked?.comment ? { comment: asked.comment } : {}), merged_updates: updates.filter((_, index) => index !== askedIndex).map(update => triggerOf(update.data)),
       ...(schedule.debounceStartedAt ? { debounce_started_at: schedule.debounceStartedAt } : {}),
-      configuration_revision: Number(configuration) + 1, round_update_cursor: Math.max(...updates.map(update => update.id)) };
+      configuration_revision: Number(configuration) + 1, round_update_cursor: through };
     // The round has taken these updates (they are its trigger and merged_updates): its turns are given only what joins later,
     // and a result of this round covers at least these (src/review/sessions.ts).
-    store.run(`UPDATE tasks SET status='queued',phase='prepare',input=?,head_sha=coalesce(?,head_sha),workspace_id=NULL,generation=NULL,messages=NULL,result=NULL,model_started=0,publication_started=0,
-      review_update_cursor=?,error_code=NULL,retry_count=0,wait_count=0,retry_error_code=NULL,retry_cycle_started_at=NULL,claim_token=NULL,next_run_at=?,attempt=attempt+1,updated_at=?
-      WHERE id=? AND status='succeeded'`, storedInput(store, next, String(task.repository_id)), latestPushSha, next.round_update_cursor, schedule.nextRunAt, now, taskId);
+    await updateTask(store, taskId, { status: 'queued', phase: 'prepare', input: await storedInput(store, next, String(task.repository_id)),
+      head_sha: expr(sql => sql`coalesce(${latestPushSha}::text,head_sha)`), workspace_id: null, generation: null, result: null, model_started: 0, publication_started: 0,
+      review_update_cursor: next.round_update_cursor, error_code: null, retry_count: 0, wait_count: 0, retry_error_code: null, retry_cycle_started_at: null, claim_token: null,
+      next_run_at: schedule.nextRunAt, attempt: expr(sql => sql`attempt+1`), updated_at: now }, sql => sql`status='succeeded'`);
     // As when a person adopts the current configuration: the previous round's delivery stays in the task history, the new
     // round submits and is accepted on its own under the configuration captured now. A role instance's Pi session is kept
     // (#1040): its next run reopens it with this round's update, under the current rules and in the current checkout. Other
     // backends start their sessions again.
-    store.run('UPDATE task_records SET candidate=NULL,acceptance=NULL,pending=NULL,rounds=0 WHERE task_id=?', taskId);
-    store.run("UPDATE role_instances SET session='[]',harness_state=CASE WHEN json_extract(harness_state,'$.harness')='pi' THEN harness_state ELSE '{}' END WHERE task_id=?", taskId);
-    store.run('DELETE FROM task_execution_configs WHERE task_id=?', taskId);
-    captureTaskConfiguration(store, taskId);
+    await sql`UPDATE task_records SET candidate=NULL,acceptance=NULL,pending=NULL,rounds=0 WHERE task_id=${taskId}`;
+    const attempt = Number(task.attempt) + 1, key = `round:${taskId}:${attempt}:review`;
+    await enqueueDispatchHandoff(store, key, { kind: 'review_round', taskId, attempt });
+    await store.pg.afterCommit(() => resumeDispatchHandoffs(store, key));
+    await sql`DELETE FROM task_execution_configs WHERE task_id=${taskId}`;
+    await captureTaskConfiguration(store, taskId);
     const reasons = [...new Set(updates.map(update => String(update.data?.reason || 'update')))];
-    const logged = (value: unknown) => store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), taskId, JSON.stringify(value), now);
-    logged({ type: 'continued', round, updates: updates.length, reasons,
+    const logged = (value: unknown) => insertTaskLog(store, task, JSON.stringify(value), now);
+    await logged({ type: 'continued', round, updates: updates.length, reasons,
       detail: `检视第 ${done} 轮已发布，之后收到 ${updates.length} 条更新；任务作为第 ${round} 轮继续，重新打开上一轮的 Pi 会话（会话文件已不在时带上一轮结果的摘要），改写同一条总结评论。` });
     if (schedule.reason && schedule.nextRunAt > 0) {
-      logged({
+      await logged({
         type: 'review_paced',
         reason: schedule.reason,
         delay_ms: schedule.delayMs,
@@ -403,20 +386,24 @@ export function continueFinishedReview(store: Store, taskId: string): boolean {
         detail: reviewPacingDetail(schedule),
       });
     }
-    for (const update of updates) logged(reviewUpdateLog(update.data));
-    const continued = traceEvent(store, taskId, 'task_continued', { round, updates: updates.map(update => update.id), reasons }, null, 'framework');
-    publicationDecision(store, task, 'next_round', { reason: 'published_result_has_uncovered_updates', round, covered_through: Number(task.review_update_cursor || 0),
+    for (const update of updates) await logged(reviewUpdateLog(update.data));
+    const continued = await traceEvent(store, taskId, 'task_continued', { round, updates: updates.map(update => update.id), reasons }, null, 'framework');
+    await publicationDecision(store, task, 'next_round', { reason: 'published_result_has_uncovered_updates', round, covered_through: Number(task.review_update_cursor || 0),
       pending_updates: updates.length, pending_update_ids: updates.map(update => update.id), carried_updates: updates.length, reasons, caused_by: [continued] });
     return true;
   });
 }
 
-/**
- * After a restart: finished reviews whose next round was due when the process stopped (its run had just finished). Only the
- * newest update rows are read, never the task table as a whole.
- */
-export function resumeFinishedReviews(store: Store, recent = 500) {
-  for (const row of store.all(`SELECT DISTINCT u.task_id FROM review_updates u JOIN tasks t ON t.id=u.task_id
-    WHERE u.id>(SELECT coalesce(max(id),0) FROM review_updates)-? AND u.id>t.review_update_cursor AND t.status='succeeded'`, recent))
-    continueFinishedReview(store, String(row.task_id));
+// Resume by task id, so a burst of updates on one PR cannot hide another finished review.
+export async function resumeFinishedReviews(store: Store, pageSize = 500) {
+  let after = '';
+  while (true) {
+    const rows = await store.pg.sql`SELECT t.id FROM tasks t WHERE t.id>${after} AND t.status='succeeded' AND t.kind='task.request'
+      AND EXISTS (SELECT 1 FROM review_updates u WHERE u.task_id=t.id AND u.id>t.review_update_cursor)
+      AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND g.writes @> '["review"]')
+      ORDER BY t.id LIMIT ${pageSize}`;
+    for (const row of rows) await continueFinishedReview(store, String(row.id));
+    if (rows.length < pageSize) return;
+    after = String(rows.at(-1)!.id);
+  }
 }

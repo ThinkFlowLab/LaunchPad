@@ -1,10 +1,13 @@
-import { boardLocation, effectiveBoardOrigin, independentBoardOrigin, publishedRepositories, boardStatus } from '../public-board/state.js';
+import { boardLocation, effectiveBoardOrigin, independentBoardOrigin, publishedRepositories, boardStatus, boardStatuses, type BoardStatus } from '../public-board/state.js';
 import type { Json } from '../core/security.js';
 import type { Store, Row } from '../storage/database.js';
 import { appJwt } from '../github/client.js';
 import { appBucket, installationBucket, userBucket, type Bucket } from '../github/rate-limits.js';
 import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
 import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
+import type { Queryable } from '../db/database.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { readAccount } from '../tasks/repo/reads.js';
 
 /** How long a status stays fresh before the console re-checks it. */
 const CACHE_MS = 10 * 60_000;
@@ -17,9 +20,15 @@ export type DashboardState = 'none' | 'registered' | 'published' | 'unknown';
 interface GitHubFile { text: string; sha: string }
 type Credentials = { kind: 'bot_account'; token: string } | { kind: 'github_app'; appId: string; privateKey: string };
 
+/** The name a public board link uses: the repository's name as an installation last listed it. Only the installed rows
+ *  have an index by repository; the others are looked at for a repository no installation lists any more. */
+const boardName = (sql: Queryable) => sql`coalesce(
+  (SELECT i.full_name FROM installed_repositories i WHERE i.repository_id=repo_integrations.repository_id AND i.installed ORDER BY i.synced_at DESC LIMIT 1),
+  (SELECT i.full_name FROM installed_repositories i WHERE i.repository_id=repo_integrations.repository_id ORDER BY i.synced_at DESC LIMIT 1))`;
+
 /** A long-lived bot token or an App's sealed private key, read like every other GitHub caller reads accounts. */
-export function accountCredentials(store: Store, accountId: string): Credentials | null {
-  const account = store.get('SELECT * FROM accounts WHERE id=?', accountId);
+export async function accountCredentials(store: Store, accountId: string): Promise<Credentials | null> {
+  const account = await readAccount(store, accountId, true);
   if (!account) return null;
   const secrets = store.secrets.open(account.credentials, `account:${account.id}`);
   if (account.type === 'bot_account') return typeof secrets.token === 'string' && secrets.token
@@ -29,19 +38,12 @@ export function accountCredentials(store: Store, accountId: string): Credentials
     ? { kind: 'github_app', appId: String(account.app_id), privateKey: secrets.private_key } : null;
 }
 
-/** The account's long-lived token; a GitHub App account mints one per check instead. */
-export function accountToken(store: Store, accountId: string): string | null {
-  const credentials = accountCredentials(store, accountId);
-  return credentials?.kind === 'bot_account' ? credentials.token : null;
-}
-
-const INSTALLED = 'SELECT repository_id FROM installed_repositories WHERE installed=1';
 /**
- * Drops the cached status of repositories no installation lists any more. Callers run it in the same write that marks
- * repositories as uninstalled; the check also runs it to clear rows an older version left behind.
+ * Drops the cached status of repositories no installation lists any more. Callers run it in the PostgreSQL transaction
+ * that marks repositories as uninstalled; the check also runs it to clear rows an older version left behind.
  */
-export function dropUninstalledIntegrations(store: Store): void {
-  store.run(`DELETE FROM repo_integrations WHERE repository_id NOT IN (${INSTALLED})`);
+export async function dropUninstalledIntegrations(sql: Queryable): Promise<void> {
+  await sql`DELETE FROM repo_integrations r WHERE NOT EXISTS (SELECT 1 FROM installed_repositories i WHERE i.repository_id = r.repository_id AND i.installed)`;
 }
 
 /**
@@ -120,7 +122,7 @@ export class IntegrationChecker {
   }
 
   private async dashboard(full: string, _token: string): Promise<{ state: DashboardState; detail: string }> {
-    const row = publishedRepositories(this.store).find(row => String(row.full_name).toLowerCase() === full.toLowerCase());
+    const row = (await publishedRepositories(this.store)).find(row => String(row.full_name).toLowerCase() === full.toLowerCase());
     if (!row) return { state: 'none', detail: '看板已关闭' };
     if (!independentBoardOrigin(this.store)) return { state: 'none', detail: '需先配置公开看板独立域名' };
     return row.active_path
@@ -130,14 +132,15 @@ export class IntegrationChecker {
 
   /** Checks one installed repository; a repository no installation lists is not checked and loses its cached row. */
   async check(repositoryId: string): Promise<Json | null> {
-    const installed = this.store.get('SELECT * FROM installed_repositories WHERE repository_id=? AND installed=1', repositoryId);
-    if (!installed) { this.store.run('DELETE FROM repo_integrations WHERE repository_id=?', repositoryId); return null; }
-    const source = this.store.get('SELECT * FROM repositories WHERE id=?', repositoryId) || installed;
-    const full = String(source.full_name), now = new Date().toISOString();
+    const [installed] = await this.store.pg.sql`SELECT full_name, account_id FROM installed_repositories
+      WHERE repository_id=${repositoryId} AND installed ORDER BY account_id COLLATE "C" LIMIT 1`;
+    if (!installed) { await this.store.pg.sql`DELETE FROM repo_integrations WHERE repository_id=${repositoryId}`; return null; }
+    const source = this.store.directory.project(repositoryId) || installed;
+    const full = String(source.full_name), now = new Date();
     const unknown = (detail: string) => ({ gate: { state: 'unknown' as GateState, detail }, dashboard: { state: 'unknown' as DashboardState, detail } });
     let result = unknown('账号没有保存可用的 GitHub 凭据');
     const accountId = String(source.account_id);
-    const credentials = accountCredentials(this.store, accountId);
+    const credentials = await accountCredentials(this.store, accountId);
     if (credentials?.kind === 'bot_account') {
       const bucket = userBucket(accountId);
       const [gate, dashboard] = await Promise.all([this.gate(full, credentials.token, bucket), this.dashboard(full, credentials.token)]);
@@ -163,19 +166,17 @@ export class IntegrationChecker {
     return this.save(repositoryId, result, now);
   }
 
-  private save(repositoryId: string, result: { gate: { state: GateState; detail: string }; dashboard: { state: DashboardState; detail: string } }, now: string): Json {
+  private async save(repositoryId: string, result: { gate: { state: GateState; detail: string }; dashboard: { state: DashboardState; detail: string } }, now: Date): Promise<Json> {
     const { gate, dashboard } = result;
-    this.store.run(`INSERT INTO repo_integrations(repository_id,gate_state,gate_detail,dashboard_state,dashboard_detail,checked_at)
-      VALUES(?,?,?,?,?,?) ON CONFLICT(repository_id) DO UPDATE SET gate_state=excluded.gate_state,gate_detail=excluded.gate_detail,
-      dashboard_state=excluded.dashboard_state,dashboard_detail=excluded.dashboard_detail,checked_at=excluded.checked_at`,
-    repositoryId, gate.state, gate.detail, dashboard.state, dashboard.detail, now);
-    return this.view(repositoryId)!;
+    const [row] = oldRows(await this.store.pg.sql`INSERT INTO repo_integrations(repository_id,gate_state,gate_detail,dashboard_state,dashboard_detail,checked_at)
+      VALUES(${repositoryId},${gate.state},${gate.detail},${dashboard.state},${dashboard.detail},${now}) ON CONFLICT(repository_id) DO UPDATE SET gate_state=excluded.gate_state,
+      gate_detail=excluded.gate_detail,dashboard_state=excluded.dashboard_state,dashboard_detail=excluded.dashboard_detail,checked_at=excluded.checked_at
+      RETURNING *, ${boardName(this.store.pg.sql)} AS board_full_name`);
+    return this.view(row as Row, await boardStatus(this.store, repositoryId));
   }
 
-  private view(repositoryId: string): Json | null {
-    const row: Row | undefined = this.store.get('SELECT * FROM repo_integrations WHERE repository_id=?', repositoryId);
-    if (!row) return null;
-    const publication = boardStatus(this.store, repositoryId);
+  private view(row: Row, publication: BoardStatus): Json {
+    const repositoryId = String(row.repository_id);
     const origin = effectiveBoardOrigin(this.store);
     return { repository_id: row.repository_id, gate_state: row.gate_state, gate_detail: row.gate_detail,
       dashboard_state: publication.state === 'published' ? 'published' : publication.state === 'collecting' ? 'registered' : 'none',
@@ -187,13 +188,17 @@ export class IntegrationChecker {
             ? '已由 bot 在独立公开看板域名托管'
             : '已由 bot 托管，等待首轮采集', checked_at: row.checked_at,
       dashboard_url: origin ? origin + '/dashboard/' : null,
-      board_url: origin ? boardLocation(origin, String(this.store.get('SELECT full_name FROM installed_repositories WHERE repository_id=? LIMIT 1', repositoryId)?.full_name)).url : null,
+      board_url: origin ? boardLocation(origin, String(row.board_full_name)).url : null,
       stale: Date.now() - Date.parse(String(row.checked_at)) > CACHE_MS };
   }
 
   /** Cached status of installed repositories only; a repository without a row shows as not checked yet. */
-  cached(): Json[] {
-    return this.store.all(`SELECT repository_id FROM repo_integrations WHERE repository_id IN (${INSTALLED}) ORDER BY repository_id`)
-      .map(row => this.view(String(row.repository_id))).filter((row): row is Json => !!row);
+  async cached(): Promise<Json[]> {
+    const sql = this.store.pg.sql;
+    const rows = oldRows(await sql`SELECT *, ${boardName(sql)} AS board_full_name FROM repo_integrations WHERE EXISTS (SELECT 1 FROM installed_repositories i
+      WHERE i.repository_id = repo_integrations.repository_id AND i.installed) ORDER BY repository_id`);
+    // Every row's publication state from one read.
+    const publications = await boardStatuses(this.store, rows.map(row => String(row.repository_id)));
+    return rows.map(row => this.view(row as Row, publications.get(String(row.repository_id))!));
   }
 }

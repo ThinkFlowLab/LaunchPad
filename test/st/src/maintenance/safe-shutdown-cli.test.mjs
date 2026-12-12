@@ -5,20 +5,21 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, storeDatabaseUrl } from '../../../fixtures/store.mjs';
 import { SafeShutdown, safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
+import { auditGet } from '../../../fixtures/identity-copies.mjs';
 
-// The deploy's CLI (#1463) runs next to the control plane and talks to it only through control.sqlite: it writes a
+// The deploy's CLI (#1463) runs next to the control plane and talks to it only through PostgreSQL: it writes a
 // request, the running process takes it up and writes its progress back.
 async function cliFixture(t, work, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'safe-shutdown-')), database = join(directory, 'control.sqlite');
-  const store = new Store(database, randomBytes(32)), pause = new SafeShutdown({ log: () => {}, graceMs: 200, ...options });
-  pause.attach(store, 100); pause.provide('engine', work);
+  const store = await openStore(database, randomBytes(32)), pause = new SafeShutdown({ log: () => {}, graceMs: 200, ...options });
+  await pause.attach(store, 100); pause.provide('engine', work);
   t.after(() => { pause.reset(); store.close(); rmSync(directory, { recursive: true, force: true }); });
   // onOutput sees the CLI's progress as it is printed, so a test can change the work only after the CLI saw it.
   const cli = (args, onOutput = () => {}) => new Promise(resolve => {
-    const child = spawn(process.execPath, ['dist/safe-shutdown.js', ...args], { env: { ...process.env, BOT_DATABASE_PATH: database } });
+    const child = spawn(process.execPath, ['dist/safe-shutdown.js', ...args], { env: { ...process.env, BOT_DATABASE_URL: storeDatabaseUrl(database) } });
     let out = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
     for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { out += chunk; onOutput(out); });
@@ -75,5 +76,5 @@ test('super administrators pause and lift through the admin API', async t => {
   assert.deepEqual([read.status, read.value.pausing], [200, true]);
   const lifted = await admin('/api/maintenance/safe-shutdown', 'DELETE', {});
   assert.deepEqual([lifted.status, lifted.value.pausing, lifted.value.status.state], [200, false, 'cancelled']);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='maintenance.safe_shutdown' AND resource_id='pause'"));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='maintenance.safe_shutdown' AND resource_id='pause'")));
 });

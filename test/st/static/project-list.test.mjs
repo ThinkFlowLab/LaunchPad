@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {harness,setup,account,repository,testPassword} from '../../fixtures/helpers.mjs';
 import {loadConsole} from '../../fixtures/console-page.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 for (const view of ['project_admin', 'super_admin', 'hidden']) {
   test(`${view} project list groups by owner id in first-seen order, with login and name fallbacks`, async () => {
@@ -396,9 +397,9 @@ test('project list endpoints filter before taking 50 rows and never expand admin
   const h = await harness(t), {admin} = await setup(h), a = await account(admin);
   for (let i = 0; i < 53; i++) {
     const id = String(1000 + i), owner = i % 2 ? '20' : '10', name = `fixture/project-${id}`;
-    h.store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, name, owner, a.id);
-    h.store.run('INSERT INTO policies(repository_id) VALUES(?)', id);
-    h.store.run('INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(?,?,?,?,1,?)', a.id, id, name, owner, new Date().toISOString());
+    await seed(h.store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, name, owner, a.id);
+    await seed(h.store, 'INSERT INTO policies(repository_id) VALUES(?)', id);
+    await seed(h.store, 'INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(?,?,?,?,1,?)', a.id, id, name, owner, new Date().toISOString());
   }
   const ids = result => result.value.repositories.map(row => row.id);
   for (const endpoint of ['/api/repositories', '/api/installations']) {
@@ -418,7 +419,7 @@ test('project list endpoints filter before taking 50 rows and never expand admin
   assert.deepEqual(ids(await member('/api/repositories?owner_id=20&limit=50')), ['1001']);
   assert.deepEqual(ids(await member('/api/repositories?repository_id=1002&limit=50')), []);
   assert.equal((await member('/api/installations?limit=50')).status, 403);
-  h.store.run('UPDATE installed_repositories SET hidden=1');
+  await seed(h.store, 'UPDATE installed_repositories SET hidden=1');
   const hidden = '/api/installations/hidden';
   assert.equal(ids(await admin(hidden + '?limit=50&offset=0')).length, 50);
   assert.deepEqual(ids(await admin(hidden + '?limit=50&offset=50')), ['1050', '1051', '1052']);
@@ -429,14 +430,11 @@ test('project list endpoints filter before taking 50 rows and never expand admin
 
 test('installation name search applies to visible records before pagination', async t => {
   const h = await harness(t), {admin} = await setup(h), a = await account(admin);
-  const insert = h.store.db.prepare(`INSERT INTO installed_repositories
-    (account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,?,?)`);
-  const synced = new Date().toISOString();
-  h.store.transaction(() => {
-    for (let i = 100; i < 151; i++) insert.run(a.id, String(i), `alpha/app-${i}`, '10', 'alpha', 0, synced);
-    insert.run(a.id, '201', 'zeta/widget', '20', 'new-zeta', 0, synced);
-    insert.run(a.id, '202', 'zeta/widget-hidden', '20', 'new-zeta', 1, synced);
-  });
+  const synced = new Date().toISOString(), rows = [];
+  for (let i = 100; i < 151; i++) rows.push([a.id, String(i), `alpha/app-${i}`, '10', 'alpha', 0, synced]);
+  rows.push([a.id, '201', 'zeta/widget', '20', 'new-zeta', 0, synced], [a.id, '202', 'zeta/widget-hidden', '20', 'new-zeta', 1, synced]);
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at)
+    VALUES${rows.map(() => '(?,?,?,?,?,1,?,?)').join(',')}`, ...rows.flat());
   const ids = async (query, offset = 0) => {
     const params = new URLSearchParams({q: query, offset: String(offset), limit: '50'});
     const response = await admin('/api/installations?' + params);
@@ -458,19 +456,19 @@ test('installation name search applies to visible records before pagination', as
 test('project lists count all executing and queued tasks without including waiting or finished work, within administrator scope',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);
   await repository(admin,a.id,'101');await repository(admin,a.id,'202');
-  const insert=(id,repo,status)=>h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)',id,repo,'review.issue',status,'fixture task');
-  insert('running','101','running');insert('other','202','running');
-  for(let i=0;i<65;i++)insert('queued-'+i,'101','queued');
-  for(const status of ['waiting_configuration','waiting_environment','waiting_pr_head','retry_wait','failed','succeeded','completed','cancelled','superseded'])insert(status,'101',status);
+  const insert=async (id,repo,status)=>await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)',id,repo,'review.issue',status,'fixture task');
+  await insert('running','101','running');await insert('other','202','running');
+  for(let i=0;i<65;i++)await insert('queued-'+i,'101','queued');
+  for(const status of ['waiting_configuration','waiting_environment','waiting_pr_head','retry_wait','failed','succeeded','completed','cancelled','superseded'])await insert(status,'101',status);
   const counts=rows=>rows.map(r=>[r.id,r.running_tasks,r.queued_tasks]);
   assert.deepEqual(counts((await admin('/api/repositories')).value.repositories),[['101',1,65],['202',1,0]]);
   assert.deepEqual(counts((await admin('/api/installations')).value.repositories),[['101',1,65],['202',1,0]]);
   for(const status of ['preparing','implementing','validating','publishing','result_ready']){
-    h.store.run('UPDATE tasks SET status=? WHERE id=?',status,'running');
+    await seed(h.store, 'UPDATE tasks SET status=? WHERE id=?',status,'running');
     assert.equal((await admin('/api/repositories')).value.repositories[0].running_tasks,1);
   }
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id='running'");
-  h.store.run("UPDATE tasks SET status='running' WHERE id='queued-0'");
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id='running'");
+  await seed(h.store, "UPDATE tasks SET status='running' WHERE id='queued-0'");
   assert.deepEqual(counts((await admin('/api/repositories')).value.repositories),[['101',1,64],['202',1,0]]);
   const password=testPassword();await admin('/api/users','POST',{username:'member',password,repository_ids:['101']});
   const member=h.client();await member('/api/auth/login','POST',{username:'member',password});

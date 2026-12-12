@@ -1,3 +1,4 @@
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -17,22 +18,24 @@ import { assistantManager } from '../../../fixtures/assistant-computer-fixture.m
 import { lendSessionWorkspaces } from '../../../fixtures/scripted-roles.mjs';
 import { digest } from '../../../../dist/core/security.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
 const say = (res, content) => answer(res, { role: 'assistant', content });
 const answer = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
 const call = (res, name, args) => answer(res, { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const results = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-const delivered = (f, source) => until(() => f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', source), r => r && r.state === 'sent');
+const delivered = (f, source) => until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', source)), r => r && r.state === 'sent');
 const fileEvent = (key, chat = 'oc_private', name = 'notes.txt') => envelope('', { message: { chat_id: chat, message_type: 'file', content: JSON.stringify({ file_key: key, file_name: name }) } });
 async function group(f) {
   await shareAssistantModel(f);
   f.groupModelId = f.assistantModel.id;
   return boundGroup(f);
 }
-function localTurn(f, chat, event) {
-  const revision = f.h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat.id).context_revision;
-  const guard = () => { f.service.source(event); assert.equal(f.h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat.id).context_revision, revision); };
+async function localTurn(f, chat, event) {
+  const revision = (await channelGet(f.h.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat.id)).context_revision;
+  const guard = async () => { f.service.source(event); assert.equal((await channelGet(f.h.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat.id)).context_revision, revision); };
   return new MediaTurn(f.service.media, chat.id, event.message_id, guard, {}, () => {}, undefined, 'fixture-fence');
 }
 
@@ -84,7 +87,7 @@ test('a bound private chat reads real file bytes and sends a rich reply with mul
   assert.deepEqual(f.wire.state.uploads.map(u => u.data.toString()), ['Actual inbound contents: verified 42.\n', 'Processed actual input: 42']);
   assert.ok(f.wire.sent.every(s => s.receive_id === 'oc_private'));
   assert.ok(f.wire.state.uploads.every(u => !u.name.includes('/')));
-  const resource = f.h.store.get('SELECT * FROM channel_resources WHERE id=?', seen);
+  const resource = (await channelGet(f.h.store, 'SELECT * FROM channel_resources WHERE id=?', seen));
   assert.ok(!resource.payload.includes('verified 42')); assert.ok(!JSON.stringify(f.requests).includes('fixture-feishu-app-secret'));
   const local = (await f.admin('/api/channels/chats/' + resource.chat_id + '/messages')).value;
   assert.equal(local.messages[0].resources[0].state, 'ready'); assert.ok(!JSON.stringify(local).includes('file_notes'));
@@ -118,7 +121,7 @@ test('a bound group inspects a real post image through the model and sends previ
   assert.deepEqual(f.wire.sent.map(s => s.msg_type), ['post', 'image', 'image', 'file']);
   assert.ok(f.wire.sent.every(s => s.url.endsWith('/' + message.message_id + '/reply') && s.reply_in_thread));
   assert.equal(f.wire.state.uploads.filter(u => u.image).length, 2);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM channel_messages WHERE chat_id=? AND sender_type='app'", chat.id).n, 4);
+  assert.equal((await channelGet(f.h.store, "SELECT count(*) n FROM channel_messages WHERE chat_id=? AND sender_type='app'", chat.id)).n, 4);
   assert.equal(new Set(f.wire.sent.map(s => s.uuid)).size, 4);
 });
 
@@ -133,29 +136,29 @@ test('partial/ambiguous delivery survives a channel worker restart without resen
     if (url.endsWith('/files') && f.wire.state.uploads.length === 2 && fail) { fail = false; return Response.json({ code: 999 }, { status: 503 }); }
   };
   const receipt = await post(f.h, f.id, envelope('Create two files')), source = receipt.value.operation_id;
-  const retry = await until(() => f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', source), r => r?.state === 'retry');
+  const retry = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', source)), r => r?.state === 'retry');
   assert.deepEqual(f.wire.sent.map(s => s.msg_type), ['post', 'file']);
   f.service.close(); await f.service.drain();
   const reopened = new ChannelService(f.h.store, f.service.management, f.service.options); t.after(() => reopened.close());
-  f.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', retry.id);
+  await seed(f.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', retry.id);
   f.wire.state.lostSendResponses = 1; await reopened.tick();
-  assert.equal(f.wire.sent.length, 3); assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', retry.id).state, 'retry');
+  assert.equal(f.wire.sent.length, 3); assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', retry.id)).state, 'retry');
   const uploads = f.wire.state.uploads.length;
-  f.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', retry.id); await reopened.tick();
-  assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', retry.id).state, 'sent');
+  await seed(f.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', retry.id); await reopened.tick();
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', retry.id)).state, 'sent');
   assert.equal(f.wire.sent.length, 3); assert.equal(f.wire.state.uploads.length, uploads);
-  assert.deepEqual(f.h.store.all('SELECT state FROM channel_outbox_parts WHERE outbox_id=?', retry.id).map(p => p.state), ['sent', 'sent', 'sent']);
+  assert.deepEqual((await channelAll(f.h.store, 'SELECT state FROM channel_outbox_parts WHERE outbox_id=?', retry.id)).map(p => p.state), ['sent', 'sent', 'sent']);
   // A crash after remote acceptance and before the local receipt is indistinguishable after Feishu's one-hour window.
-  f.h.store.run("UPDATE channel_outbox_parts SET state='sending',first_attempt=? WHERE outbox_id=? AND part=2", Date.now() - 3600001, retry.id);
-  f.h.store.run("UPDATE channel_outbox SET state='retry',next_attempt=0 WHERE id=?", retry.id); await reopened.tick();
-  assert.equal(f.h.store.get('SELECT last_error FROM channel_outbox WHERE id=?', retry.id).last_error, 'channel_delivery_unknown');
+  await seed(f.h.store, "UPDATE channel_outbox_parts SET state='sending',first_attempt=? WHERE outbox_id=? AND part=2", Date.now() - 3600001, retry.id);
+  await seed(f.h.store, "UPDATE channel_outbox SET state='retry',next_attempt=0 WHERE id=?", retry.id); await reopened.tick();
+  assert.equal((await channelGet(f.h.store, 'SELECT last_error FROM channel_outbox WHERE id=?', retry.id)).last_error, 'channel_delivery_unknown');
   assert.equal(f.wire.sent.length, 3); assert.equal(f.wire.state.uploads.length, uploads);
 });
 
 test('resources are isolated by chat, bounded on streaming download, and erased on recall and retention including delayed history', async t => {
   const f = await channelFixture(t), chat = await privateChat(f);
   const event = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_local'));
-  f.service.ledger.accept(event); const turn = localTurn(f, chat, event);
+  await f.service.ledger.accept(event); const turn = (await localTurn(f, chat, event));
   const id = (await turn.execute('list_message_resources', {})).resources[0].resource_id;
   const other = await privateChat(f, 'ou_alice', f.principal, 'oc_other');
   const foreign = new MediaTurn(f.service.media, other.id, event.message_id, () => {}, {}, () => {});
@@ -174,41 +177,41 @@ test('resources are isolated by chat, bounded on streaming download, and erased 
   };
   await assert.rejects(turn.execute('read_message_resource', { resource_id: id }), /channel_resource_too_large/);
   assert.ok(!existsSync(channelResourcePath(f.h.store, id)));
-  assert.ok(!f.h.store.secrets.open(f.h.store.get('SELECT payload FROM channel_resources WHERE id=?', id).payload, 'channel-resource:' + id).data);
+  assert.ok(!f.h.store.secrets.open((await channelGet(f.h.store, 'SELECT payload FROM channel_resources WHERE id=?', id)).payload, 'channel-resource:' + id).data);
   f.wire.state.mediaHandler = null; f.wire.state.resources.set('file_local', { data: Buffer.from('retained contents'), mime: 'text/plain' });
   assert.equal((await turn.execute('read_message_resource', { resource_id: id })).text, 'retained contents');
   assert.ok(existsSync(channelResourcePath(f.h.store, id)));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resource_data WHERE resource_id=?', id).n, 0);
-  f.service.ledger.accept({ ...event, kind: 'message_recalled', updated_at: Date.now() });
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resources WHERE id=?', id).n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resource_data WHERE resource_id=?', id)).n, 0);
+  await f.service.ledger.accept({ ...event, kind: 'message_recalled', updated_at: Date.now() });
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resources WHERE id=?', id)).n, 0);
   assert.ok(!existsSync(channelResourcePath(f.h.store, id)));
   await assert.rejects(turn.execute('read_message_resource', { resource_id: id }));
-  f.service.ledger.accept(event); assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resources WHERE id=?', id).n, 0);
+  await f.service.ledger.accept(event); assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resources WHERE id=?', id)).n, 0);
   // Retention removes messages strictly before its cutoff; fast storage may otherwise finish in the same millisecond.
   const retained = fileEvent('file_next'); retained.event.message.create_time = String(Date.now() - 1000);
-  const next = f.service.adapter(f.service.connector(f.id)).normalize(retained); f.service.ledger.accept(next);
-  const nextTurn = localTurn(f, chat, next), nextId = (await nextTurn.execute('list_message_resources', {})).resources[0].resource_id;
+  const next = f.service.adapter(f.service.connector(f.id)).normalize(retained); await f.service.ledger.accept(next);
+  const nextTurn = (await localTurn(f, chat, next)), nextId = (await nextTurn.execute('list_message_resources', {})).resources[0].resource_id;
   f.wire.state.resources.set('file_next', { data: Buffer.from('cleanup target'), mime: 'text/plain' });
   assert.equal((await nextTurn.execute('read_message_resource', { resource_id: nextId })).text, 'cleanup target');
   assert.ok(existsSync(channelResourcePath(f.h.store, nextId)));
-  const current = f.h.store.get('SELECT * FROM channel_chats WHERE id=?', chat.id);
-  f.service.ledger.cleanup(chat.id, Date.now(), current.revision);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resources WHERE chat_id=?', chat.id).n, 0);
+  const current = (await channelGet(f.h.store, 'SELECT * FROM channel_chats WHERE id=?', chat.id));
+  await f.service.ledger.cleanup(chat.id, Date.now(), current.revision);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resources WHERE chat_id=?', chat.id)).n, 0);
   assert.ok(!existsSync(channelResourcePath(f.h.store, nextId)));
 });
 
 test('missing resource scope is actionable and a recall racing a download cannot save or return its bytes', async t => {
   const f = await channelFixture(t), chat = await privateChat(f);
-  const event = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_scope')); f.service.ledger.accept(event);
-  const turn = localTurn(f, chat, event), id = (await turn.execute('list_message_resources', {})).resources[0].resource_id;
+  const event = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_scope')); await f.service.ledger.accept(event);
+  const turn = (await localTurn(f, chat, event)), id = (await turn.execute('list_message_resources', {})).resources[0].resource_id;
   f.wire.state.mediaHandler = async () => Response.json({ code: 99991672 }, { status: 403 });
   await assert.rejects(turn.execute('read_message_resource', { resource_id: id }), /channel_resource_permission_required/);
   let release, started = false; const gate = new Promise(r => { release = r; });
   f.wire.state.mediaHandler = async () => { started = true; await gate; return new Response('late bytes', { headers: { 'Content-Type': 'text/plain' } }); };
   const read = turn.execute('read_message_resource', { resource_id: id });
   const rejected = assert.rejects(read); await until(() => started);
-  f.service.ledger.accept({ ...event, kind: 'message_recalled', updated_at: Date.now() }); release(); await rejected;
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resources WHERE id=?', id).n, 0);
+  await f.service.ledger.accept({ ...event, kind: 'message_recalled', updated_at: Date.now() }); release(); await rejected;
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resources WHERE id=?', id)).n, 0);
   assert.ok(!existsSync(channelResourcePath(f.h.store, id)));
 });
 
@@ -222,7 +225,7 @@ test('the assistant computer imports and exports binary bytes in HOME and /tmp, 
     const file = await computer.exportFile(path, inboundBytes); assert.deepEqual(file.data, png); assert.equal(file.name, 'input.png');
   }
   // The bytes travel to the computer in its own calls, never through a sealed tool receipt.
-  assert.equal(store.get("SELECT count(*) n FROM service_role_operations").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM service_role_operations").n, 0);
   await computer.execute('run_command', { command: 'ln -s input.png ~/alias.png && ln -s /tmp/input.png tmp-alias.png' });
   for (const path of ['~/alias.png', 'tmp-alias.png']) await assert.rejects(computer.exportFile(path, inboundBytes), /invalid_path|regular_file_required/, path);
   for (const path of ['/etc/passwd', '~/../outside', 'https://example.test/a', '~']) await assert.rejects(computer.exportFile(path, inboundBytes), undefined, path);
@@ -240,49 +243,49 @@ test('a revoked group binding during upload blocks the image send and cross-proj
     return say(res,'Image follows.');
   };
   f.wire.state.mediaHandler=async url=>{
-    if(url.endsWith('/images'))f.h.store.run('UPDATE channel_service_bindings SET enabled=0,revision=revision+1 WHERE chat_id=?',chat.id);
+    if(url.endsWith('/images'))await seed(f.h.store, 'UPDATE channel_service_bindings SET enabled=0,revision=revision+1 WHERE chat_id=?',chat.id);
   };
   const event=inGroup('');Object.assign(event.event.message,{message_type:'image',content:'{"image_key":"img_revoke"}'});
   const receipt=await post(f.h,f.id,event),source=receipt.value.operation_id;
-  await until(()=>f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?',source),r=>r?.state==='failed');
+  await until(async ()=>(await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?',source)),r=>r?.state==='failed');
   assert.ok(f.wire.sent.every(s=>s.msg_type!=='image'));
-  const resource=f.h.store.get("SELECT * FROM channel_resources WHERE chat_id=? AND kind='incoming'",chat.id);
-  f.h.store.run("UPDATE channel_resources SET kind='artifact',project_id='201',fence='scope' WHERE id=?",resource.id);
+  const resource=(await channelGet(f.h.store, "SELECT * FROM channel_resources WHERE chat_id=? AND kind='incoming'",chat.id));
+  await seed(f.h.store, "UPDATE channel_resources SET kind='artifact',project_id='201',fence='scope' WHERE id=?",resource.id);
   const foreign=new MediaTurn(f.service.media,chat.id,event.event.message.message_id,()=>{},{},()=>{throw new Error('project out of scope');},undefined,'scope');
   await assert.rejects(foreign.execute('attach_message_resource',{resource_id:resource.id}),/project out of scope/);
 });
 
 test('unsupported binary/images and limits return explicit tool outcomes without fetching model-provided addresses', async t=>{
   const f=await channelFixture(t),chat=await privateChat(f);
-  const event=f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_binary','oc_private','data.bin'));f.service.ledger.accept(event);
-  const turn=localTurn(f,chat,event),id=(await turn.execute('list_message_resources',{})).resources[0].resource_id;
+  const event=f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_binary','oc_private','data.bin'));await f.service.ledger.accept(event);
+  const turn=(await localTurn(f,chat,event)),id=(await turn.execute('list_message_resources',{})).resources[0].resource_id;
   f.wire.state.resources.set('file_binary',{data:Buffer.from([0,1,2,3]),mime:'application/octet-stream'});
   assert.equal((await turn.execute('read_message_resource',{resource_id:id})).error,'channel_binary_requires_computer');
   await assert.rejects(turn.execute('view_message_image',{resource_id:id}),/channel_image_format_unsupported/);
   assert.equal(f.wire.state.resourceRequests.length,1);
   for(let i=0;i<20;i++)await turn.execute('create_reply_file',{name:'report-'+i+'.txt',content:'text'});
   await assert.rejects(turn.execute('create_reply_file',{name:'overflow.txt',content:'text'}),/channel_attachment_limit/);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM channel_resources WHERE kind='artifact'").n,20);
+  assert.equal((await channelGet(f.h.store, "SELECT count(*) n FROM channel_resources WHERE kind='artifact'")).n,20);
 });
 
 test('a legacy pending send retains its original interactive payload and UUID; historical metadata is materialized without a download',async t=>{
   const f=await channelFixture(t),chat=await privateChat(f);clearInterval(f.service.timer);
-  const event=f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_historical'));f.service.ledger.accept(event);
-  f.h.store.run('DELETE FROM channel_resources WHERE chat_id=?',chat.id);
-  const local=f.service.ledger.query(chat.id,{message_id:event.message_id});
+  const event=f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_historical'));await f.service.ledger.accept(event);
+  await seed(f.h.store, 'DELETE FROM channel_resources WHERE chat_id=?',chat.id);
+  const local=(await f.service.ledger.query(chat.id,{message_id:event.message_id}));
   assert.equal(local.messages[0].resources.length,1);assert.equal(f.wire.state.resourceRequests.length,0);
-  const out=f.service.post(chat,'Legacy card','legacy-message','legacy-source',{});
-  const row=f.h.store.get('SELECT * FROM channel_outbox WHERE id=?',out),payload=f.h.store.secrets.open(row.payload,'channel-outbox:'+out);
+  const out=await f.service.post(chat,'Legacy card','legacy-message','legacy-source',{});
+  const row=(await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE id=?',out)),payload=f.h.store.secrets.open(row.payload,'channel-outbox:'+out);
   // Unprotected informational card, as stored before the new parts table existed.
   delete payload.protection;
   delete payload.delivery.format_version;
-  f.h.store.run("UPDATE channel_outbox SET attempts=1,state='retry',payload=?,next_attempt=0 WHERE id=?",f.h.store.secrets.seal(payload,'channel-outbox:'+out),out);
+  await seed(f.h.store, "UPDATE channel_outbox SET attempts=1,state='retry',payload=?,next_attempt=0 WHERE id=?",f.h.store.secrets.seal(payload,'channel-outbox:'+out),out);
   await f.service.tick();
   assert.equal(f.wire.sent.length,1);assert.equal(f.wire.sent[0].msg_type,'interactive');assert.equal(f.wire.sent[0].uuid,digest(out).slice(0,50));
   // A new send interrupted before part initialization is still modern, even with attempts > 0.
-  const modern=f.service.post(chat,'**Modern reply**','modern-message','modern-source',{}),current=f.h.store.get('SELECT * FROM channel_outbox WHERE id=?',modern);
+  const modern=await f.service.post(chat,'**Modern reply**','modern-message','modern-source',{}),current=(await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE id=?',modern));
   const queued=f.h.store.secrets.open(current.payload,'channel-outbox:'+modern);delete queued.protection;
-  f.h.store.run("UPDATE channel_outbox SET attempts=1,state='retry',payload=?,next_attempt=0 WHERE id=?",f.h.store.secrets.seal(queued,'channel-outbox:'+modern),modern);
+  await seed(f.h.store, "UPDATE channel_outbox SET attempts=1,state='retry',payload=?,next_attempt=0 WHERE id=?",f.h.store.secrets.seal(queued,'channel-outbox:'+modern),modern);
   await f.service.tick();assert.equal(f.wire.sent[1].msg_type,'post');
 });
 
@@ -303,8 +306,8 @@ test('encrypted file storage seals bytes with AAD and SHA-256, keeps SQLite clea
   const f = await channelFixture(t), chat = await privateChat(f);
   const eventA = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_alpha', 'oc_private', 'alpha.txt'));
   const eventB = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_beta', 'oc_private', 'beta.txt'));
-  f.service.ledger.accept(eventA); f.service.ledger.accept(eventB);
-  const turnA = localTurn(f, chat, eventA), turnB = localTurn(f, chat, eventB);
+  await f.service.ledger.accept(eventA); await f.service.ledger.accept(eventB);
+  const turnA = (await localTurn(f, chat, eventA)), turnB = (await localTurn(f, chat, eventB));
   const idA = (await turnA.execute('list_message_resources', {})).resources[0].resource_id;
   const idB = (await turnB.execute('list_message_resources', {})).resources[0].resource_id;
   f.wire.state.resources.set('file_alpha', { data: Buffer.from('secret-alpha-payload'), mime: 'text/plain' });
@@ -316,7 +319,7 @@ test('encrypted file storage seals bytes with AAD and SHA-256, keeps SQLite clea
   // Second read hits disk cache, zero rows in SQLite channel_resource_data.
   assert.equal((await turnA.execute('read_message_resource', { resource_id: idA })).text, 'secret-alpha-payload');
   assert.equal(f.wire.state.resourceRequests.length, 2);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resource_data').n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resource_data')).n, 0);
 
   const fileA = channelResourcePath(f.h.store, idA), fileB = channelResourcePath(f.h.store, idB);
   const rawA = readFileSync(fileA);
@@ -328,7 +331,7 @@ test('encrypted file storage seals bytes with AAD and SHA-256, keeps SQLite clea
   const artifact = await turnA.execute('create_reply_file', { name: 'out.txt', content: 'artifact-body' });
   const artifactFile = channelResourcePath(f.h.store, artifact.resource_id);
   assert.ok(existsSync(artifactFile));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resource_data').n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resource_data')).n, 0);
   assert.equal((await turnA.bytes(artifact.resource_id)).data.toString(), 'artifact-body');
 
   // Transplanting resource B's ciphertext onto resource A's path must fail AAD verification.
@@ -349,22 +352,22 @@ test('encrypted file storage seals bytes with AAD and SHA-256, keeps SQLite clea
 
   // Legacy SQLite channel_resource_data records (both incoming and artifact) stay readable without re-download.
   const legacyEvent = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_legacy', 'oc_private', 'legacy.txt'));
-  f.service.ledger.accept(legacyEvent);
-  const legacyTurn = localTurn(f, chat, legacyEvent);
+  await f.service.ledger.accept(legacyEvent);
+  const legacyTurn = (await localTurn(f, chat, legacyEvent));
   const legacyId = (await legacyTurn.execute('list_message_resources', {})).resources[0].resource_id;
   const legacyBytes = Buffer.from('legacy-sqlite-bytes');
   const legacySha = createHash('sha256').update(legacyBytes).digest('hex');
-  const oldMeta = f.h.store.secrets.open(f.h.store.get('SELECT payload FROM channel_resources WHERE id=?', legacyId).payload, 'channel-resource:' + legacyId);
-  f.h.store.run('UPDATE channel_resources SET payload=? WHERE id=?',
+  const oldMeta = f.h.store.secrets.open((await channelGet(f.h.store, 'SELECT payload FROM channel_resources WHERE id=?', legacyId)).payload, 'channel-resource:' + legacyId);
+  await seed(f.h.store, 'UPDATE channel_resources SET payload=? WHERE id=?',
     f.h.store.secrets.seal({ ...oldMeta, mime: 'text/plain', size: legacyBytes.length, sha256: legacySha, state: 'ready', error: null }, 'channel-resource:' + legacyId), legacyId);
-  f.h.store.run('INSERT INTO channel_resource_data VALUES(?,?)', legacyId,
+  await seed(f.h.store, 'INSERT INTO channel_resource_data VALUES(?,?)', legacyId,
     f.h.store.secrets.seal({ data: legacyBytes.toString('base64') }, 'channel-resource-data:' + legacyId));
   assert.ok(!existsSync(channelResourcePath(f.h.store, legacyId)));
   const reqBefore = f.wire.state.resourceRequests.length;
   assert.equal((await legacyTurn.execute('read_message_resource', { resource_id: legacyId })).text, 'legacy-sqlite-bytes');
   assert.equal(f.wire.state.resourceRequests.length, reqBefore, 'legacy SQLite row read does not re-download');
   // Tampered legacy row fails with channel_resource_integrity.
-  f.h.store.run('UPDATE channel_resource_data SET payload=? WHERE resource_id=?',
+  await seed(f.h.store, 'UPDATE channel_resource_data SET payload=? WHERE resource_id=?',
     f.h.store.secrets.seal({ data: Buffer.from('wrong-bytes').toString('base64') }, 'channel-resource-data:' + legacyId), legacyId);
   await assert.rejects(legacyTurn.execute('read_message_resource', { resource_id: legacyId }), /channel_resource_integrity/);
 });
@@ -376,11 +379,11 @@ test('retention cleanup, transaction rollbacks, message edits and orphan sweep h
   const keepEnvelope = fileEvent('file_keep', 'oc_private', 'keep.txt'); keepEnvelope.event.message.create_time = String(now);
   const oldEv = f.service.adapter(f.service.connector(f.id)).normalize(oldEnvelope);
   const keepEv = f.service.adapter(f.service.connector(f.id)).normalize(keepEnvelope);
-  f.service.ledger.accept(oldEv); f.service.ledger.accept(keepEv);
+  await f.service.ledger.accept(oldEv); await f.service.ledger.accept(keepEv);
   f.wire.state.resources.set('file_old', { data: Buffer.from('expired-body'), mime: 'text/plain' });
   f.wire.state.resources.set('file_keep', { data: Buffer.from('active-body'), mime: 'text/plain' });
 
-  const oldTurn = localTurn(f, chat, oldEv), keepTurn = localTurn(f, chat, keepEv);
+  const oldTurn = (await localTurn(f, chat, oldEv)), keepTurn = (await localTurn(f, chat, keepEv));
   const oldId = (await oldTurn.execute('list_message_resources', {})).resources[0].resource_id;
   const keepId = (await keepTurn.execute('list_message_resources', {})).resources[0].resource_id;
   await oldTurn.execute('read_message_resource', { resource_id: oldId });
@@ -391,8 +394,8 @@ test('retention cleanup, transaction rollbacks, message edits and orphan sweep h
   assert.ok(existsSync(channelResourcePath(f.h.store, keepId)));
 
   // A rolled-back transaction must NOT delete files scheduled via afterCommit.
-  assert.throws(() => f.h.store.transaction(() => {
-    f.service.ledger.accept({ ...keepEv, kind: 'message_recalled', updated_at: now + 1 });
+  await assert.rejects(f.h.store.pg.transaction(async () => {
+    await f.service.ledger.accept({ ...keepEv, kind: 'message_recalled', updated_at: now + 1 });
     throw new Error('simulated_rollback');
   }), /simulated_rollback/);
   assert.ok(existsSync(channelResourcePath(f.h.store, keepId)), 'rolled-back recall kept file on disk');
@@ -404,30 +407,31 @@ test('retention cleanup, transaction rollbacks, message edits and orphan sweep h
     content: JSON.stringify({ zh_cn: { content: [[{ tag: 'img', image_key: 'img_keep' }, { tag: 'img', image_key: 'img_drop' }]] } }),
   });
   const editEv = f.service.adapter(f.service.connector(f.id)).normalize(editEnv);
-  f.service.ledger.accept(editEv);
+  await f.service.ledger.accept(editEv);
   f.wire.state.resources.set('img_keep', { data: png, mime: 'image/png' });
   f.wire.state.resources.set('img_drop', { data: png, mime: 'image/png' });
-  const editTurn = localTurn(f, chat, editEv);
+  const editTurn = (await localTurn(f, chat, editEv));
   const editResources = (await editTurn.execute('list_message_resources', {})).resources;
   const keepImg = editResources.find(r => r.name === 'image-1').resource_id;
   const dropImg = editResources.find(r => r.name === 'image-2').resource_id;
   await editTurn.bytes(keepImg); await editTurn.bytes(dropImg);
   assert.ok(existsSync(channelResourcePath(f.h.store, keepImg)));
   assert.ok(existsSync(channelResourcePath(f.h.store, dropImg)));
-  f.service.ledger.accept({ ...editEv, updated_at: editEv.updated_at + 10, raw_content: JSON.stringify({ zh_cn: { content: [[{ tag: 'img', image_key: 'img_keep' }]] } }) });
+  await f.service.ledger.accept({ ...editEv, updated_at: editEv.updated_at + 10, raw_content: JSON.stringify({ zh_cn: { content: [[{ tag: 'img', image_key: 'img_keep' }]] } }) });
   assert.ok(existsSync(channelResourcePath(f.h.store, keepImg)));
   assert.ok(!existsSync(channelResourcePath(f.h.store, dropImg)));
 
   // Scheduled retention cleanup deletes expired incoming + artifact files while preserving newer ones.
-  const rev = f.h.store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision;
-  f.service.ledger.retain(chat.id, 3, rev);
-  f.service.historySync.close();
+  // The service's own history sync would apply the retention too: stop it, and let a tick already running end.
+  f.service.historySync.close(); await until(() => !f.service.historySync.busy);
+  const rev = (await channelGet(f.h.store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision;
+  await f.service.ledger.retain(chat.id, 3, rev);
   // Run a fresh sync tick with history disabled (connector disabled won't sync history, retention still runs).
   const { ChannelHistorySync } = await import('../../../../dist/channels/history-sync.js');
   const sync = new ChannelHistorySync(f.h.store, f.service.ledger, (c, g) => f.service.adapter(c, g));
-  f.h.store.run('UPDATE channel_connectors SET enabled=0 WHERE id=?', f.id);
+  await seed(f.h.store, 'UPDATE channel_connectors SET enabled=0 WHERE id=?', f.id);
   await sync.tick(now);
-  f.h.store.run('UPDATE channel_connectors SET enabled=1 WHERE id=?', f.id);
+  await seed(f.h.store, 'UPDATE channel_connectors SET enabled=1 WHERE id=?', f.id);
   assert.ok(!existsSync(channelResourcePath(f.h.store, oldId)));
   assert.ok(!existsSync(channelResourcePath(f.h.store, oldArtifact.resource_id)));
   assert.ok(existsSync(channelResourcePath(f.h.store, keepId)));
@@ -444,7 +448,7 @@ test('retention cleanup, transaction rollbacks, message edits and orphan sweep h
   const oldDate = new Date(now - 2 * 3600_000);
   utimesSync(orphanPath, oldDate, oldDate);
   utimesSync(staleTmp, oldDate, oldDate);
-  const swept = sweepOrphanChannelResources(f.h.store, now, 3600_000);
+  const swept = (await sweepOrphanChannelResources(f.h.store, now, 3600_000));
   assert.equal(swept.count, 2); assert.equal(swept.failed, 0);
   assert.ok(!existsSync(orphanPath)); assert.ok(!existsSync(staleTmp));
   assert.ok(existsSync(freshOrphanPath), 'fresh file within grace window is preserved');
@@ -463,8 +467,8 @@ test('inbound limit aligns with Feishu 100 MiB while keeping outbound limits (10
   assert.equal(artifactBytes, 30 * 1024 * 1024);
   const f = await channelFixture(t), chat = await privateChat(f);
   const event = f.service.adapter(f.service.connector(f.id)).normalize(fileEvent('file_big', 'oc_private', 'large.bin'));
-  f.service.ledger.accept(event);
-  const turn = localTurn(f, chat, event);
+  await f.service.ledger.accept(event);
+  const turn = (await localTurn(f, chat, event));
   const id = (await turn.execute('list_message_resources', {})).resources[0].resource_id;
 
   // Content-Length above 100 MiB is rejected immediately.
@@ -480,13 +484,13 @@ test('inbound limit aligns with Feishu 100 MiB while keeping outbound limits (10
   assert.equal(loaded.data.length, 21 * 1024 * 1024);
   assert.equal(loaded.image, false);
   assert.ok(existsSync(channelResourcePath(f.h.store, id)));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_resource_data').n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_resource_data')).n, 0);
 
   // Outbound image > 10 MiB automatically downgrades to file upload (image: false); > 30 MiB fails with 413.
   const bigPng = Buffer.concat([png, Buffer.alloc(10 * 1024 * 1024)]);
   const imgEvent = f.service.adapter(f.service.connector(f.id)).normalize(envelope('', { message: { chat_id: 'oc_private', message_type: 'image', content: '{"image_key":"img_large"}' } }));
-  f.service.ledger.accept(imgEvent);
-  const imgTurn = localTurn(f, chat, imgEvent), imgId = (await imgTurn.execute('list_message_resources', {})).resources[0].resource_id;
+  await f.service.ledger.accept(imgEvent);
+  const imgTurn = (await localTurn(f, chat, imgEvent)), imgId = (await imgTurn.execute('list_message_resources', {})).resources[0].resource_id;
   f.wire.state.resources.set('img_large', { data: bigPng, mime: 'image/png' });
   const loadedImg = await imgTurn.bytes(imgId);
   assert.equal(loadedImg.mime, 'image/png');
@@ -534,8 +538,8 @@ test('bound group reads inbound interactive cards with embedded images and post 
     content: JSON.stringify({ zh_cn: { title: '录屏反馈', content: [[{ tag: 'media', file_key: 'file_post_vid', image_key: 'img_card_chart', file_name: 'repro.mp4' }]] } }),
   });
   const normalizedPost = f.service.adapter(f.service.connector(f.id)).normalize(postEvent);
-  const chat = f.service.ledger.accept(normalizedPost);
-  const postTurn = localTurn(f, chat, normalizedPost);
+  const chat = await f.service.ledger.accept(normalizedPost);
+  const postTurn = (await localTurn(f, chat, normalizedPost));
   const postResources = (await postTurn.execute('list_message_resources', {})).resources;
   assert.equal(postResources.length, 2);
   assert.ok(postResources.some(r => r.name === 'repro.mp4'));
@@ -568,7 +572,7 @@ test('large images over 2 MiB serialized request pass directly without folding t
   assert.equal(historyElided, false, 'large inline image must not fold prior text tool results');
 
   // Explicitly marking model image_input=false prevents image upload and returns clear guidance without downloading.
-  saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { image_input: false } });
+  await saveModelMetadata(f.h.store, f.assistantModel.id, { capabilities: { image_input: false } });
   const downloadsBefore = f.wire.state.resourceRequests.length;
   f.wire.state.resources.set('img_blocked_cap', { data: png, mime: 'image/png' });
   let unsupportedObservation = null, sentAnyImage = false;
@@ -598,9 +602,9 @@ test('import_message_resource -> computer processing -> view_workspace_image clo
   f.service.management.service.assistants = assistants;
   // Re-wire group binding with computer write/read/command permissions.
   const chat = await group(f);
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
   const perms = JSON.parse(binding.permissions);
-  f.h.store.run('UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
     JSON.stringify({ ...perms, computer: 'allow' }), binding.id);
 
   assert.equal(mediaPermission('view_workspace_image'), 'read_file');
@@ -695,19 +699,19 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   const ghApiUrl = 'http://127.0.0.1:' + ghServer.address().port;
 
   const f = await channelFixture(t);
-  f.h.store.run("UPDATE accounts SET credentials=? WHERE id=(SELECT account_id FROM repositories WHERE id='101')",
-    f.h.store.secrets.seal({ token: 'fixture-github-token' }, 'account:' + f.h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id));
+  await seed(f.h.store, "UPDATE accounts SET credentials=? WHERE id=(SELECT account_id FROM repositories WHERE id='101')",
+    f.h.store.secrets.seal({ token: 'fixture-github-token' }, 'account:' + copyGet(f.h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id));
   // A new Issue is an issue-tier write (#1540).
-  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
-  f.h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
+  await f.h.store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
   f.service.serviceSessions.githubUrl = ghApiUrl;
   f.service.management.service.githubUrl = ghApiUrl;
 
   // Part 1: Feishu Group Assistant attaches resource:<id> PNG + MP4 WITHOUT an assistant computer,
   // and rejects wrong Markdown syntax, cross-chat/unknown resource_id, and secret-bearing images.
   const chat = await group(f);
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
-  f.h.store.run('UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
     JSON.stringify({ ...JSON.parse(binding.permissions), github_write: 'issue' }), binding.id);
 
   const secretPng = Buffer.concat([png, Buffer.from('sk-' + 'testOnlyCredential0123456789')]);
@@ -878,7 +882,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   // Part 3: Group Assistant with a non-root session defaultCwd resolves relative workspace:<path> via mediaBaseDir.
   const baseTurn = assistants.turn.bind(assistants);
   assistants.turn = options => baseTurn({ ...options, session: options.session ?? 'grp-media-sess' });
-  f.h.store.run('UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=?,revision=revision+1 WHERE id=?',
     JSON.stringify({ ...JSON.parse(binding.permissions), github_write: 'issue', read_file: 'on', run_command: 'on' }), binding.id);
   let groupRelWriteResult;
   f.modelState.respond = async (body, res) => {

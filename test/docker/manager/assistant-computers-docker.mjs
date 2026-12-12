@@ -11,9 +11,9 @@ import { createServer } from 'node:net';
 import { mkdirSync, writeFileSync, cpSync, readdirSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { Docker } from '../../../manager/docker.mjs';
 import { AssistantComputers } from '../../../manager/assistant-computers.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 
 const tag = randomBytes(4).toString('hex'), root = resolve('.tmp/assistant-computers-docker'), work = join(root, tag);
 const deployment = 'ac457' + tag, image = `dbot-assistant-457-${tag}:test`, volume = `dbot-${deployment}-assistant-homes`, resultVolume=`dbot-${deployment}-tool-results`;
@@ -26,7 +26,7 @@ const hex = n => randomBytes(n).toString('hex');
 // The manager runs on the host here: the volume name is known, and the generation directories are made by a helper
 // container as the computers' user, the way the control plane makes them in its own container.
 class HostDocker extends Docker { async volumeName() { return volume; } }
-const docker = new HostDocker(), db = new DatabaseSync(':memory:'), resultOwners=new Set();
+const teardown = [], docker = new HostDocker(), db = await managerDatabase({ after: step => teardown.push(step) }), resultOwners=new Set();
 const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
 let computers = new AssistantComputers({ docker, db, deployment, image, homes: null, globalEnvironment: () => ({ image, env: {}, defaults: { ...globalBaseline } }), resultMount:async owner=>resultOwners.has(owner)?[{Type:'volume',Source:resultVolume,Target:'/results',ReadOnly:true,VolumeOptions:{NoCopy:true,Subpath:computerResultOwner('assistant',owner)}}]:[] });
 const fence = 'a'.repeat(64), other = 'b'.repeat(64);
@@ -237,6 +237,7 @@ try {
   evidence.result = 'failed'; evidence.error = String(error?.stack || error); console.error(error); process.exitCode = 1;
 } finally {
   await computers.shutdown().catch(() => {});
+  for (const step of teardown) await step().catch(() => {});
   for (const id of sh('docker', ['ps', '-aq', '--filter', 'label=department.bot.deployment=' + deployment]).split('\n').filter(Boolean)) sh('docker', ['rm', '-f', id]);
   try { sh('docker', ['volume', 'rm', '-f', volume, resultVolume]); } catch {}
   try { sh('docker', ['image', 'rm', '-f', image]); } catch {}

@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { evalApi } from '../../../../dist/eval/api.js';
 import { HttpError } from '../../../../dist/core/security.js';
 import { evalRunFixture } from '../../../fixtures/eval-run-fixture.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const SECRET = 'sk-fixture-secret';
 const PROMPT = 'Route the incident to the on-call owner';
@@ -185,6 +186,6 @@ test('run routes refuse non-super-admin actors before touching any run surface',
       assert.ok(error instanceof HttpError, `${method} ${path} threw ${error?.constructor?.name} instead of an HttpError: ${error?.message}`);
     }
   }
-  assert.equal(fx.store.get("SELECT count(*) AS n FROM eval_runs WHERE status!='pending'").n, 0, 'a refused actor must not move any run out of pending: starts stay exclusive to the super-admin API');
-  assert.equal(fx.store.get('SELECT count(*) AS n FROM eval_run_usage').n, 0, 'a refused actor must not meter anything');
+  assert.equal(copyGet(fx.store, "SELECT count(*) AS n FROM eval_runs WHERE status!='pending'").n, 0, 'a refused actor must not move any run out of pending: starts stay exclusive to the super-admin API');
+  assert.equal(copyGet(fx.store, 'SELECT count(*) AS n FROM eval_run_usage').n, 0, 'a refused actor must not meter anything');
 });

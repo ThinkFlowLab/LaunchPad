@@ -7,6 +7,8 @@ import { gzipSync } from 'node:zlib';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditAll } from '../../../fixtures/identity-copies.mjs';
 function makeTarGz(entries) {
   const blocks = [];
   for (const entry of entries) {
@@ -134,8 +136,8 @@ test('streaming upload, RBAC, CSRF, audit, rollback, clear, quota setting, idle 
   assert.equal((await uploadBinary(projectAdmin, '202', 'mode=replace&kind=file&target_path=bin/a', Buffer.from('a'))).status, 403);
 
   // Hold a running task claim on 101 so reconcile does NOT refresh while busy!
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t-busy','101','task.request','running','busy task')");
-  h.store.run("INSERT INTO task_claims VALUES('t-busy','101','claim-1',?)", new Date().toISOString());
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t-busy','101','task.request','running','busy task')");
+  await seed(h.store, "INSERT INTO task_claims VALUES('t-busy','101','claim-1',?)", new Date().toISOString());
 
   const up1 = await uploadBinary(projectAdmin, '101', 'mode=replace&kind=file&target_path=bin/tool-a&executable=1&note=v1', Buffer.from('#!/bin/sh\necho tool-a\n'));
   assert.equal(up1.status, 201);
@@ -145,7 +147,7 @@ test('streaming upload, RBAC, CSRF, audit, rollback, clear, quota setting, idle 
   assert.equal(manager.refreshes.length, 0, 'busy project computer must NOT be refreshed mid-task');
 
   // Release task claim -> idle reconcile triggers refresh and clears tools_pending!
-  h.store.run("DELETE FROM task_claims WHERE repository_id='101'");
+  await seed(h.store, "DELETE FROM task_claims WHERE repository_id='101'");
   await h.projects.reconcile();
   assert.deepEqual(manager.refreshes, ['101']);
   const afterRotate = await projectAdmin('/api/repositories/101/tools');
@@ -174,7 +176,7 @@ test('streaming upload, RBAC, CSRF, audit, rollback, clear, quota setting, idle 
   assert.deepEqual(rb.value.state.files.map(f => f.path), ['bin/tool-a']);
 
   // Verify audit records exist for published & rolled_back
-  const audits = h.store.all("SELECT action,resource_id FROM audit WHERE repository_id='101' AND action LIKE 'project_tools.%' ORDER BY rowid");
+  const audits = (await auditAll(h.store, "SELECT action,resource_id FROM audit WHERE repository_id='101' AND action LIKE 'project_tools.%' ORDER BY rowid"));
   assert.ok(audits.some(a => a.action === 'project_tools.published' && a.resource_id === 'rev-1'));
   assert.ok(audits.some(a => a.action === 'project_tools.rolled_back' && a.resource_id.startsWith('rev-1')));
 
@@ -201,12 +203,15 @@ test('streaming upload, RBAC, CSRF, audit, rollback, clear, quota setting, idle 
   const clr = await projectAdmin('/api/repositories/101/tools/clear', 'POST', { confirm: true });
   assert.equal(clr.status, 201);
   assert.equal(clr.value.state.active_revision, null);
+  // The clear started a reconcile pass, which may queue a computer refresh; a deletion while that operation is pending is
+  // refused (project_account_pending), so the pass ends first.
+  await h.projects.reconcile();
 
   // Deleting project 101 removes DB rows AND on-disk /project-tools/101 directory
   assert.ok(await lstat(join(ptRoot, '101')).catch(() => null));
   const delProject = await admin('/api/projects/101', 'DELETE', { confirm: true });
   assert.equal(delProject.status, 200);
   assert.equal(await lstat(join(ptRoot, '101')).catch(() => null), null, 'project deletion must remove /project-tools/101');
-  assert.equal(h.store.get("SELECT count(*) n FROM project_tool_revisions WHERE repository_id='101'").n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM project_tool_state WHERE repository_id='101'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_tool_revisions WHERE repository_id='101'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_tool_state WHERE repository_id='101'").n, 0);
 });

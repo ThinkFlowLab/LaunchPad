@@ -3,21 +3,26 @@ import { open as openAsync, opendir as opendirAsync, rm as rmAsync, stat as stat
 import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
-import { ToolResultFiles, toolResultStorage } from './tool-results.js';
+import type { Database } from '../db/database.js';
+import { ToolResultFiles } from './tool-results.js';
+import { addUsage, blobHeld, closeFile, conversationsWithFiles, deleteFilesOf, deleteMissingFiles, deleteProjectBlobs, deleteUsage, expireFiles, fileEntry, fileLive,
+  fileLocation, insertBlob, insertFile, liveFilesAfter, lockBlob, markFileDeleted, openFiles, removeUnheldBlob, sealFile, type Closing, type FileCounts, type FileTotals, type NewFile,
+  type UsageRow } from './repo/trajectories.js';
 
 // Trajectories keep the bodies of agent work (model requests and responses, tool calls and results, large logs) in
-// append-only JSONL files, one per run, instead of in SQLite rows. SQLite keeps one entry per file, inserted when the
-// file is opened and updated once when it is closed, and a locator ("ref") on the rows that already exist for records
-// that are looked up one by one. Appending a line never touches SQLite.
+// append-only JSONL files, one per run, instead of in database rows. PostgreSQL keeps one entry per file
+// (trajectory_files, src/storage/repo/trajectories.ts), inserted when the file is opened and updated once when it is
+// closed, and a locator ("ref") on the rows that already exist for records that are looked up one by one. Appending a
+// line never touches the database.
 //
 // A line is {"seq","at","type","id","prev","data"}: prev is the sha256 of the previous line (without its newline), so
 // the file is a hash chain. The close update anchors the chain (record count, byte size, last hash): a truncated or
 // edited file is reported when it is read. A ref is "<file id>:<offset>:<length>:<sha256 of the line>", so a single
 // record is verified without reading its neighbours.
 //
-// Write order: append the line first, then commit the database row that points to it. A crash in between leaves a line
-// nothing references, which is ignored; the database never points to bytes that were not written.
+// Write order: append the line first, then commit the database row that points to it, after the file's entry is written
+// (`indexed`). A crash in between leaves a line nothing references, which is ignored; the database never points to bytes
+// that were not written, nor to a file without an entry.
 
 export const recordTypes = ['model_request', 'model_response', 'tool_call', 'tool_result', 'log', 'event'] as const;
 export type RecordType = typeof recordTypes[number];
@@ -38,7 +43,9 @@ export class TrajectoryError extends Error {
 export interface TrajectoryLine { seq: number; at: string; type: RecordType; id: string; prev: string | null; data: any }
 interface Handle {
   id: string; scope: TrajectoryScope; path: string; fd: number; seq: number; last: string | null; bytes: number; records: number;
-  counts: Partial<Record<RecordType, [number, number]>>; used: number; confirmed: boolean; closed: boolean; broken: boolean;
+  counts: Partial<Record<RecordType, [number, number]>>; used: number; closed: boolean; broken: boolean;
+  // The file's entry, its insert, and whether that is known to have landed.
+  entry: NewFile; indexing: Promise<void>; indexedOk: boolean;
   // Serializes fdatasync and the final close of the descriptor.
   chain: Promise<void>;
   // The last model request written to this file and its messages' hashes, for delta encoding.
@@ -59,42 +66,72 @@ export function parseRef(ref: string) {
   return { file: match[1]!, offset: Number(match[2]), length: Number(match[3]), sha256: match[4]! };
 }
 
-/** Adds the columns that are missing; adding a column does not read the table's rows. */
-export function addColumns(db: DatabaseSync, table: string, columns: Record<string, string>) {
-  const existing = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(row => row.name));
-  for (const [name, type] of Object.entries(columns)) if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+/** Who writes the open files of this process (an engine instance, src/tasks/repo/claims.ts). */
+export interface TrajectoryOwner {
+  /** This process's instance id, recorded on the files it opens. */
+  id(): string;
+  /** The instances among `owners` that are gone; their open files are the sealer's to close. */
+  orphaned(owners: string[]): Promise<string[]>;
 }
-/** Locators of the records a call replays: request and result lines, and the hash of the request it was recorded for. */
-export const operationRefColumns = { request_ref: 'TEXT', result_ref: 'TEXT', request_sha256: 'TEXT' };
 
-export function trajectoryStorage(db: DatabaseSync) {
-  toolResultStorage(db);
-  addColumns(db, 'task_tools', operationRefColumns);
-  addColumns(db, 'model_requests', { request_ref: 'TEXT', response_ref: 'TEXT' });
-  addColumns(db, 'task_logs', { content_ref: 'TEXT', run_id: 'TEXT', role: 'TEXT' });
-  db.exec('CREATE INDEX IF NOT EXISTS task_logs_run ON task_logs(task_id,run_id);');
-  db.exec(`CREATE TABLE IF NOT EXISTS trajectory_files(id TEXT PRIMARY KEY,repository_id TEXT,task_id TEXT,run_id TEXT,conversation_id TEXT,turn_id TEXT,
-      path TEXT NOT NULL,created_at TEXT NOT NULL,closed_at TEXT,bytes INTEGER,records INTEGER,last_sha256 TEXT,counts TEXT);
-    -- Files left open by a stopped process, which the background sealer closes; few rows at any time.
-    CREATE INDEX IF NOT EXISTS trajectory_files_open ON trajectory_files(created_at) WHERE closed_at IS NULL;
-    CREATE INDEX IF NOT EXISTS trajectory_files_repository ON trajectory_files(repository_id,created_at);
-    CREATE INDEX IF NOT EXISTS trajectory_files_conversation ON trajectory_files(conversation_id) WHERE conversation_id IS NOT NULL;
-    -- Totals per project ('' for none), added when a file is closed: kind 'files' counts files and their bytes,
-    -- 'records:<type>' counts lines and their bytes. The storage page reads these instead of walking files or tables.
-    CREATE TABLE IF NOT EXISTS trajectory_usage(repository_id TEXT NOT NULL,kind TEXT NOT NULL,count INTEGER NOT NULL DEFAULT 0,
-      bytes INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(repository_id,kind));
-    -- Content-addressed blobs (large reused values such as a task's file lists), one row per project that stored one.
-    -- A blob's file is shared by content and removed with the last project that holds it.
-    CREATE TABLE IF NOT EXISTS trajectory_blobs(repository_id TEXT NOT NULL,sha256 TEXT NOT NULL,bytes INTEGER NOT NULL,created_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id,sha256));
-    CREATE INDEX IF NOT EXISTS trajectory_blobs_hash ON trajectory_blobs(sha256);`);
-  // Cleanup by days (#671): expired_at: the file's records no longer resolve, refs to it read as expired; deleted_at: the
-  // file is gone from disk. The partial indexes hold the closed files of tasks and dispatches that may still expire, per
-  // project in closed_at order, and the expired ones whose file is still to be removed.
-  addColumns(db, 'trajectory_files', { expired_at: 'TEXT', deleted_at: 'TEXT' });
-  db.exec(`CREATE INDEX IF NOT EXISTS trajectory_files_expiry ON trajectory_files(repository_id,closed_at,id)
-      WHERE expired_at IS NULL AND closed_at IS NOT NULL AND conversation_id IS NULL;
-    CREATE INDEX IF NOT EXISTS trajectory_files_removal ON trajectory_files(expired_at) WHERE expired_at IS NOT NULL AND deleted_at IS NULL;`);
+/**
+ * The totals per project and kind (kind 'files', 'records:<type>', 'blobs', 'expired') that the storage page shows. Every
+ * change is added here in memory and written every ten seconds as one batch (design/postgresql W2 §4.6). A batch keeps
+ * its id until it is written, and PostgreSQL applies an id once, so a batch retried after an answer that never came is
+ * not added twice. A process that is killed between writes loses the changes since its last successful write.
+ */
+export class UsageBuffer {
+  private pending = new Map<string, UsageRow>();
+  // The batch being written or waiting to be written again, with its id.
+  private unsent: { id: string; rows: UsageRow[] } | null = null;
+  private writing: Promise<void> = Promise.resolve();
+  private timer?: ReturnType<typeof setInterval>;
+  constructor(private readonly pg: Database) {
+    this.timer = setInterval(() => { void this.flush().catch(() => {}); }, 10_000);
+    this.timer.unref?.();
+  }
+  add(repository: string, kind: string, count: number, bytes: number): void {
+    if (!count && !bytes) return;
+    const key = repository + '\0' + kind, row = this.pending.get(key) ?? { repository_id: repository, kind, count: 0, bytes: 0 };
+    row.count += count; row.bytes += bytes;
+    this.pending.set(key, row);
+  }
+  /** Writes what was added so far; resolves once it is written (rejects when the write failed; it is tried again later). */
+  flush(): Promise<void> {
+    const run = this.writing.then(() => this.write());
+    this.writing = run.catch(() => {});
+    return run;
+  }
+  /** Drops the changes of a project that is being removed, after a batch being written lands. */
+  async forget(repository: string): Promise<void> {
+    await this.writing;
+    for (const [key, row] of this.pending) if (row.repository_id === repository) this.pending.delete(key);
+    if (this.unsent) this.unsent.rows = this.unsent.rows.filter(row => row.repository_id !== repository);
+  }
+  /** Stops the timer and writes what is left. */
+  async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    await this.flush().catch(error => console.error('[trajectories] usage totals not written:', error));
+  }
+  private async write(): Promise<void> {
+    // Once an earlier batch is acknowledged, flush the newer changes in this interval too.
+    try {
+      if (this.unsent) {
+        await addUsage(this.pg, this.unsent.id, this.unsent.rows);
+        this.unsent = null;
+      }
+      const rows = [...this.pending.values()].filter(row => row.count || row.bytes);
+      this.pending.clear();
+      if (!rows.length) return;
+      this.unsent = { id: randomBytes(12).toString('hex'), rows };
+      await addUsage(this.pg, this.unsent.id, rows);
+      this.unsent = null;
+    } catch (error) {
+      console.error('[trajectories] writing usage totals failed, retrying later:', (error as Error)?.message ?? error);
+      throw error;
+    }
+  }
 }
 
 export class Trajectories {
@@ -102,10 +139,12 @@ export class Trajectories {
   readonly results: ToolResultFiles;
   /** Content-addressed blobs: <blobs>/sha256/<first two hex digits>/<sha256>. */
   readonly blobs: string;
+  readonly usage: UsageBuffer;
   private readonly temporary: boolean;
   private readonly open = new Map<string, Handle>();
   private readonly handles = new Map<string, Handle>();
-  private readonly paths = new Map<string, string>();
+  // Index writes not answered yet (entries and closes); shutdown waits for them.
+  private readonly writes = new Set<Promise<unknown>>();
   private timer?: ReturnType<typeof setInterval>;
   private closed = false;
   private sweepStopped = false;
@@ -114,14 +153,19 @@ export class Trajectories {
   onCleanupFailure?: (where: { repository_id?: string; conversation_id?: string }, error: unknown) => void;
 
   /** root: the directory that holds the files; null keeps them in a temporary directory (an in-memory database). */
-  constructor(private readonly db: DatabaseSync, root: string | null, readonly idleMs = 30 * 60_000, private readonly clean: (value: unknown) => unknown = value => value) {
+  constructor(private readonly pg: Database, private readonly owner: TrajectoryOwner, root: string | null,
+    readonly idleMs = 30 * 60_000, private readonly clean: (value: unknown) => unknown = value => value) {
     this.temporary = root === null;
     this.root = root === null ? mkdtempSync(join(tmpdir(), 'bot-trajectories-')) : resolve(root);
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    this.results = new ToolResultFiles(db, root === null ? join(this.root, 'tool-results') : process.env.BOT_TOOL_RESULTS_DIR || join(dirname(this.root), 'tool-results'), this.root);
+    this.results = new ToolResultFiles(pg, root === null ? join(this.root, 'tool-results') : process.env.BOT_TOOL_RESULTS_DIR || join(dirname(this.root), 'tool-results'));
     this.blobs = root === null ? join(this.root, '.blobs') : join(dirname(this.root), 'blobs');
+    this.usage = new UsageBuffer(pg);
     // A file nothing appended to for a while is closed; a later record opens a continuation file.
-    this.timer = setInterval(() => { this.closeIdle(); try { this.results.sweep(); } catch (error) { console.error('[tool-results] cleanup failed:', error); } }, Math.min(idleMs, 60_000));
+    this.timer = setInterval(() => {
+      this.closeIdle();
+      this.sweepResults();
+    }, Math.min(idleMs, 60_000));
     this.timer.unref?.();
   }
 
@@ -137,7 +181,10 @@ export class Trajectories {
     return null;
   }
 
-  /** Appends one record and returns its ref. The line is in the page cache when this returns; sync() makes it durable. */
+  /**
+   * Appends one record and returns its ref. The line is in the page cache when this returns; sync() makes it durable.
+   * A row that keeps the ref is written after `indexed(ref)`, so it never names a file without an entry.
+   */
   append(scope: TrajectoryScope, type: RecordType, id: string, data: unknown): string {
     let handle = this.handle(scope);
     const line = JSON.stringify({ seq: handle.seq + 1, at: new Date().toISOString(), type, id: String(id), prev: handle.last, data: data ?? null });
@@ -154,15 +201,32 @@ export class Trajectories {
     return `${handle.id}:${offset}:${bytes.length - 1}:${digest}`;
   }
 
-  /** Waits until the file holding ref is on disk (fdatasync); for records a retried call replays. */
-  sync(ref: string): Promise<void> {
+  /**
+   * Resolves once the entry of the file holding `ref` is in the database (it is written when the file opens, outside the
+   * caller's transaction). Rejects when the entry cannot be written; a row must not keep the ref then.
+   */
+  async indexed(ref: string): Promise<void> {
+    const handle = this.handles.get(parseRef(ref).file);
+    if (!handle || handle.indexedOk) return;
+    const first = handle.indexing;
+    try { await first; }
+    catch {
+      if (handle.indexing === first) handle.indexing = this.track(insertFile(this.pg, handle.entry));
+      await handle.indexing;
+    }
+    handle.indexedOk = true;
+  }
+
+  /** Waits until the file holding ref is on disk (fdatasync) and indexed; for records a retried call replays. */
+  async sync(ref: string): Promise<void> {
     const handle = this.handles.get(parseRef(ref).file);
     // A closed file is synced before its descriptor closes.
-    if (!handle) return Promise.resolve();
-    if (handle.closed) return handle.chain;
+    if (!handle) return;
+    if (handle.closed) { await handle.chain; return this.indexed(ref); }
     const done = handle.chain.then(() => new Promise<void>((ok, fail) => fdatasync(handle.fd, error => error ? fail(error) : ok())));
     handle.chain = done.catch(() => {});
-    return done;
+    await done;
+    await this.indexed(ref);
   }
 
   /**
@@ -188,11 +252,17 @@ export class Trajectories {
   }
 
   /** The full body of a model request written by appendModelRequest. */
-  readModelRequest(ref: string): Record<string, any> {
+  async readModelRequest(ref: string): Promise<Record<string, any>> {
     const parts: { from: number; body: Record<string, any> }[] = [];
+    let file: string | undefined, path: string | undefined;
     for (let current: string | undefined = ref, steps = 0; current; steps++) {
       if (steps > maxRequestDepth + 1) throw new TrajectoryError('trajectory_corrupt', 'model request chain too long');
-      const line = this.read(current), data = line.data ?? {};
+      const locator = parseRef(current);
+      if (locator.file !== file) {
+        file = locator.file;
+        path = await this.pathOf(file);
+      }
+      const line = this.readAt(path!, locator), data = line.data ?? {};
       if (line.type !== 'model_request' || !data.body) throw new TrajectoryError('trajectory_corrupt', 'not a model request: ' + current.slice(0, 40));
       parts.unshift({ from: Number(data.from ?? 0), body: data.body });
       current = data.previous;
@@ -204,9 +274,13 @@ export class Trajectories {
   }
 
   /** One record by its ref, verified against the hash in the ref. */
-  read(ref: string): TrajectoryLine {
-    const { file, offset, length, sha256: expected } = parseRef(ref);
-    const path = this.pathOf(file), buffer = Buffer.alloc(length + 1);
+  async read(ref: string): Promise<TrajectoryLine> {
+    const locator = parseRef(ref);
+    return this.readAt(await this.pathOf(locator.file), locator);
+  }
+
+  private readAt(path: string, { offset, length, sha256: expected }: ReturnType<typeof parseRef>): TrajectoryLine {
+    const buffer = Buffer.alloc(length + 1);
     let fd: number;
     try { fd = openSync(join(this.root, path), 'r'); }
     catch (error) { throw new TrajectoryError('trajectory_truncated', `${path}: file is missing`, { cause: error }); }
@@ -219,15 +293,22 @@ export class Trajectories {
     return JSON.parse(text.toString('utf8')) as TrajectoryLine;
   }
 
+  /** Whether the file holding `ref` still resolves: it has an entry and retention has not expired it. */
+  async live(ref: string): Promise<boolean> {
+    const file = parseRef(ref).file;
+    const handle = this.handles.get(file);
+    return Boolean(handle && !handle.closed) || fileLive(this.pg, file);
+  }
+
   /**
    * Every record of a file, with the whole chain verified: sequence numbers, each prev against the line before it and,
    * for a closed file, the record count, size and last hash recorded when it was closed.
    */
   async lines(file: string): Promise<TrajectoryLine[]> {
-    const entry = this.db.prepare('SELECT * FROM trajectory_files WHERE id=?').get(file) as Record<string, any> | undefined;
+    const entry = await fileEntry(this.pg, file);
     if (!entry) throw new TrajectoryError('trajectory_missing', file);
     if (entry.expired_at) throw new TrajectoryError('trajectory_expired', `${entry.path}: removed after its retention window (${entry.expired_at})`);
-    const scanned = await scan(join(this.root, String(entry.path)));
+    const scanned = await scan(join(this.root, entry.path));
     if (scanned.error) throw scanned.error;
     if (scanned.partial) throw new TrajectoryError('trajectory_truncated', `${entry.path}: last line is incomplete`);
     if (entry.closed_at && (scanned.lines.length !== Number(entry.records) || scanned.bytes !== Number(entry.bytes) || (scanned.last ?? null) !== (entry.last_sha256 ?? null))) {
@@ -243,12 +324,19 @@ export class Trajectories {
     if (handle) this.finish(handle);
   }
 
-  /** Closes every open file; for shutdown. */
+  /** Closes every open file; for shutdown. `drain()` waits until their entries are written. */
   closeAll(): void {
     this.closed = true;
     this.sweepStopped = true;
     if (this.timer) clearInterval(this.timer);
     for (const handle of [...this.open.values()]) this.finish(handle);
+  }
+
+  /** Closes every open file and waits until the index has everything this process wrote, totals included. */
+  async drain(): Promise<void> {
+    this.closeAll();
+    await this.settle();
+    await this.usage.stop();
   }
 
   /** Stops any in-flight orphan sweep and waits for it to finish cleanly before shutdown. */
@@ -257,31 +345,45 @@ export class Trajectories {
     return this.sweeping ? this.sweeping.then(() => {}, () => {}) : Promise.resolve();
   }
 
-  /** Waits for pending fdatasync, descriptor closes and any active orphan sweep; tests and shutdown. */
+  /** Removes expired results in the background, with shutdown waiting for the pass. */
+  sweepResults(): void {
+    void this.track(this.results.sweep().catch(error => console.error('[tool-results] cleanup failed:', error)));
+  }
+
+  /** Waits for pending fdatasync, descriptor closes, index writes and any active orphan sweep; tests and shutdown. */
   async settle(): Promise<void> {
-    await Promise.all([
-      ...[...this.handles.values()].map(handle => handle.chain),
-      ...(this.sweeping ? [this.sweeping.then(() => {}, () => {})] : []),
-    ]);
+    await this.written();
+    await Promise.all([...this.handles.values()].map(handle => handle.chain));
+    if (this.sweeping) await this.sweeping.then(() => {}, () => {});
+  }
+  /** Waits until every index write started so far (and the writes they started) is answered. */
+  private async written(): Promise<void> {
+    while (this.writes.size) await Promise.allSettled([...this.writes]);
   }
 
   /**
-   * Stores a value once by the sha256 of its JSON text and returns the reference that replaces it. The file is on disk
-   * (fdatasync, then an atomic rename) before this returns, so a row may point to it right away.
+   * Writes the file and commits the project's index before exposing a reference. Blob indexing remains independent
+   * of task transactions, so the file and its index survive a task rollback.
    */
-  putBlob(value: unknown, repositoryId: string): { $blob: string; bytes: number } {
+  async putBlob(value: unknown, repositoryId: string): Promise<{ $blob: string; bytes: number }> {
     const text = JSON.stringify(value), bytes = Buffer.byteLength(text), hash = sha256(text), path = this.blobPath(hash);
-    if (!existsSync(path)) {
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`, fd = openSync(temporary, 'wx', 0o600);
-      try { writeAll(fd, Buffer.from(text)); fdatasyncSync(fd); } finally { closeSync(fd); }
-      renameSync(temporary, path);
-    }
-    atomic(this.db, () => {
-      const added = this.db.prepare('INSERT OR IGNORE INTO trajectory_blobs(repository_id,sha256,bytes,created_at) VALUES(?,?,?,?)').run(repositoryId, hash, bytes, new Date().toISOString()).changes;
-      if (added) this.addUsage(repositoryId, 'blobs', 1, bytes);
-    });
+    const added = await this.track(this.pg.independentSql.begin(async sql => {
+      await lockBlob(sql, hash);
+      if (!existsSync(path)) {
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`, fd = openSync(temporary, 'wx', 0o600);
+        try { writeAll(fd, Buffer.from(text)); fdatasyncSync(fd); } finally { closeSync(fd); }
+        renameSync(temporary, path);
+      }
+      return insertBlob(sql, repositoryId, hash, bytes);
+    }));
+    if (added) this.usage.add(repositoryId, 'blobs', 1, bytes);
     return { $blob: hash, bytes };
+  }
+
+  /** Whether the project's index holds the blob. */
+  blobIndexed(repositoryId: string, hash: string): Promise<boolean> {
+    return blobHeld(this.pg, repositoryId, hash);
   }
 
   /** A stored blob's value, verified against its hash. */
@@ -296,22 +398,18 @@ export class Trajectories {
   private blobPath(hash: string) { return join(this.blobs, 'sha256', hash.slice(0, 2), hash); }
 
   /**
-   * Marks closed files expired after their retention window (#671), in one transaction: their refs read as expired from
-   * then on, and their bytes and record counts move in trajectory_usage from files and records to 'expired'. The caller
-   * removes the files and marks the entries deleted (deleted()). Entries and the rows that refer to them stay.
+   * Marks closed files expired after their retention window (#671): their refs read as expired from then on, and their
+   * bytes and record counts move in the totals from files and records to 'expired'. Returns the files this marked; the
+   * caller removes them and marks the entries deleted (deleted()). Entries and the rows that refer to them stay.
    */
-  expire(files: Record<string, any>[]): void {
-    const now = new Date().toISOString();
-    atomic(this.db, () => {
-      for (const file of files) {
-        if (!this.db.prepare('UPDATE trajectory_files SET expired_at=? WHERE id=? AND expired_at IS NULL AND closed_at IS NOT NULL').run(now, file.id).changes) continue;
-        const repository = String(file.repository_id ?? ''), bytes = Number(file.bytes ?? 0);
-        let counts: Record<string, any> = {}; try { counts = JSON.parse(file.counts || '{}'); } catch {}
-        this.usage(repository, -1, -bytes, counts, -1);
-        this.addUsage(repository, 'expired', 1, bytes);
-      }
-    });
-    for (const file of files) this.paths.delete(String(file.id));
+  async expire(files: { id: string }[]): Promise<FileTotals[]> {
+    const expired = await expireFiles(this.pg, files.map(file => String(file.id)), new Date().toISOString());
+    for (const file of expired) {
+      const repository = file.repository_id ?? '', bytes = Number(file.bytes ?? 0);
+      this.usageOf(repository, -1, -bytes, file.counts, -1);
+      this.usage.add(repository, 'expired', 1, bytes);
+    }
+    return expired;
   }
   /** Removes the file of an expired entry from disk and records it; a file already gone is fine. */
   async deleted(file: { id: string; path: string }): Promise<void> {
@@ -319,7 +417,7 @@ export class Trajectories {
     if (!path.startsWith(this.root + sep)) throw new TrajectoryError('trajectory_ref_invalid', file.path);
     // Off the event loop: freeing a large file's blocks can take a while.
     await rmAsync(path, { force: true });
-    this.db.prepare('UPDATE trajectory_files SET deleted_at=? WHERE id=?').run(new Date().toISOString(), file.id);
+    await markFileDeleted(this.pg, file.id, new Date().toISOString());
   }
 
   private cleanupFailed(where: { repository_id?: string; conversation_id?: string }, error: unknown): void {
@@ -329,59 +427,63 @@ export class Trajectories {
 
   /**
    * Removes the files of a deleted project or conversation and their entries; their totals are taken back. This runs
-   * after the caller's rows committed, so it never throws: a file that cannot be removed is recorded through
+   * after the caller's rows committed, so it never rejects: a file that cannot be removed is recorded through
    * onCleanupFailure (the store audits it) and the rest of the cleanup still runs (#771).
    */
-  remove(where: { repository_id?: string; conversation_id?: string }): void {
-    const [column, value] = where.repository_id !== undefined ? ['repository_id', where.repository_id] : ['conversation_id', where.conversation_id!];
-    try { this.results.remove(column as 'repository_id' | 'conversation_id', value); } catch (error) { this.cleanupFailed(where, error); }
+  async remove(where: { repository_id?: string; conversation_id?: string }): Promise<void> {
+    const [column, value] = where.repository_id !== undefined ? ['repository_id', where.repository_id] as const : ['conversation_id', where.conversation_id!] as const;
+    try { await this.results.remove(column, value); } catch (error) { this.cleanupFailed(where, error); }
     for (const handle of [...this.open.values()]) if ((handle.scope as any)[column] === value) this.finish(handle);
-    const rows = this.db.prepare(`SELECT id,repository_id,conversation_id,path,bytes,counts,expired_at FROM trajectory_files WHERE ${column}=?`).all(value) as Record<string, any>[];
-    // Rows first: a process that dies between the two steps leaves a byte on disk that no entry names any more, never a
-    // row whose file this process already removed (#787). The opposite case — a file removed behind the store's back —
-    // is what sweepOrphans() collects.
-    atomic(this.db, () => {
+    try {
+      // The closes just started land before the entries go, so none of them writes an entry back.
+      await this.written();
+      // A project's totals go with it: its changes not written yet are dropped once a batch being written landed.
+      if (where.repository_id !== undefined) await this.usage.forget(where.repository_id);
+      // Rows first: a process that dies between the two steps leaves a byte on disk that no entry names any more, never a
+      // row whose file this process already removed (#787). The opposite case — a file removed behind the store's back —
+      // is what sweepOrphans() collects.
+      const rows = await deleteFilesOf(this.pg, column, value);
       for (const row of rows) {
-        // An expired file's totals were already moved to 'expired' (expire()); they leave from there.
-        if (row.expired_at) this.addUsage(String(row.repository_id ?? ''), 'expired', -1, -Number(row.bytes ?? 0));
-        else if (row.bytes !== null) this.usage(String(row.repository_id ?? ''), -1, -Number(row.bytes), JSON.parse(row.counts || '{}'), -1);
-        this.db.prepare('DELETE FROM trajectory_files WHERE id=?').run(row.id);
-        this.handles.delete(String(row.id)); this.paths.delete(String(row.id));
+        // A conversation's files count in their project's totals; a removed project's totals are deleted below.
+        if (where.conversation_id !== undefined) {
+          // An expired file's totals were already moved to 'expired' (expire()); they leave from there.
+          if (row.expired_at) this.usage.add(String(row.repository_id ?? ''), 'expired', -1, -Number(row.bytes ?? 0));
+          else if (row.bytes !== null) this.usageOf(String(row.repository_id ?? ''), -1, -Number(row.bytes), row.counts, -1);
+        }
+        this.handles.delete(row.id);
       }
-    });
-    // The files and directories go afterwards; the per-file removal is covered by the recursive removal below.
-    if (where.repository_id !== undefined) {
-      try { rmSync(join(this.root, segment(where.repository_id)), { recursive: true, force: true }); }
-      catch (error) { this.cleanupFailed(where, error); }
-      // A conversation turn lives under conversations/<conversation_id>/ rather than under the project's own directory,
-      // and one conversation can hold the turns of several projects (one chat holds a grant per project), so this deletes
-      // the project's own turn files by path and drops the conversation directory only when no entry refers to it any
-      // more (#787).
-      for (const row of rows) {
-        if (!row.conversation_id) continue;
-        try { rmSync(join(this.root, String(row.path)), { force: true }); }
-        catch (error) { this.cleanupFailed({ conversation_id: String(row.conversation_id), repository_id: where.repository_id }, error); }
+      if (where.repository_id !== undefined) {
+        try { rmSync(join(this.root, segment(where.repository_id)), { recursive: true, force: true }); }
+        catch (error) { this.cleanupFailed(where, error); }
+        // A conversation turn lives under conversations/<conversation_id>/ rather than under the project's own directory,
+        // and one conversation can hold the turns of several projects (one chat holds a grant per project), so this deletes
+        // the project's own turn files by path and drops the conversation directory only when no entry refers to it any
+        // more (#787).
+        for (const row of rows) {
+          if (!row.conversation_id) continue;
+          try { rmSync(join(this.root, row.path), { force: true }); }
+          catch (error) { this.cleanupFailed({ conversation_id: row.conversation_id, repository_id: where.repository_id }, error); }
+        }
+        const conversations = [...new Set(rows.map(row => row.conversation_id).filter((id): id is string => !!id))], held = await conversationsWithFiles(this.pg, conversations);
+        for (const conversation of conversations) {
+          if (held.has(conversation)) continue;
+          try { rmSync(join(this.root, 'conversations', segment(conversation)), { recursive: true, force: true }); }
+          catch (error) { this.cleanupFailed({ conversation_id: conversation, repository_id: where.repository_id }, error); }
+        }
+        // The project's blobs; a file another project also stored stays for that project. Nothing of the project is left:
+        // its totals go too (a conversation's file only adjusts its project's totals).
+        const hashes = await deleteProjectBlobs(this.pg, where.repository_id);
+        await deleteUsage(this.pg, where.repository_id);
+        for (const hash of hashes) {
+          try { await removeUnheldBlob(this.pg, hash, () => rmSync(this.blobPath(hash), { force: true })); }
+          catch (error) { this.cleanupFailed(where, error); }
+        }
       }
-      for (const conversation of new Set(rows.map(row => row.conversation_id).filter(Boolean))) {
-        if (this.db.prepare('SELECT 1 FROM trajectory_files WHERE conversation_id=? LIMIT 1').get(String(conversation))) continue;
-        try { rmSync(join(this.root, 'conversations', segment(conversation)), { recursive: true, force: true }); }
-        catch (error) { this.cleanupFailed({ conversation_id: String(conversation), repository_id: where.repository_id }, error); }
+      else {
+        try { rmSync(join(this.root, 'conversations', segment(where.conversation_id)), { recursive: true, force: true }); }
+        catch (error) { this.cleanupFailed(where, error); }
       }
-      // The project's blobs; a file another project also stored stays for that project.
-      const blobs = this.db.prepare('SELECT sha256,bytes FROM trajectory_blobs WHERE repository_id=?').all(where.repository_id) as { sha256: string; bytes: number }[];
-      // Nothing of the project is left: its totals go too (a conversation's file only adjusts its project's totals).
-      atomic(this.db, () => {
-        this.db.prepare('DELETE FROM trajectory_blobs WHERE repository_id=?').run(where.repository_id!);
-        this.db.prepare('DELETE FROM trajectory_usage WHERE repository_id=?').run(where.repository_id!);
-      });
-      for (const blob of blobs) if (!this.db.prepare('SELECT 1 FROM trajectory_blobs WHERE sha256=?').get(blob.sha256)) {
-        try { rmSync(this.blobPath(blob.sha256), { force: true }); } catch (error) { this.cleanupFailed(where, error); }
-      }
-    }
-    else {
-      try { rmSync(join(this.root, 'conversations', segment(where.conversation_id)), { recursive: true, force: true }); }
-      catch (error) { this.cleanupFailed(where, error); }
-    }
+    } catch (error) { this.cleanupFailed(where, error); }
   }
 
   /**
@@ -390,8 +492,7 @@ export class Trajectories {
    * An entry retention expired on purpose is not an orphan: its file is meant to be gone and the entry stays, so a ref
    * of it reads as expired instead of the work running again (#803). Sweeping it would also take its totals back twice.
    *
-   * Runs asynchronously in primary-key cursor batches with bounded stat concurrency and setImmediate yields so large
-   * trajectory tables never block the main event loop, and uses a re-entrancy guard against overlapping timer ticks.
+   * Runs in primary-key pages with bounded stat concurrency, and uses a re-entrancy guard against overlapping timer ticks.
    */
   sweepOrphans(options?: { batchSize?: number; concurrency?: number }): Promise<number> {
     if (this.sweeping) return this.sweeping;
@@ -442,18 +543,14 @@ export class Trajectories {
       return 0;
     }
     if (stopped()) return 0;
-    const firstBatch = this.db.prepare('SELECT id,path FROM trajectory_files WHERE expired_at IS NULL AND deleted_at IS NULL ORDER BY id ASC LIMIT ?');
-    const nextBatch = this.db.prepare('SELECT id,path FROM trajectory_files WHERE id>? AND expired_at IS NULL AND deleted_at IS NULL ORDER BY id ASC LIMIT ?');
-    const selectLive = this.db.prepare('SELECT id,repository_id,bytes,counts FROM trajectory_files WHERE id=? AND expired_at IS NULL AND deleted_at IS NULL');
-    const deleteLive = this.db.prepare('DELETE FROM trajectory_files WHERE id=? AND expired_at IS NULL AND deleted_at IS NULL');
     let lastId: string | null = null;
     let rootChecked = false;
     let swept = 0;
     for (;;) {
       if (stopped()) return swept;
-      const rows = (lastId === null ? firstBatch.all(batchSize) : nextBatch.all(lastId, batchSize)) as { id: string; path: string }[];
+      const rows = await liveFilesAfter(this.pg, lastId, batchSize);
       if (!rows.length) return swept;
-      lastId = String(rows.at(-1)!.id);
+      lastId = rows.at(-1)!.id;
       // The constructor recreates the root, so a restore that brought the database without the file tree leaves an empty
       // root next to live entries — every entry would read as an orphan in that one pass (#803).
       if (!rootChecked) {
@@ -462,16 +559,16 @@ export class Trajectories {
         rootChecked = true;
       }
       // Only a path that is not there is missing: a file the process cannot inspect (EACCES, EIO) still exists, and its
-      // entry is the only reference to it (#803).
+      // entry is the only reference to it (#803). A file this process has open is never missing.
       const missing: string[] = [];
       let cursor = 0;
       await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, async () => {
         while (cursor < rows.length && !stopped()) {
           const row = rows[cursor++]!;
-          try { await statAsync(join(this.root, String(row.path))); }
+          try { await statAsync(join(this.root, row.path)); }
           catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
-            if (code === 'ENOENT' || code === 'ENOTDIR') missing.push(String(row.id));
+            if ((code === 'ENOENT' || code === 'ENOTDIR') && !this.handles.has(row.id)) missing.push(row.id);
           }
         }
       }));
@@ -485,58 +582,57 @@ export class Trajectories {
           return swept;
         }
         if (stopped() || !await this.rootHasEntries('aborted') || stopped()) return swept;
-        atomic(this.db, () => {
-          for (const id of missing) {
-            // Re-read inside the transaction so an entry expired or removed concurrently during async stat is never
-            // deleted or double-subtracted from trajectory_usage.
-            const live = selectLive.get(id) as Record<string, any> | undefined;
-            if (!live) continue;
-            if (!deleteLive.run(id).changes) continue;
-            if (live.bytes !== null) this.usage(String(live.repository_id ?? ''), -1, -Number(live.bytes), JSON.parse(live.counts || '{}'), -1);
-            this.handles.delete(id);
-            this.paths.delete(id);
-            swept++;
-          }
-        });
+        // The delete re-checks the entry is live, so one expired or removed meanwhile is neither deleted nor taken back twice.
+        for (const live of await deleteMissingFiles(this.pg, missing)) {
+          if (live.bytes !== null) this.usageOf(live.repository_id ?? '', -1, -live.bytes, live.counts, -1);
+          this.handles.delete(live.id);
+          swept++;
+        }
       }
       if (rows.length < batchSize) return swept;
-      await new Promise<void>(resolve => setImmediate(resolve));
     }
   }
 
   /**
    * Closes the entries a stopped process left open: drops an incomplete last line, verifies the chain and records
-   * the anchor. A file that fails verification is closed with what verified, and its entry says so in counts.
-   * Runs in the background, one file at a time.
+   * the anchor. A file that fails verification is closed with what verified, and its entry says so in counts. A file
+   * another process that is alive has open is left to it. Runs in the background, one file at a time.
    */
   async seal(): Promise<number> {
     let sealed = 0;
-    for (;;) {
-      const open = new Set(this.handles.keys());
-      const entry = (this.db.prepare('SELECT * FROM trajectory_files WHERE closed_at IS NULL ORDER BY created_at').all() as Record<string, any>[])
-        .find(row => !open.has(String(row.id)));
-      if (!entry) return sealed;
-      const path = join(this.root, String(entry.path)), scanned = await scan(path);
+    const entries = await openFiles(this.pg), self = this.owner.id();
+    const others = [...new Set(entries.map(entry => entry.owner).filter((owner): owner is string => !!owner && owner !== self))];
+    const gone = new Set(others.length ? await this.owner.orphaned(others) : []);
+    for (const entry of entries) {
+      if (this.closed) return sealed;
+      // Its writer is this process (a close that did not land) or a process that is gone; or it came from the import.
+      if (this.handles.has(entry.id) || (entry.owner && entry.owner !== self && !gone.has(entry.owner))) continue;
+      const path = join(this.root, entry.path), scanned = await scan(path);
       if (scanned.partial && !scanned.error) await truncateFile(path, scanned.bytes);
-      const counts: Record<string, [number, number] | boolean> = {};
+      const counts: FileCounts = {};
       for (const line of scanned.lines) { const count = (counts[line.type] as [number, number]) ?? [0, 0]; count[0]++; count[1] += line.bytes; counts[line.type] = count; }
       if (scanned.error) counts.unverified = true;
-      atomic(this.db, () => {
-        const result = this.db.prepare('UPDATE trajectory_files SET closed_at=?,bytes=?,records=?,last_sha256=?,counts=? WHERE id=? AND closed_at IS NULL')
-          .run(new Date().toISOString(), scanned.bytes, scanned.lines.length, scanned.last, JSON.stringify(counts), entry.id);
-        if (result.changes) this.usage(String(entry.repository_id ?? ''), 1, scanned.bytes, counts, 1);
-      });
-      sealed++;
-      await new Promise(resolve => setImmediate(resolve));
+      if (await sealFile(this.pg, entry.id, { closed_at: new Date().toISOString(), bytes: scanned.bytes, records: scanned.lines.length, last_sha256: scanned.last, counts })) {
+        this.usageOf(entry.repository_id ?? '', 1, scanned.bytes, counts, 1);
+        sealed++;
+      }
     }
+    return sealed;
   }
 
   /** Removes the temporary directory of an in-memory database. */
   dispose(): void { this.closeAll(); if (this.temporary) void this.settle().then(() => rmSync(this.root, { recursive: true, force: true })); }
 
+  private track<T>(promise: Promise<T>): Promise<T> {
+    this.writes.add(promise);
+    const done = () => { this.writes.delete(promise); };
+    promise.then(done, done);
+    return promise;
+  }
+
   private handle(scope: TrajectoryScope): Handle {
     const current = this.open.get(scope.key);
-    if (current && !current.closed && !current.broken) { this.confirm(current); return current; }
+    if (current && !current.closed && !current.broken) return current;
     // A new file never reuses a path: a closed run, a rolled-back open or a crash may have left one there.
     let relative = scope.path + '.jsonl';
     for (let n = 2; existsSync(join(this.root, relative)); n++) relative = `${scope.path}.${n}.jsonl`;
@@ -544,70 +640,46 @@ export class Trajectories {
     if (!absolute.startsWith(this.root + sep)) throw new TrajectoryError('trajectory_ref_invalid', relative);
     mkdirSync(dirname(absolute), { recursive: true, mode: 0o700 });
     const fd = openSync(absolute, 'ax', 0o600), id = randomBytes(8).toString('hex');
-    const handle: Handle = { id, scope, path: relative, fd, seq: 0, last: null, bytes: 0, records: 0, counts: {}, used: Date.now(), confirmed: false, closed: false, broken: false, chain: Promise.resolve() };
-    this.insert(handle);
-    this.open.set(scope.key, handle); this.handles.set(id, handle); this.paths.set(id, relative);
+    const entry: NewFile = { id, repository_id: scope.repository_id, task_id: scope.task_id, run_id: scope.run_id, conversation_id: scope.conversation_id,
+      turn_id: scope.turn_id, path: relative, owner: this.owner.id(), created_at: new Date().toISOString() };
+    // The entry is written now, on its own: it does not depend on the transaction of the caller whose record opened it.
+    const indexing = this.track(insertFile(this.pg, entry));
+    indexing.catch(error => console.error('[trajectories] entry of ' + relative + ' not written yet:', (error as Error)?.message ?? error));
+    const handle: Handle = { id, scope, entry, indexing, indexedOk: false, path: relative, fd, seq: 0, last: null, bytes: 0, records: 0, counts: {}, used: Date.now(),
+      closed: false, broken: false, chain: Promise.resolve() };
+    this.open.set(scope.key, handle); this.handles.set(id, handle);
     return handle;
-  }
-
-  private insert(handle: Handle) {
-    const s = handle.scope;
-    this.db.prepare('INSERT OR IGNORE INTO trajectory_files(id,repository_id,task_id,run_id,conversation_id,turn_id,path,created_at) VALUES(?,?,?,?,?,?,?,?)')
-      .run(handle.id, s.repository_id, s.task_id, s.run_id, s.conversation_id, s.turn_id, handle.path, new Date().toISOString());
-    handle.confirmed = !inTransaction(this.db);
-  }
-
-  // An entry inserted inside a transaction that later rolled back is gone; every record written before the entry is
-  // seen committed checks for it, so a committed ref always has a committed entry.
-  private confirm(handle: Handle) {
-    if (handle.confirmed) return;
-    if (!this.db.prepare('SELECT 1 FROM trajectory_files WHERE id=?').get(handle.id)) this.insert(handle);
-    else handle.confirmed = !inTransaction(this.db);
   }
 
   private finish(handle: Handle) {
     if (handle.closed) return;
     handle.closed = true;
     if (this.open.get(handle.scope.key) === handle) this.open.delete(handle.scope.key);
-    const repository = handle.scope.repository_id ?? '';
-    try {
-      atomic(this.db, () => {
-        const closed = new Date().toISOString(), counts = JSON.stringify(handle.counts);
-        let changed = this.db.prepare('UPDATE trajectory_files SET closed_at=?,bytes=?,records=?,last_sha256=?,counts=? WHERE id=? AND closed_at IS NULL')
-          .run(closed, handle.bytes, handle.records, handle.last, counts, handle.id).changes;
-        if (!changed && !this.db.prepare('SELECT 1 FROM trajectory_files WHERE id=?').get(handle.id)) {
-          const s = handle.scope;
-          changed = this.db.prepare(`INSERT INTO trajectory_files(id,repository_id,task_id,run_id,conversation_id,turn_id,path,created_at,closed_at,bytes,records,last_sha256,counts)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(handle.id, s.repository_id, s.task_id, s.run_id, s.conversation_id, s.turn_id, handle.path, closed, closed,
-            handle.bytes, handle.records, handle.last, counts).changes;
-        }
-        if (changed) this.usage(repository, 1, handle.bytes, handle.counts, 1);
-      });
-    } finally {
-      // The entry is closed in the database first; the descriptor closes after pending syncs. A rolled-back close is
-      // found open later, and the sealer closes it from the file.
-      handle.chain = handle.chain.then(() => new Promise<void>(done => fdatasync(handle.fd, () => closeAsync(handle.fd, () => done()))));
-      void handle.chain.then(() => { if (this.handles.get(handle.id) === handle) this.handles.delete(handle.id); });
-    }
+    const repository = handle.scope.repository_id ?? '', closing: Closing = { closed_at: new Date().toISOString(), bytes: handle.bytes, records: handle.records,
+      last_sha256: handle.last, counts: { ...handle.counts } };
+    // The entry is closed after it was written (or written closed when that failed); a close that does not land leaves
+    // the entry open, and the sealer closes it from the file.
+    const closingEntry = this.track(handle.indexing.catch(() => {}).then(() => closeFile(this.pg, handle.entry, closing)).then(changed => {
+      handle.indexedOk = true;
+      if (changed) this.usageOf(repository, 1, handle.bytes, closing.counts, 1);
+    }).catch(error => console.error('[trajectories] close of ' + handle.path + ' not recorded:', (error as Error)?.message ?? error)));
+    // The descriptor closes after pending syncs.
+    handle.chain = handle.chain.then(() => new Promise<void>(done => fdatasync(handle.fd, () => closeAsync(handle.fd, () => done()))));
+    void Promise.all([handle.chain, closingEntry]).then(() => { if (this.handles.get(handle.id) === handle) this.handles.delete(handle.id); });
   }
 
-  private usage(repository: string, files: number, bytes: number, counts: Record<string, any>, sign: number) {
-    this.addUsage(repository, 'files', files, bytes);
-    for (const [type, value] of Object.entries(counts)) if (Array.isArray(value)) this.addUsage(repository, 'records:' + type, sign * value[0], sign * value[1]);
-  }
-  private addUsage(repository: string, kind: string, count: number, bytes: number) {
-    this.db.prepare(`INSERT INTO trajectory_usage(repository_id,kind,count,bytes) VALUES(?,?,?,?)
-      ON CONFLICT(repository_id,kind) DO UPDATE SET count=count+excluded.count,bytes=bytes+excluded.bytes`).run(repository, kind, count, bytes);
+  private usageOf(repository: string, files: number, bytes: number, counts: FileCounts, sign: number) {
+    this.usage.add(repository, 'files', files, bytes);
+    for (const [type, value] of Object.entries(counts)) if (Array.isArray(value)) this.usage.add(repository, 'records:' + type, sign * value[0], sign * value[1]);
   }
 
-  private pathOf(file: string): string {
-    const known = this.paths.get(file);
-    if (known) return known;
-    const row = this.db.prepare('SELECT path,expired_at FROM trajectory_files WHERE id=?').get(file) as { path: string; expired_at: string | null } | undefined;
+  private async pathOf(file: string): Promise<string> {
+    const handle = this.handles.get(file);
+    // Closed files can expire in another process. Resolve their current entry rather than caching it.
+    if (handle && !handle.closed) return handle.path;
+    const row = await fileLocation(this.pg, file);
     if (!row) throw new TrajectoryError('trajectory_missing', file);
     if (row.expired_at) throw new TrajectoryError('trajectory_expired', `${row.path}: removed after its retention window (${row.expired_at})`);
-    if (this.paths.size > 10_000) this.paths.clear();
-    this.paths.set(file, row.path);
     return row.path;
   }
 
@@ -649,19 +721,6 @@ export function payloadHeader(value: any, clipped: string[] = [], depth = 1): an
 
 function writeAll(fd: number, bytes: Buffer) {
   for (let written = 0; written < bytes.length;) written += writeSync(fd, bytes, written, bytes.length - written);
-}
-
-function inTransaction(db: DatabaseSync): boolean {
-  const state = (db as unknown as { isTransaction?: boolean }).isTransaction;
-  return state === undefined ? true : state;
-}
-
-/** Composes with callers that already opened a SQLite transaction or savepoint. */
-export function atomic<T>(db: DatabaseSync, fn: () => T): T {
-  const name = 'trajectory_' + randomBytes(6).toString('hex');
-  db.exec('SAVEPOINT ' + name);
-  try { const result = fn(); db.exec('RELEASE ' + name); return result; }
-  catch (error) { db.exec('ROLLBACK TO ' + name); db.exec('RELEASE ' + name); throw error; }
 }
 
 async function truncateFile(path: string, bytes: number) {

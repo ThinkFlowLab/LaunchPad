@@ -185,7 +185,7 @@ export class ClusterHub extends EventEmitter {
   start(): void {
     if (this.staleTimer || this.closed) return;
     this.staleTimer = setInterval(() => {
-      try { this.sweepStaleNodes(); } catch { /* never crash event loop */ }
+      this.sweepStaleNodes().catch(() => { /* never crash event loop */ });
     }, Math.min(10_000, Math.max(2_000, Math.floor(this.offlineAfterMs / 3))));
     this.staleTimer.unref?.();
   }
@@ -265,7 +265,7 @@ export class ClusterHub extends EventEmitter {
     return out;
   }
 
-  sweepStaleNodes(now = this.clusterStore.now()): string[] {
+  async sweepStaleNodes(now = this.clusterStore.now()): Promise<string[]> {
     const offlined: string[] = [];
     for (const node of this.clusterStore.listNodes()) {
       if (node.kind !== 'remote' || !['online', 'draining'].includes(node.status)) continue;
@@ -273,7 +273,7 @@ export class ClusterHub extends EventEmitter {
       const seen = node.last_heartbeat_at ? Date.parse(node.last_heartbeat_at) : 0;
       if (!Number.isFinite(seen) || now - seen > this.offlineAfterMs) {
         if (node.status === 'online') {
-          this.clusterStore.markNodeOffline(node.id);
+          await this.clusterStore.markNodeOffline(node.id);
           offlined.push(node.id);
         }
       }
@@ -582,7 +582,7 @@ export class ClusterHub extends EventEmitter {
    * Authorizes and mints a short-lived scoped `bsync_...` token strictly for namespaces/scopes
    * this authenticated `nodeId` is currently allowed to access.
    */
-  issueNodeSyncToken(nodeId: string, namespaceRaw: unknown, scopeRaw: unknown, modeRaw: unknown): Json {
+  async issueNodeSyncToken(nodeId: string, namespaceRaw: unknown, scopeRaw: unknown, modeRaw: unknown): Promise<Json> {
     if (!this.syncTokens) return fail(503, 'sync_not_configured');
     const node = this.clusterStore.getNode(nodeId);
     if (!node || node.kind !== 'remote') return fail(401, 'node_unauthorized');
@@ -602,7 +602,7 @@ export class ClusterHub extends EventEmitter {
       return false;
     };
 
-    const allowed = (() => {
+    const allowed = await (async () => {
       if (namespace === 'agent-tools') {
         return mode === 'ro';
       }
@@ -627,8 +627,7 @@ export class ClusterHub extends EventEmitter {
             .some(repoId => computerResultOwner('project', repoId) === scope);
         }
         if (/^assistant-[a-f0-9]{64}$/.test(scope)) {
-          return this.clusterStore
-            .listAssistantPlacements(nodeId)
+          return (await this.clusterStore.listAssistantPlacements(nodeId))
             .some(placement => computerResultOwner('assistant', placement.owner) === scope);
         }
         return false;
@@ -643,7 +642,7 @@ export class ClusterHub extends EventEmitter {
         if (!match) return false;
         const owner = match[1]!;
         const generation = Number(match[2]);
-        const placement = this.clusterStore.getAssistantPlacement(owner);
+        const placement = await this.clusterStore.getAssistantPlacement(owner);
         if (!placement || placement.node_id !== nodeId) return false;
         if (placement.generation !== generation) return false;
         return true;
@@ -657,7 +656,7 @@ export class ClusterHub extends EventEmitter {
       });
     }
 
-    const issued = this.syncTokens.issue({
+    const issued = await this.syncTokens.issue({
       actor: `node:${nodeId}`,
       actorTag: `node-${nodeId}`,
       grants: [{ namespace, scope, mode }],
@@ -680,34 +679,42 @@ export class ClusterHub extends EventEmitter {
       return false;
     }
     const pathname = parsedUrl.pathname;
+    if (pathname !== '/cluster/nodes/ssh-tunnel' && pathname !== '/cluster/nodes/ws') return false;
+    // The session is checked in PostgreSQL; until then the socket holds what the node sends.
+    socket.on('error', () => {});
+    void this.upgrade(req, socket, head, parsedUrl).catch(() => socket.destroy());
+    return true;
+  }
+
+  private async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, parsedUrl: URL): Promise<void> {
+    const pathname = parsedUrl.pathname;
     if (pathname === '/cluster/nodes/ssh-tunnel') {
-      socket.on('error', () => {});
       const refuse = (status: number, error: string) => {
         if (socket.destroyed) return;
         const reason = status === 401 ? 'Unauthorized' : status === 403 ? 'Forbidden' : 'Refused';
         socket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ ok: false, error })}`);
       };
       try {
-        const sshSession = this.clusterStore.authenticateSession(req.headers.authorization);
+        const sshSession = await this.clusterStore.authenticateSession(req.headers.authorization);
         if (sshSession.node.driver === 'relay') {
           refuse(403, 'relay_node_forbidden');
-          return true;
+          return;
         }
       } catch (err) {
         const status = err instanceof HttpError ? err.status : 401;
         const code = err instanceof HttpError ? err.code : 'node_unauthorized';
         refuse(status, code);
-        return true;
+        return;
       }
       const targetPath = parsedUrl.searchParams.get('path') || '';
       const sshGrant = typeof req.headers['x-bot-ssh-grant'] === 'string' ? req.headers['x-bot-ssh-grant'].trim() : '';
       if (!SSH_TUNNEL_PATH_RE.test(targetPath) || String(req.headers.upgrade || '').toLowerCase() !== 'bot-ssh-tunnel') {
         refuse(400, 'invalid_request');
-        return true;
+        return;
       }
       if (!sshGrant) {
         refuse(401, 'ssh_grant_invalid');
-        return true;
+        return;
       }
       const forwardedHeaders: IncomingMessage['headers'] = { ...req.headers };
       forwardedHeaders.authorization = `Bearer ${sshGrant}`;
@@ -720,25 +727,26 @@ export class ClusterHub extends EventEmitter {
       if (!this.modelGateway.handleUpgrade(proxiedReq, socket, head)) {
         refuse(503, 'ssh_broker_unavailable');
       }
-      return true;
+      return;
     }
-    if (pathname !== '/cluster/nodes/ws') return false;
 
     let session;
     try {
-      session = this.clusterStore.authenticateSession(req.headers.authorization);
+      session = await this.clusterStore.authenticateSession(req.headers.authorization);
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 401;
       const code = err instanceof HttpError ? err.code : 'node_unauthorized';
       socket.write(`HTTP/1.1 ${status} Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${JSON.stringify({ error: code })}`);
       socket.destroy();
-      return true;
+      return;
     }
 
-    const ws = upgradeHttpToWs(req, socket, head, { maxMessageBytes: MAX_NODE_CONTROL_FRAME_BYTES });
-    if (!ws) return true;
-
     const { node_id: nodeId, session_id: sessionId } = session;
+    // Online before the socket opens: from there on, everything that happens on it is handled synchronously.
+    await this.clusterStore.recordHeartbeat(nodeId, { transport: 'websocket' });
+    const ws = upgradeHttpToWs(req, socket, head, { maxMessageBytes: MAX_NODE_CONTROL_FRAME_BYTES });
+    if (!ws) return;
+
     const prev = this.wsSessions.get(nodeId);
     if (prev) {
       clearInterval(prev.pingTimer);
@@ -752,7 +760,6 @@ export class ClusterHub extends EventEmitter {
 
     const active: ActiveWsSession = { nodeId, sessionId, ws, pingTimer };
     this.wsSessions.set(nodeId, active);
-    this.clusterStore.recordHeartbeat(nodeId, { transport: 'websocket' });
 
     // Cancel any active HTTP long-poll waiter since WS is now live.
     const waiter = this.pollWaiters.get(nodeId);
@@ -775,7 +782,7 @@ export class ClusterHub extends EventEmitter {
         this.wsSessions.delete(nodeId);
         const currentNode = this.clusterStore.getNode(nodeId);
         if (currentNode?.driver === 'relay' && currentNode.status === 'online') {
-          this.clusterStore.markNodeOffline(nodeId);
+          this.clusterStore.markNodeOffline(nodeId).catch(() => { /* the stale sweep marks it later */ });
         }
       }
       // Close active tunnels on this WS connection; operations stay pending so reconnect can resume by operation_id!
@@ -809,7 +816,6 @@ export class ClusterHub extends EventEmitter {
     this._resumeOperationsForNode(nodeId);
 
     this.emit('node.connected', { node_id: nodeId, transport: 'websocket' });
-    return true;
   }
 
   private _resumeOperationsForNode(nodeId: string): void {
@@ -844,15 +850,13 @@ export class ClusterHub extends EventEmitter {
     }
 
     if (type === 'hello' || type === 'heartbeat') {
-      try {
-        this.clusterStore.recordHeartbeat(nodeId, {
-          metrics: (msg.metrics as NodeMetrics | undefined) ?? undefined,
-          transport: ws ? 'websocket' : 'long_poll',
-          os: typeof msg.os === 'string' ? msg.os : undefined,
-          arch: typeof msg.arch === 'string' ? msg.arch : undefined,
-          agentVersion: typeof msg.agent_version === 'string' ? msg.agent_version : undefined,
-        });
-      } catch { /* ignore heartbeat on revoked node */ }
+      this.clusterStore.recordHeartbeat(nodeId, {
+        metrics: (msg.metrics as NodeMetrics | undefined) ?? undefined,
+        transport: ws ? 'websocket' : 'long_poll',
+        os: typeof msg.os === 'string' ? msg.os : undefined,
+        arch: typeof msg.arch === 'string' ? msg.arch : undefined,
+        agentVersion: typeof msg.agent_version === 'string' ? msg.agent_version : undefined,
+      }).catch(() => { /* ignore heartbeat on revoked node */ });
       return;
     }
 
@@ -1383,7 +1387,7 @@ export class ClusterHub extends EventEmitter {
         'public_key', 'protocol_version', 'min_protocol_version', 'agent_version',
         'driver', 'os', 'arch', 'labels', 'transport', 'direct_url', 'metrics',
       ]);
-      const paired = this.clusterStore.pairNode({
+      const paired = await this.clusterStore.pairNode({
         authorization: req.headers.authorization,
         publicKey: typeof input.public_key === 'string' ? input.public_key : '',
         protocolVersion: input.protocol_version,
@@ -1419,7 +1423,7 @@ export class ClusterHub extends EventEmitter {
         'node_id', 'assertion', 'protocol_version', 'min_protocol_version',
         'agent_version', 'os', 'arch', 'transport', 'metrics',
       ]);
-      const exchanged = this.clusterStore.exchangeSession({
+      const exchanged = await this.clusterStore.exchangeSession({
         nodeId: typeof input.node_id === 'string' ? input.node_id : '',
         assertion: input.assertion,
         protocolVersion: input.protocol_version,
@@ -1446,14 +1450,14 @@ export class ClusterHub extends EventEmitter {
     }
 
     // All remaining `/cluster/nodes/*` endpoints require an active per-node short-lived session token (`bnsess_...`).
-    const session = this.clusterStore.authenticateSession(req.headers.authorization);
+    const session = await this.clusterStore.authenticateSession(req.headers.authorization);
     const { node_id: nodeId, session_id: sessionId } = session;
 
     if (path === '/cluster/nodes/heartbeat') {
       if (method !== 'POST') fail(405, 'method_not_allowed');
       const input = await readJsonPayload(req, 512 * 1024);
       if (input.node_id !== undefined && String(input.node_id) !== nodeId) fail(403, 'node_identity_mismatch');
-      const node = this.clusterStore.recordHeartbeat(nodeId, {
+      const node = await this.clusterStore.recordHeartbeat(nodeId, {
         metrics: (input.metrics as NodeMetrics | undefined) ?? undefined,
         transport: input.transport === 'long_poll' ? 'long_poll' : input.transport === 'direct' ? 'direct' : 'websocket',
         os: typeof input.os === 'string' ? input.os : undefined,
@@ -1475,7 +1479,7 @@ export class ClusterHub extends EventEmitter {
       // Long-poll hold duration is strictly controlled by the server's bounded longPollMaxMs (<= 25s),
       // never derived from client query parameters.
       const waitMs = this.longPollMaxMs;
-      this.clusterStore.recordHeartbeat(nodeId, { transport: 'long_poll' });
+      await this.clusterStore.recordHeartbeat(nodeId, { transport: 'long_poll' });
       if (url.searchParams.get('resume') === '1') {
         this._resumeOperationsForNode(nodeId);
       }
@@ -1537,7 +1541,7 @@ export class ClusterHub extends EventEmitter {
       const input = await readJsonPayload(req, 16 * 1024);
       fields(input, ['namespace', 'scope', 'mode', 'node_id']);
       if (input.node_id !== undefined && String(input.node_id) !== nodeId) fail(403, 'node_identity_mismatch');
-      const issued = this.issueNodeSyncToken(nodeId, input.namespace, input.scope, input.mode);
+      const issued = await this.issueNodeSyncToken(nodeId, input.namespace, input.scope, input.mode);
       sendJson(res, 201, issued);
       return true;
     }

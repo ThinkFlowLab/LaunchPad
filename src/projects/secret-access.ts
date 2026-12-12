@@ -7,6 +7,7 @@ import {
   SECRET_VAR_NAME_RE,
   addProjectSecretVariables,
   listProjectSecretEnvironments,
+  projectSecretEnvironments,
   projectSecretsConsolePath,
   resolveProjectSecretEnv,
   resolveProjectSecretValue,
@@ -48,6 +49,7 @@ export interface AssistantSecretProvider {
   repository?: string | null;
   defaultProject?: string | null;
   resolveProjects: () => AssistantSecretProject[];
+  verify?: () => void | Promise<void>;
   live: () => boolean;
 }
 
@@ -81,6 +83,7 @@ interface AssistantSecretGrant extends BaseSecretGrant {
   actorId: string;
   defaultProject: string | null;
   resolveProjects: () => AssistantSecretProject[];
+  verify?: () => void | Promise<void>;
 }
 
 type SecretGrant = ProjectSecretGrant | AssistantSecretGrant;
@@ -113,7 +116,7 @@ export class SecretAccess {
   issue(options: ProjectSecretGrantOptions): { payload: SecretGrantPayload; close: () => void } {
     const secret = 'rsec_' + randomBytes(32).toString('base64url');
     const key = digest(secret);
-    const repoRow = options.store.get('SELECT full_name FROM repositories WHERE id=?', options.repository);
+    const repoRow = options.store.directory.project(options.repository);
     const defaultProject = typeof repoRow?.full_name === 'string' && repoRow.full_name.trim()
       ? repoRow.full_name.trim()
       : undefined;
@@ -200,6 +203,7 @@ export class SecretAccess {
       actorId: options.actorId,
       defaultProject,
       resolveProjects: options.resolveProjects,
+      verify: options.verify,
       live: options.live,
       key,
       auditActor: options.subject,
@@ -226,7 +230,7 @@ export class SecretAccess {
       }
       if (grant.kind === 'project') {
         try {
-          const exists = grant.store.get('SELECT 1 FROM repositories WHERE id=?', grant.repository);
+          const exists = grant.store.directory.project(grant.repository);
           if (!exists) this.revoke(grant);
         } catch {
           this.revoke(grant);
@@ -288,7 +292,7 @@ export class SecretAccess {
     }
 
     if (grant.kind === 'project') {
-      const repo = grant.store.get('SELECT id, full_name FROM repositories WHERE id=?', grant.repository);
+      const repo = grant.store.directory.project(grant.repository);
       if (!repo) {
         this.revoke(grant);
         return { ok: false, status: 403, error: 'secret_project_forbidden' };
@@ -381,11 +385,13 @@ export class SecretAccess {
       chunks.push(chunk);
     });
     req.on('error', () => reply(400, { ok: false, error: 'invalid_request' }));
-    req.on('end', () => {
+    req.on('end', async () => {
       if (overflow) {
         reply(413, { ok: false, error: 'payload_too_large' });
         return;
       }
+      try { if(grant.kind==='assistant')await grant.verify?.(); }
+      catch { this.revoke(grant); reply(401,{ok:false,error:'secret_grant_invalid'}); return; }
       if (!this.isLive(grant)) {
         this.revoke(grant);
         reply(401, { ok: false, error: 'secret_grant_invalid' });
@@ -414,16 +420,17 @@ export class SecretAccess {
           }
           const trusted = grant.kind === 'assistant' ? true : grant.trusted;
           if (resolved.mode === 'all') {
+            const environments = await projectSecretEnvironments(grant.store, resolved.projects.map(project => project.id), { trusted, environment: envFilter });
             const projects = resolved.projects.map(project => ({
               repository_id: project.id,
               project: project.full_name,
               console_path: projectSecretsConsolePath(project.id),
-              environments: listProjectSecretEnvironments(grant.store, project.id, { trusted, environment: envFilter }),
+              environments: environments.get(project.id) ?? [],
             }));
             reply(200, { ok: true, scope: grant.kind, projects });
             return;
           }
-          const allEnvironments = listProjectSecretEnvironments(grant.store, resolved.project.id, { trusted, environment: envFilter });
+          const allEnvironments = await listProjectSecretEnvironments(grant.store, resolved.project.id, { trusted, environment: envFilter });
           const environments = grant.kind === 'project' && grant.allowedEnvironments !== undefined
             ? allEnvironments.filter(env => grant.allowedEnvironments!.has(env.name.toLowerCase()))
             : allEnvironments;
@@ -482,7 +489,7 @@ export class SecretAccess {
             }
           }
           const trusted = grant.kind === 'assistant' ? true : grant.trusted;
-          const found = resolveProjectSecretValue(grant.store, resolved.project.id, rawBody.environment, rawBody.variable, { trusted });
+          const found = await resolveProjectSecretValue(grant.store, resolved.project.id, rawBody.environment, rawBody.variable, { trusted });
           this.audit(grant, 'project_secret.read', `${found.environment}/${found.variable}`, found.repository_id);
           reply(200, {
             ok: true,
@@ -558,7 +565,7 @@ export class SecretAccess {
             }
           }
           const trusted = grant.kind === 'assistant' ? true : grant.trusted;
-          const envData = resolveProjectSecretEnv(grant.store, resolved.project.id, rawBody.environment, {
+          const envData = await resolveProjectSecretEnv(grant.store, resolved.project.id, rawBody.environment, {
             trusted,
             only: rawBody.only,
           });
@@ -599,7 +606,7 @@ export class SecretAccess {
         }
         const { project: _project, ...addBody } = rawBody;
         const actorLabel = grant.kind === 'assistant' ? grant.actorId : grant.auditActor;
-        const result = addProjectSecretVariables(grant.store, resolved.project.id, addBody, actorLabel);
+        const result = await addProjectSecretVariables(grant.store, resolved.project.id, addBody, actorLabel);
         reply(200, {
           ok: true,
           repository_id: resolved.project.id,
@@ -628,10 +635,6 @@ export class SecretAccess {
 }
 
 export const secretAccess = new SecretAccess();
-
-/** Built-in English framework guidance for project roles using project environments/secrets and `bot-secret`. */
-export const projectSecretsGuidance =
-  'Project environments and secrets are managed on the control plane (`#/projects/<repository_id>/secrets`) and are never stored on container disk. Use `list_project_secrets` to inspect authorized environments and variable metadata (plain values included; secret values are never returned) and, when offered on trusted checkouts, `add_project_secrets` to create environments or register variables (omit `value` to leave a pending placeholder for a human to fill in; already-filled variables are never overwritten). Inside the project computer, use `bot-secret` to access authorized variables in memory: `bot-secret list [--json]`, `bot-secret run <env> [--only VAR1,VAR2] -- <command...>` (preferred: injects variables directly into the child process environment), `bot-secret get <env> <var>`, and (on trusted checkouts) `bot-secret add <env> [VAR ...] --secret|--plain [--value <val>|--value-stdin]`. Untrusted PR checkouts only see environments explicitly marked `allow_untrusted_pr` and cannot add environments or variables. Security rules: NEVER print, echo, log, write to files, commit, or quote any secret value in stdout/stderr, comments, issues, PRs, or reports; if a required secret is missing or pending, register its name without a value (when allowed) and ask a project administrator to fill it in via the console instead of pasting secrets in GitHub issues or comments.';
 
 /** English runtime guidance for project tasks using project environments/secrets and `bot-secret`. */
 export function projectSecretsInstructions(options: {

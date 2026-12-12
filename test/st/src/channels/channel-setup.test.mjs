@@ -5,12 +5,15 @@ import { harness, setup } from '../../../fixtures/helpers.mjs';
 import { readFileSync } from 'node:fs';
 import { FEISHU_SCOPES, feishuScopes } from '../../../../dist/channels/feishu.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 const probe = (admin, id, revision = 1) => admin('/api/channels/feishu/probe', 'POST', { connector_id: id, expected_revision: revision });
 test('personal name discovery is owner-only, returns only the matched name and leaves identity proof and grants unchanged', async t => {
   const { h, id, admin, member, wire } = await channelFixture(t);
   await probe(admin, id);
   const local = await member('readable-name-user', {});
-  bindFixture(h, id, local.id, 'ou_readable', 'install-tenant');
+  await bindFixture(h, id, local.id, 'ou_readable', 'install-tenant');
   const binding = (await local.client('/api/channels/bindings')).value.bindings[0];
   assert.equal(binding.app_name, 'Fixture bot'); assert.equal(binding.tenant_name, 'Fixture enterprise');
   assert.equal(binding.can_read_name, 1); assert.equal(wire.state.profileRequests.length, 0);
@@ -20,14 +23,14 @@ test('personal name discovery is owner-only, returns only the matched name and l
   assert.equal((await local.client(route, 'POST', {}, { 'X-CSRF-Token': '' })).value.error, 'csrf_required');
   assert.equal((await local.client(route, 'POST', { open_id: 'ou_someone_else' })).value.error, 'unknown_field');
   assert.equal(wire.state.profileRequests.length, 0);
-  const before = h.store.get('SELECT * FROM external_identities WHERE id=?', binding.id);
-  const grants = JSON.stringify(h.store.all('SELECT * FROM scoped_grants ORDER BY id'));
+  const before = copyGet(h.store, 'SELECT * FROM external_identities WHERE id=?', binding.id);
+  const grants = JSON.stringify(copyAll(h.store, 'SELECT * FROM scoped_grants ORDER BY id'));
   const refreshed = await local.client(route, 'POST', {});
   assert.equal(refreshed.status, 201);
   assert.deepEqual(refreshed.value, { id: binding.id, display_name: '张小明' });
   assert.doesNotMatch(JSON.stringify(refreshed.value), /must-not-expose|fixture-only|email|mobile/);
-  assert.deepEqual({ ...h.store.get('SELECT * FROM external_identities WHERE id=?', binding.id) }, { ...before, display_name: '张小明' });
-  assert.equal(JSON.stringify(h.store.all('SELECT * FROM scoped_grants ORDER BY id')), grants);
+  assert.deepEqual({ ...copyGet(h.store, 'SELECT * FROM external_identities WHERE id=?', binding.id) }, { ...before, display_name: '张小明' });
+  assert.equal(JSON.stringify(copyAll(h.store, 'SELECT * FROM scoped_grants ORDER BY id')), grants);
   wire.state.profileCode = 99991672;
   for (const status of [200, 400, 403]) {
     wire.state.profileStatus = status;
@@ -41,7 +44,7 @@ test('personal name discovery is owner-only, returns only the matched name and l
   assert.equal((await local.client(route, 'POST', {})).value.error, 'channel_user_name_unavailable');
   wire.state.profileName = 'Wrong person'; wire.state.profileOpenId = 'ou_wrong';
   assert.equal((await local.client(route, 'POST', {})).value.error, 'channel_user_name_unavailable');
-  assert.equal(h.store.get('SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, '张小明');
+  assert.equal(copyGet(h.store, 'SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, '张小明');
   const requests = wire.state.profileRequests.length;
   await h.stop(); await h.start();
   assert.equal((await local.client('/api/channels/bindings')).value.bindings[0].display_name, '张小明');
@@ -57,19 +60,19 @@ test('name lookups never use another enterprise or a replaced app and do not dis
   assert.equal(wire.state.profileRequests.length, 0);
   // An app's App ID is fixed (#424); a connection replaced before that keeps its bound identities unusable.
   assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { app_id: 'cli_replaced', expected_revision: 1 })).value.error, 'channel_application_immutable');
-  h.store.run("UPDATE channel_connectors SET app_id='cli_replaced',revision=revision+1 WHERE id=?", id);
+  await seed(h.store, "UPDATE channel_connectors SET app_id='cli_replaced',revision=revision+1 WHERE id=?", id);
   const after = (await admin('/api/channels/bindings')).value.bindings[0];
   assert.equal(after.app_name, null); assert.equal(after.tenant_name, null); assert.equal(after.can_read_name, 0);
   assert.equal((await admin(route, 'POST', {})).value.error, 'channel_connector_inactive');
-  assert.equal(h.store.get('SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, 'ou_alice');
+  assert.equal(copyGet(h.store, 'SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, 'ou_alice');
   assert.equal(wire.state.profileRequests.length, 0);
 });
 
 test('asynchronous name refresh rechecks revocation and the current connector revision before caching', async t => {
   for (const change of ['disable', 'revision', 'revoke']) await t.test(change, async t => {
     const { admin, h, id, wire, principal } = await channelFixture(t);
-    bindFixture(h, id, principal, 'ou_profile_race', 'install-tenant');
-    const binding = h.store.get("SELECT * FROM external_identities WHERE external_actor='ou_profile_race'");
+    await bindFixture(h, id, principal, 'ou_profile_race', 'install-tenant');
+    const binding = copyGet(h.store, "SELECT * FROM external_identities WHERE external_actor='ou_profile_race'");
     let release; wire.state.profileGate = new Promise(r => { release = r; }); t.after(() => release());
     const pending = admin('/api/channels/bindings/' + binding.id + '/name', 'POST', {});
     await until(() => wire.state.profileRequests.length);
@@ -79,7 +82,7 @@ test('asynchronous name refresh rechecks revocation and the current connector re
     const result = await pending;
     assert.ok(result.status >= 400);
     assert.match(result.value.error, /authorization_changed|external_binding_required|channel_connector_inactive|channel_configuration_changed/);
-    assert.equal(h.store.get('SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, 'ou_profile_race');
+    assert.equal(copyGet(h.store, 'SELECT display_name FROM external_identities WHERE id=?', binding.id).display_name, 'ou_profile_race');
   });
 });
 
@@ -113,8 +116,8 @@ test('platform-wide apps are managed only by platform administrators; their publ
   await admin('/api/identity/tenant', 'POST', { tenant_id: 'github.com:10' });
   assert.equal((await admin('/api/channels/setup')).value.connectors.length, 2);
   assert.equal((await admin('/api/channels/bindings')).value.applications.length, 2);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_connectors').n, 2);
-  const receipt = h.store.get('SELECT id FROM channel_control_operations WHERE project_id IS NULL').id;
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_connectors')).n, 2);
+  const receipt = (await channelGet(h.store, 'SELECT id FROM channel_control_operations WHERE project_id IS NULL')).id;
   assert.equal((await org.client('/api/channels/operations/' + receipt)).status, 403);
   assert.equal((await admin('/api/channels/operations/' + receipt)).status, 200);
 });
@@ -124,7 +127,7 @@ test('organization apps: organization and repository admins add them on a long c
   const repoAdmin = await member('repo-admin-424', { repository_ids: ['101'] }), orgAdmin = await member('org-admin-424', { organization_ids: ['10'] });
   const foreign = await member('foreign-admin-424', { repository_ids: ['201'] }), plain = await member('plain-424', {}), reader = await member('reader-424', {});
   // A member of the organization without configuration authority.
-  h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
+  await seed(h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
     VALUES('reader-424:101',?,?,'101','project','delegated','["tasks.read"]','explicit_delegation','fixture','explicit fixture grant',0)`, reader.id, tenant);
   const socket = { app_id: 'cli_org', application_type: 'enterprise', transport: 'websocket', enabled: true, credentials: { app_secret: credentials.app_secret }, expected_revision: 0, owner_tenant: tenant };
   const save = (client, input) => client('/api/channels/connectors', 'POST', { ...socket, ...input });
@@ -134,10 +137,10 @@ test('organization apps: organization and repository admins add them on a long c
   // Whoever holds an HTTP app's verification secrets could forge any member's message.
   assert.equal((await save(repoAdmin.client, { transport: 'http', credentials })).value.error, 'channel_transport_forbidden');
   assert.equal((await save(orgAdmin.client, { application_type: 'saas', transport: 'http', installation_tenant: 'store-tenant', credentials })).value.error, 'channel_transport_forbidden');
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_connectors').n, 1);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_connectors')).n, 1);
   const created = await save(repoAdmin.client); assert.equal(created.status, 201, JSON.stringify(created.value));
-  const id = created.value.connector_id, row = () => h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
-  assert.deepEqual([row().owner_tenant, row().created_by, row().installation_tenant], [tenant, repoAdmin.id, 'install-tenant']);
+  const id = created.value.connector_id, row = async () => (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
+  assert.deepEqual([(await row()).owner_tenant, (await row()).created_by, (await row()).installation_tenant], [tenant, repoAdmin.id, 'install-tenant']);
   assert.equal((await repoAdmin.client('/api/channels/operations/' + created.value.operation_id)).status, 200);
   // A platform administrator may add an organization's app with any transport.
   assert.equal((await admin('/api/channels/connectors', 'POST', { ...socket, app_id: 'cli_org_http', transport: 'http', credentials })).status, 201);
@@ -146,18 +149,18 @@ test('organization apps: organization and repository admins add them on a long c
   for (const client of [repoAdmin.client, orgAdmin.client, reader.client, admin]) assert.deepEqual(await apps(client), ['cli_fixture', 'cli_org@agent-test-zone', 'cli_org_http@agent-test-zone']);
   for (const client of [foreign.client, plain.client]) assert.deepEqual(await apps(client), ['cli_fixture']);
   // Binding follows visibility.
-  const begin = actor => service.bindings.begin(service.adapter(service.connector(id)).normalize(envelope('/bind', { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: actor } } }))).code;
-  assert.equal((await plain.client('/api/channels/bindings/confirm', 'POST', { code: begin('ou_plain'), connector_id: id })).value.error, 'channel_application_forbidden');
-  assert.equal((await reader.client('/api/channels/bindings/confirm', 'POST', { code: begin('ou_reader'), connector_id: id })).status, 201);
-  assert.equal(h.store.get("SELECT principal_id FROM external_identities WHERE external_actor='ou_reader'").principal_id, reader.id);
+  const begin = async actor => (await service.bindings.begin(service.adapter(service.connector(id)).normalize(envelope('/bind', { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: actor } } })))).code;
+  assert.equal((await plain.client('/api/channels/bindings/confirm', 'POST', { code: await begin('ou_plain'), connector_id: id })).value.error, 'channel_application_forbidden');
+  assert.equal((await reader.client('/api/channels/bindings/confirm', 'POST', { code: await begin('ou_reader'), connector_id: id })).status, 201);
+  assert.equal(copyGet(h.store, "SELECT principal_id FROM external_identities WHERE external_actor='ou_reader'").principal_id, reader.id);
   // A console-issued string (#236) is checked when issued and again when the private chat redeems it.
   assert.equal((await plain.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value.error, 'channel_application_forbidden');
   const leaver = await member('leaver-424', { repository_ids: ['102'] }), issued = (await leaver.client('/api/channels/bindings/issue', 'POST', { connector_id: id })).value;
   assert.match(issued.code, /^FSB-/);
   assert.equal((await admin('/api/project-admin-assignments', 'PUT', { user_id: leaver.id, repository_ids: [], organization_ids: [] })).status, 200);
-  const redeem = service.receiveLongConnection(id, envelope('绑定 ' + issued.code, { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: 'ou_leaver' } }, message: { chat_id: 'oc_leaver' } }));
+  const redeem = await service.receiveLongConnection(id, envelope('绑定 ' + issued.code, { header: { app_id: 'cli_org' }, sender: { sender_id: { open_id: 'ou_leaver' } }, message: { chat_id: 'oc_leaver' } }));
   assert.equal((await finished(h, redeem.operation_id)).error, 'channel_application_forbidden');
-  assert.equal(h.store.get("SELECT count(*) n FROM external_identities WHERE external_actor='ou_leaver'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_leaver'").n, 0);
   // Creator, organization admins and platform administrators manage it; others see nothing of it.
   const listed = (await repoAdmin.client('/api/channels/setup')).value;
   assert.deepEqual(listed.connectors.map(c => [c.app_id, c.owner, c.creator]), [['cli_org', { id: tenant, name: 'agent-test-zone' }, 'repo-admin-424']]);
@@ -167,16 +170,16 @@ test('organization apps: organization and repository admins add them on a long c
   assert.equal((await foreign.client('/api/channels/connectors/' + id + '/events')).status, 403);
   assert.equal((await probe(foreign.client, id)).status, 403);
   assert.equal((await probe(repoAdmin.client, id)).status, 201);
-  let revision = row().revision;
+  let revision = (await row()).revision;
   for (const client of [orgAdmin.client, repoAdmin.client, admin]) {
-    const changed = await client('/api/channels/connectors/' + id, 'PATCH', { enabled: !row().enabled, expected_revision: revision });
+    const changed = await client('/api/channels/connectors/' + id, 'PATCH', { enabled: !(await row()).enabled, expected_revision: revision });
     assert.equal(changed.status, 200, JSON.stringify(changed.value)); revision = changed.value.revision;
   }
   // Owner, App ID and installation are fixed; an organization admin cannot switch the app to HTTP.
   for (const input of [{ app_id: 'cli_moved' }, { installation_tenant: 'other-tenant' }, { owner_tenant: null }, { owner_tenant: 'github.com:20' }])
     assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { ...input, expected_revision: revision })).value.error, 'channel_application_immutable');
   assert.equal((await orgAdmin.client('/api/channels/connectors/' + id, 'PATCH', { transport: 'http', credentials, expected_revision: revision })).value.error, 'channel_transport_forbidden');
-  assert.equal(row().transport, 'websocket');
+  assert.equal((await row()).transport, 'websocket');
   // The creator manages the app only while they could still add one in the organization.
   assert.equal((await admin('/api/project-admin-assignments', 'PUT', { user_id: repoAdmin.id, repository_ids: [], organization_ids: [] })).status, 200);
   await repoAdmin.client('/api/identity/refresh', 'POST', {});
@@ -187,52 +190,43 @@ test('organization apps: organization and repository admins add them on a long c
 
 test('an administrator can connect Feishu before any GitHub organization or project exists', async t => {
   const h = await harness(t), { admin } = await setup(h);
-  assert.equal(h.store.get('SELECT count(*) n FROM tenants').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tenants').n, 0);
   const id = await connector(admin);
   assert.equal((await admin('/api/channels/setup')).value.connectors[0].id, id);
   assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { tenant_id: 'github.com:10', expected_revision: 1 })).value.error, 'unknown_field');
 });
 
-test('startup removes legacy organization and actor enterprise restrictions without replacing credentials, bindings, group grants, destinations or receipts', async t => {
+test('a restart keeps credentials, bindings, group grants, destinations and receipts as they are', async t => {
   const f = await channelFixture(t), { h, id, service, admin } = f;
   const destination = await registerDestination(admin, await privateChat(f));
   service.close();
   const event = service.adapter(service.connector(id)).normalize(envelope());
-  service.bindings.begin(event);
-  // Recreate the two legacy organization columns in this persisted fixture before a real restart.
-  for (const table of ['channel_connectors', 'channel_control_operations'])
-    h.store.db.exec(`ALTER TABLE ${table} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'github.com:10'`);
-  h.store.db.exec(`ALTER TABLE channel_connectors ADD COLUMN actor_tenants TEXT NOT NULL DEFAULT '["actor-tenant"]'`);
+  await service.bindings.begin(event);
   const tables = ['channel_connectors', 'channel_control_operations', 'channel_credentials', 'external_identities', 'channel_bind_requests', 'channel_outbox', 'scoped_grants'];
-  const snapshot = () => Object.fromEntries(tables.map(table => [table, h.store.all(`SELECT * FROM ${table}`).map(row => {
-    if (['channel_connectors', 'channel_control_operations'].includes(table)) { const { tenant_id, actor_tenants, ...rest } = row; return rest; }
-    return row;
-  })]));
-  const before = snapshot();
+  const snapshot = async () => Object.fromEntries(await Promise.all(tables.map(async table => [table, await channelAll(h.store, `SELECT * FROM ${table} ORDER BY 1`)])));
+  const before = await snapshot();
   await h.stop(); await h.start();
-  assert.deepEqual(snapshot(), before);
-  for (const table of ['channel_connectors', 'channel_control_operations']) assert.ok(!h.store.all(`PRAGMA table_info(${table})`).some(c => c.name === 'tenant_id'));
-  assert.ok(!h.store.all('PRAGMA table_info(channel_connectors)').some(c => c.name === 'actor_tenants'));
+  assert.deepEqual(await snapshot(), before);
   const external = await post(h, id, envelope('/bind', { sender: { tenant_key: 'external-tenant' } }));
   assert.equal((await finished(h, external.value.operation_id)).state, 'completed');
-  assert.equal(h.store.get('SELECT state FROM channel_outbox WHERE id=?', destination).state, 'registered');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_outbox WHERE id=?', destination)).state, 'registered');
   assert.equal((await probe(admin, id)).status, 201);
   const r = await post(h, id, envelope('看看 201/foreign 任务'));
   assert.equal((await finished(h, r.value.operation_id)).state, 'completed');
   await h.stop(); await h.start();
   assert.equal((await admin('/api/channels/setup')).value.connectors[0].id, id);
-  assert.equal(h.store.get('PRAGMA integrity_check').integrity_check, 'ok');
 });
 
 test('upgrading legacy binding requests adds code discovery without invalidating existing links', async t => {
   const { admin, h, id, service } = await channelFixture(t);
   service.close();
   const e = service.adapter(service.connector(id)).normalize(envelope('/bind', { sender: { sender_id: { open_id: 'ou_legacy_migration' } } }));
-  const binding = service.bindings.begin(e);
-  const before = h.store.get('SELECT subject,expires_at FROM channel_bind_requests');
-  h.store.db.exec('DROP INDEX channel_bind_code; ALTER TABLE channel_bind_requests DROP COLUMN code_hash');
+  const binding = await service.bindings.begin(e);
+  const before = (await channelGet(h.store, 'SELECT subject,expires_at FROM channel_bind_requests'));
+  // A request from before code discovery has no code.
+  await seed(h.store, 'UPDATE channel_bind_requests SET code_hash=NULL');
   await h.stop(); await h.start();
-  const after = h.store.get('SELECT subject,expires_at,code_hash FROM channel_bind_requests');
+  const after = (await channelGet(h.store, 'SELECT subject,expires_at,code_hash FROM channel_bind_requests'));
   assert.equal(after.subject, before.subject); assert.equal(after.expires_at, before.expires_at); assert.equal(after.code_hash, null);
   assert.equal((await admin('/api/channels/bindings/claim', 'POST', { challenge: binding.challenge })).status, 201);
   const pending = (await admin('/api/channels/bindings')).value.pending.find(p => p.open_id === 'ou_legacy_migration');
@@ -248,8 +242,8 @@ test('Feishu probes use saved or ephemeral credentials, return safe bot facts an
   const preview = await admin('/api/channels/feishu/probe', 'POST', { app_id: 'cli_preview', app_secret: 'unsaved-preview-secret' });
   assert.equal(preview.status, 201); assert.equal(preview.value.bot_open_id, 'ou_bot');
   assert.equal(wire.state.authRequests.at(-1).app_id, 'cli_preview');
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_credentials').n, 1);
-  assert.equal(h.store.get('SELECT last_received_at FROM channel_connectors WHERE id=?', id).last_received_at, null);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_credentials')).n, 1);
+  assert.equal((await channelGet(h.store, 'SELECT last_received_at FROM channel_connectors WHERE id=?', id)).last_received_at, null);
   wire.state.authCode = 10003;
   const rejected = await probe(admin, id); assert.equal(rejected.status, 502); assert.equal(rejected.value.error, 'channel_auth_failed');
   assert.doesNotMatch(JSON.stringify(rejected.value), /fixture-feishu-app-secret|fixture-only-access-token/);
@@ -270,14 +264,14 @@ test('credential probes reject stale revisions and recheck live configuration af
   assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { expected_revision: 1, enabled: false })).status, 200);
   release();
   assert.equal((await pending).value.error, 'channel_revision_conflict');
-  assert.equal(h.store.get('SELECT enabled FROM channel_connectors WHERE id=?', id).enabled, 0);
+  assert.equal((await channelGet(h.store, 'SELECT enabled FROM channel_connectors WHERE id=?', id)).enabled, 0);
 });
 
 test('connection names are discovered, cached across restarts and refreshed without invalidating channel configuration', async t => {
   const { admin, h, wire, service } = await channelFixture(t);
   const id = await connector(admin, { app_id: 'cli_names', installation_tenant: undefined, bot_open_id: undefined });
-  const read = () => ({ ...h.store.get('SELECT app_name,tenant_name,revision FROM channel_connectors WHERE id=?', id) });
-  assert.deepEqual(read(), { app_name: 'Fixture bot', tenant_name: 'Fixture enterprise', revision: 1 });
+  const read = async () => ({ ...(await channelGet(h.store, 'SELECT app_name,tenant_name,revision FROM channel_connectors WHERE id=?', id)) });
+  assert.deepEqual((await read()), { app_name: 'Fixture bot', tenant_name: 'Fixture enterprise', revision: 1 });
   const requests = wire.state.authRequests.length;
   for (let i = 0; i < 2; i++) {
     const c = (await admin('/api/channels/setup')).value.connectors.find(c => c.id === id);
@@ -287,7 +281,7 @@ test('connection names are discovered, cached across restarts and refreshed with
   const event = service.adapter(service.connector(id)).normalize(envelope('/bind', { header: { app_id: 'cli_names' } }));
   wire.state.currentAppName = 'Renamed app'; wire.state.tenantName = 'Renamed enterprise';
   assert.equal((await probe(admin, id)).value.revision, 1);
-  assert.deepEqual(read(), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
+  assert.deepEqual((await read()), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
   const personal = (await admin('/api/channels/bindings')).value.applications.find(a => a.id === id);
   assert.equal(personal.app_name, 'Renamed app'); assert.equal(personal.tenant_name, 'Renamed enterprise');
   assert.doesNotMatch(JSON.stringify(personal), /must-not-return|credential|secret|installation_tenant/);
@@ -295,13 +289,13 @@ test('connection names are discovered, cached across restarts and refreshed with
   const fallback = await probe(admin, id);
   assert.equal(fallback.value.app_error, 'channel_application_permission_required');
   assert.equal(fallback.value.name, 'Renamed app');
-  assert.deepEqual(read(), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
+  assert.deepEqual((await read()), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
   wire.state.applicationCode = 0; wire.state.applicationId = 'cli_wrong_source';
   assert.equal((await probe(admin, id)).value.error, 'channel_source_mismatch');
-  assert.deepEqual(read(), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
+  assert.deepEqual((await read()), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
   assert.equal(service.source(event).id, id);
   await h.stop(); await h.start();
-  assert.deepEqual(read(), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
+  assert.deepEqual((await read()), { app_name: 'Renamed app', tenant_name: 'Renamed enterprise', revision: 1 });
   // Legacy or bot-only metadata can advance even if current-application permissions have never been granted.
   const botOnly = await connector(admin, { app_id: 'cli_bot_only' });
   wire.state.applicationId = null; wire.state.applicationCode = 99991672;
@@ -309,7 +303,7 @@ test('connection names are discovered, cached across restarts and refreshed with
   assert.equal((await probe(admin, botOnly)).value.name, 'Bot-only original');
   wire.state.appName = 'Bot-only renamed';
   assert.equal((await probe(admin, botOnly)).value.name, 'Bot-only renamed');
-  assert.equal(h.store.get('SELECT app_name_source FROM channel_connectors WHERE id=?', botOnly).app_name_source, 'bot');
+  assert.equal((await channelGet(h.store, 'SELECT app_name_source FROM channel_connectors WHERE id=?', botOnly)).app_name_source, 'bot');
 });
 
 test('missing display information preserves cached names; an installation mismatch never updates labels', async t => {
@@ -318,17 +312,17 @@ test('missing display information preserves cached names; an installation mismat
   wire.state.appName = ''; wire.state.tenantCode = 1184001;
   const partial = await probe(admin, id);
   assert.equal(partial.status, 201); assert.equal(partial.value.tenant_error, 'channel_tenant_unavailable');
-  const read = () => ({ ...h.store.get('SELECT app_name,tenant_name,revision FROM channel_connectors WHERE id=?', id) });
+  const read = async () => ({ ...(await channelGet(h.store, 'SELECT app_name,tenant_name,revision FROM channel_connectors WHERE id=?', id)) });
   const saved = { app_name: 'Fixture bot', tenant_name: 'Fixture enterprise', revision: 1 };
-  assert.deepEqual(read(), saved);
+  assert.deepEqual((await read()), saved);
   wire.state.tenantCode = 0; wire.state.tenantName = '';
-  assert.equal((await probe(admin, id)).status, 201); assert.deepEqual(read(), saved);
+  assert.equal((await probe(admin, id)).status, 201); assert.deepEqual((await read()), saved);
   wire.state.installationTenant = 'other-installation'; wire.state.appName = 'Wrong app'; wire.state.tenantName = 'Wrong enterprise';
-  assert.equal((await probe(admin, id)).value.error, 'channel_source_mismatch'); assert.deepEqual(read(), saved);
+  assert.equal((await probe(admin, id)).value.error, 'channel_source_mismatch'); assert.deepEqual((await read()), saved);
   // App ID and installation never change, so cached labels always describe the same app.
   for (const input of [{ app_id: 'cli_new' }, { installation_tenant: 'other-installation' }])
     assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { ...input, expected_revision: 1 })).value.error, 'channel_application_immutable');
-  assert.deepEqual(read(), saved);
+  assert.deepEqual((await read()), saved);
 });
 
 test('a label refresh rechecks configuration after the enterprise lookup returns', async t => {
@@ -339,20 +333,21 @@ test('a label refresh rechecks configuration after the enterprise lookup returns
   assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { expected_revision: 1, enabled: false })).status, 200);
   release();
   assert.equal((await pending).value.error, 'channel_revision_conflict');
-  assert.equal(h.store.get('SELECT app_name FROM channel_connectors WHERE id=?', id).app_name, '');
+  assert.equal((await channelGet(h.store, 'SELECT app_name FROM channel_connectors WHERE id=?', id)).app_name, '');
 });
 
-test('startup adds empty display fields to old connections without replacing their data', async t => {
+test('a restart keeps a connection whose display fields are empty, and its credentials, as they are', async t => {
   const { h, id, service } = await channelFixture(t);
   service.close();
-  const credentials = h.store.all('SELECT * FROM channel_credentials');
-  h.store.db.exec('ALTER TABLE channel_connectors DROP COLUMN app_name; ALTER TABLE channel_connectors DROP COLUMN tenant_name');
-  const before = { ...h.store.get('SELECT * FROM channel_connectors WHERE id=?', id) };
+  const credentials = (await channelAll(h.store, 'SELECT * FROM channel_credentials'));
+  // A connection from before the display fields has them empty.
+  await seed(h.store, "UPDATE channel_connectors SET app_name='',tenant_name='' WHERE id=?", id);
+  const before = { ...(await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id)) };
   for (let i = 0; i < 2; i++) {
     await h.stop(); await h.start();
-    const { app_name, tenant_name, ...after } = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
-    assert.equal(app_name, ''); assert.equal(tenant_name, ''); assert.deepEqual(after, before);
-    assert.deepEqual(h.store.all('SELECT * FROM channel_credentials'), credentials);
+    const after = await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id);
+    assert.equal(after.app_name, ''); assert.equal(after.tenant_name, ''); assert.deepEqual(after, before);
+    assert.deepEqual((await channelAll(h.store, 'SELECT * FROM channel_credentials')), credentials);
   }
 });
 
@@ -361,10 +356,10 @@ test('socket setup needs only an app secret; switching to HTTP requires signing 
   const id = await connector(admin, { app_id: 'cli_socket', transport: 'websocket', credentials: { app_secret: 'socket-secret' } });
   const edit = input => admin('/api/channels/connectors/' + id, 'PATCH', input);
   assert.equal((await edit({ expected_revision: 1, transport: 'http' })).value.error, 'channel_http_credentials_required');
-  assert.equal(h.store.get('SELECT revision FROM channel_connectors WHERE id=?', id).revision, 1);
+  assert.equal((await channelGet(h.store, 'SELECT revision FROM channel_connectors WHERE id=?', id)).revision, 1);
   assert.equal((await edit({ expected_revision: 1, transport: 'http', credentials: { verification_token: 'http-token', encrypt_key: 'http-key' } })).status, 200);
   assert.equal((await edit({ expected_revision: 2, credentials: { app_secret: 'rotated-secret' } })).status, 200);
-  const c = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id), row = h.store.get('SELECT * FROM channel_credentials WHERE id=?', c.credential_ref);
+  const c = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id)), row = (await channelGet(h.store, 'SELECT * FROM channel_credentials WHERE id=?', c.credential_ref));
   assert.deepEqual(h.store.secrets.open(row.sealed, 'channel-credential:' + c.credential_ref), { app_secret: 'rotated-secret', verification_token: 'http-token', encrypt_key: 'http-key' });
   assert.equal((await edit({ expected_revision: 3, application_type: 'saas', transport: 'websocket' })).value.error, 'channel_transport_invalid');
   assert.doesNotMatch(JSON.stringify((await admin('/api/channels/setup')).value), /socket-secret|rotated-secret|http-token|http-key/);
@@ -374,18 +369,18 @@ test('enterprise saves discover the bot from effective credentials and failed di
   const { admin, h, wire } = await channelFixture(t);
   wire.state.botOpenId = 'ou_discovered';
   const id = await connector(admin, { app_id: 'cli_auto', bot_open_id: undefined });
-  const before = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
+  const before = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
   assert.equal(before.bot_open_id, 'ou_discovered');
   const edit = credentials => admin('/api/channels/connectors/' + id, 'PATCH', { expected_revision: 1, credentials });
   wire.state.authCode = 10003;
   assert.equal((await edit({ app_secret: 'invalid-secret' })).value.error, 'channel_auth_failed');
-  assert.deepEqual(h.store.get('SELECT * FROM channel_connectors WHERE id=?', id), before);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_credentials').n, 2);
+  assert.deepEqual((await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id)), before);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_credentials')).n, 2);
   wire.state.authCode = 0; wire.state.botOpenId = 'ou_rotated';
   assert.equal((await edit({ app_secret: 'valid-rotated-secret' })).status, 200);
-  const after = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
+  const after = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
   assert.equal(after.bot_open_id, 'ou_rotated'); assert.equal(after.revision, 2);
-  const stored = h.store.get('SELECT sealed FROM channel_credentials WHERE id=?', after.credential_ref);
+  const stored = (await channelGet(h.store, 'SELECT sealed FROM channel_credentials WHERE id=?', after.credential_ref));
   assert.equal(h.store.secrets.open(stored.sealed, 'channel-credential:' + after.credential_ref).app_secret, 'valid-rotated-secret');
 });
 
@@ -397,8 +392,8 @@ test('automatic discovery rechecks the revision after asynchronous authenticatio
   assert.equal((await admin('/api/channels/connectors/' + id, 'PATCH', { expected_revision: 1, enabled: false })).status, 200);
   release();
   assert.equal((await pending).value.error, 'channel_revision_conflict');
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_credentials').n, 1);
-  assert.equal(h.store.get('SELECT revision,enabled FROM channel_connectors WHERE id=?', id).enabled, 0);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_credentials')).n, 1);
+  assert.equal((await channelGet(h.store, 'SELECT revision,enabled FROM channel_connectors WHERE id=?', id)).enabled, 0);
 });
 
 test('enterprise saves discover the installation without an actor enterprise list and reject failed or duplicate discovery atomically', async t => {
@@ -407,17 +402,17 @@ test('enterprise saves discover the installation without an actor enterprise lis
   for (const [code, tenant] of [[1184001, 'install-tenant'], [0, '']]) {
     wire.state.tenantCode = code; wire.state.installationTenant = tenant;
     await assert.rejects(create(), /channel_tenant_unavailable/);
-    assert.equal(h.store.get('SELECT count(*) n FROM channel_connectors').n, 1);
-    assert.equal(h.store.get('SELECT count(*) n FROM channel_credentials').n, 1);
+    assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_connectors')).n, 1);
+    assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_credentials')).n, 1);
   }
   wire.state.installationTenant = 'discovered-installation';
-  const id = await create(), c = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
+  const id = await create(), c = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
   assert.equal(c.installation_tenant, 'discovered-installation'); assert.equal(c.bot_open_id, 'ou_bot');
   assert.ok(!Object.hasOwn(c, 'actor_tenants'));
   const listed = (await admin('/api/channels/setup')).value.connectors.find(row => row.id === id);
   assert.ok(!Object.hasOwn(listed, 'actor_tenants'));
   await assert.rejects(create(), /channel_installation_conflict/);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_credentials').n, 2);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_credentials')).n, 2);
   const r = await post(h, id, envelope('/bind', { header: { app_id: 'cli_auto_tenant', tenant_key: 'discovered-installation' }, sender: { tenant_key: 'external-tenant' } }));
   assert.equal((await finished(h, r.value.operation_id)).state, 'completed');
 });
@@ -426,7 +421,7 @@ test('store apps bootstrap without a bot ID, then persist discovery after a veri
   const { admin, h, wire } = await channelFixture(t);
   const id = await connector(admin, { app_id: 'cli_auto_store', application_type: 'saas', bot_open_id: undefined });
   assert.equal(wire.state.authRequests.length, 0);
-  assert.equal(h.store.get('SELECT bot_open_id FROM channel_connectors WHERE id=?', id).bot_open_id, '');
+  assert.equal((await channelGet(h.store, 'SELECT bot_open_id FROM channel_connectors WHERE id=?', id)).bot_open_id, '');
   const message = () => envelope('/bind', { header: { app_id: 'cli_auto_store' } });
   assert.equal((await post(h, id, message())).value.error, 'channel_bot_unavailable');
   assert.equal((await probe(admin, id)).value.error, 'channel_app_ticket_required');
@@ -434,7 +429,7 @@ test('store apps bootstrap without a bot ID, then persist discovery after a veri
     event: { type: 'app_ticket', app_id: 'cli_auto_store', app_ticket: 'fixture-store-ticket' } };
   assert.equal((await post(h, id, ticket, { encrypted: true })).value.state, 'completed');
   assert.equal((await probe(admin, id)).value.revision, 2);
-  assert.equal(h.store.get('SELECT bot_open_id FROM channel_connectors WHERE id=?', id).bot_open_id, 'ou_bot');
+  assert.equal((await channelGet(h.store, 'SELECT bot_open_id FROM channel_connectors WHERE id=?', id)).bot_open_id, 'ou_bot');
   assert.equal((await probe(admin, id)).value.error, 'channel_revision_conflict');
   assert.equal((await probe(admin, id, 2)).value.revision, 2);
   assert.equal((await post(h, id, message())).value.state, 'queued');
@@ -459,7 +454,7 @@ test('connection probes compare tenant grants with the one required scope list a
   assert.equal(degraded.status, 201); assert.equal(degraded.value.bot_open_id, 'ou_bot');
   assert.equal(degraded.value.scope_error, 'channel_scope_check_unavailable'); assert.equal(degraded.value.scopes, undefined);
   assert.doesNotMatch(JSON.stringify(degraded.value), /fixture-only-access-token|fixture-feishu-app-secret/);
-  assert.equal(h.store.get('SELECT revision FROM channel_connectors WHERE id=?', id).revision, 1);
+  assert.equal((await channelGet(h.store, 'SELECT revision FROM channel_connectors WHERE id=?', id)).revision, 1);
   // The wizard and connection settings render the same list the check uses; store apps omit the enterprise-only scope.
   assert.deepEqual((await admin('/api/channels/setup')).value.feishu_scopes, JSON.parse(JSON.stringify(FEISHU_SCOPES)));
   assert.ok(feishuScopes('enterprise').includes('admin:app.info:readonly'));
@@ -523,20 +518,20 @@ test('deleting a Feishu connector checks management authority and revision, revo
   const chat = await privateChat(f);
   const groupPost = await post(h, id, envelope('hello group', { message: { chat_id: 'oc_del_group', chat_type: 'group' } }));
   await finished(h, groupPost.value.operation_id);
-  const groupChat = h.store.get("SELECT * FROM channel_chats WHERE connector_id=? AND chat_id='oc_del_group'", id);
+  const groupChat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE connector_id=? AND chat_id='oc_del_group'", id));
   assert.ok(groupChat);
   // Also create a chat already disbanded by Feishu so reconnect must NOT revive it.
   const disbandedMsg = await post(h, id, envelope('before disband', { message: { chat_id: 'oc_disbanded_group', chat_type: 'group' } }));
   await finished(h, disbandedMsg.value.operation_id);
   const disbandedEvent = await post(h, id, { schema: '2.0', header: { event_id: 'evt_disband_del', event_type: 'im.chat.disbanded_v1', create_time: String(Date.now()), token: credentials.verification_token, app_id: 'cli_fixture', tenant_key: 'install-tenant' }, event: { chat_id: 'oc_disbanded_group' } });
   await finished(h, disbandedEvent.value.operation_id);
-  const disbandedChat = h.store.get("SELECT * FROM channel_chats WHERE connector_id=? AND chat_id='oc_disbanded_group'", id);
+  const disbandedChat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE connector_id=? AND chat_id='oc_disbanded_group'", id));
   assert.equal(disbandedChat.state, 'archived');
   const bound = await admin('/api/channels/chats/' + groupChat.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: 0,
   });
   assert.equal(bound.status, 200, JSON.stringify(bound.value));
-  const bindingRow = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', groupChat.id);
+  const bindingRow = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', groupChat.id));
   const timer = await admin('/api/channels/chats/' + groupChat.id + '/schedules', 'POST', {
     name: '删除前巡检', prompt: '汇报仓库进展', timezone: 'Asia/Shanghai', cron: '0 9 * * *', enabled: true,
   });
@@ -544,16 +539,16 @@ test('deleting a Feishu connector checks management authority and revision, revo
   const issued = await admin('/api/channels/bindings/issue', 'POST', { connector_id: id });
   assert.equal(issued.status, 201);
   // Seed in-flight/queued/sending/registered items to confirm deletion terminates all non-terminal items.
-  h.store.run("INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES('del_in_1',?,'evt_del_1','dedup_del_1',?,'submitted',?)",
+  await seed(h.store, "INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES('del_in_1',?,'evt_del_1','dedup_del_1',?,'submitted',?)",
     id, h.store.secrets.seal({}, 'channel-event:del_in_1'), Date.now());
-  h.store.run("INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_1',?,'key_del_1',?,'queued',?,?)",
+  await seed(h.store, "INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_1',?,'key_del_1',?,'queued',?,?)",
     id, h.store.secrets.seal({}, 'channel-outbox:del_out_1'), Date.now() + 60_000, Date.now());
-  h.store.run("INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_2',?,'key_del_2',?,'sending',?,?)",
+  await seed(h.store, "INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_2',?,'key_del_2',?,'sending',?,?)",
     id, h.store.secrets.seal({}, 'channel-outbox:del_out_2'), Date.now() + 60_000, Date.now());
-  h.store.run("INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_3',?,'key_del_3',?,'registered',?,?)",
+  await seed(h.store, "INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,next_attempt,created_at) VALUES('del_out_3',?,'key_del_3',?,'registered',?,?)",
     id, h.store.secrets.seal({}, 'channel-outbox:del_out_3'), Date.now() + 60_000, Date.now());
 
-  const connectorRow = h.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
+  const connectorRow = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
   const orgAdmin = await member('del-org-admin', { organization_ids: ['10'] });
   const ordinary = await member('del-ordinary', {});
   // Non-platform admins cannot delete a platform-wide connector.
@@ -563,31 +558,31 @@ test('deleting a Feishu connector checks management authority and revision, revo
   assert.equal((await admin('/api/channels/connectors/' + id, 'DELETE', { expected_revision: connectorRow.revision + 1 })).value.error, 'channel_revision_conflict');
   assert.equal((await admin('/api/channels/connectors/' + id, 'DELETE', { expected_revision: connectorRow.revision, extra: 1 })).value.error, 'unknown_field');
 
-  const principalRevBefore = h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principal).authorization_revision;
+  const principalRevBefore = copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principal).authorization_revision;
   const deleted = await admin('/api/channels/connectors/' + id, 'DELETE', { expected_revision: connectorRow.revision });
   assert.equal(deleted.status, 200, JSON.stringify(deleted.value));
   assert.deepEqual(deleted.value, { deleted: true, connector_id: id });
-  assert.equal(h.store.get('SELECT * FROM channel_connectors WHERE id=?', id), undefined);
-  assert.equal(h.store.get('SELECT * FROM channel_credentials WHERE id=?', connectorRow.credential_ref), undefined);
+  assert.equal((await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', id)), undefined);
+  assert.equal((await channelGet(h.store, 'SELECT * FROM channel_credentials WHERE id=?', connectorRow.credential_ref)), undefined);
   assert.equal((await admin('/api/channels/connectors/' + id, 'DELETE', { expected_revision: connectorRow.revision })).value.error, 'channel_connector_not_found');
 
   // Linked group binding disabled, service principal deactivated & grants revoked, schedule paused, personal identity revoked, bind requests cleared.
-  assert.equal(h.store.get('SELECT enabled FROM channel_service_bindings WHERE id=?', bindingRow.id).enabled, 0);
-  assert.equal(h.store.get('SELECT active FROM principals WHERE id=?', bindingRow.principal_id).active, 0);
-  assert.equal(h.store.get('SELECT count(*) n FROM scoped_grants WHERE principal_id=? AND revoked_at IS NULL', bindingRow.principal_id).n, 0);
-  const pausedSchedule = h.store.get('SELECT state,reason FROM channel_schedules WHERE id=?', timer.value.schedule.id);
+  assert.equal((await channelGet(h.store, 'SELECT enabled FROM channel_service_bindings WHERE id=?', bindingRow.id)).enabled, 0);
+  assert.equal(copyGet(h.store, 'SELECT active FROM principals WHERE id=?', bindingRow.principal_id).active, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants WHERE principal_id=? AND revoked_at IS NULL', bindingRow.principal_id).n, 0);
+  const pausedSchedule = (await channelGet(h.store, 'SELECT state,reason FROM channel_schedules WHERE id=?', timer.value.schedule.id));
   assert.deepEqual({ ...pausedSchedule }, { state: 'paused', reason: 'connector_deleted' });
-  assert.equal(h.store.get("SELECT count(*) n FROM external_identities WHERE provider='feishu' AND connector=? AND status='active'", id + ':' + connectorRow.app_id).n, 0);
-  assert.ok(h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principal).authorization_revision > principalRevBefore);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_bind_requests WHERE connector_id=?', id).n, 0);
-  assert.equal(h.store.get("SELECT state,error FROM channel_inbox WHERE id='del_in_1'").error, 'channel_connector_deleted');
-  assert.equal(h.store.get("SELECT state,last_error FROM channel_outbox WHERE id='del_out_1'").last_error, 'channel_connector_deleted');
-  assert.equal(h.store.get("SELECT state,last_error FROM channel_outbox WHERE id='del_out_2'").last_error, 'channel_connector_deleted');
-  assert.equal(h.store.get("SELECT state,last_error FROM channel_outbox WHERE id='del_out_3'").last_error, 'channel_connector_deleted');
-  assert.equal(h.store.get('SELECT state FROM channel_chats WHERE id=?', chat.id).state, 'connector_deleted');
-  assert.equal(h.store.get('SELECT state FROM channel_chats WHERE id=?', groupChat.id).state, 'connector_deleted');
-  assert.equal(h.store.get('SELECT state FROM channel_chats WHERE id=?', disbandedChat.id).state, 'archived');
-  const auditRow = h.store.get("SELECT resource_id,repository_id FROM audit WHERE action='channel.connector.deleted' AND resource_id=?", id);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu' AND connector=? AND status='active'", id + ':' + connectorRow.app_id).n, 0);
+  assert.ok(copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principal).authorization_revision > principalRevBefore);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_bind_requests WHERE connector_id=?', id)).n, 0);
+  assert.equal((await channelGet(h.store, "SELECT state,error FROM channel_inbox WHERE id='del_in_1'")).error, 'channel_connector_deleted');
+  assert.equal((await channelGet(h.store, "SELECT state,last_error FROM channel_outbox WHERE id='del_out_1'")).last_error, 'channel_connector_deleted');
+  assert.equal((await channelGet(h.store, "SELECT state,last_error FROM channel_outbox WHERE id='del_out_2'")).last_error, 'channel_connector_deleted');
+  assert.equal((await channelGet(h.store, "SELECT state,last_error FROM channel_outbox WHERE id='del_out_3'")).last_error, 'channel_connector_deleted');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_chats WHERE id=?', chat.id)).state, 'connector_deleted');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_chats WHERE id=?', groupChat.id)).state, 'connector_deleted');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_chats WHERE id=?', disbandedChat.id)).state, 'archived');
+  const auditRow = (await auditGet(h.store, "SELECT resource_id,repository_id FROM audit WHERE action='channel.connector.deleted' AND resource_id=?", id));
   assert.ok(auditRow);
   assert.equal(auditRow.repository_id, null);
   // Historical local messages remain readable by platform admin after deletion.
@@ -600,17 +595,17 @@ test('deleting a Feishu connector checks management authority and revision, revo
   });
   assert.equal(recreated.status, 201, JSON.stringify(recreated.value));
   const newId = recreated.value.connector_id;
-  assert.equal(h.store.get('SELECT state,connector_id FROM channel_chats WHERE id=?', chat.id).state, 'active');
-  assert.equal(h.store.get('SELECT state,connector_id FROM channel_chats WHERE id=?', chat.id).connector_id, newId);
-  assert.equal(h.store.get('SELECT state,connector_id FROM channel_chats WHERE id=?', groupChat.id).state, 'active');
-  assert.equal(h.store.get('SELECT state FROM channel_chats WHERE id=?', disbandedChat.id).state, 'archived');
+  assert.equal((await channelGet(h.store, 'SELECT state,connector_id FROM channel_chats WHERE id=?', chat.id)).state, 'active');
+  assert.equal((await channelGet(h.store, 'SELECT state,connector_id FROM channel_chats WHERE id=?', chat.id)).connector_id, newId);
+  assert.equal((await channelGet(h.store, 'SELECT state,connector_id FROM channel_chats WHERE id=?', groupChat.id)).state, 'active');
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_chats WHERE id=?', disbandedChat.id)).state, 'archived');
   // Deliver a fresh p2p message through the reconnected connector and verify it completes with an outbound reply.
   const afterReconnect = await post(h, newId, envelope('/bind', { message: { chat_id: chat.chat_id, chat_type: 'p2p' } }));
   assert.equal(afterReconnect.status, 200, JSON.stringify(afterReconnect.value));
   const inboxAfter = await finished(h, afterReconnect.value.operation_id);
   assert.equal(inboxAfter.state, 'completed');
   assert.equal(inboxAfter.error, null);
-  assert.ok(h.store.get('SELECT id FROM channel_outbox WHERE connector_id=? AND source_event=?', newId, afterReconnect.value.operation_id));
+  assert.ok((await channelGet(h.store, 'SELECT id FROM channel_outbox WHERE connector_id=? AND source_event=?', newId, afterReconnect.value.operation_id)));
   // Meanwhile a mentioned message to the Feishu-disbanded chat is still rejected as inactive.
   const toDisbanded = await post(h, newId, envelope('@_user_1 still archived', {
     message: { chat_id: 'oc_disbanded_group', chat_type: 'group', mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Fixture bot' }] },

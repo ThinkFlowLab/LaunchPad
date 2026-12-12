@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Projects } from '../../../manager/projects.mjs';
 import { AssistantComputers } from '../../../manager/assistant-computers.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 
 function makeDockerMock({ volumeNameByTarget = {} } = {}) {
   const containers = new Map();
@@ -109,31 +110,33 @@ test('manager gracefully handles missing skill-store dir on upgrade boot, report
 
   const docker = makeDockerMock({ volumeNameByTarget: { [ssRoot]: 'bot_skill-store' } });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'testdep',
     image: 'test/project:local',
     tools: null,
     skillStore: ssRoot,
   });
+  projects.db.beforeClose(() => projects.trajectories.settle());
 
   // Boot order: projects/101 does not exist yet (manager starts before bot)
   await projects.register('101');
-  let desc = projects.describe('101');
+  let desc = (await projects.describe('101'));
   assert.equal(desc.computer.skills_mounted, false);
   assert.equal(desc.computer.skills_pending, false);
   assert.equal(docker.createdConfigs.at(-1).body.HostConfig.Mounts.some(m => m.Target === '/opt/bot-skills'), false);
 
   // Bot creates projects/101 -> manager immediately reports skills_pending without interrupting running container
   await mkdir(join(ssRoot, 'projects', '101', 'sets'), { recursive: true });
-  desc = projects.describe('101');
+  desc = (await projects.describe('101'));
   assert.equal(desc.computer.skills_mounted, false);
   assert.equal(desc.computer.skills_pending, true);
   assert.equal(docker.createdConfigs.length, 1);
 
   // Idle refresh attaches /opt/bot-skills:ro subpath projects/101
   await projects.operate('101', 'refresh', { operation_id: 'a'.repeat(48), generation: 1 });
-  desc = projects.describe('101');
+  desc = (await projects.describe('101'));
   assert.equal(desc.computer.skills_mounted, true);
   assert.equal(desc.computer.skills_pending, false);
   assert.deepEqual(
@@ -172,13 +175,15 @@ test('assistant computer mounts service skill-store read-only subpath, rotates i
     },
   });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'testdep',
     image: 'test/project:local',
     tools: null,
     skillStore: ssRoot,
   });
+  projects.db.beforeClose(() => projects.trajectories.settle());
   const assistants = new AssistantComputers({
     docker,
     db: projects.db,

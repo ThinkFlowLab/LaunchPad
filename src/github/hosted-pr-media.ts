@@ -17,22 +17,15 @@ export const invokesHostedMedia = (target: string) => /^\/pr-media(?:[/?]|$)/.te
 
 export type HostedPullRequestMedia = { origin: string; tokens: Record<string, string> };
 
-export function hostedMediaStorage(store: Store): void {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS hosted_pr_media(
-    token_hash TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-    blob_hash TEXT NOT NULL, format TEXT NOT NULL, bytes INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS hosted_pr_media_repository ON hosted_pr_media(repository_id)`);
-}
-
 export function hostedMediaOrigin(store: Store): string | undefined {
   try { return publicOrigin(verifiedOrigin(store) || deploymentOrigin(process.env)); } catch { return undefined; }
 }
 
 /** Store a hash of the bearer token and reuse the immutable byte snapshot. No HTTP input can select its path. */
-export function registerHostedMedia(store: Store, repositoryId: string, blobHash: string, format: string, bytes: number): string {
+export async function registerHostedMedia(store: Store, repositoryId: string, blobHash: string, format: string, bytes: number): Promise<string> {
   const token = randomBytes(32).toString('hex');
-  store.run('INSERT INTO hosted_pr_media(token_hash,repository_id,blob_hash,format,bytes) VALUES(?,?,?,?,?)',
-    digest(token), repositoryId, blobHash, format, bytes);
+  await store.pg.sql`INSERT INTO hosted_pr_media (token_hash, repository_id, blob_hash, format, bytes)
+    VALUES (${digest(token)}, ${repositoryId}, ${blobHash}, ${format}, ${bytes})`;
   return token;
 }
 
@@ -49,18 +42,18 @@ export interface HostedMediaRecord {
   repository_id: string;
 }
 
-function loadHostedMedia(store: Store, token: string, repositoryId?: string): HostedMediaRecord | null {
+async function loadHostedMedia(store: Store, token: string, repositoryId?: string): Promise<HostedMediaRecord | null> {
   if (!tokenPattern.test(token)) return null;
-  const row = repositoryId
-    ? store.get(`SELECT m.*,r.account_id FROM hosted_pr_media m JOIN repositories r ON r.id=m.repository_id
-        JOIN trajectory_blobs b ON b.repository_id=m.repository_id AND b.sha256=m.blob_hash WHERE m.token_hash=? AND m.repository_id=?`, digest(token), repositoryId)
-    : store.get(`SELECT m.*,r.account_id FROM hosted_pr_media m JOIN repositories r ON r.id=m.repository_id
-        JOIN trajectory_blobs b ON b.repository_id=m.repository_id AND b.sha256=m.blob_hash WHERE m.token_hash=?`, digest(token));
-  const mime = row && hostedMediaType(row.format);
-  if (!row || !mime || installationExecutionDenied(store, String(row.account_id), String(row.repository_id))) return null;
+  const sql = store.pg.sql;
+  const [row] = await sql`SELECT m.*, r.account_id FROM hosted_pr_media m
+    JOIN repositories r ON r.id=m.repository_id
+    JOIN trajectory_blobs b ON b.repository_id=m.repository_id AND b.sha256=m.blob_hash
+    WHERE m.token_hash=${digest(token)} ${repositoryId === undefined ? sql`` : sql`AND m.repository_id=${repositoryId}`}`;
+  const mime = row && hostedMediaType(String(row.format));
+  if (!row || !mime || await installationExecutionDenied(store, String(row.account_id), String(row.repository_id))) return null;
   let bytes: Buffer;
   try {
-    const saved = store.trajectories.getBlob(row.blob_hash);
+    const saved = store.trajectories.getBlob(String(row.blob_hash));
     if (typeof saved !== 'string') return null;
     bytes = Buffer.from(saved, 'base64');
   } catch { return null; }
@@ -91,16 +84,16 @@ export function parseHostedMediaUrl(store: Store, rawUrl: string): { matched: fa
 }
 
 /** Control-plane local direct lookup scoped strictly to the current task's repository. */
-export function readHostedMediaForRepository(store: Store, repositoryId: string, token: string): HostedMediaRecord | null {
-  return loadHostedMedia(store, token, repositoryId);
+export async function readHostedMediaForRepository(store: Store, repositoryId: string, token: string): Promise<HostedMediaRecord | null> {
+  return await loadHostedMedia(store, token, repositoryId);
 }
 
-export function serveHostedMedia(store: Store, req: IncomingMessage, res: ServerResponse): void {
+export async function serveHostedMedia(store: Store, req: IncomingMessage, res: ServerResponse): Promise<void> {
   // Match the raw request before URL normalization so alternate spellings and dot segments never reach lookup.
   const token = req.url?.slice(prefix.length) ?? '';
   if (!['GET', 'HEAD'].includes(req.method ?? '') || !req.url?.startsWith(prefix) || !tokenPattern.test(token))
     return fail(404, 'hosted_media_not_found');
-  const record = loadHostedMedia(store, token);
+  const record = await loadHostedMedia(store, token);
   if (!record) return fail(404, 'hosted_media_not_found');
   res.writeHead(200, {
     'Content-Type': record.mime,

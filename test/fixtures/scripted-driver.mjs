@@ -88,7 +88,7 @@ async function run(spec, services) {
   const save = async () => { spec.session?.save(spec.redactor.clean(messages)); if (spec.checkpoint && completeTranscript(messages)) await spec.checkpoint(); };
   for (let turn = 0; turn < maxTurns; turn++) {
     await services.guard(); await save();
-    const continued = turn > 0 && spec.task.id ? consumePendingTaskUpdates(spec.store, String(spec.task.id)) : [];
+    const continued = turn > 0 && spec.task.id ? await consumePendingTaskUpdates(spec.store, String(spec.task.id)) : [];
     if (continued.length) messages.push({ role: 'user', content: 'New events continued into this task while it was running; incorporate these facts before finishing (recorded contract and authority remain binding):\n' + JSON.stringify(spec.redactor.clean(continued)) });
     const closing = !!spec.finish && turn >= maxTurns - reserve, tools = closing ? offeredTools.filter(t => closingNames.includes(t.function.name)) : offeredTools;
     // The process worker's closing turns: the finalization notice, then on the last turn a forced single submission.
@@ -107,7 +107,7 @@ async function run(spec, services) {
       for (const call of message.tool_calls) {
         await services.guard();
         const name = call.function.name, args = toolArguments(call), offered = tools.some(t => t.function.name === name);
-        const started = spec.task.trace_run_id ? traceEvent(spec.store, spec.task.id, 'tool_started', { call_id: call.id, name, arguments: spec.redactor.clean(args), model_request_id: request_log_id }, spec.task.trace_run_id, 'agent') : null;
+        const started = spec.task.trace_run_id ? await traceEvent(spec.store, spec.task.id, 'tool_started', { call_id: call.id, name, arguments: spec.redactor.clean(args), model_request_id: request_log_id }, spec.task.trace_run_id, 'agent') : null;
         let result;
         if (args === null) result = { error: 'invalid_tool_arguments' };
         else if (!offered) { spec.onDenied?.(name, 'not_offered'); result = { error: 'tool_not_allowed' }; }
@@ -117,9 +117,9 @@ async function run(spec, services) {
             messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify({ submitted: true }) });
             for (const pending of message.tool_calls.slice(message.tool_calls.indexOf(call) + 1)) messages.push({ role: 'tool', tool_call_id: pending.id, content: JSON.stringify({ skipped: 'execution_submitted' }) });
             await save(); return submitted;
-          } catch (error) { result = submissionFeedback(spec, error); if (!result) throw error; }
+          } catch (error) { result = await submissionFeedback(spec, error); if (!result) throw error; }
         } else { spec.screen?.(name, args); result = spec.execute ? await spec.execute(name, args) : { error: 'tool_not_allowed' }; }
-        if (started) traceEvent(spec.store, spec.task.id, 'tool_observation', { call_id: call.id, name, observation: spec.redactor.clean(result) }, spec.task.trace_run_id, 'tool', [started]);
+        if (started) await traceEvent(spec.store, spec.task.id, 'tool_observation', { call_id: call.id, name, observation: spec.redactor.clean(result) }, spec.task.trace_run_id, 'tool', [started]);
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(spec.redactor.clean(result)) });
       }
       continue;
@@ -131,7 +131,7 @@ async function run(spec, services) {
     }
     try { const result = spec.validate ? await spec.validate(text) : spec.redactor.text(text); messages.push({ role: 'assistant', content: spec.redactor.text(text) }); await save(); return result; }
     catch (error) {
-      const feedback = submissionFeedback(spec, error); if (!feedback) throw error;
+      const feedback = await submissionFeedback(spec, error); if (!feedback) throw error;
       messages.push({ role: 'assistant', content: spec.redactor.text(text) }, { role: 'user', content: JSON.stringify(feedback) });
     }
   }

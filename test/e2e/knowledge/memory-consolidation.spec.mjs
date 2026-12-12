@@ -5,23 +5,25 @@ import { tmpdir } from 'node:os';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 
-function seedBoundGroup(store, adminUserId, repoId, modelId) {
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+async function seedBoundGroup(store, adminUserId, repoId, modelId) {
   const connId = '1'.repeat(48), credId = '2'.repeat(48), chatId = '3'.repeat(48);
   const bindingId = '4'.repeat(48), bindPrincipal = 'p-e2e-group';
   const now = Date.now();
-  store.run('INSERT OR IGNORE INTO channel_credentials VALUES(?,?)', credId, store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
-  store.run(`INSERT OR IGNORE INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by)
+  await seed(store, 'INSERT OR IGNORE INTO channel_credentials VALUES(?,?)', credId, store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
+  await seed(store, `INSERT OR IGNORE INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by)
     VALUES(?,'feishu','cli_e2e','tenant_e2e','ou_bot','enterprise','websocket',?,1,1,?,'',?)`, connId, credId, now, adminUserId);
-  store.run(`INSERT OR IGNORE INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at)
+  await seed(store, `INSERT OR IGNORE INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at)
     VALUES(?,?,'feishu','cli_e2e','tenant_e2e','oc_e2e_group','group','active','记忆测试群',1,1,0,?,?)`, chatId, connId, now, now);
-  store.run("INSERT OR IGNORE INTO principals(id,kind,active,authorization_revision,maintenance) VALUES(?,'service',1,1,?)", bindPrincipal, 'channel-binding:' + chatId);
-  const tenantId = store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', repoId)?.tenant_id || 't1';
-  store.run(`INSERT OR IGNORE INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at)
+  await seed(store, "INSERT OR IGNORE INTO principals(id,kind,active,authorization_revision,maintenance) VALUES(?,'service',1,1,?)", bindPrincipal, 'channel-binding:' + chatId);
+  const tenantId = copyGet(store, 'SELECT tenant_id FROM identity_projects WHERE project_id=?', repoId)?.tenant_id || 't1';
+  await seed(store, `INSERT OR IGNORE INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at)
     VALUES(?,?,'group-assistant','repositories',?,?,?,'mentions',?,?,?,'pi',1,1,?,?)`,
     bindingId, chatId, bindPrincipal, adminUserId, adminUserId,
     JSON.stringify({ github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read', project_tasks: 'read', project_memory: 'read', project_configuration: 'none', schedules: 'none', delegation: 'deny' }),
     modelId, '', now, now);
-  store.run(`INSERT OR IGNORE INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
+  await seed(store, `INSERT OR IGNORE INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
     VALUES('g-e2e-group',?,?,?,'project','service',?,'explicit_delegation',?,'channel_service_binding',?,?)`,
     bindPrincipal, tenantId, repoId, JSON.stringify(['tasks.read', 'knowledge.read']), adminUserId, 'channel:' + chatId, now);
   return chatId;
@@ -54,14 +56,14 @@ async function createFixture(page) {
     provider_name: 'Nightly', api_url: 'http://127.0.0.1:9999/v1', model_name: 'pi-nightly', api_key: 'sk-e2e-key-123456',
   })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id });
-  const roleRow = h.store.get("SELECT revision FROM service_roles WHERE id='management-assistant'");
+  const roleRow = copyGet(h.store, "SELECT revision FROM service_roles WHERE id='management-assistant'");
   const rolePatch = await admin('/api/service-roles/management-assistant', 'PATCH', {
     name: '管理助手', responsibility: 'test', prompt: '', model_id: shared.id, expected_revision: roleRow.revision,
   });
   if (rolePatch.status !== 200) throw new Error('service role patch failed: ' + JSON.stringify(rolePatch));
   await admin('/api/repositories/101/knowledge-files', 'POST', { name: 'temp-note.md', content: 'Obsolete note to delete and restore.' });
-  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
-  const chatId = seedBoundGroup(h.store, adminPrincipal, '101', shared.id);
+  const adminPrincipal = copyGet(h.store, "SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const chatId = await seedBoundGroup(h.store, adminPrincipal, '101', shared.id);
 
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));

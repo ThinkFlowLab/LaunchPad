@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore } from '../../../fixtures/store.mjs';
 import {
   GithubGatewayNetworkError,
   githubProxyAccess,
@@ -50,7 +50,7 @@ function startMockGithub(t, handler) {
 }
 
 test('storeGithubGateway enforces unified quota pool, background low-quota reserve, and rate-limit observation', async t => {
-  const store = new Store(':memory:', Buffer.alloc(32, 9));
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
 
   const resetSec = Math.floor((Date.now() + 1800_000) / 1000);
@@ -97,8 +97,8 @@ test('storeGithubGateway enforces unified quota pool, background low-quota reser
   assert.equal(mock.requests[0].headers.authorization, 'Bearer ghs_secret_real');
 
   // Remaining 150 <= 200 (5% reserve of 5000) -> background request is blocked while interactive still proceeds!
-  assert.equal(blockedUntil(store, bucket), null);
-  assert.equal(backgroundQuotaBlockedUntil(store, bucket), resetSec * 1000);
+  assert.equal(await blockedUntil(store, bucket), null);
+  assert.equal(await backgroundQuotaBlockedUntil(store, bucket), resetSec * 1000);
   await assert.rejects(
     gateway.request({
       apiUrl: mock.url,
@@ -135,7 +135,7 @@ test('storeGithubGateway enforces unified quota pool, background low-quota reser
   });
   assert.equal(refusedRes.response.status, 403);
   assert.ok(refusedRes.rateLimited && refusedRes.rateLimited.reported === true);
-  assert.ok((blockedUntil(store, bucket) ?? 0) > Date.now() + 30_000);
+  assert.ok((await blockedUntil(store, bucket) ?? 0) > Date.now() + 30_000);
 
   // Pacer snapshot reflects all reads and blocked calls in the unified pool.
   const snap = storeGithubPacer(store).snapshot(bucket.key);
@@ -148,7 +148,7 @@ test('storeGithubGateway enforces unified quota pool, background low-quota reser
 });
 
 test('openGithubApiProxy enforces token isolation, read-only & repo scope, Link rewriting, 302 artifact redirect, and quota pool blocking', async t => {
-  const store = new Store(':memory:', Buffer.alloc(32, 11));
+  const store = await openStore(':memory:', Buffer.alloc(32, 11));
   t.after(() => store.close());
 
   const resetSec = Math.floor((Date.now() + 1200_000) / 1000);
@@ -253,14 +253,14 @@ test('openGithubApiProxy enforces token isolation, read-only & repo scope, Link 
   assert.equal(gqlOk.status, 200);
   const gqlLim = await fetch(`${proxy.url}/graphql`, { method: 'POST', headers: auth, body: JSON.stringify({ query: 'query triggerLimit { viewer { login } }' }) });
   assert.equal(gqlLim.status, 200);
-  assert.equal(blockedUntil(store, bucket, Date.now(), 'graphql'), resetSec * 1000);
+  assert.equal(await blockedUntil(store, bucket, Date.now(), 'graphql'), resetSec * 1000);
   const gqlBlocked = await fetch(`${proxy.url}/graphql`, { method: 'POST', headers: auth, body: JSON.stringify({ query: 'query { viewer { login } }' }) });
   assert.equal(gqlBlocked.status, 429);
   assert.ok(Number(gqlBlocked.headers.get('retry-after')) > 0);
   assert.equal(proxy.lastRateLimitUntil, resetSec * 1000);
 
   // 7. Background low-quota reserve also causes proxy to return 429 and record lastRateLimitUntil.
-  record(store, bucket, 'core', { quota: 5000, remaining: 100, used: 4900, reset_at: resetSec * 1000 });
+  await record(store, bucket, 'core', { quota: 5000, remaining: 100, used: 4900, reset_at: resetSec * 1000 });
   const lowQuota = await fetch(`${proxy.url}/repos/octo/hello/issues?page=1`, { headers: auth });
   assert.equal(lowQuota.status, 429);
   assert.equal(lowQuota.headers.get('x-ratelimit-remaining'), '0');
@@ -272,7 +272,7 @@ test('openGithubApiProxy enforces token isolation, read-only & repo scope, Link 
 });
 
 test('GithubProxyAccess on ModelGatewayHub authenticates rgh_ grants, enforces revocation, rewrites Link via proxy origin, and shares quota pool', async t => {
-  const store = new Store(':memory:', Buffer.alloc(32, 13));
+  const store = await openStore(':memory:', Buffer.alloc(32, 13));
   t.after(() => store.close());
 
   const resetSec = Math.floor((Date.now() + 900_000) / 1000);
@@ -358,7 +358,7 @@ test('built-in prompts, tool descriptions, and board skill instruct agents to pr
 });
 
 test('GithubGateway throws GithubGatewayNetworkError on network failure without leaking secrets', async () => {
-  const store = new Store(':memory:', Buffer.alloc(32, 15));
+  const store = await openStore(':memory:', Buffer.alloc(32, 15));
   try {
     await assert.rejects(
       storeGithubGateway(store).request({

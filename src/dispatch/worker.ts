@@ -1,3 +1,5 @@
+import { claimDispatchEvent, readDispatchEvent, recoverDispatchClaims, returnDispatchClaim, validDispatchLease } from './repo.js';
+import { enqueueDispatchHandoff } from './handoffs.js';
 import { traceClean } from '../tasks/trace.js';
 import type { Store, Row } from '../storage/database.js';
 import { dispatchPayloads } from '../storage/dispatch-payloads.js';
@@ -9,21 +11,19 @@ import {
   decideImmediately,
   onDispatchEvent,
   InvalidDecision,
-  dispatchLeaseMs,
   genericRefusal,
   isObjectContinuation,
   pruneFiltered,
-  threadKey,
   type Decision,
   type DispatchContext,
-  dispatchHook,
+  resumeDispatchHandoffs,
 } from './store.js';
-import { ruleDecision } from './rules.js';
+import { readStandingRules, ruleDecision } from './rules.js';
 import { managerDecision } from './manager.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 
 export type Decider = (store: Store, context: DispatchContext) => Promise<Decision>;
-const leaseMs = dispatchLeaseMs, reportEvery = 3;
+const reportEvery = 3;
 const backoff = (attempts: number) => Math.min(5000 * 3 ** Math.max(0, attempts - 1), 10 * 60000);
 
 /**
@@ -43,22 +43,20 @@ export class Dispatcher {
     // (such as rule-decided or stale subscription.check events) cannot starve heartbeats or HTTP poll callbacks.
     this.scheduled = setImmediate(() => {
       this.scheduled = undefined;
-      this.tick();
+      void this.tick();
     });
     this.scheduled.unref?.();
   }
   start() {
-    // A claim counts an attempt before the decision starts (see `tick`), so an event a restart found mid-decision spent one
-    // attempt without deciding anything: hand it back, or every restart would bring that event closer to being given up
-    // (#476). The refund is limited to `dispatching` rows; an event already back in the queue had its refund where it lost
-    // the claim, and refunding it here would subtract a round that really ran.
-    this.store.run("UPDATE dispatch_events SET state='pending',lease=NULL,lease_until=NULL,attempts=max(0,attempts-1) WHERE state='dispatching'");
+    this.recovery = recoverDispatchClaims(this.store);
+    this.listener = this.store.notifications.listen('dispatch', () => { void this.tick(); })
+      .catch(error => { console.error('[dispatch] could not subscribe to wake-ups:', error); return async () => {}; });
     onDispatchEvent(() => this.scheduleTick());
     // Safe shutdown (#1463): events stay pending while paused; a decision already running finishes (it changes nothing
     // until it is applied in one transaction) and is what the pause waits for.
     this.unpause = [safeShutdown.provide('dispatch', () => [...this.running.keys()].map(id => ({ kind: 'dispatch_event', id }))), safeShutdown.onResume(() => this.scheduleTick())];
     this.timer = setInterval(() => this.tick(), 2000);
-    this.tick();
+    void this.tick();
   }
   async close() {
     this.closing = true;
@@ -66,77 +64,49 @@ export class Dispatcher {
     if (this.scheduled) { clearImmediate(this.scheduled); this.scheduled = undefined; }
     if (this.timer) clearInterval(this.timer);
     onDispatchEvent(null);
+    if (this.listener) await (await this.listener)();
+    await this.polling;
     await Promise.allSettled([...this.running.values()]);
   }
-  idle() { return Promise.allSettled([...this.running.values()]); }
-  private readonly busy = new Set<string>();
+  async idle() {
+    await this.polling;
+    return Promise.allSettled([...this.running.values()]);
+  }
+  private recovery?: Promise<void>;
+  private listener?: Promise<() => Promise<void>>;
+  private polling?: Promise<void>;
   private pruned = 0;
 
-  tick() {
-    if (this.closing || this.store.isClosed || safeShutdown.pausing) return;
+  tick(): Promise<void> {
+    if (this.closing || this.store.isClosed || safeShutdown.pausing) return Promise.resolve();
+    return this.polling ??= this.poll().catch(error => console.error('[dispatch] poll failed:', error))
+      .finally(() => { this.polling = undefined; });
+  }
+
+  private async poll(): Promise<void> {
+    await this.recovery;
+    await resumeDispatchHandoffs(this.store);
     if (Date.now() - this.pruned > 3600000) {
       this.pruned = Date.now();
-      pruneFiltered(this.store);
+      await pruneFiltered(this.store);
     }
-    if (this.running.size >= this.concurrency) return;
-    const now = Date.now();
-    // A thread key already starts with its repository id (`threadKey`), so the thread lookups here filter by thread_key alone:
-    // adding repository_id made SQLite read every earlier event of the repository through dispatch_events_repository
-    // instead of the covering dispatch_events_thread index, 3–4.5 s per tick in production (#1350).
-    const due = this.store.all(
-      `SELECT * FROM dispatch_events e WHERE ((e.state='pending' AND e.next_run_at<=?) OR (e.state='dispatching' AND e.lease_until<?))
-       AND NOT (e.thread_key IS NOT NULL AND EXISTS (SELECT 1 FROM dispatch_events p WHERE p.thread_key=e.thread_key
-         AND p.state IN ('pending','dispatching')
-         AND (p.created_at<e.created_at OR (p.created_at=e.created_at AND p.rowid<e.rowid))))
-       AND NOT (e.object_number IS NOT NULL AND EXISTS (SELECT 1 FROM dispatch_events p WHERE p.repository_id=e.repository_id AND p.object_type=e.object_type
-         AND p.object_number=e.object_number AND p.state IN ('pending','dispatching')
-         AND (p.created_at<e.created_at OR (p.created_at=e.created_at AND p.rowid<e.rowid))))
-       ORDER BY e.created_at,e.rowid LIMIT 200`,
-      now,
-      now,
-    );
-    const waiting = new Set<string>();
-    for (const event of due) {
-      if (this.running.size >= this.concurrency) break;
-      const key = threadKey(this.store, event);
-      if (waiting.has(key)) continue;
-      waiting.add(key);
-      if (this.running.has(event.id) || this.busy.has(key)) continue;
-      if (
-        event.thread_key &&
-        this.store.get(
-          `SELECT 1 FROM dispatch_events WHERE thread_key=? AND state IN ('pending','dispatching')
-           AND (created_at<? OR (created_at=? AND rowid<(SELECT rowid FROM dispatch_events WHERE id=?)))`,
-          event.thread_key, event.created_at, event.created_at, event.id,
-        )
-      ) continue;
-      if (
-        event.object_number != null &&
-        this.store.get(
-          `SELECT 1 FROM dispatch_events WHERE repository_id=? AND object_type=? AND object_number=? AND state IN ('pending','dispatching')
-           AND (created_at<? OR (created_at=? AND rowid<(SELECT rowid FROM dispatch_events WHERE id=?)))`,
-          event.repository_id, event.object_type, event.object_number, event.created_at, event.created_at, event.id,
-        )
-      ) continue;
-      const lease = randomId();
-      const claimed = this.store.run(
-        `UPDATE dispatch_events SET state='dispatching',lease=?,lease_until=?,attempts=attempts+1 WHERE id=? AND (state='pending' OR (state='dispatching' AND lease_until<?))`,
-        lease, now + leaseMs, event.id, now,
-      );
-      if (!claimed.changes) continue;
-      this.busy.add(key);
-      const work = this.run(this.store.get('SELECT * FROM dispatch_events WHERE id=?', event.id)!, lease).finally(() => {
-        this.running.delete(event.id);
-        this.busy.delete(key);
-        this.scheduleTick();
-      });
+    while (!this.closing && !safeShutdown.pausing && this.running.size < this.concurrency) {
+      const event = await claimDispatchEvent(this.store, [...this.running.keys()]);
+      if (!event) return;
+      const work = this.run(event, String(event.lease))
+        .catch(error => console.error('[dispatch] could not record failure:', error))
+        .finally(() => {
+          this.running.delete(event.id);
+          // Yield to timers and I/O between events, so a large backlog cannot starve heartbeats or HTTP callbacks.
+          this.scheduleTick();
+        });
       this.running.set(event.id, work);
     }
   }
 
   private async run(event: Row, lease: string) {
     try {
-      const context = dispatchContext(this.store, event);
+      const context = await dispatchContext(this.store, event);
       const answering = !!event.error || !!Number(event.answer_round);
       const hasWork = context.options.length || context.continuations.length || !!event.object_number;
       const defaultTarget = event.object_type && event.object_number
@@ -144,7 +114,8 @@ export class Dispatcher {
         : null;
       const hasSubscriptions = Boolean(context.subscriptions?.length);
       const rawRuled = !answering && hasWork && event.type !== 'subscription.check'
-        ? ruleDecision(this.store, context, (role, writes) => !genericRefusal(this.store, context, role, writes, defaultTarget))
+        ? await ruleDecision(this.store, context, async (role, writes) => !await genericRefusal(this.store, context, role, writes, defaultTarget),
+          await readStandingRules(this.store, String(event.repository_id)))
         : null;
       const ruled = hasSubscriptions && rawRuled?.decision === 'ignore' ? null : rawRuled;
       const decision: Decision = ruled ?? (answering || (context.options.length || context.continuations.length)
@@ -157,36 +128,35 @@ export class Dispatcher {
               ? `没有可以新建的工作，也没有可续接的任务：${[...new Set(context.unavailable.map(work => work.reason))].join(' ')}`.slice(0, 1000)
               : '没有可选的处理方式：相关工作已关闭，或可续接的任务已经结束。',
           });
-      const applied = applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id) }, lease);
+      const applied = await applyDecision(this.store, event, { ...decision, seen: context.continuations.map(option => option.id), configuration_seen: context.configuration && { manager: context.configuration.manager.revision, roles: context.configuration.roles.revision } }, lease);
       if (applied.created.length || applied.continued.length) this.onApplied();
     } catch (error) {
       if (error instanceof InvalidDecision && error.code === 'dispatch_lease_lost') return;
       if (error instanceof InvalidDecision && error.code === 'dispatch_context_changed') {
-        this.store.run("UPDATE dispatch_events SET state='pending',lease=NULL,lease_until=NULL,next_run_at=0,attempts=max(0,attempts-1) WHERE id=? AND lease=?", event.id, lease);
+        await returnDispatchClaim(this.store, String(event.id), lease);
         return;
       }
       const code = error instanceof TaskError || error instanceof InvalidDecision ? error.code : 'dispatch_runtime_failure';
       const detail = error instanceof TaskError ? String(error.detail ?? '') : String((error as Error)?.message ?? '');
       if (!(error instanceof TaskError || error instanceof InvalidDecision)) console.error(`[dispatch] event ${event.id}: ${detail}`);
-      this.store.transaction(() => {
-        const current = this.store.get('SELECT * FROM dispatch_events WHERE id=? AND lease=? AND state=?', event.id, lease, 'dispatching');
-        if (!current) return;
+      await this.store.pg.transaction(async sql => {
+        const current = await readDispatchEvent(this.store, String(event.id), true);
+        if (!current || !validDispatchLease(current, lease)) return;
         const terminal = error instanceof TaskError && error.state === 'cancelled';
         const attempt = Number(current.attempts), next = Date.now() + backoff(attempt), report = !terminal && attempt % reportEvery === 0;
         const evidenceRef = 'dispatch_failures:' + event.id + ':' + attempt;
         const failure = traceClean({ code, detail: detail.slice(0, 2000), ...(terminal ? { terminal: true } : {}) });
-        this.store.run('INSERT INTO dispatch_failures VALUES(?,?,?,?,?,?)', event.id, attempt, new Date().toISOString(), JSON.stringify(failure), next, report ? 1 : 0);
-        this.store.run(
-          'UPDATE dispatch_events SET state=?,lease=NULL,lease_until=NULL,next_run_at=?,error=? WHERE id=?',
-          terminal ? 'failed' : 'pending',
-          next,
-          JSON.stringify({ ...failure, attempts: attempt, evidence_ref: evidenceRef, ...(report ? { retry_report: true } : {}) }),
-          event.id,
-        );
+        await sql`INSERT INTO dispatch_failures (event_id,attempt,created_at,error,next_run_at,report)
+          VALUES (${event.id},${attempt},${new Date().toISOString()},${JSON.stringify(failure)},${next},${report ? 1 : 0})`;
+        await sql`UPDATE dispatch_events SET state=${terminal ? 'failed' : 'pending'},lease=NULL,lease_owner=NULL,lease_until=NULL,
+          next_run_at=${next},error=${JSON.stringify({ ...failure, attempts: attempt, evidence_ref: evidenceRef, ...(report ? { retry_report: true } : {}) })}
+          WHERE id=${event.id}`;
         if (report) this.store.audit('system', 'dispatch.retry_report', event.id, event.repository_id);
         if (terminal) {
           for (const option of dispatchPayloads(this.store, current).options(true)) {
-            if (option.hook) dispatchHook(option.hook)?.declined(this.store, current, code, option.ref ?? null);
+            if (option.hook) await enqueueDispatchHandoff(this.store, `failure:${event.id}:${attempt}:${option.id}`, {
+              kind: 'declined', hook: option.hook, event: current, reason: code, ref: option.ref ?? null,
+            });
           }
         }
       });
@@ -194,14 +164,19 @@ export class Dispatcher {
   }
 }
 
-export function retryEvent(store: Store, repositoryId: string, id: string) {
-  return store.transaction(() => {
-    const previous = store.get("SELECT attempts,error FROM dispatch_events WHERE id=? AND repository_id=? AND (state='failed' OR (state='pending' AND error IS NOT NULL AND next_run_at>0))", id, repositoryId);
+export async function retryEvent(store: Store, repositoryId: string, id: string): Promise<boolean> {
+  return store.pg.transaction(async sql => {
+    const [previous] = await sql`SELECT attempts,error FROM dispatch_events WHERE id=${id} AND repository_id=${repositoryId}
+      AND (state='failed' OR (state='pending' AND error IS NOT NULL AND next_run_at>0)) FOR UPDATE`;
     if (!previous) return false;
     const failure = previous.error ? JSON.parse(previous.error) : null;
     if (failure?.terminal === true || failure?.code === 'dispatch_cancelled') return false;
-    store.run('INSERT INTO dispatch_retries(id,event_id,requested_at,previous_attempts,previous_error) VALUES(?,?,?,?,?)', randomId(), id, new Date().toISOString(), previous.attempts, previous.error);
-    return store.run("UPDATE dispatch_events SET state='pending',next_run_at=0,error=NULL WHERE id=? AND repository_id=? AND (state='failed' OR (state='pending' AND error IS NOT NULL AND next_run_at>0))", id, repositoryId).changes > 0;
+    const retry = randomId();
+    await sql`INSERT INTO dispatch_retries(id,event_id,requested_at,previous_attempts,previous_error)
+      VALUES (${retry},${id},${new Date().toISOString()},${previous.attempts},${previous.error})`;
+    await sql`UPDATE dispatch_events SET state='pending',next_run_at=0,error=NULL WHERE id=${id}`;
+    await store.notifications.notify('dispatch');
+    return true;
   });
 }
 

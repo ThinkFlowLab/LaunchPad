@@ -1,6 +1,6 @@
 import {resolveCommandTimeout} from '../agent/command.js';
 import {checkHarnessAccess} from '../harness/access.js';
-import {computeAllowedGithubScopes,githubHostFromApiUrl,persistentCliStateWorkspaceId,ScopedReadTokens} from '../harness/container-session.js';
+import {githubHostFromApiUrl,persistentCliStateWorkspaceId,ScopedReadTokens} from '../harness/container-session.js';
 import {useWorkspace} from '../projects/workspace-cleanup.js';
 import { randomId } from '../core/security.js';
 import { managedSession } from '../harness/session.js';
@@ -14,6 +14,7 @@ import type { AgentToolCli } from '../harness/agent-tools.js';
 import type { AgentSpec,AgentServices } from '../agent/runtime.js';
 import { TaskError, stop } from '../agent/common.js';
 import { traceEvent } from '../tasks/trace.js';
+import { callbackWrites, updateRun, type CallbackWrites } from './role-run.js';
 import { piAdapter,piRuntime } from '../agent/pi.js';
 import type { RoleKind } from './catalog.js';
 import type { HarnessCapabilities } from './protocol.js';
@@ -103,27 +104,33 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
  // worktree finds them; it is recorded with the task and removed with the task's directories. The binding saved when the
  // session started (harness_state) names the session and file the runner opens again.
  const sessionStore=spec.roleRun?.instance_id?persistentCliStateWorkspaceId(spec.roleRun.instance_id):undefined;
- if(sessionStore)useWorkspace(spec.store,{...env.workspace.task,workspace_id:sessionStore},'workspace_harness_start');
  const bound=spec.harnessState?.value?.harness==='pi'&&typeof spec.harnessState.value.sessionId==='string'?spec.harnessState.value:undefined;
- const cmdBudget=resolveCommandTimeout(spec.store,spec.task,spec.roleRun?.role,base?.config?.command_timeout?.default_seconds??null);
- const isLocalTransport=(env.workspace as any)?.manager instanceof LocalManager||(spec.roleWorkspace as any)?.manager instanceof LocalManager||spec.containerOptions?.manager instanceof LocalManager;
- const skillSetConfig=toHarnessSkillSetConfig(spec.harnessSkillSet,isLocalTransport);
- const config={...(base?.config??{capabilities:{workspace:{read:false,write:false,notes:false,shell:false},github:{permissions:{},publication:'none'},agents:false,writes:[]},finish_tools:[],finish_on_pull_request:false,review_session:false}),
-  command_timeout:{default_seconds:cmdBudget.defaultSeconds,max_seconds:cmdBudget.maxSeconds},
-  ...(spec.runAccess?.token?{run_token:spec.runAccess.token}:{}),
-  github_host:githubHostFromApiUrl(spec.containerOptions?.githubApiUrl),
-  ...(spec.containerOptions?.allowHttpGit?{allow_http_git:true}:{}),
-  system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,native_fresh:spec.roleRun?.role==='qa'&&!spec.resumeMessage}:{}),
-  ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.instance_id??spec.harnessSessionKey,
-  // A run paused for maintenance (#1463) continues its reopened session with this message instead of its full prompt.
-  ...(bound&&spec.resumeMessage?{resume:{message:spec.resumeMessage}}:{})};
+ // The session store's registration and the configured command timeout are read from the database when the run starts.
+ const configure=async()=>{
+  if(sessionStore)await useWorkspace(spec.store,{...env.workspace.task,workspace_id:sessionStore},'workspace_harness_start');
+  const cmdBudget=await resolveCommandTimeout(spec.store,spec.task,spec.roleRun?.role,base?.config?.command_timeout?.default_seconds??null);
+  const isLocalTransport=(env.workspace as any)?.manager instanceof LocalManager||(spec.roleWorkspace as any)?.manager instanceof LocalManager||spec.containerOptions?.manager instanceof LocalManager;
+  const skillSetConfig=toHarnessSkillSetConfig(spec.harnessSkillSet,isLocalTransport);
+  const config={...(base?.config??{capabilities:{workspace:{read:false,write:false,notes:false,shell:false},github:{permissions:{},publication:'none'},agents:false,writes:[]},finish_tools:[],finish_on_pull_request:false,review_session:false}),
+   command_timeout:{default_seconds:cmdBudget.defaultSeconds,max_seconds:cmdBudget.maxSeconds},
+   ...(spec.runAccess?.token?{run_token:spec.runAccess.token}:{}),
+   github_host:githubHostFromApiUrl(spec.containerOptions?.githubApiUrl),
+   ...(spec.containerOptions?.allowHttpGit?{allow_http_git:true}:{}),
+   system:spec.system,prompt:spec.prompt,accept_turn_result:!!spec.onTurnEnd,...(skillSetConfig?{skill_set:skillSetConfig}:{}),tools,control_tools:control,workspace_id:spec.roleWorkspace?.task.workspace_id??env.workspace.task.workspace_id,...(spec.harnessAccess?{native_access:spec.harnessAccess,native_workspace_id:spec.roleWorkspace?.task.workspace_id,native_fresh:spec.roleRun?.role==='qa'&&!spec.resumeMessage}:{}),
+   ...(bound?{native_session:{id:bound.sessionId,file:bound.transcript}}:{}),...(sessionStore?{session_store:sessionStore}:{}),session_key:spec.roleRun?.instance_id??spec.harnessSessionKey,
+   // A run paused for maintenance (#1463) continues its reopened session with this message instead of its full prompt.
+   ...(bound&&spec.resumeMessage?{resume:{message:spec.resumeMessage}}:{})};
+  return config;
+ };
  return async(services:AgentServices):Promise<T>=>{
+  const config=await configure();
   // Whether this run bound a session (session_bound), which an ending that must not be reopened clears again.
   let binding=false;
-  const scopedReads=new ScopedReadTokens(spec,64);
-  const reads=scopedReads.available?scopedReads:undefined;
+  // What the synchronous session log asks to record, written in order; the run waits for it before it ends.
+  const writes=callbackWrites(spec.store);
+  const reads=(await new ScopedReadTokens(spec,64).open())??undefined;
   const tokenHandler=base?.token??(reads?async(req?:{purpose?:'git'|'gh';repository?:string;token?:unknown})=>{
-   if(spec.runAccess)spec.runAccess.check(req?.token,'github:read_token');
+   if(spec.runAccess?.verify)await spec.runAccess.verify(req?.token,'github:read_token');else spec.runAccess?.check(req?.token,'github:read_token');
    await spec.guard();
    return reads.issue(req?.purpose==='git'?'git':'gh',req?.repository);
   }:undefined);
@@ -137,11 +144,12 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
     binding=true;spec.harnessState?.save({harness:'pi',sessionId:event.session_id,transcript:event.transcript,recoveryMode:event.recoveryMode,workspaceId:config.native_workspace_id??config.workspace_id,...(sessionStore?{stateWorkspaceId:sessionStore}:{})});
     // The run records what the session actually did, as Claude Code and Codex runs do: reopened, or rebuilt because the
     // bound file is gone. A new session keeps the start mode the run was prepared with.
-    if(spec.roleRun&&spec.task.trace_run_id&&['native_resume','rebuilt_from_task_records'].includes(event.recoveryMode))spec.store.run('UPDATE task_runs SET recovery_mode=? WHERE id=?',event.recoveryMode,spec.task.trace_run_id);
+    const runId=spec.task.trace_run_id;
+    if(spec.roleRun&&runId&&['native_resume','rebuilt_from_task_records'].includes(event.recoveryMode))writes.write(()=>updateRun(spec.store,String(runId),{recovery_mode:String(event.recoveryMode)}));
    }
   }};
   try{
-   return await piAdapter<T>({results:spec.resultSession,store:spec.store,taskId:spec.task.id,task:spec.task,guard:spec.guard,beforeModel:spec.beforeModel,runAccess:spec.runAccess,leaseEpoch:spec.runContext?.()?.lease_epoch,
+   const result=await piAdapter<T>({results:spec.resultSession,store:spec.store,taskId:spec.task.id,task:spec.task,guard:spec.guard,beforeModel:spec.beforeModel,runAccess:spec.runAccess,leaseEpoch:spec.runContext?.()?.lease_epoch,
     // An unknown checkout is an untrusted one (#1379, #1464); assistant sessions use their own controlled providers.
     ...(spec.roleRun&&spec.runAccess
       ? {ssh:{role:spec.roleRun.role,trusted:spec.harnessAccess?.trustedCheckout===true},secrets:{role:spec.roleRun.role,trusted:spec.harnessAccess?.trustedCheckout===true}}
@@ -165,20 +173,24 @@ function piHarness<T>(spec:AgentSpec<T>):NonNullable<AgentSpec<T>['adapter']>{
      if(base?.complete)return base.complete(state,publication);
      return stop('role_submission_required','retry_wait','Pi 会话结束但没有通过控制面提交结果。');
     }})(services);
+   await writes.flush();
+   return result;
   }catch(error){
    // A session over the context limit after Pi's own recovery, or one that was cancelled, is not reopened: the next run
    // starts a new session from task records. Any other ending keeps the binding, and the next run continues the session.
    if(error instanceof TaskError&&['agent_context_too_large','harness_cancelled'].includes(error.code)&&(binding||bound))spec.harnessState?.save({});
    throw error;
-  }finally{spec.executionSignal?.removeEventListener('abort',onAbort);await dispatcher.close();await reads?.revoke();}
+  }finally{spec.executionSignal?.removeEventListener('abort',onAbort);await dispatcher.close();await reads?.revoke();await writes.settle();}
  };
 }
 export function roleHarness(id:string){
  const factory=adapters.get(id);if(!factory)throw new Error('unknown_role_harness');
  // ACP products (iCode, WorkSwarm) read their installed tool-volume product before the run and finish their session on close.
  const isAcp=harnesses.find(h=>h.id===id)?.events==='acp_v1';
- const createSession=<T>(spec:AgentSpec<T>,services:AgentServices)=>{
-  const emit=(event:import('../harness/session.js').HarnessEvent)=>{traceEvent(spec.store,spec.task.id,'harness_event',spec.redactor.clean(event),spec.task.trace_run_id,'harness');spec.onHarnessEvent?.(spec.redactor.clean(event));};
+ // The session's events are recorded in order (writes); the run waits for them, and one that could not be recorded fails it.
+ const createSession=<T>(spec:AgentSpec<T>,services:AgentServices,writes:CallbackWrites=callbackWrites(spec.store))=>{
+  // Recorded in order after the callback returns, dated when the event happened.
+  const emit=(event:import('../harness/session.js').HarnessEvent)=>{const runId=spec.task.trace_run_id,at=new Date();writes.write(()=>traceEvent(spec.store,spec.task.id,'harness_event',spec.redactor.clean(event),runId,'harness',[],at));spec.onHarnessEvent?.(spec.redactor.clean(event));};
   const external=spec.cancelSignal;
   let nativeState=spec.harnessState?.value??{};
   let activeAcp:Promise<T>|undefined;
@@ -193,12 +205,12 @@ export function roleHarness(id:string){
    const running=factory(wrapped)(guarded);
    if(isAcp)activeAcp=running;
    return running;
-  },emit,async()=>{external?.removeEventListener('abort',cancel);await activeAcp?.catch(()=>{});});
+  },emit,async()=>{external?.removeEventListener('abort',cancel);await activeAcp?.catch(()=>{});await writes.settle();});
   external?.addEventListener('abort',cancel,{once:true});
   return session;
  };
  return {...harnesses.find(h=>h.id===id)!,prepare:id==='claude_code'?prepareClaudeCode:id==='codex'?prepareCodex:isAcp?<T>(spec:AgentSpec<T>)=>prepareAcp(spec,id):undefined,createSession,adapter:<T>(spec:AgentSpec<T>)=>async(services:AgentServices)=>{
-  const session=createSession(spec,services);
-  try{return await session.run();}finally{await session.close();}
+  const writes=callbackWrites(spec.store),session=createSession(spec,services,writes);
+  try{const result=await session.run();await writes.flush();return result;}finally{await session.close();}
  }};
 }

@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, testPassword } from '../../../fixtures/helpers.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
 // #547: the global user list has to say, from the server's own records, how each account can sign in — a local password,
 // a GitHub identity, both — and what state that GitHub binding is in. The browser must never infer any of it from whether
 // a display name happens to exist: a pending verification and a revoked binding both read as "there is a name" today.
-const identity = (h, principal, login, status) => h.store.run(`INSERT INTO external_identities(id,principal_id,provider,host,
+const identity = async (h, principal, login, status) => await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,
   connector,external_tenant,external_actor,display_name,status,verified_at) VALUES(?,?,'github','github.com','','',?,?,?,?)`,
   'ext-' + principal, principal, 'gh-' + principal, login, status, Date.now());
 const create = async (admin, username) => {
@@ -18,15 +19,15 @@ const rows = async admin => Object.fromEntries((await admin('/api/users')).value
 test('the user projection names each account\'s login methods and its GitHub binding state', async t => {
   const h = await harness(t), { admin } = await setup(h);
   const mike = await create(admin, 'mike');                      // local only
-  const bob = await create(admin, 'bob'); identity(h, bob.id, 'bob-dev', 'active');       // local + GitHub, bound
-  const carol = await create(admin, 'carol'); identity(h, carol.id, 'carol-gh', 'pending_verification');
-  const dave = await create(admin, 'dave'); identity(h, dave.id, 'dave-gh', 'revoked');   // unbound again
+  const bob = await create(admin, 'bob'); await identity(h, bob.id, 'bob-dev', 'active');       // local + GitHub, bound
+  const carol = await create(admin, 'carol'); await identity(h, carol.id, 'carol-gh', 'pending_verification');
+  const dave = await create(admin, 'dave'); await identity(h, dave.id, 'dave-gh', 'revoked');   // unbound again
   // A GitHub-only account: an opaque local name and the external-only sentinel in place of a password.
-  h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('gh-zoe','github:9001:abcd1234','!external-only','project_admin')");
-  identity(h, 'gh-zoe', 'zoe', 'active');
+  await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('gh-zoe','github:9001:abcd1234','!external-only','project_admin')");
+  await identity(h, 'gh-zoe', 'zoe', 'active');
   // Same visible name, no binding: two separate accounts, never one row.
   const zoe = await create(admin, 'zoe');
-  const erin = await create(admin, 'erin'); identity(h, erin.id, 'erin-gh', 'pending_verification');
+  const erin = await create(admin, 'erin'); await identity(h, erin.id, 'erin-gh', 'pending_verification');
   assert.equal((await admin(`/api/users/${erin.id}`, 'PATCH', { active: false })).status, 200);
 
   const list = await rows(admin);
@@ -73,8 +74,8 @@ test('a GitHub-only account whose binding was revoked is named after its GitHub 
   await create(admin, 'mike');
   // The account can no longer sign in either way: no local password, and the GitHub identity is revoked. Its username is
   // the opaque placeholder the OAuth flow writes, which is not a name an administrator should ever read.
-  h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('gh-lost','github:9003:deadbeef','!external-only','project_admin')");
-  identity(h, 'gh-lost', 'lost-gh', 'revoked');
+  await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('gh-lost','github:9003:deadbeef','!external-only','project_admin')");
+  await identity(h, 'gh-lost', 'lost-gh', 'revoked');
   const list = (await admin('/api/users')).value.users, lost = list.find(user => user.id === 'gh-lost');
   assert.ok(lost);
   assert.doesNotMatch(String(lost.display_name), /^github:/);

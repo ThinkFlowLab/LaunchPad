@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 // #708: signing in does not wait for the GitHub permission check. The console opens at once, shows the check's progress,
 // and lists the projects the person can manage once it ends.
 const noOverflow = async page => expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
@@ -114,7 +115,7 @@ test('核验进行中会话过期时，不再跟进核验进度，交给「登�
     const line = page.locator('#github-verification');
     await expect(line).toBeVisible();
     // The session ends while the check is still held: the next progress read is refused.
-    f.h.store.run('DELETE FROM sessions');
+    await seed(f.h.store, 'DELETE FROM sessions');
     await page.clock.runFor(1600);
     await expect(page.locator('#session-expired-banner')).toBeVisible();
     await expect(line).toBeHidden();

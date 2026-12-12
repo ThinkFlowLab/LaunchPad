@@ -1,11 +1,11 @@
 import type { ServerResponse } from 'node:http';
 import type { ActorContext } from '../identity/authorization.js';
 import { assertCurrent } from '../identity/authorization.js';
-import { fail, fields, randomId, type Json } from '../core/security.js';
+import { fail, fields, HttpError, randomId, type Json } from '../core/security.js';
 import { ManagementService } from './service.js';
 import { ManagementAgent } from './agent.js';
 import { retiredApi } from '../app/retired.js';
-import { managerPrompt } from '../dispatch/settings.js';
+import { readManagerPrompt } from '../dispatch/settings.js';
 import { managerView } from '../dispatch/api.js';
 
 export class ManagementApi {
@@ -14,15 +14,19 @@ export class ManagementApi {
   async api(actor:ActorContext,method:string,url:URL,input:Json):Promise<Json|undefined>{
     const path=url.pathname;if(!path.startsWith('/api/management/'))return;
     if(path==='/api/management/query'&&method==='POST')return this.service.query(actor,input);
-    if(path==='/api/management/commands'&&method==='POST')return this.service.submit(actor,input);
+    if(path==='/api/management/commands'&&method==='POST'){
+      const receipt=await this.service.submit(actor,input),result=receipt.result as {error?: string; field?: string; detail?: Json}|null;
+      if(receipt.state==='failed'&&result?.error==='management_revision_conflict')fail(409,result.error,result.field,result.detail);
+      return receipt;
+    }
     const command=/^\/api\/management\/commands\/([a-f0-9]+)(?:\/(resume))?$/.exec(path);
     if(command){
       if(method==='GET'&&!command[2])return this.service.read(actor,command[1]!);
       if(method==='POST'&&command[2]==='resume'){fields(input,[]);return this.service.resume(actor,command[1]!);}
     }
     if(path==='/api/management/conversations'){
-      if(method==='GET')return this.agent.list(actor);
-      if(method==='POST')return this.agent.create(actor,input);
+      if(method==='GET')return await this.agent.list(actor);
+      if(method==='POST')return await this.agent.create(actor,input);
     }
     const conversation=/^\/api\/management\/conversations\/([a-f0-9]+)(?:\/(messages|events)(?:\/([a-f0-9]+)\/(stop))?)?$/.exec(path);
     if(conversation){
@@ -43,13 +47,13 @@ export class ManagementApi {
         };
         if(cursorBeforeRaw!==null||limitRaw!==null){
           if(afterRaw!==null)fail(400,'invalid_pagination');
-          return this.agent.historyPage(actor,id,{before:parseNonNegInt(cursorBeforeRaw),limit:parseNonNegInt(limitRaw)});
+          return await this.agent.historyPage(actor,id,{before:parseNonNegInt(cursorBeforeRaw),limit:parseNonNegInt(limitRaw)});
         }
-        return this.agent.history(actor,id,parseNonNegInt(afterRaw)??0);
+        return await this.agent.history(actor,id,parseNonNegInt(afterRaw)??0);
       }
       if(method==='POST'&&conversation[2]==='messages'){
-        if(conversation[4]==='stop'){fields(input,[]);return this.agent.stop(actor,id,conversation[3]!);}
-        return this.agent.send(actor,id,input);
+        if(conversation[4]==='stop'){fields(input,[]);return await this.agent.stop(actor,id,conversation[3]!);}
+        return await this.agent.send(actor,id,input);
       }
     }
     // Start requests (#933, #1133), for super administrators to decide.
@@ -69,7 +73,7 @@ export class ManagementApi {
     const afterRaw=url.searchParams.get('after');
     if(afterRaw!==null&&(!/^\d+$/.test(afterRaw)||!Number.isSafeInteger(Number(afterRaw))))fail(400,'invalid_pagination');
     const id=match![1]!;let after=afterRaw===null?0:Number(afterRaw);
-    let page=this.agent.streamPoll(actor,id,after);
+    let page=await this.agent.streamPoll(actor,id,after);
     res.writeHead(200,{'Content-Type':'application/x-ndjson; charset=utf-8','X-Accel-Buffering':'no'});
     const until=Date.now()+25000;
     while(!res.destroyed){
@@ -80,7 +84,7 @@ export class ManagementApi {
       if(res.destroyed)break;
       assertCurrent(actor);
       // A message kept by a safe shutdown (#1463) is still unfinished: streamPoll keeps has_active true for paused/queued too.
-      page=this.agent.streamPoll(actor,id,after);
+      page=await this.agent.streamPoll(actor,id,after);
     }res.end();
   }
   /** The Manager editor on the roles page uses exactly the same command handler and audit as the conversation. */
@@ -88,11 +92,11 @@ export class ManagementApi {
     const match=/^\/api\/repositories\/([^/]+)\/manager$/.exec(url.pathname);
     if(!match||method!=='PUT')return;
     const project=match[1]!;
-    this.service.scope(actor,project,'config.write');
+    await this.service.scope(actor,project,'config.write');
     if(!Number.isSafeInteger(input.expected_revision))fail(400,'expected_revision_required','expected_revision');
-    if(Number(input.expected_revision)!==managerPrompt(this.service.store,project).revision)fail(409,'manager_revision_conflict','expected_revision');
+    if(Number(input.expected_revision)!==(await readManagerPrompt(this.service.store,project)).revision)fail(409,'manager_revision_conflict','expected_revision');
     const receipt=await this.service.submit(actor,{operation:'manager.update',target:{project_id:project},arguments:input,
-      expected_revision:this.service.revision({project_id:project}),idempotency_key:'console:'+randomId(),source_conversation:'console:manager',source_message:actor.request_id});
+      expected_revision:await this.service.revision({project_id:project}),idempotency_key:'console:'+randomId(),source_conversation:'console:manager',source_message:actor.request_id});
     if(receipt.state!=='succeeded')fail(Number((receipt.result as Json)?.http_status??409),String((receipt.result as Json)?.error??'management_command_failed'),(receipt.result as {field?:string})?.field,(receipt.result as {detail?:Json})?.detail);
     return {manager:await managerView(this.service.store,this.service.rules,project),management:receipt};
   }
@@ -102,17 +106,25 @@ export class ManagementApi {
     const role=/^\/api\/repositories\/([^/]+)\/roles$/.exec(url.pathname);
     const policy=/^\/api\/repositories\/([^/]+)\/policy$/.exec(url.pathname);
     if(!create&&!(match&&method===(match[2]==='contract'?'PATCH':'POST'))&&!(role&&method==='PUT')&&!(policy&&method==='PATCH'))return;
-    const task=match?this.service.store.get('SELECT repository_id FROM tasks WHERE id=?',match[1]!):null;
+    const [task]=match?await this.service.store.pg.sql`SELECT repository_id FROM tasks WHERE id=${match[1]!}`:[];
     const project=create?String(input.repository_id??''):role?role[1]!:policy?policy[1]!:String(task?.repository_id??'');
-    this.service.scope(actor,project,role?'roles.edit':policy?'config.write':'tasks.write');
+    await this.service.scope(actor,project,role?'roles.edit':policy?'config.write':'tasks.write');
     const operation=role?'roles.update':policy?'project.update':create?'task.create':'task.'+match![2];
     let args={...input};delete args.repository_id;
     if(match?.[2]==='contract'){
-      const current=this.service.store.get('SELECT revision FROM task_records WHERE task_id=?',match[1]!);
+      const [current]=await this.service.store.pg.sql`SELECT revision FROM task_records WHERE task_id=${match[1]!}`;
       if(input.expected_revision!==current?.revision)fail(409,'task_revision_changed');delete args.expected_revision;
     }
     const target={project_id:project,...(match?{task_id:match[1]!}:{})};
-    const receipt=await this.service.submit(actor,{operation,target,arguments:args,expected_revision:this.service.revision(target),idempotency_key:'console:'+randomId(),source_conversation:'console:'+operation,source_message:actor.request_id});
+    // The console acts on its target as it is now: the revision is read right before submit, and a target that moved before
+    // submit checked it (a running task writes its row as it works, another console write commits) is read again rather than
+    // refused; submit records nothing when it refuses. The roles' own expected revision still guards a roles save.
+    const submit=(expected:string)=>this.service.submit(actor,{operation,target,arguments:args,expected_revision:expected,idempotency_key:'console:'+randomId(),source_conversation:'console:'+operation,source_message:actor.request_id},policy!==null);
+    let receipt;
+    for(let attempt=1;;attempt++){
+      try{receipt=await submit(await this.service.revisionOf(target));break;}
+      catch(error){if(attempt>=3||!(error instanceof HttpError&&error.code==='management_revision_conflict'))throw error;}
+    }
     if(receipt.state!=='succeeded')fail(Number((receipt.result as Json)?.http_status??409),String((receipt.result as Json)?.error??'management_command_failed'),(receipt.result as {field?:string})?.field,(receipt.result as {detail?:Json})?.detail);
     return {...receipt.result as Json,management:receipt};
   }

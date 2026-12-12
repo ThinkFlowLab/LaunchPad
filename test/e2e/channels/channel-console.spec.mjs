@@ -7,6 +7,9 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { writeFileSync, rmSync } from 'node:fs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 test('an edited supplemental message has a Chinese status in the conversation at desktop and phone widths', async ({page}) => {
   const f=await channelFixture(),errors=[];let release,executing=false,calls=0;
   page.on('pageerror',error=>errors.push(error.message));
@@ -22,10 +25,10 @@ test('an edited supplemental message has a Chinese status in the conversation at
     const original=await post(f.h,f.id,inGroup('先核对项目。'));await until(()=>executing);
     const supplemental=await post(f.h,f.id,inGroup('补充问题原文。','ou_bob'));
     expect(supplemental.value.state).toBe('merged');
-    const row=f.h.store.get('SELECT * FROM channel_inbox WHERE id=?',supplemental.value.operation_id),event=f.service.turnMessages.event(row);
-    f.service.ledger.accept({...event,content:'补充问题已编辑。',raw_content:JSON.stringify({text:'补充问题已编辑。'}),updated_at:Date.now()+1});
-    release();await until(()=>f.h.store.get('SELECT state FROM channel_inbox WHERE id=?',original.value.operation_id)?.state==='completed');
-    expect(f.h.store.get("SELECT count(*) n FROM channel_turn_inputs WHERE state='changed'").n).toBe(1);
+    const row=(await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?',supplemental.value.operation_id)),event=f.service.turnMessages.event(row);
+    await f.service.ledger.accept({...event,content:'补充问题已编辑。',raw_content:JSON.stringify({text:'补充问题已编辑。'}),updated_at:Date.now()+1});
+    release();await until(async ()=>(await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?',original.value.operation_id))?.state==='completed');
+    expect((await channelGet(f.h.store, "SELECT count(*) n FROM channel_turn_inputs WHERE state='changed'")).n).toBe(1);
     await login(page,f,'#/conversations');
     await page.getByLabel('可查看的飞书会话').getByRole('link',{name:/群聊/}).click();
     const incoming=page.getByLabel('回合并入的消息');await incoming.getByText('并入的消息（1）',{exact:true}).click();
@@ -59,7 +62,7 @@ test('conversation shows the actual messages merged into a running turn on wide 
     const inputs = page.getByLabel('回合并入的消息'); await inputs.getByText('并入的消息（1）', { exact: true }).click();
     await expect(inputs).toContainText(followup.event.message.message_id); await expect(inputs).toContainText('Bob（ou_bob）');
     await expect(inputs).toContainText('@助手');
-    release(); await until(() => f.h.store.get('SELECT state FROM channel_inbox WHERE id=?', original.value.operation_id)?.state === 'completed');
+    release(); await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', original.value.operation_id))?.state === 'completed');
     await page.getByRole('button', { name: '刷新会话', exact: true }).click();
     await page.getByLabel('回合并入的消息').getByText('并入的消息（1）', { exact: true }).click();
     await page.getByText('本轮生成的回答', { exact: true }).click(); await expect(page.getByLabel('消息与执行时间线')).toContainText('已一并回应两位提问人。');
@@ -67,7 +70,7 @@ test('conversation shows the actual messages merged into a running turn on wide 
       await page.setViewportSize({ width, height: 1000 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    expect(calls).toBe(2); expect(f.h.store.get('SELECT count(*) n FROM channel_service_turns').n).toBe(1);
+    expect(calls).toBe(2); expect((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_service_turns')).n).toBe(1);
   } finally { release?.(); await f.close(); }
 });
 
@@ -75,7 +78,7 @@ for (const width of [1440, 390]) test(`Feishu console shows real messages, steps
   const f = await channelFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     await repositoryAssistant(f); const group = await boundGroup(f); await privateChat(f);
-    f.h.store.run("UPDATE channel_connectors SET app_name='研发助手',tenant_name='示例企业' WHERE id=?", f.id);
+    await seed(f.h.store, "UPDATE channel_connectors SET app_name='研发助手',tenant_name='示例企业' WHERE id=?", f.id);
     scriptedModel(f, [['list_projects', {}], '根据群里的讨论，先核对项目证据。']);
     const receipt = await post(f.h, f.id, inGroup('大家先核对当前的项目范围。', 'ou_bob'));
     expect((await finished(f.h, receipt.value.operation_id)).state).toBe('completed');
@@ -139,7 +142,7 @@ test('project tasks, independent conclusions and private assistant answers remai
     await related.getByRole('button', { name: '查看任务过程', exact: true }).click(); await expect(page.locator('#task-view')).toBeVisible(); await page.keyboard.press('Escape');
     scriptedModel(f, ['这是本人私聊的管理助手回答。']);
     const privateReceipt = await post(f.h, f.id, envelope('你好，请继续私聊。')); expect((await finished(f.h, privateReceipt.value.operation_id)).state).toBe('completed');
-    const personal = f.h.store.get("SELECT id FROM channel_chats WHERE chat_type='p2p'");
+    const personal = (await channelGet(f.h.store, "SELECT id FROM channel_chats WHERE chat_type='p2p'"));
     await page.goto(f.h.admin + '/#/conversations/' + personal.id);
     await expect(page.getByLabel('消息与执行时间线').getByText('这是本人私聊的管理助手回答。', { exact: true })).toBeVisible();
   } finally { await f.close(); }
@@ -204,7 +207,7 @@ test('conversation refresh reports stale data, clears revoked content and ignore
 test('binding generation remains available while optional group metadata is slow and late metadata cannot replace another page', async ({ page }) => {
   const f = await channelFixture(); let release;
   try {
-    f.h.store.run("UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu'", f.principal);
+    await seed(f.h.store, "UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu'", f.principal);
     const gate = new Promise(resolve => { release = resolve; });
     await page.route('**/api/channels/service-bindings', async route => { await gate; await route.continue().catch(() => {}); });
     await login(page, f, '#/identity/feishu');
@@ -249,7 +252,7 @@ test('binding overview pairs private chats with their exact Feishu identity and 
   const f = await channelFixture();
   try {
     const first = await privateChat(f);
-    bindFixture(f.h, f.id, f.principal, 'ou_second');
+    await bindFixture(f.h, f.id, f.principal, 'ou_second');
     const second = await privateChat(f, 'ou_second', f.principal, 'oc_second');
     await login(page, f, '#/identity/feishu');
     const listRows = page.getByLabel('个人飞书绑定列表').getByRole('article', { name: '我的飞书账号' });
@@ -262,7 +265,7 @@ test('binding overview pairs private chats with their exact Feishu identity and 
     await expect(identities).toHaveCount(2);
     for (const row of await identities.all()) await expect(row.getByRole('link', { name: '打开私聊会话', exact: true })).toHaveCount(1);
     expect(new Set(await identities.locator('a').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))))).toEqual(new Set(['#/conversations/' + first.id, '#/conversations/' + second.id]));
-    f.h.store.run("UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu' AND external_actor='ou_second'", f.principal);
+    await seed(f.h.store, "UPDATE external_identities SET status='revoked' WHERE principal_id=? AND provider='feishu' AND external_actor='ou_second'", f.principal);
     await page.reload();
     await expect(identityOverview.locator('.feishu-metric')).toContainText(['已绑定身份1', '本人私聊1']);
     await expect(identityOverview).toContainText('另有 1 个历史会话');
@@ -277,14 +280,14 @@ for (const width of [1440, 390]) test(`a platform administrator reads another us
   const f = await channelFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     const owner = await f.member('private-conversation-owner', { repository_ids: ['101'] });
-    bindFixture(f.h, f.id, owner.id, 'ou_console_owner');
-    f.h.store.run("UPDATE external_identities SET display_name='李明' WHERE principal_id=?", owner.id);
+    await bindFixture(f.h, f.id, owner.id, 'ou_console_owner');
+    await seed(f.h.store, "UPDATE external_identities SET display_name='李明' WHERE principal_id=?", owner.id);
     scriptedModel(f, [['send_message', { text: '正在核对私聊的问题。' }], '这是成员私聊中已经生成的完整回答。']);
     const receipt = await post(f.h, f.id, envelope('请核对我的项目问题', { sender: { sender_id: { open_id: 'ou_console_owner' } }, message: { chat_id: 'oc_console_owner' } }));
     expect((await finished(f.h, receipt.value.operation_id)).state).toBe('completed');
-    const chat = f.h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_console_owner'");
-    f.h.store.run('UPDATE channel_chats SET context_revision=context_revision+1 WHERE id=?', chat.id);
-    f.h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', owner.id);
+    const chat = (await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_console_owner'"));
+    await seed(f.h.store, 'UPDATE channel_chats SET context_revision=context_revision+1 WHERE id=?', chat.id);
+    await seed(f.h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', owner.id);
     await page.setViewportSize({ width, height: 1000 }); await login(page, f, '#/conversations');
     await page.getByRole('link', { name: /私聊 · 李明/ }).click();
     const timeline = page.getByLabel('消息与执行时间线');
@@ -306,12 +309,12 @@ for (const type of ['text', 'post']) test(`a mention-only ${type} message remain
     const question = inGroup(''); question.event.message.mentions = [];
     question.event.message.content = JSON.stringify({ text: '你可以创建 issue 吗？' });
     await post(f.h, f.id, question);
-    const chat = f.h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group'");
+    const chat = (await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group'"));
     expect((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', {
       model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: 0
     })).status).toBe(200);
     // The scripted test driver: the fixture model answers in process (#1256).
-    scriptedGroup(f.h.store, chat.id);
+    await scriptedGroup(f.h.store, chat.id);
     scriptedModel(f, [(done, input) => {
       expect(input.request).toBe('@LaunchPad-Test');
       expect(input.context.bot_identity.name).toBe('LaunchPad-Test');
@@ -387,7 +390,7 @@ test.describe('channels-console-binding', () => {
     test.setTimeout(90000);
     const f = await channelFixture(), { h, admin, password, id } = f, errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    const identities = () => h.store.get("SELECT count(*) n FROM external_identities WHERE external_actor='ou_console'").n;
+    const identities = () => copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_console'").n;
     try {
       await page.setViewportSize({ width: 1440, height: 1000 });
       await page.goto(h.admin + '/#/channels');
@@ -449,7 +452,7 @@ test.describe('channels', () => {
       await expect(page.getByLabel('HTTP 回调地址', { exact: true })).toBeVisible();
       const query = await post(h, id, envelope('看看 blocked 任务的进展')); const queried = await finished(h, query.value.operation_id);
       const changed = await post(h, id, envelope('修改 agent-test-zone/admin-fixture-101 项目的提示词')); const result = await finished(h, changed.value.operation_id);
-      const operation = h.store.get("SELECT * FROM management_commands WHERE channel='im'"); expect(operation.state).toBe('succeeded');
+      const operation = copyGet(h.store, "SELECT * FROM management_commands WHERE channel='im'"); expect(operation.state).toBe('succeeded');
       await until(() => wire.sent.some(s => JSON.stringify(s.content).includes('已执行')));
       await page.getByRole('link', { name: '管理助手', exact: true }).click();
       await switchConsoleProject(page, '');
@@ -458,11 +461,11 @@ test.describe('channels', () => {
       await expect(feed).toContainText(operation.id); await expect(feed).toContainText('操作 更新 Manager 配置 · 已执行');
       const configured = (await admin('/api/management/query', 'POST', { operation: 'get_effective_config', target: { project_id: '101' }, arguments: {} })).value;
       expect(configured.manager.prompt.effective).toBe('Inspect evidence and cite the original logs.');
-      const grantsBefore = h.store.get('SELECT count(*) n FROM scoped_grants').n;
+      const grantsBefore = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
       const unproved = await post(h, id, envelope('确认绑定 forwarded-or-unverified-token'));
       const unprovedResult = await finished(h, unproved.value.operation_id);
-      expect(unprovedResult.error).toBe('binding_confirmation_invalid'); expect(h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grantsBefore);
-      h.store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
+      expect(unprovedResult.error).toBe('binding_confirmation_invalid'); expect(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grantsBefore);
+      await seed(h.store, "UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
       // A group without a service role binding only learns how to bind one; it runs no management request.
       const group = await post(h, id, inGroup('/project 101 看看 blocked 任务')); const refused = await finished(h, group.value.operation_id);
       expect(refused.state).toBe('completed');

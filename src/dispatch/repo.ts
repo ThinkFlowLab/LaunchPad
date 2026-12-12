@@ -1,0 +1,85 @@
+import { randomId } from '../core/security.js';
+import type { Queryable } from '../db/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
+
+export const dispatchLeaseMs = 5 * 60_000;
+
+/** Copies nothing reads any more (W11f; development_candidates W11e2), dropped with their mirror versions; before the
+ * copies sync, since they reference the tasks copy. */
+const unreadCopies = ['review_updates', 'dispatch_threads', 'development_candidates'];
+export async function readDispatchEvent(store: Store, id: string, lock = false): Promise<Row | undefined> {
+  const sql = store.pg.sql;
+  return (await sql<Row[]>`SELECT * FROM dispatch_events WHERE id=${id} ${lock ? sql`FOR UPDATE` : sql``}`)[0];
+}
+
+export async function lockDispatchKeys(sql: Queryable, event: Row, skipLocked = false): Promise<boolean> {
+  const keys = [`dispatch:thread:${event.thread_key}`];
+  if (event.object_number != null) keys.push(`dispatch:object:${event.repository_id}:${event.object_type}:${event.object_number}`);
+  for (const key of keys.sort()) {
+    if (skipLocked) {
+      const [row] = await sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) AS locked`;
+      if (!row?.locked) return false;
+    } else await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+  }
+  return true;
+}
+
+const isHead = (sql: Queryable) => sql`
+  NOT EXISTS (SELECT 1 FROM dispatch_events p WHERE p.thread_key=e.thread_key
+    AND p.state IN ('pending','dispatching') AND p.seq<e.seq)
+  AND (e.object_number IS NULL OR NOT EXISTS (SELECT 1 FROM dispatch_events p
+    WHERE p.repository_id=e.repository_id AND p.object_type=e.object_type AND p.object_number=e.object_number
+    AND p.state IN ('pending','dispatching') AND p.seq<e.seq))`;
+
+const due = (sql: Queryable, now: number) => sql`
+  ((e.state='pending' AND e.next_run_at<=${now}) OR (e.state='dispatching' AND e.lease_until<=${now}))`;
+
+export async function claimDispatchEvent(store: Store, excluded: string[] = []): Promise<Row | undefined> {
+  const instance = engineInstance(store);
+  await instance.start(store.pg);
+  const sql = store.pg.sql, now = Date.now();
+  const candidates = await sql<Row[]>`SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events e
+    WHERE ${due(sql, now)} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
+  for (const candidate of candidates) {
+    const claimed = await store.pg.transaction(async tx => {
+      if (!await lockDispatchKeys(tx, candidate, true)) return;
+      const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx, now)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
+      if (!head) return;
+      const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
+        lease_until=${Date.now() + dispatchLeaseMs}, attempts=attempts+1
+        WHERE id=${candidate.id} RETURNING *`;
+      return row;
+    });
+    if (claimed) return claimed;
+  }
+}
+
+export async function recoverDispatchClaims(store: Store): Promise<void> {
+  await engineInstance(store).start(store.pg);
+  const sql = store.pg.sql;
+  const owners = (await sql`SELECT DISTINCT lease_owner FROM dispatch_events WHERE state='dispatching' AND lease_owner IS NOT NULL`)
+    .map(row => String(row.lease_owner));
+  const dead = await orphanedOwners(store, owners);
+  await sql`UPDATE dispatch_events SET state='pending',lease=NULL,lease_owner=NULL,lease_until=NULL,attempts=greatest(0,attempts-1)
+    WHERE state='dispatching' AND (lease_owner IS NULL OR lease_owner=ANY(${dead}::text[]))`;
+}
+
+export function validDispatchLease(row: Row, token: string, now = Date.now()): boolean {
+  return row.state === 'dispatching' && row.lease === token && Number(row.lease_until) > now;
+}
+
+export async function returnDispatchClaim(store: Store, id: string, token: string): Promise<void> {
+  const sql = store.pg.sql;
+  await sql`UPDATE dispatch_events SET state='pending',lease=NULL,lease_owner=NULL,lease_until=NULL,next_run_at=0,
+    attempts=greatest(0,attempts-1) WHERE id=${id} AND lease=${token} AND state='dispatching'
+      AND lease_until>extract(epoch from clock_timestamp())*1000`;
+}
+
+export async function closeObjectDispatches(store: Store, repo: string, type: string, number: number, reason: string, except?: string): Promise<void> {
+  const sql = store.pg.sql;
+  await sql`UPDATE dispatch_events SET state='decided',decision='ignore',reason=${reason},
+    lease=NULL,lease_owner=NULL,lease_until=NULL,decided_at=${new Date().toISOString()}
+    WHERE repository_id=${repo} AND object_type=${type} AND object_number=${number} AND state IN ('pending','failed')
+    ${except ? sql`AND id<>${except}` : sql``}`;
+}

@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import type { ActorContext } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
 import type { ActionsScheduleGuard } from './schedule-guard.js';
@@ -12,40 +13,37 @@ import {
   type UpdateActionsScheduleGuardInput,
 } from './schedule-guard-storage.js';
 
-export function runActionsScheduleGuardManagementQuery(
+export async function runActionsScheduleGuardManagementQuery(
   store: Store,
   _actor: ActorContext,
   operation: string,
   projectId: string,
   args: Record<string, unknown>,
   revision: string,
-): Json {
+): Promise<Json> {
   const limit = Math.max(1, Math.min(100, Number(args.limit ?? 20) || 20));
   const offset = Math.max(0, Number(args.offset ?? 0) || 0);
 
   if (operation === 'get_actions_schedule_guard') {
-    return buildActionsScheduleGuardView(store, projectId, revision, { limit }) as unknown as Json;
+    return await buildActionsScheduleGuardView(store, projectId, revision, { limit }) as unknown as Json;
   }
 
   if (operation === 'list_actions_schedule_guard_dispatches') {
-    const dispatchRows = store.hasTable('actions_schedule_guard_dispatches')
-      ? store.all(
-          'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT ? OFFSET ?',
-          projectId,
-          limit + 1,
-          offset,
-        )
-      : [];
+    const db = oldSql(store.pg);
+    const dispatchRows = await db.all(
+      'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT ? OFFSET ?',
+      projectId,
+      limit + 1,
+      offset,
+    );
     const more = dispatchRows.length > limit;
     dispatchRows.splice(limit);
-    const cancels = store.hasTable('actions_schedule_guard_cancels')
-      ? store.all(
-          'SELECT * FROM actions_schedule_guard_cancels WHERE repository_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?',
-          projectId,
-          limit,
-          offset,
-        ).map(formatCancelRecord)
-      : [];
+    const cancels = (await db.all(
+      'SELECT * FROM actions_schedule_guard_cancels WHERE repository_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+      projectId,
+      limit,
+      offset,
+    )).map(formatCancelRecord);
     return {
       project_id: projectId,
       revision,
@@ -77,21 +75,21 @@ export async function executeActionsScheduleGuardManagementCommand(
     if (!Object.keys(patch).length) {
       return fail(400, 'invalid_actions_schedule_guard_settings');
     }
-    const settings = updateActionsScheduleGuardSettings(store, projectId, patch, actor.principal_id);
+    const settings = await updateActionsScheduleGuardSettings(store, projectId, patch, actor.principal_id);
     if (settings.enabled) guardService?.wake();
     return {
       saved: true,
       settings,
-      preflight: computeScheduleGuardPreflight(store, projectId),
+      preflight: await computeScheduleGuardPreflight(store, projectId),
       configuration_url: `#/projects/${projectId}/schedules`,
     } as unknown as Json;
   }
 
   if (operation === 'actions_schedule_guard.scan') {
-    requestScheduleGuardScan(store, projectId, Date.now(), false);
+    await requestScheduleGuardScan(store, projectId, Date.now(), false);
     if (guardService) {
       const scanResult = await guardService.scanRepository(projectId, { force: true });
-      const view = buildActionsScheduleGuardView(store, projectId, '');
+      const view = await buildActionsScheduleGuardView(store, projectId, '');
       return {
         scanned: scanResult.scanned,
         queued: false,
@@ -103,7 +101,7 @@ export async function executeActionsScheduleGuardManagementCommand(
         configuration_url: `#/projects/${projectId}/schedules`,
       } as unknown as Json;
     }
-    const view = buildActionsScheduleGuardView(store, projectId, '');
+    const view = await buildActionsScheduleGuardView(store, projectId, '');
     return {
       scanned: false,
       queued: true,

@@ -18,6 +18,9 @@ import {
 } from './data.js';
 import { consoleOriginCandidates, independentBoardOrigin, publicOrigin, publishedRepositories, resolveBoardNow } from './state.js';
 import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
+import { onboardingObject } from '../onboarding/settings.js';
+import { oldSql } from '../db/old-sql.js';
+import { lockProjectConfiguration } from '../projects/repo/configuration.js';
 
 export { BOARD_OIDC_ALLOWED_EVENTS, BOARD_OIDC_DEFAULT_EVENTS, BOARD_OIDC_LIMITS, type BoardOidcAllowedEvent };
 
@@ -121,7 +124,7 @@ function normalizeOriginBase(raw: unknown, allowHttp: boolean): string | undefin
  * and strictly distinct from `/external/token` to prevent cross-endpoint JWT confusion.
  */
 export function boardIngestAudience(store: Store, fallbackOrigin?: string): string | undefined {
-  const explicit = store.get("SELECT value FROM settings WHERE key='board_ingest_audience'")?.value;
+  const explicit = store.settings.get('board_ingest_audience');
   if (typeof explicit === 'string' && explicit.trim()) {
     try {
       const url = new URL(explicit.trim());
@@ -130,13 +133,8 @@ export function boardIngestAudience(store: Store, fallbackOrigin?: string): stri
       }
     } catch { /* fall through */ }
   }
-  const saved = store.get("SELECT value FROM settings WHERE key='onboarding.public'")?.value;
-  if (saved) {
-    try {
-      const origin = normalizeOriginBase(JSON.parse(saved)?.origin, false);
-      if (origin) return `${origin}/api/board-ingest/v1`;
-    } catch { /* fall through */ }
-  }
+  const origin = normalizeOriginBase(onboardingObject(store, 'public')?.origin, false);
+  if (origin) return `${origin}/api/board-ingest/v1`;
   const fallback = normalizeOriginBase(fallbackOrigin, true)
     || consoleOriginCandidates(store).map(c => normalizeOriginBase(c, true)).find(Boolean);
   if (fallback) return `${fallback}/api/board-ingest/v1`;
@@ -354,19 +352,17 @@ function projectOidcUploadRow(row: Row): BoardOidcUploadRecord {
   };
 }
 
-export function listBoardOidcRules(store: Store, repositoryId: string): BoardOidcRuleView[] {
-  if (!store.hasTable('public_board_oidc_rules')) return [];
-  return store.all(
+export async function listBoardOidcRules(store: Store, repositoryId: string): Promise<BoardOidcRuleView[]> {
+  return (await oldSql(store.pg).all(
     `SELECT * FROM public_board_oidc_rules
       WHERE repository_id=?
       ORDER BY created_at ASC, id ASC`,
     repositoryId,
-  ).map(projectOidcRuleRow);
+  )).map(projectOidcRuleRow);
 }
 
-export function getBoardOidcRule(store: Store, repositoryId: string, ruleId: string): BoardOidcRuleView | null {
-  if (!store.hasTable('public_board_oidc_rules')) return null;
-  const row = store.get(
+export async function getBoardOidcRule(store: Store, repositoryId: string, ruleId: string): Promise<BoardOidcRuleView | null> {
+  const row = await oldSql(store.pg).get(
     'SELECT * FROM public_board_oidc_rules WHERE repository_id=? AND id=?',
     repositoryId,
     ruleId,
@@ -374,16 +370,15 @@ export function getBoardOidcRule(store: Store, repositoryId: string, ruleId: str
   return row ? projectOidcRuleRow(row) : null;
 }
 
-export function listBoardOidcUploads(
+export async function listBoardOidcUploads(
   store: Store,
   repositoryId: string,
   limit = 30,
   offset = 0,
-): BoardOidcUploadRecord[] {
-  if (!store.hasTable('public_board_oidc_uploads')) return [];
+): Promise<BoardOidcUploadRecord[]> {
   const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
   const safeOffset = Math.max(0, Math.floor(offset));
-  return store.all(
+  return (await oldSql(store.pg).all(
     `SELECT * FROM public_board_oidc_uploads
       WHERE repository_id=?
       ORDER BY created_at_ms DESC, id DESC
@@ -391,22 +386,21 @@ export function listBoardOidcUploads(
     repositoryId,
     safeLimit,
     safeOffset,
-  ).map(projectOidcUploadRow);
+  )).map(projectOidcUploadRow);
 }
 
-export function createBoardOidcRule(
+export async function createBoardOidcRule(
   store: Store,
   repositoryId: string,
   rawInput: unknown,
   actorId: string,
-): BoardOidcRuleView {
+): Promise<BoardOidcRuleView> {
   const input = object(rawInput);
   fields(input, [
     'name', 'enabled', 'workflow', 'refs', 'events', 'environment',
     'path_prefix', 'allow_overwrite', 'trigger_extensions', 'max_file_bytes',
   ]);
-  const repo = store.get('SELECT id FROM repositories WHERE id=?', repositoryId);
-  if (!repo) return fail(404, 'repository_not_found');
+  if (!await oldSql(store.pg).get('SELECT 1 FROM repositories WHERE id=?', repositoryId)) return fail(404, 'repository_not_found');
 
   const name = validateName(input.name);
   if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
@@ -427,16 +421,19 @@ export function createBoardOidcRule(
   const triggerExtensions = validateTriggerExtensions(input.trigger_extensions);
   const maxFileBytes = validateMaxFileBytes(input.max_file_bytes);
 
-  return store.transaction(() => {
+  // The project's configuration lock serializes rule writes, so two creations cannot both pass the per-project limit.
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const db = oldSql(store.pg);
     const count = Number(
-      store.get('SELECT COUNT(*) AS count FROM public_board_oidc_rules WHERE repository_id=?', repositoryId)?.count ?? 0,
+      (await db.get('SELECT COUNT(*) AS count FROM public_board_oidc_rules WHERE repository_id=?', repositoryId))?.count ?? 0,
     );
     if (count >= BOARD_OIDC_LIMITS.max_rules_per_repo) {
       return fail(400, 'board_oidc_rule_limit_reached', undefined, { limit: BOARD_OIDC_LIMITS.max_rules_per_repo });
     }
     const id = `boidc_${randomId().slice(0, 16)}`;
     const now = new Date().toISOString();
-    store.run(
+    await db.run(
       `INSERT INTO public_board_oidc_rules
         (id, repository_id, name, enabled, workflow, refs_json, events_json, environment,
          path_prefix, allow_overwrite, trigger_extensions_json, max_file_bytes,
@@ -460,24 +457,25 @@ export function createBoardOidcRule(
       now,
     );
     store.audit(actorId, 'repository.board.oidc_rule_created', `${repositoryId}/${id}`, repositoryId);
-    return getBoardOidcRule(store, repositoryId, id)!;
+    return (await getBoardOidcRule(store, repositoryId, id))!;
   });
 }
 
-export function updateBoardOidcRule(
+export async function updateBoardOidcRule(
   store: Store,
   repositoryId: string,
   ruleId: string,
   rawInput: unknown,
   actorId: string,
-): BoardOidcRuleView {
+): Promise<BoardOidcRuleView> {
   const input = object(rawInput);
   fields(input, [
     'name', 'enabled', 'workflow', 'refs', 'events', 'environment',
     'path_prefix', 'allow_overwrite', 'trigger_extensions', 'max_file_bytes',
   ]);
-  return store.transaction(() => {
-    const existing = getBoardOidcRule(store, repositoryId, ruleId);
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const existing = await getBoardOidcRule(store, repositoryId, ruleId);
     if (!existing) return fail(404, 'board_oidc_rule_not_found');
 
     const name = input.name !== undefined ? validateName(input.name) : existing.name;
@@ -502,7 +500,7 @@ export function updateBoardOidcRule(
       : existing.max_file_bytes;
 
     const now = new Date().toISOString();
-    store.run(
+    await oldSql(store.pg).run(
       `UPDATE public_board_oidc_rules
           SET name=?, enabled=?, workflow=?, refs_json=?, events_json=?, environment=?,
               path_prefix=?, allow_overwrite=?, trigger_extensions_json=?, max_file_bytes=?,
@@ -524,20 +522,20 @@ export function updateBoardOidcRule(
       ruleId,
     );
     store.audit(actorId, 'repository.board.oidc_rule_updated', `${repositoryId}/${ruleId}`, repositoryId);
-    return getBoardOidcRule(store, repositoryId, ruleId)!;
+    return (await getBoardOidcRule(store, repositoryId, ruleId))!;
   });
 }
 
-export function deleteBoardOidcRule(
+export async function deleteBoardOidcRule(
   store: Store,
   repositoryId: string,
   ruleId: string,
   actorId: string,
-): { deleted: true; id: string } {
-  return store.transaction(() => {
-    const existing = getBoardOidcRule(store, repositoryId, ruleId);
-    if (!existing) return fail(404, 'board_oidc_rule_not_found');
-    store.run('DELETE FROM public_board_oidc_rules WHERE repository_id=? AND id=?', repositoryId, ruleId);
+): Promise<{ deleted: true; id: string }> {
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const deleted = await sql`DELETE FROM public_board_oidc_rules WHERE repository_id=${repositoryId} AND id=${ruleId} RETURNING id`;
+    if (!deleted.length) return fail(404, 'board_oidc_rule_not_found');
     store.audit(actorId, 'repository.board.oidc_rule_deleted', `${repositoryId}/${ruleId}`, repositoryId);
     return { deleted: true, id: ruleId };
   });
@@ -677,7 +675,7 @@ function ruleMatchesClaims(rule: BoardOidcRuleView, repoFullName: string, claims
  * Enqueues coalesced rebuild triggers for custom static-site tabs linked to an OIDC ingest rule,
  * respecting each tab's `cooldown_ms` and requiring both independent board origin and published status.
  */
-export function enqueueOidcTriggeredExtensions(
+export async function enqueueOidcTriggeredExtensions(
   store: Store,
   repositoryId: string,
   slugs: readonly string[],
@@ -688,18 +686,17 @@ export function enqueueOidcTriggeredExtensions(
     paths: readonly string[];
   },
   options: { now?: number } = {},
-): string[] {
-  if (!slugs.length || !store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) {
-    return [];
-  }
-  const isPublished = publishedRepositories(store).some(row => String(row.repository_id) === repositoryId);
+): Promise<string[]> {
+  if (!slugs.length || !independentBoardOrigin(store)) return [];
+  const isPublished = (await publishedRepositories(store, repositoryId)).some(row => String(row.repository_id) === repositoryId);
   if (!isPublished) return [];
 
   const wanted = new Set(slugs.map(s => s.toLowerCase()));
   const nowMs = resolveBoardNow(store, options.now);
   const triggered: string[] = [];
+  const pending: { id: string; payload: string; eligibleAt: number }[] = [];
 
-  for (const ext of listBoardExtensions(store, repositoryId)) {
+  for (const ext of await listBoardExtensions(store, repositoryId)) {
     if (!ext.enabled || !wanted.has(ext.slug)) continue;
     const cooldownUntil = ext.last_collected_at && ext.triggers.cooldown_ms > 0
       ? ext.last_collected_at + ext.triggers.cooldown_ms
@@ -723,26 +720,25 @@ export function enqueueOidcTriggeredExtensions(
         actor: meta.claims.actor,
       },
     });
-    store.run(
-      `UPDATE public_board_extensions
-          SET pending_trigger_json=?,
-              pending_trigger_at=CASE
-                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
-                ELSE ?
-              END
-        WHERE id=? AND enabled=1`,
-      pendingPayload,
-      eligibleAt,
-      eligibleAt,
-      ext.id,
-    );
+    pending.push({ id: ext.id, payload: pendingPayload, eligibleAt });
     triggered.push(ext.slug);
   }
+  // Same coalescing as a webhook trigger (extension-triggers.ts), in the caller's transaction when it has one (the upload's
+  // receipt records what was queued).
+  if (pending.length) await store.pg.transaction(async sql => {
+    for (const item of pending) await sql`UPDATE public_board_extensions
+          SET pending_trigger_json=${item.payload},
+              pending_trigger_at=CASE
+                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ${item.eligibleAt} THEN pending_trigger_at
+                ELSE ${item.eligibleAt}::bigint
+              END
+        WHERE id=${item.id} AND enabled=1`;
+  });
   return triggered;
 }
 
-function pruneBoardOidcUploads(store: Store, repositoryId: string): void {
-  store.run(
+async function pruneBoardOidcUploads(store: Store, repositoryId: string): Promise<void> {
+  await oldSql(store.pg).run(
     `DELETE FROM public_board_oidc_uploads
       WHERE repository_id=?
         AND id NOT IN (
@@ -783,7 +779,7 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
   }
 
   const claims = await verifyGithubBoardOidcToken(opts.authorization, audience, opts.oidcKeys);
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', claims.repository_id);
+  const repo = await oldSql(store.pg).get('SELECT id, full_name FROM repositories WHERE id=?', claims.repository_id);
   if (!repo) {
     return fail(403, 'board_oidc_forbidden');
   }
@@ -804,7 +800,7 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
   }
   const cleanPaths = opts.items.map(item => validateBoardDataPath(item.path, 'path'));
 
-  const allRules = listBoardOidcRules(store, repoId);
+  const allRules = await listBoardOidcRules(store, repoId);
   const candidateRules = opts.ruleId
     ? allRules.filter(r => r.id === opts.ruleId)
     : allRules;
@@ -823,23 +819,26 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
 
   const nowMs = opts.now ? opts.now() : resolveBoardNow(store);
   const windowStart = nowMs - 3600_000;
+  // Counted before the files are written, outside any transaction: uploads that run at the same time may each pass a
+  // limit the last one fills.
+  const db = oldSql(store.pg);
   const repoCount = Number(
-    store.get(
+    (await db.get(
       'SELECT COUNT(*) AS count FROM public_board_oidc_uploads WHERE repository_id=? AND created_at_ms>=?',
       repoId,
       windowStart,
-    )?.count ?? 0,
+    ))?.count ?? 0,
   );
   if (repoCount >= BOARD_OIDC_LIMITS.max_uploads_per_repo_hour) {
     return fail(429, 'board_oidc_rate_limited');
   }
   const ruleCount = Number(
-    store.get(
+    (await db.get(
       'SELECT COUNT(*) AS count FROM public_board_oidc_uploads WHERE repository_id=? AND rule_id=? AND created_at_ms>=?',
       repoId,
       matchedRule.id,
       windowStart,
-    )?.count ?? 0,
+    ))?.count ?? 0,
   );
   if (ruleCount >= BOARD_OIDC_LIMITS.max_uploads_per_rule_hour) {
     return fail(429, 'board_oidc_rate_limited');
@@ -866,23 +865,20 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
   const uploadedPaths = saved.files.map(f => f.path);
   const createdIso = new Date(nowMs).toISOString();
 
-  const triggered = store.transaction(() => {
+  // The receipt, the tabs it queues for a rebuild and the board_data.uploaded triggers it fires commit together, or none
+  // of them does; the files are written before it. Each trigger fires in a savepoint of this transaction.
+  const triggered = await store.pg.transaction(async () => {
     const queued = opts.trigger === false
       ? []
-      : enqueueOidcTriggeredExtensions(
+      : await enqueueOidcTriggeredExtensions(
           store,
           repoId,
           matchedRule.trigger_extensions,
           { uploadId, rule: matchedRule, claims, paths: uploadedPaths },
           { now: nowMs },
         );
-
-    store.run(
-      'UPDATE public_board_oidc_rules SET last_used_at=? WHERE id=?',
-      nowMs,
-      matchedRule.id,
-    );
-    store.run(
+    await db.run('UPDATE public_board_oidc_rules SET last_used_at=? WHERE id=?', nowMs, matchedRule.id);
+    await db.run(
       `INSERT INTO public_board_oidc_uploads
         (id, repository_id, rule_id, rule_name, paths_json, file_count, total_bytes, sha256,
          workflow_ref, git_ref, commit_sha, event_name, run_id, run_attempt, actor,
@@ -907,14 +903,14 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
       nowMs,
       createdIso,
     );
-    pruneBoardOidcUploads(store, repoId);
+    await pruneBoardOidcUploads(store, repoId);
     store.audit(
       `oidc:${matchedRule.id}`,
       'repository.board.oidc_uploaded',
       `${repoId}/${uploadedPaths.length === 1 ? uploadedPaths[0] : `(${uploadedPaths.length} files)`}`,
       repoId,
     );
-    evaluateBoardDataUploadedTriggers(store, {
+    await evaluateBoardDataUploadedTriggers(store, {
       repository_id: repoId,
       upload_id: uploadId,
       source: 'oidc',
@@ -948,14 +944,14 @@ export async function ingestBoardDataViaOidc(opts: IngestBoardOidcOptions): Prom
   };
 }
 
-export function buildBoardOidcConfigView(store: Store, repositoryId: string, fallbackOrigin?: string): Json {
+export async function buildBoardOidcConfigView(store: Store, repositoryId: string, fallbackOrigin?: string): Promise<Json> {
   const audience = boardIngestAudience(store, fallbackOrigin) ?? null;
   const endpointOrigin = normalizeOriginBase(publicOrigin(store), false)
     || normalizeOriginBase(fallbackOrigin, true)
     || consoleOriginCandidates(store).map(c => normalizeOriginBase(c, true)).find(Boolean)
     || (audience && audience.endsWith('/api/board-ingest/v1') ? audience.slice(0, -'/api/board-ingest/v1'.length) : null);
   return {
-    rules: listBoardOidcRules(store, repositoryId) as unknown as Json,
+    rules: await listBoardOidcRules(store, repositoryId) as unknown as Json,
     audience,
     ingest_base_url: endpointOrigin ? `${endpointOrigin}/api/board-ingest/v1` : audience,
     single_file_endpoint: endpointOrigin ? `${endpointOrigin}/api/board-ingest/v1/files/<path>` : null,

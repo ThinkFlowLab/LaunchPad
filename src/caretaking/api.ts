@@ -1,4 +1,6 @@
 import type { Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
+import type { Queryable } from '../db/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { repositoryConcurrency } from '../app/settings.js';
@@ -48,6 +50,7 @@ import {
   updateCaretakingGoalStatus,
 } from './storage.js';
 import { triggerCaretakingEvaluation } from './dispatch.js';
+import { oldShape } from '../db/old-sql.js';
 
 const goalKindSet = new Set<string>(CARETAKING_GOAL_KINDS);
 const goalStatusSet = new Set<string>(CARETAKING_GOAL_STATUSES);
@@ -65,13 +68,13 @@ function canCapability(user: Actor, repositoryId: string, capability: string): b
   }
 }
 
-export function resolveBoundCaretakingSchedule(store: Store, repositoryId: string, explicitScheduleId: string | null) {
-  if (!store.hasTable('schedules')) return null;
+export async function resolveBoundCaretakingSchedule(store: Store, repositoryId: string, explicitScheduleId: string | null) {
+  const db = oldSql(store.pg);
   let row = explicitScheduleId
-    ? store.get("SELECT id,state,spec,next_at,last_success,revision FROM schedules WHERE id=? AND project_id=? AND state<>'deleted'", explicitScheduleId, repositoryId)
+    ? await db.get("SELECT id,state,spec,next_at,last_success,revision FROM schedules WHERE id=? AND project_id=? AND state<>'deleted'", explicitScheduleId, repositoryId)
     : null;
   if (!row) {
-    const candidates = store.all(
+    const candidates = await db.all(
       "SELECT id,state,spec,next_at,last_success,revision FROM schedules WHERE project_id=? AND state<>'deleted' ORDER BY state='active' DESC, updated_at DESC",
       repositoryId,
     );
@@ -100,8 +103,8 @@ export function resolveBoundCaretakingSchedule(store: Store, repositoryId: strin
   };
 }
 
-export function buildLiveCapacitySummary(store: Store, repositoryId: string) {
-  const counts = store.get(
+export async function buildLiveCapacitySummary(store: Store, repositoryId: string) {
+  const counts = await oldSql(store.pg).get(
     `SELECT
        SUM(CASE WHEN status IN ${activeTaskStatuses} THEN 1 ELSE 0 END) AS running,
        SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued
@@ -111,32 +114,30 @@ export function buildLiveCapacitySummary(store: Store, repositoryId: string) {
   return {
     running: Number(counts?.running ?? 0),
     queued: Number(counts?.queued ?? 0),
-    slots: repositoryConcurrency(store, repositoryId),
+    slots: await repositoryConcurrency(store, repositoryId),
   };
 }
 
-/** Pure read-only SQLite lookup: returns an active caretaking run only while its backing task is still active. */
-function resolveActiveCaretakingRun(store: Store, repositoryId: string): CaretakingRunRow | null {
-  const rows = store.all(
-    `SELECT r.*, t.status AS task_status
-       FROM project_caretaking_runs r
-       JOIN tasks t ON t.id = r.task_id AND t.repository_id = r.repository_id
-      WHERE r.repository_id=? AND r.status IN ('queued','running')
-      ORDER BY r.created_at DESC, r.id DESC
-      LIMIT 10`,
-    repositoryId,
-  );
+/** Returns an active caretaking run only while its backing task is still active. */
+async function resolveActiveCaretakingRun(store: Store, repositoryId: string): Promise<CaretakingRunRow | null> {
+  const rows = oldShape(await store.pg.sql`
+    SELECT r.*, t.status AS task_status
+      FROM project_caretaking_runs r
+      JOIN tasks t ON t.id = r.task_id AND t.repository_id = r.repository_id
+     WHERE r.repository_id=${repositoryId} AND r.status IN ('queued','running')
+     ORDER BY r.created_at DESC, r.id DESC
+     LIMIT 10`);
   for (const row of rows) {
     if (eventTaskActive({ status: row.task_status })) return mapRunRow(row);
   }
   return null;
 }
 
-/** Pure SQLite index read (zero disk JSON IO) for 5-second overview status polling. */
-export function buildOverviewStatus(store: Store, repositoryId: string): Json {
-  const settings = getCaretakingSettings(store, repositoryId);
-  const activeRun = resolveActiveCaretakingRun(store, repositoryId);
-  const latestSucceeded = getLatestSucceededRun(store, repositoryId);
+/** Index rows only (zero disk JSON IO) for 5-second overview status polling. */
+export async function buildOverviewStatus(store: Store, repositoryId: string): Promise<Json> {
+  const settings = (await getCaretakingSettings(store, repositoryId));
+  const activeRun = (await resolveActiveCaretakingRun(store, repositoryId));
+  const latestSucceeded = (await getLatestSucceededRun(store, repositoryId));
   return {
     repository_id: repositoryId,
     active_run: activeRun
@@ -152,7 +153,7 @@ export function buildOverviewStatus(store: Store, repositoryId: string): Json {
     latest_evaluated_at: latestSucceeded?.finished_at ?? latestSucceeded?.created_at ?? null,
     goals_revision: settings.goals_revision,
     settings_revision: settings.revision,
-    live: buildLiveCapacitySummary(store, repositoryId),
+    live: await buildLiveCapacitySummary(store, repositoryId),
   } as unknown as Json;
 }
 
@@ -171,15 +172,15 @@ function enrichGoalSummary(
   };
 }
 
-/** Full overview payload assembled from SQLite indexes + at most one latest succeeded run snapshot. */
-export function buildRepositoryOverview(store: Store, repositoryId: string): Json {
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
+/** Full overview payload assembled from the index rows + at most one latest succeeded run snapshot. */
+export async function buildRepositoryOverview(store: Store, repositoryId: string): Promise<Json> {
+  const repo = await oldSql(store.pg).get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
   if (!repo) return fail(404, 'repository_not_found');
   const fullName = String(repo.full_name);
 
-  const settings = getCaretakingSettings(store, repositoryId);
-  const activeRun = resolveActiveCaretakingRun(store, repositoryId);
-  const latestRunRow = getLatestSucceededRun(store, repositoryId);
+  const settings = (await getCaretakingSettings(store, repositoryId));
+  const activeRun = (await resolveActiveCaretakingRun(store, repositoryId));
+  const latestRunRow = (await getLatestSucceededRun(store, repositoryId));
 
   let latestSnapshot: CaretakingRunSnapshot | null = null;
   let latestPayloadCorrupt = false;
@@ -195,8 +196,8 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
     }
   }
 
-  // Last 12 succeeded runs strictly from SQLite index (zero historical disk reads).
-  const trendPage = listCaretakingRuns(store, repositoryId, { limit: 12, status: 'succeeded' });
+  // Last 12 succeeded runs strictly from the index rows (zero historical disk reads).
+  const trendPage = (await listCaretakingRuns(store, repositoryId, { limit: 12, status: 'succeeded' }));
   const trend = [...trendPage.runs].reverse().map(r => ({
     run_id: r.id,
     evaluated_at: r.finished_at ?? r.created_at,
@@ -207,7 +208,7 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
   }));
 
   const nowMs = Date.now();
-  const findingRows = listCaretakingFindingStates(store, repositoryId);
+  const findingRows = (await listCaretakingFindingStates(store, repositoryId));
   const findingStateByFp = new Map(findingRows.map(f => [f.fingerprint, f]));
 
   const findings = (latestSnapshot?.findings ?? []).map(f => {
@@ -228,8 +229,8 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
   const assessmentByGoal = new Map(
     (latestSnapshot?.goal_assessments ?? []).map(a => [a.goal_id, a]),
   );
-  const goalRows = listCaretakingGoals(store, repositoryId);
-  const allLinks = listGoalLinks(store, repositoryId);
+  const goalRows = (await listCaretakingGoals(store, repositoryId));
+  const allLinks = (await listGoalLinks(store, repositoryId));
   const linksByGoal = new Map<string, CaretakingGoalLinkRow[]>();
   for (const link of allLinks) {
     const bucket = linksByGoal.get(link.goal_id) ?? [];
@@ -246,7 +247,7 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
     repository_full_name: fullName,
     dimensions_catalog: CARETAKING_DIMENSIONS,
     settings,
-    bound_schedule: resolveBoundCaretakingSchedule(store, repositoryId, settings.schedule_id),
+    bound_schedule: await resolveBoundCaretakingSchedule(store, repositoryId, settings.schedule_id),
     active_run: activeRun,
     latest_run: latestRunRow
       ? {
@@ -264,23 +265,23 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
     goals,
     goal_counts: goalCounts,
     finding_states: findingRows.map(f => ({ ...f, snooze_active: isFindingSnoozeActive(f, nowMs) })),
-    live: buildLiveCapacitySummary(store, repositoryId),
+    live: await buildLiveCapacitySummary(store, repositoryId),
     delivery_health: {
-      ...getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs }),
-      weekly_trend: getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d', nowMs }),
+      ...await getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs }),
+      weekly_trend: await getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d', nowMs }),
     },
   } as unknown as Json;
 }
 
-export function buildGoalDetailView(store: Store, repositoryId: string, goalId: string): Json {
-  const goal = getCaretakingGoal(store, repositoryId, goalId);
+export async function buildGoalDetailView(store: Store, repositoryId: string, goalId: string): Promise<Json> {
+  const goal = (await getCaretakingGoal(store, repositoryId, goalId));
   if (!goal) return fail(404, 'caretaking_goal_not_found');
   const definition = readGoalDefinitionPayload(store, goal.payload_path, goal.payload_sha256);
-  const links = listGoalLinks(store, repositoryId, goalId);
-  const snapshots = listGoalSnapshots(store, goalId, 24);
+  const links = (await listGoalLinks(store, repositoryId, goalId));
+  const snapshots = (await listGoalSnapshots(store, goalId, 24));
   let latestAssessment: CaretakingGoalAssessment | null = null;
   if (goal.last_evaluated_run_id) {
-    const run = getCaretakingRun(store, repositoryId, goal.last_evaluated_run_id);
+    const run = (await getCaretakingRun(store, repositoryId, goal.last_evaluated_run_id));
     if (run?.payload_path && run.payload_sha256) {
       try {
         const snap = readRunPayload(store, run.payload_path, run.payload_sha256);
@@ -305,11 +306,11 @@ export function normalizeObjectRefInput(rawRef: unknown, rawNumber: unknown, obj
   return normalizeCaretakingObjectRef(objectType, rawRef, rawNumber);
 }
 
-export function validateScheduleBinding(store: Store, repositoryId: string, scheduleId: string | null): void {
+/** Checks a plan the settings bind, in the settings' transaction (`sql`), holding the plan's row until it commits. */
+export async function validateScheduleBinding(sql: Queryable, repositoryId: string, scheduleId: string | null): Promise<void> {
   if (scheduleId === null) return;
-  if (!store.hasTable('schedules')) return fail(400, 'caretaking_schedule_invalid');
-  const row = store.get(
-    "SELECT id,spec FROM schedules WHERE id=? AND project_id=? AND state<>'deleted'",
+  const row = await oldSql({ sql }).get(
+    "SELECT id,spec FROM schedules WHERE id=? AND project_id=? AND state<>'deleted' FOR SHARE",
     scheduleId,
     repositoryId,
   );
@@ -371,13 +372,13 @@ function parseDimensionKeyInput(raw: unknown): CaretakingDimensionKey | null | u
   return raw as CaretakingDimensionKey;
 }
 
-export function overviewApi(
+export async function overviewApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
-): Json | undefined {
+): Promise<Json | undefined> {
   const path = url.pathname;
   const baseMatch = /^\/api\/repositories\/([^/]+)\/overview(?:\/(.*))?$/.exec(path);
   if (!baseMatch) return undefined;
@@ -389,7 +390,7 @@ export function overviewApi(
 
   // 1. GET /api/repositories/:id/overview
   if (sub === '' && method === 'GET') {
-    const view = buildRepositoryOverview(store, repoId);
+    const view = (await buildRepositoryOverview(store, repoId));
     return {
       ...view,
       permissions: {
@@ -401,7 +402,7 @@ export function overviewApi(
 
   // 2. GET /api/repositories/:id/overview/status (zero disk JSON IO lightweight poll)
   if (sub === 'status' && method === 'GET') {
-    return buildOverviewStatus(store, repoId);
+    return (await buildOverviewStatus(store, repoId));
   }
 
   // 3. GET /api/repositories/:id/overview/runs
@@ -413,7 +414,7 @@ export function overviewApi(
     const statusParam = url.searchParams.get('status') ?? undefined;
     const allowedRunStatus = new Set(['queued', 'running', 'succeeded', 'skipped', 'failed']);
     const status = statusParam && allowedRunStatus.has(statusParam) ? statusParam as any : undefined;
-    const page = listCaretakingRuns(store, repoId, { limit, offset, status });
+    const page = (await listCaretakingRuns(store, repoId, { limit, offset, status }));
     return {
       runs: page.runs,
       total: page.total,
@@ -425,7 +426,7 @@ export function overviewApi(
   const runDetailMatch = /^runs\/([^/]+)$/.exec(sub);
   if (runDetailMatch && method === 'GET') {
     const runId = safeDecodeParam(runDetailMatch[1]!, 'caretaking_run_not_found');
-    const run = getCaretakingRun(store, repoId, runId);
+    const run = (await getCaretakingRun(store, repoId, runId));
     if (!run) return fail(404, 'caretaking_run_not_found');
     const snapshot = run.payload_path && run.payload_sha256
       ? readRunPayload(store, run.payload_path, run.payload_sha256)
@@ -436,11 +437,11 @@ export function overviewApi(
   // 5. POST /api/repositories/:id/overview/evaluate
   if (sub === 'evaluate' && method === 'POST') {
     fields(input, ['reason', 'instruction']);
-    const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', repoId);
+    const policy = await oldSql(store.pg).get('SELECT enabled FROM policies WHERE repository_id=?', repoId);
     if (!policy?.enabled) return fail(409, 'project_disabled');
     const reason = typeof input.reason === 'string' ? input.reason : undefined;
     const instruction = typeof input.instruction === 'string' ? input.instruction : undefined;
-    const result = triggerCaretakingEvaluation(store, repoId, {
+    const result = await triggerCaretakingEvaluation(store, repoId, {
       source: 'manual',
       actorId,
       reason,
@@ -455,7 +456,6 @@ export function overviewApi(
     const scheduleId = input.schedule_id === undefined
       ? undefined
       : (input.schedule_id === null || input.schedule_id === '' ? null : String(input.schedule_id));
-    if (scheduleId !== undefined) validateScheduleBinding(store, repoId, scheduleId);
     if (
       input.expected_revision !== undefined &&
       (typeof input.expected_revision !== 'number' || !Number.isSafeInteger(input.expected_revision) || input.expected_revision < 0)
@@ -463,15 +463,15 @@ export function overviewApi(
       return fail(400, 'caretaking_settings_invalid', 'expected_revision');
     }
     const expectedRevision = input.expected_revision as number | undefined;
-    const settings = saveCaretakingSettings(store, repoId, actorId, {
+    const settings = (await saveCaretakingSettings(store, repoId, actorId, {
       ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
       ...(input.target_scores !== undefined ? { target_scores: input.target_scores as any } : {}),
       ...(scheduleId !== undefined ? { schedule_id: scheduleId } : {}),
       ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
-    });
+    }, scheduleId !== undefined ? sql => validateScheduleBinding(sql, repoId, scheduleId) : undefined));
     return {
       settings,
-      bound_schedule: resolveBoundCaretakingSchedule(store, repoId, settings.schedule_id),
+      bound_schedule: await resolveBoundCaretakingSchedule(store, repoId, settings.schedule_id),
     } as unknown as Json;
   }
 
@@ -482,18 +482,18 @@ export function overviewApi(
       const kindParam = url.searchParams.get('kind') ?? undefined;
       if (statusParam && !goalStatusSet.has(statusParam)) return fail(400, 'caretaking_goal_invalid', 'status');
       if (kindParam && !goalKindSet.has(kindParam)) return fail(400, 'caretaking_goal_invalid', 'kind');
-      const goalRows = listCaretakingGoals(store, repoId, {
+      const goalRows = (await listCaretakingGoals(store, repoId, {
         status: statusParam as CaretakingGoalStatus | undefined,
         kind: kindParam as CaretakingGoalKind | undefined,
-      });
-      const allLinks = listGoalLinks(store, repoId);
+      }));
+      const allLinks = (await listGoalLinks(store, repoId));
       const linksByGoal = new Map<string, CaretakingGoalLinkRow[]>();
       for (const l of allLinks) {
         const list = linksByGoal.get(l.goal_id) ?? [];
         list.push(l);
         linksByGoal.set(l.goal_id, list);
       }
-      const settings = getCaretakingSettings(store, repoId);
+      const settings = (await getCaretakingSettings(store, repoId));
       return {
         goals: goalRows.map(g => enrichGoalSummary(g, linksByGoal.get(g.id) ?? [], null)),
         goals_revision: settings.goals_revision,
@@ -513,7 +513,7 @@ export function overviewApi(
         'pinned_links',
       ]);
       const kind = (typeof input.kind === 'string' ? input.kind : 'milestone') as CaretakingGoalKind;
-      const created = createCaretakingGoal(store, repoId, actorId, {
+      const created = (await createCaretakingGoal(store, repoId, actorId, {
         kind,
         title: typeof input.title === 'string' ? input.title : '',
         description: typeof input.description === 'string' ? input.description : undefined,
@@ -524,10 +524,10 @@ export function overviewApi(
         source_run_id: input.source_run_id === null || input.source_run_id === undefined ? null : String(input.source_run_id),
         source_evidence: parseSourceEvidence(input.source_evidence),
         pinned_links: parsePinnedLinksInput(input.pinned_links),
-      });
+      }));
       return {
         ...created,
-        links: listGoalLinks(store, repoId, created.goal.id),
+        links: (await listGoalLinks(store, repoId, created.goal.id)),
       } as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
@@ -551,7 +551,7 @@ export function overviewApi(
     if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1)) {
       return fail(400, 'caretaking_goal_invalid', 'expected_revision');
     }
-    const mutated = mutateCaretakingGoalLink(store, repoId, goalId, actorId, {
+    const mutated = (await mutateCaretakingGoalLink(store, repoId, goalId, actorId, {
       action: action as 'pin' | 'link' | 'exclude' | 'remove',
       object_type: objectType,
       object_ref: objectRef,
@@ -560,7 +560,7 @@ export function overviewApi(
       object_title: typeof input.object_title === 'string' ? input.object_title : null,
       relation_note: typeof input.relation_note === 'string' ? input.relation_note : null,
       expected_revision: expectedRevision,
-    });
+    }));
     return mutated as unknown as Json;
   }
 
@@ -569,7 +569,7 @@ export function overviewApi(
   if (goalMatch) {
     const goalId = safeDecodeParam(goalMatch[1]!, 'caretaking_goal_invalid');
     if (method === 'GET') {
-      return buildGoalDetailView(store, repoId, goalId);
+      return (await buildGoalDetailView(store, repoId, goalId));
     }
     if (method === 'PATCH') {
       fields(input, ['title', 'description', 'criteria', 'target_date', 'dimension_key', 'status', 'expected_revision']);
@@ -587,18 +587,18 @@ export function overviewApi(
       let goalRow: CaretakingGoalRow;
       let definition: any = null;
       if (hasDefFields) {
-        const updatedDef = updateCaretakingGoalDefinition(store, repoId, goalId, actorId, {
+        const updatedDef = (await updateCaretakingGoalDefinition(store, repoId, goalId, actorId, {
           ...(input.title !== undefined ? { title: String(input.title) } : {}),
           ...(input.description !== undefined ? { description: String(input.description) } : {}),
           ...(input.criteria !== undefined ? { criteria: Array.isArray(input.criteria) ? input.criteria.map(String) : fail(400, 'caretaking_goal_invalid', 'criteria') } : {}),
           ...(input.target_date !== undefined ? { target_date: input.target_date === null ? null : String(input.target_date) } : {}),
           ...(input.dimension_key !== undefined ? { dimension_key: parseDimensionKeyInput(input.dimension_key) } : {}),
           expected_revision: expectedRevision,
-        });
+        }));
         goalRow = updatedDef.goal;
         definition = updatedDef.definition;
       } else {
-        const existing = getCaretakingGoal(store, repoId, goalId);
+        const existing = (await getCaretakingGoal(store, repoId, goalId));
         if (!existing) return fail(404, 'caretaking_goal_not_found');
         if (expectedRevision !== undefined && expectedRevision !== existing.revision) {
           return fail(409, 'caretaking_goal_revision_conflict');
@@ -607,7 +607,7 @@ export function overviewApi(
       }
 
       if (hasStatus) {
-        goalRow = updateCaretakingGoalStatus(store, repoId, goalId, actorId, String(input.status) as CaretakingGoalStatus);
+        goalRow = (await updateCaretakingGoalStatus(store, repoId, goalId, actorId, String(input.status) as CaretakingGoalStatus));
       }
       if (!definition) {
         definition = readGoalDefinitionPayload(store, goalRow.payload_path, goalRow.payload_sha256);
@@ -615,12 +615,12 @@ export function overviewApi(
       return {
         goal: goalRow,
         definition,
-        links: listGoalLinks(store, repoId, goalId),
+        links: (await listGoalLinks(store, repoId, goalId)),
       } as unknown as Json;
     }
     if (method === 'DELETE') {
       fields(input, []);
-      return deleteCaretakingGoal(store, repoId, goalId, actorId) as unknown as Json;
+      return (await deleteCaretakingGoal(store, repoId, goalId, actorId)) as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
   }
@@ -635,13 +635,13 @@ export function overviewApi(
       return fail(400, 'caretaking_finding_invalid', 'fingerprint');
     }
     fields(input, ['state', 'snoozed_until', 'dismiss_reason', 'primary_ref', 'dimension_key']);
-    const finding = updateCaretakingFindingState(store, repoId, fingerprint, actorId, {
+    const finding = (await updateCaretakingFindingState(store, repoId, fingerprint, actorId, {
       state: String(input.state ?? '') as 'open' | 'dismissed' | 'snoozed',
       snoozed_until: input.snoozed_until === null || input.snoozed_until === undefined ? null : String(input.snoozed_until),
       dismiss_reason: input.dismiss_reason === null || input.dismiss_reason === undefined ? null : String(input.dismiss_reason),
       primary_ref: typeof input.primary_ref === 'string' ? input.primary_ref : undefined,
       dimension_key: parseDimensionKeyInput(input.dimension_key) ?? undefined,
-    });
+    }));
     return {
       finding: {
         ...finding,

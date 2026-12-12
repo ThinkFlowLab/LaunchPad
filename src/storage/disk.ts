@@ -26,10 +26,10 @@ const taskUsage = new WeakMap<Store, Map<string, number>>();
  * directory no record names counts on its own. The directories a scan finds are the recent ones (they are removed a day
  * or a week after their task ends). StorageReport calls it once per scan; the task-start floor reads it (taskUsageBytes).
  */
-export function noteTaskUsage(store: Store, repo: string, entries: { name: string; bytes: number }[]): number {
+export async function noteTaskUsage(store: Store, repo: string, entries: { name: string; bytes: number }[]): Promise<number> {
   const size = new Map(entries.map(entry => [entry.name, Math.max(0, Number(entry.bytes) || 0)])), perTask = new Map<string, number>();
-  for (const row of store.all(`SELECT workspace_id,task_id FROM task_workspaces WHERE repository_id=? AND task_id<>'' AND workspace_id IN (SELECT value FROM json_each(?))`,
-    repo, JSON.stringify([...size.keys()]))) perTask.set(row.task_id, (perTask.get(row.task_id) ?? 0) + (size.get(row.workspace_id) ?? 0));
+  for (const row of await store.pg.sql`SELECT workspace_id,task_id FROM task_workspaces WHERE repository_id=${repo} AND task_id<>'' AND workspace_id=ANY(${[...size.keys()]})`)
+    perTask.set(row.task_id, (perTask.get(row.task_id) ?? 0) + (size.get(row.workspace_id) ?? 0));
   const most = Math.max(0, ...perTask.values(), ...size.values());
   let projects = taskUsage.get(store); if (!projects) taskUsage.set(store, projects = new Map());
   projects.set(repo, most);
@@ -51,10 +51,10 @@ export function diskState(path: string): DiskState | null {
 
 /** An error that means the disk (or the database on it) is full. */
 export function diskFull(error: unknown): boolean {
-  const value = error as { code?: unknown; errcode?: unknown; message?: unknown } | null;
-  // node:sqlite reports SQLITE_FULL (13, possibly as an extended code) in errcode.
-  return ['ENOSPC', 'EDQUOT'].includes(String(value?.code)) || (Number(value?.errcode) & 0xff) === 13
-    || /no space left on device|database or disk is full/i.test(String(value?.message ?? ''));
+  const value = error as { code?: unknown; message?: unknown } | null;
+  // PostgreSQL reports disk_full as SQLSTATE 53100.
+  return ['ENOSPC', 'EDQUOT', '53100'].includes(String(value?.code))
+    || /no space left on device/i.test(String(value?.message ?? ''));
 }
 
 export class DiskGuard {

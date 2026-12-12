@@ -13,9 +13,9 @@ import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { traceClean } from '../tasks/trace.js';
 import { boundedResult, batchBytes } from '../agent/tool-context.js';
 import { managementTools, obj, str, validate } from './catalog.js';
-import { ManagementService, parameterHash } from './service.js';
+import { ManagementService, parameterHash, selectRepository, type UnstartedRepository } from './service.js';
 import { configurationPrRemoved } from './configuration-pr.js';
-import { managementAssistant, serviceRole, serviceRoleModel } from '../service-roles/roles.js';
+import { managementAssistant, readServiceRole, serviceRole, serviceRoleModel } from '../service-roles/roles.js';
 import { managementFailure, noProjectsReply } from './presentation.js';
 import { ServiceRepositories, serviceRepositoryTools } from '../service-roles/resources.js';
 import { assistantComputerNames, assistantComputerTools, computerInstructions, ownerId } from '../service-roles/assistant-computers.js';
@@ -28,6 +28,7 @@ import { githubWrite, scopedGithubWriteTool } from '../github/write.js';
 import { collectAssistantMedia } from '../github/pull-request-media.js';
 import { projectMergeBoundary } from '../github/merge-policy.js';
 import { OwnTasks, ownTaskNames, ownTaskTools, type OwnTaskHost } from '../service-roles/own-tasks.js';
+import { ownTaskStopped } from '../service-roles/view.js';
 import { computerMediaTools, mediaTools, type MediaComputer, type MediaTurn } from '../channels/media.js';
 import { credentialSafetyInstructions, feishuSendMessageTool, sendMessageName, sendMessageTool, stageMessage, stageMessageInstructions, stageMessageLimit } from '../service-roles/stage-messages.js';
 import { staySilent, staySilentInstructions, staySilentName, staySilentTool } from '../service-roles/stay-silent.js';
@@ -42,6 +43,9 @@ import { materializeSkillSet, NATIVE_SKILL_HARNESSES, resolveSkillStoreRoot, ser
 import { feishuCardPrompt, feishuCardToolName, FeishuCardTurn, makeFeishuCardTool } from '../channels/cards.js';
 import { formatReplyTargetObservation, replyTargetInstructions, replyTargetTool, replyTargetToolName, type ReplyTargetTurn, type ResolvedReplyTarget } from '../channels/reply-target.js';
 import { sameRepositoryName } from './repository-name.js';
+import { managementTurnStates, messageEvents, messagesChanged, setMessageState } from './repo.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import type { Queryable } from '../db/database.js';
 import {
   executeProjectToolsAssistantTool,
   projectToolsAssistantNames,
@@ -54,39 +58,47 @@ import { RecentToolTracker } from '../feedback/snapshot.js';
 import { assistantSshInstructions, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type AssistantSshProvider, type SshGrantPayload } from '../projects/ssh-access.js';
 import { assistantSecretsInstructions, secretAccess, type AssistantSecretProject, type AssistantSecretProvider, type SecretGrantPayload } from '../projects/secret-access.js';
 import { projectSecretsConsolePath } from '../projects/secrets.js';
+import { channelGet } from '../channels/repo.js';
 
 const now=()=>new Date().toISOString();
 // Recent rounds continue the conversation; each earlier answer and the history as a whole stay bounded (#333).
 const historyReplyChars=4000,historyBytes=96*1024;
 // Title, activity and message_count are visible only within the same authorization revision as the source messages.
-const conversationFields=`c.id,c.principal_id,c.tenant_id,c.scope,c.topic_key,c.created_at,CASE WHEN c.title_revision=? THEN c.title END AS title,
-  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at,
-  (SELECT count(*) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?) AS message_count`;
+const conversationFields=(sql:Queryable,revision:number)=>sql`c.id,c.principal_id,c.tenant_id,c.scope,c.topic_key,c.created_at,
+  CASE WHEN c.title_revision=${revision} THEN c.title END AS title,
+  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=${revision}),c.created_at) AS last_activity_at,
+  (SELECT count(*) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=${revision}) AS message_count`;
+/** A conversation as its reader of authorization revision `revision` sees it (conversationFields), read from PostgreSQL. */
+async function conversationView(sql:Queryable,id:string,revision:number):Promise<Row|undefined>{
+  const [row]=await sql`SELECT ${conversationFields(sql,revision)} FROM management_conversations c WHERE c.id=${id}`;
+  return row?oldRow(row):undefined;
+}
+type ScheduleTool=(args:Json)=>Json|Promise<Json>;
 /** Conversation transport state is separate from business tasks. Submitted commands outlive the browser connection. */
 export class ManagementAgent {
   readonly active=new Map<string,{controller:AbortController;work:Promise<void>}>();
   private readonly titling=new Map<string,number>();
   // A transport can invalidate its own persisted context, including when it is reopened from Web.
-  sourceGuard?:(actor:ActorContext,conversation:string,input?:Json)=>void;
-  sourceContext?:(conversation:string,context:Json)=>Json;
+  sourceGuard?:(actor:ActorContext,conversation:string,input?:Json)=>void|Promise<void>;
+  sourceContext?:(conversation:string,context:Json)=>Promise<Json>;
   // The names behind a Feishu private chat or timer message (#1360): who the private chat is with, which timer sent it.
-  sourceNames?:(conversation:string,source:string)=>Json;
-  sourceVersion?:(conversation:string)=>number;
-  incomingMessages?:(actor:ActorContext,conversation:string,input:Json,id:string)=>TurnMessages|undefined;
-  incomingHistory?:(message:string)=>Json[];
-  mediaTurn?:(actor:ActorContext,conversation:string,input:Json,computers:MediaComputer|undefined,guard:()=>void,imageInput?:()=>boolean)=>MediaTurn|undefined;
+  sourceNames?:(conversation:string,source:string)=>Json|Promise<Json>;
+  sourceVersion?:(conversation:string)=>number|Promise<number>;
+  incomingMessages?:(actor:ActorContext,conversation:string,input:Json,id:string)=>TurnMessages|undefined|Promise<TurnMessages|undefined>;
+  incomingHistory?:(message:string)=>Json[]|Promise<Json[]>;
+  mediaTurn?:(actor:ActorContext,conversation:string,input:Json,computers:MediaComputer|undefined,guard:()=>void,imageInput?:()=>boolean)=>MediaTurn|undefined|Promise<MediaTurn|undefined>;
   // Queues a progress message (#435) to the transport that started an interactive turn (a private chat) and returns its
   // outbox id; it throws when that source no longer allows sending. Console conversations only show it in their event
   // stream, and timer turns do not send progress messages (#1367).
-  stageMessage?:(actor:ActorContext,conversation:string,input:Json,message:string,text:string,sequence:number,replyTarget?:ResolvedReplyTarget)=>string|undefined;
+  stageMessage?:(actor:ActorContext,conversation:string,input:Json,message:string,text:string,sequence:number,replyTarget?:ResolvedReplyTarget)=>Promise<string|undefined>|undefined;
   // The timers of the private chat this conversation belongs to (#851), managed for its owner; none for a console conversation.
-  conversationSchedules?:(actor:ActorContext,conversation:string)=>((args:Json)=>Json)|undefined;
+  conversationSchedules?:(actor:ActorContext,conversation:string)=>ScheduleTool|undefined|Promise<ScheduleTool|undefined>;
   // The timers of the bound groups the person may manage (#1362), as on the console's group page; none when they manage none.
-  groupSchedules?:(actor:ActorContext)=>((args:Json)=>Json)|undefined;
+  groupSchedules?:(actor:ActorContext)=>ScheduleTool|undefined|Promise<ScheduleTool|undefined>;
   // Feishu Card JSON 2.0 staging for Feishu private chats and personal timers (#1219); none for Web console conversations.
-  feishuCard?:(actor:ActorContext,conversation:string,input:Json,clean:(value:string)=>string,replyTarget?:ReplyTargetTurn)=>FeishuCardTurn|undefined;
+  feishuCard?:(actor:ActorContext,conversation:string,input:Json,clean:(value:string)=>string,replyTarget?:ReplyTargetTurn)=>FeishuCardTurn|undefined|Promise<FeishuCardTurn|undefined>;
   // Explicit Feishu reply target selection for interactive private chat turns (#1385); none for Web console or timer turns.
-  replyTarget?:(actor:ActorContext,conversation:string,input:Json)=>ReplyTargetTurn|undefined;
+  replyTarget?:(actor:ActorContext,conversation:string,input:Json)=>ReplyTargetTurn|undefined|Promise<ReplyTargetTurn|undefined>;
   readonly own:OwnTasks;
   // Repository onboarding (#930): conversations of a repository's administrators, run by this assistant with their own tools.
   readonly onboarding:RepositoryOnboarding;
@@ -94,12 +106,21 @@ export class ManagementAgent {
     this.own=new OwnTasks(store);this.onboarding=new RepositoryOnboarding(store,service);
     // A person's computer (#457) is bound to their authorization: any change removes it at once.
     service.assistants?.resolve('person',row=>personFence(store,row.subject,row.tenant));
-    store.run("UPDATE management_messages SET state='interrupted' WHERE state IN ('pending','running')");
     // Messages a safe shutdown kept (#1463) continue: web console ones here, private-chat and timer ones from their channel.
-    safeShutdown.onResume(()=>this.resumeWeb());
+    // A store closed since (a stopped control plane in tests) has nothing to resume.
+    safeShutdown.onResume(()=>void this.resumeWeb().catch(error=>{if(!this.store.isClosed)console.error('[management] resume failed:',error);}));
     safeShutdown.provide('management',()=>[...this.active.keys()].map(id=>({kind:'management_turn',id})));
   }
-  private scoped(actor:ActorContext,scope:string):ActorContext{
+  /**
+   * The actor a conversation of this scope runs as. A tenant conversation without a started project needs an unstarted
+   * repository its person administers, read in PostgreSQL; scopedNow checks everything else.
+   */
+  private async scoped(actor:ActorContext,scope:string):Promise<ActorContext>{
+    const scoped=this.scopedNow(actor,scope);
+    if(scope.startsWith('tenant:')&&!this.service.projects(scoped).length&&!(await this.service.pendingRepositories(scoped)).length)fail(403,'scope_forbidden');
+    return scoped;
+  }
+  private scopedNow(actor:ActorContext,scope:string):ActorContext{
     assertCurrent(actor);
     if(onboardingRepositoryOf(scope))fail(410,'repository_onboarding_merged');
     if(scope==='platform'){
@@ -116,20 +137,35 @@ export class ManagementAgent {
       return actor;
     }
     const project=scope.startsWith('project:')?scope.slice(8):undefined;
-    const tenant=project?this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?',project)?.tenant_id:scope.startsWith('tenant:')?scope.slice(7):null;
-    if(!tenant||actor.tenant_id&&actor.tenant_id!==tenant||actor.project_id&&actor.project_id!==project)fail(403,'scope_forbidden');
+    const tenant=project?this.store.directory.project(project)?.tenant_id:scope.startsWith('tenant:')?scope.slice(7):null;
+    if(!tenant||actor.tenant_id&&actor.tenant_id!==tenant||actor.project_id&&actor.project_id!==project)return fail(403,'scope_forbidden');
     const scoped=resolvePrincipalActor(this.store,actor.principal_id,tenant,project,actor.channel,actor);
-    if(!this.service.projects(scoped).length&&(project||!this.service.pendingRepositories(scoped).length))fail(403,'scope_forbidden');return scoped;
+    if(project&&!this.service.projects(scoped).length)fail(403,'scope_forbidden');return scoped;
   }
-  conversation(actor:ActorContext,id:string):{row:Row;actor:ActorContext}{
-    const row=this.store.get('SELECT * FROM management_conversations WHERE id=?',id);
-    if(!row)return fail(404,'conversation_not_found');
+  private async conversationRow(actor:ActorContext,id:string):Promise<Row>{
+    const [found]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${id}`;
+    if(!found)return fail(404,'conversation_not_found');
+    return this.ownConversation(actor,oldRow(found));
+  }
+  private ownConversation(actor:ActorContext,row:Row):Row{
     if(onboardingRepositoryOf(row.scope))return fail(410,'repository_onboarding_merged');
     if(row.principal_id!==actor.principal_id)return fail(404,'conversation_not_found');
-    this.sourceGuard?.(actor,id);
-    return {row,actor:this.scoped(actor,row.scope)};
+    return row;
   }
-  create(actor:ActorContext,input:Json):Json{
+  async conversation(actor:ActorContext,id:string):Promise<{row:Row;actor:ActorContext}>{
+    const row=await this.conversationRow(actor,id);
+    await this.sourceGuard?.(actor,id);
+    return {row,actor:await this.scoped(actor,row.scope)};
+  }
+  /**
+   * For synchronous liveness checks: everything conversation() checks but what reads the database, the transport's source
+   * and the unstarted repositories of a tenant conversation (scoped). The turn's next guard checks them. `row` is the
+   * conversation as the turn read it: its person and scope never change, and conversations are never deleted.
+   */
+  private conversationNow(actor:ActorContext,row:Row):{row:Row;actor:ActorContext}{
+    return {row:this.ownConversation(actor,row),actor:this.scopedNow(actor,row.scope)};
+  }
+  async create(actor:ActorContext,input:Json):Promise<Json>{
     validate(obj({
       scope:str,
       topic_key:{...str,maxLength:240},
@@ -139,7 +175,7 @@ export class ManagementAgent {
     if(onboardingRepositoryOf(scope))fail(400,'onboarding_scope_reserved');
     const topicKey=input.topic_key===undefined?null:String(input.topic_key).trim();
     if(input.topic_key!==undefined&&(!topicKey||/[\p{Cc}\p{Cf}]/u.test(topicKey)))fail(400,'invalid_management_arguments','topic_key');
-    const scoped=this.scoped(actor,scope),rev=scoped.authorization_revision;
+    const scoped=await this.scoped(actor,scope),rev=scoped.authorization_revision;
     const projectId=scope.startsWith('project:')?scope.slice(8):null;
     const cleanTitle=input.title===undefined?null:(()=>{
       const redactor=configuredRedactor(this.store,projectId);
@@ -147,131 +183,147 @@ export class ManagementAgent {
       const chars=Array.from(cleaned);
       return chars.length?chars.slice(0,96).join(''):null;
     })();
-    return this.store.transaction(()=>{
-      if(topicKey){
-        const existing=this.store.get(`SELECT ${conversationFields} FROM management_conversations c
-          WHERE c.principal_id=? AND c.scope=? AND c.topic_key=?`,rev,rev,rev,actor.principal_id,scope,topicKey);
-        if(existing){
-          this.sourceGuard?.(actor,String(existing.id));
-          if(!existing.title&&cleanTitle&&Number(existing.message_count??0)===0){
-            this.store.run('UPDATE management_conversations SET title=?,title_revision=? WHERE id=? AND title_revision IS NOT ?',cleanTitle,rev,existing.id,rev);
-            existing.title=cleanTitle;
+    return this.store.pg.transaction(async sql=>{
+      // A topic (an overview finding) has one conversation per person and scope: opening it again resumes that one. A
+      // concurrent first open loses the insert below to the unique index and then finds the winner's row.
+      for(let attempt=0;;attempt++){
+        if(topicKey){
+          const [found]=await sql`SELECT id FROM management_conversations WHERE principal_id=${actor.principal_id} AND scope=${scope} AND topic_key=${topicKey} FOR UPDATE`;
+          if(found){
+            const existing=(await conversationView(sql,String(found.id),rev))!;
+            await this.sourceGuard?.(actor,String(existing.id));
+            if(!existing.title&&cleanTitle&&Number(existing.message_count??0)===0){
+              await sql`UPDATE management_conversations SET title=${cleanTitle},title_revision=${rev} WHERE id=${String(existing.id)} AND title_revision IS DISTINCT FROM ${rev}`;
+              existing.title=cleanTitle;
+            }
+            return {conversation:existing,created:false};
           }
-          return {conversation:existing,created:false};
         }
+        const id=randomId(),createdAt=now();
+        const inserted=await sql`INSERT INTO management_conversations(id,principal_id,tenant_id,scope,topic_key,created_at,title,title_revision)
+          VALUES(${id},${actor.principal_id},${scoped.tenant_id??''},${scope},${topicKey},${createdAt},${cleanTitle},${cleanTitle?rev:null})
+          ON CONFLICT (principal_id,scope,topic_key) WHERE topic_key IS NOT NULL DO NOTHING RETURNING id`;
+        if(inserted.length)return {conversation:(await conversationView(sql,id,rev))!,created:true};
+        if(attempt)return fail(409,'conversation_conflict');
       }
-      const id=randomId(),createdAt=now();
-      this.store.run(
-        'INSERT INTO management_conversations(id,principal_id,tenant_id,scope,topic_key,created_at,title,title_revision) VALUES(?,?,?,?,?,?,?,?)',
-        id,actor.principal_id,scoped.tenant_id??'',scope,topicKey,createdAt,cleanTitle,cleanTitle?rev:null,
-      );
-      const created=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,rev,rev,rev,id)!;
-      return {conversation:created,created:true};
     });
   }
-  list(actor:ActorContext):Json{
+  async list(actor:ActorContext):Promise<Json>{
     assertCurrent(actor);
-    const revision=actor.authorization_revision;
-    return {conversations:this.store.all(`SELECT ${conversationFields} FROM management_conversations c
-      WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%' ORDER BY last_activity_at DESC,c.created_at DESC,c.rowid DESC LIMIT 100`,
-    revision,revision,revision,actor.principal_id).filter(row=>{try{this.scoped(actor,row.scope);this.sourceGuard?.(actor,row.id);return true;}catch{return false;}})};
+    const revision=actor.authorization_revision,conversations:Row[]=[];
+    // Conversations share a few scopes: each one is checked once.
+    const scopes=new Map<string,Promise<ActorContext>>();
+    const sql=this.store.pg.sql;
+    const rows=oldRows(await sql`SELECT ${conversationFields(sql,revision)} FROM management_conversations c
+      WHERE c.principal_id=${actor.principal_id} AND c.scope NOT LIKE 'onboarding:%' ORDER BY last_activity_at DESC,c.created_at DESC,c.id DESC LIMIT 100`);
+    for(const row of rows){try{
+      const scope=String(row.scope);
+      if(!scopes.has(scope))scopes.set(scope,this.scoped(actor,scope));
+      await scopes.get(scope);await this.sourceGuard?.(actor,String(row.id));conversations.push(row);}catch{}}
+    return {conversations};
   }
-  history(actor:ActorContext,id:string,after=0):Json{
-    const {actor:scoped,row}=this.conversation(actor,id);
+  async history(actor:ActorContext,id:string,after=0):Promise<Json>{
+    const {actor:scoped,row}=await this.conversation(actor,id);
     if(!Number.isSafeInteger(after)||after<0)fail(400,'invalid_pagination');
     // Old facts are hidden after any authorization revision. A persistent conversation never restores removed access.
-    const [fence,revision]=this.fence(row,scoped);
-    const messages=this.store.all(`SELECT * FROM management_messages m WHERE conversation_id=?${fence} ORDER BY rowid DESC LIMIT 100`,id,...revision).reverse();
-    const events=this.store.all(`SELECT e.* FROM management_events e JOIN management_messages m ON m.id=e.message_id
-      WHERE m.conversation_id=?${fence} AND e.sequence>? ORDER BY e.sequence LIMIT 100`,id,...revision,after);
-    const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,...revision,id);
+    const [,revision]=this.fence(row,scoped),current=revision[0]!;
+    // Messages, events and the conversation's activity from one snapshot, so they agree.
+    const {messages,events,conversation}=await this.store.pg.transaction(async sql=>({
+      messages:oldRows(await sql`SELECT id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash
+        FROM management_messages WHERE conversation_id=${id} AND authorization_revision=${current} ORDER BY seq DESC LIMIT 100`).reverse(),
+      events:oldRows(await sql`SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e JOIN management_messages m ON m.id=e.message_id
+        WHERE m.conversation_id=${id} AND m.authorization_revision=${current} AND e.sequence>${after} ORDER BY e.sequence LIMIT 100`),
+      conversation:await conversationView(sql,id,current),
+    }),{isolation:'repeatable read',readOnly:true});
     return {conversation_id:id,scope:row.scope,conversation,title_pending:this.titling.get(id)===scoped.authorization_revision,
-      messages:messages.map(m=>({...m,input:JSON.parse(m.input)})),events:events.map(e=>({...e,data:JSON.parse(e.data)})),next_after:events.at(-1)?.sequence??after,has_more:events.length===100};
+      messages:messages.map(m=>({...m,input:JSON.parse(String(m.input))})),events:events.map(e=>({...e,data:JSON.parse(String(e.data))})),next_after:Number(events.at(-1)?.sequence??after),has_more:events.length===100};
   }
   /** Reverse-paged turn history (#1489): fetches only the requested page of messages and their events from one snapshot. */
-  historyPage(actor:ActorContext,id:string,options:{before?:number;limit?:number}={}):Json{
-    const {actor:scoped,row}=this.conversation(actor,id);
+  async historyPage(actor:ActorContext,id:string,options:{before?:number;limit?:number}={}):Promise<Json>{
+    const {actor:scoped,row}=await this.conversation(actor,id);
     const limit=options.limit??15,before=options.before;
     if(!Number.isSafeInteger(limit)||limit<1||limit>50)fail(400,'invalid_pagination');
     if(before!==undefined&&(!Number.isSafeInteger(before)||before<1))fail(400,'invalid_pagination');
-    const [fence,revision]=this.fence(row,scoped);
-    return this.store.transaction(()=>{
-      const latestRow=this.store.get(
-        `SELECT coalesce(max(last_seq),0) AS latest_sequence FROM (
-           SELECT (SELECT e.sequence FROM management_events e WHERE e.message_id=m.id ORDER BY e.sequence DESC LIMIT 1) AS last_seq
-           FROM management_messages m WHERE m.conversation_id=?${fence}
-         )`,
-        id,...revision,
-      );
-      const rawMessages=this.store.all(
-        `SELECT m.rowid AS _rowid,m.* FROM management_messages m WHERE m.conversation_id=?${fence}${before!==undefined?' AND m.rowid<?':''}
-         ORDER BY m.rowid DESC LIMIT ?`,
-        id,...revision,...(before!==undefined?[before]:[]),limit+1,
-      );
-      const hasOlder=rawMessages.length>limit;
-      if(hasOlder)rawMessages.splice(limit);
-      rawMessages.reverse();
-      const oldestCursor=hasOlder&&rawMessages.length?Number(rawMessages[0]!._rowid):null;
-      const messageIds=rawMessages.map(m=>String(m.id));
-      const rawEvents=messageIds.length?this.store.all(
-        `SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e
-         WHERE e.message_id IN (${messageIds.map(()=>'?').join(',')}) ORDER BY e.sequence`,
-        ...messageIds,
-      ):[];
-      // Never let latest_sequence advance past the events actually covered by this read snapshot.
-      const snapshotLatest=Number(latestRow?.latest_sequence??0);
-      const returnedLatest=rawEvents.length?Number(rawEvents.at(-1)!.sequence):0;
-      const latestSequence=Math.max(snapshotLatest,returnedLatest);
-      const events=pruneHistoryEvents(rawEvents);
-      const conversation=this.store.get(`SELECT ${conversationFields} FROM management_conversations c WHERE c.id=?`,...revision,...revision,...revision,id);
-      return {
-        conversation_id:id,
-        scope:row.scope,
-        conversation,
-        title_pending:this.titling.get(id)===scoped.authorization_revision,
-        messages:rawMessages.map(({_rowid,...m})=>({...m,input:JSON.parse(m.input)})),
-        events,
-        has_older:hasOlder,
-        oldest_cursor:oldestCursor,
-        latest_sequence:latestSequence,
-      };
-    });
+    const [,revision]=this.fence(row,scoped),current=revision[0]!;
+    // One snapshot for the page, its events and the latest sequence; the cursor is the message's seq (its old rowid).
+    const page=await this.store.pg.transaction(async sql=>{
+      const [latestRow]=await sql`SELECT coalesce(max(e.sequence),0) AS latest_sequence FROM management_events e JOIN management_messages m ON m.id=e.message_id
+        WHERE m.conversation_id=${id} AND m.authorization_revision=${current}`;
+      const rawMessages=oldRows(await sql`SELECT seq AS _rowid,id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash
+        FROM management_messages WHERE conversation_id=${id} AND authorization_revision=${current}${before!==undefined?sql` AND seq<${before}`:sql``}
+        ORDER BY seq DESC LIMIT ${limit+1}`);
+      const messageIds=rawMessages.slice(0,limit).map(m=>String(m.id));
+      const rawEvents=messageIds.length?oldRows(await sql`SELECT sequence,message_id,type,data,created_at FROM management_events
+        WHERE message_id=ANY(${messageIds}) ORDER BY sequence`):[];
+      // The conversation's activity is read in the same snapshot as its messages, so the two agree.
+      return {latest:Number(latestRow?.latest_sequence??0),rawMessages,rawEvents,conversation:await conversationView(sql,id,current)};
+    },{isolation:'repeatable read',readOnly:true});
+    const {rawMessages,rawEvents,conversation}=page;
+    const hasOlder=rawMessages.length>limit;
+    if(hasOlder)rawMessages.splice(limit);
+    rawMessages.reverse();
+    const oldestCursor=hasOlder&&rawMessages.length?Number(rawMessages[0]!._rowid):null;
+    // Never let latest_sequence advance past the events actually covered by this read snapshot.
+    const returnedLatest=rawEvents.length?Number(rawEvents.at(-1)!.sequence):0;
+    const latestSequence=Math.max(page.latest,returnedLatest);
+    const events=pruneHistoryEvents(rawEvents);
+    // Read after the snapshot: a page that shows a completed turn shows its title pending, or the title request is done.
+    return {
+      conversation_id:id,
+      scope:row.scope,
+      conversation,
+      title_pending:this.titling.get(id)===scoped.authorization_revision,
+      messages:rawMessages.map(({_rowid,...m})=>({...m,input:JSON.parse(String(m.input))})),
+      events,
+      has_older:hasOlder,
+      oldest_cursor:oldestCursor,
+      latest_sequence:latestSequence,
+    };
   }
   /** Lightweight poll for NDJSON streaming (#1489): reads only new events and active status without scanning history messages. */
-  streamPoll(actor:ActorContext,id:string,after=0):{events:Json[];next_after:number;has_more:boolean;has_active:boolean;title_pending:boolean}{
-    const {actor:scoped,row}=this.conversation(actor,id);
+  async streamPoll(actor:ActorContext,id:string,after=0):Promise<{events:Json[];next_after:number;has_more:boolean;has_active:boolean;title_pending:boolean}>{
+    const {actor:scoped,row}=await this.conversation(actor,id);
     if(!Number.isSafeInteger(after)||after<0)fail(400,'invalid_pagination');
-    const [fence,revision]=this.fence(row,scoped);
-    const events=this.store.all(
-      `SELECT e.* FROM management_events e JOIN management_messages m ON m.id=e.message_id
-       WHERE m.conversation_id=?${fence} AND e.sequence>? ORDER BY e.sequence LIMIT 100`,
-      id,...revision,after,
-    );
-    const hasActive=!!this.store.get(
-      `SELECT 1 FROM management_messages m WHERE m.conversation_id=?${fence} AND m.state IN ('pending','running','paused','queued') LIMIT 1`,
-      id,...revision,
-    );
+    const [,revision]=this.fence(row,scoped),sql=this.store.pg.sql,current=revision[0]!;
+    const events=oldRows(await sql`SELECT e.sequence,e.message_id,e.type,e.data,e.created_at FROM management_events e JOIN management_messages m ON m.id=e.message_id
+       WHERE m.conversation_id=${id} AND m.authorization_revision=${current} AND e.sequence>${after} ORDER BY e.sequence LIMIT 100`);
+    const hasActive=(await sql`SELECT 1 FROM management_messages WHERE conversation_id=${id} AND authorization_revision=${current}
+      AND state IN ('pending','running','paused','queued') LIMIT 1`).length>0;
     return {
-      events:events.map(e=>({...e,data:JSON.parse(e.data)})),
-      next_after:events.at(-1)?.sequence??after,
+      events:events.map(e=>({...e,data:JSON.parse(String(e.data))})),
+      next_after:Number(events.at(-1)?.sequence??after),
       has_more:events.length===100,
       has_active:hasActive,
       title_pending:this.titling.get(id)===scoped.authorization_revision,
     };
   }
-  private async nameConversation(base:ActorContext,conversation:string,message:string,model:AgentModel):Promise<void>{
-    const {row,actor}=this.conversation(base,conversation);
+  /**
+   * Marks a conversation's title as pending (title_pending) when it is due one: a turn claims it before its completion
+   * becomes visible, so a reader that sees the answer also sees the title coming. The check and the mark come after the
+   * reads, in one synchronous step, so two turns never both claim it. Returns what nameConversation needs, or nothing to
+   * name; releaseTitle gives a claim up.
+   */
+  private async claimTitle(base:ActorContext,conversation:string,turnRow:Row):Promise<{actor:ActorContext;revision:number;content:string}|undefined>{
+    let actor:ActorContext;
+    // A conversation its reader may no longer see gets no title; that never fails the turn. Its source was checked by the
+    // turn's last guard, and naming checks it again.
+    try{actor=this.conversationNow(base,turnRow).actor;}catch{return;}
     const revision=actor.authorization_revision;
-    if(row.title_revision===revision||this.titling.get(conversation)===revision||
-      this.store.get('SELECT 1 FROM channel_sessions WHERE conversation_id=?',conversation))return;
-    const first=this.store.get(`SELECT json_extract(input,'$.content') AS content FROM management_messages
-      WHERE conversation_id=? AND authorization_revision=? AND json_type(input,'$.content')='text'
-        AND trim(json_extract(input,'$.content'))<>'' ORDER BY rowid LIMIT 1`,conversation,revision);
-    const content=String(first?.content??'').trim().slice(0,4000);
-    if(!content)return;
+    // The first message with text of this revision, in the order they were written (seq).
+    const [current]=await this.store.pg.sql`SELECT title_revision,(SELECT input::jsonb->>'content' FROM management_messages
+        WHERE conversation_id=${conversation} AND authorization_revision=${revision} AND jsonb_typeof(input::jsonb->'content')='string'
+          AND trim(input::jsonb->>'content')<>'' ORDER BY seq LIMIT 1) AS content
+      FROM management_conversations WHERE id=${conversation}`;
+    const content=String(current?.content??'').trim().slice(0,4000);
+    if(!current||current.title_revision!==null&&Number(current.title_revision)===revision||this.titling.get(conversation)===revision||!content)return;
     this.titling.set(conversation,revision);
+    return {actor,revision,content};
+  }
+  private releaseTitle(conversation:string,revision:number):void{if(this.titling.get(conversation)===revision)this.titling.delete(conversation);}
+  private async nameConversation(base:ActorContext,conversation:string,message:string,model:AgentModel,claim:{actor:ActorContext;revision:number;content:string}):Promise<void>{
+    const {actor,revision,content}=claim;
     try{
-      const guard=async()=>{this.conversation(base,conversation);assertCurrent(actor);};
+      const guard=async()=>{await this.conversation(base,conversation);assertCurrent(actor);};
       const redactor=registeredRedactor(this.store);
       const {value}=await requestModel({store:this.store,model,redactor,guard,executionSignal:AbortSignal.timeout(15000),maxOutputTokens:512,
         task:{id:message,repository_id:null,service_role_id:managementAssistant,kind:'management.title',conversation_id:conversation},requestId:'title',
@@ -282,15 +334,43 @@ export class ManagementAgent {
       const answer=value?.choices?.[0]?.message;
       if(typeof answer?.content!=='string'||answer.tool_calls?.length)return;
       const title=redactor.text(answer.content).replace(/[\p{Cc}\p{Cf}\s]+/gu,' ').trim();
-      if(title&&Array.from(title).length<=96)this.store.run('UPDATE management_conversations SET title=?,title_revision=? WHERE id=? AND title_revision IS NOT ?',title,revision,conversation,revision);
+      if(title&&Array.from(title).length<=96)
+        await this.store.pg.sql`UPDATE management_conversations SET title=${title},title_revision=${revision} WHERE id=${conversation} AND title_revision IS DISTINCT FROM ${revision}`;
     }finally{
-      if(this.titling.get(conversation)===revision)this.titling.delete(conversation);
+      this.releaseTitle(conversation,revision);
     }
   }
   /** Which messages of a conversation its reader sees: those of their current authorization revision. */
   private fence(_row:Row,actor:ActorContext):[string,number[]]{return [' AND m.authorization_revision=?',[actor.authorization_revision]];}
+  // Events of one message are written one after another in the order they happen, also those of synchronous callers
+  // (streamed text, Pi steps) that do not wait; whoever reads them after a turn ends waits for its writes (`written`).
+  private readonly eventWrites=new Map<string,Promise<void>>();
+  /** Runs `write` after the writes of `message` queued so far; a failed one does not hold up the next. */
+  private queue<T>(message:string,write:()=>Promise<T>):Promise<T>{
+    const result=(this.eventWrites.get(message)??Promise.resolve()).then(write),settled=result.then(()=>{},()=>{});
+    this.eventWrites.set(message,settled);
+    void settled.then(()=>{if(this.eventWrites.get(message)===settled)this.eventWrites.delete(message);});
+    return result;
+  }
   event(message:string,type:string,data:unknown):void{
-    this.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',message,type,JSON.stringify(traceClean(data)),now());
+    const text=JSON.stringify(traceClean(data));
+    void this.queue(message,async()=>{
+      await this.store.pg.sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES(${message},${type},${text},now())`;
+    }).catch(error=>{console.error('[management] event not recorded:',error instanceof Error?error.message:error);});
+  }
+  /** Waits until the events of `message` asked for so far are written. */
+  written(message:string):Promise<void>{return this.eventWrites.get(message)??Promise.resolve();}
+  /**
+   * Sets a message's state after its events so far, with `event` committed in the same transaction (setMessageState), so a
+   * reader that sees the turn end also sees why; only from `from` when given.
+   */
+  private end(message:string,state:string,event:[string,unknown]|null,from?:string[]):Promise<boolean>{
+    const recorded=event?{type:event[0],data:JSON.stringify(traceClean(event[1]))}:undefined;
+    return this.queue(message,()=>setMessageState(this.store,message,state,from,recorded));
+  }
+  /** Ends a turn. Like its events, this is bookkeeping that the authorization of whoever started the turn does not gate. */
+  private finish(message:string,state:string,event:[string,unknown]|null,from?:string[]):Promise<boolean>{
+    return this.store.withoutAuthorizationGuard(()=>this.end(message,state,event,from));
   }
   /**
    * A Pi turn's own work in its conversation (#1296): native tool calls as steps marked `native`, beside the platform
@@ -299,7 +379,7 @@ export class ManagementAgent {
    */
   private piSteps(message:string):{record:(progress:ServiceProgress)=>void;close:()=>void}{
     const budget=new ProgressBudget(),calls=new Map<string,string>();let open=true;
-    const running=()=>open&&this.store.get('SELECT state FROM management_messages WHERE id=?',message)?.state==='running';
+    const states=managementTurnStates(this.store),running=()=>open&&states.state(message)==='running';
     // Tool calls the budget held back are counted where they were left out.
     const skipped=()=>{const count=budget.skipped();if(count)this.event(message,'progress',{notice:'skipped',count});};
     return {
@@ -322,41 +402,59 @@ export class ManagementAgent {
     };
   }
   /** The progress messages a turn sent (#435), oldest first. */
-  stageMessages(message:string):string[]{
-    return this.store.all("SELECT data FROM management_events WHERE message_id=? AND type='message' ORDER BY sequence",message).map(e=>String(JSON.parse(e.data).text??''));
+  async stageMessages(message:string):Promise<string[]>{
+    await this.written(message);
+    return (await messageEvents(this.store,message,{type:'message'})).map(e=>String(JSON.parse(String(e.data)).text??''));
   }
-  private context(actor:ActorContext,conversation:string,message:string,request:unknown):Json{
-    const {actor:scoped,row}=this.conversation(actor,conversation);
+  private async context(actor:ActorContext,conversation:string,message:string,request:unknown):Promise<Json>{
+    const {actor:scoped,row}=await this.conversation(actor,conversation);
     // Keep the user's selections as well as answers. Execution events alone lose clarification context.
-    const [fence,revision]=this.fence(row,scoped);
-    const previous=this.store.all(`SELECT id,input,state,source_message,created_at FROM management_messages m WHERE conversation_id=?${fence} AND id<>?
-      ORDER BY rowid DESC LIMIT 20`,conversation,...revision,message).reverse();
-    const history=previous.map(m=>({request:JSON.parse(m.input),source:messageSourceKind(m.source_message),state:m.state,created_at:m.created_at,
-      ...(this.incomingHistory?{incoming_messages:this.incomingHistory(m.id)}:{}),
-      ...(()=>{const sent=this.stageMessages(m.id);return sent.length?{progress_messages:sent.map(text=>text.slice(0,1000))}:{};})(),
-      reply:this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply' ORDER BY sequence DESC LIMIT 1",m.id)?.data,
-      operations:this.store.all('SELECT id,operation,target,state FROM management_commands WHERE source_conversation IN (?,?) AND source_message=?',conversation,'console:conversation:'+conversation,m.source_message)
-        .map(op=>({...op,target:JSON.parse(op.target)})),
-    })).map(m=>{const reply=m.reply?String(JSON.parse(m.reply).text??''):undefined;
+    const [,revision]=this.fence(row,scoped),sql=this.store.pg.sql;
+    const previous=oldRows(await sql`SELECT id,input,state,source_message,created_at FROM management_messages WHERE conversation_id=${conversation}
+      AND authorization_revision=${revision[0]!} AND id<>${message} ORDER BY seq DESC LIMIT 20`).reverse();
+    const ids=previous.map(m=>String(m.id)),sources=[conversation,'console:conversation:'+conversation];
+    // Each earlier round's progress messages and last reply, and the commands it started, in three reads.
+    const events=ids.length?oldRows(await sql`SELECT DISTINCT ON (message_id,type,CASE WHEN type='message' THEN sequence END) message_id,type,data FROM management_events
+      WHERE message_id=ANY(${ids}) AND type IN ('message','reply') ORDER BY message_id,type,CASE WHEN type='message' THEN sequence END,sequence DESC`):[];
+    const operations=ids.length?oldRows(await sql`SELECT id,operation,target,state,source_message FROM management_commands
+      WHERE source_conversation=ANY(${sources}) AND source_message=ANY(${previous.map(m=>String(m.source_message))}) ORDER BY created_at,id`):[];
+    const incomingHistory=this.incomingHistory,incoming:Json[][]=[];
+    if(incomingHistory)for(const m of previous)incoming.push(await incomingHistory(String(m.id)));
+    const history=previous.map((m,index)=>{
+      const own=events.filter(e=>e.message_id===m.id),sent=own.filter(e=>e.type==='message').map(e=>String(JSON.parse(String(e.data)).text??''));
+      return {request:JSON.parse(String(m.input)),source:messageSourceKind(m.source_message),state:m.state,created_at:m.created_at,
+        ...(incomingHistory?{incoming_messages:incoming[index]!}:{}),
+        ...(sent.length?{progress_messages:sent.map(text=>text.slice(0,1000))}:{}),
+        reply:own.find(e=>e.type==='reply')?.data as string|undefined,
+        operations:operations.filter(op=>op.source_message===m.source_message).map(({source_message:_source,...op})=>({...op,target:JSON.parse(String(op.target))})),
+      };
+    }).map(m=>{const reply=m.reply?String(JSON.parse(m.reply).text??''):undefined;
       return {...m,reply:reply?.slice(0,historyReplyChars),...(reply&&reply.length>historyReplyChars?{reply_truncated:true}:{})};});
     // The history has a budget of its own: the oldest rounds give way first, so long answers cannot crowd out this request.
-    const source=this.store.get('SELECT source_message FROM management_messages WHERE id=?',message)?.source_message;
+    const source=(await sql`SELECT source_message FROM management_messages WHERE id=${message}`)[0]?.source_message;
     // Where this message came from (#1360), judged by the message itself: a private chat's conversation can go on in the console.
     const kind=messageSourceKind(source);
-    const messageSource={kind,...(kind==='web_console'?{}:this.sourceNames?.(conversation,String(source)))};
+    const messageSource={kind,...(kind==='web_console'?{}:await this.sourceNames?.(conversation,String(source)))};
     const context={scope:row.scope,request,message_source:messageSource,history,source_message:source};
-    const projected=this.sourceContext?.(conversation,context)??context,projectedHistory=projected.history as Json[];
+    const projected=await this.sourceContext?.(conversation,context)??context,projectedHistory=projected.history as Json[];
     let omitted=0;while(projectedHistory.length>1&&Buffer.byteLength(JSON.stringify(projectedHistory))>historyBytes){projectedHistory.shift();omitted++;}
     return {...projected,...(omitted?{earlier_rounds_omitted:omitted}:{})};
   }
   /** `timer` marks a message sent by one of the user's chat timers (#330): only such a turn may end silently (#489). */
-  send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean}={}):Json{
+  async send(base:ActorContext,conversationId:string,input:Json,options:{timer?:boolean}={}):Promise<Json>{
     validate(obj({source_message:{...str,maxLength:240},content:{...str,maxLength:16000},query:managementTools[0]!.function.parameters,command:managementTools[1]!.function.parameters},['source_message']),input);
     if([input.content,input.query,input.command].filter(v=>v!==undefined).length!==1)fail(400,'one_management_input_required');
-    const {actor}=this.conversation(base,conversationId);
-    const previous=this.store.get('SELECT * FROM management_messages WHERE conversation_id=? AND source_message=?',conversationId,String(input.source_message));
-    const inputHash=parameterHash(input);
-    if(previous){if((previous.input_hash ?? parameterHash(JSON.parse(previous.input)))!==inputHash)fail(409,'message_idempotency_conflict');return {id:previous.id,state:previous.state,replayed:true};}
+    const {actor}=await this.conversation(base,conversationId);
+    const inputHash=parameterHash(input),sql=this.store.pg.sql;
+    // A source message is answered once: the same input replays its message, a different one is refused. The unique
+    // (conversation_id, source_message) decides between two sends of it at once.
+    const replay=async()=>{
+      const [previous]=await sql`SELECT id,state,input,input_hash FROM management_messages WHERE conversation_id=${conversationId} AND source_message=${String(input.source_message)}`;
+      if(!previous)return null;
+      if((previous.input_hash ?? parameterHash(JSON.parse(previous.input)))!==inputHash)fail(409,'message_idempotency_conflict');
+      return {id:previous.id,state:previous.state,replayed:true};
+    };
+    const earlier=await replay();if(earlier)return earlier;
     const redactor = configuredRedactor(this.store);
     input = { ...input };
     for (const name of ['content','query','command']) if (input[name] !== undefined) input[name] = redactor.clean(input[name]);
@@ -364,7 +462,11 @@ export class ManagementAgent {
     // While the control plane pauses for an update (#1463) the message is kept and answered once the new version runs. A
     // timer's message is not: its turn cannot pause and nothing would resume it, so it runs to its end like any timer turn.
     const deferred=safeShutdown.pausing&&!options.timer;
-    this.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash) VALUES(?,?,?,?,?,?,?,?,?)',id,conversationId,String(input.source_message),JSON.stringify(input),deferred?'queued':'pending',actor.authorization_revision,time,time,inputHash);
+    const inserted=await sql`INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at,input_hash)
+      VALUES(${id},${conversationId},${String(input.source_message)},${JSON.stringify(input)},${deferred?'queued':'pending'},${actor.authorization_revision},${time},${time},${inputHash})
+      ON CONFLICT (conversation_id,source_message) DO NOTHING RETURNING id`;
+    if(!inserted.length)return (await replay())!;
+    await messagesChanged(this.store,[id]);
     if(deferred)return {id,state:'queued'};
     this.start(base,actor,id,conversationId,input,!!options.timer);
     return {id,state:'pending'};
@@ -372,10 +474,14 @@ export class ManagementAgent {
   private start(base:ActorContext,actor:ActorContext,id:string,conversationId:string,input:Json,timer:boolean,resumed=false){
     const controller=new AbortController();
     // A process/database shutdown may prevent the terminal event from committing; restart marks that row interrupted.
-    const work=Promise.resolve().then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed)).catch(()=>{}).finally(()=>{
-      this.active.delete(id);
+    // The turn starts once the caller of send has resumed and recorded what the message belongs to (a channel's inbox row,
+    // which the turn's incoming messages look up): send is awaited, so its caller continues only after its own microtasks.
+    const work=new Promise<void>(resolve=>setImmediate(resolve)).then(()=>this.run(base,actor,id,conversationId,input,controller.signal,timer,resumed)).catch(()=>{}).finally(()=>{
+      this.active.delete(id);managementTurnStates(this.store).forget(id);
       // A web message kept by a safe shutdown that waited for this one continues now (#1463).
-      if(!safeShutdown.pausing&&this.store.get("SELECT 1 FROM management_messages WHERE conversation_id=? AND state IN ('paused','queued')",conversationId))queueMicrotask(()=>this.resumeWeb());
+      if(safeShutdown.pausing)return;
+      void this.store.pg.sql`SELECT 1 FROM management_messages WHERE conversation_id=${conversationId} AND state IN ('paused','queued') LIMIT 1`
+        .then(rows=>{if(rows.length)queueMicrotask(()=>void this.resumeWeb().catch(()=>{}));},()=>{});
     });
     this.active.set(id,{controller,work});
   }
@@ -384,58 +490,74 @@ export class ManagementAgent {
    * message, one that arrived during the pause starts as usual. Its caller supplies the actor the message was sent with
    * (a private chat's restricted actor, a timer's), so a continued turn has no other authority than the original.
    */
-  resume(base:ActorContext,conversationId:string,messageId:string,options:{timer?:boolean}={}):boolean{
+  async resume(base:ActorContext,conversationId:string,messageId:string,options:{timer?:boolean}={}):Promise<boolean>{
     if(safeShutdown.pausing)return false;
-    const {actor}=this.conversation(base,conversationId);
-    // One turn of a conversation at a time, oldest first: the next waits until this one ends (its caller asks again).
-    if(this.store.get("SELECT 1 FROM management_messages WHERE conversation_id=? AND state IN ('pending','running')",conversationId))return false;
-    const oldest=this.store.get("SELECT id FROM management_messages WHERE conversation_id=? AND state IN ('paused','queued') ORDER BY created_at,rowid LIMIT 1",conversationId);
-    if(oldest?.id!==messageId)return false;
-    const row=this.store.get("SELECT * FROM management_messages WHERE id=? AND conversation_id=? AND state IN ('paused','queued')",messageId,conversationId);
-    if(!row||!this.store.run("UPDATE management_messages SET state='pending',updated_at=? WHERE id=? AND state=?",now(),messageId,row.state).changes)return false;
-    this.start(base,actor,messageId,conversationId,JSON.parse(row.input),!!options.timer,row.state==='paused');
+    const {actor}=await this.conversation(base,conversationId);
+    // One turn of a conversation at a time, oldest first: the next waits until this one ends (its caller asks again). The
+    // claim is one conditional update, so two resumes of the message start it once.
+    const [claimed]=await this.store.pg.sql`WITH previous AS (SELECT state FROM management_messages WHERE id=${messageId} AND conversation_id=${conversationId})
+      UPDATE management_messages m SET state='pending',updated_at=now() FROM previous
+      WHERE m.id=${messageId} AND m.state IN ('paused','queued')
+        AND NOT EXISTS (SELECT 1 FROM management_messages a WHERE a.conversation_id=${conversationId} AND a.state IN ('pending','running'))
+        AND m.id=(SELECT o.id FROM management_messages o WHERE o.conversation_id=${conversationId} AND o.state IN ('paused','queued') ORDER BY o.created_at,o.seq LIMIT 1)
+      RETURNING m.input,previous.state AS was`;
+    if(!claimed)return false;
+    await messagesChanged(this.store,[messageId]);
+    this.start(base,actor,messageId,conversationId,JSON.parse(claimed.input),!!options.timer,claimed.was==='paused');
     return true;
   }
   /** Web console messages kept by a safe shutdown continue under their author's web actor once nothing is paused. */
-  resumeWeb():void{
-    if(safeShutdown.pausing)return;
-    for(const row of this.store.all("SELECT m.id,m.conversation_id,m.source_message,c.principal_id,c.tenant_id FROM management_messages m JOIN management_conversations c ON c.id=m.conversation_id WHERE m.state IN ('paused','queued') ORDER BY m.created_at")){
+  async resumeWeb():Promise<void>{
+    if(safeShutdown.pausing||this.store.isClosed)return;
+    for(const row of await this.store.pg.sql`SELECT m.id,m.conversation_id,m.source_message,c.principal_id,c.tenant_id FROM management_messages m
+      JOIN management_conversations c ON c.id=m.conversation_id WHERE m.state IN ('paused','queued') ORDER BY m.created_at,m.seq`){
       if(messageSourceKind(row.source_message)!=='web_console')continue;
-      try{this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
-      catch(error){this.store.run("UPDATE management_messages SET state='interrupted',updated_at=? WHERE id=? AND state IN ('paused','queued')",now(),row.id);this.event(String(row.id),'error',{error:(error as any)?.code??'management_resume_failed'});}
+      try{await this.resume(resolvePrincipalActor(this.store,String(row.principal_id),String(row.tenant_id),undefined,'web'),String(row.conversation_id),String(row.id));}
+      catch(error){await this.finish(String(row.id),'interrupted',['error',{error:(error as any)?.code??'management_resume_failed'}],['paused','queued']);}
     }
   }
-  stop(actor:ActorContext,conversation:string,message:string):Json{
-    this.conversation(actor,conversation);
-    const m=this.store.get('SELECT * FROM management_messages WHERE id=? AND conversation_id=?',message,conversation);if(!m)fail(404,'message_not_found');
-    if(['pending','running'].includes(m!.state)){
-      this.store.run("UPDATE management_messages SET state='stopped',updated_at=? WHERE id=?",now(),message);
-      this.active.get(message)?.controller.abort();sshAccess.reconcile();secretAccess.reconcile();this.event(message,'stopped',{notice:'已停止后续调用；已提交的命令保留回执，不撤销或重复执行。'});
-    }return {id:message,state:this.store.get('SELECT state FROM management_messages WHERE id=?',message)!.state};
+  async stop(actor:ActorContext,conversation:string,message:string):Promise<Json>{
+    await this.conversation(actor,conversation);
+    const sql=this.store.pg.sql;
+    if(!(await sql`SELECT 1 FROM management_messages WHERE id=${message} AND conversation_id=${conversation}`).length)fail(404,'message_not_found');
+    if(await this.end(message,'stopped',['stopped',{notice:'已停止后续调用；已提交的命令保留回执，不撤销或重复执行。'}],['pending','running'])){
+      this.active.get(message)?.controller.abort();sshAccess.reconcile();secretAccess.reconcile();
+    }return {id:message,state:(await sql`SELECT state FROM management_messages WHERE id=${message}`)[0]!.state};
   }
   private async run(base:ActorContext,actor:ActorContext,id:string,conversation:string,input:Json,signal:AbortSignal,timer=false,resumed=false):Promise<void>{
-    const incoming=this.incomingMessages?.(actor,conversation,input,id);
+    // The synchronous checks below read the message's state from memory, as this process writes it (start() forgets it).
+    const states=managementTurnStates(this.store);await states.watch(id);
+    const incoming=await this.incomingMessages?.(actor,conversation,input,id);
+    // The source's version as last read: the steering session compares it synchronously, and every guard reads it again.
+    let sourceVersion:number|undefined;
     const guard=async()=>{
       assertCurrent(base);assertCurrent(actor);
-      if(signal.aborted||this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state==='stopped')fail(409,'management_stopped');
-      this.conversation(base,conversation);
-      this.sourceGuard?.(base,conversation,input);
+      if(signal.aborted||(await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${id}`)[0]?.state==='stopped')fail(409,'management_stopped');
+      await this.conversation(base,conversation);
+      await this.sourceGuard?.(base,conversation,input);
       incoming?.check();
+      if(this.sourceVersion)sourceVersion=await this.sourceVersion(conversation);
     };
     // The person's own computer (#457), shared by their Feishu private chat and console conversations of the same scope. Its
     // HOME follows the repositories they may access (started projects and unstarted installed repositories they administer).
-    const row=this.store.get('SELECT tenant_id,scope FROM management_conversations WHERE id=?',conversation);
+    const [conversationRow]=await this.store.pg.sql`SELECT * FROM management_conversations WHERE id=${conversation}`;
+    const row:Row|undefined=conversationRow?oldRow(conversationRow):undefined;
     const tenant=String(row?.tenant_id??''),fence=personFence(this.store,actor.principal_id,tenant);
+    const conversationNow=()=>this.conversationNow(base,row??fail(404,'conversation_not_found'));
     // A super administrator decides start requests (#933) here as on 待处理: in their private chat they answer its notice. While
     // some are pending, each turn carries them and the tool to decide them.
     const requests=this.onboarding.apply.requests;
-    const pending=():Json[]=>requests.decides(actor)?requests.list(actor,'pending').requests as Json[]:[];
+    const pending=async():Promise<Json[]>=>requests.decides(actor)?(await requests.list(actor,'pending')).requests as Json[]:[];
     // Read before the turn starts; a changed authorization is left to the turn's first guard.
-    const deciding=(()=>{try{return pending().length>0;}catch{return false;}})();
-    const pendingRequests=():Json=>{const rows=deciding?pending():[];return rows.length?{pending_start_requests:rows}:{};};
-    const accessibleRepositories=()=>[...new Set([...this.service.projects(actor),...this.service.pendingRepositories(actor).map(r=>r.id)])];
-    const hasProjectCapability=(capability:string)=>this.service.projects(actor).some(project=>{try{this.service.scope(actor,project,capability);return true;}catch(error){if(error instanceof HttpError&&[403,404].includes(error.status))return false;throw error;}});
-    const canUseComputer=()=>deciding||this.service.user(actor).role==='super_admin'||this.service.pendingRepositories(actor).length>0
+    const deciding=await (async()=>{try{return (await pending()).length>0;}catch{return false;}})();
+    const pendingRequests=async():Promise<Json>=>{const rows=deciding?await pending():[];return rows.length?{pending_start_requests:rows}:{};};
+    // The unstarted repositories the person administers, for the synchronous callbacks below (the computer's HOME facts and
+    // eligibility, the repository readers): read now, and again by each check of the computer, right before it reads its
+    // facts and eligibility. As for `deciding`, a changed authorization is left to the turn's first guard.
+    let unstarted=await this.service.pendingRepositories(actor).catch(():UnstartedRepository[]=>[]);
+    const accessibleRepositories=()=>[...new Set([...this.service.projects(actor),...unstarted.map(r=>r.id)])];
+    const hasProjectCapability=(capability:string)=>this.service.projects(actor).some(project=>{try{this.service.authorizedProject(actor,project,capability);return true;}catch(error){if(error instanceof HttpError&&[403,404].includes(error.status))return false;throw error;}});
+    const canUseComputer=()=>deciding||this.service.user(actor).role==='super_admin'||unstarted.length>0
       ||hasProjectCapability('tasks.write');
     const computerOffered=!!this.service.assistants?.available()&&canUseComputer();
     const unconfinedSuperAdmin=():boolean=>{
@@ -446,9 +568,9 @@ export class ManagementAgent {
     const managementSshLive=():boolean=>{
       try{
         assertCurrent(base);assertCurrent(actor);
-        if(signal.aborted||this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state!=='running')return false;
-        this.conversation(base,conversation);
-        this.sourceGuard?.(base,conversation,input);
+        if(signal.aborted||states.state(id)!=='running')return false;
+        // The transport's source reads the database: the turn's guard checks it before each step, not this synchronous check.
+        conversationNow();
         incoming?.check();
         return true;
       }catch{return false;}
@@ -456,7 +578,7 @@ export class ManagementAgent {
     const managementSshTargets=()=>{
       if(!computerOffered||!managementSshLive())return [];
       const projects=this.service.projects(actor).filter(project=>{
-        try{this.service.scope(actor,project,'config.write');return true;}
+        try{this.service.authorizedProject(actor,project,'config.write');return true;}
         catch(error){if(error instanceof HttpError&&[403,404].includes(error.status))return false;throw error;}
       });
       const includeAllGlobal=unconfinedSuperAdmin();
@@ -482,7 +604,7 @@ export class ManagementAgent {
       const result:AssistantSecretProject[]=[];
       for(const projectId of this.service.projects(actor)){
         try{
-          const repo=this.service.scope(actor,projectId,'config.write');
+          const repo=this.service.authorizedProject(actor,projectId,'config.write');
           result.push({id:String(repo.id),full_name:String(repo.full_name)});
         }catch(error){
           if(error instanceof HttpError&&[403,404].includes(error.status))continue;
@@ -506,34 +628,35 @@ export class ManagementAgent {
       if(!commandSecretsGrant)commandSecretsGrant=secretAccess.issueAssistant({store:this.store,...managementSecretsProvider});
       return commandSecretsGrant?.payload??null;
     };
-    const computer=this.service.assistants?.turn({owner:{kind:'person',subject:actor.principal_id,tenant},turn:id,session:`management:${conversation}`,check:guard,
+    const computer=this.service.assistants?.turn({owner:{kind:'person',subject:actor.principal_id,tenant},turn:id,session:`management:${conversation}`,
+      check:async()=>{await guard();unstarted=await this.service.pendingRepositories(actor);},
       fence:()=>personFence(this.store,actor.principal_id,tenant),facts:()=>({repositories:accessibleRepositories()}),commands:()=>true,
       ssh:commandSshPayload,
       secrets:commandSecretsPayload,
       eligible:()=>{if(!canUseComputer())fail(403,'capability_forbidden');},
       ...(timer?{}:{notify:text=>progress({text})})});
     const resolveAuthorizedRepository=(selected:unknown):Row=>{
-      const project=this.store.all('SELECT * FROM repositories').find(r=>r.id===selected||sameRepositoryName(r.full_name,selected));
-      if(project){this.service.scope(actor,project.id);return project;}
-      const pendingRepo=this.service.pendingRepository(actor,selected);
+      const project=this.store.directory.projects().find(r=>r.id===selected||sameRepositoryName(r.full_name,selected));
+      if(project){this.service.authorizedProject(actor,project.id);return {...project};}
+      const pendingRepo=selectRepository(unstarted,selected);
       if(pendingRepo)return pendingRepo;
       return fail(404,'repository_not_found');
     };
     const repositories=new ServiceRepositories(this.store,new Redactor(),guard,resolveAuthorizedRepository,()=>githubReadScopes(JSON.parse(serviceRole(this.store,managementAssistant)!.permissions)),this.service.githubUrl);
     let modelImageInput=true;
-    const media=this.mediaTurn?.(actor,conversation,input,computer,()=>{assertCurrent(actor);this.conversation(base,conversation);},()=>modelImageInput);
-    const schedules=this.conversationSchedules?.(actor,conversation),groupTimers=this.groupSchedules?.(actor);
+    const media=await this.mediaTurn?.(actor,conversation,input,computer,()=>{assertCurrent(actor);conversationNow();},()=>modelImageInput);
+    const schedules=await this.conversationSchedules?.(actor,conversation),groupTimers=await this.groupSchedules?.(actor);
     const redactor=new Redactor();
     const permissions=()=>JSON.parse(serviceRole(this.store,managementAssistant)?.permissions??'{}') as RolePermissions;
     // github_write (#381): the assistant's role permission, and the current user's authority to write tasks in a started project.
     const write=async(args:any)=>{
-      const {repository:selected,...rest}=args,project=this.store.all('SELECT id,full_name FROM repositories').find(r=>r.id===selected||sameRepositoryName(r.full_name,selected));
+      const {repository:selected,...rest}=args,project=this.store.directory.projects().find(r=>r.id===selected||sameRepositoryName(r.full_name,selected));
       if(!project){
-        const pendingRepo=this.service.pendingRepository(actor,selected);
+        const pendingRepo=await this.service.pendingRepository(actor,selected);
         if(pendingRepo)return {repository:pendingRepo.full_name,result:{error:'project_not_started',detail:'This repository is installed but not started yet. Start the repository first with start_repository after the administrator confirms.'}};
         fail(404,'repository_not_found');
       }
-      const repository=this.service.scope(actor,project!.id,'tasks.write');
+      const repository=await this.service.scope(actor,project!.id,'tasks.write');
       return {repository:project!.full_name,result:await githubWrite({store:this.store,repository,redactor,guard,apiUrl:this.service.githubUrl,scope:`management:${conversation}:${input.source_message}`,
         actor:{kind:'management',service_role_id:managementAssistant,conversation_id:conversation,source_message:String(input.source_message),principal_id:actor.principal_id},
         tier:()=>githubWriteTier(permissions(),'assistant'),speaker:()=>actor.principal_id,
@@ -549,9 +672,9 @@ export class ManagementAgent {
           canReadComputer:()=>computerOffered&&permitsTool(permissions(),'read_file'),
         },sources)},rest)};
     };
-    const replyTarget=timer?undefined:this.replyTarget?.(actor,conversation,input);
-    const cardTurn=this.feishuCard?.(actor,conversation,input,value=>publicText(redactor.text(value),configuredRedactor(this.store)),replyTarget);
-    const roleRowForSkills=serviceRole(this.store,managementAssistant);
+    const replyTarget=timer?undefined:await this.replyTarget?.(actor,conversation,input);
+    const cardTurn=await this.feishuCard?.(actor,conversation,input,value=>publicText(redactor.text(value),configuredRedactor(this.store)),replyTarget);
+    const roleRowForSkills=await readServiceRole(this.store,managementAssistant);
     const resolvedSkills=resolveServiceRoleSkills(
       this.store,
       parseStoredServiceSkillIds(roleRowForSkills?.skill_ids,roleRowForSkills?.skill_bundle_ids),
@@ -603,10 +726,11 @@ export class ManagementAgent {
       await guard();
       // Each message merged into this turn (#458) allows one more progress message.
       const limit=stageMessageLimit+(incoming?.injected()??0);
-      return stageMessage(args,this.stageMessages(id).length,(text,sequence,target)=>this.store.transaction(()=>{
-        this.stageMessage?.(actor,conversation,input,id,text,sequence,target);
+      // The transport's outbox row commits first; the event that records it follows.
+      return stageMessage(args,(await this.stageMessages(id)).length,async(text,sequence,target)=>{
+        await this.stageMessage?.(actor,conversation,input,id,text,sequence,target);
         this.event(id,'message',{text,sequence,remaining:limit-sequence,...(target?{reply_target:formatReplyTargetObservation(target)}:{})});
-      }),value=>redactor.text(value),limit,replyTarget?(input=>replyTarget.resolve(input)):undefined);
+      },value=>redactor.text(value),limit,replyTarget?(input=>replyTarget.resolve(input)):undefined);
     };
     const executeRaw=async(name:string,args:any,callId:string,ownTaskId?:string):Promise<any>=>{
       if(name===sendMessageName&&!timer&&!ownTaskId)return progress(args);
@@ -618,7 +742,7 @@ export class ManagementAgent {
         if(name===SUBMIT_FEEDBACK_TOOL_NAME){
           const scopedRepoId=typeof row?.scope==='string'&&row.scope.startsWith('project:')?row.scope.slice(8):null;
           const skillBundleFiles=resolvedSkills.files.map(f=>({path:f.path,bytes:f.bytes??Buffer.byteLength(f.content)}));
-          result=executeSubmitFeedback({
+          result=await executeSubmitFeedback({
             store:this.store,
             idempotencyScope:'management_assistant:'+id,
             extraSecrets:redactor.values,
@@ -676,11 +800,11 @@ export class ManagementAgent {
         else if(name===webSearchName){if(!webSearch)fail(403,'tool_not_allowed');result=await webSearch!.execute(args);}
         else if(name===webReadName){if(!webRead)fail(403,'tool_not_allowed');result=await webRead!.execute(args);}
         else if(name===readSkillName){if(!hasSkills)fail(403,'tool_not_allowed');result=readSkill(args,resolvedSkills);if(typeof result?.path==='string')skillsRead.add(result.path);}
-        else if(name===feishuCardToolName){if(!cardTurn||ownTaskId)return fail(403,'tool_not_allowed');result=cardTurn.execute(args);}
-        else if(name===replyTargetToolName){if(!replyTarget||ownTaskId)return fail(403,'tool_not_allowed');result=replyTarget.execute(args);}
+        else if(name===feishuCardToolName){if(!cardTurn||ownTaskId)return fail(403,'tool_not_allowed');result=await cardTurn.execute(args);}
+        else if(name===replyTargetToolName){if(!replyTarget||ownTaskId)return fail(403,'tool_not_allowed');result=await replyTarget.execute(args);}
         else if(name===startRepositoryName){if(!permitsManagement(permissions(),'project.update',true))fail(403,'tool_not_allowed');validate(startRepositoryTool.function.parameters,args);result=await this.onboarding.tool(actor,args);}
-        else if(name===conversationScheduleName){if(!schedules)fail(403,'tool_not_allowed');result=schedules!(args);}
-        else if(name===groupScheduleName){if(!groupTimers)fail(403,'tool_not_allowed');validate(groupScheduleTool.function.parameters,args);result=groupTimers!(args);}
+        else if(name===conversationScheduleName){if(!schedules)fail(403,'tool_not_allowed');result=await schedules!(args);}
+        else if(name===groupScheduleName){if(!groupTimers)fail(403,'tool_not_allowed');validate(groupScheduleTool.function.parameters,args);result=await groupTimers!(args);}
         else if(name===startRequestsName){if(!deciding)fail(403,'tool_not_allowed');validate(startRequestsTool.function.parameters,args);result=await requests.tool(actor,args);}
         else if(projectToolsAssistantNames.includes(name)){
           const projectTools=this.service.projectTools;
@@ -706,7 +830,7 @@ export class ManagementAgent {
           const command={...args,idempotency_key:digest(conversation+':'+input.source_message+':'+callId),source_conversation:sourceConversation,source_message:String(input.source_message)};
           result=await this.service.submit(actor,command);
         }else fail(403,'tool_not_allowed');
-        await guard();result=boundedResult(redactor.clean(result),batchBytes,value=>resultFiles.preserve(value,name));
+        await guard();result=await boundedResult(redactor.clean(result),batchBytes,value=>resultFiles.preserve(value,name));
         const errCode=result&&typeof result==='object'&&'error' in result&&typeof result.error==='string'?result.error:null;
         recentTools.record(name,errCode?'error':'ok',errCode);
         this.event(id,'tool_result',{name,call_id:eventCallId,result});return result;
@@ -721,24 +845,24 @@ export class ManagementAgent {
     const execute=(name:string,args:any,callId:string,ownTaskId?:string)=>resultFiles.execute(name,args,()=>executeRaw(name,args,callId,ownTaskId),false);
     let titleModel:AgentModel|undefined;
     try{
-      await guard();this.store.run("UPDATE management_messages SET state='running',updated_at=? WHERE id=?",now(),id);this.event(id,'running',{});
+      await guard();await setMessageState(this.store,id,'running');this.event(id,'running',{});
       if(input.query)await execute('management_query',input.query,'direct-query');
       else if(input.command)await execute('management_command',input.command,'direct-command');
       else{
-        const role=serviceRole(this.store,managementAssistant);
+        const role=await readServiceRole(this.store,managementAssistant);
         activeRoleRow=role;
         const administrator=role?.prompt?'\n\nAdditional instructions from the platform administrator (they never widen your tools or permissions):\n'+role.prompt:'';
         // Users with started projects, unstarted installed repositories they administer, or super-admin access can talk to the assistant.
-        if(!this.service.projects(actor).length&&!this.service.pendingRepositories(actor).length&&!deciding&&this.service.user(actor).role!=='super_admin'){
-          this.event(id,'reply',{text:noProjectsReply(this.store,actor.principal_id),authority:'current authorization'});
-          await guard();this.store.run("UPDATE management_messages SET state='completed',updated_at=? WHERE id=?",now(),id);this.event(id,'done',{state:'completed'});return;
+        if(!this.service.projects(actor).length&&!(await this.service.pendingRepositories(actor)).length&&!deciding&&this.service.user(actor).role!=='super_admin'){
+          this.event(id,'reply',{text:await noProjectsReply(this.store,actor.principal_id),authority:'current authorization'});
+          await guard();await this.finish(id,'completed',['done',{state:'completed'}]);return;
         }
         // The turn runs on the person's computer: start taking it now, while the request is put together (#1254).
         computer?.warm();
         // The management assistant is a service role: its own shared model, budget and usage ledger, never a project's.
         // Its explicit full role policy still intersects the operator's current resource grants.
         // Without an enabled role this stops the turn, so `role` is set from here on.
-        const model=serviceRoleModel(this.store,managementAssistant);
+        const model=await serviceRoleModel(this.store,managementAssistant);
         activeModel=model;
         modelImageInput=model.capabilities?.image_input!==false;
         const sshTargets=computerOffered?managementSshTargets().map(toAssistantSshTarget):[];
@@ -790,9 +914,9 @@ export class ManagementAgent {
           +administrator;
         effectiveSystem=system;
         // The source version this context reflects; an edit after it starts a Pi turn again.
-        const contextVersion=this.sourceVersion?.(conversation);
+        const contextVersion=await this.sourceVersion?.(conversation);sourceVersion=contextVersion;
         const secretProjectsContext=(list:readonly AssistantSecretProject[])=>list.map(p=>({id:p.id,full_name:p.full_name,console_path:projectSecretsConsolePath(p.id)}));
-        const context={...this.context(base,conversation,id,input.content),...pendingRequests(),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:resultFiles.recent()};
+        const context={...await this.context(base,conversation,id,input.content),...await pendingRequests(),...(sshTargets.length?{ssh_targets:sshTargets}:{}),...(secretProjects.length?{secret_projects:secretProjectsContext(secretProjects)}:{}),recent_tool_results:await resultFiles.recent()};
         const turnSpec:import('../agent/runtime.js').AgentSpec<unknown>={resultSession:resultFiles,store:this.store,task:{id,repository_id:null,service_role_id:managementAssistant,kind:'management.agent',conversation_id:conversation,source_message:input.source_message},redactor,guard,
           model,executionSignal:signal,
           ...(computerOffered?{assistantSsh:managementSshProvider,assistantSecrets:managementSecretsProvider}:{}),
@@ -813,23 +937,24 @@ export class ManagementAgent {
               system,tools:()=>tools.filter(t=>t.function.name!==feishuCardToolName&&t.function.name!==replyTargetToolName),execute,check:guard,redact:value=>redactor.text(value),
               run:async input=>serviceHarnessTurn({...turnSpec,system:input.system,prompt:input.prompt,tools:input.tools,guard:input.check,
                 ...(computerOffered?{
-                  assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,live:()=>managementSshProvider.live()&&!this.store.get('SELECT control FROM service_role_own_tasks WHERE id=?',input.scope)?.control},
-                  assistantSecrets:{...managementSecretsProvider,subject:managementSecretsProvider.subject+':own:'+input.scope,live:()=>managementSecretsProvider.live()&&!this.store.get('SELECT control FROM service_role_own_tasks WHERE id=?',input.scope)?.control},
+                  assistantSsh:{...managementSshProvider,subject:managementSshProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSshProvider.live()&&!ownTaskStopped(this.store,input.scope)},
+                  assistantSecrets:{...managementSecretsProvider,subject:managementSecretsProvider.subject+':own:'+input.scope,verify:input.check,live:()=>managementSecretsProvider.live()&&!ownTaskStopped(this.store,input.scope)},
                 }:{}),
                 execute:async(name,args)=>execute(name,args,'harness:'+randomId(),input.scope)} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence+':'+input.scope,media)};
             // The request context, rebuilt after its source changed (an edited message).
-            const currentContext=()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=managementSecretsProjects();return JSON.stringify({...this.context(base,conversation,id,input.content),...pendingRequests(),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:resultFiles.recent()});};
+            const currentContext=async()=>{replyTarget?.reset();cardTurn?.reset();const liveSsh=computerOffered?managementSshTargets().map(toAssistantSshTarget):[];const liveSecrets=managementSecretsProjects();return JSON.stringify({...await this.context(base,conversation,id,input.content),...await pendingRequests(),...(liveSsh.length?{ssh_targets:liveSsh}:{}),...(liveSecrets.length?{secret_projects:secretProjectsContext(liveSecrets)}:{}),recent_tool_results:await resultFiles.recent()});};
             // On a steering driver (Pi) the turn streams its text, merges messages that arrive meanwhile, starts again after an
             // edit and may end through stay_silent for a timer (#1253); the other harnesses ignore this.
             // Not the progress messages above (#435): what the Pi session itself does, as steps of this turn (#1296).
             const piSteps=this.piSteps(id);
             const control:ServiceTurnControl={text:async delta=>{await guard();this.event(id,'text',{delta:redactor.text(delta),provisional:true});},
-              incoming,merged:batch=>{mustReply||=batch.direct;},source:{version:()=>this.sourceVersion?.(conversation),prompt:currentContext,seen:contextVersion},...(timer?{silence:quiet}:{}),
+              incoming,merged:batch=>{mustReply||=batch.direct;},source:{version:()=>sourceVersion,prompt:currentContext,seen:contextVersion},...(timer?{silence:quiet}:{}),
               progress:piSteps.record,resume:resumed,pausable:!timer};
             let message:string;
             try{message=await serviceHarnessTurn({...turnSpec,execute:async(name,args)=>execute(name,args,'harness:'+randomId())} as import('../agent/runtime.js').AgentSpec<string>,services,role!,computer,conversation+':'+fence,media,control);}
             finally{piSteps.close();}
-            await guard();incoming?.finish();
+            // Inputs the answer did not take in are queued again before the turn completes, so they keep their place in the chat.
+            await guard();await incoming?.finish();
             if(silence!==undefined){this.event(id,'reply',{text:'',silent:true,...silence?{reason:redactor.text(silence)}:{},authority:'advisory; see tool receipts'});return;}
             if(steersServiceTurns(String(role!.harness))&&mustReply&&!message.trim()&&!media?.attachments.length&&!cardTurn?.staged)fail(502,'management_model_invalid');
             const finalText=redactor.text(message).trim()?redactor.text(message):(cardTurn?.staged?.fallback_text??redactor.text(message));this.event(id,'reply',{text:finalText,authority:'advisory; see tool receipts'});
@@ -844,28 +969,32 @@ export class ManagementAgent {
       await guard();if(media?.attachments.length&&silence===undefined)this.event(id,'attachments',{resource_ids:media.attachments,fence:media.fence});
       if(cardTurn?.staged&&silence===undefined)this.event(id,'feishu_card',{card:cardTurn.staged});
       if(replyTarget?.current&&silence===undefined)this.event(id,'reply_target',{target:replyTarget.current});
-      this.store.run("UPDATE management_messages SET state='completed',updated_at=? WHERE id=?",now(),id);this.event(id,'done',{state:'completed'});
-      // Naming is optional and cannot delay the turn or affect its result.
-      if(titleModel)void this.nameConversation(base,conversation,id,titleModel).catch(()=>{});
+      // Naming is optional and cannot delay the turn or affect its result; its title is pending before the turn is seen to
+      // complete. A conversation of a Feishu chat session is never named.
+      const title=titleModel&&row&&!(await channelGet(this.store, 'SELECT 1 FROM channel_sessions WHERE conversation_id=?',conversation))?await this.claimTitle(base,conversation,row):undefined;
+      try{await this.finish(id,'completed',['done',{state:'completed'}]);}
+      catch(error){if(title)this.releaseTitle(conversation,title.revision);throw error;}
+      if(titleModel&&title)void this.nameConversation(base,conversation,id,titleModel,title).catch(()=>{});
     }catch(error){
-      const stopped=this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state==='stopped';
+      await this.written(id);
+      const stopped=(await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${id}`)[0]?.state==='stopped';
       // Safe shutdown (#1463): the turn stopped at a safe point with its session saved; it continues after the update.
-      if(!stopped&&isPaused(error)){this.store.run("UPDATE management_messages SET state='paused',updated_at=? WHERE id=?",now(),id);this.event(id,'paused',{});safeShutdown.noted({kind:'management_turn',id});}
+      if(!stopped&&isPaused(error)){await this.finish(id,'paused',['paused',{}]);safeShutdown.noted({kind:'management_turn',id});}
       else if(!stopped){
         const code=error instanceof HttpError||error instanceof TaskError?error.code:'management_agent_failed';
         // Service role configuration gaps are actionable by an administrator: say where to fix them.
         const notice=code.startsWith('service_role_')?(error instanceof TaskError&&error.detail)||managementFailure(code):undefined;
         // Without a notice, the reason (for example no model output for 90 seconds through every retry) explains the failure.
         const detail=!notice&&error instanceof TaskError&&error.detail?redactor.text(error.detail):undefined;
-        this.store.run("UPDATE management_messages SET state='failed',updated_at=? WHERE id=?",now(),id);this.event(id,'error',{error:code,...(notice?{notice}:{}),...(detail?{detail}:{})});
+        await this.finish(id,'failed',['error',{error:code,...(notice?{notice}:{}),...(detail?{detail}:{})}]);
       }
     }finally{
       closeCommandSsh();
       closeCommandSecrets();
-      const ended=this.store.get('SELECT state FROM management_messages WHERE id=?',id)?.state;
+      const ended=(await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${id}`.catch(()=>[]))[0]?.state;
       // A paused turn keeps the messages it took in: its session holds them and answers them when it continues.
-      if(ended==='completed')incoming?.finish();
-      else if(ended!=='paused')incoming?.release();
+      if(ended==='completed')await incoming?.finish().catch(error=>console.error('[management] turn inputs finish failed:',error));
+      else if(ended!=='paused')await incoming?.release().catch(error=>console.error('[management] turn inputs release failed:',error));
       // The computer stays for the person's next turn unless their authorization changed: then it goes at once.
       await Promise.allSettled([computer?.close(personFence(this.store,actor.principal_id,tenant)!==fence),repositories.close()]);
     }

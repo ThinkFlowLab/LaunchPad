@@ -1,4 +1,6 @@
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { changedModels } from './repo.js';
 import { fail, fields, type Json } from '../core/security.js';
 
 export type ModelInterfaceType = 'openai-chat-completions' | 'openai-responses' | 'anthropic-messages';
@@ -109,37 +111,114 @@ export function inferCatalogEntryProtocol(entry: CatalogEntry | null | undefined
   };
 }
 
-export function modelCatalogStorage(store: Pick<Store,'db'>) {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS model_catalog_snapshot(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL DEFAULT 0,
-      fetched_at TEXT,last_attempt_at TEXT,last_error TEXT,rejected INTEGER NOT NULL DEFAULT 0,skipped INTEGER NOT NULL DEFAULT 0,data TEXT);
-    INSERT OR IGNORE INTO model_catalog_snapshot(id) VALUES(1);
-    CREATE TABLE IF NOT EXISTS model_catalog_overrides(model_id TEXT PRIMARY KEY REFERENCES models(id) ON DELETE CASCADE,
-      mode TEXT NOT NULL DEFAULT 'auto',catalog_ref TEXT,capabilities TEXT NOT NULL DEFAULT '{}',pricing TEXT,
-      interface_type TEXT,auth_header TEXT);`);
-  const existing = new Set((store.db.prepare('PRAGMA table_info(model_catalog_overrides)').all() as { name: string }[]).map(r => r.name));
-  for (const name of ['interface_type', 'auth_header']) if (!existing.has(name)) store.db.exec(`ALTER TABLE model_catalog_overrides ADD COLUMN ${name} TEXT`);
-}
 const catalogs = new WeakMap<Store,ModelCatalog>();
 export function modelCatalog(store:Store) { let catalog=catalogs.get(store);if(!catalog){catalog=new ModelCatalog(store);catalogs.set(store,catalog);}return catalog; }
+/** The tables the catalog view holds; a write of one notifies `model_catalog` (db/migrations/control/0028, 0035). */
+const viewTables = ['models', 'model_projects', 'model_pricing', 'model_catalog_overrides', 'model_catalog_snapshot'];
+const logReloadFailure = (error: unknown) => console.error('[models] catalog view reload failed:', error);
+/**
+ * The models.dev catalog and the configured models: each model's row (its key still sealed), the projects a restricted
+ * shared model is granted to (`model_projects`), its catalog choice and manual settings (`model_catalog_overrides`) and
+ * its manual price (`model_pricing`). Every model request reads them (the gateway resolves, prices and describes each
+ * model), so do the synchronous checks of roles, service roles and the redactor, and they are small, so each process
+ * keeps them in memory: loaded at start (`follow`), again once a write of this process commits (its writers announce it
+ * through `changedModels`), and when another process's write notifies `model_catalog`, or its listening connection comes
+ * back. The catalog entries are read again only when the snapshot's revision moved.
+ */
 export class ModelCatalog {
   private revision = -1;
   private entries: CatalogEntry[] = [];
+  private state: Omit<CatalogStatus,'source'|'entries'> = {revision:0,fetched_at:null,last_attempt_at:null,last_error:null,rejected:0,skipped:0};
+  private overrides = new Map<string,Row>();
+  private prices = new Map<string,Row>();
+  private rows = new Map<string,Row>();
+  private grants = new Map<string,Set<string>>();
+  private loaded = false;
+  private reading?: Promise<void>;
+  private queued?: Promise<void>;
+  private unlisten?: () => Promise<void>;
   private pending?: Promise<any>;
   private controller?: AbortController;
   private timer?: ReturnType<typeof setInterval>;
   constructor(readonly store:Store,readonly fetcher:typeof fetch=fetch) {}
-  status():CatalogStatus {const row=this.store.get('SELECT revision,fetched_at,last_attempt_at,last_error,rejected,skipped FROM model_catalog_snapshot WHERE id=1')!;
-    return {revision:row.revision,fetched_at:row.fetched_at,last_attempt_at:row.last_attempt_at,last_error:row.last_error,rejected:row.rejected,skipped:row.skipped,source:'https://models.dev/api.json',entries:this.snapshot().length};}
-  snapshot(): CatalogEntry[] {
-    const row=this.store.get('SELECT revision FROM model_catalog_snapshot WHERE id=1')!;
-    if(row.revision!==this.revision){const data=this.store.get('SELECT data FROM model_catalog_snapshot WHERE id=1')!.data;this.entries=data?JSON.parse(data):[];this.revision=row.revision;}
-    return this.entries;
+  /** Loads the view and follows the writes of every process; the store calls it once at start. */
+  async follow(): Promise<void> {
+    if (this.unlisten) return;
+    this.store.changes.observe(async tables => { if (tables.some(table => viewTables.includes(table))) await this.store.pg.afterCommit(() => this.reload()); });
+    this.unlisten = await this.store.notifications.listen('model_catalog', () => void this.reload().catch(logReloadFailure), () => void this.reload().catch(logReloadFailure));
+    await this.reload();
   }
+  async stopFollowing(): Promise<void> { const unlisten=this.unlisten;this.unlisten=undefined;await unlisten?.(); }
+  /** Reads the view again; a call while a read runs is served by the next one, which starts after it. */
+  reload(): Promise<void> {
+    if (this.queued) return this.queued;
+    if (this.reading) return this.queued = this.reading.catch(() => {}).then(() => { this.queued = undefined; return this.read(); });
+    return this.read();
+  }
+  private read(): Promise<void> {
+    this.reading = this.store.pg.outside(() => this.store.pg.transaction(async sql => {
+      const [status] = await sql`SELECT revision,fetched_at,last_attempt_at,last_error,rejected,skipped FROM model_catalog_snapshot WHERE id=1`;
+      let entries = this.entries, revision = this.revision;
+      if (status && Number(status.revision) !== revision) {
+        const [row] = await sql`SELECT data FROM model_catalog_snapshot WHERE id=1`;
+        entries = row?.data ? JSON.parse(String(row.data)) : []; revision = Number(status.revision);
+      }
+      const overrides = oldRows(await sql`SELECT * FROM model_catalog_overrides`) as Row[];
+      const prices = oldRows(await sql`SELECT model_id,currency,input_per_million,output_per_million,cache_per_million FROM model_pricing`) as Row[];
+      // In id order, so lists built from the view come out the same in every process.
+      const models = oldRows(await sql`SELECT * FROM models ORDER BY id`) as Row[];
+      const grants = await sql`SELECT model_id,repository_id FROM model_projects`;
+      const [state] = status ? oldRows([status]) as Row[] : [];
+      this.state = state ? {revision:Number(state.revision),fetched_at:state.fetched_at??null,last_attempt_at:state.last_attempt_at??null,last_error:state.last_error??null,
+        rejected:Number(state.rejected),skipped:Number(state.skipped)} : this.state;
+      this.entries = entries; this.revision = revision;
+      this.overrides = new Map(overrides.map(row => [String(row.model_id), row]));
+      this.prices = new Map(prices.map(row => [String(row.model_id), row]));
+      this.rows = new Map(models.map(row => [String(row.id), row]));
+      this.grants = new Map();
+      for (const row of grants) {
+        const id = String(row.model_id);
+        if (!this.grants.has(id)) this.grants.set(id, new Set());
+        this.grants.get(id)!.add(String(row.repository_id));
+      }
+      this.loaded = true;
+    }, { isolation: 'repeatable read', readOnly: true })).finally(() => { this.reading = undefined; });
+    return this.reading;
+  }
+  /** The loaded view: this one, or (for another instance over the store, such as one with its own fetcher) the store's. */
+  private view(): ModelCatalog {
+    if (this.loaded) return this;
+    const shared = catalogs.get(this.store);
+    if (shared?.loaded) return shared;
+    throw new Error('model catalog read before it was loaded');
+  }
+  status():CatalogStatus {const view=this.view();return {...view.state,source:'https://models.dev/api.json',entries:view.entries.length};}
+  snapshot(): CatalogEntry[] { return this.view().entries; }
+  /** A model's catalog choice and manual settings (`model_catalog_overrides`), as the view holds them. */
+  override(modelId: string): Row | undefined { return this.view().overrides.get(modelId); }
+  /** A model's manual price (`model_pricing`). */
+  manualPrice(modelId: string): Row | undefined { return this.view().prices.get(modelId); }
+  /** The address and name of a model the catalog matches; undefined for a model that is gone. */
+  identity(modelId: string): {api_url:string;model_name:string} | undefined { const row=this.view().rows.get(modelId);return row?{api_url:String(row.api_url),model_name:String(row.model_name)}:undefined; }
+  /** A model's row in its old SQLite shape (0/1 restricted, ISO times), its key still sealed; undefined when it is gone. */
+  model(modelId: string): Row | undefined { return this.view().rows.get(modelId); }
+  /** Every model, in id order. */
+  models(): Row[] { return [...this.view().rows.values()]; }
+  /** The projects a restricted shared model is granted to (`model_projects`). */
+  grantedProjects(modelId: string): string[] { return [...this.view().grants.get(modelId) ?? []]; }
+  /** Whether `model` serves `project`: its own, or a shared one not restricted or granted to it (servesProject in SQL). */
+  serves(model: Row, project: string): boolean {
+    if (model.repository_id !== null && model.repository_id !== undefined) return model.repository_id === project;
+    return !Number(model.restricted) || !!this.view().grants.get(String(model.id))?.has(project);
+  }
+  /** A model `project` may use, or undefined. */
+  visible(project: string, modelId: string): Row | undefined { const row=this.model(modelId);return row&&this.serves(row,project)?row:undefined; }
   refresh():Promise<any> {
     if(this.pending)return this.pending;
     const controller=new AbortController();this.controller=controller;
     this.pending=(async()=>{
-      this.store.run('UPDATE model_catalog_snapshot SET last_attempt_at=? WHERE id=1',new Date().toISOString());
+      const sql=this.store.pg.sql;
+      await sql`UPDATE model_catalog_snapshot SET last_attempt_at=${new Date()} WHERE id=1`;await changedModels(this.store,'model_catalog_snapshot');
       try {
         const response=await this.fetcher('https://models.dev/api.json',{signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)]),redirect:'error'});
         if(!response.ok)throw new Error('catalog_http_'+response.status);
@@ -148,11 +227,15 @@ export class ModelCatalog {
         for await(const part of response.body as any){bytes+=part.length;if(bytes>16*1024*1024){controller.abort();throw new Error('catalog_too_large');}chunks.push(part);}
         const parsed=parseCatalog(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         if(controller.signal.aborted)throw new Error('catalog_refresh_cancelled');
-        this.store.run('UPDATE model_catalog_snapshot SET revision=revision+1,fetched_at=?,last_error=NULL,rejected=?,skipped=?,data=? WHERE id=1',new Date().toISOString(),parsed.rejected,parsed.skipped,JSON.stringify(parsed.entries));
+        await sql`UPDATE model_catalog_snapshot SET revision=revision+1,fetched_at=${new Date()},last_error=NULL,rejected=${parsed.rejected},
+          skipped=${parsed.skipped},data=${JSON.stringify(parsed.entries)} WHERE id=1`;
       } catch(error) {
         const message=String((error as Error).message),code=/^catalog_(?:invalid|empty|too_large|response_empty|refresh_cancelled|http_\d+)$/.test(message)?message:'catalog_refresh_failed';
-        this.store.run('UPDATE model_catalog_snapshot SET last_error=? WHERE id=1',code);
+        await sql`UPDATE model_catalog_snapshot SET last_error=${code} WHERE id=1`;
       }
+      await changedModels(this.store,'model_catalog_snapshot');
+      // What it returns includes its own write.
+      await this.view().reload();
       return this.status();
     })().finally(()=>{this.pending=undefined;this.controller=undefined;});
     return this.pending;
@@ -160,7 +243,7 @@ export class ModelCatalog {
   start() {if(this.timer)return;void this.refresh();this.timer=setInterval(()=>void this.refresh(),6*60*60*1000);this.timer.unref();}
   async close(){clearInterval(this.timer);this.timer=undefined;this.controller?.abort();await this.pending;}
   match(model:{id?:string;api_url:string;model_name:string}) {
-    const saved=model.id?this.store.get('SELECT * FROM model_catalog_overrides WHERE model_id=?',model.id):undefined;
+    const saved=model.id?this.override(model.id):undefined;
     const base={fetched_at:this.status().fetched_at,mode:saved?.mode??'auto',selected_ref:saved?.catalog_ref??null};
     if(saved?.mode==='disabled')return {...base,state:'disabled' as const,entry:null};
     const entries=this.snapshot();if(!entries.length)return {...base,state:'unavailable' as const,entry:null};
@@ -199,7 +282,7 @@ export function entryCapabilities(entry: CatalogEntry): Capabilities {
   };
 }
 export function modelCapabilities(store:Store,model:{id:string;api_url:string;model_name:string}):Capabilities & {source:string;catalog:ReturnType<ModelCatalog['match']>} {
-  const catalog=modelCatalog(store),match=catalog.match(model),saved=store.get('SELECT capabilities FROM model_catalog_overrides WHERE model_id=?',model.id);
+  const catalog=modelCatalog(store),match=catalog.match(model),saved=catalog.override(model.id);
   const manual=saved?JSON.parse(saved.capabilities):{};
   const fromCatalog=match.entry?entryCapabilities(match.entry):undefined;
   const inferredReasoning=!fromCatalog&&match.mode!=='disabled'&&inferReasoningModelName(model.model_name);
@@ -221,7 +304,7 @@ export function modelProtocol(store: Store, model: { id?: string; api_url: strin
   interface_type: ModelInterfaceType; auth_header: ModelAuthHeader; source: 'manual' | 'url' | 'catalog' | 'default';
   override: { interface_type: ModelInterfaceType | null; auth_header: ModelAuthHeader | null };
 } {
-  const saved = model.id ? store.get('SELECT interface_type,auth_header FROM model_catalog_overrides WHERE model_id=?', model.id) : undefined;
+  const saved = model.id ? modelCatalog(store).override(model.id) : undefined;
   const manualInterface = draft ? draft.interface_type : modelInterfaceTypes.includes(saved?.interface_type) ? saved!.interface_type as ModelInterfaceType : null;
   const manualAuth = modelAuthHeaders.includes(saved?.auth_header) ? saved!.auth_header as ModelAuthHeader : null;
   const trimmed = String(model.api_url ?? '').replace(/\/$/, '');
@@ -245,8 +328,10 @@ export function modelProtocol(store: Store, model: { id?: string; api_url: strin
 }
 
 /** Catalog choice and manual capabilities are model metadata; they do not rotate the endpoint/model identity version. */
-export function saveModelMetadata(store:Store,modelId:string,input:Json) {
-  const catalog=modelCatalog(store),previous=store.get('SELECT * FROM model_catalog_overrides WHERE model_id=?',modelId);
+export async function saveModelMetadata(store:Store,modelId:string,input:Json):Promise<void> {
+  // Read and written in PostgreSQL, in the caller's transaction when there is one (a model created in it has no copy yet).
+  const sql=store.pg.sql,catalog=modelCatalog(store);
+  const [previous]=oldRows(await sql`SELECT * FROM model_catalog_overrides WHERE model_id=${modelId}`) as Row[];
   let mode=previous?.mode??'auto',ref=previous?.catalog_ref??null,capabilities=previous?JSON.parse(previous.capabilities):{};
   let interfaceType: string | null = previous?.interface_type ?? null, authHeader: string | null = previous?.auth_header ?? null;
   if(input.catalog!==undefined){const value=input.catalog;if(!object(value))return fail(400,'invalid_model_catalog');fields(value,['mode','ref']);
@@ -266,12 +351,13 @@ export function saveModelMetadata(store:Store,modelId:string,input:Json) {
     else if(typeof input.auth_header==='string'&&modelAuthHeaders.includes(input.auth_header as ModelAuthHeader))authHeader=input.auth_header;
     else fail(400,'invalid_model_auth_header');
   }
-  const identity=store.get('SELECT api_url,model_name FROM models WHERE id=?',modelId)!;
+  const [identity]=await sql`SELECT api_url,model_name FROM models WHERE id=${modelId}`;
   const entry=mode==='manual'?catalog.snapshot().find(e=>e.ref===ref):mode==='disabled'?undefined:catalog.match(identity as any).entry;
   const effectiveContextWindow=capabilities.context_window??entry?.capabilities.context_window??defaults.context_window;
   const effectiveMaxOutput=capabilities.max_output_tokens??entry?.capabilities.max_output_tokens??defaultMaxOutputTokensForContext(effectiveContextWindow);
   if(effectiveMaxOutput>effectiveContextWindow)fail(400,'invalid_model_capabilities','max_output_tokens');
-  store.run(`INSERT INTO model_catalog_overrides(model_id,mode,catalog_ref,capabilities,interface_type,auth_header) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(model_id) DO UPDATE SET mode=excluded.mode,catalog_ref=excluded.catalog_ref,capabilities=excluded.capabilities,interface_type=excluded.interface_type,auth_header=excluded.auth_header`,
-    modelId,mode,ref,JSON.stringify(capabilities),interfaceType,authHeader);
+  await sql`INSERT INTO model_catalog_overrides(model_id,mode,catalog_ref,capabilities,interface_type,auth_header)
+    VALUES(${modelId},${mode},${ref as string|null},${JSON.stringify(capabilities)},${interfaceType},${authHeader})
+    ON CONFLICT(model_id) DO UPDATE SET mode=excluded.mode,catalog_ref=excluded.catalog_ref,capabilities=excluded.capabilities,interface_type=excluded.interface_type,auth_header=excluded.auth_header`;
+  await changedModels(store,'model_catalog_overrides');
 }

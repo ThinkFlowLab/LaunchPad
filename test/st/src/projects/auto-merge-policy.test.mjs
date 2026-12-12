@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { commands } from '../../../../dist/management/catalog.js';
+import { auditAll } from '../../../fixtures/identity-copies.mjs';
 
 // #1170: the project's auto-merge policy is one setting with three levels, disallow by default, set through the policy API
 // and the project.update management command, and shown to the management assistant with the effective configuration.
@@ -20,7 +21,7 @@ test('the policy API and project.update set the auto-merge policy; disallow is t
   // Saving other settings keeps it; saving the same level again is no new audit entry.
   assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { review_language: 'en' })).value.policy.auto_merge_policy, 'non_bot_only');
   await admin('/api/repositories/101/policy', 'PATCH', { auto_merge_policy: 'non_bot_only' });
-  assert.deepEqual(h.store.all("SELECT resource_id FROM audit WHERE action='policy.auto_merge'").map(row => row.resource_id), ['disallow -> non_bot_only']);
+  assert.deepEqual((await auditAll(h.store, "SELECT resource_id FROM audit WHERE action='policy.auto_merge'")).map(row => row.resource_id), ['disallow -> non_bot_only']);
 
   // The management command takes the same three values and goes through the same validation.
   assert.deepEqual(commands['project.update'].arguments.properties.auto_merge_policy.enum, ['disallow', 'non_bot_only', 'allow_all']);

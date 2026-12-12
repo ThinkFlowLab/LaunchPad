@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { selectLocale } from '../helpers/console-navigation.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 const trigger = page => page.locator('.console-scope-trigger:visible');
 const options = page => page.locator('#console-scope-projects [role=option]');
@@ -17,8 +18,8 @@ async function fixture() {
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   for (const id of ['101', '202', '303']) await repository(admin, a.id, id);
   for (const [id, name] of [['101', 'alpha/a-repository-with-a-name-longer-than-forty-characters'], ['202', 'beta/bravo'], ['303', 'alpha/charlie']]) {
-    h.store.run('UPDATE repositories SET full_name=? WHERE id=?', name, id);
-    h.store.run('UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', name, name.split('/')[0], id);
+    await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', name, id);
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', name, name.split('/')[0], id);
   }
   await admin('/api/repositories/202/policy', 'PATCH', { enabled: false });
   return { h, admin, password };
@@ -103,7 +104,7 @@ test('switching scope preserves each page type and keeps global and personal set
     await page.mouse.up();
     await page.getByRole('option', { name: '项目：alpha/charlie', exact: true }).click();
     await expect(page).toHaveURL(h.admin + '/#/projects/303/management');
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('switch-task','101','review.issue','failed','scope task','model')");
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('switch-task','101','review.issue','failed','scope task','model')");
     for (const [from, expected] of [
       ['#/projects/101/inbox', '#/projects/202/inbox'], ['#/projects/101/new-task', '#/projects/202/new-task'],
       ['#/projects/101/overview', '#/projects/202/overview'], ['#/projects/101/roles', '#/projects/202/roles'],

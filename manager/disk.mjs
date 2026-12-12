@@ -1,8 +1,7 @@
 import { statfsSync } from 'node:fs';
 
-// The free-space guard (#671), the same rules as the control plane's src/storage/disk.ts: background work that writes
-// (the ledger migration) pauses while the data disk has less than its reserve left, the smaller of 5 % of the disk and
-// 50 GiB, and logs once when that starts and ends. Removing expired files frees space, so it never pauses.
+// The free-space guard (#671), the same rules as the control plane's src/storage/disk.ts: the data disk's reserve is the
+// smaller of 5 % of the disk and 50 GiB, and the guard logs once when the free space falls below it and when it is back.
 const GiB = 1024 ** 3;
 export const reserveBytes = total => Math.min(Math.floor(total * 0.05), 50 * GiB);
 
@@ -14,10 +13,10 @@ export function diskState(path) {
   } catch { return null; }
 }
 
-/** An error that means the disk (or the database on it) is full. */
+/** An error that means the disk (or the database's disk) is full. */
 export function diskFull(error) {
-  // node:sqlite reports SQLITE_FULL (13, possibly as an extended code) in errcode.
-  return ['ENOSPC', 'EDQUOT'].includes(error?.code) || (Number(error?.errcode) & 0xff) === 13 || /no space left on device|database or disk is full/i.test(String(error?.message ?? ''));
+  // PostgreSQL reports a full disk as SQLSTATE 53100 (disk_full).
+  return ['ENOSPC', 'EDQUOT', '53100'].includes(error?.code) || /no space left on device/i.test(String(error?.message ?? ''));
 }
 
 export class DiskGuard {

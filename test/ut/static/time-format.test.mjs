@@ -43,7 +43,6 @@ const ROWS = [
   ['channels/schedules.js', 'scheduleTime', /timestampAt\(at, zone\) \|\|/],
   ['settings/page.js', 'state.last_pass ?', /timeText\(state\.last_pass\.finished_at\)/],
   ['settings/page.js', 'const time = value =>', /timeText\(value\)/],
-  ['settings/page.js', 'phase.finished_at', /timeText\(phase\.finished_at\)/],
   ['subscriptions.js', '未安排发送', /stamped\(value,result\.timezone\)/],
   ['subscriptions.js', 'model.lastReadRevision=value.revision', /timestamp\(new Date\(\)\)/],
   ['schedule-records.js', 'const at = (value, zone', /stamped\(value, zone\)/],

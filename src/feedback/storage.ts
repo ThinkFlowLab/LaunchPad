@@ -22,6 +22,7 @@ import { fail, HttpError, type Json } from '../core/security.js';
 import { configuredRedactor, publicContent, publicText, redactEgress } from '../core/redaction.js';
 import { Redactor } from '../../runner/credential-redaction.mjs';
 import { assertSecretFree } from '../roles/protocol.js';
+import { oldSql } from '../db/old-sql.js';
 
 export const FEEDBACK_CATEGORIES = ['skill', 'tool', 'prompt', 'workflow', 'environment', 'other'] as const;
 export type FeedbackCategory = typeof FEEDBACK_CATEGORIES[number];
@@ -109,53 +110,10 @@ export interface FeedbackPayloadFile {
   environment_snapshot: Json;
 }
 
-export function feedbackStorage(store: Store): void {
-  // Intentionally no REFERENCES repositories(id): historical feedback survives project deletion,
-  // with repository_full_name frozen at submission time. Large bodies and environment snapshots
-  // live outside SQLite as plaintext gzipped JSON files under store.feedbackDir.
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS feedback_entries(
-      id TEXT PRIMARY KEY,
-      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','triaged','resolved','dismissed')),
-      category TEXT NOT NULL CHECK(category IN ('skill','tool','prompt','workflow','environment','other')),
-      severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low','medium','high')),
-      title TEXT NOT NULL,
-      source_kind TEXT NOT NULL CHECK(source_kind IN ('project_role','dispatch_manager','role_conversation','management_assistant','group_assistant','memory_consolidation')),
-      repository_id TEXT,
-      repository_full_name TEXT,
-      role_id TEXT,
-      harness_id TEXT,
-      model_name TEXT,
-      task_id TEXT,
-      run_id TEXT,
-      conversation_id TEXT,
-      untrusted_context INTEGER NOT NULL DEFAULT 0 CHECK(untrusted_context IN (0,1)),
-      target_ref TEXT,
-      idempotency_scope TEXT NOT NULL,
-      idempotency_key TEXT,
-      payload_relpath TEXT NOT NULL,
-      payload_bytes INTEGER NOT NULL,
-      payload_sha256 TEXT NOT NULL,
-      triage_note TEXT,
-      triaged_by TEXT,
-      triaged_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS feedback_entries_status_created ON feedback_entries(status, created_at DESC, id DESC);
-    CREATE INDEX IF NOT EXISTS feedback_entries_repo_created ON feedback_entries(repository_id, created_at DESC, id DESC);
-    CREATE INDEX IF NOT EXISTS feedback_entries_source_created ON feedback_entries(source_kind, created_at DESC, id DESC);
-    CREATE INDEX IF NOT EXISTS feedback_entries_created ON feedback_entries(created_at DESC, id DESC);
-    CREATE UNIQUE INDEX IF NOT EXISTS feedback_entries_idempotency ON feedback_entries(idempotency_scope, idempotency_key) WHERE idempotency_key IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS feedback_entries_scope_created ON feedback_entries(idempotency_scope, created_at DESC);
-  `);
-}
-
 export function feedbackSettings(store: Store): FeedbackSettings {
-  let saved: Partial<FeedbackSettings> = {};
-  try {
-    saved = JSON.parse(String(store.get("SELECT value FROM settings WHERE key='feedback_box'")?.value ?? '{}'));
-  } catch { /* fallback to defaults */ }
+  const raw = store.settings.get('feedback_box');
+  // Each field is checked below; one that does not hold falls back to its default.
+  const saved = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Partial<FeedbackSettings>;
   const enabled = typeof saved.enabled === 'boolean' ? saved.enabled : feedbackDefaults.enabled;
   const maxPerRun = Number.isSafeInteger(saved.max_per_run)
     && Number(saved.max_per_run) >= feedbackBounds.max_per_run[0]
@@ -165,7 +123,7 @@ export function feedbackSettings(store: Store): FeedbackSettings {
   return { enabled, max_per_run: maxPerRun };
 }
 
-export function saveFeedbackSettings(store: Store, userId: string, input: Json): FeedbackSettings {
+export async function saveFeedbackSettings(store: Store, userId: string, input: Json): Promise<FeedbackSettings> {
   if (!input || typeof input !== 'object' || Array.isArray(input) || !Object.keys(input).length) {
     fail(400, 'feedback_settings_invalid');
   }
@@ -186,11 +144,8 @@ export function saveFeedbackSettings(store: Store, userId: string, input: Json):
     }
     next.max_per_run = maxPerRun;
   }
-  store.transaction(() => {
-    store.run(
-      "INSERT INTO settings VALUES('feedback_box',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      JSON.stringify(next),
-    );
+  await store.pg.transaction(async () => {
+    await store.settings.set('feedback_box', { ...next }, userId);
     store.audit(userId, 'feedback.settings.updated', 'feedback_box');
   });
   return next;
@@ -410,11 +365,11 @@ export function removeFeedbackFile(store: Store, id: string): { removed: boolean
  * Sweeps unreferenced `.json.gz` payload files and stale `.tmp` files older than graceMs (default 1 hour).
  * Never removes files referenced by an existing SQLite index row or younger than graceMs.
  */
-export function sweepOrphanFeedbackFiles(
+export async function sweepOrphanFeedbackFiles(
   store: Store,
   now = Date.now(),
   graceMs = 3600_000,
-): { count: number; bytes: number; failed: number } {
+): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
   const root = resolve(store.feedbackDir);
   if (!existsSync(root)) return result;
@@ -438,6 +393,10 @@ export function sweepOrphanFeedbackFiles(
       console.error('[feedback] orphan sweep failed reading shard ' + shard.name + ':', error);
       continue;
     }
+    // The shard's payload files with an index row stay; one query per shard reads which those are.
+    const ids = entries.map(entry => /^([a-zA-Z0-9_-]{8,120})\.json\.gz$/.exec(entry.name)?.[1]).filter((id): id is string => !!id);
+    const indexed = new Set(ids.length
+      ? (await store.pg.sql`SELECT id FROM feedback_entries WHERE id = ANY(${ids}::text[])`).map(row => String(row.id)) : []);
     for (const entry of entries) {
       const path = join(shardDir, entry.name);
       const gzMatch = /^([a-zA-Z0-9_-]{8,120})\.json\.gz$/.exec(entry.name);
@@ -452,7 +411,7 @@ export function sweepOrphanFeedbackFiles(
         continue;
       }
       if (!st.isFile() || st.mtimeMs >= cutoff) continue;
-      if (gzMatch && store.get('SELECT 1 FROM feedback_entries WHERE id=?', gzMatch[1]!)) continue;
+      if (gzMatch && indexed.has(gzMatch[1]!)) continue;
       try {
         rmSync(path, { force: true });
         result.count++;
@@ -472,13 +431,13 @@ export function sweepOrphanFeedbackFiles(
 /**
  * Deletes expired feedback entries older than `beforeIso` (both SQLite index row and `.json.gz` file).
  */
-export function pruneExpiredFeedback(
+export async function pruneExpiredFeedback(
   store: Store,
   beforeIso: string,
   batchSize = 200,
-): { count: number; bytes: number; failed: number } {
+): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
-  const rows = store.all(
+  const rows = await oldSql(store.pg).all(
     'SELECT id FROM feedback_entries WHERE created_at<? ORDER BY created_at ASC, id ASC LIMIT ?',
     beforeIso,
     batchSize,
@@ -486,19 +445,16 @@ export function pruneExpiredFeedback(
   for (const row of rows) {
     const id = String(row.id);
     try {
+      // A row another process removed first is not counted twice, nor is its file.
+      const deleted = await store.pg.sql`DELETE FROM feedback_entries WHERE id=${id}`;
+      if (!deleted.count) continue;
       let removedBytes = 0;
-      store.transaction(() => {
-        store.run('DELETE FROM feedback_entries WHERE id=?', id);
-        store.afterCommit(() => {
-          try {
-            const removed = removeFeedbackFile(store, id);
-            removedBytes = removed.bytes;
-          } catch (error) {
-            result.failed++;
-            console.error('[feedback] removing expired payload file failed for ' + id + ':', error);
-          }
-        });
-      });
+      try {
+        removedBytes = removeFeedbackFile(store, id).bytes;
+      } catch (error) {
+        result.failed++;
+        console.error('[feedback] removing expired payload file failed for ' + id + ':', error);
+      }
       result.count++;
       result.bytes += removedBytes;
     } catch (error) {
@@ -521,7 +477,7 @@ export interface FeedbackListFilter {
   limit?: number;
 }
 
-export function feedbackStatusCounts(store: Store): Record<'all' | FeedbackStatus, number> {
+export async function feedbackStatusCounts(store: Store): Promise<Record<'all' | FeedbackStatus, number>> {
   const counts: Record<'all' | FeedbackStatus, number> = {
     all: 0,
     open: 0,
@@ -529,7 +485,7 @@ export function feedbackStatusCounts(store: Store): Record<'all' | FeedbackStatu
     resolved: 0,
     dismissed: 0,
   };
-  for (const row of store.all('SELECT status, count(*) AS n FROM feedback_entries GROUP BY status')) {
+  for (const row of await oldSql(store.pg).all('SELECT status, count(*) AS n FROM feedback_entries GROUP BY status')) {
     const status = String(row.status) as FeedbackStatus;
     const n = Number(row.n ?? 0);
     if (Object.hasOwn(counts, status)) {
@@ -540,15 +496,15 @@ export function feedbackStatusCounts(store: Store): Record<'all' | FeedbackStatu
   return counts;
 }
 
-export function listFeedbackRepositories(store: Store): { repository_id: string; repository_full_name: string; deleted: boolean }[] {
-  const rows = store.all(`
+export async function listFeedbackRepositories(store: Store): Promise<{ repository_id: string; repository_full_name: string; deleted: boolean }[]> {
+  const rows = await oldSql(store.pg).all(`
     SELECT f.repository_id, max(coalesce(f.repository_full_name, f.repository_id)) AS repository_full_name,
       CASE WHEN r.id IS NULL THEN 1 ELSE 0 END AS deleted
     FROM feedback_entries f
     LEFT JOIN repositories r ON r.id = f.repository_id
     WHERE f.repository_id IS NOT NULL
-    GROUP BY f.repository_id
-    ORDER BY repository_full_name COLLATE NOCASE ASC
+    GROUP BY f.repository_id, r.id
+    ORDER BY lower(max(coalesce(f.repository_full_name, f.repository_id))) ASC
   `);
   return rows.map(row => ({
     repository_id: String(row.repository_id),
@@ -561,13 +517,14 @@ function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
 
-export function listFeedbackEntries(store: Store, filter: FeedbackListFilter = {}): {
+export async function listFeedbackEntries(store: Store, filter: FeedbackListFilter = {}): Promise<{
   entries: (FeedbackEntryRow & { repository_deleted: boolean })[];
   total: number;
   offset: number;
   limit: number;
   has_more: boolean;
-} {
+}> {
+  const db = oldSql(store.pg);
   const where: string[] = [];
   const args: (string | number)[] = [];
 
@@ -601,7 +558,8 @@ export function listFeedbackEntries(store: Store, filter: FeedbackListFilter = {
   }
   if (filter.q && filter.q.trim()) {
     const pattern = `%${escapeLike(filter.q.trim())}%`;
-    where.push("(f.title LIKE ? ESCAPE '\\' OR coalesce(f.repository_full_name,'') LIKE ? ESCAPE '\\' OR coalesce(f.role_id,'') LIKE ? ESCAPE '\\' OR coalesce(f.target_ref,'') LIKE ? ESCAPE '\\' OR coalesce(f.task_id,'') LIKE ? ESCAPE '\\')");
+    // ILIKE keeps SQLite's case-insensitive LIKE.
+    where.push("(f.title ILIKE ? ESCAPE '\\' OR coalesce(f.repository_full_name,'') ILIKE ? ESCAPE '\\' OR coalesce(f.role_id,'') ILIKE ? ESCAPE '\\' OR coalesce(f.target_ref,'') ILIKE ? ESCAPE '\\' OR coalesce(f.task_id,'') ILIKE ? ESCAPE '\\')");
     args.push(pattern, pattern, pattern, pattern, pattern);
   }
 
@@ -609,8 +567,8 @@ export function listFeedbackEntries(store: Store, filter: FeedbackListFilter = {
   const offset = Math.max(0, Math.floor(filter.offset ?? 0));
   const limit = Math.max(1, Math.min(100, Math.floor(filter.limit ?? 20)));
 
-  const total = Number(store.get(`SELECT count(*) AS n FROM feedback_entries f ${clause}`, ...args)?.n ?? 0);
-  const rows = store.all(
+  const total = Number((await db.get(`SELECT count(*) AS n FROM feedback_entries f ${clause}`, ...args))?.n ?? 0);
+  const rows = await db.all(
     `SELECT f.*, CASE WHEN f.repository_id IS NOT NULL AND r.id IS NULL THEN 1 ELSE 0 END AS repository_deleted
      FROM feedback_entries f
      LEFT JOIN repositories r ON r.id = f.repository_id
@@ -628,28 +586,27 @@ export function listFeedbackEntries(store: Store, filter: FeedbackListFilter = {
   return { entries, total, offset, limit, has_more: offset + entries.length < total };
 }
 
-export function getFeedbackEntry(store: Store, id: string): FeedbackEntryRow | null {
+export async function getFeedbackEntry(store: Store, id: string, lock = false): Promise<FeedbackEntryRow | null> {
   if (!feedbackIdPattern.test(id)) return null;
-  const row = store.get('SELECT * FROM feedback_entries WHERE id=?', id);
+  const row = await oldSql(store.pg).get(`SELECT * FROM feedback_entries WHERE id=?${lock ? ' FOR UPDATE' : ''}`, id);
   return row ? mapFeedbackRow(row) : null;
 }
 
-export function updateFeedbackTriage(
+export async function updateFeedbackTriage(
   store: Store,
   id: string,
   actorId: string,
   actorLabel: string,
   patch: { status?: FeedbackStatus; triage_note?: string | null },
-): FeedbackEntryRow {
-  const existing = getFeedbackEntry(store, id);
-  if (!existing) return fail(404, 'feedback_not_found');
-  const nextStatus = patch.status ?? existing.status;
-  const nextNote = patch.triage_note !== undefined ? patch.triage_note : existing.triage_note;
+): Promise<FeedbackEntryRow> {
   const now = new Date().toISOString();
-  return store.transaction(() => {
-    const current = getFeedbackEntry(store, id);
+  return store.pg.transaction(async () => {
+    // Locked, so the fields the patch leaves are the ones of the last triage, not of an earlier read.
+    const current = await getFeedbackEntry(store, id, true);
     if (!current) return fail(404, 'feedback_not_found');
-    store.run(
+    const nextStatus = patch.status ?? current.status;
+    const nextNote = patch.triage_note !== undefined ? patch.triage_note : current.triage_note;
+    await oldSql(store.pg).run(
       'UPDATE feedback_entries SET status=?, triage_note=?, triaged_by=?, triaged_at=?, updated_at=? WHERE id=?',
       nextStatus,
       nextNote,
@@ -659,25 +616,19 @@ export function updateFeedbackTriage(
       id,
     );
     store.audit(actorId, 'feedback.triaged', id, current.repository_id);
-    return getFeedbackEntry(store, id)!;
+    return (await getFeedbackEntry(store, id))!;
   });
 }
 
-export function deleteFeedbackEntry(store: Store, id: string, actorId: string): { deleted: true; id: string } {
-  const existing = getFeedbackEntry(store, id);
-  if (!existing) return fail(404, 'feedback_not_found');
-  store.transaction(() => {
-    const current = getFeedbackEntry(store, id);
-    if (!current) return fail(404, 'feedback_not_found');
-    store.run('DELETE FROM feedback_entries WHERE id=?', id);
-    store.audit(actorId, 'feedback.deleted', id, current.repository_id);
-    store.afterCommit(() => {
-      try {
-        removeFeedbackFile(store, id);
-      } catch (error) {
-        console.error('[feedback] removing deleted payload file failed for ' + id + ':', error);
-      }
-    });
-  });
+export async function deleteFeedbackEntry(store: Store, id: string, actorId: string): Promise<{ deleted: true; id: string }> {
+  if (!feedbackIdPattern.test(id)) return fail(404, 'feedback_not_found');
+  const [row] = await store.pg.sql`DELETE FROM feedback_entries WHERE id=${id} RETURNING repository_id`;
+  if (!row) return fail(404, 'feedback_not_found');
+  store.audit(actorId, 'feedback.deleted', id, row.repository_id as string | null);
+  try {
+    removeFeedbackFile(store, id);
+  } catch (error) {
+    console.error('[feedback] removing deleted payload file failed for ' + id + ':', error);
+  }
   return { deleted: true, id };
 }

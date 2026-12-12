@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 import { evalApi } from '../../../../dist/eval/api.js';
 import { HttpError } from '../../../../dist/core/security.js';
 
@@ -26,20 +27,20 @@ const SUMMARY_KEYS = ['context', 'created_at', 'created_by', 'id', 'prompt', 're
 // The task detail is exactly one summary plus the benchmark-private expected payload, nothing else.
 const DETAIL_KEYS = ['context', 'created_at', 'created_by', 'expected', 'id', 'prompt', 'repository_id', 'set_id', 'source', 'source_ref', 'split', 'status', 'tags', 'title'];
 
-function seedRepository(store, id = 'repo-1') {
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, 'owner/' + id, 'owner-1', 'acct-1');
+async function seedRepository(store, id = 'repo-1') {
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, 'owner/' + id, 'owner-1', 'acct-1');
   return id;
 }
 
 async function seedBank(t) {
   const directory = mkdtempSync(join(tmpdir(), 'eval-isolation-'));
-  const store = fixtureStore(join(directory, 'control.sqlite'), randomBytes(32));
+  const store = await fixtureStore(join(directory, 'control.sqlite'), randomBytes(32));
   // After hooks run in registration order: close the store before removing its directory, so the
   // cleanup also works on platforms that refuse to delete open files (Windows).
   t.after(() => store.close());
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const repositoryId = seedRepository(store);
+  const repositoryId = await seedRepository(store);
   const set = await callApi(store, 'POST', '/api/eval/sets', { repository_id: repositoryId, name: 'Isolation bank' });
   return { store, repositoryId, setId: set.id };
 }
@@ -146,8 +147,8 @@ test('one normalized prompt cannot occupy both validation and test, whatever the
   const { store, repositoryId, setId } = await seedBank(t);
   // Two history tasks describing the same question with different provenance: the second copy is
   // filed under another source_ref and padded with leading/trailing whitespace and CRLF endings.
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'task-1', repositoryId, 'task.request', 'completed', 'Fix the failing build');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'task-2', repositoryId, 'task.request', 'completed', 'Fix the failing build');
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'task-1', repositoryId, 'task.request', 'completed', 'Fix the failing build');
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'task-2', repositoryId, 'task.request', 'completed', 'Fix the failing build');
 
   await callApi(store, 'POST', '/api/eval/tasks/import', { set_id: setId, split: 'validation', task_id: 'task-1', prompt: 'Fix the failing build', expected: { tests: ['npm run check'] } });
 

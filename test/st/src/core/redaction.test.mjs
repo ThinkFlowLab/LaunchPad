@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { publicText, registeredRedactor } from '../../../../dist/core/redaction.js';
 import { managementFixture, command, settled } from '../../../fixtures/management-fixture.mjs';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const ordinary = ['密码: test_value', 'api_key = env.OPENAI_API_KEY', 'session_token = user_session_token_id',
   'token = "my_custom_identifier_12345"', '-----BEGIN CERTIFICATE-----', '{\n  "token": "ordinary public value",\n  "analysis": [1, 2]\n}'];
@@ -35,27 +37,27 @@ test('management input and commands accept and retain normal text without trace-
       assert.equal(conflict.status,409);
     }
     const history=await settled(f.admin,conversation,submitted.value.id);assert.equal(history.messages.find(row=>row.id===submitted.value.id).state,'completed');
-    assert.equal(JSON.parse(f.h.store.get('SELECT input FROM management_messages WHERE id=?',submitted.value.id).input).content,expected);
+    assert.equal(JSON.parse(copyGet(f.h.store, 'SELECT input FROM management_messages WHERE id=?',submitted.value.id).input).content,expected);
     const result=await command(f.admin,'manager.update',{project_id:'101'},{prompt:content},'ordinary-command-'+index);
     assert.equal(result.status,201,JSON.stringify(result.value));
-    const stored=f.h.store.get('SELECT arguments FROM management_commands WHERE idempotency_key=?','ordinary-command-'+index);
+    const stored=copyGet(f.h.store, 'SELECT arguments FROM management_commands WHERE idempotency_key=?','ordinary-command-'+index);
     assert.equal(JSON.parse(stored.arguments).prompt,expected);
   }
 });
 
 test('GitHub comments retain ordinary prose, code and JSON through the write boundary',async t=>{
   const {createServer}=await import('node:http'),{once}=await import('node:events');
-  const {Store}=await import('../../../../dist/storage/database.js'),{githubWrite,githubWriteStorage}=await import('../../../../dist/github/write.js');
-  const store=new Store(':memory:',Buffer.alloc(32,7));t.after(()=>store.close());githubWriteStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account','1',?,'now')",store.secrets.seal({token:'fixture-github-credential'},'account:a'));
-  store.run("INSERT INTO repositories VALUES('r','fixture/redaction','10','a')");store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,'comment')");
+  const {Store}=await import('../../../../dist/storage/database.js'),{githubWrite}=await import('../../../../dist/github/write.js');
+  const store=await openStore(':memory:',Buffer.alloc(32,7));t.after(()=>store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account','1',?,'now')",store.secrets.seal({token:'fixture-github-credential'},'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/redaction','10','a')");await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,'comment')");
   const posted=[],server=createServer(async(req,res)=>{let raw='';for await(const chunk of req)raw+=chunk;
     res.setHeader('Content-Type','application/json');
     if(req.method==='POST'){posted.push(JSON.parse(raw));res.statusCode=201;return res.end(JSON.stringify({id:posted.length,html_url:'https://github.invalid/comment/'+posted.length}));}
     if(req.url==='/repositories/r')return res.end(JSON.stringify({id:'r',full_name:'fixture/redaction',owner:{id:10},default_branch:'main'}));
     return res.end(JSON.stringify({id:1,number:1}));
   });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
-  const context={store,repository:store.get("SELECT * FROM repositories WHERE id='r'"),redactor:new Redactor(),guard:async()=>{},apiUrl:'http://127.0.0.1:'+server.address().port,scope:'redaction-fixture',actor:{kind:'task',role:'dev'},tier:()=>'merge'};
+  const context={store,repository:copyGet(store, "SELECT * FROM repositories WHERE id='r'"),redactor:new Redactor(),guard:async()=>{},apiUrl:'http://127.0.0.1:'+server.address().port,scope:'redaction-fixture',actor:{kind:'task',role:'dev'},tier:()=>'merge'};
   const encoded = Buffer.from('fixture-github-credential').toString('base64');
   for(const [index,body] of [...ordinary,'before '+encoded+' after'].entries()) {
     const result=await githubWrite(context,{method:'POST',path:'/issues/1/comments',body:{body},key:'ordinary-'+index});

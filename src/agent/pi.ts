@@ -12,6 +12,7 @@ import { secretAccess, type AssistantSecretProvider, type SecretGrantPayload } f
 import { registerModelGatewaySession } from '../harness/model-gateway.js';
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS, type ModelInterfaceType } from '../models/catalog.js';
 import { consumePendingTaskUpdates } from '../review/bot-pr-wake.js';
+import { updateTask } from '../tasks/repo/tasks.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 import { isPaused, pausedError } from '../maintenance/safe-shutdown.js';
 
@@ -153,7 +154,8 @@ function forceToolChoiceNative(format: ModelInterfaceType, body: Record<string, 
 
 export function piAdapter<T>(session: PiSession<T>) {
   const { store, taskId, guard, workspace, redactor, config, conversation, signal, service } = session, key = session.key ?? 'pi';
-  const task = session.task ?? store.get('SELECT * FROM tasks WHERE id=?', taskId) ?? { id: taskId };
+  // Every caller passes its task; one without it (a bare session) owns its results by id alone.
+  const task = session.task ?? { id: taskId };
   const resultFiles = session.results ?? new ResultSession(store, resultScope(store, task), () => projectResultOwner(task.repository_id), guard, redactor.values, () => true);
   // Every wait of the control plane ends as soon as the session is cancelled. A cancelled session is never reported as a
   // resumable interruption: the caller releases its workspace, and the next run starts from task records.
@@ -261,6 +263,8 @@ export function piAdapter<T>(session: PiSession<T>) {
       if (nextOffset > offset) offset = nextOffset;
       if (conversation) conversation.offset = offset;
     };
+    // The task (in PostgreSQL) records that a model request was made; only the first one changes it.
+    const markModelStarted = async () => { if (taskId) await updateTask(store, String(taskId), { model_started: true }, sql => sql`NOT model_started`); };
     let drainingEvents: Promise<void> | null = null;
     const drainRunnerEvents = async () => {
       if (drainingEvents) return drainingEvents;
@@ -324,7 +328,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           if (session.maxRequests !== undefined && requests >= session.maxRequests) {
             stop('agent_turn_limit', 'failed', `Pi 会话达到 ${session.maxRequests} 次模型请求上限。`);
           }
-          store.run('UPDATE tasks SET model_started=1 WHERE id=?', taskId);
+          await markModelStarted();
           return;
         }
         const turn = requests++;
@@ -346,7 +350,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           }
         }
         if (!conversation && turn > 0 && taskId) {
-          const continuedUpdates = consumePendingTaskUpdates(store, taskId);
+          const continuedUpdates = await consumePendingTaskUpdates(store, taskId);
           if (continuedUpdates.length) {
             appendUserMessageNative(
               format,
@@ -356,7 +360,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           }
         }
         if (service && !isSubagent) await drainRunnerEvents().catch(() => {});
-        store.run('UPDATE tasks SET model_started=1 WHERE id=?', taskId);
+        await markModelStarted();
       },
       onTextDelta: service ? async delta => { await service.text(delta); } : undefined,
       onResponseComplete: (_summary, tap, isSubagent, isCompaction) => {
@@ -410,6 +414,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           subject: provider.subject,
           repository: provider.repository ?? null,
           resolve: provider.resolve,
+          verify: provider.verify,
           live: () => {
             try {
               if (session.runAccess) runAccess.check(runAccess.token);
@@ -439,6 +444,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           repository: provider.repository ?? null,
           defaultProject: provider.defaultProject ?? null,
           resolveProjects: provider.resolveProjects,
+          verify: provider.verify,
           live: () => {
             try {
               if (session.runAccess) runAccess.check(runAccess.token);
@@ -586,7 +592,7 @@ export function piAdapter<T>(session: PiSession<T>) {
           await modelGateway.drain();
           if (backgroundError !== null) throw backgroundError;
           if (gatewayFailure.current) stop(gatewayFailure.current.code, gatewayFailure.current.state, gatewayFailure.current.detail);
-          return session.complete({ ...state, result: redactor.clean(state.result) }, publication);
+          return await session.complete({ ...state, result: redactor.clean(state.result) }, publication);
         }
         // The runner's reason goes into the task log before any stop, and the fault names it too (#1040).
         if (state.state === 'failed') {
@@ -646,7 +652,7 @@ export function piAdapter<T>(session: PiSession<T>) {
               await guard();
               let result: any = { error: 'tool_not_allowed' };
               if (name === 'read_tool_result' && session.offered(name)) result = await resultFiles.read(args);
-              else if (name === 'store_tool_result' && session.offered(args?.name)) result = resultFiles.preserve(args.value, args.name);
+              else if (name === 'store_tool_result' && session.offered(args?.name)) result = await resultFiles.preserve(args.value, args.name);
               else if (name === 'store_command_result' && session.offered('run_command') && /^[a-f0-9]{48}$/.test(args?.output_id ?? '')) {
                 result = await resultFiles.run(() => commandResult({ ...args.preview, truncated: true, output_file: 'journal' }, 'pi:' + args.output_id,
                   offset => workspace.deliver({ type: 'workspace_agent_result', request_id: args.output_id, offset })), true);

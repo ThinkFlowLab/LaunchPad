@@ -4,6 +4,8 @@ import { resolve } from 'node:path';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
 
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #225 最后一条未覆盖的验收：待核验的身份必须由用户主动「重新验证 GitHub 权限」
 // 触发一次服务端复核，且页面只显示服务端复核后的状态，不能靠前端把标签改绿。
 test('重新验证 GitHub 权限：待验证身份经服务端复核后回到已验证', async ({ page }) => {
@@ -15,8 +17,8 @@ test('重新验证 GitHub 权限：待验证身份经服务端复核后回到已
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
 
     // 把身份与服务端授权行改成「待验证」，模拟 GitHub 侧权限失效后的中间态。
-    const identity = f.h.store.get("SELECT id FROM external_identities WHERE provider='github'");
-    f.h.store.run("UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
+    const identity = copyGet(f.h.store, "SELECT id FROM external_identities WHERE provider='github'");
+    await seed(f.h.store, "UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
     await page.reload();
     const panel = page.locator('#identity-panel');
     await expect(panel.locator('.identity-connection-status')).toContainText('GitHub 授权待验证');
@@ -37,7 +39,7 @@ test('重新验证 GitHub 权限：待验证身份经服务端复核后回到已
     // 服务端必须真的被调用一次，且只调用一次。
     await expect.poll(() => posts.length).toBe(1);
     // 复核结果以服务端状态为准：身份回到已验证。
-    await expect.poll(() => f.h.store.get("SELECT status FROM external_identities WHERE id=?", identity.id).status).toBe('active');
+    await expect.poll(() => copyGet(f.h.store, "SELECT status FROM external_identities WHERE id=?", identity.id).status).toBe('active');
     await expect(panel.getByRole('status')).toHaveText('GitHub 权限已重新验证。');
     await expect(panel.locator('.identity-connection-status')).not.toHaveText('GitHub 授权待验证');
     await expect(panel.getByRole('button', { name: '正在验证…' })).toHaveCount(0);
@@ -70,8 +72,8 @@ test('重新验证 GitHub 权限：需要重新授权时显示原因并跳转到
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
 
 
-    const identity = f.h.store.get("SELECT id FROM external_identities WHERE provider='github'");
-    f.h.store.run("UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
+    const identity = copyGet(f.h.store, "SELECT id FROM external_identities WHERE provider='github'");
+    await seed(f.h.store, "UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
     await page.reload();
     const panel = page.locator('#identity-panel');
     await expect(panel.locator('.identity-connection-status')).toContainText('GitHub 授权待验证');
@@ -133,8 +135,8 @@ test('重新验证 GitHub 权限：请求超时后显示错误并恢复按钮', 
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
 
 
-    const identity = f.h.store.get("SELECT id FROM external_identities WHERE provider='github'");
-    f.h.store.run("UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
+    const identity = copyGet(f.h.store, "SELECT id FROM external_identities WHERE provider='github'");
+    await seed(f.h.store, "UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
     await page.reload();
     const panel = page.locator('#identity-panel');
     await expect(panel.locator('.identity-connection-status')).toContainText('GitHub 授权待验证');

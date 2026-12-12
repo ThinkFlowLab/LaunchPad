@@ -7,7 +7,7 @@ const parsed = (value: unknown) => { try { return JSON.parse(String(value)); } c
 const project = (row: Row) => ({ ...row, brief: parsed(row.brief), result: parsed(row.result), error: parsed(row.error), refusals: parsed(row.refusals) ?? [], rule: parsed(row.rule) });
 
 /** Cursor paging keeps a newer event from pushing an already-read event into the next page. */
-export function dispatchList(store: Store, repositoryId: string, params: URLSearchParams) {
+export async function dispatchList(store: Store, repositoryId: string, params: URLSearchParams) {
   const integer = (name: string, fallback: number, max: number) => {
     const value = params.get(name); if (value === null) return fallback;
     if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) > max) fail(400, 'invalid_dispatch_filter');
@@ -30,29 +30,32 @@ export function dispatchList(store: Store, repositoryId: string, params: URLSear
     filters[name] = normalized;
   }
   if (filters.from && filters.until && filters.from >= filters.until) fail(400, 'invalid_dispatch_filter');
-  const scope = JSON.stringify([repositoryId, filters]), where = ['repository_id=?'], args: (string | number)[] = [repositoryId];
-  for (const [name, value] of Object.entries(filters)) { where.push(name === 'from' ? 'created_at>=?' : name === 'until' ? 'created_at<?' : `${name}=?`); args.push(value); }
+  const sql = store.pg.sql, scope = JSON.stringify([repositoryId, filters]);
+  const where = Object.entries(filters).map(([name, value]) => name === 'from' ? sql`AND created_at>=${value}`
+    : name === 'until' ? sql`AND created_at<${value}` : sql`AND ${sql(name)}=${value}`);
   const cursor = params.get('cursor');
   if (cursor) {
     if (cursor.length > 1500) return fail(400, 'invalid_dispatch_cursor');
     let value: unknown;
     try { value = JSON.parse(Buffer.from(cursor, 'base64url').toString()); } catch { fail(400, 'invalid_dispatch_cursor'); }
     if (offset || !Array.isArray(value) || value.length !== 3 || typeof value[0] !== 'string' || !Number.isFinite(Date.parse(value[0])) || !Number.isSafeInteger(value[1]) || value[1] < 1 || value[2] !== scope) return fail(400, 'invalid_dispatch_cursor');
-    where.push('(created_at<? OR (created_at=? AND rowid<?))'); args.push(value[0], value[0], value[1]);
+    where.push(sql`AND (created_at,seq)<(${value[0]},${value[1]})`);
   }
-  const rows = store.all(`SELECT ${columns},rowid AS cursor_row FROM dispatch_events WHERE ${where.join(' AND ')} ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?`, ...args, limit + 1, offset);
+  const rows = await sql`SELECT ${sql.unsafe(columns)},seq AS cursor_row FROM dispatch_events WHERE repository_id=${repositoryId} ${where.length ? where : sql``}
+    ORDER BY created_at DESC,seq DESC LIMIT ${limit + 1} OFFSET ${offset}`;
   const page = rows.slice(0, limit), last = page.at(-1), hasMore = rows.length > limit;
   return { events: page.map(({ cursor_row, ...row }) => project(row)), has_more: hasMore, offset, limit,
     next_cursor: hasMore && last ? Buffer.from(JSON.stringify([last.created_at, last.cursor_row, scope])).toString('base64url') : null };
 }
 
 /** Deliberately excludes raw facts, candidate task inputs, credentials and the dispatch lease. */
-export function dispatchDetail(store: Store, repositoryId: string, id: string, params=new URLSearchParams()) {
-  const row = store.get(`SELECT ${columns},delivery_id FROM dispatch_events WHERE id=? AND repository_id=?`, id, repositoryId);
+export async function dispatchDetail(store: Store, repositoryId: string, id: string, params=new URLSearchParams()) {
+  const sql = store.pg.sql;
+  const [row] = await sql`SELECT ${sql.unsafe(columns)},delivery_id FROM dispatch_events WHERE id=${id} AND repository_id=${repositoryId}`;
   if (!row) return fail(404, 'dispatch_event_not_found');
   const cursor=params.get('failure_before');if(cursor!==null&&(!/^[1-9]\d*$/.test(cursor)||!Number.isSafeInteger(Number(cursor))))fail(400,'invalid_dispatch_failure_cursor');
-  return { event: project(row), recovery:dispatchRecovery(store,repositoryId,id,cursor===null?undefined:Number(cursor)), tasks: store.all(`SELECT t.id,t.kind,t.status,e.relation FROM task_events e JOIN tasks t ON t.id=e.task_id
-      WHERE e.event_id=? AND t.repository_id=? ORDER BY e.created_at,t.id`, id, repositoryId),
-    retries: store.all('SELECT requested_at,previous_attempts,previous_error FROM dispatch_retries WHERE event_id=? ORDER BY rowid DESC LIMIT 50', id)
+  return { event: project(row), recovery:await dispatchRecovery(store,repositoryId,id,cursor===null?undefined:Number(cursor)), tasks: await sql`SELECT t.id,t.kind,t.status,e.relation FROM task_events e JOIN tasks t ON t.id=e.task_id
+      WHERE e.event_id=${id} AND t.repository_id=${repositoryId} ORDER BY e.created_at,t.id`,
+    retries: (await sql`SELECT requested_at,previous_attempts,previous_error FROM dispatch_retries WHERE event_id=${id} ORDER BY seq DESC LIMIT 50`)
       .map(row => ({ ...row, previous_error: parsed(row.previous_error) })) };
 }

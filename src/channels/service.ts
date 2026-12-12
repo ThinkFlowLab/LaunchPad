@@ -1,5 +1,7 @@
 import { configuredRedactor, publicContent, publicText, registeredRedactor } from '../core/redaction.js';
 import { TaskRecords } from '../tasks/service.js';
+import { readTask } from '../tasks/repo/tasks.js';
+import { oldRow } from '../tasks/repo/shape.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { Store, Row } from '../storage/database.js';
 import { assertCurrent, authorize, confineActor, confinedTenant, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
@@ -9,6 +11,7 @@ import type { RequestNotice } from '../management/onboarding-requests.js';
 import { groupMaintainerFailureAlert, managementFailure, managementStates, pausedGroupNotice, serviceFailure, serviceFailureCategory, type ServiceFailureCategory } from '../management/presentation.js';
 import { githubProof } from '../identity/github.js';
 import { commands } from '../management/catalog.js';
+import { lastEvent, messageCommands, readMessage } from '../management/repo.js';
 import { managementAssistant } from '../service-roles/roles.js';
 import { ChannelBindings, externalSubject } from './binding.js';
 import { FeishuAdapter, type ChannelFetch } from './feishu.js';
@@ -20,7 +23,7 @@ import { bindingScope, ChannelServiceBindings } from './service-bindings.js';
 import { ChannelServiceSessions } from './service-session.js';
 import { ChannelTopicSummarizer } from './topic-summaries.js';
 import { ChannelSchedules } from './schedules.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { currentRoleConfiguration } from '../roles/definition.js';
 import { assertManagedExecution, taskAuthorizationFence } from '../tasks/management.js';
 import type { Manager } from '../projects/service.js';
 import { TaskError } from '../agent/common.js';
@@ -35,6 +38,7 @@ import { MentionGate } from './mentions.js';
 import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
+import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources } from './repo.js';
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
@@ -50,9 +54,9 @@ const personalResultReasons: Record<string, string> = {
   tenant_forbidden: '创建者已没有该仓库的读取权限', principal_inactive: '创建者的账号已停用' };
 /** The deployment's GitHub permission checks, as far as Feishu turns use them (#846). */
 export interface GitHubProofs {
-  lapsed(principal: string, options?: { confined?: boolean }): boolean;
+  lapsed(principal: string, options?: { confined?: boolean }): Promise<boolean>;
   renewIfLapsed(principal: string, options?: { confined?: boolean }): Promise<boolean>;
-  syncPrincipalFromCache?(principal: string): void;
+  syncPrincipalFromCache?(principal: string): Promise<void>;
 }
 export interface ChannelOptions { origin?: string; fetch?: ChannelFetch; longConnections?: boolean; manager?: Manager; githubUrl?: string; github?: () => GitHubProofs | undefined; clock?: () => number; }
 /** Per-group cooldown for minimal system/model failure notices sent to a group chat (at most 1 per category in window). */
@@ -70,7 +74,17 @@ const catchUpEvery = 60_000, catchUpStall = 5_000, threadActivity = 15 * 60_000,
 // A message found by a sync is a missed one only between these ages: younger, its live event may still be on the way; older,
 // it is history that was never meant to be answered.
 const recoveryGrace = 30_000, recoveryHorizon = 3600_000;
+// How long a sending outbox row stays its sender's before another tick may take it again (see claimOutbox).
+const outboxLease = 10 * 60_000;
 const recoveredNote = '这条消息当时没有及时收到，是稍后同步时补收的，所以回复晚了。';
+// Changes whenever a connection's configuration or names change, or a chat stops or starts being active: what the guard
+// view below holds. The receipt time, last error and connection state, written as events and connections come and go, are
+// left out (their readers query them). Writers of what it covers call channelSourcesChanged.
+const sourcesFingerprint = `(SELECT md5(coalesce(string_agg((to_jsonb(c) - 'last_received_at' - 'last_error' - 'connection_state')::text, ','
+    ORDER BY c.id), '')) FROM channel_connectors c)
+  || (SELECT md5(coalesce(string_agg(h.id || ':' || h.state, ',' ORDER BY h.id), '')) FROM channel_chats h WHERE h.state <> 'active')`;
+const chatKey = (chat: { provider?: unknown; app_id?: unknown; installation_tenant?: unknown; chat_id?: unknown }) =>
+  [chat.provider, chat.app_id, chat.installation_tenant, chat.chat_id].map(String).join('\0');
 const field = (value: unknown, key: string): unknown => value && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined;
 const label = (value: unknown): string => typeof value === 'string' ? value.slice(0, 200) : '';
 /** Transport replies and authorized destination registration. Durable scheduling lives in schedules/. */
@@ -90,6 +104,13 @@ export class ChannelService {
   readonly cards: ChannelInteractiveCards;
   private readonly business = new Map<string,Promise<void>>();
   private readonly taskResultRuns = new Map<number,Promise<void>>();
+  // Timeline rows of result deliveries, appended in PostgreSQL one after another once the SQLite change they report
+  // committed; tick() and each callback run wait for them.
+  private resultHistoryWrites: Promise<void> = Promise.resolve();
+  // The outcome of each task's latest managed-execution check (assertManagedExecution reads its origins in PostgreSQL):
+  // true, or the error it failed with. Taken before the synchronous checks and transactions that need it, which then
+  // apply it where they always did (resultAuthority). Bounded; the oldest entries go first.
+  private readonly managedChecks = new Map<string, unknown>();
   // GitHub checks Feishu turns started (#846), and when the latest one of each principal ended.
   private readonly renewals = new Map<string,Promise<void>>();
   private readonly renewed = new Map<string,number>();
@@ -105,9 +126,26 @@ export class ChannelService {
   private nextTopicSummaryScan = 0;
   private busy = false;
   private stopped = false;
+  // The guard view: every connection and the chats that are not active, for the synchronous source guards (`connector`,
+  // `source`, `adapter`), which run inside authorization and between Feishu requests where no query can wait. Read on first
+  // use, again whenever the tick's probe finds its fingerprint changed (at most about 100 ms after a change, by any process),
+  // and for one connection and chat whenever an asynchronous step checks them (`sourceNow`, `connectorNow`).
+  private connectors = new Map<string, Row>();
+  private inactiveChats = new Set<string>();
+  private sourcesSeen = '';
+  private sourcesLoaded?: Promise<void>;
+  private sourcesFollowing?: Promise<void>;
+  private readonly unfollowSources: () => void;
   constructor(readonly store: Store, readonly management: ManagementAgent, readonly options: ChannelOptions = {}) {
     this.clock = options.clock ?? (() => Date.now());
-    this.bindings = new ChannelBindings(store, e => this.source(e));
+    // A write in this process that changes a connection or a chat's state reloads the guard view before the writer goes on.
+    this.unfollowSources = onChannelSources(store, async () => {
+      if (this.stopped) return;
+      await this.sources();
+      const seen = String((await channelGet(this.store, `SELECT ${sourcesFingerprint} AS seen`))!.seen);
+      if (seen !== this.sourcesSeen) await this.loadSources(seen);
+    });
+    this.bindings = new ChannelBindings(store, e => this.sourceNow(e));
     this.ledger = new ChannelLedger(store);
     this.media = new ChannelMedia(store,this.ledger,(chat,guard)=>this.adapter(this.connector(chat.connector_id),guard));
     this.reactions = new ChannelReactions(store, (c, guard) => this.adapter(c, guard), e => this.source(e));
@@ -123,20 +161,24 @@ export class ChannelService {
     });
     this.serviceBindings.onDisabled = chatId => { this.topicSummaries.cancelChat(chatId); };
     management.incomingHistory = id => this.turnMessages.history(id);
-    const senderName = (chat: Row) => { const name = this.members.namer(chat); return (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant }); };
+    // The sender's best known name, read with each verification of a message the turn takes in.
+    const senderName = (chat: Row) => async (event: ChannelEvent) => {
+      const person = { id: event.actor_id, tenant: event.actor_tenant };
+      return (await this.members.namer(chat, [person]))(person);
+    };
     this.serviceSessions.incomingMessages = (turn,id) => this.turnMessages.open(turn.chat,id,turn.chat.id,turn.source_message,{
-      needsReply: event => this.needsReply(event,turn.binding), guard: (row,event) => { this.source(event);this.employees.currentMessage(turn.chat,event); },
-      senderName: event => senderName(turn.chat)(event), request: turn.event });
-    management.incomingMessages = (actor,conversation,input,id) => {
-      const source=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation);
+      needsReply: event => this.needsReply(event,turn.binding), guard: (_row,event) => { this.source(event); },
+      verify: (_row,event) => this.employees.currentMessage(turn.chat,event), senderName: senderName(turn.chat), request: turn.event });
+    management.incomingMessages = async (actor,conversation,input,id) => {
+      const source=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation));
       if(!source||!input.content)return;
-      const event=this.turnMessages.event(source),chat=store.get('SELECT * FROM channel_chats WHERE id=?',source.chat_ref);
+      const event=this.turnMessages.event(source),chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?',source.chat_ref));
       if(!chat||event.chat_type!=='p2p')return;
       void this.members.resolve(chat,[{id:event.actor_id,tenant:event.actor_tenant}],0);
       return this.turnMessages.open(chat,id,conversation,source.id,{needsReply:()=>true,guard:(row,event)=>{
-        this.source(event);this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
+        this.source(event);
         if(row.context_revision!==null&&row.context_revision!==chat.context_revision)fail(409,'conversation_source_changed');
-      },senderName:event=>senderName(chat)(event),request:event});
+      },verify:row=>this.employees.guardPersonal(chat.id,actor.principal_id,row.id),senderName:senderName(chat),request:event});
     };
     this.schedules = new ChannelSchedules(store, this);
     // The assistants manage their conversation's timers (#851): the group sessions directly, the management assistant for
@@ -145,155 +187,176 @@ export class ChannelService {
     // Tasks a group delegated are linked to it when created, and stop once that group may no longer delegate there.
     this.employees.bindingGuard = origin => this.serviceBindings.guardTask(origin);
     // Tasks the management assistant creates in a private chat report back to that chat (#844).
-    management.service.taskCreated = (command, task) => { this.serviceBindings.linkTask(command, task); this.linkPersonalTask(command, task); };
+    management.service.taskCreated = async (command, task) => { await this.serviceBindings.linkTask(command, task); await this.linkPersonalTask(command, task); };
     // A group's computer (#457) is bound to its fence; a changed fence or a binding no longer usable removes it at once.
-    management.service.assistants?.resolve('group', row => {
-      const binding = this.serviceBindings.active(row.subject); if (!binding) return null;
-      this.serviceBindings.assertUsable(binding); return this.serviceBindings.fence(row.subject);
+    management.service.assistants?.resolve('group', async row => {
+      const binding = await this.serviceBindings.active(row.subject); if (!binding) return null;
+      await this.serviceBindings.assertUsable(binding); return this.serviceBindings.fence(row.subject);
     });
     this.historySync = new ChannelHistorySync(store, this.ledger, (c, guard) => this.adapter(c, guard), chat => this.syncGuard(chat), (chat, message) => this.recover(chat, message));
-    management.sourceGuard=(actor,conversation,input)=>{
+    management.sourceGuard=async(actor,conversation,input)=>{
       const source=input?.source_message?.toString().startsWith('feishu:')
-        ? store.get('SELECT * FROM channel_inbox WHERE conversation_id=? AND id=?',conversation,String(input.source_message).slice(7))
-        : store.get('SELECT * FROM channel_inbox WHERE conversation_id=? AND context_revision IS NOT NULL ORDER BY rowid DESC LIMIT 1',conversation);
+        ? (await channelGet(store, 'SELECT * FROM channel_inbox WHERE conversation_id=? AND id=?',conversation,String(input.source_message).slice(7)))
+        : (await channelGet(store, 'SELECT * FROM channel_inbox WHERE conversation_id=? AND context_revision IS NOT NULL ORDER BY seq DESC LIMIT 1',conversation));
       if(!source)return;
       const e=store.secrets.open(source.payload,'channel-event:'+source.id) as unknown as ChannelEvent;
-      this.source(e);
-      const chat=store.get('SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id);
+      // The guard view, not a fresh read: the console lists conversations through this guard, one call each.
+      await this.sources();this.source(e);
+      const chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id));
       if(!chat||chat.context_revision!==source.context_revision)fail(409,'conversation_source_changed');
-      this.employees.guardPersonal(chat!.id,actor.principal_id,source.id,!!input?.source_message?.toString().startsWith('feishu:'));
+      await this.employees.guardPersonal(chat!.id,actor.principal_id,source.id,!!input?.source_message?.toString().startsWith('feishu:'));
     };
-    const personalChat=(conversation:string)=>store.get('SELECT h.* FROM channel_sessions s JOIN channel_chats h ON h.connector_id=s.connector_id AND h.chat_id=s.chat_id WHERE s.conversation_id=?',conversation);
-    management.sourceVersion=conversation=>{const chat=personalChat(conversation);return chat?this.ledger.sourceVersion(chat.id):0;};
+    const personalChat=async(conversation:string)=>(await channelGet(store, 'SELECT h.* FROM channel_sessions s JOIN channel_chats h ON h.connector_id=s.connector_id AND h.chat_id=s.chat_id WHERE s.conversation_id=?',conversation));
+    management.sourceVersion=async conversation=>{const chat=await personalChat(conversation);return chat?await this.ledger.sourceVersion(chat.id):0;};
     // Start requests (#933): super administrators, then the requester, are told in their Feishu private chat.
     management.onboarding.apply.requests.notify=(principals,text,about)=>this.onboardingNotice(principals,text,about);
-    management.conversationSchedules=(actor,conversation)=>{
-      const chat=personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
+    management.conversationSchedules=async(actor,conversation)=>{
+      const chat=await personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
       return args=>this.schedules.conversation(chat.id,{actor},args);
     };
     // The timers of bound groups (#1362), for a person who may manage at least one of them, in any of their conversations.
-    management.groupSchedules=actor=>this.schedules.groups(actor).length?args=>this.schedules.managed(actor,args):undefined;
-    management.replyTarget=(actor,conversation,input)=>{
+    management.groupSchedules=async actor=>(await this.schedules.groups(actor)).length?args=>this.schedules.managed(actor,args):undefined;
+    management.replyTarget=async(actor,conversation,input)=>{
       const source=String(input.source_message??'');
       if(source.startsWith('schedule:')||actor.channel==='web')return;
-      const row=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation);
+      const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       if(!row)return;
       const e=this.turnMessages.event(row);
-      const chat=store.get('SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id);
+      const chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id));
       if(!chat||e.chat_type!=='p2p')return;
       return new ReplyTargetTurn(store,chat.id);
     };
-    management.feishuCard=(actor,conversation,input,clean,replyTarget)=>{
+    management.feishuCard=async(actor,conversation,input,clean,replyTarget)=>{
       const source=String(input.source_message??'');
       if(source.startsWith('schedule:')){
-        const row=store.get("SELECT s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9));
+        const row=(await channelGet(store, "SELECT s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9)));
         return row?new FeishuCardTurn(this.options.origin??'',clean):undefined;
       }
       if(actor.channel==='web')return;
-      const chat=personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
+      const chat=await personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
       return new FeishuCardTurn(this.options.origin??'',clean,replyTarget);
     };
-    management.sourceContext=(conversation,context)=>{
-      const chat=personalChat(conversation);if(!chat)return context;
-      const changedAt=Number(store.get('SELECT coalesce(max(observed_at),0) time FROM channel_source_updates WHERE chat_id=?',chat.id)!.time);
-      const history=(context.history as Json[]).map(item=>{
-        const request=item.request as Json,source=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(request.source_message).replace(/^feishu:/,''),conversation);
+    management.sourceContext=async(conversation,context)=>{
+      const chat=await personalChat(conversation);if(!chat)return context;
+      const changedAt=Number((await channelGet(store, 'SELECT coalesce(max(observed_at),0) time FROM channel_source_updates WHERE chat_id=?',chat.id))!.time);
+      const history=await Promise.all((context.history as Json[]).map(async item=>{
+        const request=item.request as Json,source=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(request.source_message).replace(/^feishu:/,''),conversation));
         if(!source)return item;
-        const event=this.turnMessages.event(source),message=this.ledger.query(chat.id,{message_id:event.message_id}).messages as Json[];
+        const event=this.turnMessages.event(source),message=(await this.ledger.query(chat.id,{message_id:event.message_id})).messages as Json[];
         // Replies and progress are derived from the whole supplied chat, not just their initiating message.
         const {reply,reply_truncated,progress_messages,...rest}=item;
         const stored=message[0],content=String(stored?.content??'[消息已清理]');
         const relations=messageRelationFields({parent_id:stored?.parent_id||event.parent_id,root_id:stored?.root_id||event.root_id,thread_id:stored?.thread_id||event.thread_id});
         return {...(changedAt>=Date.parse(String(item.created_at))?rest:item),request:{...request,content:privateMessageText(content),...(event.message_id?{message_id:event.message_id}:{}),...relations}};
-      });
-      return {...context,history,source_updates:this.ledger.sourceUpdates(chat.id),write_receipts:{
-        management:store.all('SELECT id,operation,state FROM management_commands WHERE source_conversation=? AND source_message=?',conversation,String(context.source_message)),
-        github:store.hasTable('github_writes')?store.all('SELECT key,method,path,state,status,html_url FROM github_writes WHERE scope=?',`management:${conversation}:${context.source_message}`):[]}};
+      }));
+      return {...context,history,source_updates:await this.ledger.sourceUpdates(chat.id),write_receipts:{
+        management:await store.pg.sql`SELECT id,operation,state FROM management_commands
+          WHERE source_conversation=${conversation} AND source_message=${String(context.source_message)} ORDER BY created_at,id`,
+        github:await store.pg.sql`SELECT key,method,path,state,status,html_url FROM github_writes
+          WHERE scope=${`management:${conversation}:${context.source_message}`} ORDER BY seq`}};
     };
     // The names behind a message's source (#1360): the Feishu name of the person in the private chat and, for a timer, its
     // name and the private chat its result goes to. A name nobody has read yet is null; the source kind holds without it.
-    const chatName=(id:unknown)=>(id?String(chatProfile(store,String(id)).display_name??''):'')||null;
-    management.sourceNames=(conversation,source)=>{
+    const chatName=async(id:unknown)=>(id?String((await chatProfile(store,String(id))).display_name??''):'')||null;
+    management.sourceNames=async(conversation,source)=>{
       if(source.startsWith('schedule:')){
-        const timer=store.get("SELECT s.name,s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9));
-        return {timer_name:timer?.name??null,chat_name:chatName(timer?.chat_id)};
+        const timer=(await channelGet(store, "SELECT s.name,s.chat_id FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=? AND s.kind='personal'",source.slice(9)));
+        return {timer_name:timer?.name??null,chat_name:await chatName(timer?.chat_id)};
       }
-      const row=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation);
+      const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       const event=row?this.turnMessages.event(row):undefined;
-      const chatRow=event?store.get('SELECT id FROM channel_chats WHERE connector_id=? AND chat_id=?',event.connector_id,event.chat_id):undefined;
-      const stored=chatRow&&event?.message_id?store.get('SELECT parent_id,root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chatRow.id,event.message_id):undefined;
-      return {chat_name:chatName(chatRow?.id),...(event?.message_id?{message_id:event.message_id,...messageRelationFields({parent_id:stored?.parent_id||event.parent_id,root_id:stored?.root_id||event.root_id,thread_id:stored?.thread_id||event.thread_id})}:{})};
+      const chatRow=event?(await channelGet(store, 'SELECT id FROM channel_chats WHERE connector_id=? AND chat_id=?',event.connector_id,event.chat_id)):undefined;
+      const stored=chatRow&&event?.message_id?(await channelGet(store, 'SELECT parent_id,root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chatRow.id,event.message_id)):undefined;
+      return {chat_name:await chatName(chatRow?.id),...(event?.message_id?{message_id:event.message_id,...messageRelationFields({parent_id:stored?.parent_id||event.parent_id,root_id:stored?.root_id||event.root_id,thread_id:stored?.thread_id||event.thread_id})}:{})};
     };
-    management.mediaTurn=(actor,conversation,input,computers,guard,imageInput)=>{
-      const source=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation);
+    management.mediaTurn=async(actor,conversation,input,computers,guard,imageInput)=>{
+      const source=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',String(input.source_message).replace(/^feishu:/,''),conversation));
       if(!source)return;
       const event=store.secrets.open(source.payload,'channel-event:'+source.id) as unknown as ChannelEvent;
-      const chat=store.get('SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',event.connector_id,event.chat_id);
+      const chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',event.connector_id,event.chat_id));
       if(!chat||event.chat_type!=='p2p')return;
+      // The person's hold on the chat is read here and by the conversation's source guard before each model step; the
+      // synchronous media guard in between checks the connection and chat as last read.
+      await this.employees.guardPersonal(chat.id,actor.principal_id,source.id);
       const fence=digest(JSON.stringify([actor.principal_id,actor.authorization_revision,chat.context_revision,event.connector_revision]));
-      return new MediaTurn(this.media,chat.id,event.message_id,()=>{guard();this.source(event);this.employees.guardPersonal(chat.id,actor.principal_id,source.id);},computers,
-        project=>{this.management.service.scope(actor,project);},undefined,fence,imageInput);
+      return new MediaTurn(this.media,chat.id,event.message_id,()=>{guard();this.source(event);},computers,
+        project=>{this.management.service.authorizedProject(actor,project);},undefined,fence,imageInput);
     };
     // A progress message of the management assistant (#435) goes to the private chat that started an interactive turn, under
     // the same protection as its final answer; console conversations only show it in their event stream, and timer turns
     // deliver only their final result without mid-turn progress messages (#1367).
-    management.stageMessage=(actor,conversation,input,message,text,sequence,replyTarget)=>{
+    management.stageMessage=async(actor,conversation,input,message,text,sequence,replyTarget)=>{
       const source=String(input.source_message);
       if(source.startsWith('schedule:'))return;
-      const row=store.get('SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation);
+      const row=(await channelGet(store, 'SELECT * FROM channel_inbox WHERE id=? AND conversation_id=?',source.replace(/^feishu:/,''),conversation));
       if(!row)return;
       const e=store.secrets.open(row.payload,'channel-event:'+row.id) as unknown as ChannelEvent;
-      const chat=store.get('SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id);
+      const chat=(await channelGet(store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id));
       if(!chat||e.chat_type!=='p2p')return;
-      this.source(e);this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
+      await this.sourceNow(e);await this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
       if(row.context_revision!==chat.context_revision)fail(409,'conversation_source_changed');
-      const target=replyTarget?revalidateReplyTarget(store,chat.id,replyTarget):undefined;
+      const target=replyTarget?await revalidateReplyTarget(store,chat.id,replyTarget):undefined;
       return this.queue(e,card(text),row.id+':stage:'+sequence,row.id,{principal_id:actor.principal_id,authorization_revision:actor.authorization_revision,
         personal_chat:chat.id,context_revision:chat.context_revision,source_message:row.id,management_message:message,stage:sequence},false,false,undefined,[],target);
     };
-    management.service.sourceGuard = command => {
+    management.service.sourceGuard = async command => {
       if (command.channel !== 'im') return;
       // A group's command runs as its binding's principal: the console binding, not the speaker, is its authority.
-      const binding = store.get('SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id);
-      const source = store.get(`SELECT * FROM channel_inbox WHERE conversation_id=? AND ${binding ? '' : 'message_id IS NOT NULL AND '}id=?`,
-        command.source_conversation, String(command.source_message).replace(/^feishu:/, ''));
+      const binding = (await channelGet(store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id));
+      const source = (await channelGet(store, `SELECT * FROM channel_inbox WHERE conversation_id=? AND ${binding ? '' : 'message_id IS NOT NULL AND '}id=?`,
+        command.source_conversation, String(command.source_message).replace(/^feishu:/, '')));
       // A group's timer run (#330) or task-result callback (#1544) is its source the way a message is: the run must be live and belong to this group.
       const run = String(command.source_message).replace(/^feishu:/, '');
-      if (binding && !source && run.startsWith('schedule:')) { this.schedules.sourceOfCommand(command, run.slice(9)); this.serviceBindings.guardCommand(binding, command); return; }
-      if (binding && !source && run.startsWith('task_result:')) { this.sourceOfTaskResultCommand(command, run); this.serviceBindings.guardCommand(binding, command); return; }
+      if (binding && !source && run.startsWith('schedule:')) { await this.schedules.sourceOfCommand(command, run.slice(9)); await this.serviceBindings.guardCommand(binding, command); return; }
+      if (binding && !source && run.startsWith('task_result:')) { await this.sourceOfTaskResultCommand(command, run); await this.serviceBindings.guardCommand(binding, command); return; }
       if (!source) fail(403, 'channel_command_source_required');
       const e = store.secrets.open(source!.payload, 'channel-event:' + source!.id) as unknown as ChannelEvent;
-      this.source(e);
-      if (binding) { this.serviceBindings.guardCommand(binding, command, e); return; }
+      await this.sourceNow(e);
+      if (binding) { await this.serviceBindings.guardCommand(binding, command, e); return; }
       const subject = externalSubject(e);
-      if (!store.get("SELECT 1 FROM external_identities WHERE principal_id=? AND provider=? AND host=? AND connector=? AND external_tenant=? AND external_actor=? AND status='active'",
-        command.principal_id, subject.provider, subject.host, subject.connector, subject.external_tenant, subject.external_actor)) fail(403, 'external_binding_required');
+      const identity = store.directory.identityOf(subject);
+      if (!identity || identity.principal_id !== command.principal_id || identity.status !== 'active') fail(403, 'external_binding_required');
       // Groups submit commands only through their service binding (above); the /project group path was retired (#312).
       if (e.chat_type === 'group') fail(403, 'channel_group_command_retired');
       else {
-        const chat=store.get('SELECT id FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id);
-        if(chat&&store.get('SELECT 1 FROM channel_personal_owners WHERE chat_id=?',chat.id))this.employees.guardPersonal(chat.id,command.principal_id,source!.id);
-        if(source!.context_revision!==null&&store.get('SELECT context_revision FROM channel_chats WHERE id=?',chat?.id)?.context_revision!==source!.context_revision)fail(409,'conversation_source_changed');
+        const chat=(await channelGet(store, 'SELECT id,context_revision,EXISTS(SELECT 1 FROM channel_personal_owners WHERE chat_id=channel_chats.id) AS owned FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id));
+        if(chat?.owned)await this.employees.guardPersonal(chat.id,command.principal_id,source!.id);
+        if(source!.context_revision!==null&&chat?.context_revision!==source!.context_revision)fail(409,'conversation_source_changed');
       }
     };
+  }
+  /** Start-up recovery, before any turn, delivery or timer runs: nothing that was running survives a process restart. */
+  async restore(): Promise<void> {
+    const store = this.store;
+    await this.sources();
+    await ChannelServiceSessions.interruptRunning(store);
+    await this.turnMessages.recover();
+    await this.schedules.recover();
     // An interrupted model turn must be inspected in Web, never submitted again on restart.
-    store.run("UPDATE channel_inbox SET state='failed',error='interrupted_check_operation' WHERE state='running'");
-    store.run("UPDATE channel_outbox SET state='retry',last_error='delivery_interrupted' WHERE state='sending'");
+    await channelRun(store, "UPDATE channel_inbox SET state='failed',error='interrupted_check_operation' WHERE state='running'");
+    await channelRun(store, "UPDATE channel_outbox SET state='retry',last_error='delivery_interrupted' WHERE state='sending'");
     // Recover group task-result callbacks left in flight across a restart (#1544): completed/paused turns replay or resume
     // without spending an attempt; interrupted turns retry within the bounded budget before degrading to a structured card.
-    for (const row of store.all("SELECT id,turn_id FROM channel_task_results WHERE state='running'")) {
-      const latestTurn = (row.turn_id ? store.get('SELECT state FROM channel_service_turns WHERE id=?', row.turn_id) : undefined)
-        ?? store.get('SELECT state FROM channel_service_turns WHERE source_message=? OR source_message LIKE ? ORDER BY created_at DESC,rowid DESC LIMIT 1',
-          'task_result:' + row.id, 'task_result:' + row.id + ':r%');
+    for (const row of await channelAll(store, "SELECT id,turn_id FROM channel_task_results WHERE state='running'")) {
+      const latestTurn = (row.turn_id ? (await channelGet(store, 'SELECT state FROM channel_service_turns WHERE id=?', row.turn_id)) : undefined)
+        ?? (await channelGet(store, 'SELECT state FROM channel_service_turns WHERE source_message=? OR source_message LIKE ? ORDER BY created_at DESC,seq DESC LIMIT 1',
+          'task_result:' + row.id, 'task_result:' + row.id + ':r%'));
       if (latestTurn && ['completed', 'paused'].includes(String(latestTurn.state))) {
-        store.run("UPDATE channel_task_results SET state='pending',next_attempt=0 WHERE id=? AND state='running'", row.id);
+        await channelRun(store, "UPDATE channel_task_results SET state='pending',next_attempt=0 WHERE id=? AND state='running'", row.id);
       } else {
-        store.run("UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error='task_result_interrupted',next_attempt=0 WHERE id=? AND state='running'", row.id);
+        await channelRun(store, "UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error='task_result_interrupted',next_attempt=0 WHERE id=? AND state='running'", row.id);
       }
     }
   }
-  start(): void {
-    for (const chat of this.store.all("SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id WHERE h.state='active' AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant")) this.ledger.resync(chat.id);
+  async start(): Promise<void> {
+    await this.restore();
+    if (this.stopped) return;
+    const chats = await channelAll(this.store, "SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id WHERE h.state='active' AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant");
+    for (const chat of chats) {
+      if (this.stopped) return;
+      await this.ledger.resync(chat.id);
+    }
+    if (this.stopped) return;
     this.timer = setInterval(() => { void this.tick(); }, 100); this.timer.unref();
     // The resync above covers start-up, so the first periodic catch-up is a full period away.
     this.lastSyncTick = Date.now(); this.nextCatchUp = this.lastSyncTick + catchUpEvery;
@@ -304,7 +367,7 @@ export class ChannelService {
   syncTick(now = Date.now()): void {
     const stalled = now - this.lastSyncTick - 1000 >= catchUpStall; this.lastSyncTick = now;
     if (stalled || now >= this.nextCatchUp) {
-      this.catchUp(now);
+      void this.catchUp(now).catch(() => {});
       // Messages sent while the loop was blocked are still too new to count as missed: look again once they are old enough.
       this.nextCatchUp = now + (stalled ? recoveryGrace : catchUpEvery);
     }
@@ -315,13 +378,13 @@ export class ChannelService {
     void this.historySync.tick().catch(() => {});
     void this.employees.tick().catch(() => {});
     void this.schedules.tick().catch(() => {});
-    if (now - this.lastCardPrune > 3600_000) { this.lastCardPrune = now; this.cards.prune(); }
+    if (now - this.lastCardPrune > 3600_000) { this.lastCardPrune = now; void this.cards.prune().catch(() => {}); }
   }
   /** Schedules the recent-window sync of every bound group, or of one chat if it is one (#1399); the history sync does the rest. */
-  catchUp(now = Date.now(), chat?: string): void {
-    for (const row of this.store.all(`SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id JOIN channel_service_bindings b ON b.chat_id=h.id
-      WHERE h.state='active' AND h.chat_type='group' AND b.enabled=1 AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant${chat ? ' AND h.id=?' : ''}`, ...(chat ? [chat] : [])))
-      this.ledger.catchUp(row.id, now - threadActivity);
+  async catchUp(now = Date.now(), chat?: string): Promise<void> {
+    for (const row of (await channelAll(this.store, `SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id JOIN channel_service_bindings b ON b.chat_id=h.id
+      WHERE h.state='active' AND h.chat_type='group' AND b.enabled=1 AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant${chat ? ' AND h.id=?' : ''}`, ...(chat ? [chat] : []))))
+      await this.ledger.catchUp(row.id, now - threadActivity);
   }
   /**
    * A message a history sync found in a bound group (#1399). An @ of the bot from a person that has no inbox row was lost on its
@@ -329,96 +392,138 @@ export class ChannelService {
    * the reply says it is late; an older one is only recorded. The inbox key of the live path makes this happen once per message,
    * however many syncs see it and whichever of the live event and the sync comes first.
    */
-  private recover(chat: Row, message: StoredMessage): void {
+  private async recover(chat: Row, message: StoredMessage): Promise<void> {
     const now = Date.now(), age = now - message.created_at;
     if (chat.chat_type !== 'group' || message.deleted || message.sender_type !== 'user' || !message.mentions?.some(m => m.is_self)) return;
     if (age < recoveryGrace || age > recoveryHorizon) return;
-    const c = this.store.get('SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id);
-    if (!c || message.sender_id === c.bot_open_id || !this.serviceBindings.active(chat.id)) return;
+    const c = (await channelGet(this.store, 'SELECT * FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id));
+    if (!c || message.sender_id === c.bot_open_id || !(await this.serviceBindings.active(chat.id))) return;
     const key = 'message:' + message.message_id;
-    if (this.store.get('SELECT 1 FROM channel_inbox WHERE connector_id=? AND dedup_key=?', c.id, key)
-      || this.store.get('SELECT 1 FROM channel_inbox WHERE chat_ref=? AND dedup_key=?', chat.id, key)) return;
+    if ((await channelGet(this.store, 'SELECT 1 FROM channel_inbox WHERE connector_id=? AND dedup_key=?', c.id, key))
+      || (await channelGet(this.store, 'SELECT 1 FROM channel_inbox WHERE chat_ref=? AND dedup_key=?', chat.id, key))) return;
     const event: ChannelEvent = { provider: 'feishu', connector_id: c.id, connector_revision: c.revision, app_id: chat.app_id, installation_tenant: chat.installation_tenant,
       actor_tenant: message.sender_tenant, actor_id: message.sender_id, chat_id: chat.chat_id, chat_type: 'group', message_id: message.message_id,
       event_id: 'recovered:' + message.message_id, thread_id: message.thread_id, parent_id: message.parent_id, root_id: message.root_id,
       created_at: message.created_at, updated_at: message.updated_at, received_at: now, kind: 'message', content: message.content, command_text: message.command_text,
       mentions: message.mentions, raw_content: message.raw_content, message_type: message.message_type, sender_type: 'user', addressed: true, recovered: true };
     const fresh = age <= replyWindow, id = randomId();
-    if (!this.store.run('INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,error,chat_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-      id, c.id, event.event_id, key, this.store.secrets.seal(event, 'channel-event:' + id), fresh ? 'queued' : 'completed', fresh ? null : 'channel_message_missed', chat.id, now).changes) return;
+    if (!(await channelRun(this.store, 'INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,error,chat_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+      id, c.id, event.event_id, key, this.store.secrets.seal(event, 'channel-event:' + id), fresh ? 'queued' : 'completed', fresh ? null : 'channel_message_missed', chat.id, now)).changes) return;
     if (fresh) {
-      if (assistantMessage(event)) this.turnMessages.merge(chat.id, this.store.get('SELECT * FROM channel_inbox WHERE id=?', id)!, true);
-      this.store.run("INSERT INTO channel_reactions(source_event,state) VALUES(?,'pending')", id);
+      await channelRun(this.store, "INSERT INTO channel_reactions(source_event,state) VALUES(?,'pending')", id);
+      // A running turn of the chat takes it in once the sync's page committed; otherwise the next tick starts a turn for it.
+      if (assistantMessage(event)) await this.store.pg.afterCommit(async () => {
+        const row = (await channelGet(this.store, "SELECT * FROM channel_inbox WHERE id=? AND state='queued'", id));
+        if (row) this.turnMessages.merge(chat.id, row, true);
+      });
     }
     console.warn(`[channels] missed message ${message.message_id} in chat ${chat.id} recovered by history sync ${Math.round(age / 1000)} s after it was sent: ${fresh ? 'answering it late' : 'too old to answer'}`);
   }
-  close(): void { this.stopped = true; this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
-  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
+  close(): void { this.stopped = true; this.unfollowSources(); this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
+  async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
-  authorizeHistory(actor:ActorContext,id:string):void{
-    if(this.serviceBindings.canView(actor,id))return;
-    this.employees.authorizeHistory(actor,id);
+  async authorizeHistory(actor:ActorContext,id:string):Promise<void>{
+    if(await this.serviceBindings.canView(actor,id))return;
+    await this.employees.authorizeHistory(actor,id);
   }
   /** Console history is authorized once for the whole chat; execution keeps its own source and scope guards. */
-  authorizeConversation(actor: ActorContext, id: string): Row {
+  async authorizeConversation(actor: ActorContext, id: string): Promise<Row> {
     assertCurrent(actor);
-    const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', id);
+    const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id));
     if (!chat) return fail(404, 'channel_chat_not_found');
     try { authorize(actor, 'platform.manage'); return chat; }
     catch (error) { if (!(error instanceof HttpError) || error.code !== 'capability_forbidden') throw error; }
-    if (chat.chat_type === 'p2p' && !this.store.get('SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', id, actor.principal_id))
+    if (chat.chat_type === 'p2p' && !(await channelGet(this.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', id, actor.principal_id)))
       fail(403, 'channel_history_forbidden');
-    if (chat.chat_type === 'group' && this.serviceBindings.get(id)) {
-      if (!this.serviceBindings.canView(actor, id)) fail(403, 'channel_history_forbidden');
+    if (chat.chat_type === 'group' && await this.serviceBindings.get(id)) {
+      if (!(await this.serviceBindings.canView(actor, id))) fail(403, 'channel_history_forbidden');
       return chat;
     }
-    this.authorizeHistory(actor, id);
+    await this.authorizeHistory(actor, id);
     return chat;
   }
   /** Ledger scopes for assistant execution and tools; console history uses whole-conversation authorization. */
-  visibleScopes(id:string,actor:ActorContext):string[]{
-    const binding=this.serviceBindings.canView(actor,id);
-    return [...this.employees.visibleProjects(id,actor),...(binding?[bindingScope(binding.id)]:[])];
+  async visibleScopes(id:string,actor:ActorContext):Promise<string[]>{
+    const binding=await this.serviceBindings.canView(actor,id);
+    return [...await this.employees.visibleProjects(id,actor),...(binding?[bindingScope(binding.id)]:[])];
   }
-  private syncGuard(chat:Row):void{
+  private async syncGuard(chat:Row):Promise<void>{
     // A bound group keeps importing history while its binding is enabled; before any binding the app's visible range decides.
-    const binding=this.serviceBindings.get(chat.id);
+    const binding=await this.serviceBindings.get(chat.id);
     if(binding){if(!binding.enabled)fail(403,'channel_service_binding_disabled');return;}
-    this.employees.guardSync(chat);
+    await this.employees.guardSync(chat);
   }
-  personalReply(actor:ActorContext,message:Row):string{
-    const reply=this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply' ORDER BY sequence DESC LIMIT 1",message.id);
-    const error=this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='error' ORDER BY sequence DESC LIMIT 1",message.id);
-    const operations=this.store.all('SELECT * FROM management_commands WHERE source_conversation=? AND source_message=? ORDER BY created_at',message.conversation_id,message.source_message);
-    const receipts=operations.map(op=>{
-      const receipt=this.management.service.read(actor,op.id),target=receipt.target as Json;
-      const project=this.management.service.scope(actor,op.project_id),task=target.task_id?this.store.get('SELECT summary FROM tasks WHERE id=? AND repository_id=?',String(target.task_id),op.project_id):null;
-      return `${project.full_name}${task?' · '+task.summary:''}：${commands[op.operation]?.description??op.operation}\n${managementStates[String(receipt.state)]??receipt.state}${(receipt.result as Json)?.error?'；'+managementFailure(String((receipt.result as Json).error)):''}`;
-    });
+  async personalReply(actor:ActorContext,message:Row):Promise<string>{
+    const reply=await lastEvent(this.store,String(message.id),'reply'),error=await lastEvent(this.store,String(message.id),'error');
+    const operations=await messageCommands(this.store,[String(message.conversation_id)],String(message.source_message));
+    const receipts:string[]=[];
+    for(const op of operations){
+      const receipt=await this.management.service.read(actor,String(op.id)),target=receipt.target as Json;
+      const project=await this.management.service.scope(actor,op.project_id),task=target.task_id?(await this.store.pg.sql`SELECT summary FROM tasks WHERE id=${String(target.task_id)} AND repository_id=${String(op.project_id)}`)[0]:null;
+      receipts.push(`${project.full_name}${task?' · '+task.summary:''}：${commands[op.operation]?.description??op.operation}\n${managementStates[String(receipt.state)]??receipt.state}${(receipt.result as Json)?.error?'；'+managementFailure(String((receipt.result as Json).error)):''}`);
+    }
     // A model's completion claim cannot override a pending, failed or uncertain receipt.
-    const answer=reply&&!operations.some(op=>op.state!=='succeeded')?JSON.parse(reply.data).text:'';
-    return [...receipts,answer,error?managementFailure(JSON.parse(error.data).error):''].filter(Boolean).join('\n\n')||managementStates[message.state]||'请求已记录，请在控制台查看进展。';
+    const answer=reply&&!operations.some(op=>op.state!=='succeeded')?JSON.parse(String(reply.data)).text:'';
+    return [...receipts,answer,error?managementFailure(JSON.parse(String(error.data)).error):''].filter(Boolean).join('\n\n')||managementStates[message.state]||'请求已记录，请在控制台查看进展。';
   }
+  /** The guard view, read once before its first use (see `connectors`). */
+  private sources(): Promise<void> {
+    return this.sourcesLoaded ??= this.loadSources().catch(error => { this.sourcesLoaded = undefined; throw error; });
+  }
+  /** Reads the guard view; `seen` is its fingerprint, read before the rows (a change in between is read again next time). */
+  private async loadSources(seen?: string): Promise<void> {
+    const fingerprint = seen ?? String((await channelGet(this.store, `SELECT ${sourcesFingerprint} AS seen`))!.seen);
+    // A credential another control plane rotated comes with a changed connection: the adapters' credentials follow it.
+    const [connectors, inactive] = await Promise.all([channelAll(this.store, 'SELECT * FROM channel_connectors'),
+      channelAll(this.store, "SELECT provider,app_id,installation_tenant,chat_id FROM channel_chats WHERE state<>'active'"),
+      seen === undefined ? undefined : loadChannelCredentials(this.store)]);
+    this.connectors = new Map(connectors.map(c => [String(c.id), c]));
+    this.inactiveChats = new Set(inactive.map(row => chatKey(row)));
+    this.sourcesSeen = fingerprint;
+  }
+  /** A tick that cannot probe (the previous one still runs) still follows the guard view, one read at a time. */
+  private followSources(): Promise<void> {
+    return this.sourcesFollowing ??= (async () => {
+      await this.sources();
+      const seen = String((await channelGet(this.store, `SELECT ${sourcesFingerprint} AS seen`))!.seen);
+      if (seen !== this.sourcesSeen) await this.loadSources(seen);
+    })().finally(() => { this.sourcesFollowing = undefined; });
+  }
+  /** Reads one connection, and the state of one chat, into the guard view: in one query. */
+  private async readSource(connector: string, chat?: { provider: string; app_id: string; installation_tenant: string; chat_id: string }): Promise<void> {
+    await this.sources();
+    const found = (await channelGet(this.store, `SELECT c.*,(SELECT h.state FROM channel_chats h WHERE h.provider=? AND h.app_id=? AND h.installation_tenant=? AND h.chat_id=? LIMIT 1) AS chat_state
+      FROM (SELECT 1) one LEFT JOIN channel_connectors c ON c.id=?`, chat?.provider ?? null, chat?.app_id ?? null, chat?.installation_tenant ?? null, chat?.chat_id ?? null, connector))!;
+    const { chat_state: state, ...row } = found;
+    if (row.id) this.connectors.set(connector, row as Row); else this.connectors.delete(connector);
+    if (chat?.chat_id) { if (state && state !== 'active') this.inactiveChats.add(chatKey(chat)); else this.inactiveChats.delete(chatKey(chat)); }
+  }
+  /** `connector`, after reading the connection again. */
+  async connectorNow(id: string): Promise<Row> { await this.readSource(id); return this.connector(id); }
+  /** `source`, after reading its connection and chat again. */
+  async sourceNow(e: ChannelEvent): Promise<Row> { await this.readSource(e.connector_id, e.chat_id ? e : undefined); return this.source(e); }
+  /** An enabled connection, as the guard view holds it. */
   connector(id: string): Row {
-    const c = this.store.get('SELECT * FROM channel_connectors WHERE id=? AND enabled=1', id);
-    if (!c) return fail(403, 'channel_connector_inactive'); return c;
+    const c = this.connectors.get(id);
+    if (!c?.enabled) return fail(403, 'channel_connector_inactive'); return c;
   }
+  /** The event's connection is still the one it arrived through, and its chat is active, as the guard view holds them. */
   source(e: ChannelEvent): Row {
     const c = this.connector(e.connector_id);
     if (e.connector_revision !== c.revision) fail(403, 'channel_configuration_changed');
     if (c.provider !== e.provider || c.app_id !== e.app_id || c.installation_tenant !== e.installation_tenant) fail(403, 'channel_source_mismatch');
-    const chat = e.chat_id ? this.store.get('SELECT state FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider, e.app_id, e.installation_tenant, e.chat_id) : undefined;
-    if (chat && chat.state !== 'active') fail(403, 'channel_chat_inactive');
+    if (e.chat_id && this.inactiveChats.has(chatKey(e))) fail(403, 'channel_chat_inactive');
     return c;
   }
-  adapter(c: Row, guard?: () => void): FeishuAdapter {
-    const row = this.store.get('SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref);
+  adapter(c: Row, guard?: () => void | Promise<void>): FeishuAdapter {
+    const row = channelCredentialRows(this.store).find(credential => credential.id === c.credential_ref);
     if (!row) return fail(403, 'channel_credentials_revoked');
     return new FeishuAdapter(c, this.store.secrets.open(row.sealed, 'channel-credential:' + c.credential_ref), this.options.fetch, guard, () => registeredRedactor(this.store));
   }
-  receiveHTTP(id: string, headers: IncomingHttpHeaders, body: Buffer): Json {
+  async receiveHTTP(id: string, headers: IncomingHttpHeaders, body: Buffer): Promise<Json> {
+    await this.sources();
     // One store app has one callback URL. Its verified installation tenant selects an explicitly configured connector.
-    const anchor = this.store.get("SELECT * FROM channel_connectors WHERE id=? AND provider='feishu'", id);
+    const anchor = (await channelGet(this.store, "SELECT * FROM channel_connectors WHERE id=? AND provider='feishu'", id));
     if (!anchor) return fail(403, 'channel_connector_inactive');
     if (anchor.transport !== 'http') fail(403, 'channel_transport_mismatch');
     const data = this.adapter(anchor).verify(headers, body);
@@ -426,44 +531,44 @@ export class ChannelService {
     if ((data.event as Json)?.type === 'app_ticket') return this.appTicket(anchor, headers, body, data);
     const tenant = (data.header as Json)?.tenant_key ?? (data.event as Json)?.tenant_key;
     const c = anchor.application_type === 'saas' && tenant !== anchor.installation_tenant ?
-      this.store.get("SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND installation_tenant=? AND application_type='saas' AND transport='http'", anchor.app_id, String(tenant)) : anchor;
+      (await channelGet(this.store, "SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND installation_tenant=? AND application_type='saas' AND transport='http'", anchor.app_id, String(tenant))) : anchor;
     if (!c) return fail(403, 'channel_source_mismatch');
     // Each selected installation must independently trust the same signed callback.
     this.adapter(c).verify(headers, body);
     return this.accept(c, data);
   }
-  private appTicket(anchor: Row, headers: IncomingHttpHeaders, body: Buffer, data: Json): Json {
+  private async appTicket(anchor: Row, headers: IncomingHttpHeaders, body: Buffer, data: Json): Promise<Json> {
     if (anchor.application_type !== 'saas') fail(403, 'channel_app_ticket_forbidden');
     const event = object(data.event), ticket = text(event.app_ticket, 8192), eventId = text(data.uuid), timestamp = Number(data.ts) * 1000;
     if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > 300_000) fail(400, 'channel_message_stale');
     let receipt: Json = { state: 'ignored' };
-    this.store.transaction(() => {
-      for (const c of this.store.all("SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND application_type='saas' AND enabled=1", anchor.app_id)) {
+    await channelTransaction(this.store, async () => {
+      for (const c of await channelAll(this.store, "SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND application_type='saas' AND enabled=1", anchor.app_id)) {
         try { this.adapter(c).verify(headers, body); } catch { continue; }
-        const previous = this.store.get('SELECT id FROM channel_inbox WHERE connector_id=? AND event_id=?', c.id, eventId);
+        const previous = await channelGet(this.store, 'SELECT id FROM channel_inbox WHERE connector_id=? AND event_id=?', c.id, eventId);
         if (previous) { receipt = { operation_id: previous.id, state: 'completed', duplicate: true }; continue; }
-        const credential = this.store.get('SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref)!;
+        const credential = (await channelGet(this.store, 'SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref))!;
         const secret = this.store.secrets.open(credential.sealed, 'channel-credential:' + c.credential_ref);
-        if (Number(secret.app_ticket_time ?? 0) < timestamp) this.store.run('UPDATE channel_credentials SET sealed=? WHERE id=?',
+        if (Number(secret.app_ticket_time ?? 0) < timestamp) await channelRun(this.store, 'UPDATE channel_credentials SET sealed=? WHERE id=?',
           this.store.secrets.seal({ ...secret, app_ticket: ticket, app_ticket_time: timestamp }, 'channel-credential:' + c.credential_ref), c.credential_ref);
         const id = randomId();
-        this.store.run("INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)", id, c.id, eventId, 'app_ticket:' + eventId,
+        await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)", id, c.id, eventId, 'app_ticket:' + eventId,
           this.store.secrets.seal({ kind: 'app_ticket' }, 'channel-event:' + id), Date.now());
-        this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+        await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
         receipt = { operation_id: id, state: 'completed' };
       }
     });
     return receipt;
   }
   // Only the authenticated official SDK calls this method. There is no HTTP route for SDK input.
-  receiveLongConnection(id: string, envelope: Json): Json {
+  async receiveLongConnection(id: string, envelope: Json): Promise<Json> {
     try {
-      const c = this.connector(id);
+      const c = await this.connectorNow(id);
       if (c.transport !== 'websocket' || c.application_type !== 'enterprise') fail(403, 'channel_transport_mismatch');
-      return this.accept(c, envelope);
+      return await this.accept(c, envelope);
     } catch (error) {
       // The SDK only answers Feishu with a failure, so the event would leave no trace here (#1399).
-      this.longConnectionFailed(id, envelope, error);
+      await this.longConnectionFailed(id, envelope, error);
       throw error;
     }
   }
@@ -472,85 +577,97 @@ export class ChannelService {
    * the event's identifiers and error code but none of its content, under a key of its own so a redelivery or a catch-up of the
    * same message still goes through. The event's chat, if known, syncs its recent history to find what was lost.
    */
-  private longConnectionFailed(id: string, envelope: Json, error: unknown): void {
+  private async longConnectionFailed(id: string, envelope: Json, error: unknown): Promise<void> {
     const code = errorCode(error), header = field(envelope, 'header'), event = field(envelope, 'event'), message = field(event, 'message');
     const type = label(field(header, 'event_type') ?? field(event, 'type')) || 'unknown', eventId = label(field(header, 'event_id') ?? field(envelope, 'uuid'));
     const messageId = label(field(message, 'message_id')), chatId = label(field(message, 'chat_id') ?? field(event, 'chat_id') ?? field(field(event, 'context'), 'open_chat_id'));
     console.warn(`[channels] long-connection event ${type} failed on connector ${id}: ${code}${eventId ? ' (event ' + eventId + ')' : ''}${messageId ? ' (message ' + messageId + ')' : ''}`);
     try {
-      const connector = this.store.get('SELECT * FROM channel_connectors WHERE id=?', id);
-      const chat = connector && chatId ? this.store.get("SELECT id FROM channel_chats WHERE app_id=? AND installation_tenant=? AND chat_id=? AND state='active'",
-        connector.app_id, connector.installation_tenant, chatId) : undefined;
+      const connector = (await channelGet(this.store, 'SELECT * FROM channel_connectors WHERE id=?', id));
+      const chat = connector && chatId ? (await channelGet(this.store, "SELECT id FROM channel_chats WHERE app_id=? AND installation_tenant=? AND chat_id=? AND state='active'",
+        connector.app_id, connector.installation_tenant, chatId)) : undefined;
       const row = randomId(), key = 'failed:' + (eventId || row);
-      this.store.transaction(() => {
-        if (!this.store.run("INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,error,chat_ref,created_at) VALUES(?,?,?,?,?,'failed',?,?,?)",
+      await channelTransaction(this.store, async () => {
+        if (!(await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,error,chat_ref,created_at) VALUES(?,?,?,?,?,'failed',?,?,?)",
           row, id, key, key, this.store.secrets.seal({ kind: 'failed', event_type: type, event_id: eventId, message_id: messageId, chat_id: chatId }, 'channel-event:' + row),
-          code, chat?.id ?? null, Date.now()).changes) this.store.run('UPDATE channel_inbox SET error=? WHERE connector_id=? AND dedup_key=?', code, id, key);
-        if (connector) this.store.run('UPDATE channel_connectors SET last_error=? WHERE id=?', code, id);
+          code, chat?.id ?? null, Date.now())).changes) await channelRun(this.store, 'UPDATE channel_inbox SET error=? WHERE connector_id=? AND dedup_key=?', code, id, key);
+        if (connector) await channelRun(this.store, 'UPDATE channel_connectors SET last_error=? WHERE id=?', code, id);
       });
-      if (chat) this.catchUp(Date.now(), chat.id);
+      if (chat) await this.catchUp(Date.now(), chat.id);
     } catch (failure) { console.error(`[channels] could not record the failed long-connection event on connector ${id}: ${errorCode(failure)}`); }
   }
-  private findInboxDuplicate(connectorId: string, eventId: string, dedupKey: string): Row | undefined {
-    return this.store.get('SELECT id,state FROM channel_inbox WHERE connector_id=? AND event_id=?', connectorId, eventId)
-      ?? this.store.get('SELECT id,state FROM channel_inbox WHERE connector_id=? AND dedup_key=?', connectorId, dedupKey);
+  private async findInboxDuplicate(connectorId: string, eventId: string, dedupKey: string): Promise<Row | undefined> {
+    return await channelGet(this.store, 'SELECT id,state FROM channel_inbox WHERE connector_id=? AND event_id=?', connectorId, eventId)
+      ?? await channelGet(this.store, 'SELECT id,state FROM channel_inbox WHERE connector_id=? AND dedup_key=?', connectorId, dedupKey);
   }
-  private accept(c: Row, data: Json): Json {
+  /**
+   * One short transaction per event. The inbox keys (connector and Feishu event id, connector and message) decide
+   * duplicates: a redelivery racing the first delivery waits for it on the key and then inserts nothing.
+   */
+  private async accept(c: Row, data: Json): Promise<Json> {
     const event = this.adapter(c).normalize(data);
     if (!event) return { state: 'ignored' };
     if (event.kind === 'card' && event.card_action?.card_id && event.card_action?.act) {
-      return this.handleCardAction(c, event);
+      return await this.handleCardAction(c, event);
     }
     const dedupKey = event.kind === 'message' ? 'message:' + event.message_id : event.kind + ':' + event.event_id;
-    const previous = this.findInboxDuplicate(String(c.id), event.event_id, dedupKey);
+    const previous = await this.findInboxDuplicate(String(c.id), event.event_id, dedupKey);
     if (previous) return { operation_id: previous.id, state: previous.state, duplicate: true };
     if (!c.enabled) fail(403, 'channel_connector_inactive');
     // Reading is independent of speaking. A delayed message still belongs in the local ledger.
-    const participation=event.chat_type==='group'?this.store.get(`SELECT b.participation FROM channel_service_bindings b JOIN channel_chats h ON h.id=b.chat_id WHERE h.provider=? AND h.app_id=? AND h.installation_tenant=? AND h.chat_id=? AND b.enabled=1`,
-      event.provider,event.app_id,event.installation_tenant,event.chat_id)?.participation as string|undefined:undefined;
+    const participation=event.chat_type==='group'?(await channelGet(this.store, `SELECT b.participation FROM channel_service_bindings b JOIN channel_chats h ON h.id=b.chat_id WHERE h.provider=? AND h.app_id=? AND h.installation_tenant=? AND h.chat_id=? AND b.enabled=1`,
+      event.provider,event.app_id,event.installation_tenant,event.chat_id))?.participation as string|undefined:undefined;
     const ambient=participation==='all'||participation==='questions'&&asksForHelp(event.content);
     const actionable = event.kind !== 'message' || (event.addressed||ambient) && event.sender_type === 'user' && Math.abs(Date.now() - event.created_at) <= replyWindow;
     // The processing indicator acknowledges a call: a private message, or a group message that @-mentions the bot, in every
     // working mode. A group message without an @ never gets one, even when the assistant follows every message or every
     // question or takes the message into a running turn, so the bot never marks people's conversation.
     const indicates = event.kind === 'message' && actionable && (event.chat_type !== 'group' || !!event.addressed);
-    const id = randomId(); let state = actionable ? 'queued' : 'completed', merged: Row | undefined;
+    const id = randomId(); let state = actionable ? 'queued' : 'completed', merged: Row | undefined, duplicate: Row | undefined, accepted: Row | undefined;
     const cancelSummaryChats: string[] = [];
-    this.store.transaction(() => {
-      this.store.run('INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,?,?)',
-        id, c.id, event.event_id, event.kind === 'message' ? 'message:' + event.message_id : event.kind + ':' + event.event_id,
-        this.store.secrets.seal(event, 'channel-event:' + id), state, Date.now());
-      const chat=this.ledger.accept(event);
+    await channelTransaction(this.store, async () => {
+      if (!(await channelRun(this.store, 'INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,?,?)',
+        id, c.id, event.event_id, dedupKey, this.store.secrets.seal(event, 'channel-event:' + id), state, Date.now())).changes) {
+        duplicate = await this.findInboxDuplicate(String(c.id), event.event_id, dedupKey); return;
+      }
+      const chat=await this.ledger.accept(event);
       if(chat){
-        this.store.run('UPDATE channel_inbox SET chat_ref=? WHERE id=?',chat.id,id);
-        if(assistantMessage(event)&&this.turnMessages.merge(chat.id,this.store.get('SELECT * FROM channel_inbox WHERE id=?',id)!,!!actionable)){state='merged';merged=chat;}
+        await channelRun(this.store, 'UPDATE channel_inbox SET chat_ref=? WHERE id=?',chat.id,id);
+        accepted=chat;
         if (['bot_removed', 'chat_archived'].includes(event.kind)) cancelSummaryChats.push(String(chat.id));
       }
       // A merged message keeps its indicator until the turn's final answer is delivered (see ChannelReactions.wanted).
       if (indicates)
-        this.store.run("INSERT INTO channel_reactions(source_event,state) VALUES(?,'pending')", id);
+        await channelRun(this.store, "INSERT INTO channel_reactions(source_event,state) VALUES(?,'pending')", id);
       if (['audience_changed', 'bot_removed', 'chat_archived', 'uninstalled'].includes(event.kind)) {
-        for (const chat of this.store.all(`SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? ${event.chat_id ? 'AND chat_id=?' : ''}`,
-          event.provider, event.app_id, event.installation_tenant, ...(event.chat_id ? [event.chat_id] : []))) { this.employees.invalidate(chat.id, event.kind); this.members.stale(chat.id); }
+        for (const chat of await channelAll(this.store, `SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? ${event.chat_id ? 'AND chat_id=?' : ''}`,
+          event.provider, event.app_id, event.installation_tenant, ...(event.chat_id ? [event.chat_id] : []))) { await this.employees.invalidate(chat.id, event.kind); await this.members.stale(chat.id); }
       }
-      this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
       // Revocation and audience invalidation are cheap security facts, applied before acknowledgement.
       if (event.kind === 'uninstalled') {
-        for (const row of this.store.all('SELECT id FROM channel_chats WHERE connector_id=?', c.id)) cancelSummaryChats.push(String(row.id));
-        this.store.run('UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', c.id);
-        this.store.run('UPDATE channel_chats SET context_revision=context_revision+1 WHERE connector_id=?', c.id);
-        this.store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='app_uninstalled' WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)", c.id);
-        clearConnectorTopicSummaries(this.store, c.id);
-        this.members.forgetConnector(c.id);
+        for (const row of await channelAll(this.store, 'SELECT id FROM channel_chats WHERE connector_id=?', c.id)) cancelSummaryChats.push(String(row.id));
+        await channelRun(this.store, 'UPDATE channel_connectors SET enabled=0,revision=revision+1 WHERE id=?', c.id);
+        await channelSourcesChanged(this.store);
+        await channelRun(this.store, 'UPDATE channel_chats SET context_revision=context_revision+1 WHERE connector_id=?', c.id);
+        await channelRun(this.store, "UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error='app_uninstalled' WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)", c.id);
+        await clearConnectorTopicSummaries(this.store, c.id);
+        await this.members.forgetConnector(c.id);
       }
     });
+    if (duplicate) return { operation_id: duplicate.id, state: duplicate.state, duplicate: true };
+    // An event that changed the connection or a chat's state is in the guard view before it is acknowledged.
+    if (event.kind !== 'message') await this.readSource(String(c.id), event.chat_id ? event : undefined);
+    // A running turn of the chat takes the message in once it is committed; otherwise a tick starts a turn for it.
+    const row = accepted && assistantMessage(event) ? (await channelGet(this.store, 'SELECT * FROM channel_inbox WHERE id=?', id)) : undefined;
+    if (row && await this.turnMessages.mergeRecorded(accepted!.id, row, !!actionable)) { state = 'merged'; merged = accepted; }
     for (const chatId of new Set(cancelSummaryChats)) this.topicSummaries.cancelChat(chatId);
     // The merged sender's name is looked up in the background, ready for the turn's next model step.
     if (merged) void this.members.resolve(merged, [{ id: event.actor_id, tenant: event.actor_tenant }], 0);
     return { operation_id: id, state };
   }
   async actor(e: ChannelEvent): Promise<ActorContext> {
-    const c = this.source(e);
+    const c = await this.sourceNow(e);
     // The connection supplies only a verified identity; projects are chosen per request by the management assistant.
     const actor = await this.bindings.identities.resolveExternalActor(this.bindings.credential(e), null, undefined, () => { this.source(e); });
     // An organization's app carries its users' authority only inside that organization (#424).
@@ -559,30 +676,32 @@ export class ChannelService {
   /**
    * Feishu turns decide on the stored grants, as console writes do (#708). Before a private-chat turn, a group turn or a chat
    * timer resolves authority, each principal it runs on whose GitHub proof lapsed is checked once, joining a check already in
-   * flight (#846). Resolves when those checks end, or undefined when none is needed. A principal checked here within the last
-   * minute is not checked again for every message: a failing GitHub must not slow each one.
+   * flight (#846). Resolves when those checks end. A principal checked here within the last minute is not checked again for
+   * every message: a failing GitHub must not slow each one.
    */
-  renewal(principals: Iterable<string>, options?: { confined?: boolean }): Promise<void> | undefined {
+  async renewal(principals: Iterable<string>, options?: { confined?: boolean }): Promise<void> { await (await this.startRenewal(principals, options))?.done; }
+  /** Starts the checks `renewal` waits for; resolves to their end once started, or undefined when none is needed. */
+  private async startRenewal(principals: Iterable<string>, options?: { confined?: boolean }): Promise<{ done: Promise<void> } | undefined> {
     const github = this.options.github?.(), now = Date.now(), waits: Promise<void>[] = [];
     if (!github) return;
     for (const [principal, at] of this.renewed) if (now - at >= renewalPause) this.renewed.delete(principal);
     for (const principal of new Set(principals)) {
-      let work = this.renewals.get(principal);
-      if (!work && !this.renewed.has(principal) && github.lapsed(principal, options)) {
-        work = github.renewIfLapsed(principal, options).then(() => {}, () => {}).finally(() => { this.renewals.delete(principal); this.renewed.set(principal, Date.now()); });
-        this.renewals.set(principal, work);
-      }
+      // Asked again after the lapse check: another message may have started the same check meanwhile.
+      if (!this.renewals.has(principal) && !this.renewed.has(principal) && await github.lapsed(principal, options) && !this.renewals.has(principal))
+        this.renewals.set(principal, github.renewIfLapsed(principal, options).then(() => {}, () => {})
+          .finally(() => { this.renewals.delete(principal); this.renewed.set(principal, Date.now()); }));
+      const work = this.renewals.get(principal);
       if (work) waits.push(work);
     }
-    return waits.length ? Promise.all(waits).then(() => {}) : undefined;
+    return waits.length ? { done: Promise.all(waits).then(() => {}) } : undefined;
   }
-  /** Reconciles one principal's GitHub-derived grants synchronously from the warm local member cache when available. */
-  syncPrincipalFromCache(principal: string): void {
-    this.options.github?.()?.syncPrincipalFromCache?.(principal);
+  /** Reconciles one principal's GitHub-derived grants from the warm local member cache when available. */
+  async syncPrincipalFromCache(principal: string): Promise<void> {
+    await this.options.github?.()?.syncPrincipalFromCache?.(principal);
   }
   /** Whether a principal's GitHub proof needs renewal before relying on derived grants. */
-  proofLapsed(principal: string, options?: { confined?: boolean }): boolean {
-    return Boolean(this.options.github?.()?.lapsed(principal, options));
+  async proofLapsed(principal: string, options?: { confined?: boolean }): Promise<boolean> {
+    return Boolean(await this.options.github?.()?.lapsed(principal, options));
   }
   /** A private chat's owner, with the authority the chat's app lets them use (see actor), for work without a live message. */
   personalActor(principal: string, chat: Row, channel: ActorContext['channel']): ActorContext {
@@ -590,23 +709,23 @@ export class ChannelService {
     return owner ? confineActor(actor, owner) : actor;
   }
   /** The organization a chat's app belongs to, or '' for a platform-wide app. */
-  applicationTenant(chat: Row): string { return String(this.store.get('SELECT owner_tenant FROM channel_connectors WHERE id=?', chat.connector_id)?.owner_tenant ?? ''); }
+  applicationTenant(chat: Row): string { return String(this.connectors.get(String(chat.connector_id))?.owner_tenant ?? ''); }
   /** An organization's app carries only that organization's projects, to a private chat as to a group (#424). */
   assertApplicationProject(chat: Row, project: string): void {
     const owner = this.applicationTenant(chat);
-    if (owner && this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', project)?.tenant_id !== owner) fail(403, 'channel_application_scope_forbidden');
+    if (owner && this.store.directory.project(project)?.tenant_id !== owner) fail(403, 'channel_application_scope_forbidden');
   }
   /** The management conversation scope of a private chat: the whole platform, or the app's organization for a confined actor. */
   personalScope(actor: ActorContext): string { const tenant = confinedTenant(actor); return tenant ? 'tenant:' + tenant : 'platform'; }
   /** The bound user's personal management session in a private chat. */
-  private session(actor: ActorContext, e: ChannelEvent): Row {
+  private async session(actor: ActorContext, e: ChannelEvent): Promise<Row> {
     const keys = [e.connector_id, e.installation_tenant, e.actor_tenant, e.actor_id, e.chat_id, '', '', actor.principal_id];
-    const row = this.store.get(`SELECT * FROM channel_sessions WHERE connector_id=? AND installation_tenant=? AND actor_tenant=? AND actor_id=? AND chat_id=? AND thread_id=? AND project_id=? AND principal_id=?`, ...keys);
+    const row = (await channelGet(this.store, `SELECT * FROM channel_sessions WHERE connector_id=? AND installation_tenant=? AND actor_tenant=? AND actor_id=? AND chat_id=? AND thread_id=? AND project_id=? AND principal_id=?`, ...keys));
     if (row) return row;
-    const conversation = (this.management.create(actor, { scope: this.personalScope(actor) }).conversation as Json).id, id = randomId();
-    this.store.run('INSERT INTO channel_sessions(id,connector_id,installation_tenant,actor_tenant,actor_id,chat_id,thread_id,project_id,principal_id,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?)', id, ...keys, String(conversation));
-    this.store.run('UPDATE channel_sessions SET context_revision=(SELECT context_revision FROM channel_chats WHERE connector_id=? AND chat_id=?),connector_revision=? WHERE id=?',e.connector_id,e.chat_id,e.connector_revision,id);
-    return this.store.get('SELECT * FROM channel_sessions WHERE id=?', id)!;
+    const conversation = ((await this.management.create(actor, { scope: this.personalScope(actor) })).conversation as Json).id, id = randomId();
+    await channelRun(this.store, 'INSERT INTO channel_sessions(id,connector_id,installation_tenant,actor_tenant,actor_id,chat_id,thread_id,project_id,principal_id,conversation_id) VALUES(?,?,?,?,?,?,?,?,?,?)', id, ...keys, String(conversation));
+    await channelRun(this.store, 'UPDATE channel_sessions SET context_revision=(SELECT context_revision FROM channel_chats WHERE connector_id=? AND chat_id=?),connector_revision=? WHERE id=?',e.connector_id,e.chat_id,e.connector_revision,id);
+    return (await channelGet(this.store, 'SELECT * FROM channel_sessions WHERE id=?', id))!;
   }
   private url(): string { return (this.options.origin ?? '') + '/#/management'; }
   /** A send-only source for a chat through its app's current connection: no message and no speaker. */
@@ -616,15 +735,16 @@ export class ChannelService {
       chat_id: chat.chat_id, chat_type: chat.chat_type, message_id: '', event_id: '', thread_id: '', created_at: Date.now(), kind: 'message', content: '' };
   }
   /** Queues a card to a chat once per key; the protection is checked again right before sending. */
-  post(chat: Row, message: string, key: string, source: string, protection: Json, replyTarget?: ResolvedReplyTarget): string {
+  async post(chat: Row, message: string, key: string, source: string, protection: Json, replyTarget?: ResolvedReplyTarget): Promise<string> {
+    await this.readSource(String(chat.connector_id));
     return this.queue(this.chatEvent(chat), card(message), key, source, protection, false, false, undefined, [], replyTarget);
   }
   personalCardFence(chat: Row, principalId: string): string {
     return digest(JSON.stringify(['personal-card', chat.id, principalId, revision(this.store, principalId), chat.context_revision]));
   }
-  private prepareRichCard(chat: Row, staged: StagedFeishuCard, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string }): { content: Json; card_id?: string; fallback_text: string } {
+  private async prepareRichCard(chat: Row, staged: StagedFeishuCard, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string }): Promise<{ content: Json; card_id?: string; fallback_text: string }> {
     if (staged.interactive) {
-      const created = this.cards.create({
+      const created = await this.cards.create({
         connector_id: chat.connector_id, chat_id: chat.id, chat_type: chat.chat_type as 'p2p' | 'group',
         owner_kind: owner.kind, owner_id: owner.id, fence: owner.fence,
         spec: staged.spec, state: staged.state, footer_note: options?.footerNote, console_url: options?.consoleUrl,
@@ -635,45 +755,46 @@ export class ChannelService {
     return { content: rendered.card, fallback_text: staged.fallback_text || rendered.summary };
   }
   /** Queues a rich Feishu Card JSON 2.0 (static or interactive) to a chat once per key. */
-  postCard(chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string; replyTarget?: ResolvedReplyTarget }): string {
+  async postCard(chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { footerNote?: string; consoleUrl?: string; replyTarget?: ResolvedReplyTarget }): Promise<string> {
+    await this.readSource(String(chat.connector_id));
     return this.queueRichCard(this.chatEvent(chat), chat, staged, key, source, protection, owner, options);
   }
-  private queueRichCard(e: ChannelEvent, chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { resources?: string[]; replyTarget?: ResolvedReplyTarget; footerNote?: string; consoleUrl?: string }): string {
-    const previous = this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?', key);
+  private async queueRichCard(e: ChannelEvent, chat: Row, staged: StagedFeishuCard, key: string, source: string, protection: Json, owner: { kind: 'personal' | 'group'; id: string; fence: string }, options?: { resources?: string[]; replyTarget?: ResolvedReplyTarget; footerNote?: string; consoleUrl?: string }): Promise<string> {
+    const previous = await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key);
     if (previous) return previous.id;
-    const prepared = this.prepareRichCard(chat, staged, owner, { footerNote: options?.footerNote, consoleUrl: options?.consoleUrl });
+    const prepared = await this.prepareRichCard(chat, staged, owner, { footerNote: options?.footerNote, consoleUrl: options?.consoleUrl });
     return this.queue(e, prepared.content, key, source, protection, false, false, undefined, options?.resources ?? [], options?.replyTarget,
       { rich_card: true, ...(prepared.card_id ? { card_id: prepared.card_id } : {}), card_fallback: prepared.fallback_text });
   }
-  private guardInteractiveCard(cardRow: Row, chat: Row, actor?: { actor_id: string; actor_tenant: string }): void {
+  private async guardInteractiveCard(cardRow: Row, chat: Row, actor?: { actor_id: string; actor_tenant: string }): Promise<void> {
     if (chat.state !== 'active') fail(403, 'channel_chat_inactive');
     if (Date.now() > Number(cardRow.expires_at)) fail(409, 'channel_card_expired');
     if (cardRow.owner_kind === 'personal') {
-      const owner = this.schedules.owner(chat, String(cardRow.owner_id));
+      const owner = await this.schedules.owner(chat, String(cardRow.owner_id));
       if (actor && (owner.actor_id !== actor.actor_id || owner.actor_tenant !== actor.actor_tenant)) fail(403, 'channel_card_actor_forbidden');
       if (this.personalCardFence(chat, String(cardRow.owner_id)) !== cardRow.fence) fail(409, 'conversation_source_changed');
       return;
     }
-    const binding = this.serviceBindings.active(chat.id);
+    const binding = await this.serviceBindings.active(chat.id);
     if (!binding || binding.id !== cardRow.owner_id) return fail(409, 'conversation_source_changed');
-    this.serviceBindings.assertUsable(binding);
-    if (this.serviceBindings.fence(chat.id) !== cardRow.fence) fail(409, 'conversation_source_changed');
+    await this.serviceBindings.assertUsable(binding);
+    if (await this.serviceBindings.fence(chat.id) !== cardRow.fence) fail(409, 'conversation_source_changed');
   }
-  private handleCardAction(c: Row, event: ChannelEvent): Json {
+  private async handleCardAction(c: Row, event: ChannelEvent): Promise<Json> {
     if (!c.enabled) fail(403, 'channel_connector_inactive');
     const action = event.card_action!;
-    const cardRow = this.cards.get(action.card_id!, c.id);
+    const cardRow = await this.cards.get(action.card_id!, c.id);
     const toast = (type: 'info' | 'success' | 'warning' | 'error', content: string) => ({ toast: { type, content } });
-    const previous = this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
+    const previous = await this.findInboxDuplicate(String(c.id), event.event_id, 'card:' + event.event_id);
     if (previous) {
       // Idempotent retry recovery: if Feishu retried a view/page/filter callback because the initial synchronous
       // response timed out or dropped, re-return the currently persisted card state without advancing state again.
       if (cardRow && !action.act!.startsWith('a:')) {
-        const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', cardRow.chat_id);
+        const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', cardRow.chat_id));
         if (chat && chat.chat_id === event.chat_id && chat.app_id === event.app_id && chat.installation_tenant === event.installation_tenant
           && (!cardRow.remote_message_id || cardRow.remote_message_id === event.message_id)) {
           try {
-            this.guardInteractiveCard(cardRow, chat, { actor_id: event.actor_id, actor_tenant: event.actor_tenant });
+            await this.guardInteractiveCard(cardRow, chat, { actor_id: event.actor_id, actor_tenant: event.actor_tenant });
             const { spec, footer_note, console_url } = this.cards.openSpec(cardRow);
             const { card: currentCard } = renderFeishuCard(spec, JSON.parse(cardRow.state), cardRow.id, { footerNote: footer_note, consoleUrl: console_url });
             const safeCard = publicContent(currentCard, registeredRedactor(this.store)) as Json;
@@ -683,24 +804,24 @@ export class ChannelService {
       }
       return toast('info', '操作已处理');
     }
-    const recordIgnored = () => {
+    const recordIgnored = async () => {
       const id = randomId();
-      this.store.run("INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)",
+      await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at) VALUES(?,?,?,?,?,'completed',?)",
         id, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + id), Date.now());
-      this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', Date.now(), c.id);
     };
-    if (!cardRow) { recordIgnored(); return toast('warning', '卡片已失效，无法更新'); }
-    const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', cardRow.chat_id);
+    if (!cardRow) { await recordIgnored(); return toast('warning', '卡片已失效，无法更新'); }
+    const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', cardRow.chat_id));
     if (!chat || chat.chat_id !== event.chat_id || chat.app_id !== event.app_id || chat.installation_tenant !== event.installation_tenant) {
-      recordIgnored(); return toast('warning', '卡片会话不匹配');
+      await recordIgnored(); return toast('warning', '卡片会话不匹配');
     }
     if (cardRow.remote_message_id && cardRow.remote_message_id !== event.message_id) {
-      recordIgnored(); return toast('warning', '卡片消息不匹配');
+      await recordIgnored(); return toast('warning', '卡片消息不匹配');
     }
     try {
-      this.guardInteractiveCard(cardRow, chat, { actor_id: event.actor_id, actor_tenant: event.actor_tenant });
+      await this.guardInteractiveCard(cardRow, chat, { actor_id: event.actor_id, actor_tenant: event.actor_tenant });
     } catch (error) {
-      recordIgnored();
+      await recordIgnored();
       const code = errorCode(error);
       if (code === 'channel_card_expired') return toast('warning', '卡片已超过 14 天可更新期限');
       if (code === 'channel_card_actor_forbidden') return toast('error', '无权操作他人的私聊卡片');
@@ -710,27 +831,27 @@ export class ChannelService {
     try {
       opened = this.cards.openSpec(cardRow);
     } catch {
-      recordIgnored();
+      await recordIgnored();
       return toast('warning', '卡片数据已失效，无法更新');
     }
     const { spec, footer_note, console_url } = opened;
     const currentState = JSON.parse(cardRow.state);
     const outcome = applyInteractiveCardAction(spec, currentState, cardRow.id, action.act!, action.option);
-    if (outcome.kind === 'invalid') { recordIgnored(); return toast('warning', outcome.toast); }
+    if (outcome.kind === 'invalid') { await recordIgnored(); return toast('warning', outcome.toast); }
     if (outcome.kind === 'update') {
       const { card: nextCard } = renderFeishuCard(spec, outcome.nextState, cardRow.id, { footerNote: footer_note, consoleUrl: console_url });
       const safeCard = publicContent(nextCard, registeredRedactor(this.store)) as Json;
       let updated = false;
-      this.store.transaction(() => {
-        const nextRev = this.cards.saveState(cardRow.id, Number(cardRow.revision), outcome.nextState);
+      await channelTransaction(this.store, async () => {
+        const nextRev = await this.cards.saveState(cardRow.id, Number(cardRow.revision), outcome.nextState);
         if (!nextRev) return;
         const now = Date.now(), inboxId = randomId();
-        this.store.run("INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'completed',?,?)",
+        await channelRun(this.store, "INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'completed',?,?)",
           inboxId, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(event, 'channel-event:' + inboxId), chat.id, now);
-        this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', now, c.id);
+        await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', now, c.id);
         // Keep the local message ledger synchronized immediately alongside the synchronous callback card response.
-        if (event.message_id && this.store.get('SELECT 1 FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, event.message_id)) {
-          this.ledger.merge(chat, { message_id: event.message_id, sender_id: c.bot_open_id, sender_tenant: c.installation_tenant, sender_type: 'app',
+        if (event.message_id && await channelGet(this.store, 'SELECT 1 FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, event.message_id)) {
+          await this.ledger.merge(chat, { message_id: event.message_id, sender_id: c.bot_open_id, sender_tenant: c.installation_tenant, sender_type: 'app',
             message_type: 'interactive', content: cardText(safeCard), raw_content: JSON.stringify(safeCard),
             created_at: now, updated_at: now, parent_id: '', root_id: '', thread_id: '', deleted: false }, 'live');
         }
@@ -744,7 +865,7 @@ export class ChannelService {
     }
     // Follow-up action: enter the standard inbound message pipeline attributed to the clicking user.
     const now = Date.now();
-    const cardMsg = event.message_id ? this.store.get('SELECT root_id, thread_id FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, event.message_id) : undefined;
+    const cardMsg = event.message_id ? (await channelGet(this.store, 'SELECT root_id, thread_id FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, event.message_id)) : undefined;
     const synthetic: ChannelEvent = {
       provider: 'feishu', connector_id: c.id, connector_revision: c.revision,
       app_id: c.app_id, installation_tenant: c.installation_tenant,
@@ -759,12 +880,15 @@ export class ChannelService {
       mentions: chat.chat_type === 'group' ? [{ key: '@_card', actor_id: c.bot_open_id, name: c.app_name || '', is_self: true }] : [],
     };
     const inboxId = randomId();
-    this.store.transaction(() => {
-      this.store.run("INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'queued',?,?)",
-        inboxId, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(synthetic, 'channel-event:' + inboxId), chat.id, now);
-      this.ledger.accept(synthetic);
-      this.store.run('UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', now, c.id);
+    const accepted = await channelTransaction(this.store, async () => {
+      // A redelivered click that raced the first one finds its row on the inbox key and starts nothing.
+      if (!(await channelRun(this.store, "INSERT OR IGNORE INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,chat_ref,created_at) VALUES(?,?,?,?,?,'queued',?,?)",
+        inboxId, c.id, event.event_id, 'card:' + event.event_id, this.store.secrets.seal(synthetic, 'channel-event:' + inboxId), chat.id, now)).changes) return false;
+      await this.ledger.accept(synthetic);
+      await channelRun(this.store, 'UPDATE channel_connectors SET last_received_at=?,last_error=NULL WHERE id=?', now, c.id);
+      return true;
     });
+    if (!accepted) return toast('info', '操作已处理');
     void this.tick();
     return toast('success', `已发起：${outcome.label}`);
   }
@@ -776,18 +900,18 @@ export class ChannelService {
    * 同意 or 拒绝 (the management assistant decides it), except through an organization's app, which confines them: there it
    * is decided on 待处理 only.
    */
-  private onboardingNotice(principals: string[], notice: string, about: RequestNotice): void {
+  private async onboardingNotice(principals: string[], notice: string, about: RequestNotice): Promise<void> {
     const link = this.options.origin ? '\n' + this.options.origin + (about.audience === 'super_admin' ? '/#/inbox'
       : about.state === 'approved' ? '/#/projects/' + about.repository_id + '/management' : '/#/management') : '';
-    for (const principal of principals) for (const row of this.store.all("SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id WHERE o.principal_id=? AND c.chat_type='p2p'", principal)) {
+    for (const principal of principals) for (const row of (await channelAll(this.store, "SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id WHERE o.principal_id=? AND c.chat_type='p2p'", principal))) {
       try {
-        const chat = this.employees.chat(String(row.id)), application = this.applicationTenant(chat);
+        const chat = await this.employees.chat(String(row.id)), application = this.applicationTenant(chat);
         if (application && application !== about.tenant) continue;
-        this.schedules.owner(chat, principal);
+        await this.schedules.owner(chat, principal);
         const decide = about.audience !== 'super_admin' ? '' : application ? '\n在控制台「待处理」的启动申请里同意或拒绝。'
           : '\n直接回复「同意」即可启动，拒绝请回复「拒绝」并写明原因；也可以在控制台「待处理」里处理。';
         const text = notice + decide + link;
-        this.post(chat, text, `onboarding-request:${about.request_id}:${about.state}:${chat.id}`, `onboarding-request:${about.request_id}`, { kind: 'onboarding_request', ...about, chat_id: chat.id, principal_id: principal });
+        await this.post(chat, text, `onboarding-request:${about.request_id}:${about.state}:${chat.id}`, `onboarding-request:${about.request_id}`, { kind: 'onboarding_request', ...about, chat_id: chat.id, principal_id: principal });
       } catch (error) { if (!(error instanceof HttpError)) throw error; }
     }
   }
@@ -801,16 +925,31 @@ export class ChannelService {
   /** A project notification destination (#312): a private chat of its own bound owner, or a bound group a manager of its binding
    * may use for a project in its scope. Since #330 a project's schedule panel registers a chosen chat through this on save,
    * once per chat, project and registrant; schedules consume the sealed registration, which never proves delivery. */
-  registerDestination(actor: ActorContext, id: string, input: Json): Json {
+  async registerDestination(actor: ActorContext, id: string, input: Json): Promise<Json> {
+    const { chat, project, event, protection, key } = await this.destinationRegistration(actor, id, input);
+    return channelTransaction(this.store, async () => {
+      const existing = await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key);
+      const created = existing?.id ?? await this.queue(event, card('通知目的地已登记，尚未发送。'), key, undefined, protection, true);
+      if (!existing) this.store.audit(actor.principal_id, 'channel.destination.registered', created, project);
+      return { id: created, chat_id: chat.id, chat_type: chat.chat_type, project_id: project };
+    });
+  }
+  /** The registration `registerDestination` made, with every check it made. */
+  async registeredDestination(actor: ActorContext, id: string, input: Json): Promise<string> {
+    const { key } = await this.destinationRegistration(actor, id, input);
+    const row = (await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key));
+    return row ? String(row.id) : fail(409, 'channel_destination_unregistered');
+  }
+  private async destinationRegistration(actor: ActorContext, id: string, input: Json): Promise<{ chat: Row; project: string; event: ChannelEvent; protection: Json; key: string }> {
     fields(input, ['project_id']); assertCurrent(actor);
-    const project = text(input.project_id), chat = this.employees.chat(id), c = this.connector(chat.connector_id);
+    const project = text(input.project_id), chat = await this.employees.chat(id), c = await this.connectorNow(chat.connector_id);
     authorize(actor, 'schedules.manage', { project_id: project });
     this.assertApplicationProject(chat, project);
     const base = { provider: 'feishu' as const, connector_id: c.id, connector_revision: c.revision, app_id: chat.app_id, installation_tenant: chat.installation_tenant,
       chat_id: chat.chat_id, chat_type: chat.chat_type, message_id: '', event_id: '', thread_id: '', created_at: Date.now(), kind: 'message' as const, content: '' };
     let event: ChannelEvent, protection: Json;
     if (chat.chat_type === 'p2p') {
-      const owner = this.store.get('SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id);
+      const owner = (await channelGet(this.store, 'SELECT * FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id));
       if (!owner) return fail(403, 'channel_destination_forbidden');
       const identity = this.employees.feishuIdentity(chat, actor.principal_id, { actor: owner.actor_id, tenant: owner.actor_tenant });
       if (identity.external_actor !== owner.actor_id || identity.external_tenant !== owner.actor_tenant) fail(403, 'channel_destination_forbidden');
@@ -818,7 +957,7 @@ export class ChannelService {
       event = { ...base, actor_tenant: owner.actor_tenant, actor_id: owner.actor_id };
       protection = { principal_id: actor.principal_id, project_id: project, chat_id: chat.id };
     } else {
-      const binding = this.serviceBindings.canView(actor, chat.id);
+      const binding = await this.serviceBindings.canView(actor, chat.id);
       if (!binding?.enabled) return fail(403, 'channel_destination_forbidden');
       if (!this.serviceBindings.reachable(binding, project, ['tasks.read'])) fail(403, 'channel_service_scope_paused');
       event = { ...base, actor_tenant: '', actor_id: '' };
@@ -826,45 +965,42 @@ export class ChannelService {
     }
     // One registration per chat, project and registrant.
     const key = 'destination:' + digest(JSON.stringify([chat.id, project, actor.principal_id]));
-    return this.store.transaction(() => {
-      const existing = this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?', key);
-      const created = existing?.id ?? this.queue(event, card('通知目的地已登记，尚未发送。'), key, undefined, protection, true);
-      if (!existing) this.store.audit(actor.principal_id, 'channel.destination.registered', created, project);
-      return { id: created, chat_id: chat.id, chat_type: chat.chat_type, project_id: project };
-    });
+    return { chat, project, event, protection, key };
   }
   /** A group destination stays usable while the group's enabled binding still reaches the project. */
-  groupDestination(e: ChannelEvent, project: string): void {
-    const chat = this.store.get('SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider, e.app_id, e.installation_tenant, e.chat_id);
-    const binding = chat && this.serviceBindings.active(chat.id);
+  async groupDestination(e: ChannelEvent, project: string): Promise<void> {
+    const chat = (await channelGet(this.store, 'SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider, e.app_id, e.installation_tenant, e.chat_id));
+    const binding = chat && await this.serviceBindings.active(chat.id);
     if (!binding) return fail(403, 'schedule_destination_binding_required');
-    this.serviceBindings.assertUsable(binding);
+    await this.serviceBindings.assertUsable(binding);
     if (!this.serviceBindings.reachable(binding, project, ['tasks.read'])) fail(403, 'channel_service_scope_paused');
   }
-  private queue(e: ChannelEvent, content: Json, key: string, source?: string, protection?: Json, registered = false, direct = false, update?: string, resources: string[] = [], replyTarget?: ResolvedReplyTarget, extra?: { rich_card?: boolean; card_id?: string; card_fallback?: string }): string {
-    const previous = this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?', key); if (previous) return previous.id;
+  /** Queues one outgoing message per idempotency key; a key already queued, now or by a racing writer, keeps its row. */
+  private async queue(e: ChannelEvent, content: Json, key: string, source?: string, protection?: Json, registered = false, direct = false, update?: string, resources: string[] = [], replyTarget?: ResolvedReplyTarget, extra?: { rich_card?: boolean; card_id?: string; card_fallback?: string }): Promise<string> {
+    const previous = await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key); if (previous) return previous.id;
     const explicitReply = !direct && replyTarget?.reply_to && !replyTarget.reply_to.startsWith('card-act-')
       ? { reply_to: replyTarget.reply_to, reply_in_thread: !!replyTarget.reply_in_thread, ...(replyTarget.thread_id ? { reply_thread_id: replyTarget.thread_id } : {}) }
       : {};
     const id = randomId(), delivery: ChannelDelivery = { receive_id: direct ? e.actor_id : e.chat_id, receive_id_type: direct ? 'open_id' : 'chat_id', content, resources, format_version: 2,
       ...explicitReply, ...(update ? { message_id: update } : {}), ...(extra ?? {}) };
-    this.store.run('INSERT INTO channel_outbox(id,connector_id,idempotency_key,source_event,payload,state,next_attempt,created_at) VALUES(?,?,?,?,?,?,?,?)', id, e.connector_id, key, source ?? null,
-      this.store.secrets.seal({ event: {...e,content:'',raw_content:''}, delivery, protection }, 'channel-outbox:' + id), registered ? 'registered' : 'queued', Date.now(), Date.now());
+    if (!(await channelRun(this.store, 'INSERT OR IGNORE INTO channel_outbox(id,connector_id,idempotency_key,source_event,payload,state,next_attempt,created_at) VALUES(?,?,?,?,?,?,?,?)', id, e.connector_id, key, source ?? null,
+      this.store.secrets.seal({ event: {...e,content:'',raw_content:''}, delivery, protection }, 'channel-outbox:' + id), registered ? 'registered' : 'queued', Date.now(), Date.now())).changes)
+      return (await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?', key))!.id;
     return id;
   }
   private async process(row: Row): Promise<void> {
     const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
-    if (['uninstalled', 'audience_changed', 'message_recalled', 'bot_removed', 'chat_archived'].includes(e.kind)) { this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return; }
-    this.source(e);
+    if (['uninstalled', 'audience_changed', 'message_recalled', 'bot_removed', 'chat_archived'].includes(e.kind)) { await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return; }
+    await this.sourceNow(e);
     if (e.kind === 'bot_added') {
       // The join card carries the pending group's id so a maintainer lands on that group's binding page (#21).
       // The page and the save both re-check identity, membership and project authority; the link itself grants nothing.
-      const chat = this.store.get('SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+      const chat = await channelGet(this.store, 'SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
         e.provider, e.app_id, e.installation_tenant, e.chat_id);
       const link = this.options.origin && chat ? `${this.options.origin}/#/identity/feishu/groups/${String(chat.id)}` : undefined;
-      this.queue(e, card('机器人会在应用获准的可见范围内记录本群消息并同步历史，仅查询本地记录；平台不可见或未同步的内容会标明。群聊助手须由已绑定飞书、对相关仓库有配置权限的维护人另行启用，并选择仓库范围、权限与助手模型。点击下方链接可直接为这个群创建绑定；只有已绑定飞书、仍在本群且对目标仓库有配置权限的成员能完成保存。',
+      await this.queue(e, card('机器人会在应用获准的可见范围内记录本群消息并同步历史，仅查询本地记录；平台不可见或未同步的内容会标明。群聊助手须由已绑定飞书、对相关仓库有配置权限的维护人另行启用，并选择仓库范围、权限与助手模型。点击下方链接可直接为这个群创建绑定；只有已绑定飞书、仍在本群且对目标仓库有配置权限的成员能完成保存。',
         link, undefined, '为这个群创建绑定'), row.id + ':notice', row.id);
-      this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return;
+      await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return;
     }
     // Result cards no longer carry refresh actions; a click on an older card is answered as stale.
     if (e.kind === 'card') return fail(409, 'channel_card_stale');
@@ -875,102 +1011,118 @@ export class ChannelService {
     if (consoleCode) {
       // The console issued this code for the chosen bot; this private-chat message is the proof, so one message binds.
       await this.bindings.redeem(consoleCode[1]!, e);
-      reply('双端身份绑定成功。这个飞书账号已绑定到你在控制台登录的平台账户；绑定本身不会增加项目权限。');
+      await reply('双端身份绑定成功。这个飞书账号已绑定到你在控制台登录的平台账户；绑定本身不会增加项目权限。');
     } else if (['绑定', '/bind', '重新认证', '/reauth'].includes(content)) {
-      const binding = this.bindings.begin(e);
-      reply('飞书身份认证字符串（五分钟内有效，仅可使用一次）：\n' + binding.code + '\n请在控制台「个人设置 → 我的飞书」选择本机器人，粘贴认证字符串，核对当前平台账户后确认绑定。请勿转发认证字符串。可使用本地账户或 GitHub 登录，绑定不会授予项目权限。' + (this.options.origin ? '\n也可打开下方链接，登录后回到原私聊确认。' : ''),
+      const binding = await this.bindings.begin(e);
+      await reply('飞书身份认证字符串（五分钟内有效，仅可使用一次）：\n' + binding.code + '\n请在控制台「个人设置 → 我的飞书」选择本机器人，粘贴认证字符串，核对当前平台账户后确认绑定。请勿转发认证字符串。可使用本地账户或 GitHub 登录，绑定不会授予项目权限。' + (this.options.origin ? '\n也可打开下方链接，登录后回到原私聊确认。' : ''),
         this.options.origin ? this.options.origin + '/auth/channels/start?challenge=' + binding.challenge : undefined);
     } else if (/^(确认绑定|\/confirm) /.test(content)) {
-      await this.bindings.confirm(e, content.slice(content.indexOf(' ') + 1).trim()); reply('双端身份绑定成功。项目权限仍由统一授权服务决定。');
+      await this.bindings.confirm(e, content.slice(content.indexOf(' ') + 1).trim()); await reply('双端身份绑定成功。项目权限仍由统一授权服务决定。');
     } else if (['解绑', '/unbind'].includes(content)) {
-      await this.bindings.unlink(e); reply('已解绑。后续消息和旧卡片将重新检查当前身份。');
+      await this.bindings.unlink(e); await reply('已解绑。后续消息和旧卡片将重新检查当前身份。');
     } else if (['身份', '/identity'].includes(content)) {
       if (e.chat_type !== 'p2p') fail(403, 'binding_private_chat_required');
       const principal = await this.bindings.identities.resolveExternalPrincipal(this.bindings.credential(e));
-      reply(principal ? '此飞书身份已绑定。授权与绑定列表请登录后台身份页查看；发送“重新认证”可重新证明双端。' : '尚未绑定。请发送“绑定”。');
+      await reply(principal ? '此飞书身份已绑定。授权与绑定列表请登录后台身份页查看；发送“重新认证”可重新证明双端。' : '尚未绑定。请发送“绑定”。');
     } else {
-      const chat = this.store.get('SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider,e.app_id,e.installation_tenant,e.chat_id);
+      const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', e.provider,e.app_id,e.installation_tenant,e.chat_id));
       // A bound group is served by its service role; legacy employees no longer receive messages.
-      const binding = chat && e.chat_type==='group' ? this.serviceBindings.active(chat.id) : undefined;
+      const binding = chat && e.chat_type==='group' ? await this.serviceBindings.active(chat.id) : undefined;
       if(e.chat_type==='p2p'){
         if(!chat)return fail(403,'channel_chat_not_found');
         // While a GitHub check for the chat's owner runs (#846), its later messages wait behind the first, in order.
-        if(this.business.has(chat.id)){this.store.run("UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;}
+        if(this.business.has(chat.id)){await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;}
         await this.personalMessage(row,e,chat,content);return;
       }
       if (binding && chat) {
         if (this.business.has(chat.id)) {
-          if(!this.turnMessages.merge(chat.id,row,this.needsReply(e,binding)))this.store.run("UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);
+          if(!this.turnMessages.merge(chat.id,row,this.needsReply(e,binding)))await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);
           else void this.members.resolve(chat,[{id:e.actor_id,tenant:e.actor_tenant}],0);
           return;
         }
-        const work = this.serviceMessage(row,e,chat,binding).catch(error=>{
+        const work = this.serviceMessage(row,e,chat,binding).catch(async error=>{
           // A turn paused for an update (#1463) keeps what it took in; its message waits to continue it, with no failure card.
-          if(isPaused(error)){this.store.run("UPDATE channel_inbox SET state='queued',error=? WHERE id=?",error.code,row.id);return;}
-          const turn=this.store.get('SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,row.id);
-          const mergedDirect=turn?this.turnHasDirectMention(String(turn.id)):false;
-          if(turn)this.turnMessages.release(turn.id);
+          if(isPaused(error)){await channelRun(this.store, "UPDATE channel_inbox SET state='queued',error=? WHERE id=?",error.code,row.id);return;}
+          const turn=(await channelGet(this.store, 'SELECT id,error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,row.id));
+          // Read before the release: it returns the turn's merged inputs to the inbox.
+          const mergedDirect=turn?await this.turnHasDirectMention(String(turn.id)):false;
+          if(turn)await this.turnMessages.release(turn.id);
           if(this.stopped)return;
-          this.store.run("UPDATE channel_inbox SET state='failed',error=? WHERE id=?",errorCode(error),row.id);
-          this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect);
-        }).finally(()=>this.business.delete(chat.id));
+          await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?",errorCode(error),row.id);
+          await this.handleGroupServiceFailure(row,e,chat,binding,error,turn?.error_detail?String(turn.error_detail):undefined,mergedDirect);
+        }).catch(error=>console.error('[channels] group message failure not recorded:',errorCode(error))).finally(()=>this.business.delete(chat.id));
         this.business.set(chat.id,work);return;
       }
-      reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在私聊发送“绑定”。');
+      await reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在私聊发送“绑定”。');
     }
-    this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
+    await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
   }
   private async personalMessage(row:Row,e:ChannelEvent,chat:Row,content:string):Promise<void>{
     let actor=await this.actor(e);
     const confined=Boolean(confinedTenant(actor));
     // A lapsed GitHub proof is checked first (#846). The check runs in the background and the message waits in the inbox, so a
     // slow GitHub never holds up other chats; the next tick takes the message again with the grants the check left.
-    const renewal=this.renewal([actor.principal_id],{confined});
+    const renewal=await this.startRenewal([actor.principal_id],{confined});
     if(renewal){
-      this.business.set(chat.id,renewal.finally(()=>this.business.delete(chat.id)));
-      this.store.run("UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;
+      this.business.set(chat.id,renewal.done.finally(()=>this.business.delete(chat.id)));
+      await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;
     }
-    if(confined&&!this.management.service.projects(actor).length&&!this.proofLapsed(actor.principal_id,{confined:true})){
-      this.syncPrincipalFromCache(actor.principal_id);
+    // Through an organization's app, a super administrator's grants come from the member cache (their platform grant is
+    // stripped there): reconcile them once before deciding the person has nothing to manage.
+    if(confined&&!this.management.service.projects(actor).length&&!await this.proofLapsed(actor.principal_id,{confined:true})){
+      await this.syncPrincipalFromCache(actor.principal_id);
       actor=await this.actor(e);
     }
-    this.employees.personalOwner(chat.id,e,actor);
+    await this.employees.personalOwner(chat.id,e,actor);
     // Through an organization's app a person without any project there has nothing to manage; one whose GitHub authorization
     // GitHub no longer accepts is told to sign in again instead.
     if(confinedTenant(actor)&&!this.management.service.projects(actor).length)
-      fail(403,githubProof(this.store,actor.principal_id)?.state==='reauthorize'?'github_reauthorization_required':'channel_application_tenant_forbidden');
+      fail(403,(await githubProof(this.store,actor.principal_id))?.state==='reauthorize'?'github_reauthorization_required':'channel_application_tenant_forbidden');
     const revision=chat.context_revision;
-    restrictActor(actor,()=>{
-      if(this.stopped)fail(409,'channel_stopped');
-      this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
-      if(this.store.get('SELECT context_revision FROM channel_chats WHERE id=?',chat.id)?.context_revision!==revision)fail(409,'conversation_source_changed');
-    });
-    let session=this.session(actor,e);
-    if(this.store.get("SELECT 1 FROM management_messages WHERE conversation_id=? AND state IN ('pending','running')",session.conversation_id)){
-      if(!this.turnMessages.merge(chat.id,row,true))this.store.run("UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);
+    // Authorization calls this guard synchronously: it sees a stop. The person's hold on the chat and the chat's context
+    // revision are read again by the conversation's source guard (management.sourceGuard) before each model step.
+    restrictActor(actor,()=>{ if(this.stopped)fail(409,'channel_stopped'); });
+    let session=await this.session(actor,e);
+    if((await this.store.pg.sql`SELECT 1 FROM management_messages WHERE conversation_id=${String(session.conversation_id)} AND state IN ('pending','running') LIMIT 1`).length){
+      if(!this.turnMessages.merge(chat.id,row,true))await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);
       else void this.members.resolve(chat,[{id:e.actor_id,tenant:e.actor_tenant}],0);
       return;
+    }
+    // Per-chat order: an earlier message waiting again (one the last turn took in but did not answer) starts the next turn,
+    // and this one joins it; the last turn may have ended while this message was being taken.
+    if((await channelGet(this.store, "SELECT 1 FROM channel_inbox WHERE chat_ref=? AND state='queued' AND id<>? AND created_at<?",chat.id,row.id,row.created_at))){
+      await channelRun(this.store, "UPDATE channel_inbox SET state='queued' WHERE id=?",row.id);return;
     }
     if(e.created_at<session.last_message_at)fail(409,'channel_message_out_of_order');
     if(session.context_revision!==revision||session.connector_revision!==e.connector_revision){
       // Only authorization changes or explicit history erasure replace the conversation.
-      const conversation=(this.management.create(actor,{scope:this.personalScope(actor)}).conversation as Json).id;
-      this.store.run('UPDATE channel_sessions SET conversation_id=?,context_revision=?,connector_revision=? WHERE id=?',String(conversation),revision,e.connector_revision,session.id);
-      session=this.store.get('SELECT * FROM channel_sessions WHERE id=?',session.id)!;
+      const conversation=((await this.management.create(actor,{scope:this.personalScope(actor)})).conversation as Json).id;
+      await channelRun(this.store, 'UPDATE channel_sessions SET conversation_id=?,context_revision=?,connector_revision=? WHERE id=?',String(conversation),revision,e.connector_revision,session.id);
+      session=(await channelGet(this.store, 'SELECT * FROM channel_sessions WHERE id=?',session.id))!;
     }
     const request=privateMessageText(content);
-    const message=this.management.send(actor,session.conversation_id,{content:request,source_message:'feishu:'+row.id});
-    this.store.run('UPDATE channel_sessions SET last_message_at=? WHERE id=?',e.created_at,session.id);
-    this.store.run("UPDATE channel_inbox SET state='submitted',conversation_id=?,message_id=?,context_revision=? WHERE id=?",session.conversation_id,String(message.id),revision,row.id);
+    // The turn starts inside send and finds its source by conversation (media, incoming messages, progress): link it first.
+    await channelRun(this.store, 'UPDATE channel_inbox SET conversation_id=?,context_revision=? WHERE id=?',session.conversation_id,revision,row.id);
+    let message:Json;
+    try{message=await this.management.send(actor,session.conversation_id,{content:request,source_message:'feishu:'+row.id});}
+    catch(error){
+      await channelRun(this.store, 'UPDATE channel_inbox SET conversation_id=?,context_revision=? WHERE id=?',row.conversation_id??null,row.context_revision??null,row.id);
+      throw error;
+    }
+    await channelRun(this.store, 'UPDATE channel_sessions SET last_message_at=? WHERE id=?',e.created_at,session.id);
+    await channelRun(this.store, "UPDATE channel_inbox SET state='submitted',conversation_id=?,message_id=?,context_revision=? WHERE id=?",session.conversation_id,String(message.id),revision,row.id);
   }
-  private businessFence(chat:Row):string {
+  private async businessFence(chat:Row):Promise<string> {
     // Source fence of legacy employee tasks' results; a private chat's legacy tasks use the same shape with no grants.
-    const visible=this.employees.visibleProjects(chat.id);
-    return digest(JSON.stringify({context:this.store.get('SELECT context_revision FROM channel_chats WHERE id=?',chat.id)?.context_revision,
-      audience:this.store.get('SELECT revision FROM channel_audiences WHERE chat_id=?',chat.id)?.revision,
-      grants:this.store.all('SELECT * FROM channel_employee_grants WHERE chat_id=? ORDER BY id',chat.id).map(g=>[g.id,g.revision,g.enabled,
-        this.store.get('SELECT authorization_revision FROM principals WHERE id=?',g.principal_id)?.authorization_revision,
-        this.store.get('SELECT authorization_revision FROM principals WHERE id=?',g.maintainer_id)?.authorization_revision,roleConfiguration(this.store,g.project_id).revision,
+    const visible=await this.employees.visibleProjects(chat.id);
+    const facts=(await channelGet(this.store, 'SELECT (SELECT context_revision FROM channel_chats WHERE id=?) AS context,(SELECT revision FROM channel_audiences WHERE chat_id=?) AS audience',chat.id,chat.id))!;
+    const grants=await channelAll(this.store, 'SELECT * FROM channel_employee_grants WHERE chat_id=? ORDER BY id',chat.id);
+    const revisions=new Map(await Promise.all([...new Set(grants.map(g=>String(g.project_id)))].map(async id=>[id,(await currentRoleConfiguration(this.store,id)).revision] as const)));
+    return digest(JSON.stringify({context:facts.context??undefined,
+      audience:facts.audience??undefined,
+      grants:grants.map(g=>[g.id,g.revision,g.enabled,
+        this.store.directory.principal(String(g.principal_id))?.authorization_revision,
+        this.store.directory.principal(String(g.maintainer_id))?.authorization_revision,revisions.get(String(g.project_id)),
         visible.includes(g.project_id)])}));
   }
   /** One message in a bound group: participation decides whether to answer; the reply is protected by the turn's fence. */
@@ -979,39 +1131,39 @@ export class ChannelService {
   }
   private async serviceMessage(row:Row,e:ChannelEvent,chat:Row,binding:Row):Promise<void> {
     const content=e.content.trim();
-    if(!e.addressed&&binding.participation!=='all'&&!(binding.participation==='questions'&&asksForHelp(content))){this.store.run("UPDATE channel_inbox SET state='completed',conversation_id=? WHERE id=?",chat.id,row.id);return;}
-    const message=(this.ledger.query(chat.id,{message_id:e.message_id}).messages as Json[])[0];
+    if(!e.addressed&&binding.participation!=='all'&&!(binding.participation==='questions'&&asksForHelp(content))){await channelRun(this.store, "UPDATE channel_inbox SET state='completed',conversation_id=? WHERE id=?",chat.id,row.id);return;}
+    const message=((await this.ledger.query(chat.id,{message_id:e.message_id})).messages as Json[])[0];
     if(!message||message.sensitive||message.deleted)fail(403,'channel_sensitive_message');
-    this.store.run('UPDATE channel_inbox SET conversation_id=? WHERE id=?',chat.id,row.id);
+    await channelRun(this.store, 'UPDATE channel_inbox SET conversation_id=? WHERE id=?',chat.id,row.id);
     // The group runs on its grantors' authority: lapsed GitHub proofs are checked before it is read (#846).
     await this.renewal(this.serviceBindings.grants(binding).map(g=>String(g.grantor_id)));
     // The binding may have changed while the check ran: decide on the current one, as the turn itself would.
-    const reach=this.serviceBindings.reach(this.serviceBindings.assertUsable(binding));
+    const reach=this.serviceBindings.reach(await this.serviceBindings.assertUsable(binding));
     if(e.addressed&&!reach.projects.length&&reach.paused.length){
       // Nothing in scope is usable: say who has to act instead of answering as if the group had no repositories.
-      this.queue(e,card(pausedGroupNotice(this.store,reach.paused)),row.id+':paused',row.id);
-      this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?",row.id);return;
+      await this.queue(e,card(await pausedGroupNotice(this.store,reach.paused)),row.id+':paused',row.id);
+      await channelRun(this.store, "UPDATE channel_inbox SET state='completed' WHERE id=?",row.id);return;
     }
     const protection=(fence:string,turn:string)=>({kind:'service_binding',chat_id:chat.id,binding_id:binding.id,binding_revision:binding.revision,source_message:row.id,source_fence:fence,turn_id:turn});
     // Progress messages (#435) and final replies post to the main stream unless the assistant explicitly chose a target (#1385).
     const result=await this.serviceSessions.run({chat,binding,source_message:row.id,event:e,request:content,allowSilence:!e.addressed,
-      stage:m=>this.queue(e,card(m.text),row.id+':stage:'+m.sequence,row.id,{...protection(m.fence,m.turn_id),stage:m.sequence},false,false,undefined,[],
-        m.reply_target?revalidateReplyTarget(this.store,chat.id,m.reply_target,{projects:[bindingScope(binding.id)],fence:m.fence}):undefined)});
-    const replyTarget=result.reply_target?revalidateReplyTarget(this.store,chat.id,result.reply_target,{projects:[bindingScope(binding.id)],fence:result.fence}):undefined;
+      stage:async m=>this.queue(e,card(m.text),row.id+':stage:'+m.sequence,row.id,{...protection(m.fence,m.turn_id),stage:m.sequence},false,false,undefined,[],
+        m.reply_target?await revalidateReplyTarget(this.store,chat.id,m.reply_target,{projects:[bindingScope(binding.id)],fence:m.fence}):undefined)});
+    const replyTarget=result.reply_target?await revalidateReplyTarget(this.store,chat.id,result.reply_target,{projects:[bindingScope(binding.id)],fence:result.fence}):undefined;
     // A message recovered after its live event was lost (#1399) is answered late: the answer says so.
     const late=e.recovered?recoveredNote:undefined;
-    this.store.transaction(()=>{
+    await channelTransaction(this.store, async () => {
       // An explicit stay_silent (#489) or an empty answer sends nothing.
       const outbox = !result.silent && result.card
-        ? this.queueRichCard(e, chat, result.card, row.id + ':business-result', row.id, { ...protection(result.fence, result.id), resource_fence: result.fence },
+        ? await this.queueRichCard(e, chat, result.card, row.id + ':business-result', row.id, { ...protection(result.fence, result.id), resource_fence: result.fence },
             { kind: 'group', id: binding.id, fence: result.fence }, { resources: result.attachments, replyTarget, footerNote: late })
         : !result.silent && (result.message.trim() || result.attachments?.length)
-          ? this.queue(e, card(late ? late + '\n\n' + result.message : result.message), row.id + ':business-result', row.id, { ...protection(result.fence, result.id), resource_fence: result.fence },
+          ? await this.queue(e, card(late ? late + '\n\n' + result.message : result.message), row.id + ':business-result', row.id, { ...protection(result.fence, result.id), resource_fence: result.fence },
               false, false, undefined, result.attachments, replyTarget)
           : undefined;
-      this.turnMessages.complete(result.id,outbox);
+      await this.turnMessages.complete(result.id,outbox);
       // A message whose turn was paused for an update (#1463) carried maintenance_paused while it waited; it succeeded now.
-      this.store.run("UPDATE channel_inbox SET state='completed',message_id=?,error=NULL WHERE id=?",result.id,row.id);
+      await channelRun(this.store, "UPDATE channel_inbox SET state='completed',message_id=?,error=NULL WHERE id=?",result.id,row.id);
     });
     this.clearGroupFailureCooldown(String(chat.id));
   }
@@ -1028,8 +1180,8 @@ export class ChannelService {
       for(const [k,entry] of this.maintainerFailureAlerts)if(now-entry.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS)this.maintainerFailureAlerts.delete(k);
     }
   }
-  private turnHasDirectMention(turnId:string):boolean {
-    for(const row of this.store.all(
+  private async turnHasDirectMention(turnId:string):Promise<boolean> {
+    for(const row of await channelAll(this.store,
       "SELECT m.source_event,i.payload FROM channel_turn_inputs m JOIN channel_inbox i ON i.id=m.source_event WHERE m.turn_id=? AND m.state<>'changed'",
       turnId,
     )){
@@ -1040,13 +1192,13 @@ export class ChannelService {
     }
     return false;
   }
-  private resolveMaintainerAlertChat(chat:Row,binding:Row):{dmChat:Row;ownerId:string}|null {
+  private async resolveMaintainerAlertChat(chat:Row,binding:Row):Promise<{dmChat:Row;ownerId:string}|null> {
     const ownerId=String(binding.owner_id??'');
     if(!ownerId)return null;
-    if(!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",ownerId))return null;
+    if(!this.store.directory.activePerson(ownerId))return null;
     const groupAppTenant=this.applicationTenant(chat);
     const grantTenants=[...new Set(this.serviceBindings.grants(binding).map(g=>String(g.tenant_id??'')).filter(Boolean))];
-    const candidates=this.store.all(
+    const candidates=await channelAll(this.store,
       `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
        WHERE o.principal_id=? AND c.chat_type='p2p' AND c.state='active'
        ORDER BY CASE WHEN c.connector_id=? THEN 0 ELSE 1 END, c.created_at DESC`,
@@ -1055,13 +1207,13 @@ export class ChannelService {
     );
     for(const candidate of candidates){
       try{
-        const dmChat=this.employees.chat(String(candidate.id));
+        const dmChat=await this.employees.chat(String(candidate.id));
         const dmAppTenant=this.applicationTenant(dmChat);
         if(dmAppTenant){
           const matchesTenant=groupAppTenant?dmAppTenant===groupAppTenant:grantTenants.length>0&&grantTenants.every(t=>t===dmAppTenant);
           if(!matchesTenant)continue;
         }
-        this.schedules.owner(dmChat,ownerId);
+        await this.schedules.owner(dmChat,ownerId);
         return {dmChat,ownerId};
       }catch(error){
         if(!(error instanceof HttpError))throw error;
@@ -1069,24 +1221,23 @@ export class ChannelService {
     }
     return null;
   }
-  private notifyGroupMaintainerFailure(
+  private async notifyGroupMaintainerFailure(
     chat:Row,
     binding:Row,
     code:string,
     category:ServiceFailureCategory,
     rawDetail:string|undefined,
     meta:{source:'message'|'schedule'|'task_result';sourceId:string;label?:string},
-  ):{notified:boolean;queued:boolean;reason?:string} {
+  ):Promise<{notified:boolean;queued:boolean;reason?:string}> {
     const now=this.clock();
     this.pruneFailureCooldowns(now);
     const ownerId=String(binding.owner_id??'');
     try{
-      const target=this.resolveMaintainerAlertChat(chat,binding);
+      const target=await this.resolveMaintainerAlertChat(chat,binding);
       const alertKey=`${chat.id}:${target?.ownerId??ownerId}:${category}`;
       const prev=this.maintainerFailureAlerts.get(alertKey);
       if(!target){
-        const reason=!ownerId||!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",ownerId)
-          ?'owner_inactive':'no_personal_chat';
+        const reason=!ownerId||!this.store.directory.activePerson(ownerId)?'owner_inactive':'no_personal_chat';
         if(!prev||prev.notified||now-prev.at>=MAINTAINER_FAILURE_ALERT_COOLDOWN_MS){
           this.maintainerFailureAlerts.set(alertKey,{at:now,notified:false});
           try{this.store.audit(ownerId||'system','channel.group_failure_alert.skipped',`${chat.id}:${code}:${reason}`);}catch{}
@@ -1096,7 +1247,7 @@ export class ChannelService {
       if(prev?.notified&&now-prev.at<MAINTAINER_FAILURE_ALERT_COOLDOWN_MS){
         return {notified:true,queued:false,reason:'cooldown'};
       }
-      const groupName=String(chatProfile(this.store,String(chat.id)).display_name||chat.chat_id);
+      const groupName=String((await chatProfile(this.store,String(chat.id))).display_name||chat.chat_id);
       const detail=rawDetail?publicText(rawDetail,registeredRedactor(this.store)):undefined;
       const alertText=groupMaintainerFailureAlert({
         groupName,
@@ -1108,7 +1259,7 @@ export class ChannelService {
         sourceLabel:meta.label,
       });
       const key=`group-failure-alert:${chat.id}:${category}:${meta.source}:${meta.sourceId}`;
-      this.post(
+      await this.post(
         target.dmChat,
         alertText,
         key,
@@ -1128,23 +1279,28 @@ export class ChannelService {
       return {notified:false,queued:false,reason:'post_failed'};
     }
   }
-  /** Sends a redacted private-chat ops alert to the group's maintainer for background group failures without posting to the group. */
-  notifyGroupBackgroundFailure(chatId:string,error:unknown,meta:{source:'schedule'|'task_result';sourceId:string;label?:string}):void {
+  /**
+   * Sends a redacted private-chat ops alert to the group's maintainer for background group failures without posting to the
+   * group. Never fails its caller: the alert is a side channel of a failure the caller is already handling.
+   */
+  async notifyGroupBackgroundFailure(chatId:string,error:unknown,meta:{source:'schedule'|'task_result';sourceId:string;label?:string}):Promise<void> {
     if(this.stopped||isPaused(error))return;
     const code=errorCode(error);
     const category=serviceFailureCategory(code);
     if(!category)return;
-    const chat=this.store.get('SELECT * FROM channel_chats WHERE id=?',chatId);
-    const binding=chat?this.serviceBindings.get(chat.id):undefined;
-    if(!chat||!binding)return;
-    const turn=meta.source==='schedule'
-      ? this.store.get('SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
-      : this.store.get('SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,rowid DESC LIMIT 1',
-          chat.id,'task_result:'+meta.sourceId,'task_result:'+meta.sourceId+':r%');
-    const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??(turn?.error_detail?String(turn.error_detail):undefined);
-    this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,meta);
+    try{
+      const chat=await channelGet(this.store,'SELECT * FROM channel_chats WHERE id=?',chatId);
+      const binding=chat?await this.serviceBindings.get(String(chat.id)):undefined;
+      if(!chat||!binding)return;
+      const turn=meta.source==='schedule'
+        ? await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND source_message=?',chat.id,'schedule:'+meta.sourceId)
+        : await channelGet(this.store,'SELECT error_detail FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,seq DESC LIMIT 1',
+            chat.id,'task_result:'+meta.sourceId,'task_result:'+meta.sourceId+':r%');
+      const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??(turn?.error_detail?String(turn.error_detail):undefined);
+      await this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,meta);
+    }catch(failure){console.error('[channels] group failure alert not sent:',errorCode(failure));}
   }
-  private handleGroupServiceFailure(
+  private async handleGroupServiceFailure(
     row:Row,
     e:ChannelEvent,
     chat:Row,
@@ -1152,12 +1308,12 @@ export class ChannelService {
     error:unknown,
     turnErrorDetail:string|undefined,
     mergedDirect:boolean,
-  ):void {
+  ):Promise<void> {
     const code=errorCode(error);
     const category=serviceFailureCategory(code);
     const rawDetail=(error instanceof TaskError&&error.detail?error.detail:undefined)??turnErrorDetail;
     const alertResult=category
-      ? this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,{source:'message',sourceId:String(row.id)})
+      ? await this.notifyGroupMaintainerFailure(chat,binding,code,category,rawDetail,{source:'message',sourceId:String(row.id)})
       : {notified:false,queued:false};
     const direct=Boolean(e.addressed||directMention(e)||mergedDirect);
     // Non-direct group triggers stay completely silent in the group chat; only records and maintainer alerts capture the fault.
@@ -1170,109 +1326,123 @@ export class ChannelService {
       if(lastSent!==undefined&&now-lastSent<GROUP_FAILURE_NOTICE_COOLDOWN_MS)return;
       try{
         this.source(e);
-        this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail,{maintainerNotified:alertResult.notified})),row.id+':business-error',row.id);
+        await this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail,{maintainerNotified:alertResult.notified})),row.id+':business-error',row.id);
         this.groupFailureNotices.set(noticeKey,now);
       }catch{}
       return;
     }
     try{
       this.source(e);
-      this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail)),row.id+':business-error',row.id);
+      await this.queue(e,card(serviceFailure(code,'群聊助手',rawDetail)),row.id+':business-error',row.id);
     }catch{}
   }
   private async result(row: Row): Promise<void> {
-    const m = this.store.get('SELECT state FROM management_messages WHERE id=?', row.message_id);
+    const m = await readMessage(this.store, String(row.message_id));
     if (!m || ['pending', 'running'].includes(m.state)) return;
     const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
     // A message a safe shutdown kept (#1463) continues once nothing is paused, under the same actor it was sent with.
-    if (['paused', 'queued'].includes(m.state)) { if (!safeShutdown.pausing) this.management.resume(await this.actor(e), row.conversation_id, row.message_id); return; }
-    const session = this.store.get('SELECT * FROM channel_sessions WHERE conversation_id=? AND connector_id=? AND actor_id=? AND actor_tenant=? AND chat_id=?', row.conversation_id, e.connector_id, e.actor_id, e.actor_tenant, e.chat_id)!;
+    if (['paused', 'queued'].includes(m.state)) { if (!safeShutdown.pausing) await this.management.resume(await this.actor(e), row.conversation_id, row.message_id); return; }
+    const session = (await channelGet(this.store, 'SELECT * FROM channel_sessions WHERE conversation_id=? AND connector_id=? AND actor_id=? AND actor_tenant=? AND chat_id=?', row.conversation_id, e.connector_id, e.actor_id, e.actor_tenant, e.chat_id))!;
     const actor = await this.actor(e);
-    if(session.project_id){this.store.run("UPDATE channel_inbox SET state='failed',error='channel_project_session_retired' WHERE id=?",row.id);return;}
-    const chat=this.store.get('SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id)!;
-    this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
-    const message=this.store.get('SELECT * FROM management_messages WHERE id=?',row.message_id)!;
+    if(session.project_id){await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error='channel_project_session_retired' WHERE id=?",row.id);return;}
+    const chat=(await channelGet(this.store, 'SELECT * FROM channel_chats WHERE connector_id=? AND chat_id=?',e.connector_id,e.chat_id))!;
+    await this.employees.guardPersonal(chat.id,actor.principal_id,row.id);
+    const message=m;
     if(message.authorization_revision!==actor.authorization_revision||session.context_revision!==chat.context_revision)fail(409,'conversation_source_changed');
-    const selected=this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='attachments' ORDER BY sequence DESC LIMIT 1",row.message_id);
-    const cardEvent=m.state==='completed'?this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='feishu_card' ORDER BY sequence DESC LIMIT 1",row.message_id):undefined;
-    const replyTargetEvent=m.state==='completed'?this.store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply_target' ORDER BY sequence DESC LIMIT 1",row.message_id):undefined;
-    const failedOps=cardEvent?this.store.get("SELECT count(*) n FROM management_commands WHERE source_conversation=? AND source_message=? AND state<>'succeeded'",message.conversation_id,message.source_message)!.n:0;
-    const stagedCard=cardEvent&&!failedOps?JSON.parse(cardEvent.data).card as StagedFeishuCard:undefined;
-    const attachments=m.state==='completed'&&selected?JSON.parse(selected.data):{};
-    const rawReplyTarget=replyTargetEvent?(JSON.parse(replyTargetEvent.data).target as ResolvedReplyTarget|null):null;
-    const replyTarget=rawReplyTarget?revalidateReplyTarget(this.store,chat.id,rawReplyTarget):undefined;
-    this.store.transaction(()=>{
+    const selected=await lastEvent(this.store,String(row.message_id),'attachments');
+    const cardEvent=m.state==='completed'?await lastEvent(this.store,String(row.message_id),'feishu_card'):undefined;
+    const replyTargetEvent=m.state==='completed'?await lastEvent(this.store,String(row.message_id),'reply_target'):undefined;
+    const failedOps=cardEvent?Number((await this.store.pg.sql`SELECT count(*) n FROM management_commands
+      WHERE source_conversation=${String(message.conversation_id)} AND source_message=${String(message.source_message)} AND state<>'succeeded'`)[0]!.n):0;
+    const stagedCard=cardEvent&&!failedOps?JSON.parse(String(cardEvent.data)).card as StagedFeishuCard:undefined;
+    const attachments=m.state==='completed'&&selected?JSON.parse(String(selected.data)):{};
+    const replyText=stagedCard?'':await this.personalReply(actor,message);
+    const rawReplyTarget=replyTargetEvent?(JSON.parse(String(replyTargetEvent.data)).target as ResolvedReplyTarget|null):null;
+    const replyTarget=rawReplyTarget?await revalidateReplyTarget(this.store,chat.id,rawReplyTarget):undefined;
+    await channelTransaction(this.store, async () => {
       const prot={principal_id:actor.principal_id,authorization_revision:actor.authorization_revision,
         personal_chat:chat.id,context_revision:chat.context_revision,source_message:row.id,management_message:message.id,resource_fence:attachments.fence??''};
       const outbox=stagedCard
-        ? this.queueRichCard(e,chat,stagedCard,row.id+':result',row.id,prot,
+        ? await this.queueRichCard(e,chat,stagedCard,row.id+':result',row.id,prot,
             {kind:'personal',id:actor.principal_id,fence:this.personalCardFence(chat,actor.principal_id)},
             {resources:attachments.resource_ids??[],replyTarget,consoleUrl:this.options.origin?this.url():undefined})
-        : this.queue(e,card(this.personalReply(actor,message),this.url()),row.id+':result',row.id,prot,false,false,undefined,attachments.resource_ids??[],replyTarget);
-      if(m.state==='completed')this.turnMessages.complete(message.id,outbox);
-      this.store.run("UPDATE channel_inbox SET state=? WHERE id=?",m.state==='completed'?'completed':'failed',row.id);
+        : await this.queue(e,card(replyText,this.url()),row.id+':result',row.id,prot,false,false,undefined,attachments.resource_ids??[],replyTarget);
+      if(m.state==='completed')await this.turnMessages.complete(message.id,outbox);
+      await channelRun(this.store, "UPDATE channel_inbox SET state=? WHERE id=?",m.state==='completed'?'completed':'failed',row.id);
     });
   }
   private async deliver(row: Row): Promise<void> {
     const { event, delivery, protection } = this.store.secrets.open(row.payload, 'channel-outbox:' + row.id) as any;
-    const c = this.source(event);
+    const c = await this.sourceNow(event);
+    // Each kind below has two checks: `verify` reads what decides whether the message may still go, and the adapter runs it
+    // before each Feishu send, after the token exchange; `guard` is the part that needs no query (the guard view and a stop).
     if (protection?.kind === 'card_update') {
       const queuedRev = Number(String(row.idempotency_key ?? '').split(':').pop());
-      const guard = () => {
-        this.source(event); if (this.stopped) fail(409, 'channel_stopped');
-        const cardRow = this.cards.get(String(protection.card_id), c.id);
-        const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id));
+      const guard = () => { this.source(event); if (this.stopped) fail(409, 'channel_stopped'); };
+      const verify = async () => {
+        guard();
+        const cardRow = await this.cards.get(String(protection.card_id), c.id);
+        const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id)));
         if (!cardRow || !chat) return fail(409, 'channel_card_stale');
-        this.guardInteractiveCard(cardRow, chat);
+        await this.guardInteractiveCard(cardRow, chat);
         if (Number.isSafeInteger(queuedRev) && Number(cardRow.revision) > queuedRev) fail(409, 'channel_card_stale');
       };
-      guard();
-      const remote = await this.adapter(c, guard).update(delivery);
+      const remote = await this.adapter(c, verify).update(delivery);
       if (!this.stopped) {
-        const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id));
-        this.store.transaction(() => {
-          const cardRow = this.cards.get(String(protection.card_id), c.id);
+        const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', String(protection.chat_id)));
+        await channelTransaction(this.store, async () => {
+          const cardRow = await this.cards.get(String(protection.card_id), c.id);
           if (chat && (!Number.isSafeInteger(queuedRev) || Number(cardRow?.revision ?? 0) <= queuedRev)
-            && this.store.get('SELECT 1 FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, remote)) {
-            this.ledger.merge(chat, { message_id: remote, sender_id: c.bot_open_id, sender_tenant: c.installation_tenant, sender_type: 'app',
+            && await channelGet(this.store, 'SELECT 1 FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, remote)) {
+            await this.ledger.merge(chat, { message_id: remote, sender_id: c.bot_open_id, sender_tenant: c.installation_tenant, sender_type: 'app',
               message_type: 'interactive', content: cardText(delivery.content), raw_content: JSON.stringify(delivery.content),
               created_at: Date.now(), updated_at: Date.now(), parent_id: '', root_id: '', thread_id: '', deleted: false }, 'live');
           }
-          this.store.run("UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?", remote, row.id);
+          await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?", remote, row.id);
         });
       }
       return;
     }
     if(['employee','personal_conversation','personal_task','service_binding','service_binding_notice','service_task','channel_schedule','onboarding_request','group_failure_alert'].includes(protection?.kind)){
-      const guard=()=>{
-        this.source(event);if(this.stopped)fail(409,'channel_stopped');
+      if(protection.task_id&&['employee','personal_conversation','service_task'].includes(protection.kind))await this.checkManaged(String(protection.task_id));
+      const guard=()=>{this.source(event);if(this.stopped)fail(409,'channel_stopped');};
+      const verify=async()=>{
+        if(['service_binding','service_task','channel_schedule'].includes(String(protection.kind))&&protection.binding_id){
+          const binding=await this.serviceBindings.get(String(protection.chat_id));
+          if(!binding||binding.id!==protection.binding_id)fail(409,'conversation_source_changed');
+          await this.serviceBindings.verifyRole(binding!);
+        }else if(protection.turn_id&&['employee','personal_conversation'].includes(String(protection.kind))){
+          const [turn]=await this.store.pg.sql`SELECT state,fence,reply FROM role_conversation_turns WHERE id=${String(protection.turn_id)}`;
+          if(turn?.state!=='completed'||turn.reply===null||turn.fence!==protection.source_fence)fail(409,'conversation_source_changed');
+        }
+        guard();
         // A start request notice (#933): still the person's own chat, through an application allowed for the repository, and a
         // notice for super administrators only while the recipient still is one.
         if(protection.kind==='onboarding_request'){
-          const chat=this.employees.chat(String(protection.chat_id));this.schedules.owner(chat,String(protection.principal_id));
+          const chat=await this.employees.chat(String(protection.chat_id));await this.schedules.owner(chat,String(protection.principal_id));
           const application=this.applicationTenant(chat);if(application&&application!==protection.tenant)fail(403,'channel_application_tenant_mismatch');
-          if(protection.audience==='super_admin'&&!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND u.role='super_admin' AND u.active=1",protection.principal_id))fail(403,'super_admin_required');
+          if(protection.audience==='super_admin'&&!(this.store.directory.userOfPrincipal(String(protection.principal_id))?.role==='super_admin'&&this.store.directory.userOfPrincipal(String(protection.principal_id))?.active))fail(403,'super_admin_required');
           return;
         }
         // Operational alert to a bound group's active maintainer: recheck private-chat ownership and group binding owner.
         if(protection.kind==='group_failure_alert'){
-          const dmChat=this.employees.chat(String(protection.chat_id));this.schedules.owner(dmChat,String(protection.principal_id));
-          if(!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",protection.principal_id))fail(403,'principal_inactive');
-          const currentBinding=this.serviceBindings.get(String(protection.group_chat_id));
+          const dmChat=await this.employees.chat(String(protection.chat_id));await this.schedules.owner(dmChat,String(protection.principal_id));
+          if(!this.store.directory.activePerson(String(protection.principal_id)))fail(403,'principal_inactive');
+          const currentBinding=await this.serviceBindings.get(String(protection.group_chat_id));
           if(!currentBinding||currentBinding.id!==protection.binding_id||currentBinding.owner_id!==protection.principal_id)fail(409,'conversation_source_changed');
           return;
         }
-        if(protection.kind==='channel_schedule'){this.schedules.guardDelivery(protection);return;}
-        if(protection.kind==='personal_task'){this.personalTaskAllowed(protection);return;}
+        if(protection.kind==='channel_schedule'){await this.schedules.guardDelivery(protection);return;}
+        if(protection.kind==='personal_task'){await this.personalTaskAllowed(protection);return;}
         if(protection.kind==='service_task'){
-          const binding=this.serviceBindings.get(protection.chat_id);
+          const binding=await this.serviceBindings.get(protection.chat_id);
           if(!binding||binding.id!==protection.binding_id)fail(409,'conversation_source_changed');
-          this.serviceBindings.assertUsable(binding!);
+          await this.serviceBindings.assertUsable(binding!);
           if(!this.serviceBindings.reachable(binding!,protection.project_id,['tasks.read']))fail(403,'channel_service_scope_paused');
-          const task=this.store.get('SELECT * FROM tasks WHERE id=?',protection.task_id);if(!task)fail(404,'task_not_found');this.resultAuthority(task!);
+          const task=await readTask(this.store,String(protection.task_id));if(!task)fail(404,'task_not_found');this.resultAuthority(task!);
           if(protection.turn_id){
             if(binding!.revision!==protection.binding_revision)fail(409,'conversation_source_changed');
-            this.serviceTurnLive(protection);
+            await this.serviceTurnLive(protection);
           }
           return;
         }
@@ -1280,37 +1450,39 @@ export class ChannelService {
         // only when someone there addresses it. A card queued before the change is dropped, never sent.
         if(protection.kind==='service_binding_notice')fail(409,'conversation_source_changed');
         if(protection.kind==='service_binding'){
-          const binding=this.serviceBindings.get(protection.chat_id);
+          const binding=await this.serviceBindings.get(protection.chat_id);
           if(!binding||binding.id!==protection.binding_id||binding.revision!==protection.binding_revision)fail(409,'conversation_source_changed');
-          this.serviceBindings.assertUsable(binding!);
-          this.serviceTurnLive(protection);
+          await this.serviceBindings.assertUsable(binding!);
+          await this.serviceTurnLive(protection);
           return;
         }
-        if(protection.kind==='personal_conversation')this.employees.guardPersonal(protection.chat_id,protection.principal_id,protection.source_message);
-        else{const grant=this.store.get('SELECT * FROM channel_employee_grants WHERE id=?',protection.grant_id);
+        if(protection.kind==='personal_conversation')await this.employees.guardPersonal(protection.chat_id,protection.principal_id,protection.source_message);
+        else{const grant=(await channelGet(this.store, 'SELECT * FROM channel_employee_grants WHERE id=?',protection.grant_id));
           if(!grant||grant.chat_id!==protection.chat_id||grant.project_id!==protection.project_id||grant.principal_id!==protection.principal_id||grant.revision!==protection.grant_revision)fail(403,'channel_employee_source_mismatch');
-          this.employees.assertGrant(grant!);if(!protection.task_id)this.employees.caller(grant!.chat_id,grant!.project_id,protection.source_message);}
-        if(protection.task_id){const task=this.store.get('SELECT * FROM tasks WHERE id=?',protection.task_id);if(!task)fail(404,'task_not_found');this.resultAuthority(task!);}
-        if(protection.source_fence&&this.businessFence(this.store.get('SELECT * FROM channel_chats WHERE id=?',protection.chat_id)!)!==protection.source_fence)fail(409,'conversation_source_changed');
-        if(protection.turn_id){const turn=this.store.get('SELECT * FROM role_conversation_turns WHERE id=?',protection.turn_id);
-          if(turn?.state!=='completed'||turn.fence!==protection.source_fence||this.businessFence(this.store.get('SELECT * FROM channel_chats WHERE id=?',protection.chat_id)!)!==turn.fence)fail(409,'conversation_source_changed');}
+          await this.employees.assertGrant(grant!);if(!protection.task_id)await this.employees.caller(grant!.chat_id,grant!.project_id,protection.source_message);}
+        if(protection.task_id){const task=await readTask(this.store,String(protection.task_id));if(!task)fail(404,'task_not_found');this.resultAuthority(task!);}
+        if(protection.source_fence&&await this.businessFence((await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?',protection.chat_id))!)!==protection.source_fence)fail(409,'conversation_source_changed');
       };
-      guard();const remote=await this.sendParts(row,event,delivery,protection,guard,(remote,part)=>{
+      await verify();
+      const remote=await this.sendParts(row,event,delivery,protection,guard,async(remote,part)=>{
         // Private timer results, operational alerts and private-chat task results are personal replies: they join no group's context.
         if(protection.kind==='personal_task'||protection.kind==='onboarding_request'||protection.kind==='group_failure_alert'||protection.kind==='channel_schedule'&&!protection.binding_id)return;
-        const chat=this.store.get('SELECT * FROM channel_chats WHERE id=?',protection.chat_id)!;
+        const chat=(await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?',protection.chat_id))!;
         const content=part.message_type==='post'?String((part.content.zh_cn as any)?.content?.[0]?.[0]?.text??''):part.message_type==='image'?'[图片附件]':part.message_type==='file'?'[文件附件]':cardText(part.content);
-        const replied=part.reply_to?this.store.get('SELECT root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,part.reply_to):undefined;
+        const replied=part.reply_to?(await channelGet(this.store, 'SELECT root_id,thread_id FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,part.reply_to)):undefined;
         const parentId=part.reply_to??'';
         const rootId=part.reply_to?String(replied?.root_id||part.reply_to):'';
         const threadId=part.reply_to&&part.reply_in_thread?String(part.reply_thread_id||replied?.thread_id||''):'';
-        this.ledger.merge(chat,{message_id:remote,sender_id:c.bot_open_id,sender_tenant:c.installation_tenant,sender_type:'app',message_type:part.message_type??'interactive',content,raw_content:JSON.stringify(part.content),created_at:Date.now(),updated_at:Date.now(),parent_id:parentId,root_id:rootId,thread_id:threadId,deleted:false},'live');
-        const fence=protection.source_fence??this.serviceBindings.fence(chat.id);
-        this.store.run('INSERT OR REPLACE INTO channel_message_scopes VALUES(?,?,?,?)',chat.id,remote,['service_binding','service_task','channel_schedule'].includes(protection.kind)?bindingScope(protection.binding_id):protection.project_id,fence);
-      });
+        // The sent message and its scope commit together: a reader of the ledger never sees the message without its scope.
+        await channelTransaction(this.store,async()=>{
+        await this.ledger.merge(chat,{message_id:remote,sender_id:c.bot_open_id,sender_tenant:c.installation_tenant,sender_type:'app',message_type:part.message_type??'interactive',content,raw_content:JSON.stringify(part.content),created_at:Date.now(),updated_at:Date.now(),parent_id:parentId,root_id:rootId,thread_id:threadId,deleted:false},'live');
+        const fence=protection.source_fence??await this.serviceBindings.fence(chat.id);
+        await channelRun(this.store, 'INSERT INTO channel_message_scopes(chat_id,message_id,project_id,fence) VALUES(?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET project_id=excluded.project_id,fence=excluded.fence',chat.id,remote,['service_binding','service_task','channel_schedule'].includes(protection.kind)?bindingScope(protection.binding_id):protection.project_id,fence);
+        });
+      },verify);
       // A private timer's result is a personal reply: it is not part of any group's context.
-      if(protection.kind==='channel_schedule'&&!protection.binding_id){if(!this.stopped)this.store.run("UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;}
-      if(!this.stopped)this.store.run("UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;
+      if(protection.kind==='channel_schedule'&&!protection.binding_id){if(!this.stopped)await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;}
+      if(!this.stopped)await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?",remote,row.id);return;
     }
     const actor = protection ? await this.actor(event) : undefined;
     const guard = () => {
@@ -1319,20 +1491,24 @@ export class ChannelService {
       if (protection && actor) {
         assertCurrent(actor);
         if (actor.principal_id !== protection.principal_id || protection.authorization_revision && actor.authorization_revision !== protection.authorization_revision) fail(403, 'authorization_changed');
-        // A progress message (#435) is sent only while its management turn runs or after it completed, never once stopped.
-        if (protection.stage) this.managementTurnLive(String(protection.management_message));
-        if(protection.project_id)this.management.service.scope(actor, protection.project_id);
-        if(protection.personal_chat){
-          this.employees.guardPersonal(protection.personal_chat,actor.principal_id,protection.source_message);
-          if(this.store.get('SELECT context_revision FROM channel_chats WHERE id=?',protection.personal_chat)?.context_revision!==protection.context_revision)fail(409,'conversation_source_changed');
-        }
+        if(protection.project_id)this.management.service.authorizedProject(actor, protection.project_id);
         // Protected group replies come only from service bindings now; an older queued project reply to a group is not sent.
         if (event.chat_type === 'group' && delivery.receive_id_type === 'chat_id') fail(403, 'channel_group_reply_retired');
       }
     };
-    guard();
-    const adapter = this.adapter(c, guard), remote = delivery.message_id ? await adapter.update(delivery) : await this.sendParts(row,event,delivery,protection,guard);
-    if (!this.stopped) this.store.run("UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?", remote, row.id);
+    const verify = async () => {
+      guard();
+      // A progress message (#435) is sent only while its management turn runs or after it completed, never once stopped:
+      // read before each part (sendParts) and each update (the adapter's guard).
+      if (protection && actor && protection.stage) await this.managementTurnLive(String(protection.management_message));
+      if (protection && actor && protection.personal_chat) {
+        await this.employees.guardPersonal(protection.personal_chat,actor.principal_id,protection.source_message);
+        if((await channelGet(this.store, 'SELECT context_revision FROM channel_chats WHERE id=?',protection.personal_chat))?.context_revision!==protection.context_revision)fail(409,'conversation_source_changed');
+      }
+    };
+    await verify();
+    const adapter = this.adapter(c, verify), remote = delivery.message_id ? await adapter.update(delivery) : await this.sendParts(row,event,delivery,protection,guard,undefined,verify);
+    if (!this.stopped) await channelRun(this.store, "UPDATE channel_outbox SET state='sent',last_error=NULL,remote_message_id=? WHERE id=?", remote, row.id);
   }
   /**
    * Who an outgoing message may really mention (#1529): only the group assistant's own writing in its group (replies, progress
@@ -1343,19 +1519,20 @@ export class ChannelService {
     const own = protection?.kind === 'service_binding'
       || protection?.kind === 'channel_schedule' && !!protection.binding_id
       || protection?.kind === 'service_task' && !!protection.turn_id;
-    const chat = own && event.chat_type === 'group' ? this.store.get('SELECT * FROM channel_chats WHERE id=?', String(protection!.chat_id)) : undefined;
+    const chat = own && event.chat_type === 'group' ? (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', String(protection!.chat_id))) : undefined;
     const req = protection?.requester && typeof protection.requester === 'object' ? protection.requester as { id?: unknown; tenant?: unknown } : undefined;
     const sender = event.actor_id
       ? { id: event.actor_id, tenant: event.actor_tenant }
       : (typeof req?.id === 'string' && req.id ? { id: req.id, tenant: String(req.tenant ?? '') } : undefined);
-    return chat ? this.members.mentionGate(chat, sender, text) : new MentionGate();
+    return chat ? await this.members.mentionGate(chat, sender, text) : new MentionGate();
   }
   /** One durable receipt and UUID per text chunk/resource. Uploading again is safe; sending an unknown part outside its dedup window is not. */
-  private async sendParts(row:Row,event:ChannelEvent,delivery:ChannelDelivery,protection:Json|undefined,guard:()=>void,record?:(remote:string,part:ChannelDelivery)=>void):Promise<string>{
+  private async sendParts(row:Row,event:ChannelEvent,delivery:ChannelDelivery,protection:Json|undefined,guard:()=>void,record?:(remote:string,part:ChannelDelivery)=>Promise<void>,verifyTurn?:()=>Promise<void>):Promise<string>{
     const store=this.store,elements=delivery.content.elements as any[]|undefined;
     // Mentions are decided once, when the parts are first written; a retry sends exactly those parts.
-    const mentions=!store.get('SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id)?await this.mentionGate(event,protection,String(elements?.[0]?.text?.content??'')):undefined;
-    if(mentions&&!store.get('SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id))store.transaction(()=>{
+    const mentions=!(await channelGet(store, 'SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id))?await this.mentionGate(event,protection,String(elements?.[0]?.text?.content??'')):undefined;
+    if(mentions)await channelTransaction(store, async () => {
+      if(await channelGet(store,'SELECT 1 FROM channel_outbox_parts WHERE outbox_id=?',row.id))return;
       const parts:{delivery:ChannelDelivery;resource_id?:string;legacy?:boolean;card_id?:string;fallback?:string}[]=[];
       // A pre-upgrade send may already have reached Feishu with the old UUID and interactive payload.
       if(row.attempts>0&&delivery.format_version!==2){parts.push({delivery:{...delivery,resources:undefined,message_type:'interactive'},legacy:true});}
@@ -1367,33 +1544,33 @@ export class ChannelService {
         for(const content of markdownPosts(publicText(value, configuredRedactor(store)),this.options.origin,mentions))parts.push({delivery:{...delivery,resources:undefined,content,message_type:'post'}});
       }
       for(const id of delivery.resources??[])parts.push({delivery:{...delivery,resources:undefined,content:{}},resource_id:id});
-      parts.forEach((part,i)=>store.run('INSERT INTO channel_outbox_parts(outbox_id,part,payload,first_attempt) VALUES(?,?,?,?)',row.id,i,store.secrets.seal(part,'channel-outbox-part:'+row.id+':'+i),part.legacy?row.created_at:null));
+      for(const [i,part] of parts.entries())await channelRun(store, 'INSERT INTO channel_outbox_parts(outbox_id,part,payload,first_attempt) VALUES(?,?,?,?)',row.id,i,store.secrets.seal(part,'channel-outbox-part:'+row.id+':'+i),part.legacy?row.created_at:null);
     });
     const targetChatId = String(protection?.chat_id ?? protection?.personal_chat ?? '')
-      || String(store.get('SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
-        event.provider, event.app_id, event.installation_tenant, event.chat_id)?.id ?? '');
+      || String((await channelGet(store, 'SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+        event.provider, event.app_id, event.installation_tenant, event.chat_id))?.id ?? '');
     const targetVisibility = event.chat_type === 'group' && protection?.binding_id
       ? { projects: [bindingScope(String(protection.binding_id))], ...(protection.source_fence !== undefined ? { fence: String(protection.source_fence) } : {}) }
       : {};
     let last = '', droppedReplyTo: string | undefined;
-    for(const part of store.all('SELECT * FROM channel_outbox_parts WHERE outbox_id=? ORDER BY part',row.id)){
+    for(const part of (await channelAll(store, 'SELECT * FROM channel_outbox_parts WHERE outbox_id=? ORDER BY part',row.id))){
       if(part.state==='sent'){last=part.remote_id;continue;}
-      guard();
+      await verifyTurn?.();guard();
       // Feishu's UUID only deduplicates for one hour. After that, an unknown send needs human reconciliation, never a fresh UUID.
       const checkUnknownWindow = () => {
         if (part.first_attempt && Date.now() - part.first_attempt > 55 * 60_000) fail(409, 'channel_delivery_unknown');
       };
       checkUnknownWindow();
       const payload=store.secrets.open(part.payload,'channel-outbox-part:'+row.id+':'+part.part) as any, next=payload.delivery as ChannelDelivery;
-      const persistPart = () => {
-        store.run('UPDATE channel_outbox_parts SET payload=? WHERE outbox_id=? AND part=?',
+      const persistPart = async () => {
+        await channelRun(store, 'UPDATE channel_outbox_parts SET payload=? WHERE outbox_id=? AND part=?',
           store.secrets.seal(payload, 'channel-outbox-part:' + row.id + ':' + part.part), row.id, part.part);
       };
-      const stripReplyTarget = (reason: 'ledger_revalidated' | 'feishu_rejected') => {
+      const stripReplyTarget = async (reason: 'ledger_revalidated' | 'feishu_rejected') => {
         delete next.reply_to;
         delete next.reply_in_thread;
         delete next.reply_thread_id;
-        persistPart();
+        await persistPart();
         console.warn('feishu_reply_target_fallback', { outbox_id: row.id, part: part.part, chat_id: targetChatId || null, reason, mode: 'main_stream' });
       };
       // Re-check any selected reply target against the current local visible ledger right before sending this part (#1385).
@@ -1401,68 +1578,71 @@ export class ChannelService {
       // instead of sending a second copy; a definitive rejection never consumes the UUID.
       if (next.reply_to) {
         if (droppedReplyTo && next.reply_to === droppedReplyTo) {
-          stripReplyTarget('feishu_rejected');
+          await stripReplyTarget('feishu_rejected');
         } else if (targetChatId) {
           const currentTarget = {
             reply_to: next.reply_to,
             reply_in_thread: !!next.reply_in_thread,
             ...(next.reply_thread_id ? { thread_id: next.reply_thread_id } : {}),
           };
-          const revalidated = revalidateReplyTarget(store, targetChatId, currentTarget, targetVisibility);
+          const revalidated = await revalidateReplyTarget(store, targetChatId, currentTarget, targetVisibility);
           if (!revalidated) {
-            stripReplyTarget('ledger_revalidated');
+            await stripReplyTarget('ledger_revalidated');
           } else if (revalidated.reply_to !== next.reply_to || revalidated.reply_in_thread !== !!next.reply_in_thread || revalidated.thread_id !== next.reply_thread_id) {
             next.reply_to = revalidated.reply_to;
             next.reply_in_thread = revalidated.reply_in_thread;
             if (revalidated.thread_id) next.reply_thread_id = revalidated.thread_id;
             else delete next.reply_thread_id;
-            persistPart();
+            await persistPart();
             console.warn('feishu_reply_target_fallback', { outbox_id: row.id, part: part.part, chat_id: targetChatId, reason: 'ledger_revalidated', mode: 'reanchored' });
           }
         }
       }
-      const checkResource=()=>{
-        guard();const resource=store.get('SELECT * FROM channel_resources WHERE id=?',payload.resource_id);
-        const chat=resource&&store.get('SELECT * FROM channel_chats WHERE id=?',resource.chat_id);
+      // The resource part's own checks, read again before each request that uses it.
+      const checkResource=async()=>{
+        guard();const resource=(await channelGet(store, 'SELECT * FROM channel_resources WHERE id=?',payload.resource_id));
+        const chat=resource&&(await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?',resource.chat_id));
         if(!resource||!chat||chat.connector_id!==event.connector_id||chat.chat_id!==event.chat_id||chat.app_id!==event.app_id||chat.installation_tenant!==event.installation_tenant)fail(403,'channel_resource_scope_changed');
-        const message=store.get('SELECT deleted,sensitive FROM channel_messages WHERE chat_id=? AND message_id=?',resource!.chat_id,resource!.message_id);
+        const message=(await channelGet(store, 'SELECT deleted,sensitive FROM channel_messages WHERE chat_id=? AND message_id=?',resource!.chat_id,resource!.message_id));
         if(!message||message.deleted||message.sensitive)fail(403,'channel_resource_unavailable');
         if(resource!.kind==='artifact'&&resource!.fence!==protection?.resource_fence)fail(403,'channel_resource_scope_changed');
         if(resource!.project_id){
           if(event.chat_type==='group'){
-            const binding=this.serviceBindings.active(chat!.id);if(!binding||!this.serviceBindings.reachable(binding,resource!.project_id,['tasks.read']))fail(403,'channel_resource_scope_changed');
+            const binding=await this.serviceBindings.active(chat!.id);if(!binding||!this.serviceBindings.reachable(binding,resource!.project_id,['tasks.read']))fail(403,'channel_resource_scope_changed');
           }else{
             const actor=this.personalActor(String(protection?.principal_id),chat!,'im');
-            this.management.service.scope(actor,resource!.project_id);
+            await this.management.service.scope(actor,resource!.project_id);
           }
         }
         if(event.chat_type==='group'){
           const scopes=protection?.binding_id?[bindingScope(String(protection.binding_id))]:[];
-          if(!(this.ledger.query(chat!.id,{message_id:resource!.message_id,limit:1},scopes,String(protection?.source_fence??'')).messages as Json[]).length)fail(403,'channel_resource_scope_changed');
+          if(!((await this.ledger.query(chat!.id,{message_id:resource!.message_id,limit:1},scopes,String(protection?.source_fence??''))).messages as Json[]).length)fail(403,'channel_resource_scope_changed');
         }
         return resource!;
       };
       if(payload.resource_id){
-        const resource=checkResource();
+        const resource=await checkResource();
         if(!next.message_type){
-          const file=await this.media.bytes(resource,()=>{checkResource();});
-          const key=await this.adapter(this.source(event),()=>{checkResource();}).upload(file.data,file.name,file.mime,file.image);
-          checkResource();next.message_type=file.image?'image':'file';next.content={ [file.image?'image_key':'file_key']:key };
-          persistPart();
+          const file=await this.media.bytes(resource,guard,async()=>{await checkResource();});
+          await checkResource();
+          const key=await this.adapter(this.source(event),guard).upload(file.data,file.name,file.mime,file.image);
+          await checkResource();next.message_type=file.image?'image':'file';next.content={ [file.image?'image_key':'file_key']:key };
+          await persistPart();
         }
       }
       checkUnknownWindow();
-      store.run("UPDATE channel_outbox_parts SET state='sending',first_attempt=coalesce(first_attempt,?) WHERE outbox_id=? AND part=?",Date.now(),row.id,part.part);
-      const check=()=>{guard();if(payload.resource_id)checkResource();};
+      await channelRun(store, "UPDATE channel_outbox_parts SET state='sending',first_attempt=coalesce(first_attempt,?) WHERE outbox_id=? AND part=?",Date.now(),row.id,part.part);
+      const check=async()=>{await verifyTurn?.();guard();if(payload.resource_id)await checkResource();};
       const partUuid = digest(payload.legacy ? row.id : row.id + ':' + part.part);
       const deliverPart = async (targetDelivery: ChannelDelivery): Promise<string> => {
         try {
+          // The adapter checks right before the request, after its token exchange: a change meanwhile stops the send.
           const remote = await this.adapter(this.source(event), check).send(targetDelivery, partUuid);
           if (this.stopped) fail(409, 'channel_stopped');
-          store.transaction(() => {
-            store.run("UPDATE channel_outbox_parts SET state='sent',remote_id=? WHERE outbox_id=? AND part=?", remote, row.id, part.part);
-            if (payload.card_id) this.cards.attachMessage(String(payload.card_id), remote, row.id);
-            record?.(remote, targetDelivery);
+          await channelTransaction(store, async () => {
+            await channelRun(store, "UPDATE channel_outbox_parts SET state='sent',remote_id=? WHERE outbox_id=? AND part=?", remote, row.id, part.part);
+            if (payload.card_id) await this.cards.attachMessage(String(payload.card_id), remote, row.id);
+            await record?.(remote, targetDelivery);
           });
           return remote;
         } catch (error) {
@@ -1474,14 +1654,15 @@ export class ChannelService {
           for (let fi = 0; fi < fallbackPosts.length; fi++) {
             const fallbackPart: ChannelDelivery = { ...targetDelivery, rich_card: undefined, card_id: undefined, card_fallback: undefined, content: fallbackPosts[fi]!, message_type: 'post' };
             const fallbackKey = digest(row.id + ':' + part.part + ':fallback:' + fi);
+            await check();
             const sentId = await this.adapter(this.source(event), check).send(fallbackPart, fallbackKey);
             sentFallbacks.push({ id: sentId, part: fallbackPart });
           }
           if (this.stopped) fail(409, 'channel_stopped');
           const finalId = sentFallbacks.at(-1)?.id ?? '';
-          store.transaction(() => {
-            store.run("UPDATE channel_outbox_parts SET state='sent',remote_id=? WHERE outbox_id=? AND part=?", finalId, row.id, part.part);
-            for (const item of sentFallbacks) record?.(item.id, item.part);
+          await channelTransaction(store, async () => {
+            await channelRun(store, "UPDATE channel_outbox_parts SET state='sent',remote_id=? WHERE outbox_id=? AND part=?", finalId, row.id, part.part);
+            for (const item of sentFallbacks) await record?.(item.id, item.part);
           });
           return finalId;
         }
@@ -1492,7 +1673,7 @@ export class ChannelService {
         // If Feishu definitively rejected the reply target (e.g. withdrawn remotely before recall arrived locally), retry once directly to the main stream.
         if (!(error instanceof HttpError && error.code === 'channel_reply_target_rejected' && next.reply_to)) throw error;
         droppedReplyTo = next.reply_to;
-        stripReplyTarget('feishu_rejected');
+        await stripReplyTarget('feishu_rejected');
         last = await deliverPart(next);
       }
     }
@@ -1500,91 +1681,160 @@ export class ChannelService {
   }
   async tick(): Promise<void> {
     if (this.stopped) return;
-    void this.reactions.tick().catch(() => {});
-    if (this.busy) return; this.busy = true;
+    // Reactions check their messages' sources against the guard view: the first tick reads it before they run.
+    void this.sources().then(() => this.reactions.tick()).catch(() => {});
+    if (this.busy) { void this.followSources().catch(() => {}); return; }
+    this.busy = true;
     try {
-      for (const row of this.store.all("SELECT * FROM channel_inbox WHERE state IN ('queued','submitted') ORDER BY created_at,rowid LIMIT 50")) {
+      await this.sources();
+      // One round trip finds the tick's work: the next waiting events, whether a message is due to be sent, whether a task
+      // result is unsettled, and whether the guard view changed. An idle tick reads nothing else.
+      const [probe] = await this.store.pg.sql.unsafe(`SELECT
+        (SELECT coalesce(json_agg(i ORDER BY i.created_at, i.seq), '[]') FROM (SELECT * FROM channel_inbox
+          WHERE state IN ('queued','submitted') ORDER BY created_at, seq LIMIT 50) i) AS inbox,
+        EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=$1) AS outbox,
+        coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
+        ${sourcesFingerprint} AS sources`, [Date.now()] as never) as unknown as { inbox: Row[] | string; outbox: boolean; results: boolean; sources: string }[];
+      if (probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
+      const inbox = (typeof probe!.inbox === 'string' ? JSON.parse(probe!.inbox) as Row[] : probe!.inbox).map(({ seq: _, ...row }) => row as Row);
+      let handled = false;
+      for (const row of inbox) {
         if (this.stopped) return;
-        // Opening a turn may have claimed later rows from this snapshot already.
-        if(this.store.get('SELECT state FROM channel_inbox WHERE id=?',row.id)?.state!==row.state)continue;
         // Safe shutdown (#1463): accepted messages wait while paused; replies of finished turns still go out.
         if(row.state==='queued'&&safeShutdown.pausing)continue;
+        const chat=row.state==='queued'&&row.chat_ref?String(row.chat_ref):undefined;
+        // While the chat's turn or GitHub check runs and no turn takes messages in, process would only put the message
+        // back: it waits unclaimed instead of showing as running between ticks (#857). An opening turn takes it in.
+        if(chat&&this.business.has(chat)&&!this.turnMessages.accepting(chat))continue;
+        // Opening a turn may have claimed later rows from this snapshot already. A chat's messages start in the order they
+        // arrived: one this tick's snapshot missed (a turn that ended while the tick awaited returned it) goes first, and this
+        // one joins its turn or follows it (#458). One query reads both.
+        const fresh=await channelGet(this.store, `SELECT i.state,(SELECT q.id FROM channel_inbox q WHERE q.chat_ref=i.chat_ref AND q.state='queued'
+          ORDER BY q.created_at,q.seq LIMIT 1) AS first FROM channel_inbox i WHERE i.id=?`,row.id);
+        if(fresh?.state!==row.state)continue;
+        if(chat&&fresh!.first!==row.id)continue;
+        handled = true;
         try {
           if (row.state === 'submitted') await this.result(row);
-          else { this.store.run("UPDATE channel_inbox SET state='running' WHERE id=?", row.id); await this.process(row); }
+          else {
+            // The claim: a row another tick or process took first is left to it.
+            if (!(await channelRun(this.store, "UPDATE channel_inbox SET state='running' WHERE id=? AND state='queued'", row.id)).changes) continue;
+            await this.process(row);
+          }
         } catch (error) {
           if (this.stopped) return;
-          if(row.state==='submitted')this.turnMessages.release(row.message_id);
-          this.store.run("UPDATE channel_inbox SET state='failed',error=? WHERE id=?", errorCode(error), row.id);
+          if(row.state==='submitted')await this.turnMessages.release(row.message_id);
+          await channelRun(this.store, "UPDATE channel_inbox SET state='failed',error=? WHERE id=?", errorCode(error), row.id);
           // Stable public diagnostics never contain request contents, project data or credentials.
           const e = this.store.secrets.open(row.payload, 'channel-event:' + row.id) as unknown as ChannelEvent;
+          // A group message nobody addressed to the bot fails silently: only the inbox record keeps the fault.
           if (e.chat_type === 'group' && !e.addressed && !directMention(e)) continue;
-          try { this.source(e); this.queue(e, card(e.chat_type==='p2p'?managementFailure(errorCode(error)):'未执行或无法展示：' + errorCode(error) + '。请登录后台检查；绑定需在私聊发起。', this.url()), row.id + ':error', row.id); } catch { /* An uninstalled connector cannot send. */ }
+          try { this.source(e); await this.queue(e, card(e.chat_type==='p2p'?managementFailure(errorCode(error)):'未执行或无法展示：' + errorCode(error) + '。请登录后台检查；绑定需在私聊发起。', this.url()), row.id + ':error', row.id); } catch { /* An uninstalled connector cannot send. */ }
         }
       }
-      for (const row of this.store.all("SELECT * FROM channel_outbox WHERE state IN ('queued','retry') AND next_attempt<=? ORDER BY created_at LIMIT 20", Date.now())) {
+      if (this.stopped) return;
+      // What the events above queued goes out in this tick too.
+      if (probe!.outbox || handled) for (const due of (await channelAll(this.store, "SELECT id FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=? ORDER BY created_at LIMIT 20", Date.now()))) {
         if (this.stopped) return;
-        this.store.run("UPDATE channel_outbox SET state='sending',attempts=attempts+1 WHERE id=?", row.id);
+        const row = await this.claimOutbox(String(due.id));
+        if (!row) continue;
         try { await this.deliver(row); } catch (error) {
           if (this.stopped) return;
-          const resultEvent=this.store.get('SELECT * FROM channel_task_results WHERE outbox_id=?',row.id);
+          const resultEvent=await channelGet(this.store, 'SELECT * FROM channel_task_results WHERE outbox_id=?',row.id);
           const retry = resultEvent ? this.retryResult(error) : error instanceof HttpError && error.status >= 500 && row.attempts < 4;
-          if(resultEvent)this.resultFailure(resultEvent,error,!retry,'delivery');
-          this.store.run('UPDATE channel_outbox SET state=?,last_error=?,next_attempt=? WHERE id=?', retry ? 'retry' : 'failed', errorCode(error), Date.now() + 1000 * 2 ** Math.min(row.attempts, 6), row.id);
-          this.store.run('UPDATE channel_connectors SET last_error=? WHERE id=?', errorCode(error), row.connector_id);
+          if(resultEvent)await this.resultFailure(resultEvent,error,!retry,'delivery');
+          await channelRun(this.store, 'UPDATE channel_outbox SET state=?,last_error=?,next_attempt=? WHERE id=?', retry ? 'retry' : 'failed', errorCode(error), Date.now() + 1000 * 2 ** Math.min(row.attempts, 6), row.id);
+          await channelRun(this.store, 'UPDATE channel_connectors SET last_error=? WHERE id=?', errorCode(error), row.connector_id);
           if(!retry){
             const payload=this.store.secrets.open(row.payload,'channel-outbox:'+row.id) as any;
             // A changed source can invalidate a completed draft before its first delivery. Return its unanswered inputs,
             // but never auto-repeat a final answer that already has a confirmed sent part.
             const turn=payload.protection?.turn_id??payload.protection?.management_message;
             if(turn&&!payload.protection?.stage&&/changed|inactive|mismatch|revoked|forbidden|stopped|unavailable/.test(errorCode(error))&&
-              !this.store.get("SELECT 1 FROM channel_outbox_parts WHERE outbox_id=? AND state='sent'",row.id))this.turnMessages.release(turn,true);
+              !(await channelGet(this.store, "SELECT 1 FROM channel_outbox_parts WHERE outbox_id=? AND state='sent'",row.id)))await this.turnMessages.release(turn,true);
             if(payload.delivery.resources?.length){
               const code=errorCode(error),notice=code==='channel_resource_permission_required'?'附件未全部送达。请管理员在控制台飞书连接设置中补齐图片与文件权限，并在飞书发布生效后重新请求发送。'
                 :code==='channel_delivery_unknown'?'部分消息或附件的送达结果无法确认，自动重发已停止。请管理员核对原会话与控制台的逐项发送记录，避免重复发送。'
                 :code==='channel_resource_too_large'?'附件超过大小限制：接收最多 100 MiB，发送图片最多 10 MiB、文件最多 30 MiB。已确认送达的部分会保留，请缩小附件后重新请求。'
                 :'附件发送未全部确认；已确认送达的部分会保留。请先核对原会话和控制台发送记录，再处理剩余附件，避免重复发送。';
-              this.queue(payload.event,card(notice),row.id+':delivery-notice',row.source_event,payload.protection);
+              await this.queue(payload.event,card(notice),row.id+':delivery-notice',row.source_event,payload.protection);
             }
           }
         }
       }
-      this.processTaskResults();
+      if (this.stopped) return;
+      // A tick that handled events reads the cursor again; an idle one has the probe's answer.
+      if (handled) await this.processTaskResults(); else if (probe!.results) await this.processTaskResults(true);
+      await this.resultHistoryWrites;
+    } catch (error) {
+      // A tick that a close overtook between its awaits finds the store closed: nothing is left to do.
+      if (!this.stopped) throw error;
     } finally { this.busy = false; }
   }
+  /**
+   * Takes one due outbox row for sending, or undefined when another sender has it. The row's next_attempt is its lease
+   * while it is sending: a sender that stopped without a verdict (a crash) leaves it to expire, and the row is taken again
+   * with the part receipts and Feishu UUIDs that make a repeated send safe. The returned row counts the attempts before
+   * this one.
+   */
+  private async claimOutbox(id: string, now = Date.now()): Promise<Row | undefined> {
+    // One statement: a second sender waits on the row lock and then finds the lease in the future.
+    const [claimed] = (await channelRun(this.store, `UPDATE channel_outbox SET state='sending',attempts=attempts+1,next_attempt=? WHERE id=?
+      AND state IN ('queued','retry','sending') AND next_attempt<=? RETURNING *`, now + outboxLease, id, now)).rows;
+    return claimed && { ...claimed, attempts: Number(claimed.attempts) - 1 };
+  }
   /** Pending results have independent retry clocks; a failing old result never blocks later cards or other groups. */
-  private processTaskResults():void {
-    for(const event of this.store.all("SELECT * FROM channel_task_results WHERE id>(SELECT sequence FROM channel_result_cursor WHERE id=1) AND state='pending' AND next_attempt<=? ORDER BY id LIMIT 50",Date.now())){
+  private async processTaskResults(behind?:boolean):Promise<void> {
+    // Every result that is not settled lies above the cursor: with none there, a tick takes no transaction (it runs every
+    // 100 ms). The tick's probe has read this already.
+    if(behind===undefined)[{behind}]=await this.store.pg.sql`SELECT coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1),false) AS behind`;
+    if(!behind)return;
+    for(const event of await channelAll(this.store, "SELECT * FROM channel_task_results WHERE id>(SELECT sequence FROM channel_result_cursor WHERE id=1) AND state='pending' AND next_attempt<=? ORDER BY id LIMIT 50",Date.now())){
       if(this.stopped)break;
-      const serviceLink=this.store.get('SELECT * FROM channel_service_tasks WHERE task_id=?',event.task_id);
+      await this.checkManaged(String(event.task_id));
+      if(this.stopped)break;
+      const serviceLink=(await channelGet(this.store, 'SELECT * FROM channel_service_tasks WHERE task_id=?',event.task_id));
       if(serviceLink){
         let launch:(()=>void)|undefined;
-        try{this.store.transaction(()=>{launch=this.prepareServiceTaskResult(event,serviceLink);});}
+        try{await channelTransaction(this.store, async()=>{launch=await this.prepareServiceTaskResult(event,serviceLink);});}
         catch(error){
-          try{this.resultFailure(event,error,!this.retryResult(error),'queue');}
+          try{await this.resultFailure(event,error,!this.retryResult(error),'queue');}
           catch{console.error('channel_result_failure_record_failed',{task_id:event.task_id,result_id:event.id,error_code:errorCode(error)});break;}
         }
         // Start immediately so exclusive(chat.id) marks this group busy before any later event for the same chat runs.
         if(launch&&!this.stopped)launch();
         continue;
       }
-      try{this.store.transaction(()=>{
-        const outbox=this.queueTaskResult(event);
-        this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,last_error=NULL WHERE id=?',outbox?'queued':'suppressed',outbox??null,event.id);
+      // A private-chat result's card lists the task's deliveries, which are read before the transaction that queues it.
+      let personalCard:Json|undefined;
+      try{personalCard=await this.personalTaskCard(event);}
+      catch(error){
+        try{await this.resultFailure(event,error,!this.retryResult(error),'queue');}
+        catch{console.error('channel_result_failure_record_failed',{task_id:event.task_id,result_id:event.id,error_code:errorCode(error)});break;}
+        continue;
+      }
+      if(this.stopped)break;
+      try{await channelTransaction(this.store, async () => {
+        const outbox=await this.queueTaskResult(event,personalCard);
+        await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,last_error=NULL WHERE id=?',outbox?'queued':'suppressed',outbox??null,event.id);
         if(!outbox)this.resultHistory(event,'suppressed','task_result_destination_unavailable','queue');
       });}catch(error){
-        try{this.resultFailure(event,error,!this.retryResult(error),'queue');}
+        try{await this.resultFailure(event,error,!this.retryResult(error),'queue');}
         catch{console.error('channel_result_failure_record_failed',{task_id:event.task_id,result_id:event.id,error_code:errorCode(error)});break;}
       }
     }
     // The cursor denotes terminal results, not just attempted enqueue operations. The per-result state lets later
     // deliveries continue while an earlier one retries, and survives restart without repeating a confirmed send.
-    this.store.transaction(()=>{
-      for(const event of this.store.all("SELECT r.* FROM channel_task_results r JOIN channel_outbox o ON o.id=r.outbox_id WHERE r.state='queued' AND o.state='sent'"))
+    // Results settle in the transaction that moves the cursor: a reader sees both or neither.
+    await channelTransaction(this.store, async () => {
+      // Ids are taken before their rows commit, so a later id can be visible while an earlier one is not yet: the cursor
+      // waits for the task updates still adding rows (they hold the lock shared); each statement below reads after them.
+      await this.store.pg.sql`SELECT pg_advisory_xact_lock(hashtextextended('channel_task_results', 0))`;
+      for(const event of await channelAll(this.store, "SELECT r.* FROM channel_task_results r JOIN channel_outbox o ON o.id=r.outbox_id WHERE r.state='queued' AND o.state='sent'"))
         this.resultHistory(event,'delivered','','delivery');
-      this.store.run("UPDATE channel_task_results SET state='delivered' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='sent')");
-      this.store.run("UPDATE channel_task_results SET state='suppressed' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='failed')");
-      this.store.run(`UPDATE channel_result_cursor SET sequence=max(sequence,coalesce(
+      await channelRun(this.store, "UPDATE channel_task_results SET state='delivered' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='sent')");
+      await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed' WHERE state='queued' AND outbox_id IN (SELECT id FROM channel_outbox WHERE state='failed')");
+      await channelRun(this.store, `UPDATE channel_result_cursor SET sequence=max(sequence,coalesce(
         (SELECT min(id)-1 FROM channel_task_results WHERE id>sequence AND state IN ('pending','running','queued')),
         (SELECT max(id) FROM channel_task_results),sequence)) WHERE id=1`);
     });
@@ -1594,18 +1844,27 @@ export class ChannelService {
     if(error instanceof TaskError)return !/authority_changed|source_changed|revoked|forbidden|scope_paused|inactive|not_found|delivery_unknown/.test(error.code);
     return true; // Transport and local storage faults are retryable; never silently discard an unclassified failure.
   }
-  private resultFailure(event:Row,error:unknown,terminal:boolean,phase:string):void {
+  private async resultFailure(event:Row,error:unknown,terminal:boolean,phase:string):Promise<void> {
     const code=errorCode(error);
-    if(phase==='queue')this.store.run('UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=?',terminal?'suppressed':'pending',code,Date.now()+Math.min(300000,1000*2**Math.min(event.attempts,9)),event.id);
+    if(phase==='queue')await channelRun(this.store, 'UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=?',terminal?'suppressed':'pending',code,Date.now()+Math.min(300000,1000*2**Math.min(event.attempts,9)),event.id);
     this.resultHistory(event,terminal?'suppressed':'retry',code,phase);
   }
+  /** Appends a timeline row of the result's delivery once the change it reports committed; tick() and callbacks wait for it. */
   private resultHistory(event:Row,state:string,code:string,phase:string):void {
-    const destination=this.store.get(`SELECT c.id,c.connector_id,c.chat_type FROM channel_chats c WHERE c.id=coalesce(
+    void this.store.pg.afterCommit(()=>{
+      this.resultHistoryWrites=this.resultHistoryWrites.then(async()=>{
+        await new TaskRecords(this.store).history(event.task_id,'channel_result_delivery',await this.resultHistoryData(event,state,code,phase));
+      }).then(()=>{},error=>console.error('channel_result_history_failed',{task_id:event.task_id,result_id:event.id,error_code:errorCode(error)}));
+    });
+  }
+  private async resultHistoryData(event:Row,state:string,code:string,phase:string):Promise<Json> {
+    const destination=(await channelGet(this.store, `SELECT c.id,c.connector_id,c.chat_type,EXISTS(SELECT 1 FROM channel_personal_tasks WHERE task_id=?) AS personal
+      FROM channel_chats c WHERE c.id=coalesce(
       (SELECT chat_id FROM channel_service_tasks WHERE task_id=?),(SELECT chat_id FROM channel_personal_tasks WHERE task_id=?),
-      (SELECT conversation_id FROM task_origins WHERE task_id=?))`,event.task_id,event.task_id,event.task_id);
+      (SELECT conversation_id FROM task_origins WHERE task_id=?))`,event.task_id,event.task_id,event.task_id,event.task_id));
     // A private-chat result (#844) stops for reasons its creator can act on; name them instead of the bare code.
-    const personal=this.store.get('SELECT 1 FROM channel_personal_tasks WHERE task_id=?',event.task_id)?personalResultReasons[code]:undefined;
-    new TaskRecords(this.store).history(event.task_id,'channel_result_delivery',{result_id:event.id,task_id:event.task_id,channel:destination?.id??null,connector_id:destination?.connector_id??null,state,error_code:code||null,phase,
+    const personal=destination?.personal?personalResultReasons[code]:undefined;
+    return {result_id:event.id,task_id:event.task_id,channel:destination?.id??null,connector_id:destination?.connector_id??null,state,error_code:code||null,phase,
       message:state==='delivered'?'结果已发送到飞书'+(destination?.chat_type==='p2p'?'私聊':'群')
         :state==='silent'?'群聊助手已接收任务结果并选择静默（未打扰群聊）'
         :state==='fallback'?'群聊助手回报失败，已降级发送结构化结果卡片'+(code?'（'+code+'）':'')
@@ -1613,64 +1872,76 @@ export class ChannelService {
         :personal?'结果未投递：'+personal
         :code==='task_result_authority_changed'?'结果未投递：权限已变化'
         :code==='task_result_destination_unavailable'?'结果未投递：目标或权限不可用'
-        :'结果未投递：'+code+'（已停止自动重试）'});
+        :'结果未投递：'+code+'（已停止自动重试）'};
   }
-  private queueTaskResult(event:Row):string|undefined {
-    const personal=this.store.get('SELECT * FROM channel_personal_tasks WHERE task_id=?',event.task_id);
-    if(personal)return this.personalTaskResult(personal);
-    const task=this.store.get(`SELECT t.*,o.conversation_id,o.principal_id,o.source_message FROM tasks t JOIN task_origins o ON o.task_id=t.id
-      JOIN channel_chats c ON c.id=o.conversation_id WHERE t.id=? AND c.state='active' AND t.status IN ('completed','succeeded','pr_opened','cancelled','failed')`,event.task_id);
-    if(!task)return;
-    const key='task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,this.store.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision]));
-    const existing=this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
+  private async queueTaskResult(event:Row,personalCard?:Json):Promise<string|undefined> {
+    const personal=(await channelGet(this.store, 'SELECT * FROM channel_personal_tasks WHERE task_id=?',event.task_id));
+    if(personal)return this.personalTaskResult(personal,personalCard);
+    // The finished task (the result key and the authority checks read the same row); its origin's chat here.
+    const finished=await this.finishedTask(event.task_id);
+    const origin=finished&&(await channelGet(this.store, `SELECT o.conversation_id,o.principal_id,o.source_message FROM task_origins o
+      JOIN channel_chats c ON c.id=o.conversation_id WHERE o.task_id=? AND c.state='active'`,event.task_id));
+    if(!finished||!origin)return;
+    const task:Row={...finished,...origin};
+    const key='task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
+    const existing=await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
     this.resultAuthority(task);
-    const chat=this.store.get('SELECT * FROM channel_chats WHERE id=?',task.conversation_id)!,receipt=this.store.get('SELECT payload FROM channel_inbox WHERE id=?',task.source_message);
+    const chat=(await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?',task.conversation_id))!,receipt=(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',task.source_message));
     if(!receipt)return;
-    const original=this.store.secrets.open(receipt.payload,'channel-event:'+task.source_message) as unknown as ChannelEvent,c=this.connector(chat.connector_id);
+    const original=this.store.secrets.open(receipt.payload,'channel-event:'+task.source_message) as unknown as ChannelEvent,c=await this.connectorNow(chat.connector_id);
     const source={...original,connector_id:c.id,connector_revision:c.revision};
-    let protection:Json={kind:'personal_conversation',chat_id:chat.id,project_id:task.repository_id,principal_id:task.principal_id,source_message:task.source_message,task_id:task.id,source_fence:this.businessFence(chat)};
+    let protection:Json={kind:'personal_conversation',chat_id:chat.id,project_id:task.repository_id,principal_id:task.principal_id,source_message:task.source_message,task_id:task.id,source_fence:await this.businessFence(chat)};
     if(chat.chat_type==='group'){
-      const grant=this.store.get('SELECT * FROM channel_employee_grants WHERE chat_id=? AND project_id=? AND principal_id=?',chat.id,task.repository_id,task.principal_id);if(!grant)return;
-      this.employees.assertGrant(grant);protection={...protection,kind:'employee',grant_id:grant.id,grant_revision:grant.revision};
+      const grant=(await channelGet(this.store, 'SELECT * FROM channel_employee_grants WHERE chat_id=? AND project_id=? AND principal_id=?',chat.id,task.repository_id,task.principal_id));if(!grant)return;
+      await this.employees.assertGrant(grant);protection={...protection,kind:'employee',grant_id:grant.id,grant_revision:grant.revision};
     }
     let summary='';try{const result=JSON.parse(task.result??'null');summary=String(result?.summary??result?.report?.summary??result?.pr_url??'');}catch{}
     return this.queue(source,card(`任务 ${task.id}\n状态：${task.status}\n${summary||task.summary}${task.error_code?'\n原因：'+task.error_code:''}`,`${this.options.origin??''}/#/tasks/${encodeURIComponent(task.id)}`),key,task.source_message,protection);
   }
-  private serviceTaskSnapshotKey(task:Row):string {
-    return 'service-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,this.store.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision]));
+  private async serviceTaskSnapshotKey(task:Row):Promise<string> {
+    return 'service-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
+  }
+  /** The task while it is finished, in its old shape. */
+  private async finishedTask(id:unknown):Promise<Row|undefined>{
+    const [row]=await this.store.pg.sql`SELECT * FROM tasks WHERE id=${String(id)} AND status IN ('completed','succeeded','pr_opened','cancelled','failed')`;
+    return row?oldRow(row) as Row:undefined;
+  }
+  /** The task's contract revision; undefined without a record (as the result keys always had it). */
+  private async contractRevision(id:unknown):Promise<number|undefined>{
+    return (await this.store.pg.sql`SELECT revision FROM task_records WHERE task_id=${String(id)}`)[0]?.revision;
   }
   /** Authorizes a management command issued during a live task-result callback turn (#1544). */
-  private sourceOfTaskResultCommand(command:Row,run:string):void {
+  private async sourceOfTaskResultCommand(command:Row,run:string):Promise<void> {
     const match=/^task_result:(\d+)(?::r\d+)?$/.exec(run);
     if(!match)fail(403,'channel_command_source_required');
-    const row=this.store.get(`SELECT r.id,r.state,r.task_id,s.chat_id,s.binding_id FROM channel_task_results r
-      JOIN channel_service_tasks s ON s.task_id=r.task_id WHERE r.id=?`,Number(match![1]));
+    const row=(await channelGet(this.store, `SELECT r.id,r.state,r.task_id,s.chat_id,s.binding_id FROM channel_task_results r
+      JOIN channel_service_tasks s ON s.task_id=r.task_id WHERE r.id=?`,Number(match![1])));
     if(!row||row.state!=='running'||row.chat_id!==command.source_conversation)fail(403,'channel_command_source_required');
-    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",row!.chat_id);
+    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",row!.chat_id));
     if(!chat)fail(403,'channel_chat_inactive');
-    const binding=this.serviceBindings.get(chat!.id);
+    const binding=await this.serviceBindings.get(chat!.id);
     if(!binding||binding.id!==row!.binding_id)fail(403,'channel_service_binding_disabled');
-    this.serviceBindings.assertUsable(binding!);
+    await this.serviceBindings.assertUsable(binding!);
   }
-  private verifyServiceTaskAuthority(link:Row):{task:Row;chat:Row;binding:Row} {
-    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id);
+  private async verifyServiceTaskAuthority(link:Row):Promise<{task:Row;chat:Row;binding:Row}> {
+    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
     if(!chat)return fail(403,'channel_chat_inactive');
-    this.connector(chat.connector_id);
-    const binding=this.serviceBindings.get(chat.id);
+    await this.connectorNow(chat.connector_id);
+    const binding=await this.serviceBindings.get(chat.id);
     if(!binding||binding.id!==link.binding_id)return fail(403,'channel_service_binding_disabled');
-    this.serviceBindings.assertUsable(binding);
-    const task=this.store.get("SELECT * FROM tasks WHERE id=? AND status IN ('completed','succeeded','pr_opened','cancelled','failed')",link.task_id);
+    await this.serviceBindings.assertUsable(binding);
+    const task=await this.finishedTask(link.task_id);
     if(!task)return fail(404,'task_not_found');
     if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read']))return fail(403,'channel_service_scope_paused');
     this.resultAuthority(task);
     return {task,chat,binding};
   }
-  private resolveTaskResultSourceMessage(chatId:string,eventId:number,bindingId:string,fence:string):string {
+  private async resolveTaskResultSourceMessage(chatId:string,eventId:number,bindingId:string,fence:string):Promise<string> {
     const base='task_result:'+eventId;
-    const turns=this.store.all(
-      'SELECT source_message,binding_id,fence,state,reply FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,rowid DESC',
+    const turns=(await channelAll(this.store,
+      'SELECT source_message,binding_id,fence,state,reply FROM channel_service_turns WHERE chat_id=? AND (source_message=? OR source_message LIKE ?) ORDER BY created_at DESC,seq DESC',
       chatId,base,base+':r%',
-    );
+    ));
     if(!turns.length)return base;
     const latest=turns[0]!;
     if(latest.binding_id===bindingId&&latest.fence===fence&&((latest.state==='completed'&&latest.reply)||latest.state==='paused')){
@@ -1678,23 +1949,24 @@ export class ChannelService {
     }
     return `${base}:r${turns.length}`;
   }
-  private resolveServiceTaskSourceRef(chat:Row,link:Row):{ref:ServiceTaskSourceRef;requester?:{id:string;tenant:string}} {
+  private async resolveServiceTaskSourceRef(chat:Row,link:Row):Promise<{ref:ServiceTaskSourceRef;requester?:{id:string;tenant:string}}> {
     const source=String(link.source_message??'');
     if(source.startsWith('schedule:')){
       const runId=source.slice(9);
-      const row=this.store.get('SELECT s.name FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=?',runId);
+      const row=(await channelGet(this.store, 'SELECT s.name FROM channel_schedule_runs r JOIN channel_schedules s ON s.id=r.schedule_id WHERE r.id=?',runId));
       return {ref:{kind:'group_schedule',schedule_run_id:runId,schedule_name:row?.name?String(row.name):null}};
     }
     if(source.startsWith('task_result:'))return {ref:{kind:'task_result'}};
-    const receipt=this.store.get('SELECT payload FROM channel_inbox WHERE id=?',source);
+    const receipt=(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',source));
     if(!receipt)return {ref:{kind:'unknown'}};
     try{
       const original=this.store.secrets.open(receipt.payload,'channel-event:'+source) as unknown as ChannelEvent;
       const stored=original.message_id
-        ? this.store.get('SELECT parent_id,root_id,thread_id,deleted,sensitive FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,original.message_id)
+        ? (await channelGet(this.store, 'SELECT parent_id,root_id,thread_id,deleted,sensitive FROM channel_messages WHERE chat_id=? AND message_id=?',chat.id,original.message_id))
         : undefined;
       const visible=Boolean(stored&&!stored.deleted&&!stored.sensitive);
-      const senderName=original.actor_id?this.members.namer(chat)({id:original.actor_id,tenant:original.actor_tenant}):undefined;
+      const sender={id:original.actor_id,tenant:original.actor_tenant};
+      const senderName=original.actor_id?(await this.members.namer(chat,[sender]))(sender):undefined;
       const relations=messageRelationFields({
         parent_id:stored?.parent_id||original.parent_id,
         root_id:stored?.root_id||original.root_id,
@@ -1716,47 +1988,47 @@ export class ChannelService {
     }
   }
   /** Synchronous pre-flight check & atomic claim for a group-delegated task result callback (#1544). */
-  private prepareServiceTaskResult(event:Row,link:Row):(()=>void)|undefined {
-    const task=this.store.get("SELECT * FROM tasks WHERE id=? AND status IN ('completed','succeeded','pr_opened','cancelled','failed')",link.task_id);
-    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id);
-    const suppress=(code='task_result_destination_unavailable')=>{
-      this.store.run("UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=?",code==='task_result_destination_unavailable'?null:code,event.id);
+  private async prepareServiceTaskResult(event:Row,link:Row):Promise<(()=>void)|undefined> {
+    const task=await this.finishedTask(link.task_id);
+    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
+    const suppress=async(code='task_result_destination_unavailable')=>{
+      await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',outbox_id=NULL,last_error=? WHERE id=?",code==='task_result_destination_unavailable'?null:code,event.id);
       this.resultHistory(event,'suppressed',code,'queue');
     };
-    if(!task||!chat){suppress();return;}
-    const snapshotKey=this.serviceTaskSnapshotKey(task);
-    const existingOutbox=this.store.get('SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
+    if(!task||!chat){await suppress();return;}
+    const snapshotKey=await this.serviceTaskSnapshotKey(task);
+    const existingOutbox=await channelGet(this.store, 'SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
     if(existingOutbox){
       const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
-      this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=?',nextState,existingOutbox.id,snapshotKey,event.id);
+      await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=?',nextState,existingOutbox.id,snapshotKey,event.id);
       return;
     }
-    const sibling=this.store.get(
+    const sibling=await channelGet(this.store,
       "SELECT id,state,outbox_id,turn_id FROM channel_task_results WHERE task_id=? AND snapshot_key=? AND id<>? AND state IN ('running','queued','delivered','silent') ORDER BY id ASC LIMIT 1",
       task.id,snapshotKey,event.id,
     );
     if(sibling){
       if(sibling.state==='running')return;
       if(sibling.state==='silent'){
-        this.store.run("UPDATE channel_task_results SET state='silent',turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?",sibling.turn_id??null,snapshotKey,event.id);
+        await channelRun(this.store, "UPDATE channel_task_results SET state='silent',turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?",sibling.turn_id??null,snapshotKey,event.id);
         return;
       }
-      this.store.run('UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?',
+      await channelRun(this.store, 'UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=?',
         sibling.state,sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,event.id);
       return;
     }
-    const binding=this.serviceBindings.get(chat.id);
-    if(!binding||binding.id!==link.binding_id){suppress();return;}
-    this.serviceBindings.assertUsable(binding);
-    if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read'])){suppress();return;}
+    const binding=await this.serviceBindings.get(chat.id);
+    if(!binding||binding.id!==link.binding_id){await suppress();return;}
+    await this.serviceBindings.assertUsable(binding);
+    if(!this.serviceBindings.reachable(binding,task.repository_id,['tasks.read'])){await suppress();return;}
     this.resultAuthority(task);
-    this.connector(chat.connector_id);
+    await this.connectorNow(chat.connector_id);
     const isSystemSource=String(link.source_message).startsWith('schedule:')||String(link.source_message).startsWith('task_result:');
-    const receipt=isSystemSource?undefined:this.store.get('SELECT payload FROM channel_inbox WHERE id=?',link.source_message);
-    if(!isSystemSource&&!receipt){suppress();return;}
+    const receipt=isSystemSource?undefined:(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',link.source_message));
+    if(!isSystemSource&&!receipt){await suppress();return;}
     // Safe shutdown (#1463) and per-chat serialization: defer cleanly until idle without counting as a retry failure.
     if(safeShutdown.pausing||this.chatBusy(chat.id)||this.taskResultRuns.has(Number(event.id)))return;
-    const claimed=this.store.run("UPDATE channel_task_results SET state='running',snapshot_key=?,last_error=NULL WHERE id=? AND state='pending'",snapshotKey,event.id);
+    const claimed=await channelRun(this.store, "UPDATE channel_task_results SET state='running',snapshot_key=?,last_error=NULL WHERE id=? AND state='pending'",snapshotKey,event.id);
     if(!claimed.changes)return;
     return ()=>this.startServiceTaskResult({...event,state:'running',snapshot_key:snapshotKey},link,chat,snapshotKey);
   }
@@ -1775,40 +2047,43 @@ export class ChannelService {
     const eventId=Number(event.id);
     let completedTurnId:string|null=null;
     try{
-      const initial=this.verifyServiceTaskAuthority(link);
+      await this.checkManaged(String(link.task_id));
+      const initial=await this.verifyServiceTaskAuthority(link);
       await this.renewal(this.serviceBindings.grants(initial.binding).map(g=>String(g.grantor_id)));
       if(this.stopped)return;
-      const {task,chat,binding}=this.verifyServiceTaskAuthority(link);
-      const snapshotKey=this.serviceTaskSnapshotKey(task);
+      await this.checkManaged(String(link.task_id));
+      const {task,chat,binding}=await this.verifyServiceTaskAuthority(link);
+      const snapshotKey=await this.serviceTaskSnapshotKey(task);
       if(snapshotKey!==initialSnapshotKey){
-        this.store.run("UPDATE channel_task_results SET snapshot_key=? WHERE id=? AND state='running'",snapshotKey,eventId);
+        await channelRun(this.store, "UPDATE channel_task_results SET snapshot_key=? WHERE id=? AND state='running'",snapshotKey,eventId);
       }
-      const existingOutbox=this.store.get('SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
+      const existingOutbox=await channelGet(this.store, 'SELECT id,state FROM channel_outbox WHERE idempotency_key=?',snapshotKey);
       if(existingOutbox){
         const nextState=existingOutbox.state==='sent'?'delivered':existingOutbox.state==='failed'?'suppressed':'queued';
-        this.store.run("UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+        await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
           nextState,existingOutbox.id,snapshotKey,eventId);
         return;
       }
-      const sibling=this.store.get(
+      const sibling=await channelGet(this.store,
         "SELECT id,state,outbox_id,turn_id FROM channel_task_results WHERE task_id=? AND snapshot_key=? AND id<>? AND state IN ('queued','delivered','silent') ORDER BY id ASC LIMIT 1",
         task.id,snapshotKey,eventId,
       );
       if(sibling){
-        this.store.run("UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+        await channelRun(this.store, "UPDATE channel_task_results SET state=?,outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
           sibling.state,sibling.state==='silent'?null:sibling.outbox_id??null,sibling.turn_id??null,snapshotKey,eventId);
         return;
       }
-      const guard=()=>{
+      const guard=async()=>{
         if(this.stopped)fail(409,'channel_stopped');
-        const currentEvent=this.store.get('SELECT state FROM channel_task_results WHERE id=?',eventId);
-        if(!currentEvent||currentEvent.state!=='running')fail(409,'task_result_run_inactive');
-        const current=this.verifyServiceTaskAuthority(link);
+        // Only this run moves its claimed result out of running (every write below keeps AND state='running'); the run is live
+        // while it is registered.
+        if(!this.taskResultRuns.has(eventId))fail(409,'task_result_run_inactive');
+        const current=await this.verifyServiceTaskAuthority(link);
         if(current.binding.revision!==binding.revision)fail(409,'conversation_source_changed');
       };
-      guard();
+      await guard();
 
-      const priorCounts=this.store.get(
+      const priorCounts=await channelGet(this.store,
         `SELECT count(*) AS total, sum(CASE WHEN state IN ('delivered','queued') THEN 1 ELSE 0 END) AS posted
          FROM channel_task_results
          WHERE task_id=? AND id<? AND state IN ('delivered','queued','silent')
@@ -1817,68 +2092,70 @@ export class ChannelService {
       );
       const previousReports=Number(priorCounts?.total??0);
       const previousPostedReports=Number(priorCounts?.posted??0);
-      const {ref:sourceRef,requester}=this.resolveServiceTaskSourceRef(chat,link);
-      const callback=buildServiceTaskCallbackRequest({
+      const {ref:sourceRef,requester}=await this.resolveServiceTaskSourceRef(chat,link);
+      const callback=await buildServiceTaskCallbackRequest({
         store:this.store,task,origin:this.options.origin,previousReports,previousPostedReports,sourceRef,
       });
 
-      const fence=this.serviceBindings.fence(chat.id);
-      const turnSource=this.resolveTaskResultSourceMessage(String(chat.id),eventId,String(binding.id),fence);
+      const fence=await this.serviceBindings.fence(chat.id);
+      const turnSource=await this.resolveTaskResultSourceMessage(String(chat.id),eventId,String(binding.id),fence);
       const result=await this.serviceSessions.run({
         chat,binding,source_message:turnSource,request:callback.request,allowSilence:true,
         taskResult:{event_id:eventId,task_id:String(task.id),repository:callback.repoName,guard,...(requester?{requester}:{})},
       });
       completedTurnId=result.id;
-      this.store.run("UPDATE channel_task_results SET turn_id=? WHERE id=? AND state='running'",result.id,eventId);
+      await channelRun(this.store, "UPDATE channel_task_results SET turn_id=? WHERE id=? AND state='running'",result.id,eventId);
 
-      guard();
+      await guard();
       if(!result.silent&&!result.message.trim()&&!result.card)fail(502,'conversation_reply_invalid');
       const replyTarget=!result.silent&&result.reply_target
-        ? revalidateReplyTarget(this.store,String(chat.id),result.reply_target,{projects:[bindingScope(String(binding.id))],fence:result.fence})
+        ? await revalidateReplyTarget(this.store,String(chat.id),result.reply_target,{projects:[bindingScope(String(binding.id))],fence:result.fence})
         : undefined;
       const protection:Json={kind:'service_task',chat_id:chat.id,binding_id:binding.id,binding_revision:binding.revision,
         project_id:task.repository_id,task_id:task.id,source_message:link.source_message,turn_id:result.id,source_fence:result.fence,
         ...(requester?{requester}:{})};
 
-      this.store.transaction(()=>{
-        guard();
+      await this.checkManaged(String(link.task_id));
+      await channelTransaction(this.store, async () => {
+        await guard();
         let outbox:string|undefined;
         if(result.silent){
-          this.store.run("UPDATE channel_task_results SET state='silent',outbox_id=NULL,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+          await channelRun(this.store, "UPDATE channel_task_results SET state='silent',outbox_id=NULL,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             result.id,snapshotKey,eventId);
           this.resultHistory(event,'silent','','assistant');
         }else if(result.card){
-          outbox=this.postCard(chat,result.card,snapshotKey,turnSource,protection,
+          outbox=await this.postCard(chat,result.card,snapshotKey,turnSource,protection,
             {kind:'group',id:String(binding.id),fence:result.fence},
             {...(replyTarget?{replyTarget}:{}),...(this.options.origin?{consoleUrl:`${this.options.origin}/#/tasks/${encodeURIComponent(String(task.id))}`}:{})});
-          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+          await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             outbox,result.id,snapshotKey,eventId);
         }else{
-          outbox=this.post(chat,result.message,snapshotKey,turnSource,protection,replyTarget);
-          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
+          outbox=await this.post(chat,result.message,snapshotKey,turnSource,protection,replyTarget);
+          await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,turn_id=?,snapshot_key=?,last_error=NULL WHERE id=? AND state='running'",
             outbox,result.id,snapshotKey,eventId);
         }
-        this.turnMessages.complete(result.id,outbox);
+        await this.turnMessages.complete(result.id,outbox);
       });
       this.clearGroupFailureCooldown(String(chat.id));
       completedTurnId=null;
     }catch(error){
-      if(completedTurnId)this.turnMessages.release(completedTurnId);
+      if(completedTurnId)await this.turnMessages.release(completedTurnId);
       if(this.stopped)return;
       const code=errorCode(error);
       if(isPaused(error)){
-        this.store.run("UPDATE channel_task_results SET state='pending',last_error=?,next_attempt=0 WHERE id=? AND state='running'",code,eventId);
+        await channelRun(this.store, "UPDATE channel_task_results SET state='pending',last_error=?,next_attempt=0 WHERE id=? AND state='running'",code,eventId);
         return;
       }
       if(code==='conversation_stopped'){
-        this.store.run("UPDATE channel_task_results SET state='suppressed',last_error=? WHERE id=? AND state='running'",code,eventId);
+        await channelRun(this.store, "UPDATE channel_task_results SET state='suppressed',last_error=? WHERE id=? AND state='running'",code,eventId);
         this.resultHistory(event,'suppressed',code,'assistant');
         return;
       }
       // Re-verify authority before retrying or degrading: an unauthorized group never receives a fallback card.
-      try{this.verifyServiceTaskAuthority(link);}catch(authError){
+      await this.checkManaged(String(link.task_id));
+      try{await this.verifyServiceTaskAuthority(link);}catch(authError){
         const authCode=errorCode(authError),terminal=!this.retryResult(authError);
-        this.store.run("UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+        await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
           terminal?'suppressed':'pending',authCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(Number(event.attempts??0),9)),eventId);
         this.resultHistory(event,terminal?'suppressed':'retry',authCode,'assistant');
         return;
@@ -1887,92 +2164,119 @@ export class ChannelService {
       const shouldFallback=isNonRetryableAssistantError(error)||nextAttempts>=MAX_SERVICE_TASK_CALLBACK_ATTEMPTS;
       if(!shouldFallback){
         const backoff=Math.min(10000,1000*2**Math.min(Number(event.attempts??0),3));
-        this.store.run("UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+        await channelRun(this.store, "UPDATE channel_task_results SET state='pending',attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
           code,Date.now()+backoff,eventId);
         this.resultHistory(event,'retry',code,'assistant');
         return;
       }
-      this.notifyGroupBackgroundFailure(String(link.chat_id),error,{source:'task_result',sourceId:String(eventId),label:`任务结果汇报（${link.task_id}）`});
+      await this.notifyGroupBackgroundFailure(String(link.chat_id),error,{source:'task_result',sourceId:String(eventId),label:`任务结果汇报（${link.task_id}）`});
       try{
-        this.store.transaction(()=>{
-          const current=this.verifyServiceTaskAuthority(link);
-          const snapshotKey=this.serviceTaskSnapshotKey(current.task);
-          const outbox=this.queue(
+        // The card lists the task's deliveries, read before the transaction that queues it.
+        const fallbackCard=await this.taskResultCard((await this.verifyServiceTaskAuthority(link)).task,{concise:true});
+        await channelTransaction(this.store, async () => {
+          const current=await this.verifyServiceTaskAuthority(link);
+          const snapshotKey=await this.serviceTaskSnapshotKey(current.task);
+          const outbox=await this.queue(
             this.chatEvent(current.chat),
-            this.taskResultCard(current.task,{concise:true}),
+            fallbackCard,
             snapshotKey,
             link.source_message,
             {kind:'service_task',chat_id:current.chat.id,binding_id:current.binding.id,project_id:current.task.repository_id,task_id:current.task.id,source_message:link.source_message},
           );
-          this.store.run("UPDATE channel_task_results SET state='queued',outbox_id=?,snapshot_key=?,attempts=attempts+1,last_error=? WHERE id=? AND state='running'",
+          await channelRun(this.store, "UPDATE channel_task_results SET state='queued',outbox_id=?,snapshot_key=?,attempts=attempts+1,last_error=? WHERE id=? AND state='running'",
             outbox,snapshotKey,code,eventId);
           this.resultHistory(event,'fallback',code,'assistant');
         });
       }catch(fallbackError){
         const fbCode=errorCode(fallbackError),terminal=!this.retryResult(fallbackError);
-        this.store.run("UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
+        await channelRun(this.store, "UPDATE channel_task_results SET state=?,attempts=attempts+1,last_error=?,next_attempt=? WHERE id=? AND state='running'",
           terminal?'suppressed':'pending',fbCode,terminal?0:Date.now()+Math.min(300000,1000*2**Math.min(nextAttempts,9)),eventId);
         this.resultHistory(event,terminal?'suppressed':'retry',fbCode,'assistant');
       }
+    }finally{
+      await this.resultHistoryWrites;
     }
   }
   /** What a private chat (or a degraded group fallback) is told about a finished task: repository, clean title, state, summary, PR/Issue links and failure code. */
-  private taskResultCard(task:Row,options?:{concise?:boolean}):Json{
-    const formatted=formatTaskResultCardText(this.store,task,options);
+  private async taskResultCard(task:Row,options?:{concise?:boolean}):Promise<Json>{
+    const formatted=await formatTaskResultCardText(this.store,task,options);
     return card(formatted.text,this.options.origin?`${this.options.origin}/#/tasks/${encodeURIComponent(task.id)}`:undefined);
   }
   /**
    * A task the management assistant created in a private chat (#844) is linked to that chat and the message that asked for it,
    * so its result comes back there. Console conversations, group bindings and timer runs have no such source message.
    */
-  private linkPersonalTask(command:Row,task:string):void{
+  private async linkPersonalTask(command:Row,task:string):Promise<void>{
     if(command.channel!=='im'||command.operation!=='task.create')return;
-    const source=this.store.get('SELECT id,chat_ref FROM channel_inbox WHERE conversation_id=? AND id=?',command.source_conversation,String(command.source_message).replace(/^feishu:/,''));
-    const chat=source&&this.store.get(`SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
-      WHERE c.id=? AND c.chat_type='p2p' AND o.principal_id=?`,source.chat_ref,command.principal_id);
-    if(chat)this.store.run('INSERT OR IGNORE INTO channel_personal_tasks VALUES(?,?,?,?,?,?)',task,chat.id,command.principal_id,source.id,command.id,Date.now());
+    const source=(await channelGet(this.store, 'SELECT id,chat_ref FROM channel_inbox WHERE conversation_id=? AND id=?',command.source_conversation,String(command.source_message).replace(/^feishu:/,'')));
+    const chat=source&&(await channelGet(this.store, `SELECT c.id FROM channel_chats c JOIN channel_personal_owners o ON o.chat_id=c.id
+      WHERE c.id=? AND c.chat_type='p2p' AND o.principal_id=?`,source.chat_ref,command.principal_id));
+    if(chat)await channelRun(this.store, 'INSERT OR IGNORE INTO channel_personal_tasks(task_id,chat_id,principal_id,source_message,command_id,created_at) VALUES(?,?,?,?,?,?)',task,chat.id,command.principal_id,source.id,command.id,Date.now());
   }
   /** A private-chat task's result goes out only while its creator still owns the chat through an active Feishu binding and may
    * still read the repository. Checked when the result is queued and again before every send. */
-  private personalTaskAllowed(target:{chat_id:string;principal_id:string;source_message:string;project_id:string}):void{
-    this.employees.guardPersonal(target.chat_id,target.principal_id,target.source_message,false);
+  private async personalTaskAllowed(target:{chat_id:string;principal_id:string;source_message:string;project_id:string}):Promise<void>{
+    await this.employees.guardPersonal(target.chat_id,target.principal_id,target.source_message,false);
     authorize(resolvePrincipalActor(this.store,target.principal_id,null,target.project_id,'im'),'tasks.read',{project_id:target.project_id});
   }
-  private personalTaskResult(link:Row):string|undefined{
-    const task=this.store.get("SELECT * FROM tasks WHERE id=? AND status IN ('completed','succeeded','pr_opened','cancelled','failed')",link.task_id);
-    const chat=this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id);
-    if(!task||!chat)return;
-    const key='personal-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,this.store.get('SELECT revision FROM task_records WHERE task_id=?',task.id)?.revision]));
-    const existing=this.store.get('SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
+  /** The card of a private-chat task's result, while the task is finished; undefined for other results. */
+  private async personalTaskCard(event:Row):Promise<Json|undefined>{
+    if(!(await channelGet(this.store, 'SELECT 1 FROM channel_personal_tasks WHERE task_id=?',event.task_id)))return;
+    const task=await this.finishedTask(event.task_id);
+    return task?this.taskResultCard(task):undefined;
+  }
+  private async personalTaskResult(link:Row,resultCard?:Json):Promise<string|undefined>{
+    const task=await this.finishedTask(link.task_id);
+    const chat=(await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'",link.chat_id));
+    if(!task||!chat||!resultCard)return;
+    const key='personal-task-result:'+task.id+':'+digest(JSON.stringify([task.status,task.result,task.error_code,await this.contractRevision(task.id)]));
+    const existing=await channelGet(this.store, 'SELECT id FROM channel_outbox WHERE idempotency_key=?',key);if(existing)return existing.id;
     const target={chat_id:chat.id,principal_id:link.principal_id,source_message:link.source_message,project_id:task.repository_id};
-    this.personalTaskAllowed(target);
-    const receipt=this.store.get('SELECT payload FROM channel_inbox WHERE id=?',link.source_message);if(!receipt)return;
-    const original=this.store.secrets.open(receipt.payload,'channel-event:'+link.source_message) as unknown as ChannelEvent,c=this.connector(chat.connector_id);
-    return this.queue({...original,connector_id:c.id,connector_revision:c.revision},this.taskResultCard(task),key,link.source_message,{kind:'personal_task',...target,task_id:task.id});
+    await this.personalTaskAllowed(target);
+    const receipt=(await channelGet(this.store, 'SELECT payload FROM channel_inbox WHERE id=?',link.source_message));if(!receipt)return;
+    const original=this.store.secrets.open(receipt.payload,'channel-event:'+link.source_message) as unknown as ChannelEvent,c=await this.connectorNow(chat.connector_id);
+    return this.queue({...original,connector_id:c.id,connector_revision:c.revision},resultCard,key,link.source_message,{kind:'personal_task',...target,task_id:task.id});
   }
   /** A group turn's output may still be sent: its fence is current, and it completed (the answer) or still runs or completed
    * (a progress message, #435). Shared by message answers and group timers. */
-  serviceTurnLive(protection:Json):void{
-    const turn=this.store.get('SELECT state,fence FROM channel_service_turns WHERE id=?',String(protection.turn_id));
-    if(!turn||turn.fence!==protection.source_fence||this.serviceBindings.fence(String(protection.chat_id))!==protection.source_fence)fail(409,'conversation_source_changed');
+  async serviceTurnLive(protection:Json):Promise<void>{
+    const turn=(await channelGet(this.store, 'SELECT state,fence FROM channel_service_turns WHERE id=?',String(protection.turn_id)));
+    if(!turn||turn.fence!==protection.source_fence||await this.serviceBindings.fence(String(protection.chat_id))!==protection.source_fence)fail(409,'conversation_source_changed');
     if(protection.stage?!['running','completed'].includes(turn!.state):turn!.state!=='completed')fail(409,protection.stage?'conversation_turn_inactive':'conversation_source_changed');
   }
   /** A management turn's progress message is sent only while the turn runs or after it completed. */
-  managementTurnLive(message:string):void{
-    if(!['running','completed'].includes(String(this.store.get('SELECT state FROM management_messages WHERE id=?',message)?.state)))fail(409,'conversation_turn_inactive');
+  async managementTurnLive(message:string):Promise<void>{
+    const [row]=await this.store.pg.sql`SELECT state FROM management_messages WHERE id=${message}`;
+    if(!['running','completed'].includes(String(row?.state)))fail(409,'conversation_turn_inactive');
   }
   /** Stops a running group answer from the console (#435): for whoever may manage the group's binding (#424). */
-  stopServiceTurn(actor:ActorContext,chat:string,turn:string):Json{
+  async stopServiceTurn(actor:ActorContext,chat:string,turn:string):Promise<Json>{
     assertCurrent(actor);
-    const row=this.store.get('SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?',turn,chat);
+    const row=(await channelGet(this.store, 'SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?',turn,chat));
     if(!row)return fail(404,'conversation_turn_not_found');
-    if(!this.serviceBindings.canManage(actor,chat))fail(403,'channel_service_binding_forbidden');
-    if(this.serviceSessions.cancel(turn))this.store.audit(actor.principal_id,'channel.service_turn.stopped',turn,chat);
-    return {id:turn,state:this.store.get('SELECT state FROM channel_service_turns WHERE id=?',turn)!.state};
+    if(!(await this.serviceBindings.canManage(actor,chat)))fail(403,'channel_service_binding_forbidden');
+    if(await this.serviceSessions.cancel(turn))this.store.audit(actor.principal_id,'channel.service_turn.stopped',turn,chat);
+    return {id:turn,state:(await channelGet(this.store, 'SELECT state FROM channel_service_turns WHERE id=?',turn))!.state};
   }
+  /**
+   * Runs the result-authority checks of the task (its current row) for the synchronous code that follows: its managed
+   * execution, and that no role's sources changed since the role ran (both read PostgreSQL). Never throws.
+   */
+  private async checkManaged(taskId:string):Promise<void>{
+    const task=await readTask(this.store,taskId);
+    let outcome:unknown=true;
+    if(task)try{
+      await assertManagedExecution(this.store,task);
+      for(const instance of await this.store.pg.sql`SELECT role,source_fence FROM role_instances WHERE task_id=${String(task.id)}`)
+        if(instance.source_fence&&instance.source_fence!==await taskAuthorizationFence(this.store,task,instance.role))fail(403,'task_result_authority_changed');
+    }catch(error){outcome=error;}
+    this.managedChecks.delete(taskId);this.managedChecks.set(taskId,outcome);
+    if(this.managedChecks.size>1000)this.managedChecks.delete(this.managedChecks.keys().next().value!);
+  }
+  /** The outcome of the last checkManaged of the task; a task never checked is refused. */
   private resultAuthority(task:Row):void{
-    assertManagedExecution(this.store,task);
-    for(const instance of this.store.all('SELECT role,source_fence FROM role_instances WHERE task_id=?',task.id))
-      if(instance.source_fence&&instance.source_fence!==taskAuthorizationFence(this.store,task,instance.role))fail(403,'task_result_authority_changed');
+    const managed=this.managedChecks.get(String(task.id));
+    if(managed===undefined)throw new Error('the result authority of task '+task.id+' was not checked');
+    if(managed!==true)throw managed;
   }
 }

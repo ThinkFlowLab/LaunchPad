@@ -3,16 +3,18 @@ import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-f
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #237: the tenant member list carried principal, source, project and state only, while the same page already asked
 // "最近核验 / 授权有效期" for the person's own grants and the API had always returned grantor_id, expires_at and
 // verified_at. The organization block must answer the same questions: who granted it, when it was verified, when it
 // expires. A raw row keeps the fixture to one organization member with one explicit delegation.
 async function delegatedMember(f) {
-  const grantor = f.h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-  f.h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('member-237','team-member','x','project_admin')");
+  const grantor = copyGet(f.h.store, "SELECT id FROM users WHERE username='administrator'").id;
+  await seed(f.h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('member-237','team-member','x','project_admin')");
   // The user insert trigger creates the principal; only its tenant still has to be recorded.
-  f.h.store.run("UPDATE principals SET tenant_id='github.com:10' WHERE id='member-237'");
-  f.h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,expires_at)
+  await seed(f.h.store, "UPDATE principals SET tenant_id='github.com:10' WHERE id='member-237'");
+  await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,expires_at)
     VALUES('grant-237','member-237','github.com:10','101','project','delegated',?,'explicit_delegation',?,'independent','console delegation',?,?)`,
     JSON.stringify(['tasks.read']), grantor, Date.now() - 86_400_000, Date.now() + 7 * 86_400_000);
   return grantor;
@@ -69,9 +71,9 @@ test('身份页按浏览器时区显示时间，有效期写成还剩多少分�
     await page.goto(f.h.admin);
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
-    const principalId = f.h.store.get("SELECT principal_id FROM external_identities WHERE provider='github' AND external_actor='42'").principal_id;
-    const grantor = f.h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-    f.h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,expires_at)
+    const principalId = copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='github' AND external_actor='42'").principal_id;
+    const grantor = copyGet(f.h.store, "SELECT id FROM users WHERE username='administrator'").id;
+    await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at,expires_at)
       VALUES('grant-518',?,'github.com:10','101','project','delegated',?,'explicit_delegation',?,'independent','timed delegation',?,?)`,
       principalId, JSON.stringify(['tasks.read']), grantor, Date.now() - 60_000, Date.now() + 25 * 60_000);
     await page.reload();
@@ -98,7 +100,7 @@ test.describe('admin-grants', () => {
       const { admin, password } = await setup(h), a = await account(admin);
       await repository(admin, a.id, '101');
       for (const [id, name, owner, login] of [['102', 'fixture/project-102', '10', 'fixture'], ['201', 'other/app', '20', 'other']])
-        h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)`,
+        await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)`,
           a.id, id, name, owner, login, new Date().toISOString());
       await page.goto(h.admin);
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);

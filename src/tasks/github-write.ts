@@ -1,3 +1,5 @@
+import { readPolicy } from '../projects/repo/configuration.js';
+import { botBranchOwner, ownedBotPr } from '../review/repo.js';
 import type { Store, Row } from '../storage/database.js';
 import { taskInput as inputOf } from '../storage/payloads.js';
 import { stop, TaskError, type Redactor } from '../agent/common.js';
@@ -16,26 +18,29 @@ import { recordAiReviewMetric } from '../pr-metrics/collector.js';
 import { classificationLabels, hasLabelName, needsHumanIssueLabel, repositoryLabels, reviewNeedsHuman } from '../review/labels.js';
 import { behaviorPath, projectLabels } from '../rules/service.js';
 import { reviewLanguage } from '../github/text.js';
-import { covers, projectCeiling, ceilingMessage } from '../projects/ceiling.js';
+import { covers, projectCeiling, ceilingMessage, type WriteTier } from '../projects/ceiling.js';
+import { updateTask } from './repo/tasks.js';
 import type { ReviewOverlapReport } from '../review/pr-overlap.js';
 import type { PublicBoards } from '../public-board/service.js';
 import { executeTaskBoardDataWrite } from '../public-board/task-data.js';
 import { executeTaskWorkflowDispatch } from './workflow-dispatch.js';
 import { evaluateBoardDataUploadedTriggers } from '../triggers/engine.js';
 import { humanDecisionSchema, validateHumanDecision, type HumanDecisionCard } from '../board/decision.js';
+import { readRepository } from './repo/reads.js';
 
 /** A task's github_write route (#1540): the task's live tier covers it, unless a scheduled check's Issue flag decides it. */
-export function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): boolean {
+export async function taskWriteAllowed(store: Store, task: Row, check: WriteCheck): Promise<boolean> {
   const scheduled = scheduledIssueOperationAllowed(task, check.resource, check.operation);
   if (scheduled !== null) return scheduled;
-  return covers(taskWriteTier(store, task), check.needed);
+  return covers(await taskWriteTier(store, task), check.needed);
 }
 
 export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, guard: () => Promise<void>, apiUrl?: string, getWorkspace?: () => Workspace | undefined) {
   const scope = 'task:' + publicationScope(task);
-  return (args: unknown) => {
-    const repository = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
+  return async (args: unknown) => {
+    const repository = (await readRepository(store, String(task.repository_id)))!;
     const workspace = getWorkspace?.();
+    const role = await taskActingRole(store, task);
     return githubWrite(
       {
         store,
@@ -44,7 +49,7 @@ export function taskGithubWrite(store: Store, task: Row, redactor: Redactor, gua
         guard,
         apiUrl,
         scope,
-        actor: { kind: 'task', role: taskActingRole(store, task), task_id: String(task.id) },
+        actor: { kind: 'task', role, task_id: String(task.id) },
         tier: () => taskWriteTier(store, task),
         allowed: check => taskWriteAllowed(store, task, check),
         ...(workspace ? { collectMedia: (paths: string[]) => collectPullRequestMedia(workspace, paths) } : {}),
@@ -433,9 +438,9 @@ export async function publishReviewDelivery(
   guard: () => Promise<void>,
   log: (value: any) => void = () => {},
   apiUrl?: string,
-  options?: { validate?: (fetched?: any) => Promise<void>; onFirstWrite?: () => void; files?: any[] },
+  options?: { validate?: (fetched?: any) => Promise<void>; onFirstWrite?: () => void | Promise<void>; files?: any[] },
 ): Promise<Record<string, any>> {
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
+  const repo = (await readRepository(store, String(task.repository_id)))!;
   const github = new GitHub(store, repo, redactor, guard, apiUrl);
   github.purpose = 'review';
   try {
@@ -464,13 +469,13 @@ export async function publishReviewDelivery(
     }
 
     if (task.object_number == null) {
-      store.run('UPDATE tasks SET object_number=? WHERE id=?', normalized.target.number, task.id);
+      await updateTask(store, String(task.id), { object_number: normalized.target.number });
       task.object_number = normalized.target.number;
     }
 
     const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
     const reviewedSha = normalized.target.type === 'pr' ? String(targetObj.head?.sha || task.head_sha || 'HEAD') : String(task.head_sha || 'HEAD');
-    const setting = store.get('SELECT review_language FROM policies WHERE repository_id=?', task.repository_id)?.review_language;
+    const setting = (await readPolicy(store, String(task.repository_id)))?.review_language;
     const language = reviewLanguage(setting, `${targetObj?.title ?? ''}\n${targetObj?.body ?? ''}\n${normalized.summary}`);
     const scope = normalized.key ? `${publicationScope(task)}:review:${normalized.key}` : publicationScope(task);
     const publisher = new Publisher(store, github, task, guard, undefined, log, options?.onFirstWrite, scope);
@@ -490,7 +495,7 @@ export async function publishReviewDelivery(
     let renderedFindings = normalized.findings;
     if (normalized.media?.length) {
       let hosted;
-      try { hosted = publishHostedMedia(github, normalized.media); }
+      try { hosted = await publishHostedMedia(github, normalized.media); }
       catch (error) {
         if (error instanceof TaskError) return { error: error.code, detail: error.detail };
         throw error;
@@ -534,7 +539,7 @@ export async function publishReviewDelivery(
         const actionableCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
         const verdict = actionableCount > 0 ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean';
         const changedPaths = files.map((f: any) => String(f?.filename || '')).filter(Boolean);
-        recordAiReviewMetric(store, {
+        await recordAiReviewMetric(store, {
           repositoryId: String(task.repository_id),
           prNumber: normalized.target.number,
           taskId: String(task.id),
@@ -545,7 +550,7 @@ export async function publishReviewDelivery(
       } catch {}
     }
 
-    const labelsCfg = projectLabels(store, String(task.repository_id));
+    const labelsCfg = await projectLabels(store, String(task.repository_id));
     const rLabel = labelsCfg.review_label;
     const currentLabels = targetObj?.labels ?? [];
     const hasReviewLabel = !!rLabel && hasLabelName(currentLabels, rLabel);
@@ -594,20 +599,13 @@ export async function publishReviewDelivery(
 }
 
 /** Whether pull request #prNumber is this task's own bot pull request: adopted by it, opened by it or on a branch it pushed. */
-function ownsBotPullRequest(store: Store, task: Row, prNumber: number): boolean {
+async function ownsBotPullRequest(store: Store, task: Row, prNumber: number): Promise<boolean> {
   const repoId = String(task.repository_id), taskId = String(task.id);
   const taskInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const adoptedPrNumber = Number.isSafeInteger(Number(taskInput?.bot_pr?.number)) ? Number(taskInput.bot_pr.number) : null;
-  const prRow = store.hasTable('bot_pull_requests')
-    ? store.get('SELECT source_task_id,branch FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, prNumber)
-    : undefined;
-  return Boolean(
-    (adoptedPrNumber !== null && prNumber === adoptedPrNumber)
-    || (prRow && (
-      String(prRow.source_task_id) === taskId
-      || (typeof prRow.branch === 'string' && store.hasTable('bot_branches') && store.get('SELECT 1 FROM bot_branches WHERE repository_id=? AND branch=? AND task_id=?', repoId, prRow.branch, taskId))
-    )),
-  );
+  if (prNumber === adoptedPrNumber) return true;
+  const pr = await ownedBotPr(store, repoId, prNumber);
+  return !!pr && (String(pr.source_task_id) === taskId || await botBranchOwner(store, repoId, String(pr.branch)) === taskId);
 }
 
 /** The Issue or pull request a task works on, or null when it is bound to neither (a branch, a commit, nothing). */
@@ -626,7 +624,7 @@ function taskObjectNumber(task: Row): number | null {
  * rule the agent cites (a person's request, a role or Manager prompt, project instructions, a skill or repository docs),
  * not by which kind of task holds it; the role's Issues or Pull requests write and the ceiling still apply at the call.
  */
-function checkScopedAssigneeWrite(store: Store, task: Row, args: any, pullRequest: boolean): { allowed: true } | { allowed: false; detail: string } {
+async function checkScopedAssigneeWrite(store: Store, task: Row, args: any, pullRequest: boolean): Promise<{ allowed: true } | { allowed: false; detail: string }> {
   const method = String(args?.method ?? '').toUpperCase();
   const path = typeof args?.path === 'string' ? args.path.trim() : '';
   const own = taskObjectNumber(task);
@@ -634,7 +632,7 @@ function checkScopedAssigneeWrite(store: Store, task: Row, args: any, pullReques
   const match = (method === 'POST' || method === 'DELETE') ? /^\/issues\/([1-9]\d{0,9})\/assignees$/.exec(path) : null;
   if (!match) return { allowed: false, detail: `${scope}; other routes need their own grant.` };
   const number = Number(match[1]);
-  if (number === own || (pullRequest && ownsBotPullRequest(store, task, number))) return { allowed: true };
+  if (number === own || (pullRequest && await ownsBotPullRequest(store, task, number))) return { allowed: true };
   return { allowed: false, detail: `${scope}; #${number} is not this task's Issue or pull request.` };
 }
 
@@ -645,12 +643,12 @@ function checkScopedAssigneeWrite(store: Store, task: Row, args: any, pullReques
  * - `PATCH /pulls/:n`, `POST /issues/:n/comments`, `POST|DELETE /issues/:n/labels[/:label]` on a bot PR owned by this task.
  * Never permits merge (`PUT /pulls/:n/merge`), Issues creation/edits, human PR edits, `/contents/*`, `/git/*`, or Actions.
  */
-function checkScopedPullRequestWrite(
+async function checkScopedPullRequestWrite(
   store: Store,
   task: Row,
   repository: Row,
   args: any,
-): { allowed: true } | { allowed: false; detail: string } {
+): Promise<{ allowed: true } | { allowed: false; detail: string }> {
   const method = String(args?.method ?? '').toUpperCase();
   const path = typeof args?.path === 'string' ? args.path.trim() : '';
   const repoId = String(task.repository_id);
@@ -674,7 +672,7 @@ function checkScopedPullRequestWrite(
     }
     const ownedBranch = headBranch.startsWith('bot/') && Boolean(
       (adoptedBranch && headBranch === adoptedBranch)
-      || (store.hasTable('bot_branches') && store.get('SELECT 1 FROM bot_branches WHERE repository_id=? AND branch=? AND task_id=?', repoId, headBranch, taskId)),
+      || (await botBranchOwner(store, repoId, headBranch) === taskId),
     );
     if (!ownedBranch) {
       return {
@@ -691,7 +689,7 @@ function checkScopedPullRequestWrite(
     || ((method === 'POST' || method === 'DELETE') && /^\/issues\/([1-9]\d{0,9})\/labels(?:\/[^/]+)?$/.exec(path));
   if (prMatch) {
     const prNumber = Number(prMatch[1]);
-    if (ownsBotPullRequest(store, task, prNumber)) return { allowed: true };
+    if (await ownsBotPullRequest(store, task, prNumber)) return { allowed: true };
     return {
       allowed: false,
       detail: `Under the pull_request grant (without full github write), github_write is restricted to this task's own bot pull request (#${prNumber} is not owned by this task).`,
@@ -718,7 +716,7 @@ export function grantedTaskWrite(
 ) {
   const scope = 'task:' + publicationScope(task);
   return async (name: string, args: any) => {
-    const effective = effectiveWrites(store, task);
+    const effective = await effectiveWrites(store, task);
     const write = name === 'post_review'
       ? 'review'
       : name === 'rerun_failed_run'
@@ -730,12 +728,12 @@ export function grantedTaskWrite(
             : 'github';
     // Why the write is not held: not granted, above the ceiling or above a source's tier, one rule for every tool (#1540).
     // A delivery the task was granted (a rerun, a bot PR) waits for its permission instead of ending as a report.
-    const refused = (missingWrite = write) => {
+    const refused = async (missingWrite = write) => {
       // Under the pull_request grant github_write is how the bot PR is opened or updated, so it waits for that write.
-      const delivery = name === 'github_write' && (grantedWrites(store, String(task.id)) ?? []).includes('pull_request') ? 'pull_request' : missingWrite;
-      const why = heldWriteRefusal(store, task, delivery) ?? heldWriteRefusal(store, task, missingWrite)
+      const delivery = name === 'github_write' && ((await grantedWrites(store, String(task.id))) ?? []).includes('pull_request') ? 'pull_request' : missingWrite;
+      const why = await heldWriteRefusal(store, task, delivery) ?? await heldWriteRefusal(store, task, missingWrite)
         ?? { code: 'delivery_not_granted', cause: 'not_granted', missing: 'grant:' + missingWrite, message: `This task does not hold the ${missingWrite} write now.` };
-      if (waitsForPermission(why.cause) && (name !== 'github_write' || delivery === 'pull_request')) waitForPermission(store, task, delivery, why);
+      if (waitsForPermission(why.cause) && (name !== 'github_write' || delivery === 'pull_request')) await waitForPermission(store, task, delivery, why);
       return { error: why.code, cause: why.cause, tool: name, missing: why.missing, message: why.message + ' Nothing was sent.' };
     };
 
@@ -757,8 +755,10 @@ export function grantedTaskWrite(
         boardDirectory: options?.boards?.directory,
         args,
         pokeExtensions: () => options?.boards?.pokeExtensions(),
-        onUploaded: notice => {
-          evaluateBoardDataUploadedTriggers(store, {
+        onUploaded: async notice => {
+          // Runs after the write is stored and before the tool answers, as before the triggers' reads moved to
+          // PostgreSQL; a failed trigger evaluation is logged and never fails the write.
+          await evaluateBoardDataUploadedTriggers(store, {
             repository_id: notice.repository_id,
             upload_id: notice.upload_id,
             source: 'task',
@@ -770,17 +770,17 @@ export function grantedTaskWrite(
             task_id: notice.task_id,
             source_trigger_id: notice.source_trigger_id,
             created_at_ms: notice.created_at_ms,
-          });
+          }).catch(error => console.error('[board] data trigger evaluation failed:', error));
         },
       });
     }
 
-    const ceiling = projectCeiling(store, String(task.repository_id));
+    const ceiling = projectCeiling(store, String(task.repository_id), await readPolicy(store, String(task.repository_id)) ?? {});
     if (!covers(ceiling, 'comment')) {
       return { error: 'capability_ceiling', needed: 'comment', ceiling, detail: ceilingMessage('comment', ceiling) };
     }
 
-    const repository = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
+    const repository = (await readRepository(store, String(task.repository_id)))!;
     if (name === 'dispatch_workflow') {
       return executeTaskWorkflowDispatch({
         store,
@@ -796,21 +796,21 @@ export function grantedTaskWrite(
     if (name === 'github_write') {
       // Without full github write, an assignee change on the task's own object is checked first: it needs no pull request
       // conditions, only the role's write on the object, which the allowed() callback below checks live.
-      const assigneeCheck = !hasFullGithub && hasScopedAssignees ? checkScopedAssigneeWrite(store, task, args, hasScopedPrWrite) : null;
-      const scopedCheck = hasScopedPrWrite && !assigneeCheck?.allowed ? checkScopedPullRequestWrite(store, task, repository, args) : { allowed: false as const, detail: '' };
+      const assigneeCheck = !hasFullGithub && hasScopedAssignees ? await checkScopedAssigneeWrite(store, task, args, hasScopedPrWrite) : null;
+      const scopedCheck = hasScopedPrWrite && !assigneeCheck?.allowed ? await checkScopedPullRequestWrite(store, task, repository, args) : { allowed: false as const, detail: '' };
       if (!hasFullGithub && !assigneeCheck?.allowed) {
         if (!hasScopedPrWrite) return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck?.detail ?? '' };
-        const prRefusal = pullRequestRefusal(store, task);
+        const prRefusal = await pullRequestRefusal(store, task);
         if (prRefusal) {
-          if (waitsForPermission(prRefusal.code)) waitForPermission(store, task, 'pull_request', { cause: prRefusal.code, missing: prRefusal.missing, message: prRefusal.message });
+          if (waitsForPermission(prRefusal.code)) await waitForPermission(store, task, 'pull_request', { cause: prRefusal.code, missing: prRefusal.missing, message: prRefusal.message });
           return { error: prRefusal.code, tool: 'github_write', missing: prRefusal.missing, message: prRefusal.message };
         }
         if (!scopedCheck.allowed) {
           return { error: 'github_write_scope_forbidden', tool: 'github_write', detail: assigneeCheck && /\/assignees$/.test(String(args?.path ?? '').trim()) ? assigneeCheck.detail : scopedCheck.detail };
         }
       }
-      const roleHasGithubWrite = covers(taskWriteTier(store, task), 'comment');
-      if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !pullRequestRefusal(store, task))) {
+      const tier = await taskWriteTier(store, task), roleHasGithubWrite = covers(tier, 'comment');
+      if (!roleHasGithubWrite && !(hasScopedPrWrite && scopedCheck.allowed && !await pullRequestRefusal(store, task))) {
         return { error: 'write_not_allowed', tool: 'github_write', detail: 'The active role does not have GitHub write permission for this route.' };
       }
       const context = {
@@ -820,18 +820,18 @@ export function grantedTaskWrite(
         guard,
         apiUrl,
         scope,
-        actor: { kind: 'task' as const, role: taskActingRole(store, task), task_id: String(task.id) },
+        actor: { kind: 'task' as const, role: await taskActingRole(store, task), task_id: String(task.id) },
         tier: () => taskWriteTier(store, task),
-        allowed: (check: WriteCheck) => {
-          const liveEffective = effectiveWrites(store, task);
-          if (liveEffective.includes('github') && taskWriteAllowed(store, task, check)) {
+        allowed: async (check: WriteCheck) => {
+          const liveEffective = await effectiveWrites(store, task);
+          if (liveEffective.includes('github') && await taskWriteAllowed(store, task, check)) {
             return true;
           }
           // The task's own bot pull request: its pull_request grant already needs develop from the project and every source.
-          if (liveEffective.includes('pull_request') && check.resource === 'pull_requests' && !pullRequestRefusal(store, task) && scopedCheck.allowed) {
+          if (liveEffective.includes('pull_request') && check.resource === 'pull_requests' && !await pullRequestRefusal(store, task) && scopedCheck.allowed) {
             return true;
           }
-          if (assigneeCheck?.allowed && (liveEffective.includes('review') || liveEffective.includes('pull_request')) && taskWriteAllowed(store, task, check)) {
+          if (assigneeCheck?.allowed && (liveEffective.includes('review') || liveEffective.includes('pull_request')) && await taskWriteAllowed(store, task, check)) {
             return true;
           }
           return false;
@@ -871,17 +871,15 @@ export function grantedTaskWrite(
       }
       const failure = taskInput.actions_failure;
       if (failure && runId !== taskInput.run_id) return { error: 'actions_run_identity_changed', detail: 'The requested run differs from the failure assigned to this task.' };
-      const canRerun = () => effectiveWrites(store, task).includes('actions_rerun');
-      const alreadyRerun = () => store.get(
-        `SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id
-         WHERE t.repository_id=? AND e.kind='rerun' AND e.state IN ('inflight','unknown','recheck','sent') AND json_extract(e.request,'$.run_id')=?
-         UNION ALL
-         SELECT 1 FROM actions_failure_runs WHERE repository_id=? AND run_id=? AND retry_state IN ('sending','sent','unknown','denied')
-         LIMIT 1`,
-        task.repository_id, runId, task.repository_id, runId,
-      );
+      const canRerun = async () => (await effectiveWrites(store, task)).includes('actions_rerun');
+      // The project's rerun ledger (github_effects, in PostgreSQL) and legacy Actions scan receipts.
+      const alreadyRerun = async () => (await store.pg.sql`SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id
+         WHERE t.repository_id=${String(task.repository_id)} AND e.kind='rerun' AND e.state IN ('inflight','unknown','recheck','sent')
+           AND task_history_json(e.request)->>'run_id'=${String(runId)} LIMIT 1`).length > 0
+        || (await store.pg.sql`SELECT 1 FROM actions_failure_runs WHERE repository_id=${String(task.repository_id)} AND run_id=${runId}
+          AND retry_state IN ('sending','sent','unknown','denied') LIMIT 1`).length > 0;
       const spent = () => ({ error: 'rerun_budget_exhausted', run_id: runId, detail: `Run ${runId} already used its single rerun budget.` });
-      if (alreadyRerun()) return spent();
+      if (await alreadyRerun()) return spent();
       const github = new GitHub(store, repository, redactor, guard, apiUrl);
       github.purpose = 'actions_rerun';
       try {
@@ -893,23 +891,29 @@ export function grantedTaskWrite(
             return { error: 'actions_attempt_identity_changed', run_id: runId, detail: 'The assigned attempt is no longer the latest completed failure.' };
           }
         }
-        if (alreadyRerun()) return spent();
-        const publisher = new Publisher(store, github, task, guard, undefined, () => {}, () => {
-          if (!canRerun()) {
-            const why = heldWriteRefusal(store, task, 'actions_rerun');
-            if (why && waitsForPermission(why.cause)) waitForPermission(store, task, 'actions_rerun', why);
+        if (await alreadyRerun()) return spent();
+        const publisher = new Publisher(store, github, task, guard, undefined, () => {}, async () => {
+          if (!await canRerun()) {
+            const why = await heldWriteRefusal(store, task, 'actions_rerun');
+            if (why && waitsForPermission(why.cause)) await waitForPermission(store, task, 'actions_rerun', why);
             stop('delivery_not_granted', 'waiting_permission');
           }
         }, scope);
         const path = github.path(`/actions/runs/${runId}/rerun-failed-jobs`);
-        await publisher.effect(
-          `rerun:${runId}`,
-          'rerun',
-          { run_id: runId, job_ids: args.job_ids, reason: args.reason.trim() },
-          () => github.request('POST', path, {}),
-          async () => null,
-        );
-        store.audit('role:' + taskActingRole(store, task), 'actions.rerun', String(runId), String(task.repository_id));
+        try {
+          await publisher.effect(
+            `rerun:${runId}`,
+            'rerun',
+            { run_id: runId, job_ids: args.job_ids, reason: args.reason.trim() },
+            () => github.request('POST', path, {}),
+            async () => null,
+          );
+        } catch (error) {
+          // A call for the same run at once claimed the rerun first (an earlier unknown one was refused above): its budget is spent.
+          if (error instanceof TaskError && error.code === 'github_publication_unknown' && await alreadyRerun()) return spent();
+          throw error;
+        }
+        store.audit('role:' + await taskActingRole(store, task), 'actions.rerun', String(runId), String(task.repository_id));
         return { ok: true, run_id: runId, rerun_requested: true };
       } finally {
         await github.revokeTokens('actions_rerun');

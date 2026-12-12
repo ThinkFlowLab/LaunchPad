@@ -1,7 +1,3 @@
-import { existsSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
-import { computerResultOwner } from '../runner/result-owner.mjs';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -31,20 +27,19 @@ if (readerToken) {
   if (!readFileSync(readerToken, 'utf8').trim()) throw new Error('empty reader token file');
   console.log('Page reader token is ready');
 }
-
-// Prepare persisted projects before manager recovery: Docker's volume subpath must exist even on the first upgrade.
-if (process.env.BOT_TOOL_RESULTS_DIR) {
-  const root = process.env.BOT_TOOL_RESULTS_DIR;
-  mkdirSync(root, { recursive: true, mode: 0o755 }); chmodSync(root, 0o755);
-  const path = process.env.BOT_DATABASE_PATH;
-  if (path && existsSync(path)) {
-    const db = new DatabaseSync(path, { readOnly: true });
-    try {
-      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='repositories'").get())
-        for (const row of db.prepare('SELECT id FROM repositories').all()) {
-          const directory = join(root,computerResultOwner('project',row.id));
-          mkdirSync(directory, { recursive: true, mode: 0o755 }); chmodSync(directory, 0o755);
-        }
-    } finally { db.close(); }
-  }
+// PostgreSQL passwords, one directory per login, each a volume of its own mounted only into the containers that use it.
+// The modes let exactly those readers through: postgres (uid 70) reads its file as "other", the manager runs as root
+// without CAP_DAC_OVERRIDE and reads through group 10001, and the control plane (uid 10001) owns its file.
+const databasePasswords: [string | undefined, number, number][] = [
+  [process.env.POSTGRES_PASSWORD_FILE, 0o755, 0o644],
+  [process.env.BOT_DATABASE_PASSWORD_FILE, 0o700, 0o600],
+  [process.env.MANAGER_DATABASE_PASSWORD_FILE, 0o750, 0o640],
+];
+for (const [path, directoryMode, fileMode] of databasePasswords) {
+  if (!path) continue;
+  mkdirSync(dirname(path), { recursive: true, mode: directoryMode }); chmodSync(dirname(path), directoryMode);
+  try { writeFileSync(path, randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: fileMode }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  chmodSync(path, fileMode);
 }
+if (databasePasswords.some(([path]) => path)) console.log('Database passwords are ready');

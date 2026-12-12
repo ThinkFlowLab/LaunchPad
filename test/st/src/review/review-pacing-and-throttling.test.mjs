@@ -14,6 +14,8 @@ import { configureDispatch, Dispatcher, ruleDecider } from '../../../../dist/dis
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const restorePacing = () => {
   configureGithubPacing({ ...DISABLED_GITHUB_PACING, now: undefined, sleep: undefined });
@@ -79,13 +81,13 @@ test('executePostReview skips redundant label POST when review_label is already 
 
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run(
+  await seed(h.store,
     "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('rev-1','101','task.request','running','Review PR #7',7,?,?)",
     head,
     JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: head }, round: 1 }),
   );
-  const task1 = h.store.get("SELECT * FROM tasks WHERE id='rev-1'");
-  setGrant(h.store, task1, ['review'], 'role:manager', null);
+  const task1 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-1'");
+  await setGrant(h.store, task1, ['review'], 'role:manager', null);
 
   const logs = [];
   const baseNormalized = summary => ({
@@ -113,8 +115,8 @@ test('executePostReview skips redundant label POST when review_label is already 
   assert.deepEqual(state.labels, ['bot-reviewed']);
 
   // Round 2 on the exact same head and identical semantic summary: skips BOTH label POST and no-op summary PATCH.
-  h.store.run("UPDATE tasks SET input=json_set(input,'$.round',2) WHERE id='rev-1'");
-  const task2 = h.store.get("SELECT * FROM tasks WHERE id='rev-1'");
+  await seed(h.store, "UPDATE tasks SET input=json_set(input,'$.round',2) WHERE id='rev-1'");
+  const task2 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-1'");
   const res2 = await publishReviewDelivery(
     h.store,
     task2,
@@ -131,8 +133,8 @@ test('executePostReview skips redundant label POST when review_label is already 
   assert.ok(logs.some(l => l.type === 'summary_comment_unchanged'));
 
   // Round 3 with updated summary text: edits summary in place via PATCH, still 0 extra label POSTs.
-  h.store.run("UPDATE tasks SET input=json_set(input,'$.round',3) WHERE id='rev-1'");
-  const task3 = h.store.get("SELECT * FROM tasks WHERE id='rev-1'");
+  await seed(h.store, "UPDATE tasks SET input=json_set(input,'$.round',3) WHERE id='rev-1'");
+  const task3 = copyGet(h.store, "SELECT * FROM tasks WHERE id='rev-1'");
   const res3 = await publishReviewDelivery(
     h.store,
     task3,
@@ -194,7 +196,7 @@ test('GitHub client paces writes, exposes pacing telemetry in rateLimitView, def
     maxInlineWaitMs: 500,
   });
 
-  const gh = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
+  const gh = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
   await gh.connect(false);
 
   // Two concurrent writes serialize and space by >= 35ms (minWriteIntervalMs=40ms).
@@ -213,7 +215,7 @@ test('GitHub client paces writes, exposes pacing telemetry in rateLimitView, def
   assert.equal(writes.length, 2, 'deferred write must not hit GitHub');
 
   // rateLimitView includes live pacing telemetry for the bucket.
-  const view = rateLimitView(h.store);
+  const view = await rateLimitView(h.store);
   const bucketView = view.accounts[0].buckets[0];
   assert.equal(bucketView.pacing.writes_last_minute, 2);
   assert.equal(bucketView.pacing.limits.max_writes_per_minute, 2);
@@ -226,28 +228,28 @@ test('GitHub client paces writes, exposes pacing telemetry in rateLimitView, def
     gh.graphql('query{viewer{login}}', {}),
     err => err.code === 'github_rate_limited' && err.state === 'retry_wait',
   );
-  const firstUntil = blockedUntil(h.store, gBucket, t1, 'graphql');
+  const firstUntil = await blockedUntil(h.store, gBucket, t1, 'graphql');
   assert.ok(firstUntil >= t1 + 55_000 && firstUntil <= t1 + 70_000, `expected ~1m first GraphQL backoff, got ${firstUntil - t1}ms`);
 
   // Clear persisted limited_until to simulate expiry, then hit a second GraphQL 200 secondary limit -> escalates to ~2m.
-  h.store.run("UPDATE github_rate_limits SET limited_until=0 WHERE bucket=? AND resource='graphql'", gBucket.key);
+  await h.store.pg.sql`UPDATE github_rate_limits SET limited_until=0 WHERE bucket=${gBucket.key} AND resource='graphql'`;
   const t2 = Date.now();
   await assert.rejects(
     gh.graphql('query{viewer{login}}', {}),
     err => err.code === 'github_rate_limited' && err.state === 'retry_wait',
   );
-  const secondUntil = blockedUntil(h.store, gBucket, t2, 'graphql');
+  const secondUntil = await blockedUntil(h.store, gBucket, t2, 'graphql');
   assert.ok(secondUntil >= t2 + 115_000 && secondUntil <= t2 + 130_000, `expected ~2m escalated GraphQL backoff, got ${secondUntil - t2}ms`);
 
   // A successful GraphQL query resets the strike counter back to ~1m.
-  h.store.run("UPDATE github_rate_limits SET limited_until=0 WHERE bucket=? AND resource='graphql'", gBucket.key);
+  await h.store.pg.sql`UPDATE github_rate_limits SET limited_until=0 WHERE bucket=${gBucket.key} AND resource='graphql'`;
   graphqlMode = 'ok';
   const viewer = await gh.graphql('query{viewer{login}}', {});
   assert.equal(viewer.viewer.login, 'paced-bot');
   graphqlMode = 'secondary';
   const t3 = Date.now();
   await assert.rejects(gh.graphql('query{viewer{login}}', {}), err => err.code === 'github_rate_limited');
-  const resetUntil = blockedUntil(h.store, gBucket, t3, 'graphql');
+  const resetUntil = await blockedUntil(h.store, gBucket, t3, 'graphql');
   assert.ok(resetUntil >= t3 + 55_000 && resetUntil <= t3 + 70_000, `expected reset ~1m GraphQL backoff, got ${resetUntil - t3}ms`);
 });
 
@@ -260,7 +262,7 @@ test('PR push debounce, review cooldown, @bot immediate wakeup, and edited-comme
 
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true });
 
   const managerCalls = [];
@@ -295,22 +297,22 @@ test('PR push debounce, review cooldown, @bot immediate wakeup, and edited-comme
   const pr = sha => ({ number: 21, state: 'open', draft: false, title: 'Feature', body: 'Adds feature', user: alice, head: { sha, ref: 'feat' }, base: { ref: 'main' } });
 
   // 1) Initial push on PR without existing task -> debounced 60s.
-  queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: '0'.repeat(40), pull_request: pr(sha1), sender: alice }, 'push-1');
+  await queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: '0'.repeat(40), pull_request: pr(sha1), sender: alice }, 'push-1');
   await runDispatch();
-  let task = h.store.get("SELECT * FROM tasks WHERE object_number=21");
+  let task = copyGet(h.store, "SELECT * FROM tasks WHERE object_number=21");
   assert.equal(task.status, 'queued');
   assert.equal(task.next_run_at, now + 60_000);
 
   // 2) Second push 30s later coalesces into the same queued review task and slides debounce forward.
   now += 30_000;
-  queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: sha1, pull_request: pr(sha2), sender: alice }, 'push-2');
+  await queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: sha1, pull_request: pr(sha2), sender: alice }, 'push-2');
   await runDispatch();
-  task = h.store.get("SELECT * FROM tasks WHERE object_number=21");
+  task = copyGet(h.store, "SELECT * FROM tasks WHERE object_number=21");
   assert.equal(task.next_run_at, now + 60_000);
   assert.equal(JSON.parse(task.input).move_to_sha, sha2);
 
   // 3) Edited comment while task is active MUST NOT be auto-merged by standing rule continue_active: it goes to Manager.
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'edited',
     sender: alice,
     issue: { number: 21, state: 'open', title: 'Feature', body: 'Adds feature', user: alice, pull_request: {} },
@@ -318,37 +320,37 @@ test('PR push debounce, review cooldown, @bot immediate wakeup, and edited-comme
     changes: { body: { from: 'Small wording tweek.' } },
   }, 'edit-501', pr(sha2));
   await runDispatch();
-  const editEvent = h.store.get("SELECT * FROM dispatch_events WHERE delivery_id='edit-501'");
+  const editEvent = copyGet(h.store, "SELECT * FROM dispatch_events WHERE delivery_id='edit-501'");
   assert.equal(editEvent.rule, null, 'edited comment must reach Manager instead of standing rule continue_active');
   assert.equal(editEvent.decision, 'ignore');
   assert.equal(managerCalls.length, 1);
 
   // 4) Mark round 1 published now; a follow-up push 10s later waits reviewCooldownMs (5m - 10s = 290s).
-  recordReviewPublishState(h.store, '101', 21, 'sum-1', now);
-  h.store.run("UPDATE tasks SET status='succeeded', review_update_cursor=coalesce((SELECT max(id) FROM review_updates WHERE task_id=tasks.id),0), updated_at=? WHERE id=?", new Date(now).toISOString(), task.id);
+  await recordReviewPublishState(h.store, '101', 21, 'sum-1', now);
+  await seed(h.store, "UPDATE tasks SET status='succeeded', review_update_cursor=coalesce((SELECT max(id) FROM review_updates WHERE task_id=tasks.id),0), updated_at=? WHERE id=?", new Date(now).toISOString(), task.id);
   now += 10_000;
-  queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: sha2, pull_request: pr(sha3), sender: alice }, 'push-3');
+  await queueWebhook(h.store, '101', 'pull_request', { action: 'synchronize', before: sha2, pull_request: pr(sha3), sender: alice }, 'push-3');
   await runDispatch();
-  task = h.store.get("SELECT * FROM tasks WHERE object_number=21");
+  task = copyGet(h.store, "SELECT * FROM tasks WHERE object_number=21");
   assert.equal(task.status, 'queued');
   assert.equal(JSON.parse(task.input).round, 2);
   assert.equal(task.next_run_at, now + 290_000, 'round 2 waits out remaining 5m post-review cooldown');
 
   // 5) Explicit @bot mention while waiting in cooldown immediately wakes the queued review (next_run_at = 0).
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
     issue: { number: 21, state: 'open', title: 'Feature', body: 'Adds feature', user: alice, pull_request: {} },
     comment: { id: 502, body: '@bot please check now', author_association: 'MEMBER' },
   }, 'mention-502', pr(sha3));
   // Standing rule does not cover pull_request.mention; Manager continues the queued task.
-  h.store.run('UPDATE tasks SET next_run_at=? WHERE id=?', now + 290_000, task.id);
-  const mentionEv = h.store.get("SELECT * FROM dispatch_events WHERE delivery_id='mention-502'");
+  await seed(h.store, 'UPDATE tasks SET next_run_at=? WHERE id=?', now + 290_000, task.id);
+  const mentionEv = copyGet(h.store, "SELECT * FROM dispatch_events WHERE delivery_id='mention-502'");
   assert.ok(mentionEv);
   // Simulate Manager deciding continue on the mention event directly via ruleDecider.
   const { applyDecision, dispatchContext } = await import('../../../../dist/dispatch/store.js');
-  const ctx = dispatchContext(h.store, mentionEv);
-  applyDecision(h.store, mentionEv, { decision: 'continue', option_ids: [ctx.continuations[0].id], reason: '回应 @bot', model: 'Mgr' }, null);
-  task = h.store.get("SELECT * FROM tasks WHERE object_number=21");
+  const ctx = await dispatchContext(h.store, mentionEv);
+  await applyDecision(h.store, mentionEv, { decision: 'continue', option_ids: [ctx.continuations[0].id], reason: '回应 @bot', model: 'Mgr' }, null);
+  task = copyGet(h.store, "SELECT * FROM tasks WHERE object_number=21");
   assert.equal(task.next_run_at, 0, '@bot mention immediately clears review cooldown');
 });

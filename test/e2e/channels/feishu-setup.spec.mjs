@@ -6,6 +6,9 @@ import { transport, connector, envelope, post, finished, credentials, bindFixtur
 import { harness, setup } from '../../fixtures/helpers.mjs';
 import { FEISHU_SCOPES } from '../../../dist/channels/feishu.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
 async function login(page, h, password, username = 'administrator') {
   await page.getByLabel('用户名', { exact: true }).fill(username); await page.getByLabel('密码', { exact: true }).fill(password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -14,8 +17,8 @@ for (const width of [1440, 390]) test(`name lookup reports the missing directory
   const f = await channelFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     const chat = await privateChat(f);
-    f.h.store.run("UPDATE external_identities SET external_tenant='install-tenant',display_name='' WHERE principal_id=?", f.principal);
-    f.h.store.run("UPDATE channel_personal_owners SET actor_tenant='install-tenant' WHERE chat_id=?", chat.id);
+    await seed(f.h.store, "UPDATE external_identities SET external_tenant='install-tenant',display_name='' WHERE principal_id=?", f.principal);
+    await seed(f.h.store, "UPDATE channel_personal_owners SET actor_tenant='install-tenant' WHERE chat_id=?", chat.id);
     f.wire.state.profileCode = 99991672; f.wire.state.profileStatus = 400;
     f.wire.state.scopes = FEISHU_SCOPES.filter(s => s.scope !== 'contact:contact.base:readonly').map(s => ({ scope_name: s.scope, grant_status: 1, scope_type: 'tenant' }));
     await page.setViewportSize({ width, height: 1000 });
@@ -52,10 +55,14 @@ test('missing reaction permission gives an administrator an actionable hint on d
   try {
     const { admin, password } = await setup(h), id = await connector(admin);
     wire.state.scopes = FEISHU_SCOPES.filter(s => s.scope !== 'im:message.reactions:write_only').map(s => ({ scope_name: s.scope, grant_status: 1, scope_type: 'tenant' }));
-    wire.state.reactionHandler = request => request.method === 'POST' ? Response.json({ code: 99991672 }, { status: 403 }) : undefined;
+    // The reply waits for the processing indicator's attempt: a reply sent first ends the message's need for one, and the
+    // indicator is then never tried.
+    let tried; const reacted = new Promise(resolve => { tried = resolve; });
+    wire.state.reactionHandler = request => { if (request.method !== 'POST') return undefined; tried(); return Response.json({ code: 99991672 }, { status: 403 }); };
+    wire.state.sendHandler = async () => { await reacted; };
     const receipt = await post(h, id, envelope('/identity'));
     await finished(h, receipt.value.operation_id);
-    await until(() => h.store.get('SELECT state FROM channel_reactions WHERE source_event=?', receipt.value.operation_id)?.state === 'failed');
+    await until(async () => (await channelGet(h.store, 'SELECT state FROM channel_reactions WHERE source_event=?', receipt.value.operation_id))?.state === 'failed');
     await page.goto(h.admin + '/#/settings/feishu'); await login(page, h, password);
     await page.getByRole('group', { name: 'cli_fixture', exact: true }).getByRole('link', { name: '管理', exact: true }).click();
     await expect(page.getByLabel('飞书权限检查')).toContainText('im:message.reactions:write_only');
@@ -107,7 +114,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 1000 });
-    expect(f.h.store.get('SELECT count(*) n FROM tenants').n).toBe(0);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM tenants').n).toBe(0);
     await expect(page.getByLabel('项目所属组织')).toHaveCount(0);
     await page.getByLabel('App ID', { exact: true }).fill('cli_wizard'); await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
     wire.state.authCode = 10003; await page.getByRole('button', { name: '检查凭据并读取机器人' }).click();
@@ -121,13 +128,13 @@ test('global administrator connects an app through the 3-step wizard, manages it
     wire.state.authCode = 10003;
     await page.getByRole('button', { name: '保存连接并继续' }).click();
     await expect(page.getByRole('alert')).toContainText('无法通过鉴权');
-    expect(f.h.store.get('SELECT count(*) n FROM channel_connectors').n).toBe(0);
+    expect((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_connectors')).n).toBe(0);
     wire.state.authCode = 0; wire.state.botOpenId = 'ou_automatic_save';
     wire.state.tenantCode = 1184001;
     await page.getByRole('button', { name: '保存连接并继续' }).click();
     await expect(page.getByRole('alert')).toContainText('tenant:tenant:readonly');
-    expect(f.h.store.get('SELECT count(*) n FROM channel_connectors').n).toBe(0);
-    expect(f.h.store.get('SELECT count(*) n FROM channel_credentials').n).toBe(0);
+    expect((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_connectors')).n).toBe(0);
+    expect((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_credentials')).n).toBe(0);
     wire.state.tenantCode = 0;
     await page.getByRole('button', { name: '保存连接并继续' }).click();
     await expect(page).toHaveURL(/#\/settings\/feishu\/[a-f0-9]{48}\/setup\/1$/);
@@ -137,7 +144,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     await expect(steps.nth(0).getByLabel('HTTP 回调地址')).toBeVisible();
     await expect(steps.nth(0)).toContainText('将事件发送至开发者服务器');
     await expect(steps.nth(1)).toContainText('card.action.trigger，推荐');
-    const c = f.h.store.get("SELECT * FROM channel_connectors WHERE app_id='cli_wizard'"); expect(c.enabled).toBe(1); expect(c.transport).toBe('http'); expect(c.bot_open_id).toBe('ou_automatic_save'); expect(c.installation_tenant).toBe('install-tenant');
+    const c = (await channelGet(f.h.store, "SELECT * FROM channel_connectors WHERE app_id='cli_wizard'")); expect(c.enabled).toBe(1); expect(c.transport).toBe('http'); expect(c.bot_open_id).toBe('ou_automatic_save'); expect(c.installation_tenant).toBe('install-tenant');
     await page.getByRole('button', { name: '检查已发布的机器人与权限', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: '凭据已验证' })).toContainText('尚未验证事件投递');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -161,7 +168,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     await page.getByRole('button', { name: '保存配置', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('连接配置已保存');
     await expect(page).toHaveURL(new RegExp('/#/settings/feishu/' + c.id + '$'));
-    const updated = f.h.store.get('SELECT * FROM channel_connectors WHERE id=?', c.id), sealed = f.h.store.get('SELECT sealed FROM channel_credentials WHERE id=?', updated.credential_ref);
+    const updated = (await channelGet(f.h.store, 'SELECT * FROM channel_connectors WHERE id=?', c.id)), sealed = (await channelGet(f.h.store, 'SELECT sealed FROM channel_credentials WHERE id=?', updated.credential_ref));
     expect(f.h.store.secrets.open(sealed.sealed, 'channel-credential:' + updated.credential_ref)).toEqual({ ...credentials, app_secret: 'rotated-fixture-secret' });
     // Stale revision conflict is reported in-place.
     await f.admin('/api/channels/connectors/' + c.id, 'PATCH', { expected_revision: updated.revision, enabled: false });
@@ -177,7 +184,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     await expect(listRow).toContainText('HTTP 回调待收事件');
     // Add a second disabled websocket connector to show varied statuses in list screenshots.
     await connector(f.admin, { app_id: 'cli_ws_list', transport: 'websocket', enabled: true });
-    f.h.store.run("UPDATE channel_connectors SET connection_state='connected',app_name='研发值班助手',tenant_name='示例企业' WHERE app_id='cli_ws_list'");
+    await seed(f.h.store, "UPDATE channel_connectors SET connection_state='connected',app_name='研发值班助手',tenant_name='示例企业' WHERE app_id='cli_ws_list'");
     await page.reload();
     await expect(page.getByRole('group', { name: 'cli_ws_list', exact: true })).toContainText('已连接');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -191,7 +198,7 @@ test('global administrator connects an app through the 3-step wizard, manages it
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await dialog.getByRole('button', { name: '确认删除', exact: true }).click();
     await expect(page.getByRole('group', { name: 'cli_wizard', exact: true })).toHaveCount(0);
-    expect(f.h.store.get("SELECT * FROM channel_connectors WHERE app_id='cli_wizard'")).toBeUndefined();
+    expect((await channelGet(f.h.store, "SELECT * FROM channel_connectors WHERE app_id='cli_wizard'"))).toBeUndefined();
     expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -222,7 +229,7 @@ test('app management detail refreshes current app names even when bot metadata i
     await expect(page.getByText('App ID：cli_fixture', { exact: true })).toBeVisible();
     const grants = page.locator('.feishu-scope-check');
     await expect(grants).toContainText(`所需的 ${FEISHU_SCOPES.length} 项均已开通`);
-    expect(f.h.store.get('SELECT revision FROM channel_connectors WHERE id=?', id).revision).toBe(1);
+    expect((await channelGet(f.h.store, 'SELECT revision FROM channel_connectors WHERE id=?', id)).revision).toBe(1);
     const requests = wire.state.authRequests.length;
     await page.reload();
     await expect(page.getByText('示例研发企业', { exact: true })).toBeVisible();
@@ -293,7 +300,7 @@ test('store apps save without manual bot identity and synchronize it after recei
     const events = page.getByRole('list', { name: '事件与回调配置步骤' }).getByRole('listitem').nth(0);
     await expect(events.getByRole('link', { name: '配置公网 HTTPS 地址' })).toBeVisible();
     await expect(events).toContainText('app_ticket');
-    const c = h.store.get("SELECT * FROM channel_connectors WHERE app_id='cli_store_wizard'"); expect(c.bot_open_id).toBe('');
+    const c = (await channelGet(h.store, "SELECT * FROM channel_connectors WHERE app_id='cli_store_wizard'")); expect(c.bot_open_id).toBe('');
     await page.getByRole('button', { name: '检查已发布的机器人与权限', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: '尚未收到有效的商店应用票据' })).toBeVisible();
     const ticket = { ts: String(Date.now() / 1000), uuid: 'wizard-ticket', token: credentials.verification_token, type: 'event_callback',
@@ -303,7 +310,7 @@ test('store apps save without manual bot identity and synchronize it after recei
       await page.getByRole('button', { name: '检查已发布的机器人与权限', exact: true }).click();
       await expect(page.getByRole('status').filter({ hasText: '机器人身份已自动同步' })).toBeVisible();
     }
-    const updated = h.store.get('SELECT * FROM channel_connectors WHERE id=?', c.id);
+    const updated = (await channelGet(h.store, 'SELECT * FROM channel_connectors WHERE id=?', c.id));
     expect(updated.bot_open_id).toBe('ou_bot'); expect(updated.revision).toBe(2);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
@@ -332,7 +339,7 @@ test('enterprise long connections show collapsible event/callback guide and dele
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await guide.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -80); });
-    const current = f.h.store.get('SELECT revision FROM channel_connectors WHERE id=?', id);
+    const current = (await channelGet(f.h.store, 'SELECT revision FROM channel_connectors WHERE id=?', id));
     await f.admin('/api/channels/connectors/' + id, 'PATCH', { expected_revision: current.revision, enabled: false });
     await page.reload();
     await expect(steps.nth(0).getByRole('button', { name: '立即启用连接' })).toBeVisible();
@@ -352,7 +359,7 @@ test('enterprise long connections show collapsible event/callback guide and dele
     await expect(dialog).toContainText('删除飞书应用连接');
     await dialog.getByRole('button', { name: '确认删除', exact: true }).click();
     await expect(page).toHaveURL(/#\/settings\/feishu$/);
-    expect(f.h.store.get('SELECT * FROM channel_connectors WHERE id=?', id)).toBeUndefined();
+    expect((await channelGet(f.h.store, 'SELECT * FROM channel_connectors WHERE id=?', id))).toBeUndefined();
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -390,7 +397,7 @@ test('ordinary users see connected bot names and private-chat links, confirm a p
     await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
     const started = await post(f.h, id, envelope('/bind', { sender: { sender_id: { open_id: 'ou_code_browser' } } }));
     expect((await finished(f.h, started.value.operation_id)).state).toBe('completed');
-    const outbox = f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id);
+    const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
     const reply = JSON.stringify(f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id)), code = /FSB-[a-f0-9]{48}/.exec(reply)[0];
     await identity.getByText('使用旧私聊认证字符串（兼容入口）', { exact: true }).click();
     await identity.getByLabel('飞书认证字符串', { exact: true }).fill('FSB-invalid');
@@ -398,12 +405,12 @@ test('ordinary users see connected bot names and private-chat links, confirm a p
     await expect(identity.getByRole('alert')).toContainText('认证字符串无效');
     await identity.getByLabel('飞书认证字符串', { exact: true }).fill(code);
     await page.setViewportSize({ width: 1440, height: 1100 });
-    const grants = f.h.store.get('SELECT count(*) n FROM scoped_grants').n;
+    const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
     await identity.getByRole('button', { name: '确认绑定到当前账户' }).click();
     await expect(identity).toContainText('code-browser-user 的飞书账号');
     await expect(identity).toContainText('已绑定');
-    expect(f.h.store.get("SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
-    expect(f.h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grants);
+    expect(copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
     const replay = await page.evaluate(input => api('/api/channels/bindings/confirm', 'POST', input).catch(e => e.message), { code, connector_id: id });
     expect(replay).toContain('binding_replayed');
     expect(await page.evaluate(async () => (await fetch('/api/channels/setup')).status)).toBe(403);
@@ -449,7 +456,7 @@ test('a repository admin connects an app for their organization from the identit
     await page.getByLabel('App ID', { exact: true }).fill('cli_org_wizard'); await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
     await page.getByRole('button', { name: '保存连接并继续' }).click();
     await expect(page).toHaveURL(/#\/settings\/feishu\/[a-f0-9]{48}\/setup\/1$/);
-    const c = f.h.store.get("SELECT * FROM channel_connectors WHERE app_id='cli_org_wizard'");
+    const c = (await channelGet(f.h.store, "SELECT * FROM channel_connectors WHERE app_id='cli_org_wizard'"));
     expect([c.owner_tenant, c.created_by, c.transport, c.application_type]).toEqual(['github.com:10', maintainer.id, 'websocket', 'enterprise']);
     await page.getByRole('link', { name: '返回连接列表' }).click();
     const row = page.getByRole('group', { name: 'cli_org_wizard' });
@@ -486,7 +493,7 @@ test('a linked account shows readable names without blocking on directory lookup
    const errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
     const id = await connector(f.admin, { installation_tenant: undefined, bot_open_id: undefined }), local = await f.member('readable-user', {});
-    bindFixture(f.h, id, local.id, 'ou_unreadable', 'install-tenant');
+    await bindFixture(f.h, id, local.id, 'ou_unreadable', 'install-tenant');
     await page.goto(f.h.admin + '/#/identity/feishu'); await login(page, f.h, local.password, 'readable-user');
     const binding = page.getByLabel('我的飞书账号', { exact: true });
     await expect(binding).toContainText('readable-user 的飞书账号');
@@ -533,7 +540,7 @@ test('personal Feishu guide completes both ends, shows the current identity and 
   const errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
     const id = await connector(f.admin, { installation_tenant: undefined, bot_open_id: undefined }), started = await post(f.h, id, envelope('/bind')); await finished(f.h, started.value.operation_id);
-    const outbox = f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id);
+    const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
     const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id), challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(body))[1];
     await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);
     await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
@@ -546,8 +553,8 @@ test('personal Feishu guide completes both ends, shows the current identity and 
     await expect(page.getByLabel('待确认的飞书身份')).not.toContainText('ou_alice');
     await expect(page.getByLabel('待确认的飞书身份')).not.toContainText('cli_fixture');
     const confirmation = await page.getByLabel('在原私聊发送的确认指令', { exact: true }).inputValue();
-    expect(f.h.store.get("SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
-    const grants = f.h.store.get('SELECT count(*) n FROM scoped_grants').n;
+    expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
+    const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
     await expect(page.getByRole('link', { name: '系统设置', exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
     await expect(page.locator('input[name="app_secret"]')).toHaveCount(0);
@@ -556,7 +563,7 @@ test('personal Feishu guide completes both ends, shows the current identity and 
     await page.getByRole('button', { name: '刷新飞书绑定状态' }).click();
     await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定');
     await expect(page.getByLabel('我的飞书账号', { exact: true })).not.toContainText('ou_alice');
-    expect(f.h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grants);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
     // A repository admin may add apps for their own organization (#424) under System Settings -> 飞书接入, never seeing platform-wide connectors.
     const own = await page.evaluate(async () => (await fetch('/api/channels/setup')).json()); expect([own.platform, own.connectors]).toEqual([false, []]);
     await page.goto(f.h.admin + '/#/settings/feishu'); await expect(page.getByRole('heading', { name: '飞书应用连接', exact: true })).toBeVisible();
@@ -583,7 +590,7 @@ test('a local account completes Feishu binding without GitHub login and keeps it
     const id = await connector(f.admin), local = await f.member('local-feishu-user', { repository_ids: ['101'] });
     const actor = { sender: { sender_id: { open_id: 'ou_local_browser' } } };
     const started = await post(f.h, id, envelope('/bind', actor)); await finished(f.h, started.value.operation_id);
-    const outbox = f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id);
+    const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
     const body = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id), challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(body))[1];
     await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);
     await expect(page.getByRole('link', { name: '使用 GitHub 登录', exact: true })).toBeHidden();
@@ -591,22 +598,22 @@ test('a local account completes Feishu binding without GitHub login and keeps it
     await expect(page.getByRole('heading', { name: '飞书身份绑定' })).toBeVisible();
     await expect(page.locator('#feishu-identity')).toContainText('将绑定到当前平台账户：local-feishu-user');
     await expect(page.getByText('先在上方关联 GitHub 账号', { exact: false })).toHaveCount(0);
-    expect(f.h.store.get('SELECT principal_id FROM channel_bind_requests').principal_id).toBe(null);
+    expect((await channelGet(f.h.store, 'SELECT principal_id FROM channel_bind_requests')).principal_id).toBe(null);
     await page.getByRole('button', { name: '绑定到当前平台账户' }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     await expect(page.getByLabel('待确认的飞书身份')).toContainText('local-feishu-user');
     const confirmation = await page.getByLabel('在原私聊发送的确认指令').inputValue();
-    expect(f.h.store.get("SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
-    const grants = f.h.store.get('SELECT count(*) n FROM scoped_grants').n;
+    expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
+    const grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
     await page.setViewportSize({ width: 1440, height: 1100 });
     const confirmed = await post(f.h, id, envelope(confirmation, actor));
     expect((await finished(f.h, confirmed.value.operation_id)).state).toBe('completed');
     await page.getByRole('button', { name: '刷新飞书绑定状态' }).click();
     await expect(page.locator('#feishu-identity')).toContainText('local-feishu-user 的飞书账号');
     await expect(page.locator('#feishu-identity')).toContainText('已绑定');
-    expect(f.h.store.get("SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
-    expect(f.h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grants);
-    expect(f.h.store.get("SELECT count(*) n FROM external_identities WHERE provider='github'").n).toBe(0);
+    expect(copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='feishu'").principal_id).toBe(local.id);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
+    expect(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE provider='github'").n).toBe(0);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     // A repository admin may add apps for their own organization (#424), but never sees the platform-wide app's configuration.

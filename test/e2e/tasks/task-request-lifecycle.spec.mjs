@@ -10,6 +10,8 @@ import { LocalManager } from '../../../dist/projects/local-manager.js';
 import { server as github } from '../../fixtures/agent-server.mjs';
 import { scriptedHarness } from '../../fixtures/scripted-driver.mjs';
 import { emptyRepositoryFixture } from '../../fixtures/empty-repository-helpers.mjs';
+import { copyGet, copyAll } from '../../fixtures/identity-copies.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 const reportText = 'Observed repository fact: calc.mjs contains the arithmetic implementation.';
 const send = (res, message) => {
@@ -77,7 +79,7 @@ async function fixture() {
       // In process, on the test-only scripted driver (Manager and QA run only on Pi in production, #1337).
       roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: scriptedHarness } })) })).status).toBe(200);
     return { h, admin, password, requests, qaStarted, releaseQA, close,
-      run() { advance = true; engine.tick(); return Promise.all(engine.active.values()); } };
+      async run() { advance = true; await engine.tick(); return Promise.all(engine.active.values()); } };
   } catch (error) { await close(); throw error; }
 }
 
@@ -96,7 +98,7 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     await page.getByLabel('验收条件（每行一项）', { exact: true }).fill('The report names its source and passes independent inspection.');
     await page.getByRole('button', { name: '提交任务', exact: true }).click();
     await expect(page.getByRole('heading', { name: '任务已创建', exact: true })).toBeVisible();
-    const commands = f.h.store.all("SELECT * FROM management_commands WHERE operation='task.create'"); expect(commands).toHaveLength(1);
+    const commands = copyAll(f.h.store, "SELECT * FROM management_commands WHERE operation='task.create'"); expect(commands).toHaveLength(1);
     const id = JSON.parse(commands[0].result).id;
     await page.getByRole('button', { name: '查看已创建的任务', exact: true }).click();
     expect((await f.admin('/api/tasks/' + id + '/pause', 'POST', {})).status).toBe(201);
@@ -104,7 +106,7 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     await expect(page.locator('#task-badges')).toContainText('已暂停');
     await page.getByRole('button', { name: '重试', exact: true }).click();
     await expect(page.locator('#task-badges')).toContainText('待执行');
-    running = f.run(); await f.qaStarted;
+    running = await f.run(); await f.qaStarted;
     await page.getByRole('button', { name: '刷新任务', exact: true }).click();
     const dialog = page.locator('#task-view');
     await expect(dialog).toContainText('独立 QA 正在新的上下文里验收候选');
@@ -121,14 +123,14 @@ for (const width of [1440, 390]) test(`a new report survives pause/retry and sho
     await expect(dialog.getByRole('heading', { name: '任务结果', exact: true })).toBeVisible();
     await expect(dialog.getByRole('heading', { name: '开发结果', exact: true })).toHaveCount(0);
     await expect(dialog.locator('.task-execution')).toContainText('主控 Manager');
-    expect(f.h.store.all('SELECT DISTINCT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY role', id).map(row => row.role)).toEqual(['dev', 'manager', 'qa']);
+    expect(copyAll(f.h.store, 'SELECT DISTINCT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY role', id).map(row => row.role)).toEqual(['dev', 'manager', 'qa']);
     await expect(dialog.locator('.task-execution')).not.toContainText('Pi 进程');
     const result = (await f.admin('/api/tasks/' + id)).value.task;
     expect(result.structured.acceptance.candidate_id).toBe(candidate.id);
     expect(result.structured.acceptance.outcome).toBe('pass');
     expect(f.requests.filter(r => r.accepting).some(r => r.body.messages.some(m => m.role === 'tool' && m.content.includes(reportText)))).toBe(true);
-    expect(f.h.store.get('SELECT count(*) n FROM tasks').n).toBe(1);
-    expect(f.h.store.get('SELECT count(*) n FROM github_effects WHERE task_id=?', id).n).toBe(0);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM github_effects WHERE task_id=?', id).n).toBe(0);
     expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await dialog.locator('.task-execution').evaluate(el => el.scrollIntoView({ block: 'start' }));
     if (width === 1440) {
@@ -157,7 +159,7 @@ test.describe('failure-retry', () => {
       fail=false;res.setHeader('X-GitHub-Request-Id','C5D4:3A2B:1');send({message:'Server Error'},500);return true;
     }});
     try{
-      h.setBranch('ready');await h.run();h.due();await h.run();
+      h.setBranch('ready');await h.run();await h.due();await h.run();
       await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
       await page.goto(h.adminBase+'/#/projects/101/overview/tasks');
       const row=page.locator('.workbench-task-row').first();await expect(row).toContainText('发布待确认');
@@ -183,8 +185,8 @@ test.describe('obsolete-attention', () => {
     const h=await emptyRepositoryFixture(undefined);
     try{
       h.setBranch('ready');
-      h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older-401','101',1,'task.request','waiting_permission','github_permission_401','First issue',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",JSON.stringify({generic:true,intent:'review',target:{type:'issue',number:1},title:'First issue'}));
-      h.store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('older-fault','older-401',?,'2026-11-01T00:00:00.000Z')",JSON.stringify({type:'fault',state:'waiting_permission',code:'github_permission_401',detail:'GitHub 请求 GET /repos/fixture/project-101/issues/1 返回 HTTP 401：Bad credentials'}));
+      await seed(h.store, "INSERT INTO tasks(id,repository_id,object_number,kind,status,error_code,summary,input,created_at,updated_at) VALUES('older-401','101',1,'task.request','waiting_permission','github_permission_401','First issue',?,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z')",JSON.stringify({generic:true,intent:'review',target:{type:'issue',number:1},title:'First issue'}));
+      await seed(h.store, "INSERT INTO task_logs(id,task_id,content,created_at) VALUES('older-fault','older-401',?,'2026-11-01T00:00:00.000Z')",JSON.stringify({type:'fault',state:'waiting_permission',code:'github_permission_401',detail:'GitHub 请求 GET /repos/fixture/project-101/issues/1 返回 HTTP 401：Bad credentials'}));
       // The newer review of the same Issue starts and takes the older wait out of 待处理.
       await h.run();
       await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
@@ -211,12 +213,12 @@ test.describe('workspace-choice', () => {
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     const h=await emptyRepositoryFixture(undefined);
     try{
-      const log=(task,n,content)=>h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',`${task}-${n}`,task,JSON.stringify(content),`2026-11-15T13:0${n}:00.000Z`);
-      const task=(id,number,title)=>h.store.run("INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,created_at,updated_at) VALUES(?,'101',?,'review.issue','succeeded',?,'{}','2026-11-15T13:00:00.000Z','2026-11-15T13:09:00.000Z')",id,number,title);
-      task('chose-own',1,'Review with a reused worktree');task('system-choice',3,'Review the system bound');
-      log('chose-own',1,{type:'workspace_chosen',decided_by:'agent',choice:'use',worktree_id:'7'.repeat(48),mode:'write',head:'a'.repeat(40),on_changes:'reset',saved_changes:{path:'../context/saved-changes-777777777777-aaaaaaaaaaaa.patch',count:2},
+      const log=async (task,n,content)=>await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',`${task}-${n}`,task,JSON.stringify(content),`2026-11-15T13:0${n}:00.000Z`);
+      const task=async (id,number,title)=>await seed(h.store, "INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,created_at,updated_at) VALUES(?,'101',?,'review.issue','succeeded',?,'{}','2026-11-15T13:00:00.000Z','2026-11-15T13:09:00.000Z')",id,number,title);
+      await task('chose-own',1,'Review with a reused worktree');await task('system-choice',3,'Review the system bound');
+      await log('chose-own',1,{type:'workspace_chosen',decided_by:'agent',choice:'use',worktree_id:'7'.repeat(48),mode:'write',head:'a'.repeat(40),on_changes:'reset',saved_changes:{path:'../context/saved-changes-777777777777-aaaaaaaaaaaa.patch',count:2},
         detail:'执行 agent 选用 worktree 777777777777（写，提交 aaaaaaa），先还原，原有改动（2 个文件）已保存到 ../context/saved-changes-777777777777-aaaaaaaaaaaa.patch。'});
-      log('system-choice',1,{type:'workspace_chosen',decided_by:'system',choice:'create',worktree_id:'8'.repeat(48),mode:'read',head:'a'.repeat(40),detail:'系统新建 worktree 888888888888（读，提交 aaaaaaa）。'});
+      await log('system-choice',1,{type:'workspace_chosen',decided_by:'system',choice:'create',worktree_id:'8'.repeat(48),mode:'read',head:'a'.repeat(40),detail:'系统新建 worktree 888888888888（读，提交 aaaaaaa）。'});
       await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(h.password);await page.getByRole('button',{name:'登录',exact:true}).click();
       await page.goto(h.adminBase+'/#/tasks/chose-own');
       const own=page.locator('#timeline li').filter({hasText:'选用 worktree'});
@@ -241,7 +243,7 @@ test.describe('empty-repository', () => {
       await page.setViewportSize({width:1440,height:1000});
       await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
       // The detail view of a waiting task refreshes every 5 s, so allow more than one refresh to show the result.
-      h.setBranch('ready');h.due();await h.run();await expect(page.locator('#task-badges')).toContainText('已完成',{timeout:15000});await expect(page.locator('#role-runs-list')).toContainText('发布到 GitHub');expect(h.comments).toHaveLength(1);expect(h.store.get('SELECT count(*) n FROM tasks').n).toBe(1);
+      h.setBranch('ready');await h.due();await h.run();await expect(page.locator('#task-badges')).toContainText('已完成',{timeout:15000});await expect(page.locator('#role-runs-list')).toContainText('发布到 GitHub');expect(h.comments).toHaveLength(1);expect(copyGet(h.store, 'SELECT count(*) n FROM tasks').n).toBe(1);
       expect(errors).toEqual([]);
     }finally{await h.close();}
   });

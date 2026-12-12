@@ -1,6 +1,8 @@
+import { installationSyncs } from '../installations/mirror.js';
 import { type Store, type Row } from '../storage/database.js';
 import { type Json } from '../core/security.js';
-import { accountView } from './management.js';
+import { accountViews } from './management.js';
+import { oldShape } from '../db/old-sql.js';
 import { PERMISSIONS_FRESH_MS } from '../installations/sync.js';
 import { accessGaps } from './access.js';
 import { installationContractVersion } from '../installations/archive.js';
@@ -259,9 +261,28 @@ function buildArchiveOrg(
  * Combines registered accounts, authoritative installation archives, synced installation rows, and bound projects
  * in a single consistent read with zero secret disclosure.
  */
-export function githubConnectionsView(store: Store): Json {
+export async function githubConnectionsView(store: Store): Promise<Json> {
   const now = Date.now();
-  const accountRows = store.all('SELECT * FROM accounts ORDER BY created_at');
+  // One snapshot of PostgreSQL, its reads pipelined on the transaction's connection, in the copies' old shape and order.
+  const read = await store.pg.transaction(sql => Promise.all([
+    sql`SELECT id, name, type, app_id, credentials, created_at, scope_owner_id, created_by FROM accounts ORDER BY created_at, id COLLATE "C"`.then(oldShape),
+    installationSyncs(sql),
+    sql`SELECT owner_id FROM trusted_organizations`,
+    sql`SELECT r.id,r.full_name,r.owner_id,r.account_id,COALESCE(p.enabled,0) AS enabled FROM repositories r LEFT JOIN policies p ON p.repository_id=r.id`,
+    sql`SELECT i.account_id, i.repository_id, i.installation_id, i.full_name, i.owner_id, i.owner_login, i.private, i.installed, i.synced_at, i.permissions,
+        i.events, i.permissions_at, (v.repository_id IS NOT NULL) AS hidden
+      FROM installed_repositories i LEFT JOIN repository_visibility v ON v.repository_id = i.repository_id
+      ORDER BY i.full_name COLLATE "C", i.account_id COLLATE "C", i.repository_id COLLATE "C"`.then(oldShape),
+    sql`SELECT ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login, repository_selection, permissions, events, status,
+        completeness, revision, scope_version, permissions_version, scope_pending, last_success_at, last_error, history_missing, updated_at
+      FROM github_installations ORDER BY ref COLLATE "C"`.then(oldShape),
+    sql`SELECT installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at FROM installation_repositories
+      ORDER BY full_name COLLATE "C", installation_ref COLLATE "C", repository_id COLLATE "C"`.then(oldShape),
+    // Who created each installation: its first `installation.created` event.
+    sql`SELECT DISTINCT ON (installation_ref) installation_ref, id, sender::text AS sender, requester::text AS requester
+      FROM installation_events WHERE event = 'installation' AND action = 'created' ORDER BY installation_ref, received_at, id`,
+  ]), { isolation: 'repeatable read', readOnly: true });
+  const [accountRows, syncs, trusted, registered, installed, archiveRows, archiveRepos, created] = read as [Row[], Row[], Row[], Row[], Row[], Row[], Row[], Row[]];
   const accountById = new Map<string, Row>();
   const accountNameById = new Map<string, string>();
   const appsByAppId = new Map<string, Row[]>();
@@ -278,20 +299,15 @@ export function githubConnectionsView(store: Store): Json {
   }
 
   const syncByAccountId = new Map<string, Row>();
-  for (const row of store.all('SELECT account_id,synced_at,error,repositories FROM installation_syncs')) {
+  for (const row of syncs) {
     syncByAccountId.set(String(row.account_id), row);
   }
 
-  const trustedOwners = new Set<string>(
-    store.hasTable('trusted_organizations')
-      ? store.all('SELECT owner_id FROM trusted_organizations').map(row => String(row.owner_id))
-      : [],
-  );
+  const trustedOwners = new Set<string>(trusted.map(row => String(row.owner_id)));
 
   const registeredById = new Map<string, RegisteredRepoInfo>();
   const registeredByAccountId = new Map<string, RegisteredRepoInfo[]>();
-  for (const row of store.all(`SELECT r.id,r.full_name,r.owner_id,r.account_id,COALESCE(p.enabled,0) AS enabled
-    FROM repositories r LEFT JOIN policies p ON p.repository_id=r.id`)) {
+  for (const row of registered) {
     const info: RegisteredRepoInfo = {
       id: String(row.id),
       full_name: String(row.full_name),
@@ -306,32 +322,25 @@ export function githubConnectionsView(store: Store): Json {
   }
 
   const installedByAccountId = new Map<string, Row[]>();
-  for (const row of store.all('SELECT * FROM installed_repositories ORDER BY full_name')) {
+  for (const row of installed) {
     const accountId = String(row.account_id);
     const list = installedByAccountId.get(accountId) ?? [];
     list.push(row);
     installedByAccountId.set(accountId, list);
   }
 
-  const archiveRows = store.hasTable('github_installations')
-    ? store.all('SELECT * FROM github_installations ORDER BY ref')
-    : [];
   const archiveReposByRef = new Map<string, Row[]>();
-  if (store.hasTable('installation_repositories')) {
-    for (const row of store.all('SELECT installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at FROM installation_repositories ORDER BY full_name')) {
-      const ref = String(row.installation_ref);
-      const list = archiveReposByRef.get(ref) ?? [];
-      list.push(row);
-      archiveReposByRef.set(ref, list);
-    }
+  for (const row of archiveRepos) {
+    const ref = String(row.installation_ref);
+    const list = archiveReposByRef.get(ref) ?? [];
+    list.push(row);
+    archiveReposByRef.set(ref, list);
   }
   const createdEventByRef = new Map<string, Row>();
-  if (store.hasTable('installation_events')) {
-    for (const row of store.all("SELECT installation_ref,id,sender,requester FROM installation_events WHERE event='installation' AND action='created' ORDER BY rowid")) {
-      const ref = String(row.installation_ref);
-      if (!createdEventByRef.has(ref)) createdEventByRef.set(ref, row);
-    }
+  for (const row of created) {
+    createdEventByRef.set(String(row.installation_ref), row);
   }
+  const accountBases = await accountViews(store, accountRows);
 
   // Match each archive installation to its owning registered github_app account; unmatched records stay visible as orphans.
   const archivesByAccountId = new Map<string, Row[]>();
@@ -367,8 +376,8 @@ export function githubConnectionsView(store: Store): Json {
   let mountedOrganizations = 0;
   let mountedRepositories = 0;
 
-  const accounts: Json[] = accountRows.map(row => {
-    const base = accountView(store, row);
+  const accounts: Json[] = accountRows.map((row, index) => {
+    const base = accountBases[index]!;
     const id = String(row.id);
     const type = String(row.type);
     const scopeOwnerId = row.scope_owner_id ? String(row.scope_owner_id) : null;

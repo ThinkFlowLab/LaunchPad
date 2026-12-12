@@ -9,14 +9,15 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 process.env.BOT_LOCAL_EXECUTION = 'true';
 process.env.BOT_LOCAL_WORKSPACE = tmpdir();
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { openModel } from '../../../../dist/agent/model.js';
 import { ModelCatalog, saveModelMetadata } from '../../../../dist/models/catalog.js';
 import { savePricing } from '../../../../dist/metrics/accounting.js';
-import { allocateLease, issueRunToken, roleRunStorage, verifyRunToken } from '../../../../dist/roles/role-run.js';
+import { allocateLease, issueRunToken, verifyRunToken } from '../../../../dist/roles/role-run.js';
 import { beginRun } from '../../../../dist/tasks/trace.js';
 import { createModelGatewayHub, DEFAULT_MODEL_GATEWAY_SOCKET, readProviderCredentialFile, resolveControlPlaneModelGatewaySocket } from '../../../../dist/harness/model-gateway.js';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const { startModelBridge } = await import('../../../../runner/model-relay.mjs');
 
 const hex48 = () => randomBytes(24).toString('hex');
@@ -33,26 +34,24 @@ function collectFiles(dir) {
 
 async function createGatewayRig(t, options = {}) {
   const root = mkdtempSync(join(tmpdir(), 'model-gw-'));
-  const store = new Store(':memory:', randomBytes(32), join(root, 'trajectories'));
-  roleRunStorage(store);
-  const agentDir = join(root, 'agent');
+  const store = await openStore(':memory:', randomBytes(32), join(root, 'trajectories'));
+    const agentDir = join(root, 'agent');
   mkdirSync(agentDir, { recursive: true });
 
   const repoId = '101';
   const taskId = 'task-gw-1';
   const role = options.role ?? 'developer';
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc','org','github_app','1','{}','2026-01-01T00:00:00Z')");
-  store.run('INSERT INTO repositories VALUES(?,?,?,?)', repoId, 'org/repo', 'org', 'acc');
-  store.run('INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repoId);
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES(?,?,'development','running','Gateway test','{}',1,1)",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc','org','github_app','1','{}','2026-01-01T00:00:00Z')");
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', repoId, 'org/repo', 'org', 'acc');
+  await seed(store, 'INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repoId);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES(?,?,'development','running','Gateway test','{}',1,1)",
     taskId, repoId,
   );
-  const run = beginRun(store, store.get('SELECT * FROM tasks WHERE id=?', taskId), 'execution', {});
+  const run = await beginRun(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId), 'execution', {});
   const runId = run.id;
-  store.run('UPDATE task_runs SET role=? WHERE id=?', role, runId);
-  const lease = allocateLease(store, taskId, 'assign-1', runId);
-  const { token } = issueRunToken(store, {
+  await seed(store, 'UPDATE task_runs SET role=? WHERE id=?', role, runId);
+  const lease = await allocateLease(store, taskId, 'assign-1', runId);
+  const { token } = await issueRunToken(store, {
     tenant_id: 'acc',
     project_id: repoId,
     task_id: taskId,
@@ -60,16 +59,18 @@ async function createGatewayRig(t, options = {}) {
     lease_epoch: lease.epoch,
     role,
   }, ['model:invoke']);
+  // As a role run's access: the synchronous check compares the token, verify reads it in PostgreSQL on every call.
   const runAccess = {
     token,
-    check: presented => verifyRunToken(store, presented, {
+    check: presented => { if (presented !== token) throw Object.assign(new Error('run_token_invalid'), { code: 'run_token_invalid' }); },
+    verify: async (presented, capability) => { await verifyRunToken(store, presented, {
       tenant_id: 'acc',
       project_id: repoId,
       task_id: taskId,
       run_id: runId,
       lease_epoch: lease.epoch,
       role,
-    }, 'model:invoke'),
+    }, capability ?? 'model:invoke'); },
   };
 
   const hub = createModelGatewayHub();
@@ -97,7 +98,7 @@ async function createGatewayRig(t, options = {}) {
     await hub.startUds(socketPath);
   }
 
-  const taskRow = { ...store.get('SELECT * FROM tasks WHERE id=?', taskId), trace_run_id: runId, active_role: role };
+  const taskRow = { ...copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId), trace_run_id: runId, active_role: role };
   return {
     root,
     agentDir,
@@ -133,14 +134,14 @@ async function createGatewayRig(t, options = {}) {
   };
 }
 
-function addProjectModel(store, repoId, { id = hex48().slice(0, 16), url, key, name, interface_type, auth_header, pricing }) {
-  store.run(
+async function addProjectModel(store, repoId, { id = hex48().slice(0, 16), url, key, name, interface_type, auth_header, pricing }) {
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     id, repoId, url, name, store.secrets.seal({ value: key }, `model:${id}`), 1, '2026-01-01T00:00:00Z',
   );
-  if (interface_type || auth_header) saveModelMetadata(store, id, { ...(interface_type ? { interface_type } : {}), ...(auth_header ? { auth_header } : {}) });
-  if (pricing) savePricing(store, id, pricing);
-  return openModel(store, store.get('SELECT * FROM models WHERE id=?', id));
+  if (interface_type || auth_header) await saveModelMetadata(store, id, { ...(interface_type ? { interface_type } : {}), ...(auth_header ? { auth_header } : {}) });
+  if (pricing) await savePricing(store, id, pricing);
+  return openModel(store, copyGet(store, 'SELECT * FROM models WHERE id=?', id));
 }
 
 test('UDS passthrough gateway streams Anthropic Messages verbatim with query preservation, accounting, delta trajectories, and zero disk writes', async t => {
@@ -177,7 +178,7 @@ test('UDS passthrough gateway streams Anthropic Messages verbatim with query pre
   t.after(() => new Promise(resolve => upstream.close(resolve)));
 
   const rig = await createGatewayRig(t, { uds: true });
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: `http://127.0.0.1:${upstream.address().port}`,
     key: anthropicKey,
     name: 'claude-sonnet-4-5',
@@ -233,14 +234,17 @@ test('UDS passthrough gateway streams Anthropic Messages verbatim with query pre
   assert.equal(turn2Res.status, 200);
   assert.match(await turn2Res.text(), /"text":"All done!"/);
 
-  // Verify per-request ledger accounting & delta-encoded trajectories.
-  const ledger = rig.store.all('SELECT * FROM model_requests WHERE task_id=? ORDER BY requested_at, rowid', rig.taskId);
+  // Verify per-request ledger accounting & delta-encoded trajectories. The gateway records a streamed request's usage
+  // once the stream ended, after the client read it.
+  for (const deadline = Date.now() + 5000; copyAll(rig.store, 'SELECT state FROM model_requests WHERE task_id=?', rig.taskId).some(row => row.state === 'pending') && Date.now() < deadline;)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  const ledger = copyAll(rig.store, 'SELECT * FROM model_requests WHERE task_id=? ORDER BY requested_at, rowid', rig.taskId);
   assert.equal(ledger.length, 2);
   assert.deepEqual([ledger[0].input_tokens, ledger[0].output_tokens, ledger[0].cached_input_tokens, ledger[0].state], [120, 30, 20, 'received']);
   assert.deepEqual([ledger[1].input_tokens, ledger[1].output_tokens, ledger[1].cached_input_tokens, ledger[1].state], [200, 10, 100, 'received']);
   assert.ok(ledger[0].cost > 0 && ledger[1].cost > 0);
   assert.ok(ledger[0].request_ref && ledger[0].response_ref && ledger[1].request_ref && ledger[1].response_ref);
-  assert.equal(rig.store.trajectories.readModelRequest(ledger[1].request_ref).messages.length, 3);
+  assert.equal((await rig.store.trajectories.readModelRequest(ledger[1].request_ref)).messages.length, 3);
   assert.ok(!JSON.stringify(ledger).includes(anthropicKey));
 
   // Pure in-memory bridge leaves zero mailbox files under agent/.
@@ -254,21 +258,21 @@ test('UDS passthrough gateway streams Anthropic Messages verbatim with query pre
 test('strict passthrough rejects protocol mismatches with 400 model_protocol_mismatch without calling upstream', async t => {
   const rig = await createGatewayRig(t, { uds: true });
   let upstreamCalled = 0;
-  const chatModel = addProjectModel(rig.store, rig.repoId, {
+  const chatModel = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://chat.internal/v1',
     key: 'sk-chat-only',
     name: 'chat-only-model',
     interface_type: 'openai-chat-completions',
     auth_header: 'bearer',
   });
-  addProjectModel(rig.store, rig.repoId, {
+  await addProjectModel(rig.store, rig.repoId, {
     url: 'https://resp.internal/v1/responses',
     key: 'sk-resp-only',
     name: 'responses-only-model',
     interface_type: 'openai-responses',
     auth_header: 'bearer',
   });
-  addProjectModel(rig.store, rig.repoId, {
+  await addProjectModel(rig.store, rig.repoId, {
     url: 'https://anth.internal/v1/messages',
     key: 'sk-anth-only',
     name: 'anthropic-only-model',
@@ -328,7 +332,7 @@ test('strict passthrough rejects protocol mismatches with 400 model_protocol_mis
 test('rejects missing, invalid, other-run, wrong-role and revoked tokens, unconfigured models, and disabled policies', async t => {
   const rig = await createGatewayRig(t, { uds: true });
   let upstreamCalled = 0;
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://relay.internal:8080/v1',
     key: 'sk-non-loopback-secret',
     name: 'qwen3-coder',
@@ -357,10 +361,10 @@ test('rejects missing, invalid, other-run, wrong-role and revoked tokens, unconf
   // 3. Forged token rejected.
   assert.equal((await fetch(`${rig.bridge.url}/v1/models`, { headers: { 'x-api-key': 'rt_forged_token_value' } })).status, 401);
   // 4. Token from another run / wrong role rejected.
-  const otherRun = beginRun(rig.store, rig.store.get('SELECT * FROM tasks WHERE id=?', rig.taskId), 'execution', {});
-  rig.store.run("UPDATE task_runs SET role='reviewer' WHERE id=?", otherRun.id);
-  const otherLease = allocateLease(rig.store, rig.taskId, 'assign-2', otherRun.id);
-  const { token: otherRoleToken } = issueRunToken(rig.store, {
+  const otherRun = await beginRun(rig.store, copyGet(rig.store, 'SELECT * FROM tasks WHERE id=?', rig.taskId), 'execution', {});
+  await seed(rig.store, "UPDATE task_runs SET role='reviewer' WHERE id=?", otherRun.id);
+  const otherLease = await allocateLease(rig.store, rig.taskId, 'assign-2', otherRun.id);
+  const { token: otherRoleToken } = await issueRunToken(rig.store, {
     tenant_id: 'acc', project_id: rig.repoId, task_id: rig.taskId, run_id: otherRun.id, lease_epoch: otherLease.epoch, role: 'reviewer',
   }, ['model:invoke']);
   assert.equal((await fetch(`${rig.bridge.url}/v1/models`, { headers: { Authorization: `Bearer ${otherRoleToken}` } })).status, 401);
@@ -395,19 +399,19 @@ test('rejects missing, invalid, other-run, wrong-role and revoked tokens, unconf
   assert.equal(upstreamCalled, 1);
 
   // 9. Disabling repository policy immediately blocks subsequent calls.
-  rig.store.run('UPDATE policies SET enabled=0 WHERE repository_id=?', rig.repoId);
+  await seed(rig.store, 'UPDATE policies SET enabled=0 WHERE repository_id=?', rig.repoId);
   assert.equal((await fetch(`${rig.bridge.url}/v1/models`, { headers: { Authorization: `Bearer ${rig.token}` } })).status, 403);
-  rig.store.run('UPDATE policies SET enabled=1 WHERE repository_id=?', rig.repoId);
+  await seed(rig.store, 'UPDATE policies SET enabled=1 WHERE repository_id=?', rig.repoId);
 
   // 10. Revoking run token immediately blocks calls.
-  rig.store.run('UPDATE role_run_tokens SET revoked_at=? WHERE run_id=?', Date.now(), rig.runId);
+  await seed(rig.store, 'UPDATE role_run_tokens SET revoked_at=? WHERE run_id=?', Date.now(), rig.runId);
   assert.equal((await fetch(`${rig.bridge.url}/v1/models`, { headers: { Authorization: `Bearer ${rig.token}` } })).status, 401);
 });
 
 test('supports parallel sub-agent requests, >320 KiB prompts and >95 KiB responses directly over UDS without disk buffering', async t => {
   const rig = await createGatewayRig(t, { uds: true });
   const largeOutput = 'A'.repeat(95_000);
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://relay.internal:8080/v1',
     key: 'sk-parallel-key-secret',
     name: 'glm-5',
@@ -452,7 +456,7 @@ test('supports parallel sub-agent requests, >320 KiB prompts and >95 KiB respons
   assert.equal(r2.choices[0].message.content, `SUBAGENT_ONE:${largeOutput}`);
   assert.equal(r3.choices[0].message.content, `SUBAGENT_TWO:${largeOutput}`);
   assert.deepEqual(readdirSync(rig.agentDir), []);
-  assert.equal(rig.store.get('SELECT count(*) n FROM model_requests WHERE task_id=?', rig.taskId).n, 3);
+  assert.equal(copyGet(rig.store, 'SELECT count(*) n FROM model_requests WHERE task_id=?', rig.taskId).n, 3);
 });
 
 test('readProviderCredentialFile accepts read-only files and symlinks and reports specific failure reasons', t => {
@@ -493,7 +497,7 @@ test('readProviderCredentialFile accepts read-only files and symlinks and report
 
 test('slow upstream 429, streaming 200, and first-byte timeout preserve exact status codes and headers', async t => {
   const rig = await createGatewayRig(t, { uds: false });
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://upstream.invalid/v1',
     key: 'sk-slow-upstream-key',
     name: 'slow-gpt',
@@ -563,7 +567,7 @@ test('slow upstream 429, streaming 200, and first-byte timeout preserve exact st
 
 test('client disconnect immediately aborts upstream fetch signal and marks ledger cancelled', async t => {
   const rig = await createGatewayRig(t, { uds: true });
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://upstream.invalid/v1',
     key: 'sk-cancel-test-secret',
     name: 'cancel-model',
@@ -622,7 +626,7 @@ test('client disconnect immediately aborts upstream fetch signal and marks ledge
 
   let row = null;
   while (Date.now() < deadline) {
-    row = rig.store.get('SELECT * FROM model_requests WHERE task_id=?', rig.taskId);
+    row = copyGet(rig.store, 'SELECT * FROM model_requests WHERE task_id=?', rig.taskId);
     if (row?.state && row.state !== 'pending') break;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
@@ -636,7 +640,7 @@ test('boundary-safe streaming redaction scrubs secrets split across multi-byte U
   rig.redactor.add(outboundToken);
   let capturedOutboundBody = '';
 
-  const chatModel = addProjectModel(rig.store, rig.repoId, {
+  const chatModel = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://chat-provider.internal/v1',
     key: secretKey,
     name: 'vision-chat-model',
@@ -677,7 +681,7 @@ test('WorkSwarm gateway filters tools via trusted allowedTools and omits empty t
   const rig = await createGatewayRig(t, { uds: true });
   const allowedName = 'mcp_bot_read_file';
   const forwardedBodies = [];
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://chat-provider.internal/v1',
     key: 'sk-ws-key',
     name: 'ws-model',
@@ -719,7 +723,7 @@ test('WorkSwarm gateway filters tools via trusted allowedTools and omits empty t
 
 test('model bridge close() resolves promptly when a slow client disconnects during streaming backpressure', async t => {
   const rig = await createGatewayRig(t, { uds: true });
-  const model = addProjectModel(rig.store, rig.repoId, {
+  const model = await addProjectModel(rig.store, rig.repoId, {
     url: 'https://upstream.invalid/v1',
     key: 'sk-drain-key',
     name: 'drain-model',
@@ -776,7 +780,7 @@ test('Codex Responses passthrough accepts an SSE body advertised as JSON and pre
   const rig = await createGatewayRig(t, { uds: true });
   const catalog = new ModelCatalog(rig.store, async () => new Response('{}'));
   await catalog.refresh().catch(() => {});
-  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'framing-provider-key', name: 'framing-model', interface_type: 'openai-responses' });
+  const model = await addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'framing-provider-key', name: 'framing-model', interface_type: 'openai-responses' });
   await rig.startGateway({ primaryModel: model });
   const reply = await fetch(`${rig.bridge.url}/v1/responses`, {
     method: 'POST',
@@ -787,10 +791,10 @@ test('Codex Responses passthrough accepts an SSE body advertised as JSON and pre
   assert.match(reply.headers.get('content-type') || '', /text\/event-stream/);
   assert.equal(await reply.text(), body);
   const deadline = Date.now() + 3000;
-  while (rig.store.get('SELECT state FROM model_requests ORDER BY rowid DESC LIMIT 1')?.state !== 'received' && Date.now() < deadline) {
+  while (copyGet(rig.store, 'SELECT state FROM model_requests ORDER BY rowid DESC LIMIT 1')?.state !== 'received' && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  const stored = rig.store.get('SELECT state,input_tokens,output_tokens FROM model_requests ORDER BY rowid DESC LIMIT 1');
+  const stored = copyGet(rig.store, 'SELECT state,input_tokens,output_tokens FROM model_requests ORDER BY rowid DESC LIMIT 1');
   assert.deepEqual([stored.state, stored.input_tokens, stored.output_tokens], ['received', 9, 2]);
 });
 
@@ -818,7 +822,7 @@ test('client closing SSE stream right after terminal response.completed still re
   t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections?.(); }));
 
   const rig = await createGatewayRig(t, { uds: true });
-  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1/responses`, key: 'early-close-key', name: 'early-close-model', interface_type: 'openai-responses' });
+  const model = await addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1/responses`, key: 'early-close-key', name: 'early-close-model', interface_type: 'openai-responses' });
   await rig.startGateway({ primaryModel: model });
 
   const reply = await fetch(`${rig.bridge.url}/v1/responses`, {
@@ -841,7 +845,7 @@ test('client closing SSE stream right after terminal response.completed still re
   const deadline = Date.now() + 3000;
   let stored = null;
   while (Date.now() < deadline) {
-    stored = rig.store.get('SELECT state,http_status,input_tokens,output_tokens FROM model_requests ORDER BY rowid DESC LIMIT 1');
+    stored = copyGet(rig.store, 'SELECT state,http_status,input_tokens,output_tokens FROM model_requests ORDER BY rowid DESC LIMIT 1');
     if (stored && stored.state !== 'pending') break;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
@@ -870,7 +874,7 @@ test('a pausing run\'s next main request is held, never forwarded, and ends only
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const rig = await createGatewayRig(t, { uds: false });
-  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'pause-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  const model = await addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'pause-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
   let parked = 0, requested = true;
   const { session } = await rig.startGateway({ primaryModel: model, pause: { requested: () => requested, parked: () => { parked++; } } });
   const ask = (headers = {}) => fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}`, ...headers },
@@ -882,7 +886,7 @@ test('a pausing run\'s next main request is held, never forwarded, and ends only
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.equal(parked, 1, 'the main request parks the run');
   assert.equal(upstreamReqs.length, 1, 'the held request was never forwarded');
-  assert.equal(rig.store.get("SELECT count(*) n FROM model_requests WHERE state<>'received'").n, 0, 'nor recorded');
+  assert.equal(copyGet(rig.store, "SELECT count(*) n FROM model_requests WHERE state<>'received'").n, 0, 'nor recorded');
   let answered = false; void held.then(() => { answered = true; });
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.equal(answered, false, 'the agent gets no answer while the run stops it');
@@ -910,7 +914,7 @@ test('at the limit a response still streaming is frozen before its terminal even
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); }));
   const rig = await createGatewayRig(t, { uds: false });
-  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'freeze-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  const model = await addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'freeze-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
   const { session } = await rig.startGateway({ primaryModel: model });
   const ask = () => fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
     body: JSON.stringify({ model: 'chat-model', stream: true, messages: [{ role: 'user', content: 'hi' }] }) });
@@ -939,7 +943,7 @@ test('a response already delivered whole is not frozen', async t => {
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const rig = await createGatewayRig(t, { uds: false });
-  const model = addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'delivered-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
+  const model = await addProjectModel(rig.store, rig.repoId, { url: `http://127.0.0.1:${upstream.address().port}/v1`, key: 'delivered-key-' + hex48(), name: 'chat-model', interface_type: 'openai-chat-completions' });
   const { session } = await rig.startGateway({ primaryModel: model });
   const response = await fetch(`${rig.bridge.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${rig.token}` },
     body: JSON.stringify({ model: 'chat-model', stream: false, messages: [{ role: 'user', content: 'hi' }] }) });

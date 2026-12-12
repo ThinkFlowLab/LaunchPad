@@ -86,8 +86,8 @@ export async function skillLibraryApi(
       const includeBuiltin = parseBoolParam(url.searchParams.get('include_builtin'), true, 'include_builtin');
       const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0, 100_000);
       const limit = parsePositiveInt(url.searchParams.get('limit'), 'limit', 100, 'invalid_pagination') ?? 50;
-      const page = listSkills(store, repo, { origin, query, include_builtin: includeBuiltin, offset, limit });
-      const repositorySources = listTrustedCacheRepositorySkills(store, repo);
+      const page = await listSkills(store, repo, { origin, query, include_builtin: includeBuiltin, offset, limit });
+      const repositorySources = await listTrustedCacheRepositorySkills(store, repo);
       return {
         ...page,
         can_edit: canEditRoles(user, repo),
@@ -97,7 +97,7 @@ export async function skillLibraryApi(
     if (method === 'POST') {
       requireEdit();
       fields(input, ['slug', 'files']);
-      const result = createConsoleSkill(store, repo, { slug: input.slug, files: input.files }, user.id);
+      const result = await createConsoleSkill(store, repo, { slug: input.slug, files: input.files }, user.id);
       return result as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
@@ -133,26 +133,26 @@ export async function skillLibraryApi(
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const offset = parseNonNegativeInt(url.searchParams.get('offset'), 0, 100_000);
     const limit = parsePositiveInt(url.searchParams.get('limit'), 'limit', 100, 'invalid_pagination') ?? 50;
-    return listSkillVersions(store, repo, skillId, { offset, limit }) as unknown as Json;
+    return await listSkillVersions(store, repo, skillId, { offset, limit }) as unknown as Json;
   }
 
   // Single skill item: GET/PUT/DELETE /api/repositories/:id/skills/:skillId
   if (method === 'GET') {
     const version = parsePositiveInt(url.searchParams.get('version'), 'version');
     const includeContent = parseBoolParam(url.searchParams.get('include_content'), true, 'include_content');
-    const detail = getSkill(store, repo, skillId, { version, include_content: includeContent });
+    const detail = await getSkill(store, repo, skillId, { version, include_content: includeContent });
     return { ...detail, can_edit: canEditRoles(user, repo) && detail.skill.can_edit } as unknown as Json;
   }
   if (method === 'PUT') {
     requireEdit();
     fields(input, ['expected_version', 'files']);
-    const result = updateConsoleSkill(store, repo, skillId, { expected_version: input.expected_version, files: input.files }, user.id);
+    const result = await updateConsoleSkill(store, repo, skillId, { expected_version: input.expected_version, files: input.files }, user.id);
     return result as unknown as Json;
   }
   if (method === 'DELETE') {
     requireEdit();
     fields(input, ['expected_version']);
-    return deleteProjectSkill(store, repo, skillId, input.expected_version, user.id) as unknown as Json;
+    return await deleteProjectSkill(store, repo, skillId, input.expected_version, user.id);
   }
   return fail(405, 'method_not_allowed');
 }

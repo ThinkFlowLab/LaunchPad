@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { existsSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ManagementService } from '../../../../dist/management/service.js';
 import { ScheduleService } from '../../../../dist/schedules/service.js';
 import { registerScheduledChecks } from '../../../../dist/dispatch/schedule.js';
@@ -26,20 +26,20 @@ import {
   commitCaretakingRunSucceeded,
   ensureRunForTask,
 } from '../../../../dist/caretaking/index.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function seedSucceededRun(store, repoId, taskId, runExtra = {}, goals = []) {
-  store.run(
-    `INSERT OR IGNORE INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+async function seedSucceededRun(store, repoId, taskId, runExtra = {}, goals = []) {
+  await seed(store, `INSERT OR IGNORE INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES(?,?,'task.request','succeeded','仓库概览评估','{}',1,'2026-12-04T02:00:00Z','2026-12-04T02:05:00Z')`,
     taskId,
     repoId,
   );
-  const runRow = ensureRunForTask(store, repoId, taskId, {
+  const runRow = (await ensureRunForTask(store, repoId, taskId, {
     triggerSource: 'schedule',
     status: 'running',
     baseBranch: 'main',
     headSha: 'a'.repeat(40),
-  });
+  }));
   const snap = {
     schema: CARETAKING_RUN_SCHEMA,
     run_id: runRow.id,
@@ -97,7 +97,7 @@ function seedSucceededRun(store, repoId, taskId, runExtra = {}, goals = []) {
       detected_links: [{ object_type: 'pr', object_number: 1567, state: 'merged', title: 'PR 1 caretaking engine', relation: '引擎实现' }],
     })),
   };
-  return commitCaretakingRunSucceeded(store, repoId, runRow.id, snap);
+  return (await commitCaretakingRunSucceeded(store, repoId, runRow.id, snap));
 }
 
 test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/status pure SQLite, and validates settings/optimistic locks', async t => {
@@ -116,10 +116,10 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
   const uCollab = (await admin('/api/users', 'POST', { username: 'ov-collab', password: collabPw, repository_ids: ['101'] })).value.user;
   const uViewer = (await admin('/api/users', 'POST', { username: 'ov-viewer', password: viewerPw, repository_ids: ['101'] })).value.user;
 
-  const pCollab = h.store.get('SELECT id FROM principals WHERE user_id=?', uCollab.id).id;
-  const pViewer = h.store.get('SELECT id FROM principals WHERE user_id=?', uViewer.id).id;
-  h.store.run("UPDATE scoped_grants SET role='collaborator',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read', 'tasks.write']), pCollab);
-  h.store.run("UPDATE scoped_grants SET role='viewer',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), pViewer);
+  const pCollab = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', uCollab.id).id;
+  const pViewer = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', uViewer.id).id;
+  await seed(h.store, "UPDATE scoped_grants SET role='collaborator',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read', 'tasks.write']), pCollab);
+  await seed(h.store, "UPDATE scoped_grants SET role='viewer',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), pViewer);
   assert.ok(uProjAdmin.id);
 
   const projAdmin = await loginAs(h, 'ov-admin', adminPw);
@@ -189,8 +189,8 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
   assert.equal(createdMilestone.value.links[0].object_ref, '1564');
 
   // Seed 2 succeeded runs (so trend has 2 entries and latest snapshot covers the goal + 1 finding)
-  seedSucceededRun(h.store, '101', 't_run_1', { evaluated_at: '2026-12-03T02:00:00.000Z', overall_score: 77 }, [createdMilestone.value.goal]);
-  const run2 = seedSucceededRun(h.store, '101', 't_run_2', { evaluated_at: '2026-12-04T02:00:00.000Z', overall_score: 81 }, [createdMilestone.value.goal]);
+  await seedSucceededRun(h.store, '101', 't_run_1', { evaluated_at: '2026-12-03T02:00:00.000Z', overall_score: 77 }, [createdMilestone.value.goal]);
+  const run2 = await seedSucceededRun(h.store, '101', 't_run_2', { evaluated_at: '2026-12-04T02:00:00.000Z', overall_score: 81 }, [createdMilestone.value.goal]);
 
   // GET /overview aggregates latest run, 2-point chronological trend, goals with open_issue_link & gaps
   const fullOv = await collab('/api/repositories/101/overview');
@@ -310,7 +310,7 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
 
   // Seed a valid manager.check schedule on repo 101
   const nowMs = Date.now();
-  h.store.run(
+  await seed(h.store,
     `INSERT INTO schedules(id,tenant_id,project_id,creator_id,owner_id,maintainer_id,actor_id,kind,approver_id,authorization_revision,grant_snapshot,spec,revision,state,reason,next_at,last_success,created_at,updated_at)
      VALUES('sch_ov_1','github.com:10','101','u_1','u_1','u_1','svc_1','project',NULL,1,'{}',?,1,'active',NULL,?,NULL,?,?)`,
     JSON.stringify({ name: '每日仓库概览看护', workflow: 'manager.check', parameters: { mode: 'overview_caretaking' }, timezone: 'Asia/Shanghai', cron: '0 2 * * *' }),
@@ -335,11 +335,10 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
   assert.equal(conflictSettings.status, 409);
 
   // Stale active_run whose backing task already terminated must NOT be reported by /overview or /overview/status
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_stale_done','101','task.request','completed','已完成任务','{}',1,'2026-12-04T03:00:00Z','2026-12-04T03:05:00Z')`,
   );
-  ensureRunForTask(h.store, '101', 't_stale_done', { triggerSource: 'manual', status: 'queued' });
+  (await ensureRunForTask(h.store, '101', 't_stale_done', { triggerSource: 'manual', status: 'queued' }));
   const statusIgnoringStale = await viewer('/api/repositories/101/overview/status');
   assert.equal(statusIgnoringStale.status, 200);
   assert.equal(statusIgnoringStale.value.active_run, null);
@@ -370,32 +369,27 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
 });
 
 test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC, and supports Issue-created-but-backlink-failed recovery', async t => {
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
-  store.run("INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
-  store.run("INSERT INTO repositories VALUES('202','acme/other','10','acc-1')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','202','acme/other','10',0,1,0,'now')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('202',1)");
-  store.run("INSERT INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','acme')");
-  store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('101','github.com:10')");
-  store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('202','github.com:10')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
+  await seed(store, "INSERT INTO repositories VALUES('202','acme/other','10','acc-1')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','202','acme/other','10',0,1,0,'now')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('202',1)");
 
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','super','h','super_admin',1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-collab','collab','h','project_admin',1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-viewer','viewer','h','project_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','super','h','super_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-collab','collab','h','project_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-viewer','viewer','h','project_admin',1)");
 
   const now = Date.now();
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-collab','u-collab','github.com:10','101','project','collaborator',?,'console','u-super','direct','test',?)",
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-collab','u-collab','github.com:10','101','project','collaborator',?,'console','u-super','direct','test',?)",
     JSON.stringify(['tasks.read', 'tasks.write']),
     now,
   );
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-viewer','u-viewer','github.com:10','101','project','viewer',?,'console','u-super','direct','test',?)",
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-viewer','u-viewer','github.com:10','101','project','viewer',?,'console','u-super','direct','test',?)",
     JSON.stringify(['tasks.read']),
     now,
   );
@@ -505,7 +499,7 @@ test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC
   assert.equal(afterReject.goal.title, '补齐核心模块回归测试');
 
   // Seed a succeeded caretaking run so get_caretaking_run and finding_state have real data
-  const seeded = seedSucceededRun(store, '101', 't_mgmt_run_1', {}, [saveReceipt.result.goal]);
+  const seeded = await seedSucceededRun(store, '101', 't_mgmt_run_1', {}, [saveReceipt.result.goal]);
 
   const listGoals = await mgmt.query(collabActor, { operation: 'list_repo_goals', target: { project_id: '101' }, arguments: { status: 'active' } });
   assert.equal(listGoals.goals.length, 1);
@@ -639,19 +633,16 @@ test('ManagementService exposes 4 read queries & 5 write commands, enforces RBAC
 });
 
 test('F1: ScheduleService validates and registers manager.check with mode=overview_caretaking and rejects unknown modes', async t => {
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
   const now = Date.parse('2026-12-04T00:00:00Z');
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
-  store.run("INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
-  store.run("INSERT INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','acme')");
-  store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('101','github.com:10')");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','admin','h','project_admin',1)");
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-admin','u-admin','github.com:10','101','project','project_admin',?,'console','u-admin','direct','test',?)",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')", store.secrets.seal({ private_key: 'pem-stub' }, 'account:acc-1'));
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/caretaking','10','acc-1')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','acme/caretaking','10',0,1,0,'now')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','admin','h','project_admin',1)");
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-admin','u-admin','github.com:10','101','project','project_admin',?,'console','u-admin','direct','test',?)",
     JSON.stringify(['tasks.read', 'tasks.write', 'config.write', 'schedules.manage']),
     now,
   );
@@ -696,7 +687,7 @@ test('F1: ScheduleService validates and registers manager.check with mode=overvi
   assert.ok(Array.isArray(defaultPreview.future) && defaultPreview.future.length > 0);
 
   // Valid mode='overview_caretaking' registers cleanly through real ScheduleService
-  const rev = mgmt.revision({ project_id: '101' });
+  const rev = await mgmt.revision({ project_id: '101' });
   const reg = await mgmt.submit(adminActor, {
     operation: 'schedule.register',
     target: { project_id: '101' },

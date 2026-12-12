@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // #228 contract A+B: the project policy carries per-role limits, and a read-only role board projects them.
 // Nothing here enforces anything yet: admission is the second pull request.
 async function fixture(t) {
@@ -112,7 +114,7 @@ test('执行角色已停用且无法归属时，排队任务计入 unattributed_
     roles: [{ role_id: 'reviewer', enabled: false }, { role_id: 'dev', enabled: false }],
   });
   assert.equal(disabled.status, 200, JSON.stringify(disabled.value));
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('q1','101','task.request','queued','pr',?,7,'2026-11-10T00:00:00Z')", JSON.stringify({ executor_role: 'reviewer' }));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('q1','101','task.request','queued','pr',?,7,'2026-11-10T00:00:00Z')", JSON.stringify({ executor_role: 'reviewer' }));
   const ambiguous = (await board(admin)).value;
   assert.equal(ambiguous.project.unattributed_queued, 1);
   for (const role of ambiguous.roles) assert.deepEqual(role.ready, [], 'an unattributable task must not be assigned a role');
@@ -148,7 +150,7 @@ test('角色看板只读取当前角色定义内的键，并允许名为 constru
   // control plane, so it uses the plain fixture.
   const h = await harness(t, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
-  h.store.run("UPDATE policies SET role_concurrency='{\"ghost\":9}' WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET role_concurrency='{\"ghost\":9}' WHERE repository_id='101'");
   assert.deepEqual((await admin('/api/repositories/101')).value.policy.role_concurrency, {});
   assert.equal((await board(admin)).value.roles.every(role => role.limit === null), true);
   // A project may define a role called `constructor`; it is an ordinary name and its limit must work.
@@ -176,7 +178,7 @@ test('删除角色会结束其限额生命周期，同名重建及重启后仍�
   assert.equal(removed.status, 200, JSON.stringify(removed.value));
   assert.equal(removed.value.configuration.roles.some(role => role.role_id === 'dev'), false);
   assert.deepEqual((await admin('/api/repositories/101')).value.policy.role_concurrency, { reviewer: 4 });
-  assert.deepEqual(JSON.parse(h.store.get("SELECT role_concurrency FROM policies WHERE repository_id='101'").role_concurrency), { reviewer: 4 });
+  assert.deepEqual(JSON.parse(copyGet(h.store, "SELECT role_concurrency FROM policies WHERE repository_id='101'").role_concurrency), { reviewer: 4 });
 
   const recreated = await putRoles({ expected_revision: removed.value.configuration.revision, roles: [{ role_id: 'dev' }] });
   assert.equal(recreated.status, 200, JSON.stringify(recreated.value));
@@ -205,13 +207,13 @@ test('删除角色会结束其限额生命周期，同名重建及重启后仍�
 
 test('ready 只包含已到期且 wait_for_review 依赖满足的任务', async t => {
   const { h, admin } = await fixture(t);
-  const insert = h.store.db.prepare('INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,input,next_run_at) VALUES(?,?,?,?,?,?,?,?,?)');
+  const insert = { run: (...values) => seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,input,next_run_at) VALUES(?,?,?,?,?,?,?,?,?)', ...values) };
   const now = Date.now();
-  insert.run('dependency', '101', 'review.pr', 'running', 'dependency', 90, '2026-11-10T00:00:00Z', '{}', 0);
-  insert.run('q-missing', '101', 'review.pr', 'queued', 'missing dependency', 1, '2026-11-10T00:00:01Z', JSON.stringify({ wait_for_review: 'absent' }), 0);
-  insert.run('q-future', '101', 'review.pr', 'queued', 'future', 2, '2026-11-10T00:00:02Z', '{}', now + 60_000);
-  insert.run('q-waiting', '101', 'review.pr', 'queued', 'waiting', 3, '2026-11-10T00:00:03Z', JSON.stringify({ wait_for_review: 'dependency' }), 0);
-  insert.run('q-due', '101', 'review.pr', 'queued', 'due', 4, '2026-11-10T00:00:04Z', '{}', now - 1);
+  await insert.run('dependency', '101', 'review.pr', 'running', 'dependency', 90, '2026-11-10T00:00:00Z', '{}', 0);
+  await insert.run('q-missing', '101', 'review.pr', 'queued', 'missing dependency', 1, '2026-11-10T00:00:01Z', JSON.stringify({ wait_for_review: 'absent' }), 0);
+  await insert.run('q-future', '101', 'review.pr', 'queued', 'future', 2, '2026-11-10T00:00:02Z', '{}', now + 60_000);
+  await insert.run('q-waiting', '101', 'review.pr', 'queued', 'waiting', 3, '2026-11-10T00:00:03Z', JSON.stringify({ wait_for_review: 'dependency' }), 0);
+  await insert.run('q-due', '101', 'review.pr', 'queued', 'due', 4, '2026-11-10T00:00:04Z', '{}', now - 1);
   const ready = view => view.roles.find(role => role.role === 'reviewer').ready;
 
   const waiting = await board(admin);
@@ -219,8 +221,8 @@ test('ready 只包含已到期且 wait_for_review 依赖满足的任务', async 
   assert.deepEqual(waiting.value.unsupported, []);
   assert.deepEqual(ready(waiting.value).map(entry => [entry.task_id, entry.position]), [['q-due', 1]]);
 
-  h.store.run('UPDATE tasks SET next_run_at=? WHERE id=?', now, 'q-future');
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id='dependency'");
+  await seed(h.store, 'UPDATE tasks SET next_run_at=? WHERE id=?', now, 'q-future');
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id='dependency'");
   const eligible = await board(admin);
   assert.equal(eligible.status, 200, JSON.stringify(eligible.value));
   assert.deepEqual(ready(eligible.value).map(entry => [entry.task_id, entry.position]), [['q-future', 1], ['q-waiting', 2], ['q-due', 3]]);
@@ -230,8 +232,9 @@ test('ready 只包含已到期且 wait_for_review 依赖满足的任务', async 
 
 test('角色看板封顶扫描 500 个排队任务，截断时 ready_more 为 true', async t => {
   const { h, admin } = await fixture(t);
-  const insert = h.store.db.prepare("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at) VALUES(?,?,?,?,?,?,?)");
-  h.store.transaction(() => { for (let index = 1; index <= 501; index++) insert.run('bulk-' + String(index).padStart(3, '0'), '101', 'review.pr', 'queued', 'pr', index, '2026-11-10T00:00:00Z'); });
+  // One seed of all 501 rows, in order (their queue tickets follow it).
+  const rows = Array.from({ length: 501 }, (_, i) => ['bulk-' + String(i + 1).padStart(3, '0'), '101', 'review.pr', 'queued', 'pr', i + 1, '2026-11-10T00:00:00Z']);
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at) VALUES ${rows.map(() => '(?,?,?,?,?,?,?)').join(',')}`, ...rows.flat());
   const view = (await board(admin)).value;
   assert.equal(view.ready_more, true);
   assert.equal(view.roles.find(role => role.role === 'reviewer').ready.length, 50);
@@ -251,15 +254,15 @@ test('角色看板不返回 blocked：准入落地前没有任何被拦截的数
 
 test('默认主控模式下按真实入口归属排队任务，并展示 #283 role_capacity 等待队列与主控转交态', async t => {
   const { h, admin } = await fixture(t);
-  const insert = h.store.db.prepare('INSERT INTO tasks(id,repository_id,kind,phase,status,error_code,summary,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)');
-  insert.run('q-mgr', '101', 'development.issue', 'queued', 'queued', null, '重构任务详情页', 952, '2026-11-16T08:00:00Z', '2026-11-16T08:00:00Z');
-  insert.run('q-qa', '101', 'development.issue', 'acceptance', 'queued', null, '等待独立验收', 951, '2026-11-16T08:01:00Z', '2026-11-16T08:01:00Z');
-  insert.run('q-rel', '101', 'release.notes', 'queued', 'queued', null, '发行说明 v1.2.0', null, '2026-11-16T08:01:30Z', '2026-11-16T08:01:30Z');
-  insert.run('q-cap', '101', 'development.issue', 'model', 'retry_wait', 'role_capacity', '修复权限矩阵', 944, '2026-11-16T07:50:00Z', '2026-11-16T08:02:00Z');
-  h.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES('q-cap','role_run_admission',?,'2026-11-16T08:02:00Z')", JSON.stringify({ role: 'dev', kind: 'writer' }));
-  insert.run('r-work', '101', 'development.issue', 'model', 'running', null, '流转框图开发', 950, '2026-11-16T07:40:00Z', '2026-11-16T08:03:00Z');
-  h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-mgr','r-work','execution',1,1,'2026-11-16T07:41:00Z','running','{}','{}','manager')");
-  h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-dev','r-work','execution',1,1,'2026-11-16T07:42:00Z','running','{}','{}','dev')");
+  const insert = { run: (...values) => seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,phase,status,error_code,summary,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', ...values) };
+  await insert.run('q-mgr', '101', 'development.issue', 'queued', 'queued', null, '重构任务详情页', 952, '2026-11-16T08:00:00Z', '2026-11-16T08:00:00Z');
+  await insert.run('q-qa', '101', 'development.issue', 'acceptance', 'queued', null, '等待独立验收', 951, '2026-11-16T08:01:00Z', '2026-11-16T08:01:00Z');
+  await insert.run('q-rel', '101', 'release.notes', 'queued', 'queued', null, '发行说明 v1.2.0', null, '2026-11-16T08:01:30Z', '2026-11-16T08:01:30Z');
+  await insert.run('q-cap', '101', 'development.issue', 'model', 'retry_wait', 'role_capacity', '修复权限矩阵', 944, '2026-11-16T07:50:00Z', '2026-11-16T08:02:00Z');
+  await seed(h.store, "INSERT INTO task_history(task_id,type,data,created_at) VALUES('q-cap','role_run_admission',?,'2026-11-16T08:02:00Z')", JSON.stringify({ role: 'dev', kind: 'writer' }));
+  await insert.run('r-work', '101', 'development.issue', 'model', 'running', null, '流转框图开发', 950, '2026-11-16T07:40:00Z', '2026-11-16T08:03:00Z');
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-mgr','r-work','execution',1,1,'2026-11-16T07:41:00Z','running','{}','{}','manager')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-dev','r-work','execution',1,1,'2026-11-16T07:42:00Z','running','{}','{}','dev')");
 
   const view = (await board(admin)).value;
   assert.deepEqual(view.unsupported, []);

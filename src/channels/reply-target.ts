@@ -1,6 +1,7 @@
 import type { Row, Store } from '../storage/database.js';
 import type { Json } from '../core/security.js';
 import { ledgerVisibility } from './ledger.js';
+import { channelAll, channelGet } from './repo.js';
 
 export const replyTargetToolName = 'set_reply_target';
 
@@ -95,12 +96,12 @@ const isUsableRow = (row?: Row): row is Row =>
  * Validate and resolve optional reply target fields against the current chat's local visible ledger.
  * Returns `{ target: null }` when no target was requested (meaning post directly to the main stream).
  */
-export function resolveReplyTarget(
+export async function resolveReplyTarget(
   store: Store,
   chatId: string,
   input: Json,
   options: ReplyTargetVisibility = {},
-): { target: ResolvedReplyTarget | null } | { error: string; detail: string } {
+): Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }> {
   const rawReplyTo = input.reply_to_message_id;
   const rawThreadId = input.thread_id;
   const rawInThread = input.reply_in_thread;
@@ -135,13 +136,13 @@ export function resolveReplyTarget(
   }
 
   const visible = ledgerVisibility(options.projects, options.fence);
-  const getVisibleRow = (messageId: string): Row | undefined => store.get(
+  const getVisibleRow = async (messageId: string): Promise<Row | undefined> => (await channelGet(store,
     `SELECT message_id, parent_id, root_id, thread_id, deleted, sensitive FROM channel_messages WHERE chat_id=? AND message_id=?${visible.sql}`,
     chatId, messageId, ...visible.args,
-  );
+  ));
 
   if (replyTo) {
-    const row = getVisibleRow(replyTo);
+    const row = await getVisibleRow(replyTo);
     if (!row) {
       return { error: 'reply_target_not_found', detail: `Message "${replyTo}" was not found in this chat's local visible history.` };
     }
@@ -152,18 +153,18 @@ export function resolveReplyTarget(
       return { error: 'reply_target_unavailable', detail: `Message "${replyTo}" is not available as a reply target.` };
     }
     if (threadId) {
-      const threadExists = store.get(
+      const threadExists = (await channelGet(store,
         `SELECT 1 FROM channel_messages WHERE chat_id=? AND thread_id=?${visible.sql} LIMIT 1`,
         chatId, threadId, ...visible.args,
-      );
+      ));
       if (!threadExists) {
         return { error: 'reply_target_not_found', detail: `Thread "${threadId}" was not found in this chat's local visible history.` };
       }
       const matchesDirectly = String(row.thread_id) === threadId;
-      const matchesAsRoot = !row.thread_id && !!store.get(
+      const matchesAsRoot = !row.thread_id && !!(await channelGet(store,
         `SELECT 1 FROM channel_messages WHERE chat_id=? AND thread_id=? AND root_id=?${visible.sql} LIMIT 1`,
         chatId, threadId, row.message_id, ...visible.args,
-      );
+      ));
       if (!matchesDirectly && !matchesAsRoot) {
         return {
           error: 'reply_target_conflict',
@@ -184,27 +185,27 @@ export function resolveReplyTarget(
   }
 
   // Only thread_id was provided: resolve an active anchor message within this chat's visible thread.
-  const activeRows = store.all(
+  const activeRows = (await channelAll(store,
     `SELECT message_id, root_id, thread_id, deleted, sensitive FROM channel_messages
      WHERE chat_id=? AND thread_id=? AND deleted=0 AND sensitive=0 AND message_id NOT LIKE 'card-act-%'${visible.sql}
      ORDER BY CASE WHEN root_id='' THEN 0 ELSE 1 END, created_at ASC, message_id ASC LIMIT 5`,
     chatId, threadId, ...visible.args,
-  );
+  ));
   let anchor: Row | undefined = activeRows.find(r => !r.root_id);
   if (!anchor) {
-    const candidates = activeRows.length ? activeRows : store.all(
+    const candidates = activeRows.length ? activeRows : (await channelAll(store,
       `SELECT message_id, root_id, thread_id, deleted, sensitive FROM channel_messages
        WHERE chat_id=? AND thread_id=?${visible.sql}
        ORDER BY created_at ASC, message_id ASC LIMIT 5`,
       chatId, threadId, ...visible.args,
-    );
+    ));
     if (!candidates.length) {
       return { error: 'reply_target_not_found', detail: `Thread "${threadId}" was not found in this chat's local visible history.` };
     }
     for (const candidate of candidates) {
       const rootId = String(candidate.root_id ?? '');
       if (!rootId) continue;
-      const rootRow = getVisibleRow(rootId);
+      const rootRow = await getVisibleRow(rootId);
       if (isUsableRow(rootRow) && (!rootRow.thread_id || String(rootRow.thread_id) === threadId)) {
         anchor = rootRow;
         break;
@@ -223,21 +224,21 @@ export function resolveReplyTarget(
  * If the specific anchor message was recalled after staging, retries resolving the thread_id (when set),
  * otherwise falls back to main-stream delivery (`undefined`) rather than failing a completed answer.
  */
-export function revalidateReplyTarget(
+export async function revalidateReplyTarget(
   store: Store,
   chatId: string,
   target: ResolvedReplyTarget | null | undefined,
   options: ReplyTargetVisibility = {},
-): ResolvedReplyTarget | undefined {
+): Promise<ResolvedReplyTarget | undefined> {
   if (!target?.reply_to) return undefined;
-  const checked = resolveReplyTarget(store, chatId, {
+  const checked = await resolveReplyTarget(store, chatId, {
     reply_to_message_id: target.reply_to,
     ...(target.thread_id ? { thread_id: target.thread_id } : {}),
     reply_in_thread: !!target.reply_in_thread,
   }, options);
   if (!('error' in checked) && checked.target) return checked.target;
   if (target.thread_id) {
-    const reanchored = resolveReplyTarget(store, chatId, { thread_id: target.thread_id }, options);
+    const reanchored = await resolveReplyTarget(store, chatId, { thread_id: target.thread_id }, options);
     if (!('error' in reanchored) && reanchored.target) return reanchored.target;
   }
   return undefined;
@@ -253,11 +254,11 @@ export class ReplyTargetTurn {
   ) {}
   get current(): ResolvedReplyTarget | null { return this.target; }
   reset(): void { this.target = null; }
-  resolve(input: Json): { target: ResolvedReplyTarget | null } | { error: string; detail: string } {
+  resolve(input: Json): Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }> {
     return resolveReplyTarget(this.store, this.chatId, input, this.visibility());
   }
   apply(target: ResolvedReplyTarget): void { this.target = target; }
-  execute(args: unknown): Json {
+  async execute(args: unknown): Promise<Json> {
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
       return { error: 'invalid_arguments', detail: `${replyTargetToolName} takes a JSON object.` };
     }
@@ -280,7 +281,7 @@ export class ReplyTargetTurn {
     if (input.reply_to_message_id === undefined && input.thread_id === undefined) {
       return { error: 'invalid_reply_target', detail: 'Provide reply_to_message_id, thread_id, or clear: true.' };
     }
-    const resolved = this.resolve(input);
+    const resolved = await this.resolve(input);
     if ('error' in resolved) return resolved;
     this.target = resolved.target;
     return {

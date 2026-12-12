@@ -11,19 +11,19 @@ import { repositoryConcurrency } from '../app/settings.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { Redactor, stop, TaskError } from '../agent/common.js';
-import { openModel, visibleModel, type RuntimeModel } from '../agent/model.js';
+import { openModel, readVisibleModel, servesProject, type RuntimeModel } from '../agent/model.js';
+import { oldSql } from '../db/old-sql.js';
 import { runAgent, type AgentServices, type AgentSpec } from '../agent/runtime.js';
 import { Workspace } from '../agent/workspace.js';
 import { assistantResultOwner, projectResultOwner, ResultSession, resultScope } from '../agent/tool-results.js';
 import { roleHarness } from '../roles/harness.js';
-import { groupAssistant, managementAssistant, modelGaps, serviceRole, serviceRoleStorage } from '../service-roles/roles.js';
+import { groupAssistant, managementAssistant, modelGaps, serviceRole } from '../service-roles/roles.js';
 import { scopeProjects } from '../channels/service-bindings.js';
 import { assertCurrent, resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
 import {
   beginConsolidationRun,
   consolidationSettings,
   consolidationStaggerKey,
-  consolidationStorage,
   evaluateConsolidationWindow,
   finishConsolidationRun,
   getConsolidationState,
@@ -54,6 +54,7 @@ import {
 } from './consolidation-tools.js';
 import { executeSubmitFeedback, feedbackGuidance, isFeedbackEnabled, SUBMIT_FEEDBACK_TOOL_NAME, submitFeedbackTool } from '../feedback/tool.js';
 import { RecentToolTracker } from '../feedback/snapshot.js';
+import { channelAll, channelGet } from '../channels/repo.js';
 
 const CONSOLIDATION_PROMPT_PATH = resolve(import.meta.dirname, '../../docs/prompts/memory-consolidation.md');
 
@@ -82,13 +83,14 @@ export type ConsolidationModelResolution =
  *   scope override model -> global default consolidation model -> subject's own existing model.
  * If an explicit override is set and unavailable/unkeyed/unauthorized, returns `{ unavailable }` directly.
  */
-export function resolveConsolidationModel(
+export async function resolveConsolidationModel(
   store: Store,
   scopeKind: ConsolidationScopeKind,
   scopeId: string,
-  state: ConsolidationStateRow = getConsolidationState(store, scopeKind, scopeId),
+  state?: ConsolidationStateRow,
   globalSettings: ConsolidationSettings = consolidationSettings(store),
-): ConsolidationModelResolution {
+): Promise<ConsolidationModelResolution> {
+  state ??= await getConsolidationState(store, scopeKind, scopeId);
   const tryOpen = (row: Row | undefined, source: 'scope' | 'global' | 'inherited'): ConsolidationModelResolution => {
     if (!row) return { unavailable: 'model_unavailable', detail: 'Selected consolidation model does not exist or is not authorized for this scope.' };
     if (!row.api_key) return { unavailable: 'model_unavailable', detail: `Model ${row.model_name} has no API key configured.` };
@@ -101,34 +103,34 @@ export function resolveConsolidationModel(
 
   if (scopeKind === 'project') {
     if (state.model_id) {
-      return tryOpen(visibleModel(store, scopeId, state.model_id), 'scope');
+      return tryOpen(await readVisibleModel(store, scopeId, state.model_id), 'scope');
     }
     if (globalSettings.model_id) {
-      return tryOpen(visibleModel(store, scopeId, globalSettings.model_id), 'global');
+      return tryOpen(await readVisibleModel(store, scopeId, globalSettings.model_id), 'global');
     }
     // Subject's own model: reviewer role model first, else project default policy model.
     let roleModelId: string | null = null;
+    const [saved] = await store.pg.sql`SELECT (SELECT config FROM role_config_heads WHERE repository_id=${scopeId}) AS value,
+      (SELECT model_id FROM policies WHERE repository_id=${scopeId}) AS policy_model`;
     try {
-      const saved = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + scopeId);
-      const roles = saved ? JSON.parse(String(saved.value))?.roles : null;
+      const roles = saved?.value ? JSON.parse(String(saved.value))?.roles : null;
       const reviewer = Array.isArray(roles) ? roles.find((r: any) => r?.role_id === 'reviewer') : null;
       if (typeof reviewer?.model_profile_ref?.model_id === 'string' && reviewer.model_profile_ref.model_id) {
         roleModelId = reviewer.model_profile_ref.model_id;
       }
     } catch { /* ignore */ }
-    const policy = store.get('SELECT model_id FROM policies WHERE repository_id=?', scopeId);
-    const modelId = roleModelId ?? (policy?.model_id ? String(policy.model_id) : null);
+    const modelId = roleModelId ?? (saved?.policy_model ? String(saved.policy_model) : null);
     if (!modelId) return { unavailable: 'model_unavailable', detail: 'No project model configured.' };
-    return tryOpen(visibleModel(store, scopeId, modelId), 'inherited');
+    return tryOpen(await readVisibleModel(store, scopeId, modelId), 'inherited');
   }
 
   if (scopeKind === 'group_assistant') {
-    const binding = store.get('SELECT * FROM channel_service_bindings WHERE chat_id=? AND enabled=1', scopeId);
+    const binding = (await channelGet(store, 'SELECT * FROM channel_service_bindings WHERE chat_id=? AND enabled=1', scopeId));
     if (!binding) return { unavailable: 'channel_service_binding_disabled', detail: 'Group assistant binding is disabled.' };
     const projects = scopeProjects(store, String(binding.principal_id));
     if (!projects.length) return { unavailable: 'channel_service_scope_paused', detail: 'Group binding has no active projects.' };
-    const checkGroupModel = (modelId: string, source: 'scope' | 'global' | 'inherited'): ConsolidationModelResolution => {
-      const row = store.get('SELECT * FROM models WHERE id=?', modelId);
+    const checkGroupModel = async (modelId: string, source: 'scope' | 'global' | 'inherited'): Promise<ConsolidationModelResolution> => {
+      const row = await oldSql(store.pg).get('SELECT * FROM models WHERE id=?', modelId) as Row | undefined;
       if (!row) return { unavailable: 'model_unavailable', detail: 'Configured model not found.' };
       if (modelGaps(store, row.id, projects).length) {
         return { unavailable: 'model_unavailable', detail: `Model ${row.model_name} is not authorized for all projects in group scope.` };
@@ -142,8 +144,8 @@ export function resolveConsolidationModel(
   }
 
   // personal_assistant: shared models only (never borrows a project-owned model).
-  const checkSharedModel = (modelId: string, source: 'scope' | 'global' | 'inherited'): ConsolidationModelResolution => {
-    const row = store.get('SELECT * FROM models WHERE id=? AND repository_id IS NULL', modelId);
+  const checkSharedModel = async (modelId: string, source: 'scope' | 'global' | 'inherited'): Promise<ConsolidationModelResolution> => {
+    const row = await oldSql(store.pg).get('SELECT * FROM models WHERE id=? AND repository_id IS NULL', modelId) as Row | undefined;
     return tryOpen(row, source);
   };
   if (state.model_id) return checkSharedModel(state.model_id, 'scope');
@@ -155,14 +157,15 @@ export function resolveConsolidationModel(
   return checkSharedModel(String(role.model_id), 'inherited');
 }
 
-export function isPersonalAssistantEligible(store: Store, management: ManagementService, actor: ActorContext): boolean {
+export async function isPersonalAssistantEligible(store: Store, management: ManagementService, actor: ActorContext): Promise<boolean> {
   try {
     if (management.user(actor).role === 'super_admin') return true;
-    if (management.pendingRepositories(actor).length > 0) return true;
-    return management.projects(actor).some(project => {
-      try { management.scope(actor, project, 'tasks.write'); return true; }
-      catch (error) { if (error instanceof HttpError && error.status === 403) return false; throw error; }
-    });
+    if ((await management.pendingRepositories(actor)).length > 0) return true;
+    for (const project of management.projects(actor)) {
+      try { await management.scope(actor, project, 'tasks.write'); return true; }
+      catch (error) { if (error instanceof HttpError && error.status === 403) continue; throw error; }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -234,10 +237,11 @@ export class MemoryConsolidationService {
   private ticking = false;
 
   constructor(readonly deps: ConsolidationEngineDeps) {
-    serviceRoleStorage(deps.store);
-    consolidationStorage(deps.store);
-    interruptConsolidationRuns(deps.store);
+    // Runs a stopped process left running fail as interrupted before any run of this process starts (tick, triggerManual).
+    this.ready = interruptConsolidationRuns(deps.store);
+    this.ready.catch(error => console.error('[memory-consolidation] marking interrupted runs failed:', error));
   }
+  private readonly ready: Promise<number>;
 
   private now(): number {
     return this.deps.clock?.() ?? Date.now();
@@ -271,16 +275,16 @@ export class MemoryConsolidationService {
   }
 
   /** Cancels any running consolidation for a specific scope (used by manual stop, project removal, and group unbind). */
-  stopScope(scopeKind: ConsolidationScopeKind, scopeId: string): { stopped: boolean; run: ConsolidationRunRow | null } {
+  async stopScope(scopeKind: ConsolidationScopeKind, scopeId: string): Promise<{ stopped: boolean; run: ConsolidationRunRow | null }> {
     const key = scopeKey(scopeKind, scopeId);
     const entry = this.active.get(key);
-    const current = runningConsolidationRun(this.deps.store, scopeKind, scopeId);
+    const current = await runningConsolidationRun(this.deps.store, scopeKind, scopeId);
     if (!entry && !current) return { stopped: false, run: null };
     if (entry) {
       entry.controller.abort(new TaskError('consolidation_cancelled', 'cancelled'));
     }
     if (current) {
-      const updated = finishConsolidationRun(this.deps.store, current.id, {
+      const updated = await finishConsolidationRun(this.deps.store, current.id, {
         status: 'cancelled',
         error_code: 'consolidation_cancelled',
         finished_at: new Date(this.now()).toISOString(),
@@ -291,46 +295,38 @@ export class MemoryConsolidationService {
   }
 
   /** Lists all active consolidation candidates across all three tracks (no incremental activity threshold). */
-  enumerateCandidates(): ConsolidationCandidate[] {
+  async enumerateCandidates(): Promise<ConsolidationCandidate[]> {
     const { store, management } = this.deps;
     const candidates: ConsolidationCandidate[] = [];
 
     // 1. Enabled projects
-    for (const row of store.all('SELECT r.id FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE p.enabled=1 ORDER BY r.id')) {
+    for (const row of await store.pg.sql`SELECT r.id FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE p.enabled=1 ORDER BY r.id`) {
       candidates.push({ scope_kind: 'project', scope_id: String(row.id) });
     }
 
     // 2. Active bound Feishu groups
-    if (store.hasTable('channel_service_bindings') && store.hasTable('channel_chats')) {
-      for (const row of store.all(
-        "SELECT b.chat_id FROM channel_service_bindings b JOIN channel_chats h ON h.id=b.chat_id WHERE b.enabled=1 AND h.chat_type='group' AND h.state='active' ORDER BY b.chat_id",
-      )) {
-        candidates.push({ scope_kind: 'group_assistant', scope_id: String(row.chat_id) });
-      }
+    for (const row of await channelAll(store,
+      "SELECT b.chat_id FROM channel_service_bindings b JOIN channel_chats h ON h.id=b.chat_id WHERE b.enabled=1 AND h.chat_type='group' AND h.state='active' ORDER BY b.chat_id",
+    )) {
+      candidates.push({ scope_kind: 'group_assistant', scope_id: String(row.chat_id) });
     }
 
     // 3. Eligible active human users (per distinct tenant HOME scope, default '' for platform scope)
-    if (store.hasTable('principals') && store.hasTable('users')) {
-      const humans = store.all(
-        "SELECT p.id AS principal_id FROM principals p JOIN users u ON u.id=p.user_id WHERE p.kind='human' AND p.active=1 AND u.active=1 ORDER BY p.id",
-      );
-      for (const human of humans) {
-        const principalId = String(human.principal_id);
-        const tenants = new Set<string>(['']);
-        if (store.hasTable('assistant_homes')) {
-          for (const h of store.all("SELECT DISTINCT tenant FROM assistant_homes WHERE kind='person' AND subject=?", principalId)) {
-            tenants.add(String(h.tenant ?? ''));
-          }
-        }
-        if (store.hasTable('management_conversations')) {
-          for (const c of store.all("SELECT DISTINCT tenant_id FROM management_conversations WHERE principal_id=? AND scope NOT LIKE 'onboarding:%'", principalId)) {
-            tenants.add(String(c.tenant_id ?? ''));
-          }
-        }
-        for (const tenant of tenants) {
+    {
+      const humans = store.directory.principals().filter(p => store.directory.activePerson(p.id)).map(p => p.id).sort();
+      // Every person's HOME and conversation tenants, in one read.
+      const seen = new Map<string, Set<string>>(humans.map(id => [id, new Set([''])]));
+      if (humans.length) for (const row of await store.pg.sql`SELECT subject AS principal_id, tenant FROM assistant_homes
+          WHERE kind='person' AND subject=ANY(${humans}::text[])
+        UNION SELECT principal_id, tenant_id FROM management_conversations
+          WHERE principal_id=ANY(${humans}::text[]) AND scope NOT LIKE 'onboarding:%'`) {
+        seen.get(String(row.principal_id))?.add(String(row.tenant ?? ''));
+      }
+      for (const principalId of humans) {
+        for (const tenant of seen.get(principalId)!) {
           try {
             const actor = resolvePrincipalActor(store, principalId, tenant || null, undefined, 'web');
-            if (isPersonalAssistantEligible(store, management, actor)) {
+            if (await isPersonalAssistantEligible(store, management, actor)) {
               candidates.push({ scope_kind: 'personal_assistant', scope_id: personalScopeId(principalId, tenant) });
             }
           } catch { /* principal has no active access in this tenant */ }
@@ -342,29 +338,19 @@ export class MemoryConsolidationService {
   }
 
   /** Whether real-time work is currently occupying this scope (nightly runs yield and retry later in the window). */
-  isScopeBusyForNightly(scopeKind: ConsolidationScopeKind, scopeId: string): boolean {
+  async isScopeBusyForNightly(scopeKind: ConsolidationScopeKind, scopeId: string): Promise<boolean> {
     const { store, engine, projects } = this.deps;
     if (scopeKind === 'project') {
       if (projects?.isRemoving(scopeId)) return true;
       const activeCount = engine?.working(scopeId).length ?? 0;
-      return activeCount >= repositoryConcurrency(store, scopeId);
+      return activeCount >= await repositoryConcurrency(store, scopeId);
     }
     if (scopeKind === 'group_assistant') {
-      if (store.hasTable('channel_service_turns') && store.get("SELECT 1 FROM channel_service_turns WHERE chat_id=? AND state='running'", scopeId)) {
-        return true;
-      }
-      return false;
+      return !!(await channelGet(store, "SELECT 1 FROM channel_service_turns WHERE chat_id=? AND state='running'", scopeId));
     }
     const { principalId } = parsePersonalScopeId(scopeId);
-    if (store.hasTable('management_messages') && store.hasTable('management_conversations')) {
-      if (store.get(
-        "SELECT 1 FROM management_messages m JOIN management_conversations c ON c.id=m.conversation_id WHERE c.principal_id=? AND m.state IN ('pending','running')",
-        principalId,
-      )) {
-        return true;
-      }
-    }
-    return false;
+    return (await store.pg.sql`SELECT 1 FROM management_messages m JOIN management_conversations c ON c.id=m.conversation_id
+      WHERE c.principal_id=${principalId} AND m.state IN ('pending','running') LIMIT 1`).length > 0;
   }
 
   /** One scheduler tick: checks nightly window, enumerates eligible subjects, yields to real-time work, respects concurrency cap. */
@@ -373,26 +359,30 @@ export class MemoryConsolidationService {
     this.ticking = true;
     let launched = 0, skipped = 0, deferred = 0;
     try {
+      await this.ready;
       const settings = consolidationSettings(this.deps.store);
       if (!settings.enabled) return { launched, skipped, deferred };
       const nowMs = this.now();
       const { inWindow, logicalDay } = evaluateConsolidationWindow(nowMs, settings);
       if (!inWindow) return { launched, skipped, deferred };
 
-      const candidates = this.enumerateCandidates()
-        .filter(c => isConsolidationEnabledForScope(this.deps.store, c.scope_kind, c.scope_id))
-        .filter(c => !this.active.has(scopeKey(c.scope_kind, c.scope_id)))
-        .filter(c => !hasNightlyRunForDay(this.deps.store, c.scope_kind, c.scope_id, logicalDay))
-        .sort((a, b) => consolidationStaggerKey(logicalDay, a.scope_kind, a.scope_id).localeCompare(consolidationStaggerKey(logicalDay, b.scope_kind, b.scope_id)));
+      const candidates: ConsolidationCandidate[] = [];
+      for (const c of await this.enumerateCandidates()) {
+        if (!await isConsolidationEnabledForScope(this.deps.store, c.scope_kind, c.scope_id)) continue;
+        if (this.active.has(scopeKey(c.scope_kind, c.scope_id))) continue;
+        if (await hasNightlyRunForDay(this.deps.store, c.scope_kind, c.scope_id, logicalDay)) continue;
+        candidates.push(c);
+      }
+      candidates.sort((a, b) => consolidationStaggerKey(logicalDay, a.scope_kind, a.scope_id).localeCompare(consolidationStaggerKey(logicalDay, b.scope_kind, b.scope_id)));
 
       for (const candidate of candidates) {
         if (this.stopped) break;
         if (this.active.size >= settings.max_concurrency) break;
-        if (this.isScopeBusyForNightly(candidate.scope_kind, candidate.scope_id)) {
+        if (await this.isScopeBusyForNightly(candidate.scope_kind, candidate.scope_id)) {
           deferred++;
           continue;
         }
-        const started = this.launch(candidate.scope_kind, candidate.scope_id, 'nightly', logicalDay);
+        const started = await this.launch(candidate.scope_kind, candidate.scope_id, 'nightly', logicalDay);
         if (started === 'skipped') skipped++;
         else if (started === 'launched') launched++;
       }
@@ -403,16 +393,17 @@ export class MemoryConsolidationService {
   }
 
   /** Starts a manual consolidation pass immediately for one subject (returns the run record). */
-  triggerManual(scopeKind: ConsolidationScopeKind, scopeId: string): ConsolidationRunRow {
+  async triggerManual(scopeKind: ConsolidationScopeKind, scopeId: string): Promise<ConsolidationRunRow> {
+    await this.ready;
     const key = scopeKey(scopeKind, scopeId);
-    if (this.active.has(key) || runningConsolidationRun(this.deps.store, scopeKind, scopeId)) {
+    if (this.active.has(key) || await runningConsolidationRun(this.deps.store, scopeKind, scopeId)) {
       fail(409, 'consolidation_already_running');
     }
     const settings = consolidationSettings(this.deps.store);
     const { logicalDay } = evaluateConsolidationWindow(this.now(), settings);
-    const resolved = resolveConsolidationModel(this.deps.store, scopeKind, scopeId, undefined, settings);
+    const resolved = await resolveConsolidationModel(this.deps.store, scopeKind, scopeId, undefined, settings);
     if ('unavailable' in resolved) {
-      const skipped = beginConsolidationRun(this.deps.store, {
+      const skipped = await beginConsolidationRun(this.deps.store, {
         scope_kind: scopeKind,
         scope_id: scopeId,
         logical_day: logicalDay,
@@ -425,7 +416,7 @@ export class MemoryConsolidationService {
       });
       return skipped!;
     }
-    const run = beginConsolidationRun(this.deps.store, {
+    const run = await beginConsolidationRun(this.deps.store, {
       scope_kind: scopeKind,
       scope_id: scopeId,
       logical_day: logicalDay,
@@ -438,18 +429,18 @@ export class MemoryConsolidationService {
     return run!;
   }
 
-  private launch(
+  private async launch(
     scopeKind: ConsolidationScopeKind,
     scopeId: string,
     trigger: ConsolidationTrigger,
     logicalDay: string,
-  ): 'launched' | 'skipped' | 'busy' {
+  ): Promise<'launched' | 'skipped' | 'busy'> {
     const key = scopeKey(scopeKind, scopeId);
     if (this.active.has(key)) return 'busy';
     const settings = consolidationSettings(this.deps.store);
-    const resolved = resolveConsolidationModel(this.deps.store, scopeKind, scopeId, undefined, settings);
+    const resolved = await resolveConsolidationModel(this.deps.store, scopeKind, scopeId, undefined, settings);
     if ('unavailable' in resolved) {
-      beginConsolidationRun(this.deps.store, {
+      await beginConsolidationRun(this.deps.store, {
         scope_kind: scopeKind,
         scope_id: scopeId,
         logical_day: logicalDay,
@@ -462,7 +453,7 @@ export class MemoryConsolidationService {
       });
       return 'skipped';
     }
-    const run = beginConsolidationRun(this.deps.store, {
+    const run = await beginConsolidationRun(this.deps.store, {
       scope_kind: scopeKind,
       scope_id: scopeId,
       logical_day: logicalDay,
@@ -495,9 +486,9 @@ export class MemoryConsolidationService {
     const redactor = new Redactor();
     redactor.add(model.key);
 
-    const checkBase = () => {
+    const checkBase = async () => {
       if (this.stopped || signal.aborted) fail(409, 'consolidation_cancelled');
-      const current = store.get('SELECT status FROM memory_consolidation_runs WHERE id=?', run.id);
+      const [current] = await store.pg.sql`SELECT status FROM memory_consolidation_runs WHERE id=${run.id}`;
       if (!current || current.status !== 'running') fail(409, 'consolidation_cancelled');
     };
 
@@ -509,9 +500,9 @@ export class MemoryConsolidationService {
           : await this.runPersonal(run, model, signal, redactor, checkBase, mutations);
 
       // Final guard check before recording completed state
-      checkBase();
+      await checkBase();
       const cleanedSummary = configuredRedactor(store).text(redactor.text(submission.summary)).slice(0, 4000);
-      return finishConsolidationRun(store, run.id, {
+      return await finishConsolidationRun(store, run.id, {
         status: 'completed',
         model_id: model.id,
         summary: cleanedSummary,
@@ -520,7 +511,7 @@ export class MemoryConsolidationService {
         finished_at: new Date(this.now()).toISOString(),
       });
     } catch (error) {
-      const existing = store.get('SELECT status FROM memory_consolidation_runs WHERE id=?', run.id);
+      const [existing] = await store.pg.sql`SELECT status FROM memory_consolidation_runs WHERE id=${run.id}`;
       if (!existing || existing.status === 'cancelled') return null;
       const code = error instanceof HttpError || error instanceof TaskError
         ? error.code
@@ -530,7 +521,7 @@ export class MemoryConsolidationService {
         ? error.detail
         : error instanceof Error ? error.message : String(error);
       const detail = configuredRedactor(store).text(redactor.text(rawDetail)).slice(0, 1000);
-      return finishConsolidationRun(store, run.id, {
+      return await finishConsolidationRun(store, run.id, {
         status: cancelled ? 'cancelled' : 'failed',
         model_id: model.id,
         changed_files: mutations.changed(),
@@ -564,7 +555,7 @@ export class MemoryConsolidationService {
     const driver = roleHarness('pi');
     const execute = async (name: string, args: unknown): Promise<Json> => {
       if (name === SUBMIT_FEEDBACK_TOOL_NAME) {
-        const res = executeSubmitFeedback({
+        const res = await executeSubmitFeedback({
           store,
           idempotencyScope: 'memory_consolidation:' + input.run.id,
           extraSecrets: input.redactor.values,
@@ -754,31 +745,32 @@ export class MemoryConsolidationService {
     model: RuntimeModel,
     signal: AbortSignal,
     redactor: Redactor,
-    checkBase: () => void,
+    checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, projects } = this.deps;
     const repoId = run.scope_id;
-    const repo = store.get('SELECT * FROM repositories WHERE id=?', repoId);
+    const repo = await oldSql(store.pg).get('SELECT * FROM repositories WHERE id=?', repoId);
     if (!repo) return fail(404, 'repository_not_found');
     if (!manager) return fail(503, 'manager_unavailable');
 
     const guard = async () => {
-      checkBase();
+      await checkBase();
       if (projects?.isRemoving(repoId)) fail(409, 'repository_deleting');
-      if (!store.get('SELECT 1 FROM repositories WHERE id=?', repoId)) fail(404, 'repository_not_found');
-      if (run.trigger === 'nightly' && !store.get('SELECT 1 FROM policies WHERE repository_id=? AND enabled=1', repoId)) {
-        fail(409, 'project_disabled');
-      }
-      if (!visibleModel(store, repoId, model.id)) fail(409, 'model_unavailable');
+      // The project, its enablement and the model's visibility, in one read.
+      const [found] = await store.pg.sql`SELECT EXISTS(SELECT 1 FROM policies WHERE repository_id=r.id AND enabled=1) AS enabled,
+          EXISTS(SELECT 1 FROM models m WHERE m.id=${model.id} AND ${servesProject(store.pg.sql, repoId)}) AS visible
+        FROM repositories r WHERE r.id=${repoId}`;
+      if (!found) fail(404, 'repository_not_found');
+      if (run.trigger === 'nightly' && !found!.enabled) fail(409, 'project_disabled');
+      if (!found!.visible) fail(409, 'model_unavailable');
     };
     await guard();
 
-    const state = getConsolidationState(store, 'project', repoId);
-    const taskCount = Number(store.get('SELECT count(*) AS n FROM tasks WHERE repository_id=?', repoId)?.n ?? 0);
-    const threadCount = store.hasTable('dispatch_threads')
-      ? Number(store.get('SELECT count(*) AS n FROM dispatch_threads WHERE repository_id=?', repoId)?.n ?? 0)
-      : 0;
+    const state = await getConsolidationState(store, 'project', repoId);
+    const [counts] = await store.pg.sql`SELECT (SELECT count(*)::int FROM tasks WHERE repository_id=${repoId}) AS tasks,
+      (SELECT count(*)::int FROM dispatch_threads WHERE repository_id=${repoId}) AS threads`;
+    const taskCount = Number(counts?.tasks ?? 0), threadCount = Number(counts?.threads ?? 0);
     const notesListing = await manager.call('GET', `/v1/projects/${repoId}/file-tree?directory=&query=&include_deleted=0&deleted_only=0&recursive=1&preview=0`).catch(() => ({ files: [] }));
 
     const baseSystem = loadConsolidationPrompt();
@@ -861,7 +853,7 @@ export class MemoryConsolidationService {
     model: RuntimeModel,
     signal: AbortSignal,
     redactor: Redactor,
-    checkBase: () => void,
+    checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, channels, assistants } = this.deps;
@@ -869,11 +861,11 @@ export class MemoryConsolidationService {
     const homes = assistants?.homes;
     if (!assistants || !homes) return fail(503, 'assistant_computers_unavailable');
     const chatId = run.scope_id;
-    const chat = store.get("SELECT * FROM channel_chats WHERE id=? AND chat_type='group' AND state='active'", chatId);
-    const binding = chat ? channels.serviceBindings.active(chatId) : undefined;
+    const chat = (await channelGet(store, "SELECT * FROM channel_chats WHERE id=? AND chat_type='group' AND state='active'", chatId));
+    const binding = chat ? await channels.serviceBindings.active(chatId) : undefined;
     if (!chat || !binding) return fail(403, 'channel_service_binding_disabled');
-    channels.serviceBindings.assertUsable(binding);
-    const initialFence = channels.serviceBindings.fence(chatId);
+    await channels.serviceBindings.assertUsable(binding);
+    const initialFence = await channels.serviceBindings.fence(chatId);
     const projects = scopeProjects(store, String(binding.principal_id));
     if (!projects.length) return fail(403, 'channel_service_scope_paused');
     const billedRepo = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
@@ -884,10 +876,10 @@ export class MemoryConsolidationService {
     const ownerKey = prepared.id;
 
     const guard = async () => {
-      checkBase();
-      channels.serviceBindings.assertUsable(binding);
-      if (channels.serviceBindings.fence(chatId) !== initialFence) fail(409, 'conversation_source_changed');
-      if (homes.row(ownerKey)?.generation !== initialGeneration) fail(409, 'assistant_home_sealed');
+      await checkBase();
+      await channels.serviceBindings.assertUsable(binding);
+      if (await channels.serviceBindings.fence(chatId) !== initialFence) fail(409, 'conversation_source_changed');
+      if ((await homes.row(ownerKey))?.generation !== initialGeneration) fail(409, 'assistant_home_sealed');
       const liveProjects = scopeProjects(store, String(binding.principal_id));
       if (!liveProjects.length || modelGaps(store, model.id, liveProjects).length) fail(409, 'model_unavailable');
     };
@@ -906,12 +898,12 @@ export class MemoryConsolidationService {
       await guard();
     }
 
-    const state = getConsolidationState(store, 'group_assistant', chatId);
-    const msgCount = Number(store.get('SELECT count(*) AS n FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0 AND created_at>=?', chatId, Number(chat.retained_after ?? 0))?.n ?? 0);
-    const topicSummaryCount = store.hasTable('channel_topic_summaries')
-      ? Number(store.get('SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence=?', chatId, initialFence)?.n ?? 0)
-      : 0;
-    const ownTaskCount = Number(store.get("SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind='channel' AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=?", chatId, binding.service_role_id, binding.principal_id, initialFence)?.n ?? 0);
+    const state = await getConsolidationState(store, 'group_assistant', chatId);
+    const msgCount = Number((await channelGet(store, 'SELECT count(*) AS n FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0 AND created_at>=?', chatId, Number(chat.retained_after ?? 0)))?.n ?? 0);
+    const topicSummaryCount = Number((await channelGet(store, 'SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence=?', chatId, initialFence))?.n ?? 0);
+    const [ownTaskCountRow] = await store.pg.sql`SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind='channel'
+      AND owner_id=${chatId} AND service_role_id=${String(binding.service_role_id)} AND principal_id=${String(binding.principal_id)} AND fence=${initialFence}`;
+    const ownTaskCount = Number(ownTaskCountRow?.n ?? 0);
     const listedMem = await homes.list(prepared.directory, 'memory', true).catch(() => ({ exists: false, entries: [], truncated: false }));
     const permissions = channels.serviceBindings.permissions(binding);
     const baseTools = groupConsolidationTools(permissions);
@@ -1006,7 +998,7 @@ export class MemoryConsolidationService {
       });
     } finally {
       await workspace?.release(false).catch(() => {});
-      await activeComputer.close(channels.serviceBindings.fence(chatId) !== initialFence).catch(() => {});
+      await activeComputer.close(await channels.serviceBindings.fence(chatId) !== initialFence).catch(() => {});
       await homes.measure(ownerKey).catch(() => {});
     }
   }
@@ -1016,7 +1008,7 @@ export class MemoryConsolidationService {
     model: RuntimeModel,
     signal: AbortSignal,
     redactor: Redactor,
-    checkBase: () => void,
+    checkBase: () => Promise<void>,
     mutations: ConsolidationMutationTracker,
   ): Promise<ConsolidationSubmission> {
     const { store, manager, management, channels, assistants } = this.deps;
@@ -1024,34 +1016,33 @@ export class MemoryConsolidationService {
     if (!assistants || !homes) return fail(503, 'assistant_computers_unavailable');
     const { principalId, tenant } = parsePersonalScopeId(run.scope_id);
     const actor = resolvePrincipalActor(store, principalId, tenant || null, undefined, 'web');
-    if (!isPersonalAssistantEligible(store, management, actor)) return fail(403, 'capability_forbidden');
+    if (!(await isPersonalAssistantEligible(store, management, actor))) return fail(403, 'capability_forbidden');
     const initialFence = personFence(store, principalId, tenant);
     const owner = { kind: 'person' as const, subject: principalId, tenant };
-    const facts = () => ({
-      repositories: [...new Set([...management.projects(actor), ...management.pendingRepositories(actor).map(r => r.id)])],
-    });
-    const prepared = await homes.prepare(owner, facts(), { touch: false });
+    // Read once: the run's computer prepares the same HOME again with them.
+    const facts = {
+      repositories: [...new Set([...management.projects(actor), ...(await management.pendingRepositories(actor)).map(r => r.id)])],
+    };
+    const prepared = await homes.prepare(owner, facts, { touch: false });
     const initialGeneration = prepared.generation;
     const ownerKey = prepared.id;
 
     const guard = async () => {
-      checkBase();
+      await checkBase();
       assertCurrent(actor);
       if (personFence(store, principalId, tenant) !== initialFence) fail(409, 'authorization_changed');
-      if (!isPersonalAssistantEligible(store, management, actor)) fail(403, 'capability_forbidden');
-      if (homes.row(ownerKey)?.generation !== initialGeneration) fail(409, 'assistant_home_sealed');
-      if (!store.get('SELECT 1 FROM models WHERE id=? AND repository_id IS NULL AND api_key IS NOT NULL', model.id)) {
+      if (!(await isPersonalAssistantEligible(store, management, actor))) fail(403, 'capability_forbidden');
+      if ((await homes.row(ownerKey))?.generation !== initialGeneration) fail(409, 'assistant_home_sealed');
+      if (!(await store.pg.sql`SELECT 1 FROM models WHERE id=${model.id} AND repository_id IS NULL AND api_key IS NOT NULL`).length) {
         fail(409, 'model_unavailable');
       }
     };
     await guard();
 
-    const state = getConsolidationState(store, 'personal_assistant', run.scope_id);
-    const convCount = Number(store.get(
-      `SELECT count(*) AS n FROM management_conversations WHERE principal_id=? AND scope NOT LIKE 'onboarding:%'${tenant ? " AND (tenant_id='' OR tenant_id=?)" : ''}`,
-      principalId, ...(tenant ? [tenant] : []),
-    )?.n ?? 0);
-    const privateChats = listBoundPersonalPrivateChats(store, principalId, tenant);
+    const state = await getConsolidationState(store, 'personal_assistant', run.scope_id);
+    const convCount = Number((await store.pg.sql`SELECT count(*)::int AS n FROM management_conversations
+      WHERE principal_id=${principalId} AND scope NOT LIKE 'onboarding:%'${tenant ? store.pg.sql` AND (tenant_id='' OR tenant_id=${tenant})` : store.pg.sql``}`)[0]?.n ?? 0);
+    const privateChats = await listBoundPersonalPrivateChats(store, principalId, tenant);
     const listedMem = await homes.list(prepared.directory, 'memory', true).catch(() => ({ exists: false, entries: [], truncated: false }));
 
     const baseSystem = loadConsolidationPrompt();
@@ -1086,10 +1077,11 @@ export class MemoryConsolidationService {
         turn: `consolidation:${run.id}`,
         exclusive: true,
         fence: () => personFence(store, principalId, tenant),
-        facts,
+        facts: () => facts,
         check: guard,
         commands: () => false,
-        eligible: () => { if (!isPersonalAssistantEligible(store, management, actor)) fail(403, 'capability_forbidden'); },
+        // The computer runs check (guard, which checks eligibility in PostgreSQL) right before it asks this.
+        eligible: () => {},
       });
     }
 
@@ -1149,13 +1141,13 @@ export class MemoryConsolidationService {
   }
 
   /** Summary view of consolidation status, settings, models and recent runs for one scope. */
-  scopeView(scopeKind: ConsolidationScopeKind, scopeId: string): Json {
+  async scopeView(scopeKind: ConsolidationScopeKind, scopeId: string): Promise<Json> {
     const global = consolidationSettings(this.deps.store);
-    const state = getConsolidationState(this.deps.store, scopeKind, scopeId);
+    const state = await getConsolidationState(this.deps.store, scopeKind, scopeId);
     const effectiveEnabled = state.enabled_override === null ? global.enabled : state.enabled_override;
-    const resolved = resolveConsolidationModel(this.deps.store, scopeKind, scopeId, state, global);
-    const running = runningConsolidationRun(this.deps.store, scopeKind, scopeId);
-    const { runs, total } = listConsolidationRuns(this.deps.store, { scope_kind: scopeKind, scope_id: scopeId, limit: 20 });
+    const resolved = await resolveConsolidationModel(this.deps.store, scopeKind, scopeId, state, global);
+    const running = await runningConsolidationRun(this.deps.store, scopeKind, scopeId);
+    const { runs, total } = await listConsolidationRuns(this.deps.store, { scope_kind: scopeKind, scope_id: scopeId, limit: 20 });
     return {
       global_settings: global,
       state,
@@ -1170,9 +1162,9 @@ export class MemoryConsolidationService {
   }
 }
 
-export function assistantOwnerIdForScope(scopeKind: 'group_assistant' | 'personal_assistant', scopeId: string, store: Store): string | null {
+export async function assistantOwnerIdForScope(scopeKind: 'group_assistant' | 'personal_assistant', scopeId: string, store: Store): Promise<string | null> {
   if (scopeKind === 'group_assistant') {
-    const chat = store.get('SELECT installation_tenant FROM channel_chats WHERE id=?', scopeId);
+    const chat = await channelGet(store, 'SELECT installation_tenant FROM channel_chats WHERE id=?', scopeId);
     if (!chat) return null;
     return assistantOwnerId({ kind: 'group', subject: scopeId, tenant: String(chat.installation_tenant ?? '') });
   }

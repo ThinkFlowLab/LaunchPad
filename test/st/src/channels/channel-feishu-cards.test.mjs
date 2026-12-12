@@ -1,3 +1,4 @@
+import { seed } from '../../../fixtures/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
@@ -7,6 +8,7 @@ import {
 } from '../../../fixtures/channel-fixture.mjs';
 import { channelCardPath, sweepOrphanChannelCards } from '../../../../dist/channels/cards.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
+import { channelGet } from '../../../../dist/channels/repo.js';
 
 function interactiveClick(cardId, act, { message = 'remote-1', actor = 'ou_alice', chat = 'oc_group', option } = {}) {
   const e = envelope();
@@ -95,7 +97,9 @@ test('group assistant reads feishu-cards skill, sends Card JSON 2.0, records rea
   assert.ok(sentCard.content.body.elements.some(e => e.tag === 'chart'));
 
   // Local ledger & console timeline parse Card JSON 2.0 via cardText
-  const timeline = (await f.admin(`/api/channels/chats/${group.id}/timeline`)).value;
+  // The ledger records the sent card once Feishu has answered, after the send itself.
+  const timeline = await until(async () => (await f.admin(`/api/channels/chats/${group.id}/timeline`)).value,
+    v => v.messages?.some(m => m.sender_type === 'app' && m.message_type === 'interactive'));
   const botMsg = timeline.messages.find(m => m.sender_type === 'app' && m.message_type === 'interactive');
   assert.ok(botMsg, 'bot card message should appear in ledger');
   assert.match(botMsg.content, /通用信息总览/);
@@ -182,8 +186,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
 
   const initial = f.wire.sent[0];
   assert.equal(initial.msg_type, 'interactive');
-  const cardRow = f.h.store.get('SELECT * FROM channel_interactive_cards WHERE chat_id=?', group.id);
-  assert.ok(cardRow && cardRow.remote_message_id === 'remote-1');
+  const cardRow = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_interactive_cards WHERE chat_id=?', group.id)), r => r?.remote_message_id === 'remote-1');
   // Hybrid tiered storage: SQLite row holds only 'file' marker while sealed spec lives under channel-cards/
   assert.equal(cardRow.spec, 'file');
   assert.ok(existsSync(channelCardPath(f.h.store, cardRow.id)));
@@ -198,17 +201,17 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   assert.equal(pageRes.value.card.data.schema, '2.0');
   assert.equal(pageRes.value.card.data.body.elements.find(e => e.tag === 'table').rows[0].name, 'Item 3');
   assert.equal(f.wire.sent.filter(s => s.method === 'PATCH').length, 0);
-  const ledgerAfterPage = f.service.ledger.query(group.id, { message_id: 'remote-1' }).messages[0];
+  const ledgerAfterPage = (await f.service.ledger.query(group.id, { message_id: 'remote-1' })).messages[0];
   assert.match(ledgerAfterPage.content, /Item 3/);
 
   // 1b) Duplicate retry of the same event_id (e.g. lost HTTP/WS response) returns the current card idempotently without advancing state again
-  const revBeforeRetry = f.h.store.get('SELECT revision FROM channel_interactive_cards WHERE id=?', cardRow.id).revision;
+  const revBeforeRetry = (await channelGet(f.h.store, 'SELECT revision FROM channel_interactive_cards WHERE id=?', cardRow.id)).revision;
   const retryRes = await post(f.h, f.id, pageEvent);
   assert.equal(retryRes.status, 200);
   assert.equal(retryRes.value.toast.content, '操作已处理');
   assert.equal(retryRes.value.card.type, 'raw');
   assert.equal(retryRes.value.card.data.body.elements.find(e => e.tag === 'table').rows[0].name, 'Item 3');
-  assert.equal(f.h.store.get('SELECT revision FROM channel_interactive_cards WHERE id=?', cardRow.id).revision, revBeforeRetry);
+  assert.equal((await channelGet(f.h.store, 'SELECT revision FROM channel_interactive_cards WHERE id=?', cardRow.id)).revision, revBeforeRetry);
 
   // 2) Filter via select_static option -> synchronous card response shows only kind=A rows
   const filterRes = await post(f.h, f.id, interactiveClick(cardRow.id, 'f:rows:kind', { message: 'remote-1', chat: 'oc_group_interactive', option: 'A' }));
@@ -217,9 +220,9 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   assert.deepEqual(filterRes.value.card.data.body.elements.find(e => e.tag === 'table').rows.map(r => r.name), ['Item 1', 'Item 3']);
 
   // 3) Switch view to trend via WebSocket long-connection path -> synchronous card response renders VChart
-  f.h.store.run("UPDATE channel_connectors SET transport='websocket' WHERE id=?", f.id);
-  const switchRes = f.service.receiveLongConnection(f.id, interactiveClick(cardRow.id, 'v:trend', { message: 'remote-1', chat: 'oc_group_interactive' }));
-  f.h.store.run("UPDATE channel_connectors SET transport='http' WHERE id=?", f.id);
+  await seed(f.h.store, "UPDATE channel_connectors SET transport='websocket' WHERE id=?", f.id);
+  const switchRes = await f.service.receiveLongConnection(f.id, interactiveClick(cardRow.id, 'v:trend', { message: 'remote-1', chat: 'oc_group_interactive' }));
+  await seed(f.h.store, "UPDATE channel_connectors SET transport='http' WHERE id=?", f.id);
   assert.equal(switchRes.toast.content, '已切换至「趋势图」');
   assert.equal(switchRes.card.type, 'raw');
   assert.equal(switchRes.card.data.schema, '2.0');
@@ -239,7 +242,7 @@ test('interactive card handles view switch, paginated_list filter/page, followup
   assert.equal(seenFollowup, '[卡片操作：刷新数据] 请重新查询并刷新最新结果');
 
   // 5) Authorization fence: disabling group binding invalidates old interactive card
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', group.id);
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', group.id));
   const disable = await f.admin(`/api/channels/chats/${group.id}/service-binding`, 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, enabled: false, expected_revision: binding.revision,
   });
@@ -278,20 +281,19 @@ test('interactive card hybrid file storage supports legacy SQLite fallback, miss
   const fence = f.service.personalCardFence(chat, f.principal);
 
   // 1) Create file-backed card -> spec stored under channel-cards/, SQLite holds 'file'
-  const live = f.service.cards.create({
+  const live = await f.service.cards.create({
     connector_id: f.id, chat_id: chat.id, chat_type: 'p2p',
     owner_kind: 'personal', owner_id: f.principal, fence,
     spec: baseSpec, state: { view: 'v1', lists: {} }, now,
   });
-  f.service.cards.attachMessage(live.id, 'om_live');
+  await f.service.cards.attachMessage(live.id, 'om_live');
   const livePath = channelCardPath(f.h.store, live.id);
-  assert.equal(f.h.store.get('SELECT spec FROM channel_interactive_cards WHERE id=?', live.id).spec, 'file');
+  assert.equal((await channelGet(f.h.store, 'SELECT spec FROM channel_interactive_cards WHERE id=?', live.id)).spec, 'file');
   assert.ok(existsSync(livePath));
 
   // 2) Legacy pre-upgrade row (inline sealed SQLite spec, no file on disk) still works seamlessly
   const legacyId = '11'.repeat(24);
-  f.h.store.run(
-    `INSERT INTO channel_interactive_cards(id,connector_id,chat_id,chat_type,remote_message_id,owner_kind,owner_id,fence,spec,state,revision,expires_at,created_at,updated_at)
+  await seed(f.h.store, `INSERT INTO channel_interactive_cards(id,connector_id,chat_id,chat_type,remote_message_id,owner_kind,owner_id,fence,spec,state,revision,expires_at,created_at,updated_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?)`,
     legacyId, f.id, chat.id, 'p2p', 'om_legacy', 'personal', f.principal, fence,
     f.h.store.secrets.seal({ spec: baseSpec }, 'channel-interactive-card:' + legacyId),
@@ -304,12 +306,12 @@ test('interactive card hybrid file storage supports legacy SQLite fallback, miss
   assert.match(JSON.stringify(legacyClick.value.card.data), /第二页/);
 
   // 3) Missing .enc file fails closed with a clean warning toast (never 500)
-  const broken = f.service.cards.create({
+  const broken = await f.service.cards.create({
     connector_id: f.id, chat_id: chat.id, chat_type: 'p2p',
     owner_kind: 'personal', owner_id: f.principal, fence,
     spec: baseSpec, state: { view: 'v1', lists: {} }, now,
   });
-  f.service.cards.attachMessage(broken.id, 'om_broken');
+  await f.service.cards.attachMessage(broken.id, 'om_broken');
   rmSync(channelCardPath(f.h.store, broken.id), { force: true });
   const brokenClick = await post(f.h, f.id, interactiveClick(broken.id, 'v:v2', { message: 'om_broken', actor: 'ou_alice', chat: 'oc_private_storage' }));
   assert.equal(brokenClick.status, 200);
@@ -317,19 +319,19 @@ test('interactive card hybrid file storage supports legacy SQLite fallback, miss
   assert.equal(brokenClick.value.card, undefined);
 
   // 4) Prune deletes expired rows AND their .enc files while keeping live cards intact
-  const expired = f.service.cards.create({
+  const expired = await f.service.cards.create({
     connector_id: f.id, chat_id: chat.id, chat_type: 'p2p',
     owner_kind: 'personal', owner_id: f.principal, fence,
     spec: baseSpec, state: { view: 'v1', lists: {} }, now: now - 30 * 86_400_000,
   });
   const expiredPath = channelCardPath(f.h.store, expired.id);
   assert.ok(existsSync(expiredPath));
-  const pruned = f.service.cards.prune(now);
+  const pruned = await f.service.cards.prune(now);
   assert.equal(pruned.count, 1);
   assert.equal(pruned.files, 1);
   assert.ok(pruned.bytes > 0);
   assert.ok(!existsSync(expiredPath));
-  assert.ok(!f.h.store.get('SELECT 1 FROM channel_interactive_cards WHERE id=?', expired.id));
+  assert.ok(!(await channelGet(f.h.store, 'SELECT 1 FROM channel_interactive_cards WHERE id=?', expired.id)));
   assert.ok(existsSync(livePath), 'live card file preserved by prune');
 
   // 5) Orphan sweep & RetentionCleanup remove old unreferenced .enc/.tmp files and preserve live + fresh files
@@ -344,7 +346,7 @@ test('interactive card hybrid file storage supports legacy SQLite fallback, miss
   const oldDate = new Date(now - 2 * 3600_000);
   utimesSync(orphanPath, oldDate, oldDate);
   utimesSync(staleTmp, oldDate, oldDate);
-  const swept = sweepOrphanChannelCards(f.h.store, now, 3600_000);
+  const swept = (await sweepOrphanChannelCards(f.h.store, now, 3600_000));
   assert.equal(swept.count, 2);
   assert.equal(swept.failed, 0);
   assert.ok(!existsSync(orphanPath));
@@ -412,7 +414,7 @@ test('private chat supports rich interactive cards with owner isolation, Web con
   assert.equal(f.wire.sent[0].msg_type, 'interactive');
   assert.equal(f.wire.sent[0].content.schema, '2.0');
 
-  const p2pCard = f.h.store.get('SELECT * FROM channel_interactive_cards WHERE chat_id=?', chat.id);
+  const p2pCard = (await channelGet(f.h.store, 'SELECT * FROM channel_interactive_cards WHERE chat_id=?', chat.id));
   assert.ok(p2pCard);
 
   // Another user (ou_bob) cannot interact with ou_alice's private card
@@ -428,7 +430,7 @@ test('private chat supports rich interactive cards with owner isolation, Web con
   assert.match(JSON.stringify(ownerClick.value.card.data), /内容B/);
 
   // Expired card (> 14 days) is rejected cleanly
-  f.h.store.run('UPDATE channel_interactive_cards SET expires_at=? WHERE id=?', Date.now() - 1000, p2pCard.id);
+  await seed(f.h.store, 'UPDATE channel_interactive_cards SET expires_at=? WHERE id=?', Date.now() - 1000, p2pCard.id);
   const expired = await post(f.h, f.id, interactiveClick(p2pCard.id, 'v:a', { message: 'remote-1', actor: 'ou_alice', chat: 'oc_private_cards' }));
   assert.equal(expired.value.card, undefined);
   assert.equal(expired.value.toast.type, 'warning');
@@ -460,7 +462,7 @@ test('private chat supports rich interactive cards with owner isolation, Web con
   ]);
   const sentBeforeSilent = f.wire.sent.length;
   const silentRun = (await f.admin(`/api/channels/schedules/${created.schedule.id}/run`, 'POST', {})).value;
-  await until(() => f.h.store.get('SELECT state FROM channel_schedule_runs WHERE id=?', silentRun.run.id)?.state === 'silent');
+  await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_schedule_runs WHERE id=?', silentRun.run.id))?.state === 'silent');
   assert.equal(f.wire.sent.length, sentBeforeSilent);
 
   // 5) Personal scheduled task delivers staged Card JSON 2.0 directly
@@ -487,13 +489,12 @@ test('untouched pre-#1249 legacy repository-assistant group binding keeps feishu
   const group = await boundGroup(f, ['101'], 'oc_group_legacy_repo_assistant');
   // Simulate an untouched pre-#1249 binding: legacy service_role row + service_role_id='repository-assistant' and skill_bundle_ids=NULL.
   const now = new Date().toISOString();
-  f.h.store.run(
+  await seed(f.h.store,
     `INSERT OR REPLACE INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
      VALUES('repository-assistant',1,1,'仓库问答助手','legacy','',?,?,NULL,1,?,?,'pi')`,
     f.assistantModel.id, JSON.stringify({ github: 'read' }), now, now,
   );
-  f.h.store.run(
-    "UPDATE channel_service_bindings SET service_role_id='repository-assistant', skill_bundle_ids=NULL WHERE chat_id=?",
+  await seed(f.h.store, "UPDATE channel_service_bindings SET service_role_id='repository-assistant', skill_bundle_ids=NULL WHERE chat_id=?",
     group.id,
   );
 

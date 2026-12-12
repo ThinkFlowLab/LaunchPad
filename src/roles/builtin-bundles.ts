@@ -3,12 +3,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Store } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import { builtinSkillsRootPath, readBuiltinSkillDirectory } from './builtin-skills.js';
 import {
   builtinSkillId,
   classifySkillBlob,
-  getSkillVersion,
+  builtinSkillEntries,
+  builtinSkillEntry,
   SKILL_SLUG_PATTERN,
   validateSkillFiles,
   type SkillFileEncoding,
@@ -332,7 +332,7 @@ function buildSkillRefFromDisk(slug: string, root?: string | URL): ResolvedBuilt
 }
 
 /** Resolves one `builtin:<slug>` skill reference to its latest registered version in `store` (or disk v1 fallback). */
-export function resolveBuiltinSkillRef(store: ReadStore | undefined, slug: string, root?: string | URL): ResolvedBuiltinSkillRef {
+export function resolveBuiltinSkillRef(store: Store | undefined, slug: string, root?: string | URL): ResolvedBuiltinSkillRef {
   if (!store) {
     const useCache = root === undefined && !process.env.BOT_SKILLS_DIR?.trim();
     if (useCache) {
@@ -346,13 +346,11 @@ export function resolveBuiltinSkillRef(store: ReadStore | undefined, slug: strin
     return buildSkillRefFromDisk(slug, root);
   }
   const id = builtinSkillId(slug);
-  const row = store.get("SELECT latest_version FROM skills WHERE id=? AND scope_kind='builtin'", id);
-  if (!row) return buildSkillRefFromDisk(slug, root);
-  const latest = Number(row.latest_version);
-  const resolved = getSkillVersion(store, '__builtin__', id, latest);
+  const resolved = builtinSkillEntry(store, id);
+  if (!resolved) return buildSkillRefFromDisk(slug, root);
   return {
     skill_id: id,
-    version: latest,
+    version: resolved.version.version,
     slug,
     origin: 'builtin',
     content_hash: resolved.version.content_hash,
@@ -360,7 +358,7 @@ export function resolveBuiltinSkillRef(store: ReadStore | undefined, slug: strin
 }
 
 /** Resolves all default direct `skill_refs` for one project role against the latest built-in skill versions. */
-export function defaultProjectRoleSkillRefs(store: ReadStore | undefined, roleId: string, root?: string | URL): ResolvedBuiltinSkillRef[] {
+export function defaultProjectRoleSkillRefs(store: Store | undefined, roleId: string, root?: string | URL): ResolvedBuiltinSkillRef[] {
   return defaultProjectRoleSkillSlugs(roleId, root).map(slug => resolveBuiltinSkillRef(store, slug, root));
 }
 
@@ -416,7 +414,7 @@ function buildBundleFromDisk(bundle: BuiltinBundleSpec, root?: string | URL): Re
  * Resolves one built-in bundle against the latest registered `builtin:<slug>` versions in `store`
  * (or against packaged disk `skills/` when `store` is omitted, producing the identical hash for fresh v1 installs).
  */
-export function resolveBuiltinBundle(store: ReadStore | undefined, bundle: BuiltinBundleSpec, root?: string | URL): ResolvedBuiltinBundle {
+export function resolveBuiltinBundle(store: Store | undefined, bundle: BuiltinBundleSpec, root?: string | URL): ResolvedBuiltinBundle {
   if (!store) {
     const useCache = root === undefined && !process.env.BOT_SKILLS_DIR?.trim();
     if (useCache) {
@@ -434,19 +432,17 @@ export function resolveBuiltinBundle(store: ReadStore | undefined, bundle: Built
   const fullFiles: ResolvedBuiltinBundle['fullFiles'] = [];
   for (const slug of bundle.skills) {
     const id = builtinSkillId(slug);
-    const row = store.get("SELECT latest_version FROM skills WHERE id=? AND scope_kind='builtin'", id);
-    if (!row) {
+    const resolved = builtinSkillEntry(store, id);
+    if (!resolved) {
       // Fallback to disk if called on an uninitialized test fixture or partial override directory.
       const disk = buildBundleFromDisk({ ...bundle, skills: [slug] }, root);
       items.push(...disk.source.items);
       fullFiles.push(...disk.fullFiles);
       continue;
     }
-    const latest = Number(row.latest_version);
-    const resolved = getSkillVersion(store, '__builtin__', id, latest);
     items.push({
       skill_id: id,
-      version: latest,
+      version: resolved.version.version,
       slug,
       origin: 'builtin',
       content_hash: resolved.version.content_hash,
@@ -470,8 +466,12 @@ export function resolveBuiltinBundle(store: ReadStore | undefined, bundle: Built
 }
 
 /** Builds all built-in project bundles pinned to the latest built-in skill versions. */
-export function buildDefaultProjectBundles(store?: ReadStore, root?: string | URL): ResolvedBuiltinBundle[] {
+export function buildDefaultProjectBundles(store?: Store, root?: string | URL): ResolvedBuiltinBundle[] {
   return projectBuiltinBundles(root).map(bundle => resolveBuiltinBundle(store, bundle, root));
+}
+
+function latestBuiltinSkills(store: Store): Map<string, { version: number; slug: string; name: string }> {
+  return new Map(builtinSkillEntries(store).map(({ skill }) => [skill.id, { version: skill.latest_version, slug: skill.slug, name: skill.name }]));
 }
 
 /**
@@ -482,11 +482,8 @@ export function detectBuiltinBundleUpgrades(
   store: Store,
   bundles: readonly { id: string; source: any }[],
 ): BuiltinBundleUpgradeNotice[] {
-  if (!bundles.length || !store.hasTable('skills')) return [];
-  const latestMap = new Map<string, { version: number; slug: string; name: string }>();
-  for (const row of store.all("SELECT id,slug,name,latest_version FROM skills WHERE scope_kind='builtin'")) {
-    latestMap.set(String(row.id), { version: Number(row.latest_version), slug: String(row.slug), name: String(row.name) });
-  }
+  if (!bundles.length) return [];
+  const latestMap = latestBuiltinSkills(store);
   const notices: BuiltinBundleUpgradeNotice[] = [];
   for (const bundle of bundles) {
     if (bundle.source?.type !== 'library' || !Array.isArray(bundle.source.items)) continue;
@@ -518,11 +515,8 @@ export function detectBuiltinSkillUpgrades(
   store: Store,
   roles: readonly { role_id: string; skill_refs?: readonly { skill_id: string; version: number }[] }[],
 ): BuiltinSkillUpgradeNotice[] {
-  if (!roles.length || !store.hasTable('skills')) return [];
-  const latestMap = new Map<string, { version: number; slug: string; name: string }>();
-  for (const row of store.all("SELECT id,slug,name,latest_version FROM skills WHERE scope_kind='builtin'")) {
-    latestMap.set(String(row.id), { version: Number(row.latest_version), slug: String(row.slug), name: String(row.name) });
-  }
+  if (!roles.length) return [];
+  const latestMap = latestBuiltinSkills(store);
   const grouped = new Map<string, BuiltinSkillUpgradeNotice>();
   for (const role of roles) {
     if (!Array.isArray(role.skill_refs)) continue;

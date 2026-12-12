@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { Store, Row } from '../storage/database.js';
+import type { OldValue } from '../db/old-sql.js';
+import { oldSql } from '../db/old-sql.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { GitHub } from '../github/client.js';
@@ -54,10 +56,12 @@ import {
   type RunBoardExtensionRequest,
 } from './extension-runner.js';
 import { claimDueExtensionTriggers } from './extension-triggers.js';
+import { updateBoardJob } from './repo.js';
 import { removeProjectBoardScripts } from './scripts.js';
 import { removeProjectBoardData } from './data.js';
 import { addObsoleteCiShards } from './ci-shards.js';
 import { servePublishedBoard, type ServeBoardOptions } from './serve.js';
+import { setRepositoryPrivacy } from '../installations/repositories.js';
 
 export type { ServeBoardOptions } from './serve.js';
 
@@ -181,23 +185,25 @@ export class PublicBoards {
       configurePublicBoard(store, { cooldownMs: options.cooldownMs, reconcileMs: options.reconcileMs, now: options.now });
     }
   }
-  start(): void {
+  /** Resolves once the first tick recovered interrupted runs and seeded new boards. */
+  start(): Promise<void> {
     this.closed = false;
-    this.recoverInterruptedExtensionRuns();
-    this.seed();
-    this.timer = setInterval(() => {
-      this.seed();
+    // Each tick recovers (until that succeeded once), seeds, then drains; a tick still running when the next is due is skipped.
+    let recovered = false, ticking: Promise<void> | undefined;
+    const tick = () => ticking ??= (async () => {
+      if (!recovered) { await this.recoverInterruptedExtensionRuns(); recovered = true; }
+      await this.seed();
       void this.drain().catch(() => {});
       void this.drainExtensions().catch(() => {});
-    }, 1000);
+    })().catch(() => {}).finally(() => { ticking = undefined; });
+    this.timer = setInterval(tick, 1000);
     this.timer.unref();
-    void this.drain().catch(() => {});
-    void this.drainExtensions().catch(() => {});
+    return tick();
   }
-  seed(): void {
+  async seed(): Promise<void> {
     if (!independentBoardOrigin(this.store)) return;
-    for (const repo of publishedRepositories(this.store)) {
-      if (repo.generation == null) queueBoard(this.store, repo.account_id, repo.repository_id, { immediate: true, scopes: ['all'] });
+    for (const repo of await publishedRepositories(this.store)) {
+      if (repo.generation == null) await queueBoard(this.store, repo.account_id, repo.repository_id, { immediate: true, scopes: ['all'] });
     }
   }
   drain(): Promise<void> {
@@ -210,13 +216,14 @@ export class PublicBoards {
   /** Claims due Webhook/Cron extension triggers and starts them concurrently up to per-repo limits. */
   async drainExtensions(): Promise<void> {
     if (this.closed || !this.options.manager || !independentBoardOrigin(this.store)) return;
-    const claimed = claimDueExtensionTriggers(this.store, this.now(), {
+    const claimed = await claimDueExtensionTriggers(this.store, this.now(), {
       activeExtensionIds: this.activePublishExtensions,
       activeCountsByRepo: this.activeExtCountByRepo,
       maxPerRepo: this.options.maxExtensionConcurrencyPerRepo ?? MAX_EXTENSION_CONCURRENCY_PER_REPO,
     });
+    // The claim read each tab: its run starts (and shows in workingForProject) before this resolves.
     for (const item of claimed) {
-      void this.runExtension({
+      void this.startExtension(item.extension.id, {
         repositoryId: item.extension.repository_id,
         slug: item.extension.slug,
         mode: 'publish',
@@ -228,9 +235,12 @@ export class PublicBoards {
   }
   /** Runs one custom static-site tab build (`dry_run` or `publish`) deterministically on the repository's project computer. */
   async runExtension(req: RunBoardExtensionRequest): Promise<BoardExtensionRunView> {
-    const extRow = getBoardExtensionRow(this.store, req.repositoryId, req.slug);
+    const extRow = await getBoardExtensionRow(this.store, req.repositoryId, req.slug);
     if (!extRow) return fail(404, 'board_extension_not_found');
-    const extId = String(extRow.id);
+    return this.startExtension(String(extRow.id), req);
+  }
+  /** Registers the run synchronously, so a publish already running refuses the next one and removal waits for it. */
+  private async startExtension(extId: string, req: RunBoardExtensionRequest): Promise<BoardExtensionRunView> {
     if (req.mode === 'publish' && this.activePublishExtensions.has(extId)) {
       return fail(409, 'board_extension_run_in_progress');
     }
@@ -294,7 +304,7 @@ export class PublicBoards {
     options: { removeSlug?: string } = {},
   ): Promise<void> {
     await this.withRepoLock(repositoryId, async () => {
-      const jobs = this.store.all(
+      const jobs = await oldSql(this.store.pg).all(
         `SELECT j.account_id, j.repository_id, j.active_path, j.redaction_fingerprint,
                 COALESCE(i.full_name, r.full_name) AS full_name
            FROM public_board_jobs j
@@ -347,12 +357,7 @@ export class PublicBoards {
             seedCaches,
             stateRoot: join(root, 'state'),
           });
-          this.store.run(
-            'UPDATE public_board_jobs SET active_path=? WHERE account_id=? AND repository_id=?',
-            staging,
-            accountId,
-            repositoryId,
-          );
+          await updateBoardJob(this.store, accountId, repositoryId, { active_path: staging });
           staging = undefined;
           setTimeout(() => { void rm(prevDir, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
         } finally {
@@ -362,20 +367,15 @@ export class PublicBoards {
     });
   }
 
-  private recoverInterruptedExtensionRuns(): void {
-    if (!this.store.hasTable('public_board_extension_runs')) return;
+  private async recoverInterruptedExtensionRuns(): Promise<void> {
     const nowMs = this.now();
-    this.store.run(
-      `UPDATE public_board_extension_runs
+    await this.store.pg.sql`UPDATE public_board_extension_runs
           SET status='failed',
-              finished_at=?,
-              duration_ms=CASE WHEN started_at IS NOT NULL THEN MAX(0, ? - started_at) ELSE 0 END,
+              finished_at=${nowMs},
+              duration_ms=CASE WHEN started_at IS NOT NULL THEN GREATEST(0, ${nowMs}::bigint - started_at) ELSE 0 END,
               error_code='interrupted_by_restart',
               error_message='Build run was interrupted by a control-plane restart.'
-        WHERE status IN ('queued','running')`,
-      nowMs,
-      nowMs,
-    );
+        WHERE status IN ('queued','running')`;
   }
   private now(): number {
     return resolveBoardNow(this.store, this.options.now?.());
@@ -402,7 +402,7 @@ export class PublicBoards {
   ): Promise<string[]> {
     const skip = new Set<string>(RETIRED_PREV_PATHS);
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
-    const activeBySlug = new Map(listBoardExtensions(this.store, repositoryId).map(ext => [ext.slug, ext]));
+    const activeBySlug = new Map((await listBoardExtensions(this.store, repositoryId)).map(ext => [ext.slug, ext]));
     for (const slug of extraRemoveSlugs) {
       skip.add(`board/apps/${slug}`);
     }
@@ -425,7 +425,7 @@ export class PublicBoards {
   ): Promise<SeedExtensionCacheEntry[]> {
     const seeds: SeedExtensionCacheEntry[] = [];
     if (!independentBoardOrigin(this.store)) return seeds;
-    for (const ext of listBoardExtensions(this.store, repositoryId)) {
+    for (const ext of await listBoardExtensions(this.store, repositoryId)) {
       if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
       const prevHasApp = prevDir ? await pathExists(join(prevDir, 'board/apps', ext.slug)) : false;
       const appDir = join(boardRoot, 'state/published-apps', ext.slug);
@@ -445,7 +445,7 @@ export class PublicBoards {
   ): Promise<Set<string>> {
     const published = new Set<string>();
     if (!independentBoardOrigin(this.store)) return published;
-    for (const ext of listBoardExtensions(this.store, repositoryId)) {
+    for (const ext of await listBoardExtensions(this.store, repositoryId)) {
       if (!ext.enabled || excludedSlugs.has(ext.slug)) continue;
       if (ext.slug === addedSlug) {
         published.add(ext.slug);
@@ -482,8 +482,9 @@ export class PublicBoards {
         }
       } catch { /* try next candidate */ }
     }
-    const settings = readProjectBoardSettings(this.store, repositoryId, fullName);
-    const extensions: BoardManifestExtensionEntry[] = buildManifestExtensions(this.store, repositoryId, publishedSlugs)
+    const [settings, manifestExtensions] = await Promise.all([readProjectBoardSettings(this.store, repositoryId, fullName),
+      buildManifestExtensions(this.store, repositoryId, publishedSlugs)]);
+    const extensions: BoardManifestExtensionEntry[] = manifestExtensions
       .map(entry =>
         overrideExt && entry.slug === overrideExt.slug
           ? {
@@ -511,11 +512,8 @@ export class PublicBoards {
     await this.withRepoLock(input.repositoryId, async () => {
       // Re-verify inside the repository lock that the tab is still enabled at the expected revision,
       // independent board origin is configured, and the repository board is still published.
-      const freshExt = this.store.get(
-        'SELECT id, slug, enabled, revision FROM public_board_extensions WHERE id=?',
-        input.extensionId,
-      );
-      const stillPublished = Boolean(independentBoardOrigin(this.store)) && publishedRepositories(this.store).some(
+      const [freshExt] = await this.store.pg.sql`SELECT id, slug, enabled, revision FROM public_board_extensions WHERE id=${input.extensionId}`;
+      const stillPublished = Boolean(independentBoardOrigin(this.store)) && (await publishedRepositories(this.store, input.repositoryId)).some(
         row => String(row.account_id) === input.accountId && String(row.repository_id) === input.repositoryId,
       );
       if (
@@ -533,11 +531,7 @@ export class PublicBoards {
       }
 
       const boardRoot = resolve(this.directory, input.accountId, input.repositoryId);
-      const job = this.store.get(
-        'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?',
-        input.accountId,
-        input.repositoryId,
-      );
+      const [job] = await this.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE account_id=${input.accountId} AND repository_id=${input.repositoryId}`;
       const prevDir = typeof job?.active_path === 'string' && job.active_path ? job.active_path : undefined;
 
       // If an active built-in snapshot exists, stage + off-main-thread fail-closed finalize + atomic swap BEFORE committing private state.
@@ -570,12 +564,7 @@ export class PublicBoards {
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== input.fullName.toLowerCase()) {
             throw new Error('snapshot_scope_changed');
           }
-          this.store.run(
-            'UPDATE public_board_jobs SET active_path=? WHERE account_id=? AND repository_id=?',
-            staging,
-            input.accountId,
-            input.repositoryId,
-          );
+          await updateBoardJob(this.store, input.accountId, input.repositoryId, { active_path: staging });
           staging = undefined;
           setTimeout(() => { void rm(prevDir, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
         } finally {
@@ -591,9 +580,15 @@ export class PublicBoards {
 
   private async work(): Promise<void> {
     if (!independentBoardOrigin(this.store)) return;
-    for (const repo of publishedRepositories(this.store)) {
-      const job = this.store.get(`SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id=?
-        AND generation>collected_generation AND next_attempt<=?`, repo.account_id, repo.repository_id, this.now());
+    // Which published repositories have a due job, in two reads per pass rather than one per repository; a due job is
+    // read again just before it is collected, since the collections before it take time.
+    const dueJob = (sql: string, ...params: OldValue[]) => oldSql(this.store.pg).all(`SELECT * FROM public_board_jobs
+      WHERE generation>collected_generation AND next_attempt<=?${sql}`, this.now(), ...params);
+    const due = new Set((await dueJob('')).map(row => `${row.account_id}\n${row.repository_id}`));
+    const repos = due.size ? await publishedRepositories(this.store) : [];
+    for (const repo of repos) {
+      if (!due.has(`${repo.account_id}\n${repo.repository_id}`)) continue;
+      const [job] = await dueJob(' AND account_id=? AND repository_id=?', String(repo.account_id), String(repo.repository_id)) as Row[];
       if (!job) continue;
       const root = resolve(this.directory, repo.account_id, repo.repository_id), github = new GitHub(this.store, { ...repo, id: repo.repository_id }, new Redactor(), async () => {}, this.apiUrl);
       let staging: string | undefined;
@@ -602,13 +597,14 @@ export class PublicBoards {
         const meta = await github.connect(false, undefined, readPermissions, false);
         if (meta.full_name.toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('repository_changed');
         if (typeof meta.private !== 'boolean') throw new Error('repository_visibility_unknown');
-        this.store.run('UPDATE installed_repositories SET private=? WHERE repository_id=?', Number(meta.private), repo.repository_id);
-        const eligible = () => Boolean(independentBoardOrigin(this.store)) && publishedRepositories(this.store).some(row => row.account_id === repo.account_id && row.repository_id === repo.repository_id);
-        if (!eligible()) continue;
+        await setRepositoryPrivacy(this.store, String(repo.repository_id), meta.private);
+        const eligible = async () => Boolean(independentBoardOrigin(this.store))
+          && (await publishedRepositories(this.store, String(repo.repository_id))).some(row => row.account_id === repo.account_id && row.repository_id === repo.repository_id);
+        if (!await eligible()) continue;
         await mkdir(root, { recursive: true }); staging = await mkdtemp(join(root, 'snapshot-'));
         const initialPrev = job.active_path ? String(job.active_path) : undefined;
         const dirtyScopes = parseBoardScopes(job.dirty_scopes);
-        const settings = readProjectBoardSettings(this.store, String(repo.repository_id), String(repo.full_name));
+        const settings = await readProjectBoardSettings(this.store, String(repo.repository_id), String(repo.full_name));
         // Route 100% of built-in collector traffic through the unified GitHub quota pool & pacer;
         // the real GitHub credential stays in control-plane memory and never enters subprocess env.
         proxy = await openGithubApiProxy({
@@ -639,11 +635,8 @@ export class PublicBoards {
         });
         // Serialize final merge + active_path swap with any concurrent extension publish on this repository.
         await this.withRepoLock(String(repo.repository_id), async () => {
-          const freshJob = this.store.get(
-            'SELECT active_path, redaction_fingerprint FROM public_board_jobs WHERE account_id=? AND repository_id=?',
-            repo.account_id,
-            repo.repository_id,
-          );
+          const [freshJob] = await this.store.pg.sql`SELECT active_path, redaction_fingerprint FROM public_board_jobs
+            WHERE account_id=${String(repo.account_id)} AND repository_id=${String(repo.repository_id)}`;
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
           const redactor = boardRedactorForRepo(this.store, String(repo.repository_id), github.redactor);
           const seedCaches = await this.collectSeedCaches(String(repo.repository_id), prevDirectory, root);
@@ -684,29 +677,21 @@ export class PublicBoards {
           });
           this.options.onFinalized?.({ repositoryId: String(repo.repository_id), fullName: String(repo.full_name), fullRedaction, result: finalized });
           if (String(finalized.snapshotRepoName || '').toLowerCase() !== String(repo.full_name).toLowerCase()) throw new Error('snapshot_scope_changed');
-          if (!eligible()) return;
+          if (!await eligible()) return;
           const completedAt = this.now(), cd = this.cooldownMs();
-          this.store.run(
-            `UPDATE public_board_jobs
-                SET active_path=?,
-                    collected_generation=?,
+          // The generation collected is the one read at the start: a webhook that came meanwhile (queueBoard, which locks
+          // the row) left a later generation and its scopes, which stay due after the cooldown.
+          const generation = Number(job.generation);
+          await this.store.pg.sql`UPDATE public_board_jobs
+                SET active_path=${staging!},
+                    collected_generation=${generation},
                     attempts=0,
                     last_error=NULL,
-                    last_collected_at=?,
-                    redaction_fingerprint=?,
-                    next_attempt=CASE WHEN generation>? THEN ? ELSE 0 END,
-                    dirty_scopes=CASE WHEN generation>? THEN dirty_scopes ELSE '' END
-              WHERE account_id=? AND repository_id=?`,
-            staging!,
-            job.generation,
-            completedAt,
-            fingerprint,
-            job.generation,
-            cd > 0 ? completedAt + cd : 0,
-            job.generation,
-            repo.account_id,
-            repo.repository_id,
-          );
+                    last_collected_at=${completedAt},
+                    redaction_fingerprint=${fingerprint},
+                    next_attempt=CASE WHEN generation>${generation} THEN ${cd > 0 ? completedAt + cd : 0}::bigint ELSE 0 END,
+                    dirty_scopes=CASE WHEN generation>${generation} THEN dirty_scopes ELSE '' END
+              WHERE account_id=${String(repo.account_id)} AND repository_id=${String(repo.repository_id)}`;
           staging = undefined;
           if (prevDirectory) setTimeout(() => { void rm(prevDirectory, { recursive: true, force: true }).catch(() => {}); }, 60_000).unref();
         });
@@ -714,23 +699,26 @@ export class PublicBoards {
         const nowMs = this.now();
         const attempts = Number(job.attempts) + 1;
         const backoffUntil = nowMs + Math.min(15 * 60_000, 1000 * 2 ** Math.min(attempts, 10));
+        // A rate-limited collection waits for the quota window (the proxy's, the bucket's background reserve or its block)
+        // instead of the plain backoff.
+        const bucket = github.bucket;
         const rateLimitUntil = Math.max(
           proxy?.lastRateLimitUntil ?? 0,
-          github.bucket ? (backgroundQuotaBlockedUntil(this.store, github.bucket, nowMs, 'core') ?? 0) : 0,
-          github.bucket ? (backgroundQuotaBlockedUntil(this.store, github.bucket, nowMs, 'graphql') ?? 0) : 0,
-          github.bucket ? (blockedUntil(this.store, github.bucket, nowMs, 'core') ?? 0) : 0,
-          github.bucket ? (blockedUntil(this.store, github.bucket, nowMs, 'graphql') ?? 0) : 0,
+          bucket ? (await backgroundQuotaBlockedUntil(this.store, bucket, nowMs, 'core')) ?? 0 : 0,
+          bucket ? (await backgroundQuotaBlockedUntil(this.store, bucket, nowMs, 'graphql')) ?? 0 : 0,
+          bucket ? (await blockedUntil(this.store, bucket, nowMs, 'core')) ?? 0 : 0,
+          bucket ? (await blockedUntil(this.store, bucket, nowMs, 'graphql')) ?? 0 : 0,
           error instanceof TaskError && error.code === 'github_rate_limited' && error.retryAfterMs !== undefined
             ? nowMs + error.retryAfterMs
             : 0,
         );
         const isRateLimited = rateLimitUntil > nowMs || (error instanceof TaskError && error.code === 'github_rate_limited');
-        this.store.run(`UPDATE public_board_jobs SET attempts=?,next_attempt=?,last_error=? WHERE account_id=? AND repository_id=?`,
-          attempts, Math.max(backoffUntil, rateLimitUntil), isRateLimited ? 'github_rate_limited' : 'collection_failed', repo.account_id, repo.repository_id);
+        await updateBoardJob(this.store, String(repo.account_id), String(repo.repository_id),
+          { attempts, next_attempt: Math.max(backoffUntil, rateLimitUntil), last_error: isRateLimited ? 'github_rate_limited' : 'collection_failed' });
       } finally {
         if (proxy) await proxy.close().catch(() => {});
         if (staging) await rm(staging, { recursive: true, force: true });
-        if (github.token && this.store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type === 'github_app') {
+        if (github.token && (await this.store.pg.sql`SELECT type FROM accounts WHERE id=${String(repo.account_id)}`)[0]?.type === 'github_app') {
           await storeGithubGateway(this.store).revokeToken(this.apiUrl, github.token, { by: 'public_board', bucket: github.bucket }).catch(() => false);
         }
       }

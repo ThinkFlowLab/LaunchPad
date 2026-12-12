@@ -8,6 +8,9 @@ import { resolvePrincipalActor } from '../../dist/identity/authorization.js';
 import { GitHubIdentity } from '../../dist/identity/github.js';
 import { githubIdentityServer, seedInstallation, githubSignIn } from './identity-fixture.mjs';
 import { replyChatCompletion } from './openai-sse.mjs';
+import { seed } from './store.mjs';
+import { copyGet, copyAll } from './identity-copies.mjs';
+import { channelGet } from '../../dist/channels/repo.js';
 
 export const credentials = { app_secret: 'fixture-feishu-app-secret', encrypt_key: 'fixture-feishu-encrypt-key', verification_token: 'fixture-feishu-verification-token' };
 export function transport() {
@@ -124,9 +127,10 @@ export async function until(read, check = v => !!v, timeout = 10000) {
   while (Date.now() < end) { const value = await read(); if (check(value)) return value; await new Promise(r => setTimeout(r, 20)); }
   throw new Error('channel_fixture_timeout');
 }
-export const finished = (h, id) => until(() => h.store.get('SELECT * FROM channel_inbox WHERE id=?', id), r => r && !['queued', 'running', 'submitted', 'merged'].includes(r.state));
-export function bindFixture(h, id, principal, actor = 'ou_alice', tenant = 'actor-tenant', app = 'cli_fixture') {
-  h.store.run(`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
+export const finished = (h, id) => until(() => channelGet(h.store,
+  "SELECT * FROM channel_inbox WHERE id=? AND state NOT IN ('queued','running','submitted','merged')", id));
+export async function bindFixture(h, id, principal, actor = 'ou_alice', tenant = 'actor-tenant', app = 'cli_fixture') {
+  await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
     VALUES(?,?,'feishu','open.feishu.cn',?,?,?,?,'active',?)`, randomId(), principal, id + ':' + app, tenant, actor, actor, Date.now());
 }
 export async function channelFixture(t, options = {}, manager = undefined) {
@@ -134,22 +138,22 @@ export async function channelFixture(t, options = {}, manager = undefined) {
   const f = await managementFixture(t, store => ({ ...(typeof options === 'function' ? options(store) : options), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }, onChannels: s => { service = s; } }), manager);
   f.h.channels = service;
   const id = await connector(f.admin), principal = (await f.admin('/api/auth/me')).value.id;
-  bindFixture(f.h, id, principal);
+  await bindFixture(f.h, id, principal);
   return { ...f, wire, service, id, principal };
 }
 /** A private chat owned by a bound user, as their first message leaves it, without running the assistant (the message is too old to act on). */
 export async function privateChat(f, actor = 'ou_alice', principal = f.principal, chat = 'oc_private') {
   const quiet = envelope('earlier private message', { sender: { sender_id: { open_id: actor } }, message: { chat_id: chat, create_time: String(Date.now() - 3600000) } });
   await post(f.h, f.id, quiet);
-  const row = f.h.store.get("SELECT * FROM channel_chats WHERE chat_type='p2p' AND chat_id=?", chat);
-  f.h.store.run('INSERT OR REPLACE INTO channel_personal_owners VALUES(?,?,?,?)', row.id, principal, actor, 'actor-tenant');
+  const row = (await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_type='p2p' AND chat_id=?", chat));
+  await seed(f.h.store, 'INSERT OR REPLACE INTO channel_personal_owners VALUES(?,?,?,?)', row.id, principal, actor, 'actor-tenant');
   return row;
 }
 /** A group bound over the given projects by the platform administrator (who is in the group). */
 export async function boundGroup(f, projects = ['101'], chat = 'oc_group', client = f.admin) {
   const quiet = inGroup('Group discussion', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.chat_id = chat; await post(f.h, f.id, quiet);
-  const row = f.h.store.get('SELECT * FROM channel_chats WHERE chat_id=?', chat);
-  const revision = f.h.store.get('SELECT revision FROM channel_service_bindings WHERE chat_id=?', row.id)?.revision ?? 0;
+  const row = (await channelGet(f.h.store, 'SELECT * FROM channel_chats WHERE chat_id=?', chat));
+  const revision = (await channelGet(f.h.store, 'SELECT revision FROM channel_service_bindings WHERE chat_id=?', row.id))?.revision ?? 0;
   const result = await client('/api/channels/chats/' + row.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: projects },
     ...(f.groupModelId !== undefined ? { model_id: f.groupModelId } : {}),
@@ -159,14 +163,14 @@ export async function boundGroup(f, projects = ['101'], chat = 'oc_group', clien
   });
   if (result.status !== 200) throw new Error(JSON.stringify(result.value));
   // The scripted test driver (#1256; scripted-roles.mjs).
-  scriptedGroup(f.h.store, row.id);
+  await scriptedGroup(f.h.store, row.id);
   return row;
 }
 /** A project notification destination for a chat, registered for the client's user as a project's schedule panel does when that
  * chat is chosen (#330); there is no separate registration endpoint any more. */
 export async function registerDestination(client, chat, project = '101') {
   const h = client.harness, principal = (await client('/api/auth/me')).value.id;
-  return h.channels.registerDestination(resolvePrincipalActor(h.store, principal, null), chat.id, { project_id: project }).id;
+  return (await h.channels.registerDestination(resolvePrincipalActor(h.store, principal, null), chat.id, { project_id: project })).id;
 }
 export const inGroup = (content, actor = 'ou_alice') => envelope('@_user_1 ' + content, { sender: { sender_id: { open_id: actor } },
   message: { chat_id: 'oc_group', chat_type: 'group', mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' } }] } });
@@ -190,9 +194,9 @@ export function scriptedModel(f, steps) {
 }
 /** A private message's management outcome: the inbox row, its management message state, the error event code and the code
  * of its last refused tool call (`refused`), if any. */
-export function managementOutcome(h, inbox) {
-  const row = h.store.get('SELECT * FROM channel_inbox WHERE id=?', inbox), message = row?.message_id ? h.store.get('SELECT * FROM management_messages WHERE id=?', row.message_id) : null;
-  const last = type => message ? h.store.get('SELECT data FROM management_events WHERE message_id=? AND type=? ORDER BY sequence DESC LIMIT 1', message.id, type) : null;
+export async function managementOutcome(h, inbox) {
+  const row = (await channelGet(h.store, 'SELECT * FROM channel_inbox WHERE id=?', inbox)), message = row?.message_id ? copyGet(h.store, 'SELECT * FROM management_messages WHERE id=?', row.message_id) : null;
+  const last = type => message ? copyGet(h.store, 'SELECT data FROM management_events WHERE message_id=? AND type=? ORDER BY sequence DESC LIMIT 1', message.id, type) : null;
   const error = last('error'), refused = last('tool_error');
   return { state: row?.state, error: row?.error ?? (error ? JSON.parse(error.data).error : null), refused: refused ? JSON.parse(refused.data).error : null,
     message: message?.state ?? null, input: message ? JSON.parse(message.input) : null };
@@ -200,7 +204,7 @@ export function managementOutcome(h, inbox) {
 /** A group's model must serve every project in its scope (#849): authorize the shared fixture model to every fixture project,
  * as a deployment authorizes its shared model to the projects it starts. Call again after adding projects. */
 export async function shareAssistantModel(f) {
-  const result = await f.admin('/api/models/' + f.assistantModel.id + '/projects', 'PUT', { repository_ids: f.h.store.all('SELECT id FROM repositories ORDER BY id').map(r => r.id) });
+  const result = await f.admin('/api/models/' + f.assistantModel.id + '/projects', 'PUT', { repository_ids: copyAll(f.h.store, 'SELECT id FROM repositories ORDER BY id').map(r => r.id) });
   if (result.status !== 200) throw new Error(JSON.stringify(result.value));
 }
 /** Authorize the shared fixture model and configure defaults for the next boundGroup (#849, #1249). */
@@ -216,9 +220,9 @@ export async function githubChannelFixture(t) {
   const f = await channelFixture(t, store => ({ githubIdentity: identity = new GitHubIdentity(store, { clientId: 'fixture-client', clientSecret: 'fixture-secret',
     redirectUri: 'http://127.0.0.1/auth/github/callback', apiUrl: github.base, webUrl: github.base }) }));
   // Permission checks read the installation with App 123's key.
-  const account = f.h.store.get('SELECT * FROM accounts WHERE id=?', f.a.id), secrets = f.h.store.secrets.open(account.credentials, 'account:' + account.id);
-  f.h.store.run("UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?", f.h.store.secrets.seal({ ...secrets, token: undefined, private_key: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) }, 'account:' + account.id), account.id);
-  seedInstallation(f.h, f.a.id, github.state);
+  const account = copyGet(f.h.store, 'SELECT * FROM accounts WHERE id=?', f.a.id), secrets = f.h.store.secrets.open(account.credentials, 'account:' + account.id);
+  await seed(f.h.store, "UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?", f.h.store.secrets.seal({ ...secrets, token: undefined, private_key: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) }, 'account:' + account.id), account.id);
+  await seedInstallation(f.h, f.a.id, github.state);
   const reads = id => github.state.requests.filter(r => r.path === '/user' && r.authorization === 'Bearer fixture-user-' + id).length;
   const enrolled = new Map();
   const syncFixtureRoster = () => {
@@ -241,11 +245,11 @@ export async function githubChannelFixture(t) {
     Object.assign(github.state, { id, login });
     enrolled.set(id, { id, login, owner: !!github.state.owner, permission: github.state.permission });
     syncFixtureRoster();
-    if (f.h.store.get("SELECT synced_at FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'")?.synced_at) {
+    if (copyGet(f.h.store, "SELECT synced_at FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'")?.synced_at) {
       await identity.syncMemberCache({ checkAll: true, bypassBackoff: true });
     }
     const principal = (await githubSignIn(identity)).result.principal_id;
-    bindFixture(f.h, f.id, principal, actor); f.h.store.run('DELETE FROM sessions WHERE user_id=?', principal);
+    await bindFixture(f.h, f.id, principal, actor); await seed(f.h.store, 'DELETE FROM sessions WHERE user_id=?', principal);
     return principal;
   };
   const sent = text => until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes(text)));

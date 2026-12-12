@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { pgText } from '../../../../dist/db/old-sql.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { memoryTool, readProjectNote, saveProjectNote, searchProjectNotes } from '../../../../dist/memory/project.js';
 import { migrateLegacyProjectMemories } from '../../../../dist/memory/migration.js';
 import { taskMemoryAccess } from '../../../../dist/memory/access.js';
@@ -14,65 +15,47 @@ import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { readEvidence } from '../../../../dist/tasks/evidence.js';
 import { sha } from '../../../../dist/agent/common.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { knowledgeActor, authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const commit = 'a'.repeat(40);
 
-function createLegacyTables(s) {
-  s.db.exec(`CREATE TABLE IF NOT EXISTS project_memories(
-    id TEXT PRIMARY KEY,
-    repository_id TEXT NOT NULL,
-    fact_key TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    data TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS project_memory_versions(
-    memory_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    data TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY(memory_id, revision)
-  );`);
-}
+const seedArchive = (store, statement, ...values) => store.pg.sql.unsafe(pgText(statement), values);
 
-function fixture(t) {
+async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'knowledge-unified-'));
-  const s = new Store(':memory:', Buffer.alloc(32));
+  const s = await openStore(':memory:', Buffer.alloc(32));
   const manager = new LocalManager('101', dir);
   t.after(() => { s.close(); rmSync(dir, { recursive: true, force: true }); });
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
   for (const [id, owner] of [['101', '10'], ['102', '10'], ['201', '20']]) {
-    s.run('INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, owner, 'a');
+    await seed(s, 'INSERT INTO repositories VALUES(?,?,?,?)', id, 'fixture/' + id, owner, 'a');
   }
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('t','101','task.request','running','runtime notes',?)", commit);
-  const actor = authorizeKnowledgeTask(s);
-  const task = (role = 'dev') => ({ ...s.get("SELECT * FROM tasks WHERE id='t'"), active_role: role, trace_run_id: 'run-' + role });
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('t','101','task.request','running','runtime notes',?)", commit);
+  const actor = await authorizeKnowledgeTask(s);
+  const task = (role = 'dev') => ({ ...copyGet(s, "SELECT * FROM tasks WHERE id='t'"), active_role: role, trace_run_id: 'run-' + role });
   return { s, manager, actor, task };
 }
 
 test('legacy SQLite project_memories migrate safely and idempotently into physical Markdown files without overwriting', async t => {
-  const { s, manager } = fixture(t);
-  createLegacyTables(s);
-  s.run('UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'legacy-secret-token-42' }, 'account:a'), 'a');
+  const { s, manager } = await fixture(t);
+  await seed(s, 'UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'legacy-secret-token-42' }, 'account:a'), 'a');
 
   // Seed active, collision, repository-authority, inactive, empty, and corrupt rows.
-  s.run("INSERT INTO project_memories VALUES('mem00001','101','net.reset',1,?,'2026-01-01T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00001','101','net.reset',1,?,'2026-01-01T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'ECONNRESET is transient; token legacy-secret-token-42', catalog: { title: 'Network retry', module: 'transport', tags: ['network', 'retry'] } }));
-  s.run("INSERT INTO project_memories VALUES('mem00002','101','collide.note',1,?,'2026-01-02T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00002','101','collide.note',1,?,'2026-01-02T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'Migrated without clobbering existing file', catalog: { title: 'Collide' } }));
-  s.run("INSERT INTO project_memories VALUES('mem00003','101','repo.doc',2,?,'2026-01-03T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00003','101','repo.doc',2,?,'2026-01-03T00:00:00Z')",
     JSON.stringify({ kind: 'implementation', authority: 'repository', status: 'active', body: null, document: { path: 'docs/guide.md' } }));
-  s.run("INSERT INTO project_memories VALUES('mem00004','101','old.revoked',1,?,'2026-01-04T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00004','101','old.revoked',1,?,'2026-01-04T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'revoked', body: 'should be skipped' }));
-  s.run("INSERT INTO project_memories VALUES('mem00005','101','empty.note',1,?,'2026-01-05T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00005','101','empty.note',1,?,'2026-01-05T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: '   ' }));
-  s.run("INSERT INTO project_memories VALUES('mem00006','101','corrupt.row',1,'{not-json','2026-01-06T00:00:00Z')");
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mem00006','101','corrupt.row',1,'{not-json','2026-01-06T00:00:00Z')");
 
   // Pre-create an unrelated physical file at the exact collision path for mem00002.
   await manager.call('POST', '/v1/projects/101/file-tree', {
@@ -87,7 +70,7 @@ test('legacy SQLite project_memories migrate safely and idempotently into physic
   const transient = await migrateLegacyProjectMemories(s, failingManager, '101');
   assert.equal(transient.failed, 2);
   assert.equal(transient.skipped, 4);
-  assert.equal(s.get("SELECT count(*) n FROM project_memory_migrations WHERE status='migrated'").n, 0);
+  assert.equal(copyGet(s, "SELECT count(*) n FROM project_memory_migrations WHERE status='migrated'").n, 0);
 
   // Real migration succeeds for both active entries.
   const first = await migrateLegacyProjectMemories(s, manager, '101');
@@ -113,7 +96,7 @@ test('legacy SQLite project_memories migrate safely and idempotently into physic
 
   // Simulate crash after writing mem00001 file but before recording project_memory_migrations row:
   // replay detects the marker comment and does not create a duplicate -2 file.
-  s.run("DELETE FROM project_memory_migrations WHERE memory_id='mem00001'");
+  await seed(s, "DELETE FROM project_memory_migrations WHERE memory_id='mem00001'");
   const replayed = await migrateLegacyProjectMemories(s, manager, '101');
   assert.equal(replayed.migrated, 1);
   assert.equal(replayed.items[0].note_path, 'migrated-memories/Network retry--mem00001.md');
@@ -126,13 +109,12 @@ test('legacy SQLite project_memories migrate safely and idempotently into physic
 });
 
 test('legacy migration byte-bounds long multibyte titles and records permanent 4xx errors without retrying forever', async t => {
-  const { s, manager } = fixture(t);
-  createLegacyTables(s);
+  const { s, manager } = await fixture(t);
   const cjkTitle = '中文知识标题'.repeat(20); // 120 UTF-16 chars, 360 UTF-8 bytes (> 255 byte path component limit)
   const emojiTitle = '🚀笔记'.repeat(60); // 4-byte UTF-8 surrogate pairs
-  s.run("INSERT INTO project_memories VALUES('mb000001','101','cjk.long',1,?,'2026-01-01T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mb000001','101','cjk.long',1,?,'2026-01-01T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'CJK body preserved', catalog: { title: cjkTitle } }));
-  s.run("INSERT INTO project_memories VALUES('mb000002','101','emoji.long',1,?,'2026-01-02T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('mb000002','101','emoji.long',1,?,'2026-01-02T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'Emoji body preserved', catalog: { title: emojiTitle } }));
 
   const migrated = await migrateLegacyProjectMemories(s, manager, '101');
@@ -148,20 +130,20 @@ test('legacy migration byte-bounds long multibyte titles and records permanent 4
   assert.ok(cjkNote.content.includes('CJK body preserved'));
 
   // Project-wide 4xx errors (401 unauthorized, 403 resource_ownership_mismatch, 404 not_found) must stay retryable and never write skipped_invalid.
-  s.run("INSERT INTO project_memories VALUES('retry403','101','proj.infra',1,?,'2026-01-03T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('retry403','101','proj.infra',1,?,'2026-01-03T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'Should migrate once manager recovers' }));
   for (const [status, code] of [[401, 'unauthorized'], [403, 'resource_ownership_mismatch'], [404, 'not_found']]) {
     const infraFail = { call: async () => { throw Object.assign(new Error(code), { status, code }); } };
     const failedPass = await migrateLegacyProjectMemories(s, infraFail, '101');
     assert.deepEqual([failedPass.migrated, failedPass.skipped, failedPass.failed], [0, 0, 1], `${status} ${code} must be retryable`);
-    assert.equal(s.get("SELECT status FROM project_memory_migrations WHERE memory_id='retry403'"), undefined);
+    assert.equal(copyGet(s, "SELECT status FROM project_memory_migrations WHERE memory_id='retry403'"), undefined);
   }
   const recovered = await migrateLegacyProjectMemories(s, manager, '101');
   assert.deepEqual([recovered.migrated, recovered.skipped, recovered.failed], [1, 0, 0]);
-  assert.equal(s.get("SELECT status FROM project_memory_migrations WHERE memory_id='retry403'").status, 'migrated');
+  assert.equal(copyGet(s, "SELECT status FROM project_memory_migrations WHERE memory_id='retry403'").status, 'migrated');
 
   // Permanent per-row validation error (400 invalid_note_path) records skipped_invalid in the ledger so retries stop immediately.
-  s.run("INSERT INTO project_memories VALUES('bad40001','101','perm.bad',1,?,'2026-01-04T00:00:00Z')",
+  await seedArchive(s, "INSERT INTO project_memories VALUES('bad40001','101','perm.bad',1,?,'2026-01-04T00:00:00Z')",
     JSON.stringify({ kind: 'experience', status: 'active', body: 'Will hit permanent 400' }));
   const badManager = {
     call: async (method, path) => {
@@ -173,42 +155,41 @@ test('legacy migration byte-bounds long multibyte titles and records permanent 4
   };
   const permanent = await migrateLegacyProjectMemories(s, badManager, '101');
   assert.deepEqual([permanent.migrated, permanent.skipped, permanent.failed], [0, 1, 0]);
-  assert.equal(s.get("SELECT status FROM project_memory_migrations WHERE memory_id='bad40001'").status, 'skipped_invalid');
+  assert.equal(copyGet(s, "SELECT status FROM project_memory_migrations WHERE memory_id='bad40001'").status, 'skipped_invalid');
   const next = await migrateLegacyProjectMemories(s, badManager, '101');
   assert.deepEqual([next.migrated, next.skipped, next.failed], [0, 0, 0]);
 });
 
-test('fresh databases do not create legacy project_memories tables and historical traceSource replay enforces project authorization', async t => {
-  const { s, actor, task } = fixture(t);
-  assert.equal(s.hasTable('project_memories'), false);
-  assert.equal(s.hasTable('project_memory_versions'), false);
-  assert.throws(() => traceSource(s, 't', 'project_memories:missing:1', { actor }), /trace_source_not_found/);
+test('fresh databases start with an empty archive and historical traceSource replay enforces project authorization', async t => {
+  const { s, actor, task } = await fixture(t);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memories`)[0].n, 0);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memory_versions`)[0].n, 0);
+  await assert.rejects(() => traceSource(s, 't', 'project_memories:missing:1', { actor }), /trace_source_not_found/);
 
-  // Legacy tables present on upgraded installations remain read-only replayable with authorization checks.
-  createLegacyTables(s);
-  s.run("INSERT INTO project_memories VALUES('hist-r','101','k',1,?,'now')", JSON.stringify({ body: 'HISTORICAL_BODY', status: 'active' }));
-  s.run("INSERT INTO project_memory_versions VALUES('hist-r',1,?,'user:owner','hist','now')", JSON.stringify({ body: 'HISTORICAL_BODY', status: 'active' }));
-  s.run("INSERT INTO project_memories VALUES('hist-foreign','201','k',1,?,'now')", JSON.stringify({ body: 'FOREIGN_SECRET', status: 'active' }));
-  s.run("INSERT INTO project_memory_versions VALUES('hist-foreign',1,?,'user:other','hist','now')", JSON.stringify({ body: 'FOREIGN_SECRET', status: 'active' }));
+  // Imported records remain replayable with project authorization checks.
+  await seedArchive(s, "INSERT INTO project_memories VALUES('hist-r','101','k',1,?,'now')", JSON.stringify({ body: 'HISTORICAL_BODY', status: 'active' }));
+  await seedArchive(s, "INSERT INTO project_memory_versions VALUES('hist-r',1,?,'user:owner','hist','now')", JSON.stringify({ body: 'HISTORICAL_BODY', status: 'active' }));
+  await seedArchive(s, "INSERT INTO project_memories VALUES('hist-foreign','201','k',1,?,'now')", JSON.stringify({ body: 'FOREIGN_SECRET', status: 'active' }));
+  await seedArchive(s, "INSERT INTO project_memory_versions VALUES('hist-foreign',1,?,'user:other','hist','now')", JSON.stringify({ body: 'FOREIGN_SECRET', status: 'active' }));
 
-  const replayed = traceSource(s, 't', 'project_memories:hist-r:1', taskMemoryAccess(s, task('reviewer')));
+  const replayed = await traceSource(s, 't', 'project_memories:hist-r:1', await taskMemoryAccess(s, task('reviewer')));
   assert.equal(replayed.data.body, 'HISTORICAL_BODY');
-  assert.throws(() => traceSource(s, 't', 'project_memories:hist-foreign:1', { actor }), /trace_source_not_found/);
+  await assert.rejects(() => traceSource(s, 't', 'project_memories:hist-foreign:1', { actor }), /trace_source_not_found/);
 
   // Revoking actor authorization blocks replay immediately.
-  invalidate(s, actor.principal_id, 'fixture revoked');
-  assert.throws(() => traceSource(s, 't', 'project_memories:hist-r:1', { actor }), /authorization_changed/);
-  s.run("UPDATE scoped_grants SET revoked_at=? WHERE principal_id='owner'", Date.now());
+  await invalidate(s, actor.principal_id, 'fixture revoked');
+  await assert.rejects(() => traceSource(s, 't', 'project_memories:hist-r:1', { actor }), /authorization_changed/);
+  await seed(s, "UPDATE scoped_grants SET revoked_at=? WHERE principal_id='owner'", Date.now());
   const refreshed = resolvePrincipalActor(s, 'owner', actor.tenant_id);
-  assert.throws(() => traceSource(s, 't', 'project_memories:hist-r:1', { actor: refreshed }), /capability_forbidden/);
+  await assert.rejects(() => traceSource(s, 't', 'project_memories:hist-r:1', { actor: refreshed }), /capability_forbidden/);
 
   // Project deletion cleans up migration & legacy memory tables.
-  s.run("INSERT INTO project_memory_migrations VALUES('hist-r','101','migrated-memories/k--hist-r.md','migrated','now')");
-  deleteProjectRecords(s, '101');
-  assert.equal(s.get("SELECT count(*) n FROM project_memory_migrations WHERE repository_id='101'").n, 0);
-  assert.equal(s.get("SELECT count(*) n FROM project_memories WHERE repository_id='101'").n, 0);
-  assert.equal(s.get("SELECT count(*) n FROM project_memory_versions WHERE memory_id='hist-r'").n, 0);
-  assert.equal(s.get("SELECT count(*) n FROM project_memories WHERE repository_id='201'").n, 1);
+  await seed(s, "INSERT INTO project_memory_migrations VALUES('hist-r','101','migrated-memories/k--hist-r.md','migrated','now')");
+  await removeProjectRecords(s, '101');
+  assert.equal(copyGet(s, "SELECT count(*) n FROM project_memory_migrations WHERE repository_id='101'").n, 0);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memories WHERE repository_id='101'`)[0].n, 0);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memory_versions WHERE memory_id='hist-r'`)[0].n, 0);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memories WHERE repository_id='201'`)[0].n, 1);
 });
 
 test('same-project working roles share physical notes while retired /memories and /knowledge endpoints return 410', async t => {
@@ -280,7 +261,7 @@ test('same-project working roles share physical notes while retired /memories an
   });
   assert.equal(exactV1.value.file.revision, 1);
   assert.ok(exactV1.value.file.content.includes('exponential backoff'));
-  assert.ok(h.store.get("SELECT resource_id FROM audit WHERE action='memory.read'").resource_id.includes(`notes:${file.id}:1`));
+  assert.ok((await auditGet(h.store, "SELECT resource_id FROM audit WHERE action='memory.read'")).resource_id.includes(`notes:${file.id}:1`));
 
   const versions = await admin('/api/management/query', 'POST', {
     operation: 'knowledge_versions',
@@ -309,9 +290,9 @@ test('same-project working roles share physical notes while retired /memories an
   assert.ok(restored.value.result.file.content.includes('exponential backoff'));
 
   // Same-project working roles share the same physical file transparently through memoryTool.
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('task-101','101','task.request','running','share notes',?)", commit);
-  authorizeKnowledgeTask(h.store, 'task-101');
-  const task = role => ({ ...h.store.get("SELECT * FROM tasks WHERE id='task-101'"), active_role: role, trace_run_id: 'run-' + role });
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('task-101','101','task.request','running','share notes',?)", commit);
+  await authorizeKnowledgeTask(h.store, 'task-101');
+  const task = role => ({ ...copyGet(h.store, "SELECT * FROM tasks WHERE id='task-101'"), active_role: role, trace_run_id: 'run-' + role });
   const devWrote = await memoryTool(h.store, task('dev'), 'remember_project_memory', { key: 'shared-finding', body: 'DEV_SHARED_OBSERVATION' }, { manager: f.manager });
   assert.ok(devWrote.id);
   for (const role of ['reviewer', 'test', 'qa', 'manager']) {
@@ -322,24 +303,24 @@ test('same-project working roles share physical notes while retired /memories an
   }
 });
 
-test('TaskRecords raw JSON evidence stays byte-exact and complete', t => {
-  const { s, task } = fixture(t);
+test('TaskRecords raw JSON evidence stays byte-exact and complete', async t => {
+  const { s, task } = await fixture(t);
   const records = new TaskRecords(s);
-  const access = taskMemoryAccess(s, task('qa'));
+  const access = await taskMemoryAccess(s, task('qa'));
   const contents = ['{\n  "name": "package-fixture",\n  "scripts": { "test": "node --test" }\n}\n', '  [\n    { "path": "src/a.ts" },\n    42\n  ]\n'];
   for (const [i, content] of contents.entries()) {
     for (const type of ['execution_evidence', 'acceptance_evidence']) {
       const data = { name: 'read_file', result: { path: i ? 'files.json' : 'package.json', content } };
-      records.history('t', type, data);
-      const row = s.get('SELECT id,data FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 1', 't');
+      await records.history('t', type, data);
+      const row = copyGet(s, 'SELECT id,data FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 1', 't');
       const source = 'task_history:' + row.id;
       const candidate = { id: 'candidate', revision: 1, artifacts: [], evidence: [{ source, version: 'tree', result: { digest: sha(row.data) } }] };
-      const read = readEvidence(s, 't', candidate, { source }, access);
+      const read = await readEvidence(s, 't', candidate, { source }, access);
       assert.equal(read.chunk, row.data);
       assert.equal(JSON.parse(read.chunk).result.content, content);
       assert.equal(read.digest, sha(row.data));
-      assert.equal(readEvidence(s, 't', candidate, { source, offset: 4, length: 17 }, access).chunk, row.data.slice(4, 21));
-      const trace = traceSource(s, 't', source, access);
+      assert.equal((await readEvidence(s, 't', candidate, { source, offset: 4, length: 17 }, access)).chunk, row.data.slice(4, 21));
+      const trace = await traceSource(s, 't', source, access);
       assert.equal(trace.complete, true);
       assert.equal(trace.missing_reason, undefined);
     }
@@ -347,8 +328,8 @@ test('TaskRecords raw JSON evidence stays byte-exact and complete', t => {
 });
 
 test('ordinary credential discussions and formatted JSON are preserved while registered credentials are redacted on save', async t => {
-  const { s, manager } = fixture(t);
-  s.run('UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'secret-registered-cred-99' }, 'account:a'), 'a');
+  const { s, manager } = await fixture(t);
+  await seed(s, 'UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'secret-registered-cred-99' }, 'account:a'), 'a');
   const ordinary = [
     'How do I pass a bearer token to the API?',
     'const token = readToken();',

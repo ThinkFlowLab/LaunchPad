@@ -10,34 +10,35 @@ import { createManagerServer } from '../../../manager/server.mjs';
 import { ManagerError, tarFiles } from '../../../manager/docker.mjs';
 import { generateLayerDockerfile, shellEnvScript } from '../../../manager/precompiled-images.mjs';
 import { FakeDocker } from '../../fixtures/fake-docker.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 import { ManagerClient } from '../../../dist/projects/service.js';
 
 const hex = n => randomBytes(n).toString('hex');
 const opId = () => hex(24);
 const mib = 1024 * 1024;
 
-function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'precompiled-'));
+async function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'precompiled-')), db = await managerDatabase(t);
   const homes = join(dir, 'homes');
   mkdirSync(homes, { recursive: true });
   const docker = new FakeDocker();
   docker.homesMount = homes;
   docker.info = { NCPU: 8, MemTotal: 65536 * mib };
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
+  const projects = new Projects({ db, data: dir, docker, deployment: 'fixture', image: 'approved' });
   const assistants = new AssistantComputers({
-    docker, db: projects.db, deployment: 'fixture', image: 'approved', homes,
+    docker, db, deployment: 'fixture', image: 'approved', homes,
     globalEnvironment: () => projects.assistantGlobalEnvironment(),
   });
-  t.after(async () => {
+  db.beforeClose(async () => {
     await assistants.shutdown();
     await projects.shutdown();
     rmSync(dir, { recursive: true, force: true });
   });
-  return { dir, homes, docker, projects, assistants };
+  return { dir, homes, docker, db, projects, assistants };
 }
 
 test('security hardening: non-root setup_script, tar injection immunity, resource caps, no timeout, isolated build net, extended reservedEnv', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   const configure = request => f.projects.operate('101', 'configure', { operation_id: opId(), generation: 1, request });
 
@@ -92,7 +93,7 @@ test('security hardening: non-root setup_script, tar injection immunity, resourc
 });
 
 test('two-level additive stacking: project overlays on top of global precompiled image without rebuilding global layer, and reset reuses cache', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
 
   // 1. Configure global defaults -> builds Level 1 global image.
@@ -101,7 +102,7 @@ test('two-level additive stacking: project overlays on top of global precompiled
   assert.equal(f.docker.buildCalls.length, 1);
   assert.match(f.docker.buildCalls[0].dockerfile, /^FROM sha256:fixture\n/);
   assert.match(f.docker.buildCalls[0].dockerfile, /-- jq ripgrep/);
-  const globalImage = f.projects.currentGlobalImage();
+  const globalImage = (await f.projects.currentGlobalImage());
   assert.ok(globalImage?.id && globalImage.tag.startsWith('department-bot-computer-precompiled:'));
 
   // 2. Project stacks extra package + setup_script + env -> Level 2 builds FROM global image with delta packages only.
@@ -119,7 +120,7 @@ test('two-level additive stacking: project overlays on top of global precompiled
   assert.match(f.docker.buildCalls[1].options.files['env.sh'], /export SHARED='1'/);
   assert.match(f.docker.buildCalls[1].options.files['env.sh'], /export ONLY_PROJ='2'/);
 
-  const described = f.projects.describe('101').computer;
+  const described = (await f.projects.describe('101')).computer;
   assert.deepEqual(described.packages, ['ffmpeg', 'jq', 'ripgrep']);
   assert.deepEqual(described.own.packages, ['ffmpeg', 'jq']);
   assert.deepEqual(described.global_defaults.packages, ['jq', 'ripgrep']);
@@ -136,7 +137,7 @@ test('two-level additive stacking: project overlays on top of global precompiled
 });
 
 test('serial build queue (concurrency = 1), live streaming progress, single-flight dedup, and manual cancel leave running containers untouched', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   await f.projects.register('202');
   await f.projects.register('303');
@@ -172,46 +173,46 @@ test('serial build queue (concurrency = 1), live streaming progress, single-flig
 
   assert.equal(maxActive, 1, 'concurrency is strictly capped at 1');
   assert.equal(r101.computer.build.can_cancel, true);
-  assert.equal(f.projects.describe('101').computer.build.state, 'building');
-  assert.equal(f.projects.describe('101').computer.build.can_cancel, true);
-  assert.equal(f.projects.describe('202').computer.build.state, 'queued');
-  assert.equal(f.projects.describe('202').computer.build.queue_position, 1);
-  assert.equal(f.projects.describe('303').computer.build.state, 'queued');
-  assert.equal(f.projects.describe('303').computer.build.queue_position, 1);
+  assert.equal((await f.projects.describe('101')).computer.build.state, 'building');
+  assert.equal((await f.projects.describe('101')).computer.build.can_cancel, true);
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'queued');
+  assert.equal((await f.projects.describe('202')).computer.build.queue_position, 1);
+  assert.equal((await f.projects.describe('303')).computer.build.state, 'queued');
+  assert.equal((await f.projects.describe('303')).computer.build.queue_position, 1);
 
   // Live streaming output appears immediately in describe().
   const tag101 = f.docker.buildCalls[0].tag;
   gates.get(tag101).emit('downloading 45%...\n');
-  assert.match(f.projects.describe('101').computer.build.output, /downloading 45%/);
+  assert.match((await f.projects.describe('101')).computer.build.output, /downloading 45%/);
 
   // Cancel 303 while queued (shared with 202): 303 cancels, 202 stays queued!
-  const cancel303 = f.projects.cancelBuild('303');
+  const cancel303 = (await f.projects.cancelBuild('303'));
   assert.equal(cancel303.cancelled, true);
   await f.projects.waitForBuild('303');
-  assert.equal(f.projects.describe('303').computer.build.state, 'cancelled');
-  assert.equal(f.projects.describe('202').computer.build.state, 'queued');
+  assert.equal((await f.projects.describe('303')).computer.build.state, 'cancelled');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'queued');
 
   // Cancel active build 101: aborts Docker build, leaves 101 running on original image, and starts queued 202!
-  const cancel101 = f.projects.cancelBuild('101');
+  const cancel101 = (await f.projects.cancelBuild('101'));
   assert.equal(cancel101.cancelled, true);
   await f.projects.waitForBuild('101');
   await new Promise(r => setImmediate(r));
-  assert.equal(f.projects.describe('101').computer.build.state, 'cancelled');
+  assert.equal((await f.projects.describe('101')).computer.build.state, 'cancelled');
   assert.equal(f.docker.containers.get(f.projects.names('101', 1).container).Image, origImage101, 'running container untouched on cancel');
-  assert.equal(f.projects.own('101').setup_script, undefined, 'failed/cancelled spec not committed');
+  assert.equal((await f.projects.own('101')).setup_script, undefined, 'failed/cancelled spec not committed');
 
   // Now 202 is building!
   assert.equal(maxActive, 1);
-  assert.equal(f.projects.describe('202').computer.build.state, 'building');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'building');
   const tag202 = f.docker.buildCalls[1].tag;
   gates.get(tag202).succeed();
   await f.projects.waitForBuild('202');
-  assert.equal(f.projects.describe('202').computer.build.state, 'ready');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'ready');
   assert.equal(f.docker.containers.get(f.projects.names('202', 1).container).Image, 'sha256:' + tag202.split(':')[1]);
 });
 
 test('assistant computers inherit global precompiled image, env, and unified defaults, and GC protects active images & parents', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   const owner = hex(16);
   mkdirSync(join(f.homes, owner, 'home-1'), { recursive: true });
@@ -219,7 +220,7 @@ test('assistant computers inherit global precompiled image, env, and unified def
   // Update global defaults: resources + packages + setup_script + env.
   await f.projects.setDefaults({ cpus: 3, memory_mb: 6144, packages: ['ripgrep'], setup_script: 'echo global-v1', env: { TOOL_MODE: 'strict' } });
   await f.projects.waitForGlobalBuild();
-  const globalV1 = f.projects.currentGlobalImage();
+  const globalV1 = (await f.projects.currentGlobalImage());
   assert.ok(globalV1?.id);
 
   // Assistant computer automatically acquires the global precompiled image, env, and unified resource defaults.
@@ -234,18 +235,18 @@ test('assistant computers inherit global precompiled image, env, and unified def
   // Build project 101 overlay on top of globalV1 so globalV1 is a parent layer of 101's image.
   await f.projects.operate('101', 'configure', { operation_id: opId(), generation: 1, request: { setup_script: 'echo proj-v1' } });
   await f.projects.waitForBuild('101');
-  const projV1Tag = f.projects.describe('101').computer.build.tag;
+  const projV1Tag = (await f.projects.describe('101')).computer.build.tag;
 
   // Build a second global image (globalV2), leaving globalV1 still referenced by assistant & as parent of project 101.
   await f.projects.setDefaults({ setup_script: 'echo global-v2' });
   await f.projects.waitForGlobalBuild();
-  const globalV2 = f.projects.currentGlobalImage();
+  const globalV2 = (await f.projects.currentGlobalImage());
   assert.notEqual(globalV2.id, globalV1.id);
 
   // Build an unreferenced third project image by configuring 101 to a new script, then pruning.
   await f.projects.operate('101', 'configure', { operation_id: opId(), generation: 1, request: { setup_script: 'echo proj-v2' } });
   await f.projects.waitForBuild('101');
-  const projV2Tag = f.projects.describe('101').computer.build.tag;
+  const projV2Tag = (await f.projects.describe('101')).computer.build.tag;
 
   // Release assistant turn & start next turn -> automatically switches to globalV2!
   await f.assistants.release(owner, { turn: 't1' });
@@ -269,7 +270,7 @@ test('assistant computers inherit global precompiled image, env, and unified def
 });
 
 test('manager HTTP server exposes precompiled image list, prune, and build cancel endpoints', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   const token = randomBytes(32);
   const { server, recovered } = createManagerServer({ projects: f.projects, token, assistants: f.assistants });
@@ -318,7 +319,7 @@ test('project-computer.Dockerfile keeps runtime install prefixes unset in ENV wh
 });
 
 test('single-flight build sharing isolates egress policy and resource ceilings, reusing cache only if earlier build succeeds', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   await f.projects.register('202');
   await f.projects.register('303');
@@ -347,16 +348,16 @@ test('single-flight build sharing isolates egress policy and resource ceilings, 
   await f.projects.operate('303', 'configure', { operation_id: opId(), generation: 1, request: { setup_script: 'echo heavy-sdk' } });
   await new Promise(r => setImmediate(r));
 
-  assert.equal(f.projects.describe('101').computer.build.state, 'building');
-  assert.equal(f.projects.describe('202').computer.build.state, 'queued');
-  assert.equal(f.projects.describe('303').computer.build.state, 'queued');
+  assert.equal((await f.projects.describe('101')).computer.build.state, 'building');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'queued');
+  assert.equal((await f.projects.describe('303')).computer.build.state, 'queued');
 
   // If 101 fails under its low ceiling (OOM), 202 still runs its own build with its 4 CPU/4096MB ceiling!
   gates[0].fail();
   await f.projects.waitForBuild('101');
   await new Promise(r => setImmediate(r));
-  assert.equal(f.projects.describe('101').computer.build.state, 'failed');
-  assert.equal(f.projects.describe('202').computer.build.state, 'building');
+  assert.equal((await f.projects.describe('101')).computer.build.state, 'failed');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'building');
   assert.equal(gates[1].options.cpuquota, 400000);
   assert.equal(gates[1].options.memory, 4096 * mib);
   assert.equal(gates[1].options.networkmode, 'dbot-fixture-build-egress');
@@ -365,25 +366,25 @@ test('single-flight build sharing isolates egress policy and resource ceilings, 
   await f.projects.waitForBuild('202');
   await new Promise(r => setImmediate(r));
   // F5: 303 has egress=false so it MUST NOT reuse 202's egress=true image; it gets a distinct image key/tag and runs with networkmode=none.
-  assert.equal(f.projects.describe('303').computer.build.state, 'building');
+  assert.equal((await f.projects.describe('303')).computer.build.state, 'building');
   assert.equal(gates.length, 3);
   assert.equal(gates[2].options.networkmode, 'none');
   assert.notEqual(gates[2].tag, gates[1].tag, 'egress=false must produce a distinct image tag from egress=true');
   gates[2].succeed();
   await f.projects.waitForBuild('303');
-  assert.equal(f.projects.describe('202').computer.build.state, 'ready');
-  assert.equal(f.projects.describe('303').computer.build.state, 'ready');
+  assert.equal((await f.projects.describe('202')).computer.build.state, 'ready');
+  assert.equal((await f.projects.describe('303')).computer.build.state, 'ready');
 
   // Sequential check: a new project with egress=false reuses 303's no-egress image, NOT 202's egress image.
   f.docker.onBuild = null;
   await f.projects.register('404');
   await f.projects.operate('404', 'configure', { operation_id: opId(), generation: 1, request: { egress: false, setup_script: 'echo heavy-sdk' } });
-  assert.equal(f.projects.describe('404').computer.build.tag, gates[2].tag);
+  assert.equal((await f.projects.describe('404')).computer.build.tag, gates[2].tag);
   assert.equal(f.docker.buildCalls.length, 3, 'reused cached egress=false image with zero extra builds');
 });
 
 test('recovery reconciles interrupted builds, base image upgrades invalidate stale global precompiled image, and corrupt rows / queued parents stay safe', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   const owner = hex(16);
   mkdirSync(join(f.homes, owner, 'home-1'), { recursive: true });
@@ -391,7 +392,7 @@ test('recovery reconciles interrupted builds, base image upgrades invalidate sta
   // Build a global precompiled image on approved base image.
   await f.projects.setDefaults({ packages: ['jq'], setup_script: 'echo global-base' });
   await f.projects.waitForGlobalBuild();
-  const globalImg = f.projects.currentGlobalImage();
+  const globalImg = (await f.projects.currentGlobalImage());
   assert.ok(globalImg?.id);
 
   // Start a project build and hold it mid-flight, then inspect prune protection for its parent (globalImg) while queued.
@@ -412,34 +413,30 @@ test('recovery reconciles interrupted builds, base image upgrades invalidate sta
   await new Promise(r => setImmediate(r));
 
   // Even if global_precompiled_image were cleared, 202's queued build still protects its parentImageId (globalImg) from prune.
-  f.projects.db.prepare("DELETE FROM settings WHERE key='global_precompiled_image'").run();
-  // Corrupt one spec_json row in precompiled_images: listPrecompiledImages must not throw.
-  f.projects.db.prepare(
-    "INSERT INTO precompiled_images(image_key, tag, kind, parent_image_id, base_image_id, spec_json, state, last_used_at, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-  ).run('corruptkey123456', 'department-bot-computer-precompiled:corruptkey123456', 'project', null, 'sha256:fixture', '{not-json', 'failed', new Date().toISOString(), new Date().toISOString());
+  await f.db.sql`DELETE FROM settings WHERE key = 'global_precompiled_image'`;
 
   const listed = await f.projects.listPrecompiledImages();
   assert.equal(listed.images.find(i => i.tag === globalImg.tag).protected, true, 'parent of queued build must stay protected');
-  assert.deepEqual(listed.images.find(i => i.image_key === 'corruptkey123456').spec, {});
 
   // Cancel both builds and restore global image record.
-  f.projects.cancelBuild('101');
-  f.projects.cancelBuild('202');
+  await f.projects.cancelBuild('101');
+  await f.projects.cancelBuild('202');
   await f.projects.waitForBuild('101');
   await f.projects.waitForBuild('202');
   f.docker.onBuild = null;
 
-  // Simulate an unclean manager crash while builds were queued/building in SQLite.
-  f.projects.db.prepare("UPDATE precompiled_images SET state='building' WHERE image_key=?").run(globalImg.image_key);
-  f.projects.db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('global_build', ?)").run(JSON.stringify({ state: 'building', can_cancel: true }));
-  f.projects.db.prepare("UPDATE projects SET build=? WHERE repository_id='101'").run(JSON.stringify({ state: 'queued', can_cancel: true }));
-  f.projects.db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES('global_precompiled_image', ?)").run(JSON.stringify(globalImg));
+  // Simulate an unclean manager crash while builds were queued/building in the database.
+  const setting = (key, value) => f.db.sql`INSERT INTO settings (key, value) VALUES (${key}, ${JSON.stringify(value)}::text::jsonb) ON CONFLICT (key) DO UPDATE SET value = excluded.value`;
+  await f.db.sql`UPDATE precompiled_images SET state = 'building' WHERE image_key = ${globalImg.image_key}`;
+  await setting('global_build', { state: 'building', can_cancel: true });
+  await f.db.sql`UPDATE projects SET build = ${JSON.stringify({ state: 'queued', can_cancel: true })}::text::jsonb WHERE repository_id = '101'`;
+  await setting('global_precompiled_image', globalImg);
 
   // Recover with same base image first: interrupted builds are marked failed with build_interrupted and can_cancel=false.
   await f.projects.recover();
-  assert.equal(f.projects.describe('101').computer.build.state, 'failed');
-  assert.equal(f.projects.describe('101').computer.build.error, 'build_interrupted');
-  assert.equal(f.projects.describe('101').computer.build.can_cancel, false);
+  assert.equal((await f.projects.describe('101')).computer.build.state, 'failed');
+  assert.equal((await f.projects.describe('101')).computer.build.error, 'build_interrupted');
+  assert.equal((await f.projects.describe('101')).computer.build.can_cancel, false);
   const globalAfterRecover = await f.projects.defaultsView();
   assert.equal(globalAfterRecover.build.state, 'failed');
   assert.equal(globalAfterRecover.build.error, 'build_interrupted');
@@ -456,7 +453,7 @@ test('recovery reconciles interrupted builds, base image upgrades invalidate sta
   await f.projects.reconcileGlobalImage();
 
   // Base image changed -> stale global_precompiled_image was invalidated immediately so assistant uses approved base while rebuilding!
-  assert.equal(f.projects.currentGlobalImage(), null);
+  assert.equal((await f.projects.currentGlobalImage()), null);
   const asstTurn = await f.assistants.acquire(owner, { turn: 't-upgraded', fence: 'f'.repeat(64), home_generation: 1, home_mode: 'rw' });
   assert.equal(asstTurn.computer.image, 'approved');
   await f.assistants.release(owner, { turn: 't-upgraded' });
@@ -464,7 +461,7 @@ test('recovery reconciles interrupted builds, base image upgrades invalidate sta
   // Finish the automatic global rebuild on top of upgraded-base-v2.
   releaseUpgradeBuild();
   await f.projects.waitForGlobalBuild();
-  const rebuilt = f.projects.currentGlobalImage();
+  const rebuilt = (await f.projects.currentGlobalImage());
   assert.ok(rebuilt?.id);
   assert.equal(rebuilt.base_image_id, 'sha256:upgraded-base-v2');
 
@@ -477,7 +474,7 @@ test('recovery reconciles interrupted builds, base image upgrades invalidate sta
 });
 
 test('F3 & F4: failed/cancelled global build does not retry in a 5s check loop, and stale image check validates stored image ID not just tag', async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   const owner = hex(16);
   mkdirSync(join(f.homes, owner, 'home-1'), { recursive: true });
 
@@ -526,7 +523,7 @@ test('F3 & F4: failed/cancelled global build does not retry in a 5s check loop, 
   f.docker.onBuild = null;
   await f.projects.setDefaults({ packages: ['jq'], setup_script: 'echo ok' });
   await f.projects.waitForGlobalBuild();
-  const saved = f.projects.currentGlobalImage();
+  const saved = (await f.projects.currentGlobalImage());
   assert.ok(saved?.id && saved?.tag);
 
   // Simulate tag moved to a new ID (sha256:rebuilt-moved-id) with matching base_image_id, while old saved.id was pruned!
@@ -541,7 +538,7 @@ test('F3 & F4: failed/cancelled global build does not retry in a 5s check loop, 
   const movedTurn = await f.assistants.acquire(owner, { turn: 't-moved', fence: 'f'.repeat(64), home_generation: 1, home_mode: 'rw' });
   assert.equal(movedTurn.computer.image, 'sha256:rebuilt-moved-id', 'assistant must use verified existing ID, not deleted stored.id');
   await f.projects.reconcileGlobalImage();
-  assert.equal(f.projects.currentGlobalImage().id, 'sha256:rebuilt-moved-id', 'reconcile updates stored id to match verified tag');
+  assert.equal((await f.projects.currentGlobalImage()).id, 'sha256:rebuilt-moved-id', 'reconcile updates stored id to match verified tag');
   await f.assistants.release(owner, { turn: 't-moved' });
 
   // Simulate tag belonging to a DIFFERENT base_image_id while stored.id is pruned -> assistant must fall back to approved base!
@@ -560,7 +557,7 @@ test('F3 & F4: failed/cancelled global build does not retry in a 5s check loop, 
   // the base upgrade and use the newly approved base image!
   await f.projects.setDefaults({ packages: ['jq'], setup_script: 'echo f7-test' });
   await f.projects.waitForGlobalBuild();
-  const f7Saved = f.projects.currentGlobalImage();
+  const f7Saved = (await f.projects.currentGlobalImage());
   assert.ok(f7Saved?.id);
   f.docker.images.set(f7Saved.id, { Id: f7Saved.id, Size: 2 * mib, Config: { Labels: { 'department.bot.base_image_id': f7Saved.base_image_id } } });
   // Upgrade 'approved' without calling reconcileGlobalImage() first!
@@ -573,14 +570,14 @@ test('F3 & F4: failed/cancelled global build does not retry in a 5s check loop, 
 });
 
 test('recover() stays non-blocking on uncached precompiled images after a base image upgrade, flags image_pending without interrupting tasks, and switches on refresh', { timeout: 60_000 }, async t => {
-  const f = fixture(t);
+  const f = await fixture(t);
   await f.projects.register('101');
   await f.projects.operate('101', 'configure', {
     operation_id: opId(), generation: 1,
     request: { packages: ['jq'], setup_script: 'echo slow-sdk' },
   });
   await f.projects.waitForBuild('101');
-  const prevBuilt = f.projects.describe('101').computer;
+  const prevBuilt = (await f.projects.describe('101')).computer;
   const revBefore = prevBuilt.spec_revision;
   const prevImageId = prevBuilt.image;
   f.docker.images.set(prevImageId, { Id: prevImageId, Size: 3 * mib, Config: { Labels: { 'department.bot.base_image_id': 'sha256:fixture' } } });
@@ -607,7 +604,7 @@ test('recover() stays non-blocking on uncached precompiled images after a base i
   } finally {
     clearTimeout(recoverTimer);
   }
-  const duringBuild = f.projects.describe('101');
+  const duringBuild = (await f.projects.describe('101'));
   assert.equal(duringBuild.state, 'ready', 'project container must come up ready immediately during recover()');
   assert.equal(duringBuild.computer.image, 'sha256:upgraded-base-v4');
   assert.ok(['queued', 'building'].includes(duringBuild.computer.build.state), duringBuild.computer.build.state);
@@ -621,7 +618,7 @@ test('recover() stays non-blocking on uncached precompiled images after a base i
   const startsBefore = f.docker.starts;
   releaseBuild();
   await f.projects.waitForBuild('101');
-  const afterBuild = f.projects.describe('101');
+  const afterBuild = (await f.projects.describe('101'));
   assert.equal(afterBuild.state, 'ready');
   assert.equal(afterBuild.computer.build.state, 'ready');
   assert.equal(afterBuild.computer.build.deferred, true);
@@ -636,7 +633,7 @@ test('recover() stays non-blocking on uncached precompiled images after a base i
   // Explicit idle refresh switches the container to the cached precompiled image and clears image_pending & toolchain_pending.
   f.docker.onBuild = null;
   await f.projects.operate('101', 'refresh', { operation_id: opId(), generation: 1 });
-  const afterRefresh = f.projects.describe('101');
+  const afterRefresh = (await f.projects.describe('101'));
   const v4ImgId = 'sha256:' + afterBuild.computer.build.tag.split(':')[1];
   assert.equal(afterRefresh.computer.image, v4ImgId);
   assert.equal(afterRefresh.computer.image_pending, false);
@@ -646,16 +643,16 @@ test('recover() stays non-blocking on uncached precompiled images after a base i
 
   // Cache-hit deferBuild path refreshes precompiled_images.last_used_at via touchRow().
   const imgKey = afterBuild.computer.build.image_key;
-  f.projects.db.prepare('UPDATE precompiled_images SET last_used_at=? WHERE image_key=?').run('2020-01-01T00:00:00.000Z', imgKey);
+  await f.db.sql`UPDATE precompiled_images SET last_used_at = '2020-01-01T00:00:00.000Z' WHERE image_key = ${imgKey}`;
   await f.projects.recover();
-  const touchedAt = f.projects.db.prepare('SELECT last_used_at FROM precompiled_images WHERE image_key=?').get(imgKey).last_used_at;
-  assert.notEqual(touchedAt, '2020-01-01T00:00:00.000Z', 'deferBuild cache hit must touch precompiled_images.last_used_at');
+  const touchedAt = (await f.db.sql`SELECT last_used_at FROM precompiled_images WHERE image_key = ${imgKey}`)[0].last_used_at;
+  assert.notEqual(touchedAt.toISOString(), '2020-01-01T00:00:00.000Z', 'deferBuild cache hit must touch precompiled_images.last_used_at');
 
   // previousMatchesBase === true reuse path: when previous image matches current approved base (same /opt/runner),
   // a cache miss during recover() keeps running on that previous image while STILL setting toolchain_pending=true
   // (via deferred: true) so tasks do not run without the newly committed packages until the switch completes.
   f.docker.images.set(v4ImgId, { Id: v4ImgId, Size: 3 * mib, Config: { Labels: { 'department.bot.base_image_id': 'sha256:upgraded-base-v4' } } });
-  f.projects.db.prepare("UPDATE projects SET spec=? WHERE repository_id='101'").run(JSON.stringify({ packages: ['jq', 'ripgrep'], setup_script: 'echo slow-sdk-2' }));
+  await f.db.sql`UPDATE projects SET spec = ${JSON.stringify({ packages: ['jq', 'ripgrep'], setup_script: 'echo slow-sdk-2' })}::text::jsonb WHERE repository_id = '101'`;
   let releaseSameBase;
   f.docker.onBuild = ({ tag }) => new Promise(resolve => {
     releaseSameBase = () => {
@@ -664,13 +661,13 @@ test('recover() stays non-blocking on uncached precompiled images after a base i
     };
   });
   await f.projects.recover();
-  const sameBaseDuring = f.projects.describe('101').computer;
+  const sameBaseDuring = (await f.projects.describe('101')).computer;
   assert.equal(sameBaseDuring.image, v4ImgId, 'recover() reuses previous image when base_image_id matches approved');
   assert.equal(sameBaseDuring.build.deferred, true);
   assert.equal(sameBaseDuring.toolchain_pending, true, 'deferred rebuild on matching-base previous image must STILL gate claims until switched');
   assert.equal(sameBaseDuring.toolchain_missing, false);
   releaseSameBase();
   await f.projects.waitForBuild('101');
-  assert.equal(f.projects.describe('101').computer.image_pending, true);
-  assert.equal(f.projects.describe('101').computer.toolchain_pending, true);
+  assert.equal((await f.projects.describe('101')).computer.image_pending, true);
+  assert.equal((await f.projects.describe('101')).computer.toolchain_pending, true);
 });

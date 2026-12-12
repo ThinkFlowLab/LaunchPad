@@ -15,9 +15,12 @@ import { serviceRole } from '../../../../dist/service-roles/roles.js';
 import { digest } from '../../../../dist/core/security.js';
 import { ChannelServiceBindings } from '../../../../dist/channels/service-bindings.js';
 import { serviceRolesApi } from '../../../../dist/service-roles/api.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { OwnTasks } from '../../../../dist/service-roles/own-tasks.js';
 import { scriptedGroup } from '../../../fixtures/scripted-roles.mjs';
+import { seed as seedTable, seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll, auditAll, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 // Groups bind one service role and one project scope (#312). All GitHub and Feishu traffic goes to local protocol fixtures.
 const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -52,22 +55,22 @@ const reply = (res, message) => { res.setHeader('Content-Type', 'application/jso
 const call = (res, name, args) => reply(res, { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const say = (res, content) => reply(res, { role: 'assistant', content });
 const observations = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-const done = (f, receipt) => until(() => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id), r => r && ['completed', 'failed'].includes(r.state));
+const done = (f, receipt) => until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => r && ['completed', 'failed'].includes(r.state));
 const repo = id => 'agent-test-zone/admin-fixture-' + id;
 function groupMessage(text, actor = 'ou_bob', chat = 'oc_group') { const e = inGroup(text, actor); e.event.message.chat_id = chat; return e; }
 async function fixture(t, manager = undefined) {
   const gh = await github(t), f = await channelFixture(t, { githubUrl: gh.url }, manager), { h } = f;
   // Read tokens are minted only for a GitHub App installation.
-  const account = h.store.get('SELECT * FROM accounts WHERE id=?', f.a.id), secrets = h.store.secrets.open(account.credentials, 'account:' + account.id);
-  h.store.run("UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?", h.store.secrets.seal({ ...secrets, token: undefined, private_key: key }, 'account:' + account.id), account.id);
+  const account = copyGet(h.store, 'SELECT * FROM accounts WHERE id=?', f.a.id), secrets = h.store.secrets.open(account.credentials, 'account:' + account.id);
+  await seedTable(h.store, "UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?", h.store.secrets.seal({ ...secrets, token: undefined, private_key: key }, 'account:' + account.id), account.id);
   await shareAssistantModel(f);
   const discovery = groupMessage('Group discussion before binding', 'ou_alice'); discovery.event.message.mentions = []; await post(h, f.id, discovery);
-  const chat = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group'");
+  const chat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group'"));
   // A new binding runs the scripted test driver, as the in-process fixture model needs (#1256; scripted-roles.mjs).
   const bind = async (input = {}, chatId = chat.id) => {
     const saved = await f.admin('/api/channels/chats/' + chatId + '/service-binding', 'PUT', {
       model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['101', '102'] }, participation: 'mentions', enabled: true, expected_revision: 0, ...input });
-    if (saved.status === 200 && input.harness === undefined) scriptedGroup(h.store, chatId);
+    if (saved.status === 200 && input.harness === undefined) await scriptedGroup(h.store, chatId);
     return saved;
   };
   /** Change what the group may do (#849, #1249): a level name, or individual items as the advanced editor sends them. */
@@ -81,22 +84,22 @@ async function fixture(t, manager = undefined) {
   return { ...f, gh, chat, bind, setLevel };
 }
 /** A platform user with config.write (and task access) on the given projects, resolved without a session tenant. */
-function maintainer(f, name, projects, open_id) {
-  for (const project of projects) knowledgeActor(f.h.store, name, project, ['config.write', 'tasks.read', 'tasks.write']);
-  if (open_id) { bindFixture(f.h, f.id, name, open_id); f.wire.state.members.push({ member_id_type: 'open_id', member_id: open_id, tenant_key: 'actor-tenant' }); }
+async function maintainer(f, name, projects, open_id) {
+  for (const project of projects) await knowledgeActor(f.h.store, name, project, ['config.write', 'tasks.read', 'tasks.write']);
+  if (open_id) { await bindFixture(f.h, f.id, name, open_id); f.wire.state.members.push({ member_id_type: 'open_id', member_id: open_id, tenant_key: 'actor-tenant' }); }
   return resolvePrincipalActor(f.h.store, name, null);
 }
 
 /** A platform user with config.write over a whole organization (an organization admin), outside every group. */
-function organizationAdmin(f, name, tenant = 'github.com:10') {
-  f.h.store.run("INSERT OR IGNORE INTO users(id,username,password_hash,role) VALUES(?,?,?,'project_admin')", name, name, 'fixture-unused-password');
-  f.h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
+async function organizationAdmin(f, name, tenant = 'github.com:10') {
+  await seedTable(f.h.store, "INSERT OR IGNORE INTO users(id,username,password_hash,role) VALUES(?,?,?,'project_admin')", name, name, 'fixture-unused-password');
+  await seedTable(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
     VALUES(?,?,?,NULL,'tenant','org_admin',?,'explicit_delegation','fixture','explicit fixture grant',0)`, name + ':org', name, tenant, JSON.stringify(['config.write', 'tasks.read', 'tasks.write']));
   return resolvePrincipalActor(f.h.store, name, null);
 }
 
 test('the repository assistant answers any member across its repositories without choosing a project and refuses the rest', async t => {
-  const f = await fixture(t), baseline = f.h.store.get('SELECT count(*) n FROM tasks').n, offered = [];
+  const f = await fixture(t), baseline = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, offered = [];
   const bound = await f.bind(); assert.equal(bound.status, 200, JSON.stringify(bound.value));
   assert.deepEqual(bound.value.reachable, [repo(101), repo(102)]);
   f.modelState.respond = async (body, res) => {
@@ -130,24 +133,24 @@ test('the repository assistant answers any member across its repositories withou
   assert.match(system, /cannot create, delegate or assign work/); assert.ok(!JSON.stringify(input).includes('"101"'), 'no internal project IDs in the prompt');
   assert.deepEqual(input.context.scope.repositories, [repo(101), repo(102)]);
   // Billing: every request belongs to the group assistant and this conversation, none to a project when spanning multiple repos; the speaker never needed a binding.
-  const requests = f.h.store.all('SELECT * FROM model_requests WHERE conversation_id=?', f.chat.id);
+  const requests = copyAll(f.h.store, 'SELECT * FROM model_requests WHERE conversation_id=?', f.chat.id);
   assert.equal(requests.length, 5); assert.ok(requests.every(r => r.repository_id === null && r.service_role_id === 'group-assistant' && r.task_id === null));
-  assert.equal(f.h.store.get("SELECT count(*) n FROM external_identities WHERE external_actor='ou_bob'").n, 0);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, baseline);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_bob'").n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, baseline);
   const view = (await f.admin('/api/channels/chats/' + f.chat.id + '/conversation')).value;
   assert.equal(view.mode, 'service'); assert.equal(view.turns[0].role_id, '群聊助手'); assert.match(view.turns[0].reply, /#7/); assert.equal(view.usage.requests, 5);
   const bindingView = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.equal(bindingView.usage.requests, 5);
   // A repeated delivery of the same event is deduplicated: no second model turn.
   assert.equal((await post(f.h, f.id, message)).value.duplicate, true);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_service_turns').n, 1); assert.equal(f.requests.length, 5);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_service_turns')).n, 1); assert.equal(f.requests.length, 5);
 });
 
 test('a rate-limited first GitHub read is reported as a rate limit and a read after the reset in the same turn succeeds (#1393)', async t => {
   const f = await fixture(t), bound = await f.bind(); assert.equal(bound.status, 200, JSON.stringify(bound.value));
   // The installation's window is used up until shortly from now, as when other work there spent it.
   const reset = Date.now() + 1500;
-  f.h.store.run(`INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
+  await seed(f.h.store, `INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
     VALUES('installation:55','core','installation',?,'55',5000,0,5000,?,?)`, f.a.id, reset, new Date().toISOString());
   f.modelState.respond = async (body, res) => {
     const seen = observations(body);
@@ -178,38 +181,38 @@ test('a rate-limited first GitHub read is reported as a rate limit and a read af
 test('binding needs a Feishu-bound maintainer in the group with config.write over every repository or the organization', async t => {
   const f = await fixture(t), { h, chat } = f, bindings = f.service.serviceBindings;
   const input = { model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: 0 };
-  await assert.rejects(bindings.configure(maintainer(f, 'unbound-maintainer', ['101']), chat.id, input), { code: 'external_binding_required' });
-  knowledgeActor(h.store, 'reader', '101', ['tasks.read']); bindFixture(h, f.id, 'reader', 'ou_bob');
+  await assert.rejects(bindings.configure(await maintainer(f, 'unbound-maintainer', ['101']), chat.id, input), { code: 'external_binding_required' });
+  await knowledgeActor(h.store, 'reader', '101', ['tasks.read']); await bindFixture(h, f.id, 'reader', 'ou_bob');
   await assert.rejects(bindings.configure(resolvePrincipalActor(h.store, 'reader', null), chat.id, input), { code: 'capability_forbidden' });
-  const outsider = maintainer(f, 'outsider', ['101']); bindFixture(h, f.id, 'outsider', 'ou_outsider');
+  const outsider = await maintainer(f, 'outsider', ['101']); await bindFixture(h, f.id, 'outsider', 'ou_outsider');
   await assert.rejects(bindings.configure(outsider, chat.id, input), { code: 'channel_employee_member_required' });
-  const actor = maintainer(f, 'maintainer', ['101'], 'ou_maintainer'), tenant = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  const actor = await maintainer(f, 'maintainer', ['101'], 'ou_maintainer'), tenant = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
   await assert.rejects(bindings.configure(actor, chat.id, { ...input, scope: { kind: 'repositories', repositories: ['101', '201'] } }), { code: 'capability_forbidden' });
   await assert.rejects(bindings.configure(actor, chat.id, { ...input, scope: { kind: 'organization', organization: tenant } }), { code: 'capability_forbidden' });
   // A group assistant runs only on Pi (#1337).
   for (const harness of ['icode', 'codex', 'claude_code']) await assert.rejects(bindings.configure(actor, chat.id, { ...input, harness }), { code: 'unknown_role_harness' });
   await assert.rejects(bindings.configure(actor, chat.id, { ...input, scope: { kind: 'repositories', repositories: [] } }), { code: 'channel_service_scope_invalid' });
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 0);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_bindings')).n, 0);
   const bound = await bindings.configure(actor, chat.id, { ...input, harness: 'pi' });
   assert.equal(bound.harness, 'pi');
   assert.equal(bound.state, 'active'); assert.deepEqual(bound.reachable, [repo(101)]); assert.equal(bound.configured_by, 'maintainer');
   await assert.rejects(bindings.configure(actor, chat.id, input), { code: 'channel_revision_conflict' });
-  const binding = h.store.get('SELECT * FROM channel_service_bindings'), principal = h.store.get('SELECT * FROM principals WHERE id=?', binding.principal_id);
+  const binding = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings')), principal = copyGet(h.store, 'SELECT * FROM principals WHERE id=?', binding.principal_id);
   assert.equal(principal.kind, 'service'); assert.equal(principal.project_id, null);
-  assert.deepEqual(h.store.all('SELECT project_id,grantor_id,capabilities FROM scoped_grants WHERE principal_id=?', binding.principal_id)
+  assert.deepEqual(copyAll(h.store, 'SELECT project_id,grantor_id,capabilities FROM scoped_grants WHERE principal_id=?', binding.principal_id)
     .map(g => [g.project_id, g.grantor_id, JSON.parse(g.capabilities)]), [['101', 'maintainer', ['tasks.read', 'knowledge.read']]]);
   // The binding principal never holds configuration, grant, knowledge write or schedule authority, nor any project outside its scope.
   const scoped = resolvePrincipalActor(h.store, binding.principal_id, null, '101');
   for (const capability of ['config.write', 'grants.manage', 'knowledge.write', 'schedules.manage', 'roles.edit']) assert.throws(() => authorize(scoped, capability, { project_id: '101' }), { code: 'capability_forbidden' });
   assert.throws(() => authorize(resolvePrincipalActor(h.store, binding.principal_id, null, '201'), 'tasks.read', { project_id: '201' }), { code: 'capability_forbidden' });
   // Someone else may not disable it unless they hold config.write over its whole scope.
-  const other = maintainer(f, 'other-maintainer', ['102'], 'ou_other');
+  const other = await maintainer(f, 'other-maintainer', ['102'], 'ou_other');
   await assert.rejects(bindings.configure(other, chat.id, { enabled: false, expected_revision: 1 }), { code: 'channel_service_binding_forbidden' });
   // An organization binding needs organization-level config.write: a super administrator has it.
   const organization = await bindings.configure(resolvePrincipalActor(h.store, f.principal, null), chat.id, { ...input, scope: { kind: 'organization', organization: tenant }, expected_revision: 1 });
   assert.deepEqual(organization.reachable, [repo(101), repo(102)]); assert.equal(organization.scope.organization.id, tenant);
-  assert.equal(h.store.get('SELECT count(*) n FROM scoped_grants WHERE principal_id=?', binding.principal_id).n, 1);
-  assert.deepEqual(h.store.all("SELECT action FROM audit WHERE action LIKE 'channel.service_binding.%' ORDER BY created_at").map(a => a.action), ['channel.service_binding.configured', 'channel.service_binding.configured']);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants WHERE principal_id=?', binding.principal_id).n, 1);
+  assert.deepEqual((await auditAll(h.store, "SELECT action FROM audit WHERE action LIKE 'channel.service_binding.%' ORDER BY created_at")).map(a => a.action), ['channel.service_binding.configured', 'channel.service_binding.configured']);
   const listed = (await f.admin('/api/channels/service-bindings')).value;
   assert.equal(listed.bindings[0].scope.organization.name, 'agent-test-zone');
   assert.ok(listed.models.some(m => m.id === f.assistantModel.id));
@@ -222,18 +225,18 @@ test('binding needs a Feishu-bound maintainer in the group with config.write ove
 test('a group binding has an owner: other repository admins in the group cannot take it over; owner, organization and platform administrators change it; ownership transfers (#424)', async t => {
   const f = await fixture(t), { h, chat } = f, bindings = f.service.serviceBindings;
   const input = (revision, repositories = ['101'], extra = {}) => ({ model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories }, enabled: true, expected_revision: revision, ...extra });
-  const state = () => ({ ...h.store.get('SELECT owner_id,configured_by,revision,participation,enabled FROM channel_service_bindings WHERE chat_id=?', chat.id) });
-  const owner = maintainer(f, 'owner', ['101'], 'ou_owner');
+  const state = async () => ({ ...(await channelGet(h.store, 'SELECT owner_id,configured_by,revision,participation,enabled FROM channel_service_bindings WHERE chat_id=?', chat.id)) });
+  const owner = await maintainer(f, 'owner', ['101'], 'ou_owner');
   const bound = await bindings.configure(owner, chat.id, input(0));
   assert.deepEqual([bound.owner, bound.configured_by], ['owner', 'owner']);
   // Admins of another repository, or of the same one, in the group: no re-scope, change, disable or transfer.
-  const intruder = maintainer(f, 'intruder', ['102'], 'ou_intruder'), peer = maintainer(f, 'peer', ['101'], 'ou_peer');
+  const intruder = await maintainer(f, 'intruder', ['102'], 'ou_intruder'), peer = await maintainer(f, 'peer', ['101'], 'ou_peer');
   for (const [actor, repositories] of [[intruder, ['102']], [peer, ['101']]]) {
     await assert.rejects(bindings.configure(actor, chat.id, input(1, repositories, { participation: 'all' })), { code: 'channel_service_binding_forbidden' });
     await assert.rejects(bindings.configure(actor, chat.id, { enabled: false, expected_revision: 1 }), { code: 'channel_service_binding_forbidden' });
-    assert.throws(() => bindings.transfer(actor, chat.id, { owner_id: actor.principal_id, expected_revision: 1 }), { code: 'channel_service_binding_forbidden' });
+    await assert.rejects(bindings.transfer(actor, chat.id, { owner_id: actor.principal_id, expected_revision: 1 }), { code: 'channel_service_binding_forbidden' });
   }
-  assert.deepEqual(state(), { owner_id: 'owner', configured_by: 'owner', revision: 1, participation: 'mentions', enabled: 1 });
+  assert.deepEqual((await state()), { owner_id: 'owner', configured_by: 'owner', revision: 1, participation: 'mentions', enabled: 1 });
   const spoken = groupMessage('Just chatting', 'ou_intruder'); spoken.event.message.mentions = []; await post(h, f.id, spoken);
   const intruderView = (await bindings.list(intruder)).bindings.find(b => b.chat_id === chat.id);
   assert.equal(intruderView, undefined, 'an old message does not grant access to the binding');
@@ -243,19 +246,19 @@ test('a group binding has an owner: other repository admins in the group cannot 
   await assert.rejects(bindings.configure(owner, chat.id, input(1, ['101', '102'])), { code: 'capability_forbidden' });
   assert.equal((await bindings.configure(owner, chat.id, input(1, ['101'], { participation: 'questions' }))).participation, 'questions');
   // An organization admin changes it from outside the group; the owner stays.
-  const org = organizationAdmin(f, 'org-admin');
+  const org = await organizationAdmin(f, 'org-admin');
   const widened = await bindings.configure(org, chat.id, input(2, ['101', '102']));
   assert.deepEqual([widened.owner, widened.configured_by, widened.reachable], ['owner', 'org-admin', [repo(101), repo(102)]]);
   // Ownership goes from an administrator to someone who could configure the whole current scope; the revision stays.
-  const both = maintainer(f, 'both', ['101', '102'], 'ou_both');
+  const both = await maintainer(f, 'both', ['101', '102'], 'ou_both');
   const listed = (await bindings.list(org)).bindings.find(b => b.chat_id === chat.id);
   assert.deepEqual([listed.can_manage, listed.can_transfer], [true, true]);
   const candidates = listed.owner_candidates.map(c => c.username);
   assert.ok(candidates.includes('both') && candidates.includes('org-admin')); assert.ok(!['owner', 'peer', 'intruder'].some(name => candidates.includes(name)));
-  assert.throws(() => bindings.transfer(owner, chat.id, { owner_id: 'both', expected_revision: 3 }), { code: 'channel_service_binding_forbidden' });
-  assert.throws(() => bindings.transfer(org, chat.id, { owner_id: 'peer', expected_revision: 3 }), { code: 'channel_service_owner_ineligible' });
-  assert.throws(() => bindings.transfer(org, chat.id, { owner_id: 'both', expected_revision: 2 }), { code: 'channel_revision_conflict' });
-  const transferred = bindings.transfer(org, chat.id, { owner_id: 'both', expected_revision: 3 });
+  await assert.rejects(bindings.transfer(owner, chat.id, { owner_id: 'both', expected_revision: 3 }), { code: 'channel_service_binding_forbidden' });
+  await assert.rejects(bindings.transfer(org, chat.id, { owner_id: 'peer', expected_revision: 3 }), { code: 'channel_service_owner_ineligible' });
+  await assert.rejects(bindings.transfer(org, chat.id, { owner_id: 'both', expected_revision: 2 }), { code: 'channel_revision_conflict' });
+  const transferred = await bindings.transfer(org, chat.id, { owner_id: 'both', expected_revision: 3 });
   assert.deepEqual([transferred.owner, transferred.revision], ['both', 3]);
   assert.equal((await f.admin('/api/channels/chats/' + chat.id + '/service-binding/owner', 'PUT', { owner_id: 'owner', expected_revision: 3 })).value.error, 'channel_service_owner_ineligible');
   await assert.rejects(bindings.configure(owner, chat.id, input(3)), { code: 'channel_service_binding_forbidden' });
@@ -269,17 +272,17 @@ test('a group binding has an owner: other repository admins in the group cannot 
   const restored = await bindings.configure(both, chat.id, input(5, ['101', '102']));
   assert.deepEqual([restored.state, restored.owner, restored.configured_by], ['active', 'both', 'both']);
   // Bindings from before owners existed are owned by their configurer.
-  h.store.run("UPDATE channel_service_bindings SET owner_id=''");
+  await seed(h.store, "UPDATE channel_service_bindings SET owner_id=''");
   await h.stop(); await h.start();
-  assert.equal(state().owner_id, 'both');
+  assert.equal((await state()).owner_id, 'both');
 });
 
 test('a group reached through an organization app can only be scoped to that organization (#424)', async t => {
   const f = await fixture(t), { h } = f;
-  h.store.run("UPDATE channel_connectors SET owner_tenant='github.com:10' WHERE id=?", f.id);
+  await seed(h.store, "UPDATE channel_connectors SET owner_tenant='github.com:10' WHERE id=?", f.id);
   for (const scope of [{ kind: 'repositories', repositories: ['101', '201'] }, { kind: 'organization', organization: 'github.com:20' }])
     assert.equal((await f.bind({ scope })).value.error, 'channel_service_scope_outside_organization');
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 0);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_bindings')).n, 0);
   const bound = await f.bind({ scope: { kind: 'organization', organization: 'github.com:10' } });
   assert.equal(bound.status, 200, JSON.stringify(bound.value)); assert.equal(bound.value.chat.organization, 'github.com:10');
   const listed = (await f.admin('/api/channels/service-bindings')).value;
@@ -290,22 +293,22 @@ test('a group reached through an organization app can only be scoped to that org
 test('group candidates use current Feishu membership without a message and do not grant history or name updates', async t => {
   const f = await fixture(t), { h, wire } = f;
   const member = await f.member('silent-member', { repository_ids: ['101'] });
-  bindFixture(h, f.id, member.id, 'ou_silent', 'other-tenant');
-  bindFixture(h, f.id, member.id, 'ou_silent');
+  await bindFixture(h, f.id, member.id, 'ou_silent', 'other-tenant');
+  await bindFixture(h, f.id, member.id, 'ou_silent');
   const join = async (id, chat, app = 'cli_fixture', tenant = 'install-tenant') => {
     const event = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1', app_id: app, tenant_key: tenant } });
     event.event = { chat_id: chat };
     assert.equal((await post(h, id, event)).status, 200);
-    return h.store.get('SELECT id FROM channel_chats WHERE chat_id=?', chat).id;
+    return (await channelGet(h.store, 'SELECT id FROM channel_chats WHERE chat_id=?', chat)).id;
   };
   const silent = await join(f.id, 'oc_silent');
   const other = await connector(f.admin, { app_id: 'cli_foreign', installation_tenant: 'foreign-tenant', owner_tenant: 'github.com:20' });
-  bindFixture(h, other, member.id, 'ou_silent', 'actor-tenant', 'cli_foreign');
+  await bindFixture(h, other, member.id, 'ou_silent', 'actor-tenant', 'cli_foreign');
   await join(other, 'oc_foreign', 'cli_foreign', 'foreign-tenant');
   const stale = groupMessage('A former member spoke here', 'ou_silent');
   stale.event.message.mentions = [];
   await post(h, f.id, stale);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_messages WHERE chat_id=?', silent).n, 0);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_messages WHERE chat_id=?', silent)).n, 0);
   const base = '/api/channels/chats/' + silent, candidates = '/api/channels/service-bindings/candidates';
   const check = () => member.client(candidates);
   const save = () => member.client(base + '/service-binding', 'PUT', { enabled: true, expected_revision: 0,
@@ -425,11 +428,11 @@ test('an app without a member-reading scope refuses the binding with an actionab
   f.wire.state.audience = () => Response.json({ code: 99991672, msg: 'Access denied. One of the following scopes is required: [im:chat.members:read].' }, { status: 400 });
   const refused = await f.bind();
   assert.deepEqual([refused.status, refused.value], [403, { error: 'channel_audience_permission_required' }]);
-  assert.equal(h.store.get('SELECT last_error FROM channel_audiences WHERE chat_id=?', chat.id).last_error, 'channel_audience_permission_required');
+  assert.equal((await channelGet(h.store, 'SELECT last_error FROM channel_audiences WHERE chat_id=?', chat.id)).last_error, 'channel_audience_permission_required');
   f.wire.state.audience = () => Response.json({ code: 232011, msg: 'fixture rejection' }, { status: 400 });
   const rejected = await f.bind();
   assert.deepEqual([rejected.status, rejected.value], [502, { error: 'channel_delivery_rejected' }]);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 0);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_bindings')).n, 0);
   // Once the administrator grants the scope, the same save succeeds.
   f.wire.state.audience = null;
   const bound = await f.bind();
@@ -437,26 +440,26 @@ test('an app without a member-reading scope refuses the binding with an actionab
 });
 
 test('binding a group reads its Feishu name once; a failed lookup keeps the binding and a later edit fills the missing name (#1360)', async t => {
-  const f = await fixture(t), { h, chat, wire } = f, named = () => h.store.get('SELECT display_name FROM channel_chats WHERE id=?', chat.id).display_name;
+  const f = await fixture(t), { h, chat, wire } = f, named = async () => (await channelGet(h.store, 'SELECT display_name FROM channel_chats WHERE id=?', chat.id)).display_name;
   const put = input => f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', input);
   const scope = { kind: 'repositories', repositories: ['101', '102'] };
   // The app may lack the scope to read chat details: Feishu refuses, and the binding is saved without a name.
   wire.state.chatCode = 99991672;
   const refused = await f.bind();
   assert.equal(refused.status, 200, JSON.stringify(refused.value));
-  assert.deepEqual([refused.value.enabled, refused.value.state, refused.value.chat.display_name, named()], [true, 'active', '', '']);
+  assert.deepEqual([refused.value.enabled, refused.value.state, refused.value.chat.display_name, (await named())], [true, 'active', '', '']);
   assert.equal(wire.state.chatRequests.length, 1);
   // A lookup that fails outright (the connection drops) leaves the edit saved as well.
   wire.state.chatCode = 0; wire.state.chatGate = { then: (_resolve, reject) => reject(new Error('fixture_network_down')) };
   const dropped = await f.setLevel('read');
-  assert.deepEqual([dropped.revision, dropped.chat.display_name, named()], [2, '', '']); assert.equal(wire.state.chatRequests.length, 2);
+  assert.deepEqual([dropped.revision, dropped.chat.display_name, (await named())], [2, '', '']); assert.equal(wire.state.chatRequests.length, 2);
   // The next edit while the group still has no name reads it, and the answer already carries it.
   wire.state.chatGate = null; wire.state.chatName = 'DM开发群';
   const edited = await f.setLevel('read');
-  assert.deepEqual([edited.revision, edited.chat.display_name, named()], [3, 'DM开发群', 'DM开发群']); assert.equal(wire.state.chatRequests.length, 3);
+  assert.deepEqual([edited.revision, edited.chat.display_name, (await named())], [3, 'DM开发群', 'DM开发群']); assert.equal(wire.state.chatRequests.length, 3);
   // A named group is not looked up again on each edit; binding it again after a disable reads its current name.
   wire.state.chatName = 'DM开发群（新）';
-  assert.equal((await f.setLevel('read')).revision, 4); assert.equal(wire.state.chatRequests.length, 3); assert.equal(named(), 'DM开发群');
+  assert.equal((await f.setLevel('read')).revision, 4); assert.equal(wire.state.chatRequests.length, 3); assert.equal((await named()), 'DM开发群');
   assert.equal((await put({ enabled: false, expected_revision: 4 })).value.state, 'disabled');
   const rebound = await put({ scope, enabled: true, expected_revision: 5 });
   assert.equal(rebound.status, 200, JSON.stringify(rebound.value));
@@ -465,7 +468,7 @@ test('binding a group reads its Feishu name once; a failed lookup keeps the bind
 
 test('other roles\' tasks follow the binding\'s items: read lists progress, write pauses through the management service, revocation refuses the next call', async t => {
   const f = await fixture(t); assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings');
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings'));
   let script, tools;
   f.modelState.respond = async (body, res) => { tools = body.tools.map(tool => tool.function.name); return script(body, res, observations(body)); };
   // none: no task tools are offered, and a call to one is refused.
@@ -488,8 +491,8 @@ test('other roles\' tasks follow the binding\'s items: read lists progress, writ
   const pause = await post(f.h, f.id, groupMessage('暂停 blocked 任务'));
   assert.equal((await done(f, pause)).state, 'completed');
   const receipt = observations(f.requests.at(-1))[1]; assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
-  assert.equal(f.h.store.get("SELECT status FROM tasks WHERE id='blocked'").status, 'paused');
-  const command = f.h.store.get('SELECT * FROM management_commands WHERE id=?', receipt.id);
+  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='blocked'").status, 'paused');
+  const command = copyGet(f.h.store, 'SELECT * FROM management_commands WHERE id=?', receipt.id);
   assert.equal(command.principal_id, binding.principal_id); assert.equal(command.channel, 'im'); assert.equal(command.source_conversation, f.chat.id);
   assert.equal(command.source_message, 'feishu:' + pause.value.operation_id);
   assert.equal((await f.admin('/api/management/commands/' + receipt.id)).value.state, 'succeeded');
@@ -498,7 +501,7 @@ test('other roles\' tasks follow the binding\'s items: read lists progress, writ
   script = (body, res, seen) => !seen.length ? call(res, 'manage_project_task', { repository: repo(101), task_id: 'blocked', operation: 'cancel', expected_revision: 'obsolete-revision' }) : say(res, '任务已变化。');
   await done(f, await post(f.h, f.id, groupMessage('取消 blocked 任务')));
   assert.deepEqual(observations(f.requests.at(-1))[0], { error: 'management_revision_conflict', detail: { current_revision: paused } });
-  assert.equal(f.h.store.get("SELECT status FROM tasks WHERE id='blocked'").status, 'paused');
+  assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE id='blocked'").status, 'paused');
   // The foreign task is out of scope even with write access.
   script = (body, res, seen) => !seen.length ? call(res, 'manage_project_task', { repository: repo(201), task_id: 'foreign', operation: 'cancel', expected_revision: 'x' }) : say(res, '不在范围内。');
   await done(f, await post(f.h, f.id, groupMessage('取消 foreign 任务')));
@@ -512,17 +515,19 @@ test('other roles\' tasks follow the binding\'s items: read lists progress, writ
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('配置或来源消息刚刚变化')));
   assert.ok(!JSON.stringify(f.wire.sent).includes('This late reply must be withheld'));
   // Approval or a later resume cannot use a revoked permission either: it is checked against the binding as it is now.
-  assert.throws(() => f.service.serviceBindings.guardCommand(f.h.store.get('SELECT * FROM channel_service_bindings'), command, f.h.store.secrets.open(f.h.store.get('SELECT payload FROM channel_inbox WHERE id=?', pause.value.operation_id).payload, 'channel-event:' + pause.value.operation_id)),
+  const revokedBinding = await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings');
+  const pausedEvent = f.h.store.secrets.open((await channelGet(f.h.store, 'SELECT payload FROM channel_inbox WHERE id=?', pause.value.operation_id)).payload, 'channel-event:' + pause.value.operation_id);
+  await assert.rejects(async () => f.service.serviceBindings.guardCommand(revokedBinding, command, pausedEvent),
     { code: 'channel_service_permission_revoked' });
 });
 
 test('two groups on the same role keep separate scopes; a grantor losing a repository pauses only that repository', async t => {
   const f = await fixture(t), { h } = f;
   const second = groupMessage('Second group discussion', 'ou_alice', 'oc_group_2'); second.event.message.mentions = []; await post(h, f.id, second);
-  const chat2 = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group_2'");
-  const actor = maintainer(f, 'maintainer', ['101', '102'], 'ou_maintainer');
+  const chat2 = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group_2'"));
+  const actor = await maintainer(f, 'maintainer', ['101', '102'], 'ou_maintainer');
   await f.service.serviceBindings.configure(actor, f.chat.id, { model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['101', '102'] }, enabled: true, expected_revision: 0 });
-  scriptedGroup(h.store, f.chat.id);
+  await scriptedGroup(h.store, f.chat.id);
   assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['201'] } }, chat2.id)).status, 200);
   let target;
   f.modelState.respond = async (body, res) => { const seen = observations(body); return !seen.length ? call(res, 'list_projects', {}) : seen.length === 1 ? call(res, 'github_read', { repository: target, path: '/pulls' }) : say(res, 'done ' + target); };
@@ -533,52 +538,44 @@ test('two groups on the same role keep separate scopes; a grantor losing a repos
   assert.deepEqual(projects.projects.map(p => p.repository), [repo(201)]); assert.equal(read.error, 'repository_out_of_scope');
   [projects, read] = await ask(repo(201), 'oc_group_2'); assert.equal(read.result[0].number, 9);
   // Each group's replies are scoped to its own binding in the local ledger.
-  await until(() => h.store.get("SELECT count(*) n FROM channel_message_scopes WHERE project_id LIKE 'binding:%'").n >= 3);
-  const scopes = h.store.all('SELECT s.chat_id,s.project_id FROM channel_message_scopes s'), b1 = h.store.get('SELECT id FROM channel_service_bindings WHERE chat_id=?', f.chat.id).id;
+  await until(async () => (await channelGet(h.store, "SELECT count(*) n FROM channel_message_scopes WHERE project_id LIKE 'binding:%'")).n >= 3);
+  const scopes = (await channelAll(h.store, 'SELECT s.chat_id,s.project_id FROM channel_message_scopes s')), b1 = (await channelGet(h.store, 'SELECT id FROM channel_service_bindings WHERE chat_id=?', f.chat.id)).id;
   assert.ok(scopes.filter(s => s.chat_id === f.chat.id).every(s => s.project_id === 'binding:' + b1));
   // The maintainer loses 102: only 102 pauses in the first group, and the console says why.
-  h.store.run("UPDATE scoped_grants SET revoked_at=? WHERE id='maintainer:102'", Date.now()); invalidate(h.store, 'maintainer', 'fixture_revocation');
+  await seedTable(h.store, "UPDATE scoped_grants SET revoked_at=? WHERE id='maintainer:102'", Date.now()); await invalidate(h.store, 'maintainer', 'fixture_revocation');
   [projects, read] = await ask(repo(102), 'oc_group');
   assert.deepEqual(projects.projects.map(p => p.repository), [repo(101)]); assert.equal(projects.paused_repositories, 1); assert.equal(read.error, 'repository_out_of_scope');
   const view = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.equal(view.state, 'active'); assert.deepEqual(view.paused, [repo(102)]); assert.deepEqual(view.reachable, [repo(101)]);
   // Losing the last repository pauses the whole binding.
-  h.store.run("UPDATE scoped_grants SET revoked_at=? WHERE id='maintainer:101'", Date.now()); invalidate(h.store, 'maintainer', 'fixture_revocation');
+  await seedTable(h.store, "UPDATE scoped_grants SET revoked_at=? WHERE id='maintainer:101'", Date.now()); await invalidate(h.store, 'maintainer', 'fixture_revocation');
   assert.equal((await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id).state, 'paused');
 });
 
-test('legacy group employees migrate once to a repository assistant binding; their tasks keep the original authority', async t => {
+test('a group with legacy employees answers through its binding; the employees\' tasks keep their original authority', async t => {
   const f = await fixture(t), { h, chat } = f, admin = resolvePrincipalActor(h.store, f.principal, null, '101');
-  roleApi(h.store, { id: f.principal, role: 'super_admin', repositories: [] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+  await roleApi(h.store, { id: f.principal, role: 'super_admin', repositories: [] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
     { expected_revision: 0, enabled: false, roles: [{ role_id: 'reviewer', permissions: { task_management: 'write' } }] });
   const legacy = await f.service.employees.configure(admin, chat.id, { project_id: '101', role_id: 'reviewer', capabilities: ['tasks.read', 'tasks.manage_own'], participation: 'questions', enabled: true, expected_revision: 0 });
   const source = await post(h, f.id, groupMessage('A request handled before the upgrade'));
-  const caller = f.service.employees.caller(chat.id, '101', source.value.operation_id);
-  const created = new TaskCommands(h.store).tool(caller, 'create_task', { request: 'Report from before the upgrade', criteria: ['Keep the source'], execute: false });
-  // Upgrade: the migration runs once at startup, adopting the deployment default shared model when configured.
-  assert.equal((await f.admin('/api/onboarding/model', 'POST', { model_id: f.assistantModel.id })).status, 201);
-  h.store.run("DELETE FROM settings WHERE key='channel_service_bindings_migrated'");
-  await h.stop(); await h.start();
-  const binding = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
-  assert.equal(binding.service_role_id, 'group-assistant'); assert.equal(binding.scope, 'repositories'); assert.equal(binding.participation, 'questions');
-  assert.equal(binding.model_id, f.assistantModel.id); assert.ok(binding.prompt.length > 0);
-  assert.equal(binding.migrated_from, 'channel_employee'); assert.equal(binding.configured_by, f.principal); assert.equal(binding.owner_id, f.principal);
-  // A migrated group starts on the default backend (#1255); this one answers through the in-process fixture model.
-  assert.equal(binding.harness, 'pi');
-  scriptedGroup(h.store, chat.id);
-  assert.deepEqual(h.store.all('SELECT project_id,grantor_id FROM scoped_grants WHERE principal_id=?', binding.principal_id).map(g => [g.project_id, g.grantor_id]), [['101', f.principal]]);
-  assert.equal(h.store.get('SELECT enabled FROM channel_employee_grants WHERE id=?', legacy.id).enabled, 1);
-  assertManagedExecution(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', created.id));
+  const caller = (await f.service.employees.caller(chat.id, '101', source.value.operation_id));
+  const created = await new TaskCommands(h.store).tool(caller, 'create_task', { request: 'Report from before the upgrade', criteria: ['Keep the source'], execute: false });
+  // Legacy employees became bindings once, in the last SQLite version (#849); the PostgreSQL import requires that.
+  const bound = await f.bind(); assert.equal(bound.status, 200, JSON.stringify(bound.value));
+  const binding = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
+  await scriptedGroup(h.store, chat.id);
+  assert.equal((await channelGet(h.store, 'SELECT enabled FROM channel_employee_grants WHERE id=?', legacy.id)).enabled, 1);
+  await assertManagedExecution(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', created.id));
   // New messages go to the binding, not the legacy employee.
   f.modelState.respond = async (body, res) => say(res, body.tools.some(tool => tool.function.name === 'list_projects') ? 'Served by the binding' : 'unexpected');
   const after = await post(h, f.id, groupMessage('Who answers now?'));
   assert.equal((await done(f, after)).state, 'completed');
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('Served by the binding')));
-  assert.equal(h.store.get('SELECT count(*) n FROM role_conversation_turns').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM role_conversation_turns').n, 0);
   await h.stop(); await h.start();
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 1);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_bindings')).n, 1);
   const listed = (await f.admin('/api/channels/service-bindings')).value;
-  assert.equal(listed.bindings[0].migrated, true); assert.equal(listed.legacy_employees[0].open_tasks, 1);
+  assert.equal(listed.bindings[0].id, binding.id); assert.equal(listed.legacy_employees[0].open_tasks, 1);
 });
 
 test('a disabled binding stops answering and history import; a binding without a model stops without borrowing another (#1249)', async t => {
@@ -591,9 +588,10 @@ test('a disabled binding stops answering and history import; a binding without a
   assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
   const disabled = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 });
   assert.equal(disabled.value.state, 'disabled');
-  const binding = h.store.get('SELECT * FROM channel_service_bindings');
-  assert.equal(h.store.get('SELECT active FROM principals WHERE id=?', binding.principal_id).active, 0);
-  assert.throws(() => f.service.syncGuard(h.store.get('SELECT * FROM channel_chats WHERE id=?', chat.id)), { code: 'channel_service_binding_disabled' });
+  const binding = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings'));
+  assert.equal(copyGet(h.store, 'SELECT active FROM principals WHERE id=?', binding.principal_id).active, 0);
+  const disabledChat = await channelGet(h.store, 'SELECT * FROM channel_chats WHERE id=?', chat.id);
+  await assert.rejects(async () => f.service.syncGuard(disabledChat), { code: 'channel_service_binding_disabled' });
   const before = f.requests.length, unbound = await post(h, f.id, groupMessage('你好'));
   assert.equal((await done(f, unbound)).state, 'completed'); assert.equal(f.requests.length, before);
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('本群尚未绑定群聊助手') && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
@@ -602,7 +600,7 @@ test('a disabled binding stops answering and history import; a binding without a
 const contract = { goal: '群聊卡片的“登录后台查看”链接可以点击', scope: ['static/channels.js'], criteria: ['链接在桌面和手机上都能打开'], endpoint: '合入修复 PR' };
 test('the dispatch level hands work to a project only through its Manager: create, change and cancel tasks, never steer a role; results return to the group', async t => {
   const f = await fixture(t); assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings');
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings'));
   let script, tools, system;
   f.modelState.respond = async (body, res) => { tools = body.tools.map(tool => tool.function.name); system = body.messages[0].content; return script(body, res, observations(body)); };
   // read (a new binding's level): no task tools, and the prompt says so.
@@ -612,7 +610,7 @@ test('the dispatch level hands work to a project only through its Manager: creat
   assert.match(system, /cannot create, delegate or assign work/);
   // dispatch: a new task goes to the project team through the management service, as the binding principal.
   assert.equal((await f.setLevel('dispatch')).level, 'dispatch');
-  const before = f.h.store.get('SELECT count(*) n FROM tasks').n;
+  const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
   script = (body, res, seen) => seen.length ? say(res, '已交给 Manager。') : call(res, 'create_project_task', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract });
   const created = await post(f.h, f.id, groupMessage('帮忙建个任务修复卡片链接'));
   assert.equal((await done(f, created)).state, 'completed');
@@ -621,15 +619,15 @@ test('the dispatch level hands work to a project only through its Manager: creat
   assert.match(system, /only through its Manager/); assert.match(system, /never choose which role executes/);
   const receipt = observations(f.requests.at(-1))[0];
   assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt)); assert.equal(receipt.repository, repo(101));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, before + 1);
-  const command = f.h.store.get('SELECT * FROM management_commands WHERE id=?', receipt.id), task = f.h.store.get('SELECT * FROM tasks WHERE id=?', receipt.result.id);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
+  const command = copyGet(f.h.store, 'SELECT * FROM management_commands WHERE id=?', receipt.id), task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', receipt.result.id);
   assert.equal(command.operation, 'task.create'); assert.equal(command.principal_id, binding.principal_id); assert.equal(command.channel, 'im');
   assert.equal(command.source_message, 'feishu:' + created.value.operation_id);
   assert.equal(task.repository_id, '101');
   // No executor was chosen: the task is the project's own work, linked back to this group.
-  assert.equal(f.h.store.get('SELECT source_kind FROM task_origins WHERE task_id=?', task.id).source_kind, 'operator');
-  assert.ok(!f.h.store.get('SELECT executor_role FROM task_origins WHERE task_id=?', task.id).executor_role);
-  assert.deepEqual({ ...f.h.store.get('SELECT binding_id,chat_id,source_message FROM channel_service_tasks WHERE task_id=?', task.id) },
+  assert.equal(copyGet(f.h.store, 'SELECT source_kind FROM task_origins WHERE task_id=?', task.id).source_kind, 'operator');
+  assert.ok(!copyGet(f.h.store, 'SELECT executor_role FROM task_origins WHERE task_id=?', task.id).executor_role);
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT binding_id,chat_id,source_message FROM channel_service_tasks WHERE task_id=?', task.id)) },
     { binding_id: binding.id, chat_id: f.chat.id, source_message: created.value.operation_id });
   // A dispatch group can add an instruction and cancel this task, but only write can change its contract.
   script = (body, res, seen) => !seen.length ? call(res, 'read_project_task', { repository: repo(101), task_id: task.id })
@@ -652,27 +650,28 @@ test('the dispatch level hands work to a project only through its Manager: creat
   const [, changed, , cancelled] = observations(f.requests.find(r => observations(r).length === 4));
   assert.equal(changed.error, 'operation_not_allowed');
   assert.equal(cancelled.state, 'succeeded', JSON.stringify(cancelled)); assert.equal(cancelled.operation, 'task.cancel');
-  assert.equal(f.h.store.get('SELECT status FROM tasks WHERE id=?', task.id).status, 'cancelled');
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', task.id).status, 'cancelled');
   // The finished task wakes the group assistant to report back to the group, and that report joins only this binding's context.
   const report = await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('已取消') && JSON.stringify(s.content).includes(repo(101))));
   assert.match(JSON.stringify(report.content), /修复群聊卡片链接|卡片/);
-  assert.ok(f.h.store.get("SELECT 1 FROM channel_service_turns WHERE chat_id=? AND source_message LIKE 'task_result:%' AND state='completed'", f.chat.id));
+  assert.ok((await channelGet(f.h.store, "SELECT 1 FROM channel_service_turns WHERE chat_id=? AND source_message LIKE 'task_result:%' AND state='completed'", f.chat.id)));
   // The local Feishu fixture names each sent message remote-<position>; read the scope of this report, not of earlier replies.
   const remote = 'remote-' + (f.wire.sent.indexOf(report) + 1);
-  const scoped = await until(() => f.h.store.get('SELECT * FROM channel_message_scopes WHERE chat_id=? AND message_id=?', f.chat.id, remote));
-  assert.equal(scoped.project_id, 'binding:' + binding.id); assert.equal(scoped.fence, f.service.serviceBindings.fence(f.chat.id));
+  const scoped = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_message_scopes WHERE chat_id=? AND message_id=?', f.chat.id, remote)));
+  assert.equal(scoped.project_id, 'binding:' + binding.id); assert.equal(scoped.fence, (await f.service.serviceBindings.fence(f.chat.id)));
   // A group without delegation can no longer create or resume the work it delegated, and its tasks stop at the next source check.
-  const event = f.h.store.secrets.open(f.h.store.get('SELECT payload FROM channel_inbox WHERE id=?', created.value.operation_id).payload, 'channel-event:' + created.value.operation_id);
-  f.service.serviceBindings.guardCommand(f.h.store.get('SELECT * FROM channel_service_bindings'), command, event);
-  assert.doesNotThrow(() => assertManagedExecution(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', task.id)));
+  const event = f.h.store.secrets.open((await channelGet(f.h.store, 'SELECT payload FROM channel_inbox WHERE id=?', created.value.operation_id)).payload, 'channel-event:' + created.value.operation_id);
+  (await f.service.serviceBindings.guardCommand((await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings')), command, event));
+  await assert.doesNotReject(() => assertManagedExecution(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task.id)));
   assert.equal((await f.setLevel({ delegation: 'deny' })).level, 'custom');
-  assert.throws(() => f.service.serviceBindings.guardCommand(f.h.store.get('SELECT * FROM channel_service_bindings'), command, event), { code: 'channel_service_permission_revoked' });
-  assert.throws(() => assertManagedExecution(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', task.id)), { code: 'channel_service_delegation_revoked' });
+  const narrowed = await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings');
+  await assert.rejects(async () => f.service.serviceBindings.guardCommand(narrowed, command, event), { code: 'channel_service_permission_revoked' });
+  await assert.rejects(() => assertManagedExecution(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task.id)), { code: 'channel_service_delegation_revoked' });
 });
 
 test('a group assistant works a side question in its own task with the same tools; only the conclusion returns and a changed scope hides it', async t => {
   const f = await fixture(t); assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings');
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings'));
   const own = body => body.messages[0].content.includes('one of your own independent tasks');
   const ownBodies = [];
   let main;
@@ -686,7 +685,7 @@ test('a group assistant works a side question in its own task with the same tool
   };
   main = (body, res, seen) => !seen.length ? call(res, 'start_own_task', { title: '整理未关闭的 PR', instruction: '列出 bot 仓库未关闭的 PR' }) : say(res, '整理好了：' + seen[0].conclusion);
   // A group scoped to one repository bills group-assistant and that project (#849, #1249).
-  const roleRequests = () => f.h.store.get("SELECT count(*) n FROM model_requests WHERE service_role_id='group-assistant' AND repository_id='101'").n;
+  const roleRequests = () => copyGet(f.h.store, "SELECT count(*) n FROM model_requests WHERE service_role_id='group-assistant' AND repository_id='101'").n;
   const billed = roleRequests();
   assert.equal((await done(f, await post(f.h, f.id, groupMessage('有哪些未关闭的 PR？')))).state, 'completed');
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('整理好了') && JSON.stringify(s.content).includes('#7')));
@@ -695,16 +694,16 @@ test('a group assistant works a side question in its own task with the same tool
   assert.ok(inner.tools.some(t => t.function.name === 'github_read'));
   assert.ok(!inner.tools.some(t => ['start_own_task', 'continue_own_task', 'list_own_tasks', 'send_message', 'set_reply_target', 'set_feishu_card'].includes(t.function.name)));
   assert.equal(JSON.parse(inner.messages[1].content).instruction, '列出 bot 仓库未关闭的 PR');
-  const row = f.h.store.get('SELECT * FROM service_role_own_tasks');
+  const row = copyGet(f.h.store, 'SELECT * FROM service_role_own_tasks');
   assert.equal(row.owner_kind, 'channel'); assert.equal(row.owner_id, binding.id); assert.equal(row.principal_id, binding.principal_id);
   assert.equal(row.state, 'completed'); assert.equal(row.rounds, 1); assert.ok(!row.history.includes('#7'), 'history is sealed');
   // Billed like the turn itself: main turn requests plus the own task's two.
   assert.ok(roleRequests() >= billed + 4);
   // Roster changes retain the exact authorization fence, including its pre-existing context revision.
-  const beforeFence=f.service.serviceBindings.fence(f.chat.id);
-  const source=f.service.turnMessages.event(f.h.store.get("SELECT * FROM channel_inbox WHERE chat_ref=? AND dedup_key LIKE 'message:%' LIMIT 1",f.chat.id));
-  f.service.ledger.accept({...source,kind:'audience_changed'});
-  assert.equal(f.service.serviceBindings.fence(f.chat.id),beforeFence);
+  const beforeFence=(await f.service.serviceBindings.fence(f.chat.id));
+  const source=f.service.turnMessages.event((await channelGet(f.h.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND dedup_key LIKE 'message:%' LIMIT 1",f.chat.id)));
+  await f.service.ledger.accept({...source,kind:'audience_changed'});
+  assert.equal((await f.service.serviceBindings.fence(f.chat.id)),beforeFence);
   // Continue it later: it sees its earlier round; listing shows the latest conclusion.
   main = (body, res, seen) => !seen.length ? call(res, 'list_own_tasks', {}) : seen.length === 1 ? call(res, 'continue_own_task', { task_id: seen[0].own_tasks[0].task_id, instruction: '再看看有没有草稿 PR' })
     : say(res, '补充：' + seen[1].conclusion);
@@ -714,7 +713,7 @@ test('a group assistant works a side question in its own task with the same tool
   assert.equal(continued.round, 2);
   const second = ownBodies.at(-1);
   assert.match(JSON.parse(second.messages[1].content).own_task.previous_rounds[0].conclusion, /#7/);
-  assert.equal(f.h.store.get('SELECT rounds FROM service_role_own_tasks').rounds, 2);
+  assert.equal(copyGet(f.h.store, 'SELECT rounds FROM service_role_own_tasks').rounds, 2);
   // A changed level changes the group's fence: the old own task is no longer visible or continuable.
   await f.setLevel({ project_tasks: 'read' });
   main = (body, res, seen) => !seen.length ? call(res, 'list_own_tasks', {}) : seen.length === 1 ? call(res, 'continue_own_task', { task_id: row.id, instruction: '继续' }) : say(res, '没有可继续的独立任务。');
@@ -728,7 +727,7 @@ test('a group assistant works a side question in its own task with the same tool
 test('a group assistant reads ten repositories with one tool call each in a single step; each result is bounded by itself (#333)', async t => {
   const f = await fixture(t), ids = ['101', '102', '103', '104', '105', '106', '107', '108', '109', '110'];
   for (const id of ids.slice(2)) await repository(f.admin, f.a.id, id);
-  f.h.store.run("UPDATE repositories SET full_name='agent-test-zone/admin-fixture-'||id,owner_id='10' WHERE id<>'201'");
+  await seedTable(f.h.store, "UPDATE repositories SET full_name='agent-test-zone/admin-fixture-'||id,owner_id='10' WHERE id<>'201'");
   await shareAssistantModel(f);
   const bound = await f.bind({ scope: { kind: 'repositories', repositories: ids } }); assert.equal(bound.status, 200, JSON.stringify(bound.value));
   assert.equal(bound.value.reachable.length, 10);
@@ -746,7 +745,7 @@ test('a group assistant reads ten repositories with one tool call each in a sing
   const row = await done(f, await post(f.h, f.id, groupMessage('这 10 个仓库现在一共有多少未关闭的 PR？')));
   assert.equal(row.state, 'completed', row.error);
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('各有 60 个未关闭的 PR')));
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns ORDER BY created_at DESC LIMIT 1');
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns ORDER BY created_at DESC LIMIT 1'));
   assert.equal(turn.state, 'completed'); assert.equal(turn.tool_calls, 11);
   // Every repository was read once; the second request answers all eleven calls.
   for (const id of ids) assert.ok(f.gh.state.requests.some(r => r.path === `/repos/${repo(id)}/pulls`), id);
@@ -764,16 +763,16 @@ test('a group timer hands work to the Manager like a message would; the task is 
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已交给 Manager。') : call(res, 'create_project_task', { repository: repo(101), request: '修复群聊卡片链接无法点击的问题', contract });
   const created = await f.admin('/api/channels/chats/' + f.chat.id + '/schedules', 'POST', { name: '每周派活', prompt: '把群聊卡片链接的修复交给 bot 仓库的项目团队。', timezone: 'Asia/Shanghai', cron: '0 10 * * 1' });
   assert.equal(created.status, 201, JSON.stringify(created.value));
-  const before = f.h.store.get('SELECT count(*) n FROM tasks').n;
+  const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
   assert.equal((await f.admin('/api/channels/schedules/' + created.value.schedule.id + '/run', 'POST', {})).status, 201);
-  const run = await until(() => f.h.store.get('SELECT * FROM channel_schedule_runs'), r => r && r.state !== 'running');
+  const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs')), r => r && r.state !== 'running');
   assert.equal(run.state, 'completed', run.error);
   // The timer run is the command's source, as a message would be: same binding principal, idempotency and receipt.
   const receipt = observations(f.requests.at(-1))[0];
-  assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt)); assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, before + 1);
-  const command = f.h.store.get('SELECT * FROM management_commands WHERE id=?', receipt.id), binding = f.h.store.get('SELECT * FROM channel_service_bindings');
+  assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt)); assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
+  const command = copyGet(f.h.store, 'SELECT * FROM management_commands WHERE id=?', receipt.id), binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings'));
   assert.equal(command.source_message, 'feishu:schedule:' + run.id); assert.equal(command.source_conversation, f.chat.id); assert.equal(command.principal_id, binding.principal_id);
-  assert.equal(f.h.store.get('SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id).chat_id, f.chat.id);
+  assert.equal((await channelGet(f.h.store, 'SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id)).chat_id, f.chat.id);
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('定时任务「每周派活」') && JSON.stringify(s.content).includes('已交给 Manager')));
   // The finished task wakes the group assistant to report back to the group although no message started it.
   f.modelState.respond = async (body, res) => {
@@ -796,16 +795,16 @@ test('an existing dispatch or mixed binding keeps its original task scope until 
   const view = async () => (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   for (const [project_tasks, delegation, mode] of [['write', 'allow', 'write'], ['write', 'deny', 'custom'], ['read', 'allow', 'custom']]) {
     const previous = { ...bound.value.permissions, project_tasks, delegation };
-    f.h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE chat_id=?', JSON.stringify(previous), f.chat.id);
+    await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE chat_id=?', JSON.stringify(previous), f.chat.id);
     const shown = await view();
     assert.equal(shown.task_mode, mode);
     assert.deepEqual((await f.setLevel(shown.permissions)).permissions, previous, 'round-tripping the old grant is lossless');
-    if (delegation === 'deny') assert.throws(() => table.checkOperation(current(), 'task.create', true), { code: 'operation_not_allowed' });
-    else assert.doesNotThrow(() => table.checkOperation(current(), 'task.create', true));
-    if (project_tasks === 'read') assert.throws(() => table.checkOperation(current(), 'task.cancel', true, 'blocked'), { code: 'operation_not_allowed' });
+    if (delegation === 'deny') await assert.rejects(async () => table.checkOperation(await current(), 'task.create', true), { code: 'operation_not_allowed' });
+    else await table.checkOperation(await current(), 'task.create', true);
+    if (project_tasks === 'read') await assert.rejects(async () => table.checkOperation(await current(), 'task.cancel', true, 'blocked'), { code: 'operation_not_allowed' });
   }
   assert.equal((await f.setLevel({ project_tasks: 'none' })).task_mode, 'none');
-  assert.throws(() => table.checkOperation(current(), 'task.create', true), { code: 'operation_not_allowed' });
+  await assert.rejects(async () => table.checkOperation(await current(), 'task.create', true), { code: 'operation_not_allowed' });
 });
 
 test('four groups in one project enforce task scope in both tool interfaces and on command replay', async t => {
@@ -814,10 +813,10 @@ test('four groups in one project enforce task scope in both tool interfaces and 
   for (const mode of ['none', 'read', 'create', 'write']) {
     const chat = 'oc_' + mode, arrival = groupMessage('discovery', 'ou_alice', chat);
     arrival.event.message.mentions = []; await post(f.h, f.id, arrival);
-    const local = f.h.store.get('SELECT id FROM channel_chats WHERE chat_id=?', chat).id;
+    const local = (await channelGet(f.h.store, 'SELECT id FROM channel_chats WHERE chat_id=?', chat)).id;
     const bound = await f.bind({ scope, permissions: { project_tasks: mode } }, local);
     assert.equal(bound.value.task_mode, mode);
-    groups[mode] = { chat, binding: f.service.serviceBindings.get(local) };
+    groups[mode] = { chat, binding: (await f.service.serviceBindings.get(local)) };
   }
   async function invoke(mode, name, args) {
     let tools;
@@ -849,7 +848,7 @@ test('four groups in one project enforce task scope in both tool interfaces and 
       arguments: { instruction: '修改验收' }, expected_revision });
     assert.equal(generic.result.error, 'channel_service_task_not_owned');
     const binding = groups.create.binding;
-    assert.throws(() => f.service.serviceBindings.guardCommand(binding, { source_conversation: binding.chat_id, project_id: '101',
+    await assert.rejects(async () => f.service.serviceBindings.guardCommand(binding, { source_conversation: binding.chat_id, project_id: '101',
       operation: 'task.cancel', target: JSON.stringify({ project_id: '101', task_id }) }), { code: 'channel_service_task_not_owned' });
   }
   for (const operation of ['contract', 'pause', 'retry', 'cancel']) {
@@ -865,7 +864,7 @@ test('a group task creation refusal names the accepted contract endpoints and cr
   const f = await fixture(t);
   assert.equal((await f.bind()).status, 200);
   assert.equal((await f.setLevel('dispatch')).github_write, 'develop');
-  f.h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   const contract = endpoint => ({ intent: 'development', repository: repo(101), request: '修复卡片登录跳转', contract: { goal: '修复卡片登录跳转', scope: ['static/channels.js'], criteria: ['点击卡片登录按钮能跳转'], endpoint } });
   const requests = [];
   f.modelState.respond = async (body, res) => {
@@ -874,7 +873,7 @@ test('a group task creation refusal names the accepted contract endpoints and cr
     if (seen.at(-1).state === 'failed') return call(res, 'create_project_task', contract('reviewable_pull_request'));
     return say(res, '已交给项目团队修复卡片登录跳转。');
   };
-  const before = f.h.store.get('SELECT count(*) n FROM tasks').n;
+  const before = copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n;
   const row = await done(f, await post(f.h, f.id, groupMessage('让项目团队修复卡片登录跳转')));
   assert.equal(row.state, 'completed', row.error);
   // The schema the model reads states the three values and the development mapping.
@@ -886,17 +885,17 @@ test('a group task creation refusal names the accepted contract endpoints and cr
   const [refused, created] = requests.at(-1).seen;
   assert.equal(refused.state, 'failed'); assert.equal(refused.result.error, 'invalid_task_endpoint');
   assert.deepEqual(refused.result.detail.accepted, ['report', 'review', 'reviewable_pull_request']);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM management_commands WHERE operation='task.create' AND state='failed'").n, 1);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_commands WHERE operation='task.create' AND state='failed'").n, 1);
   assert.equal(created.state, 'succeeded', JSON.stringify(created));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, before + 1);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_service_tasks').n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_service_tasks')).n, 1);
 });
 
 test('explicit group and private requests change another author’s Issue metadata with an audited source', async t => {
   const f = await fixture(t);
   assert.equal((await f.bind({ level: 'comment' })).status, 200);
   // Labels and assignees are issue-tier writes (#1540).
-  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   for (const [kind, issueEvent] of [['service', groupMessage], ['management', envelope]]) {
     let system;
     f.modelState.respond = async (body, res) => {
@@ -909,7 +908,7 @@ test('explicit group and private requests change another author’s Issue metada
     const row = await done(f, await post(f.h, f.id, issueEvent('给 #12 加 bug 标签，指派给 alice')));
     assert.equal(row.state, 'completed', row.error);
     assert.match(system, /explicit request in this (group|conversation)/i);
-    const writes = f.h.store.all("SELECT path,actor FROM github_writes WHERE state='sent' ORDER BY path")
+    const writes = copyAll(f.h.store, "SELECT path,actor FROM github_writes WHERE state='sent' ORDER BY path")
       .filter(w => JSON.parse(w.actor).kind === kind);
     assert.deepEqual(writes.map(w => w.path), ['/issues/12/assignees', '/issues/12/labels']);
     for (const w of writes) assert.ok(JSON.parse(w.actor).source_message);
@@ -921,7 +920,7 @@ test('a group whose level writes Issues files one in a repository in scope with 
   assert.equal((await f.bind()).status, 200);
   await f.setLevel({ github_write: 'issue' });
   // The project's capability ceiling (#850) is the top of the group's tier: a new Issue needs issue (#1540).
-  f.h.store.run("UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
+  await seedTable(f.h.store, "UPDATE policies SET capability_ceiling='issue' WHERE repository_id='101'");
   const write = (repository, key) => ['github_write', { repository, method: 'POST', path: '/issues', key, body: { title: 'Parser drops the last line', body: 'Reported in the group by @carol.' } }];
   f.modelState.respond = async (body, res) => {
     offered.push(body.tools.map(tool => tool.function.name));
@@ -946,7 +945,7 @@ test('a group whose level writes Issues files one in a repository in scope with 
   const minted = f.gh.state.requests.filter(r => r.path.endsWith('/access_tokens')).map(r => r.body.permissions);
   assert.ok(minted.some(p => JSON.stringify(p) === JSON.stringify({ issues: 'write', metadata: 'read' })));
   assert.ok(minted.every(p => Object.entries(p).every(([name, level]) => level === 'read' || name === 'issues')));
-  const ledger = f.h.store.get("SELECT * FROM github_writes WHERE state='sent'"), actor = JSON.parse(ledger.actor);
+  const ledger = copyGet(f.h.store, "SELECT * FROM github_writes WHERE state='sent'"), actor = JSON.parse(ledger.actor);
   assert.deepEqual([ledger.repository_id, ledger.method, ledger.path, ledger.status, ledger.html_url], ['101', 'POST', '/issues', 201, 'https://github.com/agent-test-zone/admin-fixture-101/issues/44']);
   assert.deepEqual([actor.kind, actor.service_role_id, actor.conversation_id], ['service', 'group-assistant', f.chat.id]); assert.ok(actor.grantor_id);
   // With Issues read only, the tool is not offered and a call the model makes anyway is refused before GitHub.
@@ -965,7 +964,7 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   // Starting a workflow is a develop write (#1540): a group that creates tasks reads as develop, one at comment as issue.
   const level = await f.setLevel('dispatch');
   assert.deepEqual([level.level, level.github_write, level.permissions.github_actions], ['dispatch', 'develop', 'read']);
-  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  await seedTable(h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   const nightly = ['github_write', { repository: repo(101), method: 'POST', path: '/actions/workflows/nightly.yml/dispatches', key: 'nightly', body: { ref: 'main' } }];
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '已触发 Nightly。') : call(res, ...nightly);
   const row = await done(f, await post(h, f.id, groupMessage('bot 跑一下 Nightly')));
@@ -978,7 +977,7 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   const sent = f.gh.state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/dispatches'));
   assert.deepEqual(sent.map(r => r.body), [{ ref: 'main', return_run_details: true }]);
   assert.ok(f.gh.state.requests.filter(r => r.path.endsWith('/access_tokens')).some(r => JSON.stringify(r.body.permissions) === JSON.stringify({ actions: 'write', metadata: 'read' })));
-  assert.equal(h.store.get("SELECT html_url FROM github_writes WHERE state='sent' AND path LIKE '/actions/%'").html_url, 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001');
+  assert.equal(copyGet(h.store, "SELECT html_url FROM github_writes WHERE state='sent' AND path LIKE '/actions/%'").html_url, 'https://github.com/agent-test-zone/admin-fixture-101/actions/runs/9001');
   // A comment group (issue tier) reruns runs but does not start one: refused before GitHub.
   assert.equal((await f.setLevel('comment')).level, 'comment');
   f.modelState.respond = async (body, res) => observations(body).length ? say(res, '不能触发。') : call(res, ...nightly);
@@ -989,52 +988,52 @@ test('a develop group starts a workflow someone asks for and gets its run link, 
   // A comment binding saved before #1072 (per-resource writes, before the ladder) read Actions: on its own it now reads as
   // custom. The upgrade gives it Actions write once, so it reads as comment again, without a new revision or fence: the
   // group's history and computer stay. Nothing rewrites it onto the ladder (#1540): it reads as the issue tier as saved.
-  const binding = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
+  const binding = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
   const legacy = { github_issues: 'write', github_pull_requests: 'write', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read',
     project_tasks: 'none', project_memory: 'read', project_configuration: 'none', schedules: 'none' };
-  h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), binding.id);
+  await seed(h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), binding.id);
   const view = async () => (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.equal((await view()).level, 'custom');
-  const fence = new ChannelServiceBindings(h.store, undefined).fence(f.chat.id);
-  h.store.run("DELETE FROM settings WHERE key='channel_service_binding_actions_write_migrated'");
+  const fence = await new ChannelServiceBindings(h.store, undefined).fence(f.chat.id);
+  await h.store.settings.remove('channel_service_binding_actions_write_migrated');
   await h.stop(); await h.start();
   const upgraded = await view();
   assert.deepEqual([upgraded.level, upgraded.permissions.github_actions, upgraded.github_write, upgraded.revision], ['comment', 'write', 'issue', binding.revision]);
-  assert.equal(new ChannelServiceBindings(h.store, undefined).fence(f.chat.id), fence);
-  assert.equal(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings WHERE id=?', binding.id).permissions).github_write, undefined);
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='channel.service_binding.actions_write_migrated'").n, 1);
+  assert.equal(await new ChannelServiceBindings(h.store, undefined).fence(f.chat.id), fence);
+  assert.equal(JSON.parse((await channelGet(h.store, 'SELECT permissions FROM channel_service_bindings WHERE id=?', binding.id)).permissions).github_write, undefined);
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE action='channel.service_binding.actions_write_migrated'")).n, 1);
 });
 
 test('a project administrator binds one group at read and another at dispatch; every member of the dispatch group creates tasks, nobody in the read group writes (#849)', async t => {
   const f = await fixture(t), { h } = f, bindings = f.service.serviceBindings;
   const second = groupMessage('Second group discussion', 'ou_alice', 'oc_group_2'); second.event.message.mentions = []; await post(h, f.id, second);
-  const chatB = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group_2'");
+  const chatB = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group_2'"));
   // A project administrator of 101 only, no super administrator involved.
-  const admin = maintainer(f, 'project-admin', ['101'], 'ou_project_admin');
+  const admin = await maintainer(f, 'project-admin', ['101'], 'ou_project_admin');
   const scope = { kind: 'repositories', repositories: ['101'] };
   const a = await bindings.configure(admin, f.chat.id, { model_id: f.assistantModel.id, scope, level: 'read', enabled: true, expected_revision: 0 });
-  scriptedGroup(h.store, f.chat.id);
+  await scriptedGroup(h.store, f.chat.id);
   const b = await bindings.configure(admin, chatB.id, { model_id: f.assistantModel.id, scope, level: 'dispatch', enabled: true, expected_revision: 0 });
-  scriptedGroup(h.store, chatB.id);
+  await scriptedGroup(h.store, chatB.id);
   assert.deepEqual([a.level, b.level, a.owner, b.owner], ['read', 'dispatch', 'project-admin', 'project-admin']);
   assert.equal(b.permissions.github_contents, 'read', 'dispatch never includes Contents write');
-  const grants = chat => JSON.parse(h.store.get("SELECT g.capabilities FROM scoped_grants g JOIN channel_service_bindings b ON b.principal_id=g.principal_id WHERE b.chat_id=?", chat).capabilities);
-  assert.deepEqual([grants(f.chat.id), grants(chatB.id)], [['tasks.read', 'knowledge.read'], ['tasks.read', 'tasks.write', 'knowledge.read']]);
+  const grants = async chat => JSON.parse((await channelGet(h.store, "SELECT g.capabilities FROM scoped_grants g JOIN channel_service_bindings b ON b.principal_id=g.principal_id WHERE b.chat_id=?", chat)).capabilities);
+  assert.deepEqual([(await grants(f.chat.id)), (await grants(chatB.id))], [['tasks.read', 'knowledge.read'], ['tasks.read', 'tasks.write', 'knowledge.read']]);
   let offered;
   const create = (seen, res, request) => seen.length ? say(res, '已处理。') : call(res, 'create_project_task', { repository: repo(101), request, contract });
   // Group B: a member without a platform account and one with only read access both hand work to the Manager.
-  knowledgeActor(h.store, 'reader', '101', ['tasks.read']); bindFixture(h, f.id, 'reader', 'ou_reader');
+  await knowledgeActor(h.store, 'reader', '101', ['tasks.read']); await bindFixture(h, f.id, 'reader', 'ou_reader');
   for (const [speaker, request] of [['ou_stranger', '外部成员请求修复卡片链接'], ['ou_reader', '只读成员请求补充回归测试']]) {
     f.modelState.respond = async (body, res) => { offered = body.tools.map(tool => tool.function.name); return create(observations(body), res, request); };
     assert.equal((await done(f, await post(h, f.id, groupMessage(request, speaker, 'oc_group_2')))).state, 'completed');
     const receipt = observations(f.requests.at(-1))[0];
     assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
-    assert.equal(h.store.get('SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id).chat_id, chatB.id);
+    assert.equal((await channelGet(h.store, 'SELECT chat_id FROM channel_service_tasks WHERE task_id=?', receipt.result.id)).chat_id, chatB.id);
     assert.ok(offered.includes('create_project_task') && offered.includes('manage_project_task') && offered.includes('github_write'));
   }
-  assert.equal(h.store.get("SELECT count(*) n FROM external_identities WHERE external_actor='ou_stranger'").n, 0, 'the speaker never needed an account');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM external_identities WHERE external_actor='ou_stranger'").n, 0, 'the speaker never needed an account');
   // Group A: neither a task nor a GitHub write, whoever asks, and a forced call is refused before anything is sent.
-  const tasks = h.store.get('SELECT count(*) n FROM tasks').n;
+  const tasks = copyGet(h.store, 'SELECT count(*) n FROM tasks').n;
   for (const [name, args] of [['create_project_task', { repository: repo(101), request: '不该创建', contract }],
     ['github_write', { repository: repo(101), method: 'POST', path: '/issues', key: 'read-group', body: { title: 'No' } }]]) {
     f.modelState.respond = async (body, res) => { offered = body.tools.map(tool => tool.function.name); return observations(body).length ? say(res, '本群只读。') : call(res, name, args); };
@@ -1042,7 +1041,7 @@ test('a project administrator binds one group at read and another at dispatch; e
     assert.equal(observations(f.requests.at(-1))[0].error, 'tool_not_allowed');
     for (const tool of ['create_project_task', 'manage_project_task', 'github_write']) assert.ok(!offered.includes(tool), tool);
   }
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, tasks);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, tasks);
   assert.ok(!f.gh.state.requests.some(r => r.method === 'POST' && r.path.endsWith('/issues')));
 });
 
@@ -1063,9 +1062,9 @@ test('a binding takes a level or individual items; levels are exact sets and Git
   const comment = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.deepEqual([comment.github_write, comment.permissions.github_write, comment.permissions.github_issues], ['issue', 'issue', 'read']);
   // Each save says what changed in what the group may do (#1540): its tier, task mode and scope, before and after.
-  const configured = h => h.store.all("SELECT resource_id FROM audit WHERE action='channel.service_binding.configured' ORDER BY rowid").map(row => row.resource_id);
-  assert.match(configured(f.h)[0], /: github_write - -> comment, project_tasks - -> none, scope - -> repositories$/);
-  assert.match(configured(f.h)[1], /: github_write comment -> issue$/);
+  const configured = async h => (await auditAll(h.store, "SELECT resource_id FROM audit WHERE action='channel.service_binding.configured' ORDER BY rowid")).map(row => row.resource_id);
+  assert.match((await configured(f.h))[0], /: github_write - -> comment, project_tasks - -> none, scope - -> repositories$/);
+  assert.match((await configured(f.h))[1], /: github_write comment -> issue$/);
   const merging = await f.setLevel({ github_write: 'merge' });
   assert.deepEqual([merging.level, merging.github_write, merging.permissions.github_contents], ['custom', 'merge', 'read']);
   // Choosing items that equal a level reads as that level again.
@@ -1089,54 +1088,57 @@ test('upgrading from pre-#1249 migrates role permissions, model, prompt and harn
   const f = await fixture(t), { h } = f;
   // Seed pre-#1249 legacy service_roles rows directly, as an existing deployment before upgrade holds them.
   const now = new Date().toISOString();
-  h.store.run(`INSERT INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
+  await seed(h.store, `INSERT INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
     VALUES('custom-legacy',0,1,'派活助手','负责协助派活','先说结论。',?,?,NULL,1,?,?,'pi')`,
     f.assistantModel.id, JSON.stringify({ conversation_history: 'read', github: 'read', project_tasks: 'none', delegation: 'allow' }), now, now);
-  h.store.run(`INSERT OR REPLACE INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
+  await seed(h.store, `INSERT OR REPLACE INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
     VALUES('repository-assistant',1,1,'仓库问答助手','群聊默认推荐的助手：查询 GitHub Issue 和 PR、解释代码仓，不给工作角色派活。','',?,?,NULL,1,?,?,'native')`,
     f.assistantModel.id, JSON.stringify({ github: 'read' }), now, now);
   const second = groupMessage('Second group discussion', 'ou_alice', 'oc_group_2'); second.event.message.mentions = []; await post(h, f.id, second);
-  const chatB = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group_2'");
+  const chatB = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group_2'"));
   assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
   assert.equal((await f.bind({}, chatB.id)).status, 200);
   // Rewind both bindings to their pre-#849 / pre-#1249 on-disk shape: legacy service_role_id, NULL permissions/model_id/prompt.
-  h.store.run("UPDATE channel_service_bindings SET service_role_id='custom-legacy',permissions=NULL,model_id=NULL,prompt=NULL,harness='native' WHERE chat_id=?", f.chat.id);
-  h.store.run("UPDATE channel_service_bindings SET service_role_id='repository-assistant',permissions=NULL,model_id=NULL,prompt=NULL,harness='native' WHERE chat_id=?", chatB.id);
-  const previousFence = chat => {
-    const binding = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat), role = serviceRole(h.store, binding.service_role_id);
-    return digest(JSON.stringify({ context: h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat).context_revision,
+  await seed(h.store, "UPDATE channel_service_bindings SET service_role_id='custom-legacy',permissions=NULL,model_id=NULL,prompt=NULL,harness='native' WHERE chat_id=?", f.chat.id);
+  await seed(h.store, "UPDATE channel_service_bindings SET service_role_id='repository-assistant',permissions=NULL,model_id=NULL,prompt=NULL,harness='native' WHERE chat_id=?", chatB.id);
+  const previousFence = async chat => {
+    const binding = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat)), role = serviceRole(h.store, binding.service_role_id);
+    return digest(JSON.stringify({ context: (await channelGet(h.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat)).context_revision,
       binding: [binding.id, binding.revision, binding.enabled, revision(h.store, binding.principal_id)], role: [role.id, role.enabled, role.permissions],
-      grants: h.store.all("SELECT * FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", binding.principal_id)
+      grants: copyAll(h.store, "SELECT * FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", binding.principal_id)
         .map(g => [g.id, revision(h.store, g.grantor_id)]) }));
   };
-  const fences = [previousFence(f.chat.id), previousFence(chatB.id)], revisions = h.store.all('SELECT revision FROM channel_service_bindings ORDER BY chat_id').map(r => r.revision);
+  const fences = [(await previousFence(f.chat.id)), (await previousFence(chatB.id))], revisions = (await channelAll(h.store, 'SELECT revision FROM channel_service_bindings ORDER BY chat_id')).map(r => r.revision);
   // Seed a pre-upgrade own task under the legacy service_role_id and fence.
-  const bindingA = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
+  const bindingA = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
   new OwnTasks(h.store);
-  h.store.run(`INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at)
+  await seed(h.store, `INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at)
     VALUES('own-legacy-1','custom-legacy','channel',?,?,?,'升级前分析','completed',?,1,1)`,
     bindingA.id, bindingA.principal_id, fences[0], h.store.secrets.seal({ rounds: [{ instruction: '核对', conclusion: '正常', at: 1 }] }, 'own-task:own-legacy-1'));
   await h.stop(); await h.start();
   // The restarted store has migrated permissions + inline assistant fields without incrementing revision or rotating fences.
   const restarted = new ChannelServiceBindings(h.store, undefined);
-  assert.deepEqual([restarted.fence(f.chat.id), restarted.fence(chatB.id)], fences);
-  assert.deepEqual(h.store.all('SELECT revision FROM channel_service_bindings ORDER BY chat_id').map(r => r.revision), revisions);
+  assert.deepEqual([await restarted.fence(f.chat.id), await restarted.fence(chatB.id)], fences);
+  assert.deepEqual((await channelAll(h.store, 'SELECT revision FROM channel_service_bindings ORDER BY chat_id')).map(r => r.revision), revisions);
   // Pre-upgrade own tasks remain accessible under the preserved fence & legacy service_role_id.
-  assert.deepEqual(new OwnTasks(h.store).list({ service_role_id: 'custom-legacy', kind: 'channel', owner_id: bindingA.id, principal_id: bindingA.principal_id, fence: restarted.fence(f.chat.id) }).own_tasks.map(r => r.task_id), ['own-legacy-1']);
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='channel.service_binding.level_migrated'").n, 2);
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='channel.service_binding.assistant_migrated'").n, 2);
+  assert.deepEqual((await new OwnTasks(h.store).list({ service_role_id: 'custom-legacy', kind: 'channel', owner_id: bindingA.id, principal_id: bindingA.principal_id, fence: await restarted.fence(f.chat.id) })).own_tasks.map(r => r.task_id), ['own-legacy-1']);
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE action='channel.service_binding.level_migrated'")).n, 2);
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE action='channel.service_binding.assistant_migrated'")).n, 2);
   const views = (await f.admin('/api/channels/service-bindings')).value.bindings, view = chat => views.find(b => b.chat_id === chat);
   assert.deepEqual([view(chatB.id).github_level, view(chatB.id).task_mode, view(chatB.id).permissions.project_memory], ['read', 'none', 'none']);
   // Saved on Native before the upgrade: Native is gone (#1257), so the group runs on Pi.
   assert.equal(view(chatB.id).harness, 'pi');
   assert.match(view(chatB.id).prompt, /由本群的权限档位决定/);
+  const [repositoryRole] = await h.store.pg.sql`SELECT responsibility,harness FROM service_roles WHERE id='repository-assistant'`;
+  assert.match(repositoryRole.responsibility, /由本群的权限档位决定/);
+  assert.equal(repositoryRole.harness, 'pi');
   assert.deepEqual([view(f.chat.id).level, view(f.chat.id).model_id, view(f.chat.id).harness, view(f.chat.id).permissions.legacy_delegation_controls],
     ['custom', f.assistantModel.id, 'pi', 'allow']);
   assert.equal(view(f.chat.id).prompt, '负责协助派活\n\n先说结论。');
   // Mutating the retired service_roles row no longer affects the migrated binding's model, prompt or permissions.
-  h.store.run("UPDATE service_roles SET permissions=?,prompt='已被废弃',model_id=NULL WHERE id='custom-legacy'", JSON.stringify({ github: 'none', delegation: 'deny' }));
+  await seed(h.store, "UPDATE service_roles SET permissions=?,prompt='已被废弃',model_id=NULL WHERE id='custom-legacy'", JSON.stringify({ github: 'none', delegation: 'deny' }));
   // The migrated binding answers through the in-process fixture model on the scripted test driver.
-  scriptedGroup(h.store, f.chat.id);
+  await scriptedGroup(h.store, f.chat.id);
   let system;
   f.modelState.respond = async (body, res) => {
     system = body.messages[0].content; const seen = observations(body);
@@ -1152,24 +1154,24 @@ test('upgrading from pre-#1249 migrates role permissions, model, prompt and harn
   assert.match(system, /负责协助派活[^]*先说结论/);
   assert.doesNotMatch(system, /已被废弃/);
   // An untouched legacy binding whose legacy service role is disabled (e.g. by project deletion) pauses until re-saved.
-  h.store.run("UPDATE service_roles SET enabled=0 WHERE id='custom-legacy'");
+  await seed(h.store, "UPDATE service_roles SET enabled=0 WHERE id='custom-legacy'");
   const disabledView = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.deepEqual([disabledView.state, disabledView.error], ['paused', 'service_role_unavailable']);
   const recovered = await f.bind({ scope: { kind: 'repositories', repositories: ['101'] }, model_id: f.assistantModel.id, prompt: '恢复后的提示', expected_revision: disabledView.revision });
   assert.equal(recovered.status, 200, JSON.stringify(recovered.value));
   assert.deepEqual([recovered.value.state, recovered.value.error], ['active', null]);
-  assert.equal(h.store.get('SELECT service_role_id FROM channel_service_bindings WHERE chat_id=?', f.chat.id).service_role_id, 'group-assistant');
+  assert.equal((await channelGet(h.store, 'SELECT service_role_id FROM channel_service_bindings WHERE chat_id=?', f.chat.id)).service_role_id, 'group-assistant');
 });
 
 test('max-length legacy responsibility (2000) + prompt (32000) migrates losslessly and stays editable up to 35000 chars (#1249)', async t => {
   const f = await fixture(t), { h } = f;
   const now = new Date().toISOString();
   const maxResp = 'r'.repeat(2000), maxPrompt = 'p'.repeat(32000);
-  h.store.run(`INSERT INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
+  await seed(h.store, `INSERT INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
     VALUES('max-legacy',0,1,'超长角色',?,?,?,?,NULL,1,?,?,'native')`,
     maxResp, maxPrompt, f.assistantModel.id, JSON.stringify({ github: 'read' }), now, now);
   assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
-  h.store.run("UPDATE channel_service_bindings SET service_role_id='max-legacy',prompt=NULL,model_id=NULL WHERE chat_id=?", f.chat.id);
+  await seed(h.store, "UPDATE channel_service_bindings SET service_role_id='max-legacy',prompt=NULL,model_id=NULL WHERE chat_id=?", f.chat.id);
   await h.stop(); await h.start();
   const migrated = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.equal(migrated.prompt.length, 34002);
@@ -1186,12 +1188,12 @@ test('max-length legacy responsibility (2000) + prompt (32000) migrates lossless
 
 test('organization scope refuses restricted shared models when empty and pauses fail-closed if a new unauthorized repo joins (#1249)', async t => {
   const f = await fixture(t), { h } = f, bindings = f.service.serviceBindings;
-  const tenant = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  const tenant = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
   // Create a restricted shared model covering current org repos 101 & 102 only.
   const restricted = (await f.admin('/api/models', 'POST', { model_name: 'Org-restricted shared', api_url: f.assistantModel.api_url, api_key: 'fixture-provider-key' })).value.model;
   await f.admin('/api/models/' + restricted.id + '/projects', 'PUT', { repository_ids: ['101', '102'] });
   // Empty organization refuses a restricted shared model.
-  h.store.run("INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:99','github.com','99','empty-org')");
+  await seedTable(h.store, "INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:99','github.com','99','empty-org')");
   const emptyRefused = await f.bind({ scope: { kind: 'organization', organization: 'github.com:99' }, model_id: restricted.id });
   assert.deepEqual([emptyRefused.status, emptyRefused.value.error], [409, 'channel_service_model_unavailable']);
   // Organization scope with 101 & 102 accepts the restricted shared model because every current repo is authorized.
@@ -1199,10 +1201,10 @@ test('organization scope refuses restricted shared models when empty and pauses 
   assert.equal(bound.status, 200, JSON.stringify(bound.value));
   assert.equal(bound.value.state, 'active');
   // A new repository 103 joins the organization without authorizing the restricted model -> binding pauses fail-closed.
-  const accountId = h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id;
+  const accountId = copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id;
   await repository(f.admin, accountId, '103');
-  h.store.run('INSERT OR REPLACE INTO identity_projects(project_id,tenant_id) VALUES(?,?)', '103', tenant);
-  const pausedView = bindings.view(bindings.get(f.chat.id));
+  await seedTable(h.store, 'INSERT OR REPLACE INTO identity_projects(project_id,tenant_id) VALUES(?,?)', '103', tenant);
+  const pausedView = (await bindings.view((await bindings.get(f.chat.id))));
   assert.deepEqual([pausedView.state, pausedView.error, pausedView.model_gaps], ['paused', 'channel_service_model_unavailable', ['fixture/project-103']]);
   const callsBefore = f.requests.length;
   f.modelState.respond = async (_body, res) => say(res, '不应回答');
@@ -1219,41 +1221,41 @@ test('deleteProjectRecords clears group binding model_id, bumps revision and wri
   const bound = await f.bind({ scope: { kind: 'repositories', repositories: ['101'] }, model_id: own.id });
   assert.equal(bound.status, 200, JSON.stringify(bound.value));
   assert.deepEqual([bound.value.model_id, bound.value.revision], [own.id, 1]);
-  deleteProjectRecords(h.store, '101');
-  const after = h.store.get('SELECT id,model_id,revision FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
+  await removeProjectRecords(h.store, '101');
+  const after = (await channelGet(h.store, 'SELECT id,model_id,revision FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
   assert.deepEqual([after.model_id, after.revision], [null, 2]);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='channel.service_binding.model_cleared' AND resource_id=?", after.id));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='channel.service_binding.model_cleared' AND resource_id=?", after.id)));
 });
 
 /** A project administrator as the console sees one: a platform account with config.write on the given projects. */
-function projectAdmin(f, name, projects, open_id) {
-  const context = maintainer(f, name, projects, open_id);
+async function projectAdmin(f, name, projects, open_id) {
+  const context = await maintainer(f, name, projects, open_id);
   return { context, user: { id: name, username: name, role: 'project_admin', csrf: '', repositories: projects, context } };
 }
-const roles = (f, user, method, path, body = {}) => { try { return { status: 200, value: serviceRolesApi(f.h.store, user, method, path, body) }; } catch (error) { return { status: error.status, value: { error: error.code, detail: error.detail } }; } };
+const roles = async (f, user, method, path, body = {}) => { try { return { status: 200, value: await serviceRolesApi(f.h.store, user, method, path, body) }; } catch (error) { return { status: error.status, value: { error: error.code, detail: error.detail } }; } };
 
 test('a project administrator configures a group directly with a project model or shared model and custom prompt, including multi-repo groups (#849, #1249)', async t => {
   const f = await fixture(t), { h } = f, bindings = f.service.serviceBindings;
   const second = groupMessage('Second group discussion', 'ou_alice', 'oc_group_2'); second.event.message.mentions = []; await post(h, f.id, second);
-  const chatB = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group_2'");
-  const pa = projectAdmin(f, 'project-admin', ['101', '102'], 'ou_project_admin');
+  const chatB = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group_2'"));
+  const pa = await projectAdmin(f, 'project-admin', ['101', '102'], 'ou_project_admin');
   const own = (await f.admin('/api/models', 'POST', { repository_id: '101', model_name: 'Project 101 model', api_url: f.assistantModel.api_url, api_key: 'fixture-provider-key' })).value.model;
   // Project admins cannot access /api/service-roles; group models and prompts are set directly on each binding.
-  assert.deepEqual(roles(f, pa.user, 'GET', '/api/service-roles').value.service_roles, []);
-  assert.equal(roles(f, pa.user, 'POST', '/api/service-roles', { project_id: '101', name: 'x' }).value.error, 'super_admin_required');
+  assert.deepEqual((await roles(f, pa.user, 'GET', '/api/service-roles')).value.service_roles, []);
+  assert.equal((await roles(f, pa.user, 'POST', '/api/service-roles', { project_id: '101', name: 'x' })).value.error, 'super_admin_required');
   // Single-repo group with project 101's own model and custom prompt: succeeds and bills project 101.
   const bound = await bindings.configure(pa.context, f.chat.id, { model_id: own.id, prompt: '先给结论。', scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: 0 });
-  scriptedGroup(h.store, f.chat.id);
+  await scriptedGroup(h.store, f.chat.id);
   assert.deepEqual([bound.state, bound.model_id, bound.model.project_id, bound.prompt], ['active', own.id, '101', '先给结论。']);
   // Project 101's own model cannot cover a 2-repo group; refusal names project 102.
   await assert.rejects(bindings.configure(pa.context, chatB.id, { model_id: own.id, prompt: '跨仓问答。', scope: { kind: 'repositories', repositories: ['101', '102'] }, enabled: true, expected_revision: 0 }),
     error => error.code === 'channel_service_model_unavailable' && JSON.stringify(error.detail) === JSON.stringify({ projects: [repo(102)] }));
   // With a shared model covering both repos, the project admin configures a multi-repo group with a custom prompt without needing a super admin!
   const multi = await bindings.configure(pa.context, chatB.id, { model_id: f.assistantModel.id, prompt: '先汇总双仓差异。', scope: { kind: 'repositories', repositories: ['101', '102'] }, enabled: true, expected_revision: 0 });
-  scriptedGroup(h.store, chatB.id);
+  await scriptedGroup(h.store, chatB.id);
   assert.deepEqual([multi.state, multi.model_id, multi.prompt], ['active', f.assistantModel.id, '先汇总双仓差异。']);
   // Organization scope refuses a project-owned model.
-  const tenant = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  const tenant = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
   await assert.rejects(bindings.configure(resolvePrincipalActor(h.store, f.principal, null), f.chat.id, { model_id: own.id, scope: { kind: 'organization', organization: tenant }, enabled: true, expected_revision: 1 }),
     { code: 'shared_model_required' });
   // Listed models for project-admin expose 101's own model and authorized shared model, never 201's.
@@ -1263,7 +1265,7 @@ test('a project administrator configures a group directly with a project model o
   // Turns use the binding's model and custom prompt, and single-repo group bills project 101.
   f.modelState.respond = async (body, res) => say(res, '项目专属助手已回答。');
   assert.equal((await done(f, await post(h, f.id, groupMessage('你好')))).state, 'completed');
-  const billed = h.store.all('SELECT repository_id,service_role_id,model_id FROM model_requests WHERE conversation_id=?', f.chat.id).map(r => ({ ...r }));
+  const billed = copyAll(h.store, 'SELECT repository_id,service_role_id,model_id FROM model_requests WHERE conversation_id=?', f.chat.id).map(r => ({ ...r }));
   assert.ok(billed.length && billed.every(r => r.repository_id === '101' && r.service_role_id === 'group-assistant' && r.model_id === own.id), JSON.stringify(billed));
   assert.match(f.requests.at(-1).messages[0].content, /maintainers of this group assistant[^]*先给结论/);
 });
@@ -1279,7 +1281,7 @@ test('a group may only use a model every project in its scope has: saves and eac
   // A group over one repository bills it; its model is checked against that repository per request too.
   f.modelState.respond = async (body, res) => say(res, '已回答。');
   assert.equal((await done(f, await post(h, f.id, groupMessage('第一次提问')))).state, 'completed');
-  assert.ok(h.store.all('SELECT repository_id FROM model_requests WHERE conversation_id=?', f.chat.id).every(r => r.repository_id === '101'));
+  assert.ok(copyAll(h.store, 'SELECT repository_id FROM model_requests WHERE conversation_id=?', f.chat.id).every(r => r.repository_id === '101'));
   // Changing the binding to a model the group's project lacks is refused, naming the project.
   const lacking = (await f.admin('/api/models', 'POST', { model_name: 'Unshared', api_url: f.assistantModel.api_url, api_key: 'fixture-provider-key' })).value.model;
   await f.admin('/api/models/' + lacking.id + '/projects', 'PUT', { repository_ids: [] });
@@ -1301,24 +1303,24 @@ test('upgrading authorizes each enabled group\'s shared model to the projects it
   const f = await fixture(t), { h } = f;
   assert.equal((await f.bind()).status, 200);
   // Before the model rule a group's model needed no authorization to its projects.
-  h.store.run('DELETE FROM model_projects WHERE model_id=?', f.assistantModel.id);
-  h.store.run("DELETE FROM settings WHERE key='channel_service_binding_models_migrated'");
+  await seed(h.store, 'DELETE FROM model_projects WHERE model_id=?', f.assistantModel.id);
+  await h.store.settings.remove('channel_service_binding_models_migrated');
   await h.stop(); await h.start();
-  assert.deepEqual(h.store.all('SELECT repository_id FROM model_projects WHERE model_id=? ORDER BY repository_id', f.assistantModel.id).map(r => r.repository_id), ['101', '102']);
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='model.sharing_migrated'").n, 2);
+  assert.deepEqual(copyAll(h.store, 'SELECT repository_id FROM model_projects WHERE model_id=? ORDER BY repository_id', f.assistantModel.id).map(r => r.repository_id), ['101', '102']);
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE action='model.sharing_migrated'")).n, 2);
   assert.deepEqual((await f.admin('/api/channels/service-bindings')).value.bindings[0].model_gaps, []);
 });
 
 test('removing a project clears group bindings referencing that project\'s own model while leaving shared models intact (#849, #1249)', async t => {
   const f = await fixture(t), { h } = f;
   const second = groupMessage('Second group discussion', 'ou_alice', 'oc_group_2'); second.event.message.mentions = []; await post(h, f.id, second);
-  const chatB = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group_2'");
+  const chatB = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group_2'"));
   const own = (await f.admin('/api/models', 'POST', { repository_id: '101', model_name: 'Project 101 model', api_url: f.assistantModel.api_url, api_key: 'fixture-provider-key' })).value.model;
   assert.equal((await f.bind({ model_id: own.id, scope: { kind: 'repositories', repositories: ['101'] } })).status, 200);
   assert.equal((await f.bind({ model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['102'] } }, chatB.id)).status, 200);
-  h.store.transaction(() => deleteProjectRecords(h.store, '101'));
-  assert.equal(h.store.get('SELECT model_id FROM channel_service_bindings WHERE chat_id=?', f.chat.id).model_id, null);
-  assert.equal(h.store.get('SELECT model_id FROM channel_service_bindings WHERE chat_id=?', chatB.id).model_id, f.assistantModel.id);
+  await removeProjectRecords(h.store, '101');
+  assert.equal((await channelGet(h.store, 'SELECT model_id FROM channel_service_bindings WHERE chat_id=?', f.chat.id)).model_id, null);
+  assert.equal((await channelGet(h.store, 'SELECT model_id FROM channel_service_bindings WHERE chat_id=?', chatB.id)).model_id, f.assistantModel.id);
 });
 
 test('decoupled group permissions default project_memory to read, preserve stored none, allow orthogonal read+dispatch, and always permit computer/browser (#1206)', async t => {
@@ -1337,8 +1339,8 @@ test('decoupled group permissions default project_memory to read, preserve store
   assert.ok(!listed.permission_items.some(item => ['computer', 'browser', 'delegation'].includes(item.id)));
 
   // Existing stored bindings keep project_memory=none while legacy computer/browser deny normalize to always allowed.
-  const bindingRow = h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
-  h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?',
+  const bindingRow = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
+  await seed(h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?',
     JSON.stringify({ ...JSON.parse(bindingRow.permissions), computer: 'deny', browser: 'deny', project_memory: 'none' }), bindingRow.id);
   const preserved = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
   assert.deepEqual([preserved.github_write, preserved.task_mode, preserved.permissions.project_memory], ['comment', 'none', 'none']);
@@ -1385,12 +1387,12 @@ test('upgrading to #1206 preserves the exact authorization fence of pre-#1206 bi
   const f = await fixture(t), { h } = f;
   assert.equal((await f.bind()).status, 200);
   const bindings = new ChannelServiceBindings(h.store, undefined);
-  const bindingRow = () => h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
-  const expectedFence = slotJson => digest(JSON.stringify({
-    context: h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', f.chat.id).context_revision,
-    binding: [bindingRow().id, bindingRow().revision, bindingRow().enabled, revision(h.store, bindingRow().principal_id)],
+  const bindingRow = async () => (await channelGet(h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
+  const expectedFence = async slotJson => digest(JSON.stringify({
+    context: (await channelGet(h.store, 'SELECT context_revision FROM channel_chats WHERE id=?', f.chat.id)).context_revision,
+    binding: [(await bindingRow()).id, (await bindingRow()).revision, (await bindingRow()).enabled, revision(h.store, (await bindingRow()).principal_id)],
     role: ['group-assistant', 1, slotJson],
-    grants: h.store.all("SELECT * FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", bindingRow().principal_id)
+    grants: copyAll(h.store, "SELECT * FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", (await bindingRow()).principal_id)
       .map(g => [g.id, revision(h.store, g.grantor_id)]),
   }));
   const cases = [
@@ -1416,8 +1418,8 @@ test('upgrading to #1206 preserves the exact authorization fence of pre-#1206 bi
     },
   ];
   for (const { raw, expected } of cases) {
-    h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(raw), bindingRow().id);
-    assert.equal(bindings.fence(f.chat.id), expectedFence(JSON.stringify(expected)));
+    await seed(h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(raw), (await bindingRow()).id);
+    assert.equal((await bindings.fence(f.chat.id)), (await expectedFence(JSON.stringify(expected))));
     const listed = (await f.admin('/api/channels/service-bindings')).value.bindings.find(b => b.chat_id === f.chat.id);
     assert.equal(listed.permissions.computer, undefined);
     assert.equal(listed.permissions.browser, undefined);
@@ -1425,19 +1427,19 @@ test('upgrading to #1206 preserves the exact authorization fence of pre-#1206 bi
     assert.equal(listed.permissions.legacy_commands, undefined);
   }
   // Explicitly saving the binding after #1206 increments revision, drops retired keys from storage, and rotates the fence.
-  const beforeFence = bindings.fence(f.chat.id);
-  const updated = await f.bind({ participation: 'questions', expected_revision: bindingRow().revision });
+  const beforeFence = (await bindings.fence(f.chat.id));
+  const updated = await f.bind({ participation: 'questions', expected_revision: (await bindingRow()).revision });
   assert.equal(updated.status, 200, JSON.stringify(updated.value));
-  assert.notEqual(bindings.fence(f.chat.id), beforeFence);
-  const savedRaw = JSON.parse(bindingRow().permissions);
+  assert.notEqual((await bindings.fence(f.chat.id)), beforeFence);
+  const savedRaw = JSON.parse((await bindingRow()).permissions);
   assert.equal(Object.hasOwn(savedRaw, 'computer'), false);
   assert.equal(Object.hasOwn(savedRaw, 'browser'), false);
 });
 
 test('group list_projects and turn seed expose each repository capability_ceiling across mixed ceilings (#1270)', async t => {
   const f = await fixture(t), { h } = f;
-  h.store.run("UPDATE policies SET capability_ceiling='comment',review_enabled=1,development_enabled=0 WHERE repository_id='101'");
-  h.store.run("UPDATE policies SET capability_ceiling='develop',review_enabled=1,development_enabled=1 WHERE repository_id='102'");
+  await seedTable(h.store, "UPDATE policies SET capability_ceiling='comment',review_enabled=1,development_enabled=0 WHERE repository_id='101'");
+  await seedTable(h.store, "UPDATE policies SET capability_ceiling='develop',review_enabled=1,development_enabled=1 WHERE repository_id='102'");
   assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101', '102'] }, level: 'dispatch' })).status, 200);
   let seed, projects;
   f.modelState.respond = async (body, res) => {
@@ -1457,7 +1459,7 @@ test('group list_projects and turn seed expose each repository capability_ceilin
 // The prompt and seed only: whether a real model then declines up front is measured in the PR with the same model (#1540).
 test('a group\'s seed gives each repository the lower of its tier and the ceiling, and its prompt says to check that before taking work (#1540)', async t => {
   const f = await fixture(t), { h } = f;
-  h.store.run("UPDATE policies SET capability_ceiling='merge' WHERE repository_id IN ('101','102')");
+  await seedTable(h.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id IN ('101','102')");
   assert.equal((await f.bind({ scope: { kind: 'repositories', repositories: ['101', '102'] }, permissions: { github_write: 'issue', project_tasks: 'create' } })).status, 200);
   let seed, system;
   f.modelState.respond = async (body, res) => { seed = JSON.parse(body.messages[1].content); system = body.messages[0].content; return say(res, '本群在这两个仓库是「可提 Issue」，派不了改代码开 PR 的任务。'); };
@@ -1485,18 +1487,18 @@ test('a group turn paused for an update continues as the same turn and answers o
     return say(res, '本群范围内有两个仓库：admin-fixture-101 与 admin-fixture-102。');
   };
   const receipt = await post(f.h, f.id, groupMessage('本群能看哪些仓库？'));
-  const turn = await until(() => f.h.store.get("SELECT * FROM channel_service_turns WHERE state='paused'"));
-  const inbox = await until(() => f.h.store.get("SELECT * FROM channel_inbox WHERE state='queued' AND error='maintenance_paused'"));
+  const turn = await until(async () => (await channelGet(f.h.store, "SELECT * FROM channel_service_turns WHERE state='paused'")));
+  const inbox = await until(async () => (await channelGet(f.h.store, "SELECT * FROM channel_inbox WHERE state='queued' AND error='maintenance_paused'")));
   assert.equal(inbox.id, turn.source_message);
   assert.ok(safeShutdown.status.paused.some(p => p.kind === 'group_turn' && p.id === turn.id), 'the release report lists the paused turn');
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.ok(!f.wire.sent.some(s => JSON.stringify(s.content).includes('未执行或无法展示') || JSON.stringify(s.content).includes('maintenance_paused')), 'no failure card');
-  assert.equal(f.h.store.get("SELECT state FROM channel_inbox WHERE id=?", inbox.id).state, 'queued', 'the message waits while paused');
+  assert.equal((await channelGet(f.h.store, "SELECT state FROM channel_inbox WHERE id=?", inbox.id)).state, 'queued', 'the message waits while paused');
 
   safeShutdown.cancel('test');
   const row = await done(f, receipt); assert.equal(row.state, 'completed', row.error);
   assert.equal(row.error, null, 'the completed message no longer carries maintenance_paused');
   await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('admin-fixture-102')));
-  assert.deepEqual(f.h.store.all('SELECT id,state FROM channel_service_turns').map(r => [r.id, r.state]), [[turn.id, 'completed']], 'the same turn continued');
+  assert.deepEqual((await channelAll(f.h.store, 'SELECT id,state FROM channel_service_turns')).map(r => [r.id, r.state]), [[turn.id, 'completed']], 'the same turn continued');
   assert.equal(f.wire.sent.filter(s => JSON.stringify(s.content).includes('admin-fixture-102')).length, 1, 'answered once');
 });

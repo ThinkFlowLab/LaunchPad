@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
-import { addColumns } from '../storage/trajectories.js';
+import { oldSql } from '../db/old-sql.js';
+import { registeredNames } from '../projects/registry.js';
 import type { Actor } from '../app/auth.js';
 import { digest, fail, fields, randomId, text, type Json } from '../core/security.js';
 import {
@@ -91,25 +92,44 @@ export interface AuthenticatedAgentToken {
   user: { id: string; username: string; role: 'super_admin' | 'project_admin' };
 }
 
-export function agentTokenStorage(store: Store): void {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS agent_api_tokens(
-    id TEXT PRIMARY KEY,
-    principal_id TEXT NOT NULL,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    token_prefix TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    token_encrypted TEXT,
-    scopes TEXT NOT NULL,
-    project_ids TEXT,
-    expires_at INTEGER NOT NULL,
-    last_used_at INTEGER,
-    revoked_at INTEGER,
-    created_at INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS idx_agent_api_tokens_user ON agent_api_tokens(user_id, created_at DESC);`);
-  addColumns(store.db, 'agent_api_tokens', { token_encrypted: 'TEXT' });
-  store.db.exec('DELETE FROM agent_api_tokens WHERE revoked_at IS NOT NULL');
+// Tokens live in PostgreSQL (db/migrations/control/0033_automation_eval_tokens.sql) and go with their user. Revoking one
+// deletes its row, which announces the id on this channel: a request the token already authorized stops at its next
+// authorization in every process that heard it (authenticateAgentToken listens before it reads a token).
+const revokedChannel = 'agent_token_revoked';
+const revokedTokens = new WeakMap<Store, Set<string>>();
+const authenticatedTokens = new WeakMap<Store, Set<string>>();
+const listening = new WeakMap<Store, Promise<void>>();
+
+function idsOf(sets: WeakMap<Store, Set<string>>, store: Store): Set<string> {
+  let ids = sets.get(store);
+  if (!ids) sets.set(store, ids = new Set());
+  return ids;
+}
+/** Ids of the tokens revoked since this process began listening; a token id is never reused. */
+const revokedIds = (store: Store) => idsOf(revokedTokens, store);
+
+/**
+ * Listens for revocations once per store; a failed attempt is retried by the next request. A revocation committed while
+ * the listening connection was down is not heard: each time it listens again, the tokens this process authenticated and
+ * whose rows are gone count as revoked.
+ */
+async function followRevocations(store: Store): Promise<void> {
+  let ready = listening.get(store);
+  if (!ready) {
+    ready = store.notifications.listen(revokedChannel, id => { revokedIds(store).add(id); }, () => {
+      recheckAuthenticated(store).catch(error => console.error('[agent-api] rechecking revoked tokens failed:', error));
+    }).then(() => {}, error => { listening.delete(store); throw error; });
+    listening.set(store, ready);
+  }
+  await ready;
+}
+
+async function recheckAuthenticated(store: Store): Promise<void> {
+  const authenticated = idsOf(authenticatedTokens, store), revoked = revokedIds(store);
+  const ids = [...authenticated].filter(id => !revoked.has(id));
+  if (!ids.length) return;
+  const present = new Set((await store.pg.sql`SELECT id FROM agent_api_tokens WHERE id = ANY(${ids}::text[])`).map(row => String(row.id)));
+  for (const id of ids) if (!present.has(id)) { revoked.add(id); authenticated.delete(id); }
 }
 
 function parseScopes(raw: unknown): AgentApiScope[] {
@@ -180,11 +200,11 @@ export function extractBearerToken(authorization: string | undefined): string | 
   return match ? match[1]! : null;
 }
 
-export function createAgentToken(
+export async function createAgentToken(
   store: Store,
   user: Actor,
   input: Json,
-): { token: string; record: AgentTokenRecord } {
+): Promise<{ token: string; record: AgentTokenRecord }> {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
   assertCurrent(context);
@@ -197,17 +217,6 @@ export function createAgentToken(
   const expiresDays = parseExpiresDays(input.expires_in_days);
 
   const now = Date.now();
-  const activeCount = Number(
-    store.get(
-      'SELECT count(*) AS n FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL AND expires_at>?',
-      user.id,
-      now,
-    )?.n ?? 0,
-  );
-  if (activeCount >= AGENT_TOKEN_LIMITS.max_active_per_user) {
-    fail(409, 'agent_token_limit_reached');
-  }
-
   const prefixHex = randomBytes(6).toString('hex');
   const secretHex = randomBytes(24).toString('hex');
   const tokenPrefix = `bpat_${prefixHex}`;
@@ -217,10 +226,22 @@ export function createAgentToken(
   const tokenEncrypted = store.secrets.seal({ token: rawToken }, 'agent-token:' + id);
   const expiresAt = now + expiresDays * 24 * 3600_000;
 
-  store.transaction(() => {
-    store.run(
+  const row = await store.pg.transaction(async () => {
+    const statements = oldSql(store.pg);
+    // The user's row stays locked while its active tokens are counted and the new one is added, so two creations at once
+    // cannot both pass the limit.
+    if (!await statements.get('SELECT 1 FROM users WHERE id=? FOR NO KEY UPDATE', user.id)) return fail(401, 'login_required');
+    const activeCount = Number((await statements.get(
+      'SELECT count(*) AS n FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL AND expires_at>?',
+      user.id,
+      now,
+    ))?.n ?? 0);
+    if (activeCount >= AGENT_TOKEN_LIMITS.max_active_per_user) {
+      fail(409, 'agent_token_limit_reached');
+    }
+    const inserted = await statements.get(
       `INSERT INTO agent_api_tokens(id,principal_id,user_id,name,token_prefix,token_hash,token_encrypted,scopes,project_ids,expires_at,created_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+       VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING *`,
       id,
       context.principal_id,
       user.id,
@@ -234,32 +255,30 @@ export function createAgentToken(
       now,
     );
     store.audit(user.id, 'agent_token.created', id, projectIds?.length === 1 ? projectIds[0]! : null);
+    return inserted!;
   });
-
-  const row = store.get('SELECT * FROM agent_api_tokens WHERE id=?', id)!;
   return { token: rawToken, record: toRecord(row, now) };
 }
 
-export function listAgentTokens(store: Store, user: Actor): AgentTokenRecord[] {
+export async function listAgentTokens(store: Store, user: Actor): Promise<AgentTokenRecord[]> {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
   assertCurrent(context);
   const now = Date.now();
-  return store
-    .all('SELECT * FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL ORDER BY created_at DESC', user.id)
+  return (await oldSql(store.pg).all('SELECT * FROM agent_api_tokens WHERE user_id=? AND revoked_at IS NULL ORDER BY created_at DESC, id DESC', user.id))
     .map(row => toRecord(row, now));
 }
 
-export function readAgentTokenSecret(
+export async function readAgentTokenSecret(
   store: Store,
   user: Actor,
   tokenId: string,
-): { ok: true; token: string; record: AgentTokenRecord } {
+): Promise<{ ok: true; token: string; record: AgentTokenRecord }> {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
   assertCurrent(context);
   if (context.channel !== 'web') return fail(403, 'web_session_required');
-  const row = store.get('SELECT * FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
+  const row = await oldSql(store.pg).get('SELECT * FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
   if (!row) return fail(404, 'agent_token_not_found');
   if (row.revoked_at) return fail(410, 'agent_token_revoked');
   if (!row.token_encrypted) return fail(404, 'agent_token_secret_unavailable');
@@ -274,28 +293,30 @@ export function readAgentTokenSecret(
   return { ok: true, token: rawToken, record: toRecord(row) };
 }
 
-export function revokeAgentToken(
+export async function revokeAgentToken(
   store: Store,
   user: Actor,
   tokenId: string,
-): { ok: true; deleted: true; id: string; record: AgentTokenRecord } {
+): Promise<{ ok: true; deleted: true; id: string; record: AgentTokenRecord }> {
   const context = user.context;
   if (!context) return fail(401, 'login_required');
   assertCurrent(context);
   if (context.channel !== 'web') return fail(403, 'web_session_required');
-  const row = store.get('SELECT * FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
-  if (!row) return fail(404, 'agent_token_not_found');
   const now = Date.now();
+  const row = await store.pg.transaction(async () => {
+    const deleted = await oldSql(store.pg).get('DELETE FROM agent_api_tokens WHERE id=? AND user_id=? RETURNING *', tokenId, user.id);
+    if (!deleted) return fail(404, 'agent_token_not_found');
+    store.audit(user.id, 'agent_token.revoked', tokenId);
+    // This process stops the token's requests as soon as the deletion commits; others hear it on revokedChannel.
+    await store.pg.afterCommit(() => revokedIds(store).add(tokenId));
+    return deleted;
+  });
   const record: AgentTokenRecord = {
     ...toRecord(row, now),
     status: 'revoked',
     revoked_at: new Date(now).toISOString(),
     viewable: false,
   };
-  store.transaction(() => {
-    store.run('DELETE FROM agent_api_tokens WHERE id=? AND user_id=?', tokenId, user.id);
-    store.audit(user.id, 'agent_token.revoked', tokenId);
-  });
   return { ok: true, deleted: true, id: tokenId, record };
 }
 
@@ -309,24 +330,26 @@ export function revokeAgentToken(
  *   and `grants.manage` are never included, even for `super_admin` owners).
  * - Attaches a live revocation/expiry guard so mid-flight revocations abort immediately.
  */
-export function authenticateAgentToken(store: Store, authorization: string | undefined): AuthenticatedAgentToken {
+export async function authenticateAgentToken(store: Store, authorization: string | undefined): Promise<AuthenticatedAgentToken> {
   const rawToken = extractBearerToken(authorization);
   if (!rawToken) return fail(401, 'agent_token_required');
   if (!AGENT_TOKEN_RE.test(rawToken)) return fail(401, 'invalid_agent_token');
 
+  // Listening first: a revocation that commits after the read below is always heard.
+  await followRevocations(store);
   const now = Date.now();
   const hash = digest(rawToken);
-  const row = store.get(
-    `SELECT t.*, u.username AS user_username, u.role AS user_role
-     FROM agent_api_tokens t
-     JOIN users u ON u.id = t.user_id
-     JOIN principals p ON p.id = t.principal_id
-     WHERE t.token_hash = ? AND t.revoked_at IS NULL AND t.expires_at > ?
-       AND u.active = 1 AND p.active = 1 AND p.kind = 'human'`,
+  const row = await oldSql(store.pg).get(
+    'SELECT * FROM agent_api_tokens WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?',
     hash,
     now,
   );
   if (!row) return fail(401, 'invalid_agent_token');
+  // The owner and its principal from the identity directory (PostgreSQL's, in memory): a deleted or disabled user's
+  // token authenticates no more.
+  const owner = store.directory.user(String(row.user_id));
+  const principal = store.directory.principal(String(row.principal_id));
+  if (!owner?.active || !principal?.active || principal.kind !== 'human') return fail(401, 'invalid_agent_token');
 
   const record = toRecord(row, now);
   const allowedCapabilities = new Set<string>();
@@ -348,19 +371,17 @@ export function authenticateAgentToken(store: Store, authorization: string | und
     return fail(401, 'invalid_agent_token');
   }
   const narrowed = narrowActor(baseActor, [...allowedCapabilities]);
+  // Every authorization of the request checks, without a query, that the token was neither revoked nor has expired since.
+  const expiresAt = Number(row.expires_at), revoked = revokedIds(store);
+  idsOf(authenticatedTokens, store).add(record.id);
   const guarded = restrictActor(narrowed, () => {
-    const live = store.get(
-      'SELECT 1 FROM agent_api_tokens WHERE id=? AND revoked_at IS NULL AND expires_at>?',
-      record.id,
-      Date.now(),
-    );
-    if (!live) fail(401, 'invalid_agent_token');
+    if (revoked.has(record.id) || Date.now() >= expiresAt) fail(401, 'invalid_agent_token');
   });
 
   const lastUsed = row.last_used_at === null || row.last_used_at === undefined ? 0 : Number(row.last_used_at);
   if (now - lastUsed >= LAST_USED_TOUCH_INTERVAL_MS) {
     try {
-      store.run('UPDATE agent_api_tokens SET last_used_at=? WHERE id=?', now, record.id);
+      await oldSql(store.pg).run('UPDATE agent_api_tokens SET last_used_at=? WHERE id=?', now, record.id);
       record.last_used_at = new Date(now).toISOString();
     } catch {
       // Best-effort touch; never fail an authorized request on contention.
@@ -372,8 +393,8 @@ export function authenticateAgentToken(store: Store, authorization: string | und
     token: record,
     user: {
       id: String(row.user_id),
-      username: String(row.user_username),
-      role: row.user_role === 'super_admin' ? 'super_admin' : 'project_admin',
+      username: String(owner.username),
+      role: owner.role === 'super_admin' ? 'super_admin' : 'project_admin',
     },
   };
 }
@@ -385,31 +406,24 @@ export function authenticateAgentToken(store: Store, authorization: string | und
  * - `GET /api/identity/tokens/:id/secret`
  * - `DELETE /api/identity/tokens/:id`
  */
-export function agentTokensConsoleApi(
+export async function agentTokensConsoleApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   body: Json,
   publicOrigin?: string,
-): { status: number; body: Json; headers?: Record<string, string> } | undefined {
+): Promise<{ status: number; body: Json; headers?: Record<string, string> } | undefined> {
   const path = url.pathname;
   if (path === '/api/identity/tokens') {
     if (method === 'GET') {
       const origin = (publicOrigin || '').replace(/\/+$/, '');
       const visibleProjects = effectiveRepositories(store, user.context!);
-      const projects = visibleProjects.length
-        ? store
-            .all(
-              `SELECT id, full_name FROM repositories WHERE id IN (${visibleProjects.map(() => '?').join(',')}) ORDER BY full_name`,
-              ...visibleProjects,
-            )
-            .map(row => ({ id: String(row.id), full_name: String(row.full_name) }))
-        : [];
+      const projects = registeredNames(store, visibleProjects);
       return {
         status: 200,
         body: {
-          tokens: listAgentTokens(store, user) as unknown as Json,
+          tokens: await listAgentTokens(store, user) as unknown as Json,
           scopes: AGENT_API_SCOPE_CATALOG as unknown as Json,
           limits: AGENT_TOKEN_LIMITS as unknown as Json,
           projects: projects as unknown as Json,
@@ -430,7 +444,7 @@ export function agentTokensConsoleApi(
       };
     }
     if (method === 'POST') {
-      const created = createAgentToken(store, user, body);
+      const created = await createAgentToken(store, user, body);
       return {
         status: 201,
         body: {
@@ -447,7 +461,7 @@ export function agentTokensConsoleApi(
     if (method === 'GET') {
       return {
         status: 200,
-        body: readAgentTokenSecret(store, user, secretMatch[1]!) as unknown as Json,
+        body: await readAgentTokenSecret(store, user, secretMatch[1]!) as unknown as Json,
         headers: { 'Cache-Control': 'no-store' },
       };
     }
@@ -457,7 +471,7 @@ export function agentTokensConsoleApi(
   if (match) {
     if (method === 'DELETE') {
       fields(body, []);
-      const revoked = revokeAgentToken(store, user, match[1]!);
+      const revoked = await revokeAgentToken(store, user, match[1]!);
       return {
         status: 200,
         body: revoked as unknown as Json,

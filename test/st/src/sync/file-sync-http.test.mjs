@@ -16,10 +16,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditAll } from '../../../fixtures/identity-copies.mjs';
 import { createControlPlane } from '../../../../dist/server.js';
 import { ProjectToolsService } from '../../../../dist/projects/tools.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { materializeSkillSet, projectSkillScope } from '../../../../dist/roles/skill-store.js';
 import { AssistantHomes } from '../../../../dist/service-roles/assistant-computers.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -30,7 +31,7 @@ import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 
 async function startServer(setupFn) {
   const dir = mkdtempSync(join(tmpdir(), 'sync-http-st-'));
-  const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
+  const store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
   const projectNotesRoot = join(dir, 'project-notes');
   const projectToolsRoot = join(dir, 'project-tools');
   const agentToolsRoot = join(dir, 'agent-tools');
@@ -41,12 +42,10 @@ async function startServer(setupFn) {
     mkdirSync(d, { recursive: true });
   }
 
-  store.run(
-    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Test','github_app','1','{}',?)",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Test','github_app','1','{}',?)",
     new Date().toISOString(),
   );
-  store.run(
-    "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('42','org/repo','100','acc1')",
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('42','org/repo','100','acc1')",
   );
 
   const projectTools = new ProjectToolsService(store, { root: projectToolsRoot });
@@ -129,10 +128,10 @@ test('FileSyncEngine HTTP + SyncClient: all 4 read-only namespaces support CAS i
 
   try {
     const sharedCas = new CasCache(join(env.dir, 'node-cas'));
-    const nodeToken = env.sync.tokens.issue({
+    const nodeToken = (await env.sync.tokens.issue({
       actor: 'node:remote-1',
       grants: [{ namespace: '*', scope: '*', mode: 'ro' }],
-    }).token;
+    })).token;
 
     // 1. tool-results lazy single-file pull -> fetches ONLY file A, never file B.
     const resultsTarget = join(env.dir, 'mount-results');
@@ -239,10 +238,10 @@ test('FileSyncEngine HTTP + SyncClient: all 4 read-only namespaces support CAS i
     assert.equal(sk2.cached_hits, sk1.fetched_blobs);
 
     // Read-only namespace rejects write attempts even with an rw token!
-    const rwToken = env.sync.tokens.issue({
+    const rwToken = (await env.sync.tokens.issue({
       actor: 'node:remote-1',
       grants: [{ namespace: '*', scope: '*', mode: 'rw' }],
-    }).token;
+    })).token;
     const roWriteRes = await fetch(`${env.baseUrl}/sync/skill-store/projects%2F42/blobs/put`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${rwToken}`, 'Content-Type': 'application/json' },
@@ -258,7 +257,7 @@ test('FileSyncEngine HTTP + SyncClient: all 4 read-only namespaces support CAS i
 test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way merge, 409 interactive, background conflict copy, secret rejection, deletion, fail-closed missing dir & security', async () => {
   const env = await startServer(async ({ store }) => {
     const sealed = store.secrets.seal({ value: 'super-secret-api-key-123456' }, 'model:m-sync');
-    store.run(
+    await seed(store,
       "INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES('m-sync',NULL,'https://example.test','gpt-sync',?,1,?)",
       sealed,
       new Date().toISOString(),
@@ -269,16 +268,16 @@ test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way
     const casA = new CasCache(join(env.dir, 'cas-a'));
     const casB = new CasCache(join(env.dir, 'cas-b'));
 
-    const tokenA = env.sync.tokens.issue({
+    const tokenA = (await env.sync.tokens.issue({
       actor: 'agent:worker-a',
       actorTag: 'worker-a',
       grants: [{ namespace: 'project-notes', scope: '42', mode: 'rw' }],
-    }).token;
-    const tokenB = env.sync.tokens.issue({
+    })).token;
+    const tokenB = (await env.sync.tokens.issue({
       actor: 'agent:worker-b',
       actorTag: 'worker-b',
       grants: [{ namespace: 'project-notes', scope: '42', mode: 'rw' }],
-    }).token;
+    })).token;
 
     const dirA = join(env.dir, 'client-a');
     const dirB = join(env.dir, 'client-b');
@@ -419,11 +418,11 @@ test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way
 
     // 8. assistant-homes namespace uses the exact same SyncClient & hides `.write-history` and `.sync-*` from AssistantHomes.list!
     const owner = 'b'.repeat(32);
-    const homeToken = env.sync.tokens.issue({
+    const homeToken = (await env.sync.tokens.issue({
       actor: 'assistant:group-chat-1',
       actorTag: 'group-1',
       grants: [{ namespace: 'assistant-homes', scope: owner, mode: 'rw' }],
-    }).token;
+    })).token;
     const homeDirClient = join(env.dir, 'assistant-memory-local');
     const homeClient = new SyncClient({
       baseUrl: env.baseUrl,
@@ -490,10 +489,10 @@ test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way
     assert.equal(await blobGetRes.text(), 'freshly recreated guide\n');
 
     // Cross-scope token on scope 99 cannot read via GET /blobs, copy via content_sha256, or exfiltrate via base_sha256!
-    const token99 = env.sync.tokens.issue({
+    const token99 = (await env.sync.tokens.issue({
       actor: 'agent:other-project',
       grants: [{ namespace: 'project-notes', scope: '99', mode: 'rw' }],
-    }).token;
+    })).token;
     const crossOracleRes = await fetch(`${env.baseUrl}/sync/project-notes/99/blobs/${guideSha}`, {
       headers: { Authorization: `Bearer ${token99}` },
     });
@@ -534,9 +533,9 @@ test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way
     assert.equal(readFileSync(join(dirA, 'guide.md'), 'utf8'), 'freshly recreated guide\n');
 
     // 11. Project deletion removes sync_* records and unreferenced sync-blobs.
-    deleteProjectRecords(env.store, '42', { files: true });
-    assert.equal(env.store.get("SELECT count(*) n FROM sync_scope_revisions WHERE namespace='project-notes' AND scope='42'").n, 0);
-    assert.equal(env.store.get("SELECT count(*) n FROM sync_blob_refs WHERE namespace='project-notes' AND scope='42'").n, 0);
+    await removeProjectRecords(env.store, '42', { files: true });
+    assert.equal(copyGet(env.store, "SELECT count(*) n FROM sync_scope_revisions WHERE namespace='project-notes' AND scope='42'").n, 0);
+    assert.equal(copyGet(env.store, "SELECT count(*) n FROM sync_blob_refs WHERE namespace='project-notes' AND scope='42'").n, 0);
     assert.equal(await env.sync.engine.blobStore.has(guideSha), false);
   } finally {
     await env.close();
@@ -545,7 +544,7 @@ test('FileSyncEngine HTTP + SyncClient: rw project-notes & assistant-homes 3-way
 
 test('ManagerProjectNotesAdapter retries concurrent console race into 3-layer conflict handling and propagates transient 503 on readRevision', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-mgr-bridge-'));
-  const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
+  const store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
   const localManager = new LocalManager('77', join(dir, 'local-repo-77'));
 
   // Intercept manager calls to inject (a) a concurrent console write right before PUT, and (b) a transient 503 during readRevision.
@@ -578,8 +577,8 @@ test('ManagerProjectNotesAdapter retries concurrent console race into 3-layer co
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
-    const tok1 = sync.tokens.issue({ actor: 'agent:m1', actorTag: 'm1', grants: [{ namespace: 'project-notes', scope: '77', mode: 'rw' }] }).token;
-    const tok2 = sync.tokens.issue({ actor: 'agent:m2', actorTag: 'm2', grants: [{ namespace: 'project-notes', scope: '77', mode: 'rw' }] }).token;
+    const tok1 = (await sync.tokens.issue({ actor: 'agent:m1', actorTag: 'm1', grants: [{ namespace: 'project-notes', scope: '77', mode: 'rw' }] })).token;
+    const tok2 = (await sync.tokens.issue({ actor: 'agent:m2', actorTag: 'm2', grants: [{ namespace: 'project-notes', scope: '77', mode: 'rw' }] })).token;
     const cas = new CasCache(join(dir, 'cas'));
     const c1Dir = join(dir, 'c1');
     const c2Dir = join(dir, 'c2');
@@ -718,7 +717,7 @@ test('Super-admin /api/sync/tokens issues, lists (redacted), authenticates, audi
   assert.equal((await admin('/api/sync/tokens/deadbeefcafe', 'DELETE', {})).status, 404);
 
   // Audit trail recorded issuance and revocation.
-  const audits = h.store.all("SELECT action,resource_id FROM audit WHERE resource_id=? ORDER BY rowid", tokenId);
+  const audits = (await auditAll(h.store, "SELECT action,resource_id FROM audit WHERE resource_id=? ORDER BY rowid", tokenId));
   assert.deepEqual(audits.map(a => a.action), ['sync.token.issued', 'sync.token.revoked']);
 });
 
@@ -726,11 +725,11 @@ test('SyncClient protects untracked local files on pull, supports same-dir basel
   const env = await startServer();
   try {
     const cas = new CasCache(join(env.dir, 'cas-edge'));
-    const token = env.sync.tokens.issue({
+    const token = (await env.sync.tokens.issue({
       actor: 'agent:edge',
       actorTag: 'edge',
       grants: [{ namespace: 'project-notes', scope: '42', mode: 'rw' }],
-    }).token;
+    })).token;
 
     // 1. Same-directory coexistence: targetDir === server project-notes/42 dir writes `.sync-base.json` in-place
     //    and subsequent pulls never choke on `.sync-base.json`!
@@ -875,7 +874,7 @@ test('SyncClient protects untracked local files on pull, supports same-dir basel
 test('Production manager bridge (manager/projects.mjs) runs reclaimStaleNotes before require_existing=1 and never serves stale residue notes', async t => {
   const fixture = await managerFixture(t);
   const dir = mkdtempSync(join(tmpdir(), 'sync-real-mgr-'));
-  const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
+  const store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
   const { server, sync } = createControlPlane({
     store,
     staticDirectory: resolve('static'),
@@ -888,11 +887,11 @@ test('Production manager bridge (manager/projects.mjs) runs reclaimStaleNotes be
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
-    const token = sync.tokens.issue({
+    const token = (await sync.tokens.issue({
       actor: 'agent:prod-bridge',
       actorTag: 'prod-bridge',
       grants: [{ namespace: 'project-notes', scope: '88', mode: 'rw' }],
-    }).token;
+    })).token;
     const cas = new CasCache(join(dir, 'cas'));
     const clientDir = join(dir, 'client');
     const client = new SyncClient({ baseUrl, token, namespace: 'project-notes', scope: '88', targetDir: clientDir, cas });
@@ -906,7 +905,7 @@ test('Production manager bridge (manager/projects.mjs) runs reclaimStaleNotes be
 
     // Case A: project marked `notes_purge = 1` (deletion owed purge, stale volume + files still on disk).
     // Sync read (`require_existing=1`) MUST run `reclaimStaleNotes`, purge residue, and fail closed 503 (never serve stale notes!).
-    fixture.projects.db.prepare("UPDATE projects SET notes_purge=1 WHERE repository_id='88'").run();
+    await fixture.db.sql`UPDATE projects SET notes_purge = true WHERE repository_id = '88'`;
     await assert.rejects(
       () => client.pull(),
       err => err.status === 503 && err.code === 'sync_scope_unavailable',
@@ -918,7 +917,7 @@ test('Production manager bridge (manager/projects.mjs) runs reclaimStaleNotes be
     // Sync read (`require_existing=1`) MUST purge the residue and fail closed 503 instead of returning stale notes!
     await fixture.projects.notesVolume('88', true);
     writeFileSync(join(mgrNotesDir, 'stale-previous-tenant.md'), 'stale secret from deleted project\n');
-    fixture.projects.db.prepare("DELETE FROM projects WHERE repository_id='88'").run();
+    await fixture.db.sql`DELETE FROM projects WHERE repository_id = '88'`;
     await assert.rejects(
       () => client.pull(),
       err => err.status === 503 && err.code === 'sync_scope_unavailable',

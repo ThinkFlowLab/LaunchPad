@@ -15,8 +15,8 @@ export const configurationPrRemoved =
 export class ConfigurationPR implements ManagementExtension {
   constructor(readonly service: ManagementService, readonly githubUrl?: string) {}
   private async client(actor: ActorContext, command: ManagementCommand): Promise<GitHub> {
-    const repo = this.service.scope(actor, command.target.project_id, 'config.write');
-    if (this.service.store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type !== 'github_app') fail(409, 'configuration_pr_requires_app');
+    const repo = await this.service.scope(actor, command.target.project_id, 'config.write');
+    if ((await this.service.store.pg.sql`SELECT type FROM accounts WHERE id=${String(repo.account_id)}`)[0]?.type !== 'github_app') fail(409, 'configuration_pr_requires_app');
     const github = new GitHub(this.service.store, repo, new Redactor(), async () => this.service.check(actor, command), this.githubUrl);
     await github.connect(true, { contents: 'write', pull_requests: 'write' }, undefined, false);
     return github;

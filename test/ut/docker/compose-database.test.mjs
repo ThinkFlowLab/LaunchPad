@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
+
+// PostgreSQL in the bundled deployment: only its clients reach it, nothing is published, it runs locked down, and each
+// login's password volume is mounted only where that login is used.
+const compose = parse(readFileSync('docker/compose.yaml', 'utf8'));
+const { postgres, 'db-init': init, 'key-init': keyInit, bot, manager } = compose.services;
+const mounts = service => (service.volumes ?? []).map(volume => volume.split(':')[0]);
+
+test('postgres is a pinned, unpublished, locked-down service on an internal network shared only with its clients', () => {
+  assert.match(postgres.image, /^postgres:\d+\.\d+-alpine$/, 'a fixed minor version, never latest');
+  assert.equal(postgres.ports, undefined); assert.equal(postgres.expose, undefined);
+  assert.deepEqual(postgres.networks, ['database']);
+  assert.deepEqual(compose.networks.database, { driver: 'bridge', internal: true });
+  const onDatabase = Object.entries(compose.services).filter(([, service]) => JSON.stringify(service.networks ?? []).includes('database')).map(([name]) => name).sort();
+  assert.deepEqual(onDatabase, ['bot', 'db-init', 'manager', 'postgres']);
+  assert.equal(postgres.user, '70:70');
+  assert.equal(postgres.read_only, true);
+  assert.deepEqual(postgres.cap_drop, ['ALL']);
+  assert.ok(postgres.command.includes('shared_preload_libraries=pg_stat_statements'));
+});
+
+test('key-init writes the three passwords and each volume reaches only the containers that log in with it', () => {
+  assert.deepEqual([keyInit.environment.POSTGRES_PASSWORD_FILE, keyInit.environment.BOT_DATABASE_PASSWORD_FILE, keyInit.environment.MANAGER_DATABASE_PASSWORD_FILE],
+    ['/database-keys/postgres/password', '/database-keys/bot/password', '/database-keys/manager/password']);
+  const holders = name => Object.entries(compose.services).filter(([, service]) => mounts(service).includes(name)).map(([service]) => service).sort();
+  assert.deepEqual(holders('database-keys-postgres'), ['db-init', 'key-init', 'postgres']);
+  assert.deepEqual(holders('database-keys-bot'), ['bot', 'db-init', 'key-init']);
+  assert.deepEqual(holders('database-keys-manager'), ['db-init', 'key-init', 'manager']);
+  assert.equal(bot.environment.BOT_DATABASE_URL, 'postgres://bot@postgres:5432/bot');
+  assert.equal(manager.environment.MANAGER_DATABASE_URL, 'postgres://bot_manager@postgres:5432/bot_manager');
+  for (const service of [bot, manager]) assert.equal(service.depends_on['db-init'].condition, 'service_completed_successfully');
+  assert.equal(init.depends_on.postgres.condition, 'service_healthy');
+  assert.deepEqual(compose.services['db-init'].command, ['node', 'dist/db-init.js']);
+});

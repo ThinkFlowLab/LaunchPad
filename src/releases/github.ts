@@ -1,28 +1,34 @@
+import { readPolicy } from '../projects/repo/configuration.js';
 import { GitHub, repositoryTree, revokeInstallationToken } from '../github/client.js';
 import { Redactor, stop } from '../agent/common.js';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export const skillPath = '.agents/skills/release-notes/SKILL.md';
-export function releaseRedactor(store: Store, repositoryId: string): Redactor {
-  const redactor = new Redactor();
+export async function releaseRedactor(store: Store, repositoryId: string): Promise<Redactor> {
+  const redactor = new Redactor(), sql = store.pg.sql;
   const add = (value: any): void => { if (value && typeof value === 'object') Object.values(value).forEach(add); else redactor.add(value); };
-  const repo = store.get('SELECT account_id FROM repositories WHERE id=?', repositoryId);
-  const account = repo && store.get('SELECT * FROM accounts WHERE id=?', repo.account_id);
+  const [account] = await sql`SELECT a.id,a.credentials FROM repositories r JOIN accounts a ON a.id=r.account_id WHERE r.id=${repositoryId}`;
   if (account) add(store.secrets.open(account.credentials, `account:${account.id}`));
-  for (const model of store.all('SELECT id,api_key FROM models WHERE api_key IS NOT NULL')) add(store.secrets.open(model.api_key, `model:${model.id}`));
-  if (account) for (const endpoint of store.all('SELECT id,secret FROM endpoints WHERE account_id=?', account.id)) add(store.secrets.open(endpoint.secret, `endpoint:${endpoint.id}`));
+  for (const model of await sql`SELECT id,api_key FROM models WHERE api_key IS NOT NULL`) add(store.secrets.open(model.api_key, `model:${model.id}`));
+  if (account) for (const endpoint of await sql`SELECT id,secret FROM endpoints WHERE account_id=${account.id}`) add(store.secrets.open(endpoint.secret, `endpoint:${endpoint.id}`));
   return redactor;
 }
-export function enabled(store: Store, id: string): void {
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', id);
-  if (!repo || !store.get('SELECT 1 FROM policies WHERE repository_id=? AND enabled=1', id)) return stop('release_disabled', 'waiting_permission', '项目已停用，发版本不可用。');
-  if (!store.get('SELECT 1 FROM installed_repositories WHERE repository_id=? AND account_id=? AND installed=1', id, repo.account_id)) stop('release_uninstalled', 'waiting_permission', 'GitHub App 已卸载或仓库已移出安装。');
-  if (store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type !== 'github_app') stop('release_app_required', 'waiting_permission', '发版本需要 GitHub App 安装令牌，不能使用机器人账号写令牌。');
+/** Refuses a release step unless the project is enabled and installed through a GitHub App; returns the repository. */
+export async function enabled(store: Store, id: string): Promise<Row> {
+  const [repo] = oldRows(await store.pg.sql`SELECT r.*, a.type AS release_account_type, EXISTS (SELECT 1 FROM installed_repositories i
+      WHERE i.repository_id=r.id AND i.account_id=r.account_id AND i.installed) AS release_installed
+    FROM repositories r LEFT JOIN accounts a ON a.id=r.account_id WHERE r.id=${id}`) as Row[];
+  if (!repo || !(await readPolicy(store, id))?.enabled) return stop('release_disabled', 'waiting_permission', '项目已停用，发版本不可用。');
+  const { release_account_type: type, release_installed: installed, ...row } = repo;
+  if (!installed) stop('release_uninstalled', 'waiting_permission', 'GitHub App 已卸载或仓库已移出安装。');
+  if (type !== 'github_app') stop('release_app_required', 'waiting_permission', '发版本需要 GitHub App 安装令牌，不能使用机器人账号写令牌。');
+  return row as Row;
 }
 export async function withGitHub<T>(store: Store, id: string, api: string, permissions: Record<string, string>, redactor: Redactor,
   fn: (github: GitHub) => Promise<T>, guard: () => Promise<void> = async () => {}): Promise<T> {
-  enabled(store, id);
-  const github = new GitHub(store, store.get('SELECT * FROM repositories WHERE id=?', id)!, redactor, async () => { enabled(store, id); await guard(); }, api);
+  const repo = await enabled(store, id);
+  const github = new GitHub(store, repo, redactor, async () => { await enabled(store, id); await guard(); }, api);
   try { await github.connect(false, { contents: 'read', actions: 'read', ...permissions }, undefined, false); return await fn(github); }
   finally { if (github.token) await revokeInstallationToken(api, github.token).catch(() => false); }
 }

@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { parse as parseYaml } from 'yaml';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   deploymentBoardOrigin,
   hostMatchesOrigin,
@@ -203,81 +199,68 @@ test('parseProjectBoardConfigInput validates bounds, rejects invalid fields, and
   assert.equal(allOff.config.builtin_tabs[0].enabled, true, 'corrupt all-disabled tabs keep first tab visible');
 });
 
-test('upgrading legacy public_board_settings preserves explicit visibility and separates config-only edits from visibility overrides', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-migration-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'control.sqlite');
-
-  // Seed a pre-Phase-1 legacy database with the original 2-column public_board_settings table.
-  const raw = new DatabaseSync(dbPath);
-  raw.exec(`
-    CREATE TABLE public_board_settings(repository_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
-    INSERT INTO public_board_settings(repository_id, enabled) VALUES('101', 1), ('202', 0);
-  `);
-  raw.close();
-
-  const store = new Store(dbPath, Buffer.alloc(32, 9));
-  t.after(() => store.close());
-
-  // Legacy rows get enabled_explicit=1, config_json='{}', revision=1.
-  const r101 = readProjectBoardSettings(store, '101');
+test('preserves explicit visibility and separates config-only edits from visibility overrides', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
+  t.after(() => store.closeAsync());
+  await store.pg.sql`INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision)
+    VALUES('101',1,1,'{}',1), ('202',0,1,'{}',1)`;
+  const r101 = await readProjectBoardSettings(store, '101');
   assert.equal(r101.enabled_explicit, true);
   assert.equal(r101.enabled, true);
   assert.equal(r101.revision, 1);
   assert.deepEqual(r101.config, defaultProjectBoardConfig());
 
-  const r202 = readProjectBoardSettings(store, '202');
+  const r202 = await readProjectBoardSettings(store, '202');
   assert.equal(r202.enabled_explicit, true);
   assert.equal(r202.enabled, false);
 
   const accountId = 'a'.repeat(48);
-  store.run(
-    `INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,'bot_account',?,?)`,
+  await seed(store, `INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,'bot_account',?,?)`,
     accountId, 'Bot', store.secrets.seal({ token: 'secret-token' }, `account:${accountId}`), new Date().toISOString(),
   );
   const now = new Date().toISOString();
   // 101: private repo with explicit enabled=1 (must stay published).
   // 202: public repo with explicit enabled=0 (must stay hidden).
   // 303: public repo with config_json saved (enabled_explicit=0) -> published while public, stops when turned private.
-  store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES
     (?,'101','1','octo/explicit-on','10','octo',1,1,?),
     (?,'202','1','octo/explicit-off','10','octo',0,1,?),
     (?,'303','1','octo/config-only','10','octo',0,1,?)`, accountId, now, accountId, now, accountId, now);
-  store.run(
+  await seed(store,
     `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('303',0,0,?,2)`,
     JSON.stringify({ stale_days: 10 }),
   );
 
-  assert.deepEqual(publishedRepositories(store).map(r => String(r.repository_id)), ['303', '101']);
+  assert.deepEqual((await publishedRepositories(store)).map(r => String(r.repository_id)), ['303', '101']);
 
   // Turning 303 private automatically removes it because enabled_explicit=0 (config edit did NOT grant public visibility).
-  store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='303'");
-  assert.deepEqual(publishedRepositories(store).map(r => String(r.repository_id)), ['101']);
+  await seed(store, "UPDATE installed_repositories SET private=1 WHERE repository_id='303'");
+  assert.deepEqual((await publishedRepositories(store)).map(r => String(r.repository_id)), ['101']);
 
   // Without an independent board origin, public boards NEVER fall back to onboarding.public:
   // effectiveBoardOrigin stays empty and boardStatus reports state='origin_required' with url=null.
-  store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.com' }));
+  await store.settings.set('onboarding.public', { origin: 'https://bot.example.com' });
   assert.equal(independentBoardOrigin(store), undefined);
   assert.equal(effectiveBoardOrigin(store), '');
-  assert.deepEqual(boardStatus(store, '101'), { enabled: true, state: 'origin_required', url: null });
-  assert.deepEqual(boardStatus(store, '202'), { enabled: false, state: 'off', url: null });
+  assert.deepEqual(await boardStatus(store, '101'), { enabled: true, state: 'origin_required', url: null });
+  assert.deepEqual(await boardStatus(store, '202'), { enabled: false, state: 'off', url: null });
 
   // Independent board origin priority: console setting overrides env deployment origin; boardStatus uses independent origin only.
   configurePublicBoard(store, { publicBoardOrigin: 'https://env-boards.example.com' });
   assert.equal(independentBoardOrigin(store), 'https://env-boards.example.com');
   assert.equal(effectiveBoardOrigin(store), 'https://env-boards.example.com');
   assert.equal(boardOriginView(store).source, 'deployment');
-  assert.deepEqual(boardStatus(store, '101'), {
+  assert.deepEqual(await boardStatus(store, '101'), {
     enabled: true,
     state: 'collecting',
     url: 'https://env-boards.example.com/boards/octo/explicit-on/',
   });
 
-  store.run("INSERT INTO settings VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://saved-boards.example.com', checked_at: now }));
+  await store.settings.set('public_board.origin', { origin: 'https://saved-boards.example.com', checked_at: now });
   assert.equal(independentBoardOrigin(store), 'https://saved-boards.example.com');
   assert.equal(effectiveBoardOrigin(store), 'https://saved-boards.example.com');
   assert.equal(boardOriginView(store).source, 'console');
-  assert.equal(boardStatus(store, '101').url, 'https://saved-boards.example.com/boards/octo/explicit-on/');
+  assert.equal((await boardStatus(store, '101')).url, 'https://saved-boards.example.com/boards/octo/explicit-on/');
 
   // F2 regression: when onboarding.public differs from deployment BOT_PUBLIC_ORIGIN (e.g. during domain migration),
   // neither checkBoardOrigin nor boardOriginView may treat BOT_PUBLIC_ORIGIN's hostname as an independent board origin.
@@ -288,10 +271,7 @@ test('upgrading legacy public_board_settings preserves explicit visibility and s
     err => err?.status === 400 && err?.code === 'board_origin_must_differ_from_console',
   );
   // Even if an old settings row matches BOT_PUBLIC_ORIGIN, boardOriginView refuses it and falls back cleanly.
-  store.run(
-    "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-    JSON.stringify({ origin: 'https://deploy-console.example.com', checked_at: now }),
-  );
+  await store.settings.set('public_board.origin', { origin: 'https://deploy-console.example.com', checked_at: now });
   assert.equal(independentBoardOrigin(store), 'https://env-boards.example.com');
   assert.equal(boardOriginView(store).source, 'deployment');
 });

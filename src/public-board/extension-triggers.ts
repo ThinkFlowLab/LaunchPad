@@ -7,6 +7,7 @@ import {
   type BoardExtensionWebhookRule,
 } from './extensions.js';
 import { independentBoardOrigin, publishedRepositories, resolveBoardNow } from './state.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export interface ExtensionWebhookMatch {
   matched: true;
@@ -229,30 +230,34 @@ export function matchExtensionWebhookRule(
 
 /**
  * Matches a verified GitHub webhook delivery against enabled public-board extensions of the repository,
- * queuing coalesced pending triggers while respecting each extension's cooldown window.
- * Must be called inside the webhook delivery's transaction.
+ * queuing coalesced pending triggers while respecting each extension's cooldown window. A retried delivery
+ * coalesces into the same pending trigger.
  */
-export function boardExtensionWebhook(
+export async function boardExtensionWebhook(
   store: Store,
   accountId: string,
   event: string,
   payload: Record<string, any>,
   options: { now?: number } = {},
-): string[] {
-  if (!store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) return [];
+): Promise<string[]> {
+  if (!independentBoardOrigin(store)) return [];
   const repo = payload.repository;
   if (!repo || event === 'ping') return [];
   const repositoryId = String(repo.id || '');
   if (!repositoryId) return [];
-  const isPublished = publishedRepositories(store).some(
+  // Every delivery comes here: the repository's tabs (an index read) first, its publication only when one listens.
+  const extensions = (await listBoardExtensions(store, repositoryId)).filter(ext => ext.enabled && ext.triggers.webhooks.length);
+  if (!extensions.length) return [];
+  const isPublished = (await publishedRepositories(store, repositoryId)).some(
     row => String(row.account_id) === accountId && String(row.repository_id) === repositoryId,
   );
   if (!isPublished) return [];
 
   const nowMs = resolveBoardNow(store, options.now);
   const matchedIds: string[] = [];
+  const pending: { id: string; payload: string; eligibleAt: number }[] = [];
 
-  for (const ext of listBoardExtensions(store, repositoryId)) {
+  for (const ext of extensions) {
     if (!ext.enabled || !ext.triggers.webhooks.length) continue;
     let hit: ExtensionWebhookMatch | null = null;
     for (const rule of ext.triggers.webhooks) {
@@ -270,21 +275,18 @@ export function boardExtensionWebhook(
       triggerRef: hit.ref,
       triggerContext: hit.trigger,
     });
-    store.run(
-      `UPDATE public_board_extensions
-          SET pending_trigger_json=?,
-              pending_trigger_at=CASE
-                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
-                ELSE ?
-              END
-        WHERE id=? AND enabled=1`,
-      pendingPayload,
-      eligibleAt,
-      eligibleAt,
-      ext.id,
-    );
+    pending.push({ id: ext.id, payload: pendingPayload, eligibleAt });
     matchedIds.push(ext.id);
   }
+  if (pending.length) await store.pg.transaction(async sql => {
+    for (const item of pending) await sql`UPDATE public_board_extensions
+          SET pending_trigger_json=${item.payload},
+              pending_trigger_at=CASE
+                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ${item.eligibleAt} THEN pending_trigger_at
+                ELSE ${item.eligibleAt}::bigint
+              END
+        WHERE id=${item.id} AND enabled=1`;
+  });
   return matchedIds;
 }
 
@@ -292,7 +294,7 @@ export function boardExtensionWebhook(
  * Advances due Cron schedules (with misfire policy `skip` — never replaying missed historical ticks)
  * and atomically claims eligible pending triggers up to per-repository concurrency limits.
  */
-export function claimDueExtensionTriggers(
+export async function claimDueExtensionTriggers(
   store: Store,
   nowMs: number,
   options: {
@@ -300,20 +302,17 @@ export function claimDueExtensionTriggers(
     activeCountsByRepo?: ReadonlyMap<string, number>;
     maxPerRepo?: number;
   } = {},
-): ClaimedExtensionTrigger[] {
-  if (!store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) return [];
+): Promise<ClaimedExtensionTrigger[]> {
+  if (!independentBoardOrigin(store)) return [];
   const activeExtIds = options.activeExtensionIds ?? new Set<string>();
   const activeCounts = new Map<string, number>(options.activeCountsByRepo ?? []);
   const maxPerRepo = Math.max(1, options.maxPerRepo ?? 2);
-  const publishedRepoIds = new Set(publishedRepositories(store).map(row => String(row.repository_id)));
+  const publishedRepoIds = new Set((await publishedRepositories(store)).map(row => String(row.repository_id)));
 
-  return store.transaction(() => {
-    // 1. Advance due Cron schedules with skip misfire semantics.
-    const dueSchedules = store.all(
-      `SELECT * FROM public_board_extensions
-        WHERE enabled=1 AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ?`,
-      nowMs,
-    );
+  return store.pg.transaction(async sql => {
+    // 1. Advance due Cron schedules with skip misfire semantics. Rows another claim holds are its to advance.
+    const dueSchedules = oldRows(await sql`SELECT * FROM public_board_extensions
+        WHERE enabled=1 AND next_scheduled_at IS NOT NULL AND next_scheduled_at <= ${nowMs} FOR UPDATE SKIP LOCKED`);
     for (const row of dueSchedules) {
       const ext = projectExtensionRow(row);
       const scheduledAt = Number(row.next_scheduled_at);
@@ -333,42 +332,28 @@ export function claimDueExtensionTriggers(
             timezone: ext.triggers.schedule.timezone,
           },
         });
-        store.run(
-          `UPDATE public_board_extensions
-              SET next_scheduled_at=?,
-                  pending_trigger_json=COALESCE(pending_trigger_json, ?),
+        await sql`UPDATE public_board_extensions
+              SET next_scheduled_at=${nextAt},
+                  pending_trigger_json=COALESCE(pending_trigger_json, ${pendingPayload}),
                   pending_trigger_at=CASE
-                    WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
-                    ELSE ?
+                    WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ${eligibleAt} THEN pending_trigger_at
+                    ELSE ${eligibleAt}::bigint
                   END
-            WHERE id=? AND enabled=1`,
-          nextAt,
-          pendingPayload,
-          eligibleAt,
-          eligibleAt,
-          ext.id,
-        );
+            WHERE id=${ext.id} AND enabled=1`;
       } else {
-        store.run(
-          'UPDATE public_board_extensions SET next_scheduled_at=? WHERE id=?',
-          nextAt,
-          ext.id,
-        );
+        await sql`UPDATE public_board_extensions SET next_scheduled_at=${nextAt} WHERE id=${ext.id}`;
       }
     }
 
     // 2. Claim eligible pending triggers respecting single-flight and per-repo concurrency caps.
-    const duePending = store.all(
-      `SELECT * FROM public_board_extensions
-        WHERE enabled=1 AND pending_trigger_at IS NOT NULL AND pending_trigger_at <= ?
-        ORDER BY pending_trigger_at ASC, sort_order ASC, slug ASC`,
-      nowMs,
-    );
+    const duePending = oldRows(await sql`SELECT * FROM public_board_extensions
+        WHERE enabled=1 AND pending_trigger_at IS NOT NULL AND pending_trigger_at <= ${nowMs}
+        ORDER BY pending_trigger_at ASC, sort_order ASC, slug ASC FOR UPDATE SKIP LOCKED`);
     const claimed: ClaimedExtensionTrigger[] = [];
     for (const row of duePending) {
       const ext = projectExtensionRow(row);
       if (!publishedRepoIds.has(ext.repository_id)) {
-        store.run('UPDATE public_board_extensions SET pending_trigger_json=NULL, pending_trigger_at=NULL WHERE id=?', ext.id);
+        await sql`UPDATE public_board_extensions SET pending_trigger_json=NULL, pending_trigger_at=NULL WHERE id=${ext.id}`;
         continue;
       }
       if (activeExtIds.has(ext.id)) continue;
@@ -396,13 +381,10 @@ export function claimDueExtensionTriggers(
         }
       } catch { /* fall back to default */ }
 
-      const updated = store.run(
-        `UPDATE public_board_extensions
+      const updated = await sql`UPDATE public_board_extensions
             SET pending_trigger_json=NULL, pending_trigger_at=NULL
-          WHERE id=? AND pending_trigger_at IS NOT NULL`,
-        ext.id,
-      );
-      if (!updated.changes) continue;
+          WHERE id=${ext.id} AND pending_trigger_at IS NOT NULL`;
+      if (!updated.count) continue;
 
       activeCounts.set(ext.repository_id, repoCount + 1);
       claimed.push({ extension: ext, triggerKind, triggerRef, triggerContext });

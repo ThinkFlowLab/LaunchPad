@@ -5,6 +5,7 @@ import {harness,setup,account,testPassword} from '../../../fixtures/helpers.mjs'
 import {Onboarding} from '../../../../dist/onboarding/service.js';
 import {installationAccount, accountInstallUrl} from '../../../../dist/onboarding/installation-target.js';
 import {githubAppInstallUrl, rewriteGithubAppInstallUrl, withGithubAppInstallUrl} from '../../../../dist/github/app-install-url.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('github App install URLs always use select_target and rewrite stored /new addresses', () => {
   assert.equal(githubAppInstallUrl('agent-ci-infra-bot'), 'https://github.com/apps/agent-ci-infra-bot/installations/select_target');
@@ -53,12 +54,12 @@ test('account lookup supports organizations and personal accounts, scopes existi
   }})})),{admin}=await setup(h);
   assert.equal((await admin('/api/onboarding/installation-target','POST',{target:'fixture'})).status,409);assert.equal(requests.length,0);
   const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'}),a=await account(admin,{type:'github_app',app_id:'123',private_key:pem,token:undefined});
-  const app={account_id:a.id,app_id:'123',slug:'fixture-app',installations:0};onboarding.save('app',app);
+  const app={account_id:a.id,app_id:'123',slug:'fixture-app',installations:0};await onboarding.save('app',app);
   const result=await admin('/api/onboarding/installation-target','POST',{target:'https://github.com/Fixture/private-repo/pull/1'});
   assert.equal(result.status,201);assert.deepEqual(result.value.account,{id:'10',login:'fixture',type:'Organization',html_url:'https://github.com/fixture'});assert.equal(result.value.installed,false);
   const installUrl=new URL(result.value.install_url);assert.equal(installUrl.origin+installUrl.pathname,'https://github.com/apps/fixture-app/installations/new/permissions');assert.equal(installUrl.searchParams.get('suggested_target_id'),'10');assert.match(installUrl.searchParams.get('state'),/^[a-f0-9]{48}$/);
   assert.equal(requests[0].options.headers.Authorization,undefined);assert.match(requests[1].options.headers.Authorization,/^Bearer /);assert.ok(requests.every(r=>r.url.origin==='https://api.github.com'&&r.options.redirect==='error'));
-  assert.deepEqual(onboarding.saved('app'),{...app,install_url:'https://github.com/apps/fixture-app/installations/select_target'});assert.equal(h.store.get('SELECT count(*) n FROM repositories').n,0);assert.ok(!JSON.stringify(result.value).includes(pem));
+  assert.deepEqual(onboarding.saved('app'),{...app,install_url:'https://github.com/apps/fixture-app/installations/select_target'});assert.equal(copyGet(h.store, 'SELECT count(*) n FROM repositories').n,0);assert.ok(!JSON.stringify(result.value).includes(pem));
   installed=true;const existing=await admin('/api/onboarding/installation-target','POST',{target:'fixture'});assert.equal(existing.value.installed,true);assert.equal(existing.value.install_url,'https://github.com/organizations/fixture/settings/installations/77');
   mismatch=true;assert.equal((await admin('/api/onboarding/installation-target','POST',{target:'fixture'})).status,502);mismatch=false;
   installed=false;const personal=await admin('/api/onboarding/installation-target','POST',{target:'https://github.com/personal/repo/issues/2'});
@@ -67,7 +68,7 @@ test('account lookup supports organizations and personal accounts, scopes existi
   assert.equal(requests.at(-1).url.pathname,'/users/personal/installation');assert.match(requests.at(-1).options.headers.Authorization,/^Bearer /);
   installed=true;const installedPersonal=await admin('/api/onboarding/installation-target','POST',{target:'@personal'});assert.equal(installedPersonal.value.installed,true);assert.equal(installedPersonal.value.install_url,'https://github.com/settings/installations/88');
   mismatch=true;assert.equal((await admin('/api/onboarding/installation-target','POST',{target:'personal'})).status,502);mismatch=false;
-  assert.deepEqual(onboarding.saved('app'),{...app,install_url:'https://github.com/apps/fixture-app/installations/select_target'});assert.equal(h.store.get('SELECT count(*) n FROM repositories').n,0);
+  assert.deepEqual(onboarding.saved('app'),{...app,install_url:'https://github.com/apps/fixture-app/installations/select_target'});assert.equal(copyGet(h.store, 'SELECT count(*) n FROM repositories').n,0);
   for(const [target,status,code]of [['automation',400,'installation_target_not_installable'],['missing',404,'installation_target_not_found'],['limited',503,'installation_target_lookup_failed']]){
     const response=await admin('/api/onboarding/installation-target','POST',{target});assert.equal(response.status,status);assert.equal(response.value.error,code);
   }

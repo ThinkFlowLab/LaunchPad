@@ -1,8 +1,10 @@
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import{createServer}from'node:http';import{once}from'node:events';import{createHash}from'node:crypto';import{rmSync}from'node:fs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import{harness,setup,account,repository,pinLegacyTaskConfiguration}from'../../../fixtures/helpers.mjs';import{TaskEngine}from'../../../../dist/agent/engine.js';import{piRuntime}from'../../../../dist/agent/pi.js';import{blobSha}from'../../../../dist/agent/common.js';import{setGrant}from'../../../../dist/tasks/grants.js';
 import{RuleService,resolveRules,developmentLabel,developingLabel,ownLabels,skillIndex,behaviorPath,projectLabels}from'../../../../dist/rules/service.js';import{explainFailure}from'../../../../dist/agent/failures.js';
-import{managerPrompt,saveManager}from'../../../../dist/dispatch/settings.js';
+import{saveManager}from'../../../../dist/dispatch/settings.js';
 
 const id=value=>createHash('sha1').update(JSON.stringify(value)).digest('hex');
 // A fake GitHub repository whose branches point at commits built from {path: text | {data, mode}}, and a manager whose
@@ -60,8 +62,11 @@ async function repositoryFixture(t,{stopModel=false}={}){
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://model.invalid/v1',api_key:'fixture-key',model_name:'fixture-model'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true,model_id:model.id});
   Object.assign(fixture,{...h,admin,account:a,
-    async run(taskId){h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);pinLegacyTaskConfiguration(h.store);engine.tick();await Promise.all(engine.active.values());return h.store.get('SELECT * FROM tasks WHERE id=?',taskId);},
-    logs:taskId=>h.store.all('SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid',taskId).map(row=>JSON.parse(row.content))});
+    // Runs one task. An earlier run that waits (here mostly for its project computer) retries after 5 s; on a slow machine
+    // that retry could be due and take the project's only slot first, so the others wait an hour.
+    async run(taskId){await seed(h.store, "UPDATE tasks SET next_run_at=? WHERE id<>? AND status IN ('retry_wait','waiting_configuration','waiting_environment','waiting_pr_head')",Date.now()+3600_000,taskId);
+      await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);await pinLegacyTaskConfiguration(h.store);await engine.tick();await Promise.all(engine.active.values());return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',taskId);},
+    logs:taskId=>copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=? ORDER BY rowid',taskId).map(row=>JSON.parse(row.content))});
   t.after(async()=>{await engine.close();await h.stop();await new Promise(resolve=>server.close(resolve));rmSync(h.directory,{recursive:true,force:true});});
   return fixture;
 }
@@ -86,7 +91,7 @@ test('the computer and its field sources are the project console spec; .bot/ fil
 
 test('a project added after the upgrade reads its skills and lists its .bot/ files without importing them',async t=>{
   const f=await repositoryFixture(t);
-  f.store.run('INSERT INTO computer_console_specs VALUES(?,?)','101',JSON.stringify({cpus:2}));
+  await seed(f.store, 'INSERT INTO computer_console_specs(repository_id,spec) VALUES(?,?)','101',JSON.stringify({cpus:2}));
   const sha=f.heads.main=f.commit({'.bot/computer.yaml':'cpus: 1.5\n','.bot/rules/labels.md':'review_label: repo-label\n','.agents/skills/ci/SKILL.md':'# CI\n'});
   const unread=(await f.admin('/api/repositories/101/rules')).value.rules;
   assert.equal(unread.needs_refresh,true);assert.equal(unread.sha,null);assert.equal(unread.imported,null);
@@ -97,7 +102,7 @@ test('a project added after the upgrade reads its skills and lists its .bot/ fil
   assert.equal(read.computer_sources.cpus,'console');assert.equal(read.computer.cpus,2);assert.equal(read.review_label,'bot-reviewed');
   assert.deepEqual(read.retired_files,['.bot/computer.yaml','.bot/rules/labels.md']);
   assert.equal(read.files.find(file=>file.path==='.agents/skills/ci/SKILL.md').effective,'# CI\n');
-  assert.deepEqual(JSON.parse(f.store.get("SELECT files FROM repository_rule_sources WHERE repository_id='101'").files)['.bot/rules/labels.md'],'');
+  assert.deepEqual(JSON.parse(copyGet(f.store, "SELECT files FROM repository_rule_sources WHERE repository_id='101'").files)['.bot/rules/labels.md'],'');
 });
 
 test('the labels are project settings: an empty review, developing or needs-human label means none, the development label cannot be empty',async t=>{
@@ -107,19 +112,23 @@ test('the labels are project settings: an empty review, developing or needs-huma
   const patch=values=>admin('/api/repositories/101/policy','PATCH',values);
   assert.equal((await patch({review_label:'',development_label:'team go'})).status,200);
   // A project saved before newer label columns existed keeps the built-in names (#1047, #1215).
-  assert.deepEqual(projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'bot-developing',needs_human_label:'bot-needs-human'});
-  assert.equal(developmentLabel(h.store,'101'),'team go');
+  assert.deepEqual(await projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'bot-developing',needs_human_label:'bot-needs-human'});
+  assert.equal(await developmentLabel(h.store,'101'),'team go');
   assert.equal((await patch({developing_label:'in progress',needs_human_label:'needs-maintainer'})).status,200);
-  assert.deepEqual(projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'in progress',needs_human_label:'needs-maintainer'});
-  assert.deepEqual(ownLabels(h.store,'101'),['team go','in progress','needs-maintainer']);
+  assert.deepEqual(await projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'in progress',needs_human_label:'needs-maintainer'});
+  assert.deepEqual(await ownLabels(h.store,'101'),['team go','in progress','needs-maintainer']);
   for(const values of [
     {development_label:''},{review_label:' padded'},{review_label:'x'.repeat(51)},{development_label:'tab\there'},{developing_label:'trailing '},{needs_human_label:' bad'},
     {needs_human_label:'team go'},{needs_human_label:'IN PROGRESS'},{needs_human_label:'bot-developed'},{review_label:'same-label',needs_human_label:'same-label'},
   ]){
     const refused=await patch(values);assert.equal(refused.status,400,JSON.stringify(values));assert.equal(refused.value.error,'invalid_label');
   }
-  assert.equal((await patch({developing_label:'',needs_human_label:''})).status,200);assert.equal(developingLabel(h.store,'101'),'');
-  assert.deepEqual(projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'',needs_human_label:''});
+  const rejected=await patch({base_branch:'release/next',needs_human_label:'team go'});
+  assert.equal(rejected.status,400);
+  const [unchanged]=await h.store.pg.sql`SELECT base_branch FROM policies WHERE repository_id='101'`;
+  assert.equal(unchanged.base_branch,'');
+  assert.equal((await patch({developing_label:'',needs_human_label:''})).status,200);assert.equal(await developingLabel(h.store,'101'),'');
+  assert.deepEqual(await projectLabels(h.store,'101'),{review_label:'',development_label:'team go',developing_label:'',needs_human_label:''});
   // The rules view reads the same settings.
   assert.equal((await admin('/api/repositories/101/rules')).value.rules.review_label,'');
 });
@@ -135,7 +144,7 @@ test('skills with NUL are rejected; .bot/ contents are never read, and the conso
   assert.ok(!requested.some(path=>path.startsWith('/git/blobs/')),'no .bot/ blob is read');
   tree.push({path:'.agents/skills/check/SKILL.md',type:'blob',mode:'100644',sha:'skill',size:8});
   await assert.rejects(rules.fetch(github,'a'.repeat(40)),{code:'invalid_rule_content'});
-  rules.cache('101','b'.repeat(40),{});
+  await rules.cache('101','b'.repeat(40),{});
   const put=await admin('/api/repositories/101/rules','PUT',{path:'.bot/guide.md',content:'Console guide'});
   assert.equal(put.status,410);assert.equal(put.value.error,'rules_update_removed');assert.match(put.value.detail,/manager\.update/);assert.match(put.value.detail,/roles\.update/);
   const apply=await admin('/api/repositories/101/rules/apply-computer','POST',{});assert.equal(apply.status,410);assert.equal(apply.value.error,'rules_update_removed');
@@ -147,7 +156,7 @@ test('a bad skill stops the task before publishing with its own code; bad .bot/ 
   const f=await repositoryFixture(t);
   f.heads.main=f.commit({'src/app.js':'export {};\n','.agents/skills/a/SKILL.md':'skill\0'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id;
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id;
   const bad={
     invalid_rule_content:{'.agents/skills/a/SKILL.md':'skill\0'},
     invalid_skill_file:{'.agents/skills/a/SKILL.md':{data:'../../etc/passwd',mode:'120000'}}};
@@ -177,14 +186,14 @@ test('an Issue development that continues the bot PR checks out its head and rea
   f.heads.release=f.commit({'src/app.js':'export {};\n','.agents/skills/ci/SKILL.md':'Release skill'});
   const head=f.commit({'src/app.js':'export const fixed = true;\n','.agents/skills/ci/SKILL.md':'Skill written by the PR'});
   f.pr={id:55,number:7,state:'open',draft:false,user:{id:999},head:{sha:head,ref:'bot/issue-1-original',repo:{id:101}},base:{ref:'release'}};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase) VALUES('original','101','task.request','pr_opened','original',?,1,'done')",JSON.stringify({target:{type:'issue',number:1}}));
-  f.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'original',0)",head);
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('next','101','task.request','queued','next',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Fix the parser',review:{implementation_goal:'Fix the parser',requires_code_change:true}}));
-  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='next'"),['pull_request'],'user:operator','Allow PR delivery');
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase) VALUES('original','101','task.request','pr_opened','original',?,1,'done')",JSON.stringify({target:{type:'issue',number:1}}));
+  await seed(f.store, "INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'original',0)", head);
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('next','101','task.request','queued','next',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Fix the parser',review:{implementation_goal:'Fix the parser',requires_code_change:true}}));
+  await setGrant(f.store,copyGet(f.store, "SELECT * FROM tasks WHERE id='next'"),['pull_request'],'user:operator','Allow PR delivery');
   await f.run('next');
-  const input=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='next'").input);
+  const input=JSON.parse(copyGet(f.store, "SELECT input FROM tasks WHERE id='next'").input);
   assert.equal(input.snapshot_sha,head);assert.equal(f.logs('next').find(log=>log.type==='prepared').sha,head);
-  assert.equal(f.store.get("SELECT sha FROM repository_rule_sources WHERE repository_id='101'").sha,f.heads.release);
+  assert.equal(copyGet(f.store, "SELECT sha FROM repository_rule_sources WHERE repository_id='101'").sha,f.heads.release);
   assert.equal(f.context['skills/ci/SKILL.md'],'Release skill');
 
   // External PR review and rules/refresh also follow policies.base_branch when configured (#1171).
@@ -194,8 +203,8 @@ test('an Issue development that continues the bot PR checks out its head and rea
   assert.equal(refreshed.value.rules.sha,f.heads.release);
   f.pr={id:56,number:7,state:'open',draft:false,user:{id:1234},head:{sha:head,ref:'ext/pr-7',repo:{id:999}},base:{ref:'release',sha:f.heads.release}};
   f.context={};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr','101','task.request','queued','ext',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
-  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr'"),['review'],'user:operator','Allow review');
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr','101','task.request','queued','ext',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  await setGrant(f.store,copyGet(f.store, "SELECT * FROM tasks WHERE id='ext-pr'"),['review'],'user:operator','Allow review');
   await f.run('ext-pr');
   assert.equal(f.context['skills/ci/SKILL.md'],'Release skill');
 
@@ -203,23 +212,23 @@ test('an Issue development that continues the bot PR checks out its head and rea
   // and if defaultBranch is also unreadable, it stops at `waiting_configuration` (`repository_has_no_commit`) instead of loading PR head skills.
   await f.admin('/api/repositories/101/policy','PATCH',{base_branch:'missing-base'});
   f.context={};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-fallback','101','task.request','queued','ext-fb',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
-  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr-fallback'"),['review'],'user:operator','Allow review');
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-fallback','101','task.request','queued','ext-fb',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  await setGrant(f.store,copyGet(f.store, "SELECT * FROM tasks WHERE id='ext-pr-fallback'"),['review'],'user:operator','Allow review');
   await f.run('ext-pr-fallback');
   assert.equal(f.context['skills/ci/SKILL.md'],'Main skill');
 
   // Non-event Issue review also falls back to `defaultBranch` (`main`) when `base_branch` is missing.
   f.context={};
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('issue-fallback','101','task.request','queued','issue-fb',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Review Issue #1'}));
-  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='issue-fallback'"),['review'],'user:operator','Allow review');
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at) VALUES('issue-fallback','101','task.request','queued','issue-fb',?,1,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'issue',number:1},request:'Review Issue #1'}));
+  await setGrant(f.store,copyGet(f.store, "SELECT * FROM tasks WHERE id='issue-fallback'"),['review'],'user:operator','Allow review');
   await f.run('issue-fallback');
-  const issueFbInput=JSON.parse(f.store.get("SELECT input FROM tasks WHERE id='issue-fallback'").input);
+  const issueFbInput=JSON.parse(copyGet(f.store, "SELECT input FROM tasks WHERE id='issue-fallback'").input);
   assert.equal(issueFbInput.checkout_trusted,true);
   assert.equal(f.context['skills/ci/SKILL.md'],'Main skill');
 
   delete f.heads.main;
-  f.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-no-trusted','101','task.request','queued','ext-none',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
-  setGrant(f.store,f.store.get("SELECT * FROM tasks WHERE id='ext-pr-no-trusted'"),['review'],'user:operator','Allow review');
+  await seed(f.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at) VALUES('ext-pr-no-trusted','101','task.request','queued','ext-none',?,7,?,'2026-10-27T00:00:00Z')",JSON.stringify({target:{type:'pr',number:7,ref:head},request:'Review PR #7'}),head);
+  await setGrant(f.store,copyGet(f.store, "SELECT * FROM tasks WHERE id='ext-pr-no-trusted'"),['review'],'user:operator','Allow review');
   const blockedPr=await f.run('ext-pr-no-trusted');
   assert.deepEqual([blockedPr.status,blockedPr.phase,blockedPr.error_code],['waiting_configuration','prepare','repository_has_no_commit']);
 });
@@ -228,33 +237,33 @@ test('an Issue development that continues the bot PR checks out its head and rea
 // the import, works with the repository texts it would have read before the upgrade, and with the imported labels (#935).
 test('a project waiting for its .bot/ import imports at its first task, which already uses those rules',async t=>{
   const f=await repositoryFixture(t);
-  f.store.run("INSERT INTO rule_imports VALUES('101',NULL,NULL,1,'{}',NULL) ON CONFLICT(repository_id) DO UPDATE SET sha=NULL,pending=1");
+  await seed(f.store, "INSERT INTO rule_imports VALUES('101',NULL,NULL,1,'{}',NULL) ON CONFLICT(repository_id) DO UPDATE SET sha=NULL,pending=1");
   f.heads.main=f.commit({'src/app.js':'export {};\n','.bot/guide.md':'Imported guide.\n','.bot/rules/labels.md':'review_label: team-reviewed\n\n# Our labels\n'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\nImported guide.'));
   assert.ok(f.config.system.includes('## Labeling (Manager section `labels`, console)\nreview_label: team-reviewed\n\n# Our labels'));
   const short=f.heads.main.slice(0,7);
-  assert.equal(JSON.parse(f.store.get("SELECT rule_overrides FROM policies WHERE repository_id='101'").rule_overrides)['.bot/guide.md'],`由 \`.bot/guide.md\` 导入（提交 ${short}）。\n\nImported guide.`);
+  assert.equal(JSON.parse(copyGet(f.store, "SELECT rule_overrides FROM policies WHERE repository_id='101'").rule_overrides)['.bot/guide.md'],`由 \`.bot/guide.md\` 导入（提交 ${short}）。\n\nImported guide.`);
   assert.deepEqual(f.labels,['team-reviewed']);
-  assert.equal(f.store.get("SELECT pending,sha FROM rule_imports WHERE repository_id='101'").sha,f.heads.main);
+  assert.equal(copyGet(f.store, "SELECT pending,sha FROM rule_imports WHERE repository_id='101'").sha,f.heads.main);
 });
 
 const sectionPath={guide:'.bot/guide.md','review.issue':'.bot/rules/issue-review.md','review.pr':'.bot/rules/pr-review.md',development:'.bot/rules/issue-development.md',labels:'.bot/rules/labels.md'};
-const writeSection=(store,id,section,text)=>{
-  const row=store.get('SELECT rule_overrides FROM policies WHERE repository_id=?',id);
+const writeSection = async (store,id,section,text)=>{
+  const row=copyGet(store, 'SELECT rule_overrides FROM policies WHERE repository_id=?',id);
   const current=JSON.parse(row?.rule_overrides||'{}');
-  store.run('UPDATE policies SET rule_overrides=? WHERE repository_id=?',JSON.stringify({...current,[sectionPath[section]||section]:text}),id);
+  await seed(store, 'UPDATE policies SET rule_overrides=? WHERE repository_id=?',JSON.stringify({...current,[sectionPath[section]||section]:text}),id);
 };
 
 test('long rule sections and skills are sent whole',async t=>{
   const f=await repositoryFixture(t),skill=(name,bytes)=>[`.agents/skills/${name}/SKILL.md`,`# ${name}\n`+'s'.repeat(bytes-name.length-3)];
   // A real repository's skills (37 KB and more), well past the former 16 KiB limit, and a long behavior guide.
-  writeSection(f.store,'101','guide','g'.repeat(40000));
+  await writeSection(f.store,'101','guide','g'.repeat(40000));
   f.heads.main=f.commit({'src/app.js':'export {};\n',...Object.fromEntries([skill('a',37204),skill('b',70000),skill('c',200000)])});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\n'+'g'.repeat(40000)));
   for(const [name,bytes] of [['a',37204],['b',70000],['c',200000]])assert.equal(Buffer.byteLength(f.context[`skills/${name}/SKILL.md`]),bytes,name);
@@ -264,10 +273,10 @@ test('long rule sections and skills are sent whole',async t=>{
 
 test('the agent gets the rules and an index of the skills; the skills, the Issue and its discussion are files it reads when it needs them',async t=>{
   const f=await repositoryFixture(t),ci='---\nname: ci\ndescription: Read, diagnose and change the CI pipeline.\n---\n# CI\n'+'Run the checks. '.repeat(500);
-  writeSection(f.store,'101','guide','Be brief.');
+  await writeSection(f.store,'101','guide','Be brief.');
   f.heads.main=f.commit({'src/app.js':'export {};\n','.bot/guide.md':'Repository guide, no longer read.\n','.agents/skills/ci/SKILL.md':ci,'.agents/skills/deploy/SKILL.md':'# Deploy the stack\nSteps.\n'});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   // The behavior guide is in the system prompt; a skill only by name, with what it is for and where to read it.
   assert.ok(f.config.system.includes('## Behavior guide (Manager section `guide`, console)\nBe brief.'));assert.ok(!f.config.system.includes('Run the checks.'));
@@ -307,7 +316,7 @@ test('#1171 whole .agents/skills/<name>/ companion files are loaded and staged, 
     'src/skills/SKILL.md':'# Internal module\n',
   });
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.equal(f.context['skills/release/SKILL.md'].includes('Ship verified releases.'),true);
   assert.equal(f.context['skills/release/config.json'],'{"channel":"stable"}\n');
@@ -317,7 +326,7 @@ test('#1171 whole .agents/skills/<name>/ companion files are loaded and staged, 
   assert.equal(f.context['skills/orphan/notes.txt'],undefined);
   assert.ok(!Object.keys(f.context).some(k=>k.includes('plugins')||k.includes('harness')||k.includes('fixtures')));
 
-  const cached=JSON.parse(f.store.get("SELECT files FROM repository_rule_sources WHERE repository_id='101'").files);
+  const cached=JSON.parse(copyGet(f.store, "SELECT files FROM repository_rule_sources WHERE repository_id='101'").files);
   assert.deepEqual(
     skillIndex(resolveRules({},cached).files).map(s=>({name:s.name,support_files:s.support_files})),
     [{name:'release',support_files:['assets/template.md','config.json','references/guide.md','scripts/tag.sh']}],
@@ -352,7 +361,7 @@ test('#532: a repository with 33 SKILL.md files runs its task instead of waiting
   const f=await repositoryFixture(t);
   f.heads.main=f.commit({'src/app.js':'export {};\n',...files});
   await f.hook(f.account.path,f.account.secret,'opened',{repository:{id:101},action:'opened',issue:f.issue});
-  const taskId=f.store.get("SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
+  const taskId=copyGet(f.store, "SELECT id FROM tasks WHERE kind='task.request'").id,task=await f.run(taskId);
   assert.equal(task.status,'succeeded',task.error_code);
   assert.match(f.context['skills/s0/SKILL.md'],/Body 0\./);
   assert.match(f.context['skills/s32/SKILL.md'],/Body 32\./);

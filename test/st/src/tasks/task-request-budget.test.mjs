@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -20,12 +20,13 @@ import { runRequest } from '../../../../dist/tasks/request.js';
 import { pinLegacyTaskConfiguration } from '../../../fixtures/helpers.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { server as github } from '../../../fixtures/agent-server.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const contract = { goal: 'Report the current branch', scope: ['Read the working tree'], criteria: ['Report the observed branch'], endpoint: 'report', source: 'request', completeness: 'explicit' };
 
 test('an ordinary task created from a chat takes its turn limit and command timeout from the budget configuration', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-request-budget-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   // Capture the requests the entry actually sends to the workspace, so the executed command's timeout is observed rather
   // than inferred from the tool description.
@@ -66,26 +67,26 @@ test('an ordinary task created from a chat takes its turn limit and command time
   });
   const url = 'http://127.0.0.1:' + github.address().port;
   await fetch(url + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: 'fixture-github-token' }) });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   // The historical in-process configuration: controller off, every role in process. The project's only configured budget
   // is the dev role's: 8 turns and a 30-second default command timeout.
-  scriptedRoles(store, '101');
+  await scriptedRoles(store, '101');
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Report the current branch',
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Report the current branch',
     JSON.stringify({ request: 'Report the current branch of this checkout.', contract }), 1, environment.generation, randomBytes(24).toString('hex'), 'claim', 'a'.repeat(40));
-  store.run("INSERT INTO task_claims VALUES('t','101','claim','now')");
-  new TaskRecords(store).contract('t', contract);
-  pinLegacyTaskConfiguration(store, 't');
-  const pinned = JSON.parse(store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't').snapshot);
+  await seed(store, "INSERT INTO task_claims VALUES('t','101','claim','now')");
+  await new TaskRecords(store).contract('t', contract);
+  await pinLegacyTaskConfiguration(store, 't');
+  const pinned = JSON.parse(copyGet(store, 'SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't').snapshot);
   pinned.roles = { ...pinned.roles, roles: pinned.roles.roles.map(role => role.role_id === 'dev'
     ? { ...role, budget_policy_ref: { id: 'bounded', max_turns: 8, command_timeout_seconds: 30 } }
     : role) };
-  store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(pinned), 't');
+  await seed(store, 'UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(pinned), 't');
 
-  const task = store.get("SELECT * FROM tasks WHERE id='t'");
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'");
   const redactor = new Redactor(), guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
   await workspace.call('init', { type: 'workspace_init' });
@@ -117,7 +118,7 @@ test('an ordinary task created from a chat takes its turn limit and command time
 // other roles' runs through the shared AgentSpec.
 test('a delegated entry-default observer keeps the entry turn and command defaults while dev has a smaller budget', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-request-team-budget-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   const commands = [];
   const originalCall = manager.call.bind(manager);
@@ -172,18 +173,18 @@ test('a delegated entry-default observer keeps the entry turn and command defaul
   });
   const url = 'http://127.0.0.1:' + github.address().port;
   await fetch(url + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: 'fixture-github-token' }) });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
-  scriptedRoles(store, '101');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await scriptedRoles(store, '101');
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Report the current branch',
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Report the current branch',
     JSON.stringify({ request: 'Report the current branch of this checkout.', contract }), 1, environment.generation, randomBytes(24).toString('hex'), 'claim', 'a'.repeat(40));
-  store.run("INSERT INTO task_claims VALUES('t','101','claim','now')");
-  new TaskRecords(store).contract('t', contract);
-  pinLegacyTaskConfiguration(store, 't');
-  const pinned = JSON.parse(store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't').snapshot);
+  await seed(store, "INSERT INTO task_claims VALUES('t','101','claim','now')");
+  await new TaskRecords(store).contract('t', contract);
+  await pinLegacyTaskConfiguration(store, 't');
+  const pinned = JSON.parse(copyGet(store, 'SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't').snapshot);
   pinned.roles = {
     ...pinned.roles,
     enabled: true,
@@ -192,9 +193,9 @@ test('a delegated entry-default observer keeps the entry turn and command defaul
       ? { ...role, budget_policy_ref: { id: 'bounded', max_turns: 8, command_timeout_seconds: 30 } }
       : { ...role, budget_policy_ref: { ...role.budget_policy_ref, id: 'entry-default' } }),
   };
-  store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(pinned), 't');
+  await seed(store, 'UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(pinned), 't');
 
-  const task = store.get("SELECT * FROM tasks WHERE id='t'");
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'");
   const redactor = new Redactor(), guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
   await workspace.call('init', { type: 'workspace_init' });
@@ -202,7 +203,7 @@ test('a delegated entry-default observer keeps the entry turn and command defaul
   assert.equal((await workspace.call('seed-commit', { type: 'workspace_command', command: 'git init -q && git add README.md && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline', timeout_ms: 10000 })).exit_code, 0);
 
   const error = await runRequest(store, manager, task, redactor, guard, () => {}, url + '/github').then(() => null, reason => reason);
-  assert.equal(error, null, `${error?.code}: ${error?.detail} | runs=${JSON.stringify(store.all('SELECT role,harness FROM task_runs WHERE task_id=?', 't'))} | logs=${JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=? ORDER BY id DESC LIMIT 6', 't').map(r => r.content).join('\n')).slice(0, 1500)}`);
+  assert.equal(error, null, `${error?.code}: ${error?.detail} | runs=${JSON.stringify(copyAll(store, 'SELECT role,harness FROM task_runs WHERE task_id=?', 't'))} | logs=${JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=? ORDER BY id DESC LIMIT 6', 't').map(r => r.content).join('\n')).slice(0, 1500)}`);
   // dev is bounded at 8 turns and 30s; the reviewer is entry-default and must keep 64 turns and 180s.
   const observerCalls = calls.filter(body => (body.tools ?? []).some(tool => tool.function.name === 'submit_role_result'));
   assert.equal(observerCalls.length, 11, `the entry-default observer ran ${observerCalls.length} model requests; 1 command + 9 observations + 1 submission`);

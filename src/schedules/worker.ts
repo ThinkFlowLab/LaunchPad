@@ -1,4 +1,5 @@
 import type { Row } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
 import { authorize, resolvePrincipalActor } from '../identity/authorization.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { scheduleGateOpen } from '../dispatch/schedule.js';
@@ -6,14 +7,20 @@ import { ChannelRateLimitError } from '../channels/feishu.js';
 import { parameterHash } from '../management/service.js';
 import { ScheduleService, reasonOf } from './service.js';
 import { nextTime, quietUntil } from './time.js';
-import { categoryOf, concurrencyAvailable, notificationSlot, reserve, budgetScopes, terminalRunStates } from './budget.js';
+import { categoryOf, concurrencyAvailable, notificationSlot, reserve, budgetScopes, terminalRunStates, tryLockScopes } from './budget.js';
 import type { ControlledTrigger, Plan, SubscriptionSpec } from './types.js';
+import { channelGet } from '../channels/repo.js';
 
 export interface NotificationTransport {
-  send(row: Row, guard: () => void): Promise<string>;
-  reconcile?(row: Row, guard: () => void): Promise<string | null>;
+  send(row: Row, guard: () => Promise<void>): Promise<string>;
+  reconcile?(row: Row, guard: () => Promise<void>): Promise<string | null>;
 }
-/** The timer only wakes a durable queue. Every due time, claim, cursor and attempt lives in SQLite. */
+/** The timer only wakes a durable queue. Every due time, claim, cursor and attempt lives in PostgreSQL. */
+/** A project's repository name, for the text of its notifications. */
+async function repositoryName(sql: Queryable, project: string): Promise<string> {
+  return String((await sql`SELECT full_name FROM repositories WHERE id=${project}`)[0]?.full_name ?? project);
+}
+
 export class Scheduler {
   readonly worker = randomId();
   private timer?: ReturnType<typeof setInterval>;
@@ -29,199 +36,269 @@ export class Scheduler {
     this.active = this.work().finally(() => { this.active = undefined; }); return this.active;
   }
   private async work(): Promise<void> {
-    this.produce(); this.fanout();
-    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = this.claimOccurrence(); if (!claim) break; this.dispatch(claim); }
-    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = this.claimNotification(); if (!claim) break; await this.send(claim); }
+    await this.produce(); await this.fanout();
+    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimOccurrence(); if (!claim) break; await this.dispatch(claim); }
+    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimNotification(); if (!claim) break; await this.send(claim); }
   }
-  produce(): void {
+  /**
+   * Ends business runs past their runtime budget, then makes the due occurrence of each active plan and moves its due
+   * time. A plan another control plane is producing (its row locked) is left to that one; the occurrence's logical key is
+   * unique besides, so a replayed tick never makes a second one.
+   */
+  async produce(): Promise<void> {
     const now = this.service.clock();
-    this.store.transaction(() => {
-      for (const row of this.store.all(`SELECT o.* FROM schedule_occurrences o JOIN schedule_business_runs b ON b.occurrence_id=o.id WHERE b.state NOT IN ${terminalRunStates}`)) {
+    await this.store.pg.transaction(async sql => {
+      for (const row of await sql`SELECT o.* FROM schedule_occurrences o JOIN schedule_business_runs b ON b.occurrence_id=o.id
+          WHERE b.state NOT IN ${sql.unsafe(terminalRunStates)} FOR UPDATE OF o SKIP LOCKED`) {
         const plan = JSON.parse(row.snapshot).plan as Plan;
-        if (now - row.started_at >= Math.min(...budgetScopes(this.store, row, plan).map(s => s.limits.runtime_ms))) {
-          this.store.run("UPDATE schedule_business_runs SET state='budget_exhausted' WHERE occurrence_id=?", row.id);
-          this.finishOccurrence(row, 'budget_exhausted', 'runtime_budget_exhausted');
+        if (now - row.started_at >= Math.min(...(await budgetScopes(sql, row, plan)).map(s => s.limits.runtime_ms))) {
+          await sql`UPDATE schedule_business_runs SET state='budget_exhausted' WHERE occurrence_id=${row.id}`;
+          await this.finishOccurrence(sql, row, 'budget_exhausted', 'runtime_budget_exhausted');
         }
       }
-      // Check active plans even before their next due time so revocation is observable promptly.
-      for (const row of this.store.all("SELECT * FROM schedules WHERE state='active' ORDER BY next_at,id")) {
-        const plan = JSON.parse(row.spec) as Plan;
-        try { this.service.actor(row, plan); } catch (error) { this.service.pause(row, reasonOf(error)); continue; }
-        if (row.next_at === null) { this.store.run("UPDATE schedules SET state='expired',reason='validity_ended',revision=revision+1 WHERE id=?", row.id); continue; }
-        if (row.next_at > now) continue;
-        const late = now - row.next_at, missed = late > plan.grace_ms || plan.misfire === 'skip' && late >= 60000;
-        const overlap = !missed && plan.workflow === 'manager.check' && this.service.busyManagerCheck(row.id, row.project_id);
-        this.service.occurrence(row, 'time:' + row.next_at, row.next_at, 'timer', missed || overlap ? 'skipped' : 'pending', missed ? 'misfire' : overlap ? 'overlap' : undefined);
-        // One due cursor per tick, then jump to the future. Never enumerate an unbounded history.
-        this.store.run('UPDATE schedules SET next_at=?,updated_at=? WHERE id=?', nextTime(plan, now), now, row.id);
-      }
     });
+    // Check active plans even before their next due time so revocation is observable promptly; one plan per transaction.
+    // What each plan's project allows is read once for all of them; a plan's own transaction then holds its row.
+    const active = await this.store.pg.sql`SELECT id,project_id FROM schedules WHERE state='active' ORDER BY next_at,id`;
+    const scopes = await this.service.executionScopes(active.map(row => String(row.project_id)));
+    for (const { id } of active) {
+      if (this.stopped) return;
+      await this.store.pg.transaction(async sql => {
+        const [row] = await sql`SELECT * FROM schedules WHERE id=${id} AND state='active' FOR UPDATE SKIP LOCKED`;
+        if (!row) return;
+        const plan = JSON.parse(row.spec) as Plan;
+        try {
+          this.service.actor(row, plan);
+          // A plan whose project changed since the list was read is checked on its own.
+          const denied = scopes.has(String(row.project_id)) ? scopes.get(String(row.project_id)) : (await this.service.executionScopes([row.project_id], sql)).get(String(row.project_id));
+          if (denied) fail(403, denied);
+        } catch (error) { await this.service.pause(sql, row, reasonOf(error)); return; }
+        if (row.next_at === null) {
+          await sql`UPDATE schedules SET state='expired',reason='validity_ended',revision=revision+1 WHERE id=${row.id}`;
+          return;
+        }
+        if (row.next_at > now) return;
+        const late = now - row.next_at, missed = late > plan.grace_ms || plan.misfire === 'skip' && late >= 60000;
+        const overlap = !missed && plan.workflow === 'manager.check' && await this.service.busyManagerCheck(sql, row.id, row.project_id);
+        await this.service.occurrence(sql, row, 'time:' + row.next_at, row.next_at, 'timer', missed || overlap ? 'skipped' : 'pending', missed ? 'misfire' : overlap ? 'overlap' : undefined);
+        // One due cursor per tick, then jump to the future. Never enumerate an unbounded history.
+        await sql`UPDATE schedules SET next_at=${nextTime(plan, now)},updated_at=${now} WHERE id=${row.id}`;
+      });
+    }
   }
-  claimOccurrence(): Row | null {
+  /**
+   * Claims the next due occurrence with a lease. Rows another worker is claiming are skipped (SKIP LOCKED); a scope whose
+   * budget lock another claim holds is tried again on a later tick, so a claim never waits while it holds others.
+   */
+  async claimOccurrence(): Promise<Row | null> {
     const now = this.service.clock();
-    return this.store.transaction(() => {
-      for (const row of this.store.all("SELECT * FROM schedule_occurrences WHERE (state IN ('pending','retry') AND next_attempt<=?) OR (state='running' AND lease_until<=?) ORDER BY logical_at,id LIMIT 100", now, now)) {
+    return this.store.pg.transaction(async sql => {
+      const due = await sql`SELECT * FROM schedule_occurrences WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='running' AND lease_until<=${now})
+          ORDER BY logical_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`;
+      const scopes = await this.service.executionScopes(due.map(row => String(row.project_id)), sql);
+      for (const row of due) {
         const plan = JSON.parse(row.snapshot).plan as Plan;
-        const schedule = this.store.get('SELECT * FROM schedules WHERE id=?', row.schedule_id);
-        if (!schedule || schedule.state !== 'active') { this.finishOccurrence(row, 'blocked', 'schedule_not_active'); continue; }
-        try { this.service.actor({ ...schedule, grant_snapshot: JSON.stringify(JSON.parse(row.authorization).grant_snapshot) }, plan); }
-        catch (error) { this.service.pause(schedule, reasonOf(error)); this.finishOccurrence(row, 'blocked', reasonOf(error)); continue; }
-        const limits = budgetScopes(this.store, row, plan), runtime = Math.min(...limits.map(s => s.limits.runtime_ms)), maxRetries = Math.min(...limits.map(s => s.limits.retries));
-        if (row.started_at !== null && now - row.started_at >= runtime) { this.finishOccurrence(row, 'budget_exhausted', 'runtime_budget_exhausted'); continue; }
-        if (row.attempts >= maxRetries + 1) { this.finishOccurrence(row, 'dead', 'retry_budget_exhausted'); continue; }
+        const [schedule] = await sql`SELECT * FROM schedules WHERE id=${row.schedule_id}`;
+        if (!schedule || schedule.state !== 'active') { await this.finishOccurrence(sql, row, 'blocked', 'schedule_not_active'); continue; }
+        try {
+          this.service.actor({ ...schedule, grant_snapshot: JSON.stringify(JSON.parse(row.authorization).grant_snapshot) }, plan);
+          const denied = scopes.get(String(row.project_id)); if (denied) fail(403, denied);
+        }
+        catch (error) { await this.service.pause(sql, schedule, reasonOf(error)); await this.finishOccurrence(sql, row, 'blocked', reasonOf(error)); continue; }
+        const limits = await budgetScopes(sql, row, plan), runtime = Math.min(...limits.map(s => s.limits.runtime_ms)), maxRetries = Math.min(...limits.map(s => s.limits.retries));
+        if (row.started_at !== null && now - row.started_at >= runtime) { await this.finishOccurrence(sql, row, 'budget_exhausted', 'runtime_budget_exhausted'); continue; }
+        if (row.attempts >= maxRetries + 1) { await this.finishOccurrence(sql, row, 'dead', 'retry_budget_exhausted'); continue; }
         // An expired claim still consumes a slot until this transaction reclaims it.
-        if (row.state !== 'running' && !concurrencyAvailable(this.store, row, plan)) continue;
+        if (row.state !== 'running' && (!await tryLockScopes(sql, limits) || !await concurrencyAvailable(sql, limits, plan))) continue;
         const lease = this.worker + ':' + randomId();
-        this.store.run("UPDATE schedule_occurrences SET state='running',lease=?,lease_until=?,attempts=attempts+1,started_at=coalesce(started_at,?) WHERE id=?",
-          lease, now + Math.min(30000, runtime), now, row.id);
-        return this.store.get('SELECT * FROM schedule_occurrences WHERE id=?', row.id)!;
+        const [claimed] = await sql`UPDATE schedule_occurrences SET state='running',lease=${lease},lease_until=${now + Math.min(30000, runtime)},attempts=attempts+1,
+          started_at=coalesce(started_at,${now}) WHERE id=${row.id} RETURNING *`;
+        return claimed!;
       }
       return null;
     });
   }
-  dispatch(claim: Row): void {
+  async dispatch(claim: Row): Promise<void> {
+    // The handler's step after commit runs only once its run is committed.
+    let pending: (() => Promise<void>) | undefined, committed: (() => Promise<void>) | undefined;
     try {
-      this.store.transaction(() => {
-        const row = this.store.get("SELECT * FROM schedule_occurrences WHERE id=? AND lease=? AND state='running' AND lease_until>?", claim.id, claim.lease, this.service.clock());
+      await this.store.pg.transaction(async sql => {
+        const [row] = await sql`SELECT * FROM schedule_occurrences WHERE id=${claim.id} AND lease=${claim.lease} AND state='running' AND lease_until>${this.service.clock()} FOR UPDATE`;
         if (!row) return;
         const snapshot = JSON.parse(row.snapshot), plan = snapshot.plan as Plan;
-        const schedule = this.store.get('SELECT * FROM schedules WHERE id=?', row.schedule_id)!;
+        // The plan's row is held until this commits, so it cannot be paused or deleted halfway; the guard reads it as held.
+        // Locked for update, not share: a check that succeeds records the plan's last success.
+        const [schedule] = await sql`SELECT * FROM schedules WHERE id=${row.schedule_id} FOR UPDATE`;
+        const runtime = Math.min(...(await budgetScopes(sql, row, plan)).map(s => s.limits.runtime_ms));
         const guard = () => {
-          const current = this.store.get('SELECT state FROM schedules WHERE id=?', row.schedule_id);
-          if (current?.state !== 'active') fail(403, 'schedule_not_active');
+          if (schedule?.state !== 'active') fail(403, 'schedule_not_active');
           this.service.actor({ ...schedule, grant_snapshot: JSON.stringify(JSON.parse(row.authorization).grant_snapshot) }, plan);
-          const runtime = Math.min(...budgetScopes(this.store, row, plan).map(s => s.limits.runtime_ms));
           if (this.service.clock() - row.started_at >= runtime) fail(409, 'runtime_budget_exhausted');
         };
-        guard(); const actor = this.service.actor(schedule, plan);
-        const existing = this.store.get('SELECT * FROM schedule_business_runs WHERE occurrence_id=?', row.id);
-        if (existing) { this.finishOccurrence(row, ['queued', 'running'].includes(existing.state) ? 'dispatched' : existing.state, null, JSON.parse(existing.result ?? '{}')); return; }
+        // The guard is synchronous (handlers call it as they go); what the project allows is read here, before the
+        // handler, and again after it, before its run is recorded.
+        guard(); const actor = this.service.actor(schedule!, plan); await this.service.executionScope(row.project_id, sql);
+        const [existing] = await sql`SELECT * FROM schedule_business_runs WHERE occurrence_id=${row.id}`;
+        if (existing) { await this.finishOccurrence(sql, row, ['queued', 'running'].includes(existing.state) ? 'dispatched' : existing.state, null, JSON.parse(existing.result ?? '{}')); return; }
         // A project plan only hands its occurrence to a registered handler; its results stay in the project, never in a chat (#1027).
         const handler = this.service.handlers.get(plan.workflow)!;
-        if (!scheduleGateOpen(this.store, row.project_id, plan.workflow)) fail(403, 'schedule_workflow_gate_closed');
+        if (!await scheduleGateOpen(this.store, row.project_id, plan.workflow)) fail(403, 'schedule_workflow_gate_closed');
         authorize(actor, handler.capability, { project_id: row.project_id });
-        reserve(this.store, row, plan, this.service.clock(), 'runs');
+        await reserve(sql, row, plan, this.service.clock(), 'runs');
         const trigger: ControlledTrigger = { schedule_id: String(row.schedule_id), occurrence_id: row.id, run_id: row.run_id, project_id: row.project_id, tenant_id: row.tenant_id,
           workflow: plan.workflow, parameters: plan.parameters, logical_at: row.logical_at, source: row.source,
           authorization_revision: actor.authorization_revision, config: snapshot.config };
-        const dispatched = handler.dispatch(trigger, actor, guard);
-        if (dispatched instanceof Promise || dispatched.run_id !== row.run_id || !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(dispatched.state)) fail(500, 'trigger_requires_transactional_dispatch');
+        // The handler records its business run in this transaction (the Manager check its dispatch event).
+        const { committed: after, ...dispatched } = await handler.dispatch(trigger, actor, guard); pending = after;
+        if (dispatched.run_id !== row.run_id || !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(dispatched.state)) fail(500, 'trigger_requires_transactional_dispatch');
         // Persist the downstream run identifier; a dispatched business run is not a completed workflow.
         const result: Json = { ...dispatched, business_state: dispatched.state };
-        guard();
+        guard(); await this.service.executionScope(row.project_id, sql);
         if (plan.workflow === 'manager.check' && String(result.business_state) !== 'cancelled') {
-          this.service.supersedeStalledManagerCheckTasks(String(row.schedule_id), String(row.project_id), String(row.id));
+          await this.service.supersedeStalledManagerCheckTasks(sql, String(row.schedule_id), String(row.project_id), String(row.id));
         }
-        this.store.run('INSERT INTO schedule_business_runs VALUES(?,?,?,?,?,?,?)', row.run_id, row.id, plan.workflow, categoryOf(plan), String(result.business_state), JSON.stringify(result), this.service.clock());
+        await sql`INSERT INTO schedule_business_runs VALUES(${row.run_id},${row.id},${plan.workflow},${categoryOf(plan)},${String(result.business_state)},${JSON.stringify(result)},${this.service.clock()})`;
         const state = ['queued', 'running'].includes(String(result.business_state)) ? 'dispatched' : String(result.business_state);
-        this.finishOccurrence(row, state, null, { ...result, scheduler_run_id: row.run_id });
-        if (state === 'succeeded') this.store.run('UPDATE schedules SET last_success=? WHERE id=?', this.service.clock(), schedule.id);
+        await this.finishOccurrence(sql, row, state, null, { ...result, scheduler_run_id: row.run_id });
+        if (state === 'succeeded') { await sql`UPDATE schedules SET last_success=${this.service.clock()} WHERE id=${schedule!.id}`; }
       });
+      committed = pending;
     } catch (error) {
-      this.store.transaction(() => {
-        const row = this.store.get("SELECT * FROM schedule_occurrences WHERE id=? AND lease=? AND state='running'", claim.id, claim.lease);
+      await this.store.pg.transaction(async sql => {
+        const [row] = await sql`SELECT * FROM schedule_occurrences WHERE id=${claim.id} AND lease=${claim.lease} AND state='running' FOR UPDATE`;
         if (!row) return;
         const reason = reasonOf(error), exhausted = ['schedule_budget_exhausted', 'runtime_budget_exhausted'].includes(reason);
         const retry = !(error instanceof HttpError) || error.status >= 500;
-        this.finishOccurrence(row, exhausted ? 'budget_exhausted' : retry ? 'retry' : 'blocked', reason);
-        if (retry) this.store.run('UPDATE schedule_occurrences SET next_attempt=? WHERE id=?', this.service.clock() + Math.min(3600000, 1000 * 2 ** row.attempts), row.id);
+        await this.finishOccurrence(sql, row, exhausted ? 'budget_exhausted' : retry ? 'retry' : 'blocked', reason);
+        if (retry) await sql`UPDATE schedule_occurrences SET next_attempt=${this.service.clock() + Math.min(3600000, 1000 * 2 ** row.attempts)} WHERE id=${row.id}`;
       });
     }
+    // The occurrence is already settled; a failure here is the business service's to report (its event stays pending).
+    await committed?.().catch(error => console.error('[schedules] after dispatch:', error));
   }
-  private finishOccurrence(row: Row, state: string, reason?: string | null, result?: Json): void {
-    this.store.run('UPDATE schedule_occurrences SET state=?,reason=?,result=?,finished_at=?,lease=NULL,lease_until=0 WHERE id=?', state, reason ?? null, result ? JSON.stringify(result) : row.result ?? null, this.service.clock(), row.id);
-    this.service.audit({ ...row, actor_id: JSON.parse(row.authorization).actor_id, creator_id: JSON.parse(row.authorization).initiator }, 'occurrence.' + state, null, row.source,
+  private async finishOccurrence(sql: Queryable, row: Row, state: string, reason?: string | null, result?: Json): Promise<void> {
+    await sql`UPDATE schedule_occurrences SET state=${state},reason=${reason ?? null},result=${result ? JSON.stringify(result) : row.result ?? null},finished_at=${this.service.clock()},
+      lease=NULL,lease_until=0 WHERE id=${row.id}`;
+    await this.service.audit(sql, { ...row, actor_id: JSON.parse(row.authorization).actor_id, creator_id: JSON.parse(row.authorization).initiator }, 'occurrence.' + state, null, row.source,
       { occurrence_id: row.id, run_id: row.run_id, reason, attempt: row.attempts });
   }
-  enqueue(input: Row): string {
+  async enqueue(sql: Queryable, input: Row): Promise<string> {
     const id = 'msg_' + parameterHash(input.logical_key);
-    this.store.run(`INSERT OR IGNORE INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,subscription_revision,
-      actor_id,authorization,logical_key,incident,parent_id,payload,state,next_attempt,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)`, id,
-      input.tenant_id, input.project_id, input.destination_id, input.schedule_id ?? null, input.occurrence_id ?? null, input.subscription_id ?? null, input.subscription_revision ?? null,
-      input.actor_id, input.authorization, input.logical_key, input.incident, input.parent_id ?? null, JSON.stringify(input.payload), input.next_attempt, this.service.clock());
+    await sql`INSERT INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,subscription_revision,
+      actor_id,"authorization",logical_key,incident,parent_id,payload,state,next_attempt,created_at) VALUES(${id},${input.tenant_id},${input.project_id},${input.destination_id},
+      ${input.schedule_id ?? null},${input.occurrence_id ?? null},${input.subscription_id ?? null},${input.subscription_revision ?? null},${input.actor_id},${input.authorization},
+      ${input.logical_key},${input.incident},${input.parent_id ?? null},${JSON.stringify(input.payload)},'pending',${input.next_attempt},${this.service.clock()}) ON CONFLICT DO NOTHING`;
     return id;
   }
-  fanout(): void {
+  /** Each active subscription in its own transaction, its row locked: two control planes never fan one out together. */
+  async fanout(): Promise<void> {
     const now = this.service.clock();
-    for (const sub of this.store.all("SELECT * FROM notification_subscriptions WHERE state='active'")) this.store.transaction(() => {
-      const current = this.store.get("SELECT * FROM notification_subscriptions WHERE id=? AND state='active'", sub.id); if (!current) return;
+    // Sequences are taken before their events commit, so a later one can be visible while an earlier one is not yet. The
+    // horizon waits for the writers still adding events (they hold the feed lock shared, 0021), then reads in a new
+    // statement: every sequence up to it is settled, and the cursors never pass one still to come.
+    const horizon = await this.store.pg.transaction(async sql => {
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended('schedule_events', 0))`;
+      const [row] = await sql`SELECT coalesce(max(sequence), 0) AS n FROM schedule_events`;
+      return Number(row!.n);
+    });
+    for (const sub of await this.store.pg.sql`SELECT id FROM notification_subscriptions WHERE state='active'`) await this.store.pg.transaction(async sql => {
+      const [current] = await sql`SELECT * FROM notification_subscriptions WHERE id=${sub.id} AND state='active' FOR UPDATE SKIP LOCKED`; if (!current) return;
       const spec = JSON.parse(current.spec) as SubscriptionSpec;
       let authorization: Json;
       try {
-        this.service.executionScope(sub.project_id); this.service.destination(spec.destination_id, sub.project_id);
-        const actor = resolvePrincipalActor(this.store, sub.principal_id, sub.tenant_id, sub.project_id, 'service');
-        authorize(actor, 'schedules.manage', { project_id: sub.project_id }); authorize(actor, 'tasks.read', { project_id: sub.project_id });
-        authorization = { initiator: sub.principal_id, actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, subscription_revision: sub.revision };
-      } catch (error) { this.store.run("UPDATE notification_subscriptions SET state='paused',reason=?,revision=revision+1 WHERE id=?", reasonOf(error), sub.id); return; }
-      for (const event of this.store.all('SELECT * FROM schedule_events WHERE project_id=? AND sequence>? ORDER BY sequence LIMIT 500', sub.project_id, current.event_cursor)) {
+        await this.service.executionScope(current.project_id, sql); await this.service.destination(spec.destination_id, current.project_id);
+        const actor = resolvePrincipalActor(this.store, current.principal_id, current.tenant_id, current.project_id, 'service');
+        authorize(actor, 'schedules.manage', { project_id: current.project_id }); authorize(actor, 'tasks.read', { project_id: current.project_id });
+        authorization = { initiator: current.principal_id, actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, subscription_revision: current.revision };
+      } catch (error) {
+        await sql`UPDATE notification_subscriptions SET state='paused',reason=${reasonOf(error)},revision=revision+1 WHERE id=${current.id}`;
+        return;
+      }
+      let cursor = current.event_cursor;
+      for (const event of await sql`SELECT * FROM schedule_events WHERE project_id=${current.project_id} AND sequence>${current.event_cursor} AND sequence<=${horizon} ORDER BY sequence LIMIT 500`) {
         if (spec.events.includes(event.type)) {
-          const original = this.store.get('SELECT * FROM notification_outbox WHERE subscription_id=? AND incident=? ORDER BY created_at,id LIMIT 1', sub.id, event.incident);
+          const [original] = await sql`SELECT * FROM notification_outbox WHERE subscription_id=${current.id} AND incident=${event.incident} ORDER BY created_at,id LIMIT 1`;
           // Ignore a success without a failure in this subscription; it is not a recovery notification.
           if (event.type !== 'ci.recovered' || original) {
-            const key = `sub:${sub.id}:${sub.revision}:${event.incident}:${spec.aggregate_ms ? Math.floor(event.created_at / Math.max(1, spec.aggregate_ms)) : 'incident'}:${event.type === 'ci.recovered' ? 'recovery' : 'failure'}`;
-            const pending = this.store.get('SELECT * FROM notification_outbox WHERE logical_key=?', key);
+            const key = `sub:${current.id}:${current.revision}:${event.incident}:${spec.aggregate_ms ? Math.floor(event.created_at / Math.max(1, spec.aggregate_ms)) : 'incident'}:${event.type === 'ci.recovered' ? 'recovery' : 'failure'}`;
+            const [pending] = await sql`SELECT * FROM notification_outbox WHERE logical_key=${key}`;
             const previous = pending ? JSON.parse(pending.payload) : { events: [], text: '' };
             const events = [...previous.events, { sequence: event.sequence, type: event.type, evidence: JSON.parse(event.payload), at: event.created_at }];
-            const repo = this.store.get('SELECT full_name FROM repositories WHERE id=?', sub.project_id)!.full_name;
-            const payload = { events, text: `${repo} · ${event.type}\n关联：${event.incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(sub.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${sub.id}）` };
-            if (pending && ['pending', 'retry'].includes(pending.state)) this.store.run('UPDATE notification_outbox SET payload=? WHERE id=?', JSON.stringify(payload), pending.id);
-            else if (!pending) this.enqueue({ tenant_id: sub.tenant_id, project_id: sub.project_id, destination_id: spec.destination_id, subscription_id: sub.id,
-              subscription_revision: sub.revision, actor_id: sub.principal_id, authorization: JSON.stringify(authorization),
+            const repo = await repositoryName(sql, current.project_id);
+            const payload = { events, text: `${repo} · ${event.type}\n关联：${event.incident}\n聚合观测 ${events.length} 条；${spec.timezone}\n来源：${events.map(e => this.eventUrl(repo, current.project_id, e)).join('\n')}\n解除订阅：${(this.service.channels.options.origin ?? '') + '/#/management'}（订阅 ${current.id}）` };
+            if (pending && ['pending', 'retry'].includes(pending.state)) await sql`UPDATE notification_outbox SET payload=${JSON.stringify(payload)} WHERE id=${pending.id}`;
+            else if (!pending) await this.enqueue(sql, { tenant_id: current.tenant_id, project_id: current.project_id, destination_id: spec.destination_id, subscription_id: current.id,
+              subscription_revision: current.revision, actor_id: current.principal_id, authorization: JSON.stringify(authorization),
               logical_key: key, incident: event.incident, parent_id: original?.id, payload,
               next_attempt: quietUntil(spec, Math.max(now, event.created_at + spec.aggregate_ms)) });
           }
         }
-        this.store.run('UPDATE notification_subscriptions SET event_cursor=? WHERE id=?', event.sequence, sub.id);
+        cursor = event.sequence;
+      }
+      if (cursor !== current.event_cursor) {
+        await sql`UPDATE notification_subscriptions SET event_cursor=${cursor} WHERE id=${current.id}`;
       }
     });
   }
-  private eventUrl(project: string, event: any): string {
+  private eventUrl(repo: string, project: string, event: any): string {
     const p = event.evidence, origin = this.service.channels.options.origin ?? '';
     if (p.task_id) return origin + '/#/projects/' + project + '/activity?task=' + p.task_id;
     if (p.command_id) return origin + '/api/management/commands/' + p.command_id;
-    const repo = this.store.get('SELECT full_name FROM repositories WHERE id=?', project)!.full_name;
     return 'https://github.com/' + repo + '/actions' + (p.run_id ? '/runs/' + p.run_id : '');
   }
-  claimNotification(): Row | null {
+  /**
+   * Claims the next due notification with a lease, skipping rows another sender is claiming (SKIP LOCKED). The
+   * subscription is read as committed, never locked: a change of it blocks its queued rows itself, and a row claimed
+   * before the change commits is checked again by `send` before it goes out.
+   */
+  async claimNotification(): Promise<Row | null> {
     const now = this.service.clock();
-    return this.store.transaction(() => {
+    return this.store.pg.transaction(async sql => {
       // A crashed sender may already have crossed the network boundary. Never blindly resend.
-      for (const stale of this.store.all("SELECT * FROM notification_outbox WHERE state='sending' AND lease_until<=?", now)) {
-        this.store.run("UPDATE notification_outbox SET state='unknown',last_error='sender_lease_expired',lease=NULL WHERE id=?", stale.id);
-        this.store.run("UPDATE notification_attempts SET state='unknown',error='sender_lease_expired',finished_at=? WHERE outbox_id=? AND attempt=?", now, stale.id, stale.attempts);
-      }
-      for (const row of this.store.all("SELECT * FROM notification_outbox WHERE state IN ('pending','retry') AND next_attempt<=? ORDER BY next_attempt,id LIMIT 100", now)) {
+      for (const stale of await sql`UPDATE notification_outbox SET state='unknown',last_error='sender_lease_expired',lease=NULL
+          WHERE state='sending' AND lease_until<=${now} RETURNING id, attempts`)
+        await sql`UPDATE notification_attempts SET state='unknown',error='sender_lease_expired',finished_at=${now} WHERE outbox_id=${stale.id} AND attempt=${stale.attempts}`;
+      for (const row of await sql`SELECT * FROM notification_outbox WHERE state IN ('pending','retry') AND next_attempt<=${now} ORDER BY next_attempt,id LIMIT 100 FOR UPDATE SKIP LOCKED`) {
+        const [subscription] = row.subscription_id ? await sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
         let authorization: Json;
-        try { const actor = this.service.deliveryGuard(row); authorization = { actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, initiator: JSON.parse(row.authorization).initiator }; }
-        catch (error) { this.store.run("UPDATE notification_outbox SET state='blocked',last_error=? WHERE id=?", reasonOf(error), row.id); continue; }
-        const connector = this.service.destination(row.destination_id, row.project_id).event.connector_id;
-        const platformWait = this.store.get('SELECT next_at FROM notification_channel_limits WHERE connector_id=?', connector)?.next_at ?? 0;
-        if (platformWait > now) { this.store.run("UPDATE notification_outbox SET next_attempt=?,last_error='platform_rate_limited' WHERE id=?", platformWait, row.id); continue; }
-        const plan = this.service.notificationPlan(row), scopes = budgetScopes(this.store, { ...row, schedule_id: row.schedule_id ?? row.subscription_id }, plan);
+        try { const actor = await this.service.deliveryGuard(row, subscription ?? null); authorization = { actor_id: actor.principal_id, authorization_revision: actor.authorization_revision, initiator: JSON.parse(row.authorization).initiator }; }
+        catch (error) { await sql`UPDATE notification_outbox SET state='blocked',last_error=${reasonOf(error)} WHERE id=${row.id}`; continue; }
+        const connector = (await this.service.destination(row.destination_id, row.project_id)).event.connector_id;
+        const platformWait = (await sql`SELECT next_at FROM notification_channel_limits WHERE connector_id=${connector}`)[0]?.next_at ?? 0;
+        if (platformWait > now) { await sql`UPDATE notification_outbox SET next_attempt=${platformWait},last_error='platform_rate_limited' WHERE id=${row.id}`; continue; }
+        const plan = await this.service.notificationPlan(sql, row), scopes = await budgetScopes(sql, { ...row, schedule_id: row.schedule_id ?? row.subscription_id }, plan);
         const maxRetries = Math.min(...scopes.map(s => s.limits.retries));
-        if (row.attempts >= maxRetries + 1 + row.manual_retries) { this.store.run("UPDATE notification_outbox SET state='dead',last_error='notification_retry_budget_exhausted' WHERE id=?", row.id); continue; }
-        if (row.subscription_id) {
-          const spec = JSON.parse(this.store.get('SELECT spec FROM notification_subscriptions WHERE id=?', row.subscription_id)!.spec);
-          const quiet = quietUntil(spec, now); if (quiet > now) { this.store.run('UPDATE notification_outbox SET next_attempt=? WHERE id=?', quiet, row.id); continue; }
+        if (row.attempts >= maxRetries + 1 + row.manual_retries) { await sql`UPDATE notification_outbox SET state='dead',last_error='notification_retry_budget_exhausted' WHERE id=${row.id}`; continue; }
+        if (subscription) {
+          const quiet = quietUntil(JSON.parse(subscription.spec), now); if (quiet > now) { await sql`UPDATE notification_outbox SET next_attempt=${quiet} WHERE id=${row.id}`; continue; }
         }
-        if (!notificationSlot(this.store, { ...row, schedule_id: row.schedule_id ?? row.subscription_id }, plan, now)) { this.store.run("UPDATE notification_outbox SET next_attempt=?,last_error='notification_rate_limited' WHERE id=?", (Math.floor(now / 60000) + 1) * 60000, row.id); continue; }
+        // A scope another claim is counting is tried on a later tick (see claimOccurrence).
+        if (!await tryLockScopes(sql, scopes)) continue;
+        if (!await notificationSlot(sql, scopes, plan, now)) { await sql`UPDATE notification_outbox SET next_attempt=${(Math.floor(now / 60000) + 1) * 60000},last_error='notification_rate_limited' WHERE id=${row.id}`; continue; }
         const lease = this.worker + ':' + randomId();
-        this.store.run("UPDATE notification_outbox SET state='sending',lease=?,lease_until=?,attempts=attempts+1 WHERE id=?", lease, now + 60000, row.id);
-        this.store.run("INSERT INTO notification_attempts(outbox_id,attempt,worker,state,started_at,authorization) VALUES(?,?,?,'sending',?,?)", row.id, row.attempts + 1, this.worker, now, JSON.stringify(authorization));
-        return this.store.get('SELECT * FROM notification_outbox WHERE id=?', row.id)!;
+        const [claimed] = await sql`UPDATE notification_outbox SET state='sending',lease=${lease},lease_until=${now + 60000},attempts=attempts+1 WHERE id=${row.id} RETURNING *`;
+        await sql`INSERT INTO notification_attempts(outbox_id,attempt,worker,state,started_at,"authorization") VALUES(${row.id},${row.attempts + 1},${this.worker},'sending',${now},${JSON.stringify(authorization)})`;
+        return claimed!;
       }
       return null;
     });
   }
   async send(row: Row): Promise<void> {
     let timedOut = false;
-    const guard = () => {
-      if (this.stopped || timedOut || !this.store.get("SELECT 1 FROM notification_outbox WHERE id=? AND lease=? AND state='sending' AND lease_until>?", row.id, row.lease, this.service.clock())) fail(403, 'notification_lease_lost');
-      this.service.deliveryGuard(row);
+    // Called before each request to the chat platform: the lease as claimed (only an expired one is taken over), then the
+    // whole delivery check in PostgreSQL (project, installation, subscription and destination), so a change that commits
+    // while the adapter awaits its token still stops the request.
+    const guard = async () => {
+      if (this.stopped || timedOut || this.service.clock() >= row.lease_until) fail(403, 'notification_lease_lost');
+      await this.service.deliveryGuard(row);
     };
     let state = 'sent', reason: string | null = null, remote: string | null = null, next = this.service.clock();
     try {
-      guard();
+      // A subscription change that committed after the claim stops the notification here, whichever control plane made it.
+      const [subscription] = row.subscription_id ? await this.store.pg.sql`SELECT * FROM notification_subscriptions WHERE id=${row.subscription_id}` : [];
+      if (!(await this.store.pg.sql`SELECT 1 FROM notification_outbox WHERE id=${row.id} AND lease=${row.lease} AND state='sending'`).length) fail(403, 'notification_lease_lost');
+      await this.service.deliveryGuard(row, subscription ?? null);
+      if (this.stopped || timedOut || this.service.clock() >= row.lease_until) fail(403, 'notification_lease_lost');
       let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         remote = await Promise.race([this.transport?.send(row, guard) ?? this.sendChannel(row, guard), new Promise<never>((_resolve, reject) => {
@@ -234,32 +311,35 @@ export class Scheduler {
         state = 'retry'; next += Math.min(3600000, 1000 * 2 ** Math.min(row.attempts, 12));
         if (reason === 'channel_rate_limited') {
           next = Math.max(next, this.service.clock() + (error instanceof ChannelRateLimitError ? error.retryAfterMs : 1000));
-          const registration = this.store.get('SELECT connector_id FROM channel_outbox WHERE id=?', row.destination_id);
-          if (registration) this.store.run('INSERT INTO notification_channel_limits VALUES(?,?) ON CONFLICT(connector_id) DO UPDATE SET next_at=max(next_at,excluded.next_at)', registration.connector_id, next);
+          const registration = await channelGet(this.store, 'SELECT connector_id FROM channel_outbox WHERE id=?', row.destination_id);
+          if (registration) await this.store.pg.sql`INSERT INTO notification_channel_limits VALUES(${registration.connector_id},${next})
+            ON CONFLICT(connector_id) DO UPDATE SET next_at=greatest(notification_channel_limits.next_at,excluded.next_at)`;
         }
       } else if (error instanceof HttpError && error.status < 500) state = 'blocked';
       else state = 'unknown';
     }
     if (this.stopped) return;
-    this.store.transaction(() => {
-      const current = this.store.get("SELECT 1 FROM notification_outbox WHERE id=? AND lease=? AND state='sending'", row.id, row.lease); if (!current) return;
-      this.store.run('UPDATE notification_outbox SET state=?,last_error=?,remote_message_id=?,next_attempt=?,lease=NULL,lease_until=0,sent_at=? WHERE id=?', state, reason, remote, next, state === 'sent' ? this.service.clock() : null, row.id);
-      this.store.run('UPDATE notification_attempts SET state=?,error=?,finished_at=? WHERE outbox_id=? AND attempt=?', state, reason, this.service.clock(), row.id, row.attempts);
-      this.service.audit({ ...row, revision: row.subscription_revision ?? 0 }, 'notification.' + state, null, row.logical_key, { attempt: row.attempts, occurrence_id: row.occurrence_id, remote_message_id: remote, reason });
+    await this.store.pg.transaction(async sql => {
+      const [current] = await sql`SELECT 1 FROM notification_outbox WHERE id=${row.id} AND lease=${row.lease} AND state='sending' FOR UPDATE`; if (!current) return;
+      await sql`UPDATE notification_outbox SET state=${state},last_error=${reason},remote_message_id=${remote},next_attempt=${next},lease=NULL,lease_until=0,
+        sent_at=${state === 'sent' ? this.service.clock() : null} WHERE id=${row.id}`;
+      await sql`UPDATE notification_attempts SET state=${state},error=${reason},finished_at=${this.service.clock()} WHERE outbox_id=${row.id} AND attempt=${row.attempts}`;
+      await this.service.audit(sql, { ...row, revision: row.subscription_revision ?? 0 }, 'notification.' + state, null, row.logical_key,
+        { attempt: row.attempts, occurrence_id: row.occurrence_id, remote_message_id: remote, reason });
     });
   }
-  private async sendChannel(row: Row, guard: () => void): Promise<string> {
-    const { event } = this.service.destination(row.destination_id, row.project_id), c = this.service.channels.connector(event.connector_id);
-    const payload = JSON.parse(row.payload), parent = row.parent_id ? this.store.get('SELECT remote_message_id FROM notification_outbox WHERE id=?', row.parent_id) : null;
+  private async sendChannel(row: Row, guard: () => Promise<void>): Promise<string> {
+    const { event } = await this.service.destination(row.destination_id, row.project_id), c = await this.service.channels.connectorNow(event.connector_id);
+    const payload = JSON.parse(row.payload), [parent] = row.parent_id ? await this.store.pg.sql`SELECT remote_message_id FROM notification_outbox WHERE id=${row.parent_id}` : [];
     const content = { elements: [{ tag: 'div', text: { tag: 'plain_text', content: String(payload.text).slice(0, 12000) + (parent?.remote_message_id ? '\n原通知：' + parent.remote_message_id : '') } }] };
-    return this.service.channels.adapter(c, guard).send({ receive_id: event.chat_type === 'p2p' ? event.actor_id : event.chat_id, receive_id_type: event.chat_type === 'p2p' ? 'open_id' : 'chat_id', content }, row.id);
+    return (await this.service.channels.adapter(c, guard)).send({ receive_id: event.chat_type === 'p2p' ? event.actor_id : event.chat_id, receive_id_type: event.chat_type === 'p2p' ? 'open_id' : 'chat_id', content }, row.id);
   }
   async reconcile(id: string): Promise<Json> {
-    const row = this.store.get("SELECT * FROM notification_outbox WHERE id=? AND state='unknown'", id);
+    const [row] = await this.store.pg.sql`SELECT * FROM notification_outbox WHERE id=${id} AND state='unknown'`;
     if (!row) return fail(409, 'notification_not_unknown');
-    const guard = () => this.service.deliveryGuard(row!); guard();
+    const guard = async () => { await this.service.deliveryGuard(row!); }; await guard();
     const remote = await this.transport?.reconcile?.(row!, guard);
-    if (remote) this.store.run("UPDATE notification_outbox SET state='sent',remote_message_id=?,sent_at=?,last_error=NULL WHERE id=? AND state='unknown'", remote, this.service.clock(), id);
+    if (remote) await this.store.pg.sql`UPDATE notification_outbox SET state='sent',remote_message_id=${remote},sent_at=${this.service.clock()},last_error=NULL WHERE id=${id} AND state='unknown'`;
     return { id, state: remote ? 'sent' : 'unknown', reconcile_supported: !!this.transport?.reconcile };
   }
 }

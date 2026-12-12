@@ -4,6 +4,7 @@ import {generateKeyPairSync,createVerify,randomBytes} from 'node:crypto';
 import {harness,setup,account,repository} from './helpers.mjs';
 import {ExternalService} from '../../dist/external/service.js';
 import {createAssertion} from '../../scripts/external-token.mjs';
+import { seed } from './store.mjs';
 export const random=()=>randomBytes(24).toString('hex');
 export async function githubFixture(t){
  const keys=generateKeyPairSync('rsa',{modulusLength:2048}),privateKey=keys.privateKey.export({format:'pem',type:'pkcs8'}),tokens=new Map(),grants=[],comments=[];let failMint=false,mintHook=null;
@@ -33,7 +34,7 @@ export async function externalFixture(t,options={},control={}){
  const github=await githubFixture(t),h=await harness(t,undefined,store=>({external:new ExternalService(store,{githubUrl:github.url,privateHosts:['127.0.0.1'],...options}),...control}));
  const{admin,password}=await setup(h),a=await account(admin,{type:'github_app',app_id:'123',private_key:github.privateKey,token:undefined});await repository(admin,a.id,'101');await repository(admin,a.id,'202');
  // As an installation sync records it: the grant the console compares a client's permissions with.
- h.store.run('UPDATE installed_repositories SET permissions=? WHERE account_id=?',JSON.stringify({metadata:'read',contents:'write',issues:'write',pull_requests:'write'}),a.id);
+ await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE account_id=?',JSON.stringify({metadata:'read',contents:'write',issues:'write',pull_requests:'write'}),a.id);
  const audience='https://bot.invalid/external/token';await admin('/api/external/settings','PUT',{token_audience:audience});
  async function client(repo='101',extra={}){const keys=extra.auth_type==='github_actions_oidc'?null:generateKeyPairSync('rsa',{modulusLength:2048}),publicKey=keys?.publicKey.export({format:'pem',type:'spki'});
   const r=await admin('/api/external/clients','POST',{repository_id:repo,name:'Review workstation '+repo,auth_type:'private_key_jwt',...(publicKey?{public_key:publicKey}:{}),...extra});if(r.status!==201)throw Error(JSON.stringify(r));return {...r.value,privateKey:keys?.privateKey,publicKey};}

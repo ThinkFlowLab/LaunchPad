@@ -2,6 +2,7 @@ import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename,
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, resolve } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { GitCache } from '../agent/git-cache.js';
@@ -1064,8 +1065,8 @@ export async function replaceDirectoryFromStage(targetDir: string, sourceStageDi
   }
 }
 
-function resolveRepositoryAndAccount(store: Store, repositoryId: string): { accountId: string; repoRow: Row; fullName: string } {
-  const published = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
+async function resolveRepositoryAndAccount(store: Store, repositoryId: string): Promise<{ accountId: string; repoRow: Row; fullName: string }> {
+  const published = (await publishedRepositories(store, repositoryId)).find(row => String(row.repository_id) === repositoryId);
   if (published) {
     return {
       accountId: String(published.account_id),
@@ -1073,7 +1074,7 @@ function resolveRepositoryAndAccount(store: Store, repositoryId: string): { acco
       fullName: String(published.full_name),
     };
   }
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
+  const repo = await oldSql(store.pg).get('SELECT * FROM repositories WHERE id=?', repositoryId) as Row | undefined;
   if (repo) {
     return {
       accountId: String(repo.account_id),
@@ -1081,10 +1082,10 @@ function resolveRepositoryAndAccount(store: Store, repositoryId: string): { acco
       fullName: String(repo.full_name),
     };
   }
-  const installed = store.get(
+  const installed = await oldSql(store.pg).get(
     'SELECT * FROM installed_repositories WHERE repository_id=? ORDER BY installed DESC, synced_at DESC LIMIT 1',
     repositoryId,
-  );
+  ) as Row | undefined;
   if (installed) {
     return {
       accountId: String(installed.account_id),
@@ -1128,7 +1129,7 @@ export async function runBoardExtension(
   req: RunBoardExtensionRequest,
 ): Promise<BoardExtensionRunView> {
   const { store } = deps;
-  const extRow = getBoardExtensionRow(store, req.repositoryId, req.slug);
+  const extRow = await getBoardExtensionRow(store, req.repositoryId, req.slug);
   if (!extRow) return fail(404, 'board_extension_not_found');
   const ext: BoardExtensionView = projectExtensionRow(extRow);
 
@@ -1150,31 +1151,21 @@ export async function runBoardExtension(
   }
   if (
     req.mode === 'publish'
-    && !publishedRepositories(store).some(row => String(row.repository_id) === req.repositoryId)
+    && !(await publishedRepositories(store, req.repositoryId)).some(row => String(row.repository_id) === req.repositoryId)
   ) {
     return fail(409, 'board_not_enabled');
   }
 
-  const { accountId, repoRow, fullName } = resolveRepositoryAndAccount(store, req.repositoryId);
+  const { accountId, repoRow, fullName } = await resolveRepositoryAndAccount(store, req.repositoryId);
   const runId = randomId();
   const startedAt = deps.now();
   const createdAtIso = new Date(startedAt).toISOString();
 
-  store.run(
-    `INSERT INTO public_board_extension_runs
+  await store.pg.sql`INSERT INTO public_board_extension_runs
       (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`,
-    runId,
-    ext.id,
-    req.repositoryId,
-    req.mode,
-    req.triggerKind,
-    req.triggerRef ?? null,
-    startedAt,
-    createdAtIso,
-  );
+     VALUES (${runId}, ${ext.id}, ${req.repositoryId}, ${req.mode}, ${req.triggerKind}, ${req.triggerRef ?? null}, 'running', ${startedAt}, ${new Date(startedAt)})`;
 
-  const finishRun = (result: {
+  const finishRun = async (result: {
     status: BoardExtensionRunStatus;
     outputBytes?: number;
     outputFiles?: number;
@@ -1182,49 +1173,26 @@ export async function runBoardExtension(
     preview?: Json | null;
     errorCode?: string | null;
     errorMessage?: string | null;
-  }): BoardExtensionRunView => {
+  }): Promise<BoardExtensionRunView> => {
     const finishedAt = deps.now();
     const durationMs = Math.max(0, finishedAt - startedAt);
-    store.transaction(() => {
-      store.run(
-        `UPDATE public_board_extension_runs
-            SET status=?, finished_at=?, duration_ms=?, output_bytes=?, output_files=?,
-                log_excerpt=?, preview_json=?, error_code=?, error_message=?
-          WHERE id=?`,
-        result.status,
-        finishedAt,
-        durationMs,
-        result.outputBytes ?? 0,
-        result.outputFiles ?? 0,
-        result.logExcerpt ?? null,
-        result.preview ? JSON.stringify(result.preview) : null,
-        result.errorCode ?? null,
-        result.errorMessage ?? null,
-        runId,
-      );
+    await store.pg.transaction(async sql => {
+      await sql`UPDATE public_board_extension_runs
+            SET status=${result.status}, finished_at=${finishedAt}, duration_ms=${durationMs}, output_bytes=${result.outputBytes ?? 0},
+                output_files=${result.outputFiles ?? 0}, log_excerpt=${result.logExcerpt ?? null},
+                preview_json=${result.preview ? JSON.stringify(result.preview) : null}, error_code=${result.errorCode ?? null},
+                error_message=${result.errorMessage ?? null}
+          WHERE id=${runId}`;
       if (req.mode === 'publish' && result.errorCode !== 'board_extension_publish_aborted') {
         if (result.status === 'succeeded') {
-          store.run(
-            `UPDATE public_board_extensions
-                SET last_collected_at=?, last_status='succeeded', last_error=NULL
-              WHERE id=?`,
-            finishedAt,
-            ext.id,
-          );
+          await sql`UPDATE public_board_extensions SET last_collected_at=${finishedAt}, last_status='succeeded', last_error=NULL WHERE id=${ext.id}`;
         } else {
-          store.run(
-            `UPDATE public_board_extensions
-                SET last_status=?, last_error=?
-              WHERE id=?`,
-            result.status,
-            result.errorCode || 'collection_failed',
-            ext.id,
-          );
+          await sql`UPDATE public_board_extensions SET last_status=${result.status}, last_error=${result.errorCode || 'collection_failed'} WHERE id=${ext.id}`;
         }
       }
-      pruneBoardExtensionRuns(store, ext.id);
+      await pruneBoardExtensionRuns(store, ext.id);
     });
-    return getBoardExtensionRun(store, ext.id, runId) ?? {
+    return await getBoardExtensionRun(store, ext.id, runId) ?? {
       id: runId,
       extension_id: ext.id,
       repository_id: req.repositoryId,
@@ -1246,17 +1214,17 @@ export async function runBoardExtension(
   };
 
   if (!command.trim()) {
-    return finishRun({
+    return await finishRun({
       status: 'rejected',
       errorCode: 'invalid_board_extension_command',
       errorMessage: 'Build command must not be empty.',
     });
   }
 
-  const accountType = store.get('SELECT type FROM accounts WHERE id=?', accountId)?.type;
+  const accountType = (await store.pg.sql`SELECT type FROM accounts WHERE id=${accountId}`)[0]?.type;
   const githubIsApp = accountType === 'github_app';
   if (runtime.github_read && !githubIsApp) {
-    return finishRun({
+    return await finishRun({
       status: 'rejected',
       errorCode: 'board_github_read_requires_github_app',
       errorMessage: 'runtime.github_read is only supported on GitHub App installations so read-only installation tokens can be minted safely.',
@@ -1264,7 +1232,7 @@ export async function runBoardExtension(
   }
 
   if (!deps.manager) {
-    return finishRun({
+    return await finishRun({
       status: 'failed',
       errorCode: 'project_computer_unavailable',
       errorMessage: 'Project computer manager is not configured on this control plane.',
@@ -1283,7 +1251,7 @@ export async function runBoardExtension(
     && Number.isSafeInteger(computerState.generation),
   );
   if (!computerReady) {
-    return finishRun({
+    return await finishRun({
       status: 'failed',
       errorCode: 'project_computer_unavailable',
       errorMessage: `Project computer is not ready (state=${String(computerState?.state || 'missing')}).`,
@@ -1332,11 +1300,7 @@ export async function runBoardExtension(
     const dataParts = await uploadSeedBundle(deps.manager, req.repositoryId, generation, workspaceId, 'seed-data', dataFiles);
 
     const boardRoot = resolve(deps.boardDirectory, accountId, req.repositoryId);
-    const jobRow = store.get(
-      'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?',
-      accountId,
-      req.repositoryId,
-    );
+    const [jobRow] = await store.pg.sql`SELECT active_path FROM public_board_jobs WHERE account_id=${accountId} AND repository_id=${req.repositoryId}`;
     const prevAppDir = typeof jobRow?.active_path === 'string' && jobRow.active_path
       ? join(jobRow.active_path, 'board/apps', ext.slug)
       : join(boardRoot, 'state/published-apps', ext.slug);
@@ -1478,7 +1442,7 @@ export async function runBoardExtension(
     logExcerpt = clipLogExcerpt(String(cmdResult?.output ?? ''), redactor);
 
     if (cmdResult?.timed_out) {
-      return finishRun({
+      return await finishRun({
         status: 'failed',
         logExcerpt,
         errorCode: 'board_extension_timeout',
@@ -1489,7 +1453,7 @@ export async function runBoardExtension(
     if (exitCode !== 0) {
       const marker = parseRunnerErrorMarker(String(cmdResult?.output ?? ''));
       const isRejected = marker && marker.code.startsWith('board_output_');
-      return finishRun({
+      return await finishRun({
         status: isRejected ? 'rejected' : 'failed',
         logExcerpt,
         errorCode: marker?.code || 'board_extension_command_failed',
@@ -1560,7 +1524,7 @@ export async function runBoardExtension(
       // Compatibility fallback for simple unit-test mock managers that populate ../context/out/* directly.
       const rawOutList = Array.isArray(manifest.out) ? manifest.out : [];
       if (rawOutList.length > BOARD_EXTENSION_LIMITS.max_output_files) {
-        return finishRun({
+        return await finishRun({
           status: 'rejected',
           logExcerpt,
           errorCode: 'board_output_file_limit_exceeded',
@@ -1570,7 +1534,7 @@ export async function runBoardExtension(
       for (const item of rawOutList) {
         const checked = validateBoardRelativePath(item?.path, { forbidHidden: true });
         if (!checked.ok) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: checked.code,
@@ -1579,7 +1543,7 @@ export async function runBoardExtension(
         }
         const lower = checked.path.toLowerCase();
         if (seenOutLower.has(lower)) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: 'board_output_duplicate_path',
@@ -1588,7 +1552,7 @@ export async function runBoardExtension(
         }
         seenOutLower.add(lower);
         if (!ALLOWED_APP_OUTPUT_EXTENSIONS.has(extname(checked.path).toLowerCase())) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: 'board_output_unsupported_file_type',
@@ -1598,7 +1562,7 @@ export async function runBoardExtension(
         const expectedSize = Number(item?.size ?? 0);
         const maxSingle = Math.min(runtime.max_output_bytes, BOARD_EXTENSION_LIMITS.max_single_output_file_bytes);
         if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > maxSingle) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: 'board_output_file_too_large',
@@ -1617,7 +1581,7 @@ export async function runBoardExtension(
             );
         totalOutBytes += bytes.length;
         if (totalOutBytes > runtime.max_output_bytes) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: 'board_output_size_limit_exceeded',
@@ -1632,7 +1596,7 @@ export async function runBoardExtension(
     }
 
     if (!outFileMetas.some(f => f.path === 'index.html')) {
-      return finishRun({
+      return await finishRun({
         status: 'rejected',
         outputBytes: totalOutBytes,
         outputFiles: outFileMetas.length,
@@ -1683,7 +1647,7 @@ export async function runBoardExtension(
       } else {
         const rawStateList = Array.isArray(manifest.state) ? manifest.state : [];
         if (rawStateList.length > BOARD_EXTENSION_LIMITS.max_state_files) {
-          return finishRun({
+          return await finishRun({
             status: 'rejected',
             logExcerpt,
             errorCode: 'board_state_file_limit_exceeded',
@@ -1693,7 +1657,7 @@ export async function runBoardExtension(
         for (const item of rawStateList) {
           const checked = validateBoardRelativePath(item?.path, { forbidHidden: false });
           if (!checked.ok) {
-            return finishRun({
+            return await finishRun({
               status: 'rejected',
               logExcerpt,
               errorCode: checked.code,
@@ -1702,7 +1666,7 @@ export async function runBoardExtension(
           }
           const expectedSize = Number(item?.size ?? 0);
           if (!Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > BOARD_EXTENSION_LIMITS.max_state_bytes) {
-            return finishRun({
+            return await finishRun({
               status: 'rejected',
               logExcerpt,
               errorCode: 'board_state_file_too_large',
@@ -1721,7 +1685,7 @@ export async function runBoardExtension(
               );
           totalStateBytes += bytes.length;
           if (totalStateBytes > BOARD_EXTENSION_LIMITS.max_state_bytes) {
-            return finishRun({
+            return await finishRun({
               status: 'rejected',
               logExcerpt,
               errorCode: 'board_state_size_limit_exceeded',
@@ -1746,7 +1710,7 @@ export async function runBoardExtension(
       });
     } catch (scanErr) {
       if (scanErr instanceof BoardStagingSecurityError) {
-        return finishRun({
+        return await finishRun({
           status: 'rejected',
           outputBytes: totalOutBytes,
           outputFiles: outFileMetas.length,
@@ -1756,7 +1720,7 @@ export async function runBoardExtension(
         });
       }
       if ((scanErr as any)?.code === 'board_output_invalid_json') {
-        return finishRun({
+        return await finishRun({
           status: 'rejected',
           outputBytes: totalOutBytes,
           outputFiles: outFileMetas.length,
@@ -1771,7 +1735,7 @@ export async function runBoardExtension(
     // 7. Dry-run returns sanitized preview & diagnostics without mutating active_path or persisted state.
     if (req.mode === 'dry_run') {
       const preview = buildDryRunPreview(routingMode, outputDir, hasIndependentOrigin, outFileMetas, totalOutBytes, checkout.commitSha);
-      return finishRun({
+      return await finishRun({
         status: 'succeeded',
         outputBytes: totalOutBytes,
         outputFiles: outFileMetas.length,
@@ -1795,7 +1759,7 @@ export async function runBoardExtension(
       finishedAt,
     });
 
-    return finishRun({
+    return await finishRun({
       status: 'succeeded',
       outputBytes: totalOutBytes,
       outputFiles: outFileMetas.length,
@@ -1803,7 +1767,7 @@ export async function runBoardExtension(
     });
   } catch (err) {
     if (err instanceof BoardStagingSecurityError) {
-      return finishRun({
+      return await finishRun({
         status: 'rejected',
         logExcerpt,
         errorCode: err.code,
@@ -1817,7 +1781,7 @@ export async function runBoardExtension(
         : 'board_extension_run_failed';
     const status: BoardExtensionRunStatus = code.startsWith('board_output_') || code.startsWith('board_state_') ? 'rejected' : 'failed';
     const message = redactor.text(err instanceof Error ? err.message : String(err)).slice(0, 500);
-    return finishRun({
+    return await finishRun({
       status,
       logExcerpt,
       errorCode: code,

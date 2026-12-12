@@ -3,11 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
-import { channelStorage } from '../../../../dist/channels/storage.js';
-import { serviceBindingStorage } from '../../../../dist/channels/service-bindings.js';
-import { githubWriteStorage } from '../../../../dist/github/write.js';
-import { botPrWakeStorage } from '../../../../dist/review/bot-pr-wake.js';
+import { openStore, pgPlan, seed } from '../../../fixtures/store.mjs';
 import { summarizeTaskTitle, formatTaskTitle } from '../../../../dist/tasks/summary.js';
 import {
   buildServiceTaskCallbackRequest,
@@ -17,21 +13,16 @@ import {
 } from '../../../../dist/channels/task-results.js';
 import { HttpError } from '../../../../dist/core/security.js';
 import { TaskError } from '../../../../dist/agent/common.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function makeStore(t) {
+async function makeStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bot-ut-task-results-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 1));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 1));
   t.after(() => store.close());
-  channelStorage(store);
-  serviceBindingStorage(store);
-  githubWriteStorage(store);
-  botPrWakeStorage(store);
-  store.run(
-    "INSERT INTO accounts(id,type,name,credentials,created_at) VALUES('acc-1','github_app','fixture','{}','2026-01-01T00:00:00Z')",
+    await seed(store, "INSERT INTO accounts(id,type,name,app_id,credentials,created_at) VALUES('acc-1','github_app','fixture','1','{}','2026-01-01T00:00:00Z')",
   );
-  store.run(
-    "INSERT INTO repositories(id,account_id,full_name,owner_id) VALUES('101','acc-1','openJiuwen-ai/sciencediscovery','10')",
+  await seed(store, "INSERT INTO repositories(id,account_id,full_name,owner_id) VALUES('101','acc-1','openJiuwen-ai/sciencediscovery','10')",
   );
   return store;
 }
@@ -79,13 +70,12 @@ test('summarizeTaskTitle and formatTaskTitle prevent dangling quotes, brackets, 
   assert.ok(!/[\uD800-\uDBFF]$/.test(emojiCut.slice(0, -1)), 'must not leave lone high surrogate');
 });
 
-test('extractTaskDeliveryLinks resolves PR & Issue URLs across generic task.request, github_writes, bot_pull_requests, and legacy fields', t => {
-  const store = makeStore(t);
+test('extractTaskDeliveryLinks resolves PR & Issue URLs across generic task.request, github_writes, bot_pull_requests, and legacy fields', async t => {
+  const store = await makeStore(t);
   const now = '2026-12-03T12:00:00Z';
 
   // Case 1: generic task.request with NO top-level pr_url; PR created via github_writes + Issue target in input.
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,result,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,result,created_at,updated_at)
      VALUES('t-generic','101','task.request','completed','修复 #1827',1827,?,?,?,?)`,
     JSON.stringify({ target: { type: 'issue', number: 1827 } }),
     JSON.stringify({
@@ -98,28 +88,20 @@ test('extractTaskDeliveryLinks resolves PR & Issue URLs across generic task.requ
     now,
     now,
   );
-  store.run(
-    `INSERT INTO github_writes(id,scope,key,repository_id,actor,method,path,request_digest,state,status,html_url,response,error,created_at,updated_at,marker)
+  await seed(store, `INSERT INTO github_writes(id,scope,key,repository_id,actor,method,path,request_digest,state,status,html_url,response,error,created_at,updated_at,marker)
      VALUES('w1','task:t-generic','open-pr','101','{}','POST','/pulls','h1','sent',201,
        'https://github.com/openJiuwen-ai/sciencediscovery/pull/1828',
        '{"number":1828,"title":"Fix #1827","state":"open","html_url":"https://github.com/openJiuwen-ai/sciencediscovery/pull/1828"}',
-       NULL,?,?,'')`,
-    now,
-    now,
-  );
+       NULL,?,?,'')`, now, now);
   // Comment write on round 2 must deduplicate onto canonical PR #1828 URL (no #issuecomment fragment duplicate).
-  store.run(
-    `INSERT INTO github_writes(id,scope,key,repository_id,actor,method,path,request_digest,state,status,html_url,response,error,created_at,updated_at,marker)
+  await seed(store, `INSERT INTO github_writes(id,scope,key,repository_id,actor,method,path,request_digest,state,status,html_url,response,error,created_at,updated_at,marker)
      VALUES('w2','task:t-generic:round:2','pr-comment','101','{}','POST','/issues/1828/comments','h2','sent',201,
        'https://github.com/openJiuwen-ai/sciencediscovery/pull/1828#issuecomment-999',
        '{"html_url":"https://github.com/openJiuwen-ai/sciencediscovery/pull/1828#issuecomment-999"}',
-       NULL,?,?,'')`,
-    now,
-    now,
-  );
+       NULL,?,?,'')`, now, now);
 
-  const genericTask = store.get("SELECT * FROM tasks WHERE id='t-generic'");
-  const links = extractTaskDeliveryLinks(store, genericTask);
+  const genericTask = copyGet(store, "SELECT * FROM tasks WHERE id='t-generic'");
+  const links = await extractTaskDeliveryLinks(store, genericTask);
   assert.equal(links.pull_requests.length, 1);
   assert.equal(links.primary_pr?.number, 1828);
   assert.equal(links.primary_pr?.url, 'https://github.com/openJiuwen-ai/sciencediscovery/pull/1828');
@@ -128,8 +110,7 @@ test('extractTaskDeliveryLinks resolves PR & Issue URLs across generic task.requ
   assert.equal(links.primary_issue?.url, 'https://github.com/openJiuwen-ai/sciencediscovery/issues/1827');
 
   // Case 2: custom host in result.delivery object + ignores raw GitHub REST API /repos/.../pulls/... URLs.
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,created_at,updated_at)
      VALUES('t-delivery','101','task.request','pr_opened','自定义交付',?,?,?)`,
     JSON.stringify({
       summary: 'Delivered via object delivery',
@@ -141,55 +122,41 @@ test('extractTaskDeliveryLinks resolves PR & Issue URLs across generic task.requ
     now,
     now,
   );
-  store.run(
-    `INSERT INTO github_effects(id,task_id,kind,request,state,response,marker)
+  await seed(store, `INSERT INTO github_effects(id,task_id,kind,request,state,response,marker)
      VALUES('eff-1','t-delivery','issue','{}','sent',
        '{"pull_request_url":"https://api.github.com/repos/openJiuwen-ai/sciencediscovery/pulls/42"}','')`,
   );
-  const deliveryLinks = extractTaskDeliveryLinks(store, store.get("SELECT * FROM tasks WHERE id='t-delivery'"));
+  const deliveryLinks = await extractTaskDeliveryLinks(store, copyGet(store, "SELECT * FROM tasks WHERE id='t-delivery'"));
   assert.equal(deliveryLinks.primary_pr?.url, 'https://ghe.example.test/openJiuwen-ai/sciencediscovery/pull/42');
   assert.equal(deliveryLinks.primary_pr?.number, 42);
   assert.equal(deliveryLinks.primary_issue?.url, 'https://ghe.example.test/openJiuwen-ai/sciencediscovery/issues/99');
   assert.ok(deliveryLinks.pull_requests.every(p => new URL(p.url).host !== 'api.github.com'));
 
   // Case 3: bot_pull_requests + bot_pr_states fallback when result JSON has no URL at all.
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,created_at,updated_at)
      VALUES('t-botpr','101','task.request','pr_opened','通过 bot_pull_requests 关联',?,?,?)`,
     JSON.stringify({ summary: 'Updated branch and PR.' }),
     now,
     now,
   );
-  store.run(
-    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
-     VALUES('101',77,'pr-77','bot','101','bot/task-77','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-botpr',1)`,
-  );
-  store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,title,state,draft,html_url,updated_at)
-     VALUES('101',77,'Bot PR #77','open',0,'https://ghe.example.test/openJiuwen-ai/sciencediscovery/pull/77',?)`,
-    now,
-  );
-  const botPrLinks = extractTaskDeliveryLinks(store, store.get("SELECT * FROM tasks WHERE id='t-botpr'"));
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
+     VALUES('101',77,'pr-77','bot','101','bot/task-77','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','t-botpr',1)`);
+  await seed(store, `INSERT INTO bot_pr_states(repository_id,number,title,state,draft,html_url,updated_at)
+     VALUES('101',77,'Bot PR #77','open',0,'https://ghe.example.test/openJiuwen-ai/sciencediscovery/pull/77',?)`, now);
+  const botPrLinks = await extractTaskDeliveryLinks(store, copyGet(store, "SELECT * FROM tasks WHERE id='t-botpr'"));
   assert.equal(botPrLinks.primary_pr?.number, 77);
   assert.equal(botPrLinks.primary_pr?.url, 'https://ghe.example.test/openJiuwen-ai/sciencediscovery/pull/77');
 
-  // Verify SQL query plans use indexes on github_writes and channel_task_results.
-  const writeExactPlan = JSON.stringify(
-    store.all("EXPLAIN QUERY PLAN SELECT method,path,html_url,response FROM github_writes WHERE scope=? AND state='sent' ORDER BY rowid ASC", 'task:t-generic'),
-  );
-  const writeRangePlan = JSON.stringify(
-    store.all("EXPLAIN QUERY PLAN SELECT method,path,html_url,response FROM github_writes WHERE scope>=? AND scope<? AND state='sent' ORDER BY rowid ASC", 'task:t-generic:round:', 'task:t-generic:round;'),
-  );
-  const resultTaskPlan = JSON.stringify(
-    store.all("EXPLAIN QUERY PLAN SELECT count(*) FROM channel_task_results WHERE task_id=? AND id<?", 't-generic', 10),
-  );
-  assert.match(writeExactPlan, /github_writes_key/);
-  assert.match(writeRangePlan, /github_writes_key/);
+  // The PostgreSQL ledger can use its scope index for both the task and round receipts.
+  const writePlan = await pgPlan(store, `SELECT method,path,html_url,response FROM github_writes
+    WHERE state='sent' AND (scope=$1 OR (scope>=$2 AND scope<$3)) ORDER BY scope<>$1,seq`);
+  const resultTaskPlan = await pgPlan(store, 'SELECT count(*) FROM channel_task_results WHERE task_id=$1 AND id<$2');
+  assert.match(writePlan, /github_writes_key/);
   assert.match(resultTaskPlan, /channel_task_result_task/);
 });
 
-test('formatTaskResultCardText renders clean title, concise bounded summary, and extracted PR/Issue links', t => {
-  const store = makeStore(t);
+test('formatTaskResultCardText renders clean title, concise bounded summary, and extracted PR/Issue links', async t => {
+  const store = await makeStore(t);
   const now = '2026-12-03T12:00:00Z';
   const hugeEnglishLog = 'Step 1 acceptance verification log line. '.repeat(40);
   const badLegacyTitle = (
@@ -197,24 +164,23 @@ test('formatTaskResultCardText renders clean title, concise bounded summary, and
   ).slice(0, 160);
   assert.equal(badLegacyTitle.length, 160);
   assert.ok(badLegacyTitle.includes('「我要'));
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,error_code,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,error_code,created_at,updated_at)
      VALUES('t-card','101','task.request','pr_opened',?,?,NULL,?,?)`,
     badLegacyTitle,
     JSON.stringify({ summary: hugeEnglishLog, delivery: { pr_url: 'https://github.com/openJiuwen-ai/sciencediscovery/pull/1828', issue_url: 'https://github.com/openJiuwen-ai/sciencediscovery/issues/1827' } }),
     now,
     now,
   );
-  const card = formatTaskResultCardText(store, store.get("SELECT * FROM tasks WHERE id='t-card'"), { concise: true });
+  const card = await formatTaskResultCardText(store, copyGet(store, "SELECT * FROM tasks WHERE id='t-card'"), { concise: true });
   assert.ok(!card.title.includes('「我要'), card.title);
   assert.match(card.text, /openJiuwen-ai\/sciencediscovery 的任务「.+」已提交 PR/);
   assert.match(card.text, /PR：https:\/\/github\.com\/openJiuwen-ai\/sciencediscovery\/pull\/1828/);
   assert.match(card.text, /Issue：https:\/\/github\.com\/openJiuwen-ai\/sciencediscovery\/issues\/1827/);
   assert.ok(card.text.length < hugeEnglishLog.length, 'concise fallback card must bound long raw summaries');
 
-  const callback = buildServiceTaskCallbackRequest({
+  const callback = await buildServiceTaskCallbackRequest({
     store,
-    task: store.get("SELECT * FROM tasks WHERE id='t-card'"),
+    task: copyGet(store, "SELECT * FROM tasks WHERE id='t-card'"),
     origin: 'https://bot.example.test',
     previousReports: 0,
     previousPostedReports: 0,

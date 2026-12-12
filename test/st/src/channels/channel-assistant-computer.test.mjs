@@ -6,16 +6,18 @@ import { channelFixture, inGroup, envelope, post, until, boundGroup, shareAssist
 import { assistantManager } from '../../../fixtures/assistant-computer-fixture.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { ownerId } from '../../../../dist/service-roles/assistant-computers.js';
-import { migrateServiceRoleMemory } from '../../../../dist/service-roles/memory-migration.js';
 import { revision } from '../../../../dist/identity/authorization.js';
 import { settled } from '../../../fixtures/management-fixture.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditGet, copyAll } from '../../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../../dist/channels/repo.js';
 // Group assistants on their group's own computer (#457). Model and Feishu traffic go to local fixtures; the computers are
 // this checkout's manager code with fake containers whose commands run on the host with the group's HOME.
 const reply = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
 const call = (res, name, args) => reply(res, { role: 'assistant', content: null, tool_calls: [{ id: 'call-' + name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const observations = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
-const done = (f, receipt) => until(() => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id), r => r && ['completed', 'failed'].includes(r.state));
+const done = (f, receipt) => until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => r && ['completed', 'failed'].includes(r.state));
 
 async function fixture(t) {
   const assistant = await assistantManager(t);
@@ -69,20 +71,20 @@ test('two groups on one role get separate computers and HOMEs; the next turn reu
   assert.equal((await ask(f, 'oc_group'))[0].content, 'tmp\n', 'the next turn reuses the computer and its working directory');
   assert.equal(f.assistant.docker.created, created);
   // A member joins or leaves: authorization and the idle computer remain usable.
-  const source=f.h.channels.turnMessages.event(f.h.store.get("SELECT * FROM channel_inbox WHERE chat_ref=? AND dedup_key LIKE 'message:%' LIMIT 1",a.id));
-  f.h.channels.ledger.accept({...source,kind:'audience_changed'});
+  const source=f.h.channels.turnMessages.event((await channelGet(f.h.store, "SELECT * FROM channel_inbox WHERE chat_ref=? AND dedup_key LIKE 'message:%' LIMIT 1",a.id)));
+  await f.h.channels.ledger.accept({...source,kind:'audience_changed'});
   await f.service.sweep(); await Promise.all([...f.assistant.computers.removing.values()]);
   assert.ok(f.assistant.computers.leases.has(ownerA) && f.assistant.computers.leases.has(ownerB));
   script(f, { [a.id]: [['read_file', { path: '~/report.md' }]] });
   assert.equal((await ask(f, 'oc_group'))[0].content, 'group A data');
-  assert.equal(f.h.store.get('SELECT generation FROM assistant_homes WHERE owner=?', ownerA).generation, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT generation FROM assistant_homes WHERE owner=?', ownerA).generation, 1);
   // The binding drops repository 102: data from it may be in HOME, so a new generation starts and the old one is sealed.
   await boundGroup(f, ['101'], 'oc_group');
   assert.equal((await ask(f, 'oc_group'))[0].error, 'file_not_found');
-  assert.equal(f.h.store.get('SELECT generation FROM assistant_homes WHERE owner=?', ownerA).generation, 2);
-  assert.deepEqual(f.h.store.all('SELECT generation,reason FROM assistant_home_sealed WHERE owner=?', ownerA).map(r => ({ ...r })), [{ generation: 1, reason: 'scope_narrowed' }]);
+  assert.equal(copyGet(f.h.store, 'SELECT generation FROM assistant_homes WHERE owner=?', ownerA).generation, 2);
+  assert.deepEqual(copyAll(f.h.store, 'SELECT generation,reason FROM assistant_home_sealed WHERE owner=?', ownerA).map(r => ({ ...r })), [{ generation: 1, reason: 'scope_narrowed' }]);
   // Disabling the binding removes its computer at the next sweep.
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', b.id);
+  const binding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', b.id));
   assert.equal((await f.admin('/api/channels/chats/' + b.id + '/service-binding', 'PUT', { enabled: false, expected_revision: binding.revision })).status, 200);
   await f.service.sweep(); await Promise.all([...f.assistant.computers.removing.values()]);
   assert.ok(!f.assistant.computers.leases.has(ownerB));
@@ -114,7 +116,7 @@ test('global settings and the console show and change assistant computers; clear
   assert.equal((await f.admin('/api/settings')).value.settings.assistant_computers.homes.settings.retention_days, 7);
   script(f, { [a.id]: [['run_command', { command: 'echo kept > ~/a.txt' }]] });
   await ask(f, 'oc_group');
-  await until(() => f.h.store.get('SELECT measured_at FROM assistant_homes WHERE owner=?', owner)?.measured_at);
+  await until(() => copyGet(f.h.store, 'SELECT measured_at FROM assistant_homes WHERE owner=?', owner)?.measured_at);
   const overview = (await f.admin('/api/assistant-computers')).value;
   const home = overview.homes.find(h => h.owner === owner);
   assert.deepEqual([home.kind, home.generation, home.files, home.read_only, home.computer], ['group', 1, 1, false, 'idle']);
@@ -126,7 +128,7 @@ test('global settings and the console show and change assistant computers; clear
   assert.deepEqual((await f.admin('/api/assistant-computers/' + owner + '/clear', 'POST', {})).value, { owner, cleared: true });
   await Promise.all([...f.assistant.computers.removing.values()]);
   assert.ok(!existsSync(join(f.assistant.homes, owner, 'home-1', 'a.txt')) && !f.assistant.computers.leases.has(owner));
-  assert.ok(f.h.store.get("SELECT 1 FROM audit WHERE action='assistant_computers.home_cleared' AND resource_id=?", owner));
+  assert.ok((await auditGet(f.h.store, "SELECT 1 FROM audit WHERE action='assistant_computers.home_cleared' AND resource_id=?", owner)));
   assert.equal((await f.admin('/api/assistant-computers/' + 'f'.repeat(32) + '/clear', 'POST', {})).status, 404);
 });
 
@@ -134,14 +136,14 @@ test('recalling the current group question preserves its computer for the next q
   const f=await fixture(t),chat=await boundGroup(f,['101','102']),owner=ownerId({kind:'group',subject:chat.id,tenant:chat.installation_tenant});
   script(f,{[chat.id]:[['write_file',{path:'~/kept.txt',content:'retained'}],['run_command',{command:'printf ready'}]]});const written=await ask(f,'oc_group');assert.equal(written[0]?.written,true,JSON.stringify(written));
   assert.ok(f.assistant.computers.leases.has(owner),'run_command created the group computer');
-  const fence=f.h.channels.serviceBindings.fence(chat.id);
+  const fence=(await f.h.channels.serviceBindings.fence(chat.id));
   let release,started;const waiting=new Promise(r=>{started=r;}),gate=new Promise(r=>{release=r;});t.after(()=>release());
   f.modelState.respond=async(_body,res)=>{started();await gate;reply(res,{role:'assistant',content:'不应投递'});};
   const source=inGroup('撤回当前问题'),receipt=await post(f.h,f.id,source);await waiting;
   await post(f.h,f.id,{header:{...source.header,event_id:'recall-'+source.header.event_id,event_type:'im.message.recalled_v1'},
     event:{chat_id:'oc_group',message_id:source.event.message.message_id,recall_time:String(Date.now())}});
   release();assert.equal((await done(f,receipt)).state,'failed');await f.service.sweep();
-  assert.equal(f.h.channels.serviceBindings.fence(chat.id),fence);
+  assert.equal((await f.h.channels.serviceBindings.fence(chat.id)),fence);
   assert.ok(f.assistant.computers.leases.has(owner),'a recalled question keeps the idle computer');
   script(f,{[chat.id]:[['read_file',{path:'~/kept.txt'}]]});assert.equal((await ask(f,'oc_group'))[0].content,'retained');
 });
@@ -150,9 +152,9 @@ test('a default read-only group and a legacy computer=deny binding both use the 
   const f = await fixture(t);
   f.groupPermissions = undefined;
   const chat = await boundGroup(f, ['101'], 'oc_group_readonly');
-  const row = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
+  const row = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
   // Even an existing stored binding with legacy computer=deny still has computer access.
-  f.h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?',
+  await seed(f.h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?',
     JSON.stringify({ ...JSON.parse(row.permissions), computer: 'deny', browser: 'deny' }), row.id);
   script(f, { [chat.id]: [['run_command', { command: 'printf ok-readonly' }], ['run_command', { command: 'printf bg-ok', keep_background: true }]] });
   const seen = await ask(f, 'oc_group_readonly', '跑个只读统计脚本');
@@ -168,17 +170,17 @@ test('re-saving a pre-#1249 legacy binding keeps its assistant HOME generation a
   const owner = ownerId({ kind: 'group', subject: chat.id, tenant: chat.installation_tenant });
   // Simulate a pre-#1249 binding referencing legacy repository-assistant.
   const now = new Date().toISOString();
-  f.h.store.run(`INSERT OR REPLACE INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
+  await seed(f.h.store, `INSERT OR REPLACE INTO service_roles(id,builtin,enabled,name,responsibility,prompt,model_id,permissions,budget,revision,created_at,updated_at,harness)
     VALUES('repository-assistant',1,1,'仓库问答助手','legacy','',?,?,NULL,1,?,?,'pi')`,
     f.assistantModel.id, JSON.stringify({ github: 'read' }), now, now);
-  f.h.store.run("UPDATE channel_service_bindings SET service_role_id='repository-assistant' WHERE chat_id=?", chat.id);
+  await seed(f.h.store, "UPDATE channel_service_bindings SET service_role_id='repository-assistant' WHERE chat_id=?", chat.id);
   // First turn creates HOME generation 1 under legacy service_role_id='repository-assistant'.
   script(f, { [chat.id]: [['write_file', { path: '~/legacy-keep.txt', content: 'still here' }]] });
   assert.equal((await ask(f, 'oc_group_legacy'))[0]?.written, true);
-  assert.deepEqual({ ...f.h.store.get('SELECT generation,service_role_id FROM assistant_homes WHERE owner=?', owner) }, { generation: 1, service_role_id: 'repository-assistant' });
+  assert.deepEqual({ ...copyGet(f.h.store, 'SELECT generation,service_role_id FROM assistant_homes WHERE owner=?', owner) }, { generation: 1, service_role_id: 'repository-assistant' });
   assert.equal(readFileSync(join(f.assistant.homes, owner, 'home-1', 'legacy-keep.txt'), 'utf8'), 'still here');
   // Re-saving the binding to update only its prompt migrates service_role_id to group-assistant without sealing HOME.
-  const before = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
+  const before = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
   const resaved = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101', '102'] },
     model_id: f.assistantModel.id,
@@ -187,13 +189,13 @@ test('re-saving a pre-#1249 legacy binding keeps its assistant HOME generation a
     expected_revision: before.revision,
   });
   assert.equal(resaved.status, 200, JSON.stringify(resaved.value));
-  assert.equal(f.h.store.get('SELECT service_role_id FROM channel_service_bindings WHERE chat_id=?', chat.id).service_role_id, 'group-assistant');
-  assert.deepEqual({ ...f.h.store.get('SELECT generation,service_role_id FROM assistant_homes WHERE owner=?', owner) }, { generation: 1, service_role_id: 'group-assistant' });
-  assert.deepEqual(f.h.store.all('SELECT * FROM assistant_home_sealed WHERE owner=?', owner), []);
+  assert.equal((await channelGet(f.h.store, 'SELECT service_role_id FROM channel_service_bindings WHERE chat_id=?', chat.id)).service_role_id, 'group-assistant');
+  assert.deepEqual({ ...copyGet(f.h.store, 'SELECT generation,service_role_id FROM assistant_homes WHERE owner=?', owner) }, { generation: 1, service_role_id: 'group-assistant' });
+  assert.deepEqual(copyAll(f.h.store, 'SELECT * FROM assistant_home_sealed WHERE owner=?', owner), []);
   // Next turn reads ~/legacy-keep.txt intact on the same generation 1.
   script(f, { [chat.id]: [['read_file', { path: '~/legacy-keep.txt' }]] });
   assert.equal((await ask(f, 'oc_group_legacy'))[0]?.content, 'still here');
-  assert.equal(f.h.store.get('SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 1);
   // Narrowing scope from [101, 102] to [101] still seals generation 1 with reason 'scope_narrowed'.
   const narrowed = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] },
@@ -205,8 +207,8 @@ test('re-saving a pre-#1249 legacy binding keeps its assistant HOME generation a
   assert.equal(narrowed.status, 200, JSON.stringify(narrowed.value));
   script(f, { [chat.id]: [['read_file', { path: '~/legacy-keep.txt' }]] });
   assert.equal((await ask(f, 'oc_group_legacy'))[0]?.error, 'file_not_found');
-  assert.equal(f.h.store.get('SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 2);
-  assert.deepEqual(f.h.store.all('SELECT generation,reason FROM assistant_home_sealed WHERE owner=?', owner).map(r => ({ ...r })), [{ generation: 1, reason: 'scope_narrowed' }]);
+  assert.equal(copyGet(f.h.store, 'SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 2);
+  assert.deepEqual(copyAll(f.h.store, 'SELECT generation,reason FROM assistant_home_sealed WHERE owner=?', owner).map(r => ({ ...r })), [{ generation: 1, reason: 'scope_narrowed' }]);
 });
 
 test('group and management assistants use ~/memory/ Markdown files for private memory, retire SQLite *_role_memory tools, and isolate by owner', async t => {
@@ -253,7 +255,7 @@ test('group and management assistants use ~/memory/ Markdown files for private m
   // A harness turn takes the group's computer as it starts (#1254); the memory tools still run no command in it.
   assert.equal(f.assistant.commands.length, 0, 'memory list/read/write/delete runs directly via control plane, never as a command on the computer');
   // Editing prompt or expanding scope preserves group A's ~/memory/ files.
-  const bindingBefore = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', groupA.id);
+  const bindingBefore = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', groupA.id));
   assert.equal((await f.admin('/api/channels/chats/' + groupA.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101', '102'] },
     model_id: f.assistantModel.id,
@@ -271,13 +273,13 @@ test('group and management assistants use ~/memory/ Markdown files for private m
   const turnA3 = await ask(f, 'oc_mem_a', '忘掉发布窗口');
   assert.equal(turnA3[0].deleted, true);
   assert.deepEqual(turnA3[1].entries, []);
-  assert.equal(f.h.store.hasTable('service_role_memory'), false);
+  assert.equal((await f.h.store.pg.sql`SELECT to_regclass('service_role_memory') AS name`)[0].name, null);
 
   // Management assistant shares personal ~/memory/ across Feishu private chat and Web console, isolated from other users.
   const otherMember = await f.member('other-mem-user', { repository_ids: ['101'] });
-  bindFixture(f.h, f.id, otherMember.id, 'ou_other_mem');
+  await bindFixture(f.h, f.id, otherMember.id, 'ou_other_mem');
   const readOnlyMember = await f.member('readonly-mem-user', { repository_ids: ['101'] });
-  f.h.store.run('UPDATE scoped_grants SET capabilities=? WHERE principal_id=?', JSON.stringify(['tasks.read']), readOnlyMember.id);
+  await seed(f.h.store, 'UPDATE scoped_grants SET capabilities=? WHERE principal_id=?', JSON.stringify(['tasks.read']), readOnlyMember.id);
   const mgmtToolsSeen = [];
   const mgmtSystemsSeen = [];
   f.modelState.respond = async (body, res) => {
@@ -335,116 +337,11 @@ test('group and management assistants use ~/memory/ Markdown files for private m
   assert.equal(f.assistant.commands.length, 0, 'personal management memory operations also run no command on a computer');
 });
 
-test('startup migration exports active legacy service_role_memory rows to ~/memory/migrated/, skips stale/corrupt rows, and drops the legacy table', async t => {
-  const f = await fixture(t);
-  const chat = await boundGroup(f, ['101'], 'oc_migrate_group');
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
-  const groupFence = f.h.channels.serviceBindings.fence(chat.id);
-  const adminPrincipal = f.h.store.get("SELECT id FROM principals WHERE kind='human' ORDER BY rowid LIMIT 1").id;
-  const adminConv = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
-  const adminFence = String(revision(f.h.store, adminPrincipal));
-  const roMember = await f.member('migrate-ro-user', { repository_ids: ['101'] });
-  f.h.store.run('UPDATE scoped_grants SET capabilities=? WHERE principal_id=?', JSON.stringify(['tasks.read']), roMember.id);
-  const roConv = (await roMember.client('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
-  const roFence = String(revision(f.h.store, roMember.id));
-
-  f.h.store.db.exec(`CREATE TABLE IF NOT EXISTS service_role_memory(owner TEXT NOT NULL,key TEXT NOT NULL,body TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(owner,key))`);
-  const seed = (owner, key, content, updatedAt = 1700000000000) => {
-    const scope = typeof owner === 'string' ? owner : JSON.stringify(owner);
-    f.h.store.run('INSERT INTO service_role_memory VALUES(?,?,?,?)', scope, key, f.h.store.secrets.seal({ content }, 'service-memory:' + scope + ':' + key), updatedAt);
-  };
-  // 1. Active group memory -> migrated.
-  seed({ service_role_id: binding.service_role_id, kind: 'channel', owner_id: chat.id, principal_id: binding.principal_id, fence: groupFence }, 'release-window', '周四晚 20:00 发布');
-  // 2. Active management memory -> migrated.
-  seed({ service_role_id: 'management-assistant', kind: 'management', owner_id: adminConv, principal_id: adminPrincipal, fence: adminFence }, 'daily-style', '汇报先给结论');
-  // 3. Stale fence group memory -> skipped (must not resurrect revoked data).
-  seed({ service_role_id: binding.service_role_id, kind: 'channel', owner_id: chat.id, principal_id: binding.principal_id, fence: 'stale-fence' }, 'revoked-secret', '旧授权数据不应迁出');
-  // 4. Stale fence management memory -> skipped.
-  seed({ service_role_id: 'management-assistant', kind: 'management', owner_id: adminConv, principal_id: adminPrincipal, fence: '999999' }, 'old-auth', '旧权限数据不应迁出');
-  // 5. Read-only (tasks.read-only) management user -> skipped (ineligible for assistant computers).
-  seed({ service_role_id: 'management-assistant', kind: 'management', owner_id: roConv, principal_id: roMember.id, fence: roFence }, 'ro-note', '只读用户不应落盘');
-  // 6. Corrupt JSON owner & corrupt ciphertext -> isolated and skipped.
-  f.h.store.run('INSERT INTO service_role_memory VALUES(?,?,?,?)', '{broken-json', 'bad-owner', 'not-ciphertext', 1700000000000);
-  f.h.store.run('INSERT INTO service_role_memory VALUES(?,?,?,?)', JSON.stringify({ service_role_id: binding.service_role_id, kind: 'channel', owner_id: chat.id, principal_id: binding.principal_id, fence: groupFence }), 'bad-cipher', 'corrupted', 1700000000000);
-
-  // Without homes mounted, migration defers and preserves the legacy table.
-  const deferred = await migrateServiceRoleMemory(f.h.store, f.h.channels.management.service, f.h.channels.serviceBindings, undefined);
-  assert.deepEqual(deferred, { status: 'deferred', migrated: 0, skipped_stale: 0, skipped_invalid: 0, table_dropped: false });
-  assert.equal(f.h.store.hasTable('service_role_memory'), true);
-
-  // With homes mounted, active rows migrate to ~/memory/migrated/*.md and the legacy table is dropped.
-  const migrated = await migrateServiceRoleMemory(f.h.store, f.h.channels.management.service, f.h.channels.serviceBindings, f.service.homes);
-  assert.deepEqual(migrated, { status: 'migrated', migrated: 2, skipped_stale: 3, skipped_invalid: 2, table_dropped: true });
-  const roOwner = ownerId({ kind: 'person', subject: roMember.id, tenant: '' });
-  assert.equal(f.h.store.get('SELECT 1 FROM assistant_homes WHERE owner=?', roOwner), undefined, 'read-only user gets no HOME created');
-  assert.equal(existsSync(join(f.assistant.homes, roOwner)), false);
-  assert.equal(f.h.store.hasTable('service_role_memory'), false);
-  assert.ok(f.h.store.get("SELECT 1 FROM audit WHERE action='service_role_memory.migrated'"));
-
-  const groupOwner = ownerId({ kind: 'group', subject: chat.id, tenant: chat.installation_tenant });
-  const groupList = await f.service.homes.list(f.service.homes.directory(groupOwner, 1), 'memory/migrated', false);
-  assert.equal(groupList.exists, true);
-  assert.equal(groupList.entries.length, 1);
-  assert.match(groupList.entries[0].path, /^release-window-[a-f0-9]{8}\.md$/);
-  const groupContent = (await f.service.homes.read(f.service.homes.directory(groupOwner, 1), 'memory/migrated/' + groupList.entries[0].path, 65536)).data.toString('utf8');
-  assert.match(groupContent, /# release-window[\s\S]*周四晚 20:00 发布/);
-  assert.doesNotMatch(groupContent, /旧授权数据/);
-
-  const personOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
-  const personList = await f.service.homes.list(f.service.homes.directory(personOwner, 1), 'memory/migrated', false);
-  assert.equal(personList.exists, true);
-  assert.equal(personList.entries.length, 1);
-  assert.match(personList.entries[0].path, /^daily-style-[a-f0-9]{8}\.md$/);
-  const personContent = (await f.service.homes.read(f.service.homes.directory(personOwner, 1), 'memory/migrated/' + personList.entries[0].path, 65536)).data.toString('utf8');
-  assert.match(personContent, /# daily-style[\s\S]*汇报先给结论/);
-  assert.doesNotMatch(personContent, /旧权限数据/);
-
-  // Re-running after drop is a clean noop.
-  assert.deepEqual(await migrateServiceRoleMemory(f.h.store, f.h.channels.management.service, f.h.channels.serviceBindings, f.service.homes),
-    { status: 'noop', migrated: 0, skipped_stale: 0, skipped_invalid: 0, table_dropped: false });
-});
-
-test('startup migration refreshes active_at for dormant pre-existing HOMEs so retention does not delete migrated memory', async t => {
-  const f = await fixture(t);
-  await f.service.close();
-  const chat = await boundGroup(f, ['101'], 'oc_dormant_group');
-  const binding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
-  const groupFence = f.h.channels.serviceBindings.fence(chat.id);
-  const groupOwner = ownerId({ kind: 'group', subject: chat.id, tenant: chat.installation_tenant });
-  // Pre-create a HOME row whose active_at is 31 days old (past the 30-day retention window).
-  const prepared = await f.service.homes.prepare(
-    { kind: 'group', subject: chat.id, tenant: chat.installation_tenant },
-    { binding: binding.id, role: binding.service_role_id, repositories: ['101'] },
-  );
-  const staleActiveAt = Date.now() - 31 * 86400_000;
-  f.h.store.run('UPDATE assistant_homes SET active_at=? WHERE owner=?', staleActiveAt, prepared.id);
-  assert.equal(f.h.store.get('SELECT active_at FROM assistant_homes WHERE owner=?', groupOwner).active_at, staleActiveAt);
-
-  f.h.store.db.exec(`CREATE TABLE IF NOT EXISTS service_role_memory(owner TEXT NOT NULL,key TEXT NOT NULL,body TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(owner,key))`);
-  const scope = JSON.stringify({ service_role_id: binding.service_role_id, kind: 'channel', owner_id: chat.id, principal_id: binding.principal_id, fence: groupFence });
-  f.h.store.run('INSERT INTO service_role_memory VALUES(?,?,?,?)', scope, 'dormant-note', f.h.store.secrets.seal({ content: '长期保留的重要群记忆' }, 'service-memory:' + scope + ':dormant-note'), 1700000000000);
-
-  const startedAt = Date.now();
-  const migrated = await migrateServiceRoleMemory(f.h.store, f.h.channels.management.service, f.h.channels.serviceBindings, f.service.homes);
-  assert.deepEqual(migrated, { status: 'migrated', migrated: 1, skipped_stale: 0, skipped_invalid: 0, table_dropped: true });
-
-  // Running retention immediately after migration must keep both the HOME row (with refreshed active_at) and the migrated file.
-  await f.service.retain(Date.now());
-  const rowAfter = f.h.store.get('SELECT active_at, generation FROM assistant_homes WHERE owner=?', groupOwner);
-  assert.ok(rowAfter, 'dormant HOME row must survive retention after migration');
-  assert.ok(rowAfter.active_at >= startedAt, `expected refreshed active_at >= ${startedAt}, got ${rowAfter.active_at}`);
-  const listed = await f.service.homes.list(f.service.homes.directory(groupOwner, rowAfter.generation), 'memory/migrated', false);
-  assert.equal(listed.exists, true);
-  assert.equal(listed.entries.length, 1);
-  const content = (await f.service.homes.read(f.service.homes.directory(groupOwner, rowAfter.generation), 'memory/migrated/' + listed.entries[0].path, 65536)).data.toString('utf8');
-  assert.match(content, /长期保留的重要群记忆/);
-});
-
 test('two concurrent management assistant sessions of the same user share one computer with isolated session directories (#1491)', async t => {
   const f = await fixture(t);
   const convA = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
   const convB = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
-  const adminPrincipal = f.h.store.get("SELECT id FROM principals WHERE kind='human' ORDER BY rowid LIMIT 1").id;
+  const adminPrincipal = copyGet(f.h.store, "SELECT p.id FROM principals p JOIN users u ON u.id=p.user_id WHERE u.role='super_admin'").id;
   const adminOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
 
   // Synchronize both turns so convA and convB genuinely overlap while both hold the assistant computer.

@@ -6,6 +6,9 @@ import { appBucket, installationBucket, observe, refused, type Bucket } from '..
 import { GithubPacerBlockedError, GithubPacerDeferredError } from '../github/pacer.js';
 import { GithubGatewayNetworkError, storeGithubGateway } from '../github/gateway.js';
 import { installationRef, numericId, type InstallationRef } from '../installations/archive.js';
+import type { Queryable } from '../db/database.js';
+import { oldShape } from '../db/old-sql.js';
+import { memberCacheTables } from './storage.js';
 
 export type CollaboratorRole = 'admin' | 'maintain' | 'write' | 'triage' | 'read';
 export type StoredCollaboratorRole = CollaboratorRole | 'none' | 'ambiguous_public_read';
@@ -32,16 +35,20 @@ export const failureCode = (error: unknown): string => error instanceof HttpErro
 export const isTransientGitHubError = (code: string | null | undefined): boolean =>
   code === 'github_rate_limited' || code === 'github_verification_unavailable';
 
+// Two GitHubIdentity instances (the sign-in one and the fallback refresh) or two processes may sync one installation at
+// once. Their commits take turns under this lock, and the later one keeps what the dirty handshake says is still to check.
+const memberSyncLock = 0x6d656d62; // 'memb'
+export async function lockMemberSync(sql: Queryable, installationRef: string): Promise<void> {
+  await sql`SELECT pg_advisory_xact_lock(${memberSyncLock}::int, hashtext(${installationRef}))`;
+}
+
 const retryDelayMs = (failures: number): number => Math.min(10 * 60_000, 15_000 * 2 ** Math.min(Math.max(0, failures), 5));
 
 /** Bound GitHub accounts whose derived grants depend on repository membership (#1158). */
 export function boundGitHubUsers(store: Store, principalId?: string): BoundGitHubUser[] {
-  if (!store.hasTable('external_identities')) return [];
-  const rows = principalId
-    ? store.all(`SELECT DISTINCT external_actor AS id,display_name AS login FROM external_identities
-        WHERE principal_id=? AND provider='github' AND host='github.com' AND status<>'revoked' AND credentials IS NOT NULL`, principalId)
-    : store.all(`SELECT DISTINCT external_actor AS id,display_name AS login FROM external_identities
-        WHERE provider='github' AND host='github.com' AND status<>'revoked' AND credentials IS NOT NULL`);
+  const rows = (principalId ? store.directory.identities(principalId) : store.directory.allIdentities())
+    .filter(i => i.provider === 'github' && i.host === 'github.com' && i.status !== 'revoked' && i.has_credentials)
+    .map(i => ({ id: i.external_actor, login: i.display_name }));
   const seen = new Set<string>(), users: BoundGitHubUser[] = [];
   for (const row of rows) {
     const id = numericId(row.id), login = typeof row.login === 'string' ? row.login.trim() : '';
@@ -53,13 +60,65 @@ export function boundGitHubUsers(store: Store, principalId?: string): BoundGitHu
 }
 
 /**
+ * The member-cache rows (#1158) of github.com installations, read from PostgreSQL in one snapshot: installations, their
+ * caches, present repositories (`started` once registered as a project), repository caches, and the owner and
+ * collaborator rows of the given GitHub users only. Rows keep PostgreSQL's types: times are Dates or null (no retry
+ * wait is null), revisions are strings, flags are booleans.
+ */
+export interface MemberCaches {
+  installations: Row[];
+  caches: Map<string, Row>;
+  repositories: Map<string, Row[]>;
+  repoCaches: Map<string, Map<string, Row>>;
+  /** Keyed `<ref>\n<github user id>`. */
+  owners: Map<string, Row>;
+  /** Keyed `<ref>\n<repository id>\n<github user id>`. */
+  collaborators: Map<string, Row>;
+}
+export const ownerKey = (ref: string, user: string) => `${ref}\n${user}`;
+export const collaboratorKey = (ref: string, repository: string, user: string) => `${ref}\n${repository}\n${user}`;
+
+/** Reads the member caches in the caller's transaction, or in a read-only snapshot of their own. */
+export function loadMemberCaches(store: Store, users: readonly string[], refs?: readonly string[]): Promise<MemberCaches> {
+  return store.pg.transaction(async sql => {
+    const only = refs ? [...refs] : null;
+    const [installations, caches, repositories, repoCaches, owners, collaborators] = await Promise.all([
+      sql`SELECT * FROM github_installations WHERE github_host = 'github.com' AND (${only}::text[] IS NULL OR ref = ANY(${only})) ORDER BY ref`,
+      sql`SELECT * FROM github_installation_member_cache WHERE ${only}::text[] IS NULL OR installation_ref = ANY(${only})`,
+      sql`SELECT ir.installation_ref, ir.repository_id, ir.full_name, ir.owner_id, ir.private,
+          EXISTS (SELECT 1 FROM repositories r WHERE r.id = ir.repository_id) AS started
+        FROM installation_repositories ir WHERE ir.present AND (${only}::text[] IS NULL OR ir.installation_ref = ANY(${only}))
+        ORDER BY ir.installation_ref, ir.repository_id`,
+      sql`SELECT * FROM github_repository_member_cache WHERE ${only}::text[] IS NULL OR installation_ref = ANY(${only})`,
+      sql`SELECT installation_ref, github_user_id, login FROM github_installation_owners
+        WHERE github_user_id = ANY(${[...users]}) AND (${only}::text[] IS NULL OR installation_ref = ANY(${only}))`,
+      sql`SELECT installation_ref, repository_id, github_user_id, login, role FROM github_repository_collaborators
+        WHERE github_user_id = ANY(${[...users]}) AND (${only}::text[] IS NULL OR installation_ref = ANY(${only}))`,
+    ]);
+    const grouped = new Map<string, Row[]>(), repoCacheMap = new Map<string, Map<string, Row>>();
+    for (const row of repositories) grouped.set(row.installation_ref, [...grouped.get(row.installation_ref) ?? [], row]);
+    for (const row of repoCaches) {
+      const map = repoCacheMap.get(row.installation_ref) ?? new Map<string, Row>();
+      map.set(String(row.repository_id), row); repoCacheMap.set(row.installation_ref, map);
+    }
+    return {
+      installations: [...installations], caches: new Map(caches.map(row => [String(row.installation_ref), row])),
+      repositories: grouped, repoCaches: repoCacheMap,
+      owners: new Map(owners.map(row => [ownerKey(row.installation_ref, row.github_user_id), row])),
+      collaborators: new Map(collaborators.map(row => [collaboratorKey(row.installation_ref, row.repository_id, row.github_user_id), row])),
+    };
+  }, { isolation: 'repeatable read', readOnly: true });
+}
+
+/**
  * In repository-only (`assignees`) or degraded metadata-only sync modes, collaborator roles are recorded in
  * `github_repository_collaborators` from `/collaborators` (`source = 'collaborators'`), `/permission` (`source = 'permission'`),
  * or confirmed absence (`source = 'none'`). Returns true when `cached` has not yet recorded a bound user's status there, so a
  * newly invited outside collaborator or concealed org member signing in triggers a conditional ETag revalidation once.
+ * `caches` must hold the collaborator rows of `users`.
  */
 export function repositoryNeedsBoundUserRole(
-  store: Store,
+  caches: MemberCaches,
   installationRef: string,
   repositoryId: string,
   cached: Row | undefined,
@@ -68,22 +127,15 @@ export function repositoryNeedsBoundUserRole(
   if (!cached || cached.synced_at === null || Number(cached.in_installation) === 0 || cached.last_error) return false;
   const mode = String(cached.sync_mode || 'collaborators') as RepositorySyncMode;
   if (mode === 'collaborators' || !users.length) return false;
-  for (const user of users) {
-    const recorded = store.get(
-      'SELECT 1 FROM github_repository_collaborators WHERE installation_ref=? AND repository_id=? AND github_user_id=?',
-      installationRef, repositoryId, user.id,
-    );
-    if (!recorded) return true;
-  }
-  return false;
+  return users.some(user => !caches.collaborators.has(collaboratorKey(installationRef, repositoryId, user.id)));
 }
 
 /** When GitHub refused a response for its rate limit, the time it may be asked again (its reset or Retry-After, else a minute); otherwise null. */
-export function rateLimitedUntil(store: Store, response: Response, bucket?: Bucket): number | null {
+export async function rateLimitedUntil(store: Store, response: Response, bucket?: Bucket): Promise<number | null> {
   const limited = response.status === 429 || response.status === 403 &&
     (response.headers.get('retry-after') !== null || response.headers.get('x-ratelimit-remaining') === '0');
-  if (bucket && !limited) observe(store, bucket, response.headers, response.status);
-  return limited ? refused(store, bucket, response.headers).until : null;
+  if (bucket && !limited) await observe(store, bucket, response.headers, response.status);
+  return limited ? (await refused(store, bucket, response.headers)).until : null;
 }
 
 /**
@@ -197,7 +249,7 @@ export class GitHubPermissions {
       }
       throw error;
     }
-    const limit = rateLimited?.until ?? (!bucket ? rateLimitedUntil(this.store, response) : null);
+    const limit = rateLimited?.until ?? (!bucket ? await rateLimitedUntil(this.store, response) : null);
     if (limit) { this.limited(limit); return fail(429, 'github_rate_limited'); }
     if (options.ifNoneMatch && response.status === 304) {
       return { status: 304, data: null, etag: response.headers.get('etag') || options.ifNoneMatch };
@@ -263,12 +315,12 @@ export class GitHubPermissions {
     return fail(502, 'github_incomplete_evidence');
   }
 
-  private resolveAccount(appId: string, preferredAccountId?: string | null): Row | undefined {
-    if (preferredAccountId) {
-      const preferred = this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app' AND app_id=?", preferredAccountId, appId);
-      if (preferred) return preferred;
-    }
-    return this.store.get("SELECT * FROM accounts WHERE type='github_app' AND app_id=? ORDER BY created_at LIMIT 1", appId);
+  /** The preferred account of this App when it still exists, otherwise the App's oldest account. */
+  private async resolveAccount(appId: string, preferredAccountId?: string | null): Promise<Row | undefined> {
+    const [account] = oldShape(await this.store.pg.sql`SELECT id, name, type, app_id, credentials, created_at, scope_owner_id, created_by
+      FROM accounts WHERE type = 'github_app' AND app_id = ${appId}
+      ORDER BY (id = ${preferredAccountId ?? null}) IS TRUE DESC, created_at, id COLLATE "C" LIMIT 1`);
+    return account;
   }
 
   private async confirmRepositoryIdentity(token: string, bucket: Bucket, encodedName: string, repoId: string, ownerId: string): Promise<'ok' | 'missing'> {
@@ -288,25 +340,22 @@ export class GitHubPermissions {
   async syncInstallation(snapshot: Row, options: { checkAll?: boolean; bypassBackoff?: boolean } = {}): Promise<void> {
     const ref = String(snapshot.ref), now = Date.now();
     if (snapshot.status !== 'active' || snapshot.scope_pending || snapshot.completeness !== 'complete') return;
-    const instCache = this.store.get('SELECT * FROM github_installation_member_cache WHERE installation_ref=?', ref);
+    const boundUsers = boundGitHubUsers(this.store);
+    const caches = await loadMemberCaches(this.store, boundUsers.map(user => user.id), [ref]);
+    const instCache = caches.caches.get(ref);
     if (!options.bypassBackoff && instCache && instCache.next_retry_at > now && !instCache.dirty) return;
 
-    const presentRepos = this.store.all(`SELECT ir.repository_id,ir.full_name,ir.owner_id,ir.private,
-      EXISTS(SELECT 1 FROM repositories r WHERE r.id=ir.repository_id) AS started
-      FROM installation_repositories ir WHERE ir.installation_ref=? AND ir.present=1 ORDER BY ir.repository_id`, ref);
-    const repoCaches = new Map<string, Row>(
-      this.store.all('SELECT * FROM github_repository_member_cache WHERE installation_ref=?', ref).map(row => [String(row.repository_id), row]),
-    );
-    const boundUsers = boundGitHubUsers(this.store);
+    const presentRepos = caches.repositories.get(ref) ?? [];
+    const repoCaches = caches.repoCaches.get(ref) ?? new Map<string, Row>();
     const instDirtyBefore = Number(instCache?.dirty ?? 1);
     const needOwnersInitial = Boolean(
       options.checkAll || !instCache || instCache.synced_at === null || instDirtyBefore > 0 || instCache.last_error !== null ||
-      instCache.installation_revision !== snapshot.revision || instCache.target_id !== snapshot.target_id ||
+      String(instCache.installation_revision) !== String(snapshot.revision) || instCache.target_id !== snapshot.target_id ||
       instCache.repository_selection !== snapshot.repository_selection,
     );
     const repoNeedsSync = (repo: Row, desiredMode?: RepositorySyncMode): boolean => {
       const id = String(repo.repository_id), cached = repoCaches.get(id), neededTier: MemberCacheTier = repo.started ? 'full' : 'admin';
-      const missingUser = repositoryNeedsBoundUserRole(this.store, ref, id, cached, boundUsers);
+      const missingUser = repositoryNeedsBoundUserRole(caches, ref, id, cached, boundUsers);
       const modeChanged = Boolean(desiredMode && cached && String(cached.sync_mode || 'collaborators') !== desiredMode);
       if (!options.bypassBackoff && cached && cached.next_retry_at > now && !cached.dirty && !missingUser && !modeChanged &&
         (cached.tier === 'full' || neededTier === 'admin')) return false;
@@ -317,9 +366,9 @@ export class GitHubPermissions {
     };
     if (!needOwnersInitial && !presentRepos.some(repo => repoNeedsSync(repo))) return;
 
-    const account = this.resolveAccount(String(snapshot.app_id), snapshot.account_id ? String(snapshot.account_id) : null);
+    const account = await this.resolveAccount(String(snapshot.app_id), snapshot.account_id ? String(snapshot.account_id) : null);
     if (!account) {
-      this.recordInstallationError(snapshot, instCache, instDirtyBefore, 'github_permission_pending');
+      await this.recordInstallationError(snapshot, instDirtyBefore, 'github_permission_pending');
       return;
     }
     const credentials = this.store.secrets.open(account.credentials, `account:${account.id}`);
@@ -328,18 +377,18 @@ export class GitHubPermissions {
     try {
       installation = (await this.send(appJwt(String(snapshot.app_id), String(credentials.private_key || '')), jwtBucket, `/app/installations/${snapshot.installation_id}`)).data;
     } catch (error) {
-      this.recordInstallationError(snapshot, instCache, instDirtyBefore, failureCode(error));
+      await this.recordInstallationError(snapshot, instDirtyBefore, failureCode(error));
       return;
     }
     const target = installation?.account as Json | undefined, targetId = numericId(target?.id);
     if (!installation || numericId(installation.id) !== String(snapshot.installation_id) || numericId(installation.app_id) !== String(snapshot.app_id) || !targetId ||
       !['User', 'Organization'].includes(String(target?.type)) || typeof target?.login !== 'string' || !target.login || installation.suspended_at ||
       !['all', 'selected'].includes(String(installation.repository_selection))) {
-      this.recordInstallationError(snapshot, instCache, instDirtyBefore, 'github_permission_pending');
+      await this.recordInstallationError(snapshot, instDirtyBefore, 'github_permission_pending');
       return;
     }
     if (targetId !== String(snapshot.target_id) || String(installation.repository_selection) !== String(snapshot.repository_selection)) {
-      this.recordInstallationError(snapshot, instCache, instDirtyBefore, 'installation_target_changed');
+      await this.recordInstallationError(snapshot, instDirtyBefore, 'installation_target_changed');
       return;
     }
 
@@ -379,7 +428,7 @@ export class GitHubPermissions {
       }
     } catch (error) {
       await lease?.release();
-      this.recordInstallationError(snapshot, instCache, instDirtyBefore, failureCode(error));
+      await this.recordInstallationError(snapshot, instDirtyBefore, failureCode(error));
       return;
     }
     const token = lease.token;
@@ -492,8 +541,8 @@ export class GitHubPermissions {
           // Repository-only (`assignees`) or `degraded_metadata` mode (no Organization `Members: read`).
           const prevCollabs = new Map<string, { login: string; role: StoredCollaboratorRole; roleEtag: string | null; source: CollaboratorSource }>(
             sameConfirmedRepo && cached!.tier === tier
-              ? this.store.all('SELECT github_user_id,login,role,role_etag,source FROM github_repository_collaborators WHERE installation_ref=? AND repository_id=?', ref, repoId)
-                  .map(r => [String(r.github_user_id), {
+              ? (await this.store.pg.sql`SELECT github_user_id, login, role, role_etag, source FROM github_repository_collaborators
+                  WHERE installation_ref = ${ref} AND repository_id = ${repoId}`).map(r => [String(r.github_user_id), {
                     login: String(r.login),
                     role: String(r.role) as StoredCollaboratorRole,
                     roleEtag: r.role_etag ? String(r.role_etag) : null,
@@ -512,7 +561,7 @@ export class GitHubPermissions {
                 result: { kind: 'updated', collaborators: [], assignees: [], etag: null, assigneesEtag: null } };
             }
             if (assigneesPage.status === 'not_modified') {
-              for (const row of this.store.all('SELECT github_user_id,login FROM github_repository_assignees WHERE installation_ref=? AND repository_id=?', ref, repoId)) {
+              for (const row of await this.store.pg.sql`SELECT github_user_id, login FROM github_repository_assignees WHERE installation_ref = ${ref} AND repository_id = ${repoId}`) {
                 assigneesMap.set(String(row.github_user_id), String(row.login));
               }
             } else {
@@ -647,83 +696,95 @@ export class GitHubPermissions {
       // The reads are done. Releasing the token comes before the credential fence, so that a revoke it still needs (a token
       // replaced meanwhile, or one minted without a usable expiry) happens inside the fence, and no await separates the
       // check from the commit below. A round whose account credentials changed commits nothing and retires its token.
-      const rotated = () => this.store.get('SELECT credentials FROM accounts WHERE id=?', account.id)?.credentials !== account.credentials;
-      await lease.release(rotated());
-      if (rotated()) {
-        this.recordInstallationError(snapshot, instCache, instDirtyBefore, 'authorization_changed');
+      const [fresh] = await this.store.pg.sql`SELECT credentials FROM accounts WHERE id = ${account.id}`;
+      const stale = fresh?.credentials !== account.credentials;
+      await lease.release(stale);
+      if (stale) {
+        await this.recordInstallationError(snapshot, instDirtyBefore, 'authorization_changed');
         return;
       }
 
-      const committedAt = Date.now();
-      this.store.transaction(() => {
-        const current = this.store.get('SELECT * FROM github_installations WHERE ref=?', ref);
+      const committedAt = new Date(), now = committedAt.getTime();
+      const outcome = await this.store.pg.transaction(async sql => {
+        await lockMemberSync(sql, ref);
+        // The fence proper: the shared row lock waits for a rotation in flight and holds off the next one until this commit,
+        // so no round commits what it read with credentials that changed. A token left cached is revoked by its next lease.
+        const [owner] = await sql`SELECT credentials FROM accounts WHERE id = ${account.id} FOR SHARE`;
+        if (owner?.credentials !== account.credentials) return 'rotated';
+        const [current] = await sql`SELECT revision, status, scope_pending, completeness FROM github_installations WHERE ref = ${ref}`;
         if (!current || current.status !== 'active' || current.scope_pending || current.completeness !== 'complete') return;
 
         // Clean up caches for repositories no longer marked present in installation_repositories.
         for (const table of ['github_repository_collaborators', 'github_repository_assignees', 'github_repository_member_cache']) {
-          this.store.run(`DELETE FROM ${table} WHERE installation_ref=?
-            AND repository_id NOT IN (SELECT repository_id FROM installation_repositories WHERE installation_ref=? AND present=1)`, ref, ref);
+          await sql`DELETE FROM ${sql(table)} WHERE installation_ref = ${ref}
+            AND repository_id NOT IN (SELECT repository_id FROM installation_repositories WHERE installation_ref = ${ref} AND present)`;
         }
+        const repositoryIds = [...new Set([...repoOutcomes.map(outcome => outcome.repository_id), ...presentRepos.map(repo => String(repo.repository_id))])];
+        const started = new Set((await sql`SELECT id FROM repositories WHERE id = ANY(${repositoryIds}::text[])`).map(row => String(row.id)));
+        // What another sync of this installation committed since this one began counts: its dirty counts and failures.
+        const committed = new Map((await sql`SELECT repository_id, tier, sync_mode, dirty, failures FROM github_repository_member_cache
+          WHERE installation_ref = ${ref}`).map(row => [String(row.repository_id), row]));
+        const forget = async (repositoryId: string) => {
+          await sql`DELETE FROM github_repository_collaborators WHERE installation_ref = ${ref} AND repository_id = ${repositoryId}`;
+          await sql`DELETE FROM github_repository_assignees WHERE installation_ref = ${ref} AND repository_id = ${repositoryId}`;
+        };
 
         const handledRepoIds = new Set<string>();
         for (const outcome of repoOutcomes) {
           handledRepoIds.add(outcome.repository_id);
-          const startedNow = !!this.store.get('SELECT 1 FROM repositories WHERE id=?', outcome.repository_id);
+          const startedNow = started.has(outcome.repository_id);
           const tierShort = outcome.result.kind !== 'removed' && startedNow && outcome.tier !== 'full';
-          const prevRepo = this.store.get('SELECT * FROM github_repository_member_cache WHERE installation_ref=? AND repository_id=?', ref, outcome.repository_id);
+          const prevRepo = committed.get(outcome.repository_id);
           const nextDirty = tierShort ? Math.max(1, Number(prevRepo?.dirty ?? 1))
             : prevRepo ? (Number(prevRepo.dirty) === outcome.dirtyBefore ? 0 : Number(prevRepo.dirty)) : 0;
 
           if (outcome.result.kind === 'removed') {
-            this.store.run('DELETE FROM github_repository_collaborators WHERE installation_ref=? AND repository_id=?', ref, outcome.repository_id);
-            this.store.run('DELETE FROM github_repository_assignees WHERE installation_ref=? AND repository_id=?', ref, outcome.repository_id);
-            this.store.run(`INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,private,sync_mode,etag,assignees_etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-              VALUES(?,?,?,?,?,0,?,?,NULL,NULL,?,?,?,0,NULL,0)
-              ON CONFLICT(installation_ref,repository_id) DO UPDATE SET owner_id=excluded.owner_id,full_name=excluded.full_name,
-              tier=excluded.tier,in_installation=0,private=excluded.private,sync_mode=excluded.sync_mode,etag=NULL,assignees_etag=NULL,
-              synced_at=excluded.synced_at,checked_at=excluded.checked_at,dirty=excluded.dirty,failures=0,last_error=NULL,next_retry_at=0`,
-              ref, outcome.repository_id, outcome.owner_id, outcome.full_name, startedNow ? 'full' : 'admin',
-              Number(outcome.private), outcome.syncMode, committedAt, committedAt, nextDirty);
+            await forget(outcome.repository_id);
+            await sql`INSERT INTO github_repository_member_cache (installation_ref, repository_id, owner_id, full_name, tier, in_installation, private,
+                sync_mode, etag, assignees_etag, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+              VALUES (${ref}, ${outcome.repository_id}, ${outcome.owner_id}, ${outcome.full_name}, ${startedNow ? 'full' : 'admin'}, false,
+                ${outcome.private}, ${outcome.syncMode}, NULL, NULL, ${committedAt}, ${committedAt}, ${nextDirty}, 0, NULL, NULL)
+              ON CONFLICT (installation_ref, repository_id) DO UPDATE SET owner_id = excluded.owner_id, full_name = excluded.full_name,
+                tier = excluded.tier, in_installation = false, private = excluded.private, sync_mode = excluded.sync_mode, etag = NULL,
+                assignees_etag = NULL, synced_at = excluded.synced_at, checked_at = excluded.checked_at, dirty = excluded.dirty, failures = 0,
+                last_error = NULL, next_retry_at = NULL`;
             continue;
           }
 
           if (outcome.result.kind === 'updated') {
-            this.store.run('DELETE FROM github_repository_collaborators WHERE installation_ref=? AND repository_id=?', ref, outcome.repository_id);
-            for (const c of outcome.result.collaborators) {
-              this.store.run(
-                'INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role,role_etag,source) VALUES(?,?,?,?,?,?,?)',
-                ref, outcome.repository_id, c.id, c.login, c.role, c.roleEtag, c.source,
-              );
-            }
+            await sql`DELETE FROM github_repository_collaborators WHERE installation_ref = ${ref} AND repository_id = ${outcome.repository_id}`;
+            const collaborators = outcome.result.collaborators.map(c => ({ installation_ref: ref, repository_id: outcome.repository_id,
+              github_user_id: c.id, login: c.login, role: c.role, role_etag: c.roleEtag, source: c.source }));
+            if (collaborators.length) await sql`INSERT INTO github_repository_collaborators ${sql(collaborators)}`;
             if (outcome.result.assignees !== null) {
-              this.store.run('DELETE FROM github_repository_assignees WHERE installation_ref=? AND repository_id=?', ref, outcome.repository_id);
-              for (const a of outcome.result.assignees) {
-                this.store.run('INSERT INTO github_repository_assignees VALUES(?,?,?,?)', ref, outcome.repository_id, a.id, a.login);
-              }
+              await sql`DELETE FROM github_repository_assignees WHERE installation_ref = ${ref} AND repository_id = ${outcome.repository_id}`;
+              const assignees = outcome.result.assignees.map(a => ({ installation_ref: ref, repository_id: outcome.repository_id, github_user_id: a.id, login: a.login }));
+              if (assignees.length) await sql`INSERT INTO github_repository_assignees ${sql(assignees)}`;
             }
-            this.store.run(`INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,private,sync_mode,etag,assignees_etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-              VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?,0,NULL,0)
-              ON CONFLICT(installation_ref,repository_id) DO UPDATE SET owner_id=excluded.owner_id,full_name=excluded.full_name,
-              tier=excluded.tier,in_installation=1,private=excluded.private,sync_mode=excluded.sync_mode,etag=excluded.etag,
-              assignees_etag=excluded.assignees_etag,synced_at=excluded.synced_at,checked_at=excluded.checked_at,
-              dirty=excluded.dirty,failures=0,last_error=NULL,next_retry_at=0`,
-              ref, outcome.repository_id, outcome.owner_id, outcome.full_name, outcome.tier, Number(outcome.private),
-              outcome.syncMode, outcome.result.etag, outcome.result.assigneesEtag, committedAt, committedAt, nextDirty);
+            await sql`INSERT INTO github_repository_member_cache (installation_ref, repository_id, owner_id, full_name, tier, in_installation, private,
+                sync_mode, etag, assignees_etag, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+              VALUES (${ref}, ${outcome.repository_id}, ${outcome.owner_id}, ${outcome.full_name}, ${outcome.tier}, true, ${outcome.private},
+                ${outcome.syncMode}, ${outcome.result.etag}, ${outcome.result.assigneesEtag}, ${committedAt}, ${committedAt}, ${nextDirty}, 0, NULL, NULL)
+              ON CONFLICT (installation_ref, repository_id) DO UPDATE SET owner_id = excluded.owner_id, full_name = excluded.full_name,
+                tier = excluded.tier, in_installation = true, private = excluded.private, sync_mode = excluded.sync_mode, etag = excluded.etag,
+                assignees_etag = excluded.assignees_etag, synced_at = excluded.synced_at, checked_at = excluded.checked_at,
+                dirty = excluded.dirty, failures = 0, last_error = NULL, next_retry_at = NULL`;
           } else if (outcome.result.kind === 'not_modified') {
-            this.store.run(`UPDATE github_repository_member_cache SET owner_id=?,full_name=?,in_installation=1,private=?,sync_mode=?,
-              etag=COALESCE(?,etag),assignees_etag=COALESCE(?,assignees_etag),
-              checked_at=?,dirty=?,failures=0,last_error=NULL,next_retry_at=0 WHERE installation_ref=? AND repository_id=?`,
-              outcome.owner_id, outcome.full_name, Number(outcome.private), outcome.syncMode,
-              outcome.result.etag, outcome.result.assigneesEtag, committedAt, nextDirty, ref, outcome.repository_id);
+            await sql`UPDATE github_repository_member_cache SET owner_id = ${outcome.owner_id}, full_name = ${outcome.full_name}, in_installation = true,
+                private = ${outcome.private}, sync_mode = ${outcome.syncMode}, etag = COALESCE(${outcome.result.etag}, etag),
+                assignees_etag = COALESCE(${outcome.result.assigneesEtag}, assignees_etag), checked_at = ${committedAt}, dirty = ${nextDirty},
+                failures = 0, last_error = NULL, next_retry_at = NULL
+              WHERE installation_ref = ${ref} AND repository_id = ${outcome.repository_id}`;
           } else {
             const failures = Number(prevRepo?.failures ?? 0) + 1;
-            const retryAt = committedAt + retryDelayMs(failures - 1);
-            this.store.run(`INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,private,sync_mode,etag,assignees_etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-              VALUES(?,?,?,?,?,1,?,?,NULL,NULL,NULL,?,?,?,?,?)
-              ON CONFLICT(installation_ref,repository_id) DO UPDATE SET checked_at=excluded.checked_at,dirty=excluded.dirty,
-              failures=excluded.failures,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at`,
-              ref, outcome.repository_id, outcome.owner_id, outcome.full_name, prevRepo?.tier ?? outcome.tier,
-              Number(outcome.private), prevRepo?.sync_mode ?? outcome.syncMode, committedAt, nextDirty, failures, outcome.result.code, retryAt);
+            const retryAt = new Date(now + retryDelayMs(failures - 1));
+            await sql`INSERT INTO github_repository_member_cache (installation_ref, repository_id, owner_id, full_name, tier, in_installation, private,
+                sync_mode, etag, assignees_etag, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+              VALUES (${ref}, ${outcome.repository_id}, ${outcome.owner_id}, ${outcome.full_name}, ${prevRepo?.tier ?? outcome.tier}, true,
+                ${outcome.private}, ${prevRepo?.sync_mode ?? outcome.syncMode}, NULL, NULL, NULL, ${committedAt}, ${nextDirty}, ${failures},
+                ${outcome.result.code}, ${retryAt})
+              ON CONFLICT (installation_ref, repository_id) DO UPDATE SET checked_at = excluded.checked_at, dirty = excluded.dirty,
+                failures = excluded.failures, last_error = excluded.last_error, next_retry_at = excluded.next_retry_at`;
           }
         }
 
@@ -731,73 +792,76 @@ export class GitHubPermissions {
         for (const repo of presentRepos) {
           const repoId = String(repo.repository_id);
           if (!handledRepoIds.has(repoId) && !liveRepos.has(repoId)) {
-            const startedNow = !!this.store.get('SELECT 1 FROM repositories WHERE id=?', repoId);
-            this.store.run('DELETE FROM github_repository_collaborators WHERE installation_ref=? AND repository_id=?', ref, repoId);
-            this.store.run('DELETE FROM github_repository_assignees WHERE installation_ref=? AND repository_id=?', ref, repoId);
-            this.store.run(`INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,private,sync_mode,etag,assignees_etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-              VALUES(?,?,?,?,?,0,?,?,NULL,NULL,?,?,0,0,NULL,0)
-              ON CONFLICT(installation_ref,repository_id) DO UPDATE SET tier=excluded.tier,in_installation=0,private=excluded.private,
-              sync_mode=excluded.sync_mode,etag=NULL,assignees_etag=NULL,
-              synced_at=excluded.synced_at,checked_at=excluded.checked_at,dirty=0,failures=0,last_error=NULL,next_retry_at=0`,
-              ref, repoId, String(repo.owner_id), String(repo.full_name), startedNow ? 'full' : 'admin', Number(Boolean(repo.private)), syncMode, committedAt, committedAt);
+            await forget(repoId);
+            await sql`INSERT INTO github_repository_member_cache (installation_ref, repository_id, owner_id, full_name, tier, in_installation, private,
+                sync_mode, etag, assignees_etag, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+              VALUES (${ref}, ${repoId}, ${String(repo.owner_id)}, ${String(repo.full_name)}, ${started.has(repoId) ? 'full' : 'admin'}, false,
+                ${Boolean(repo.private)}, ${syncMode}, NULL, NULL, ${committedAt}, ${committedAt}, 0, 0, NULL, NULL)
+              ON CONFLICT (installation_ref, repository_id) DO UPDATE SET tier = excluded.tier, in_installation = false, private = excluded.private,
+                sync_mode = excluded.sync_mode, etag = NULL, assignees_etag = NULL, synced_at = excluded.synced_at, checked_at = excluded.checked_at,
+                dirty = 0, failures = 0, last_error = NULL, next_retry_at = NULL`;
           }
         }
 
-        const prevInst = this.store.get('SELECT * FROM github_installation_member_cache WHERE installation_ref=?', ref);
+        const [prevInst] = await sql`SELECT dirty, failures FROM github_installation_member_cache WHERE installation_ref = ${ref}`;
         const nextInstDirty = prevInst ? (Number(prevInst.dirty) === instDirtyBefore ? 0 : Number(prevInst.dirty)) : 0;
         const rateLimitError = rateLimitedAbort ? 'github_rate_limited' : null;
-        const rateLimitRetry = rateLimitedAbort ? committedAt + retryDelayMs(0) : 0;
+        const rateLimitRetry = rateLimitedAbort ? new Date(now + retryDelayMs(0)) : null;
 
         if (ownersOutcome.kind === 'updated') {
-          this.store.run('DELETE FROM github_installation_owners WHERE installation_ref=?', ref);
-          for (const owner of ownersOutcome.owners) {
-            this.store.run('INSERT INTO github_installation_owners VALUES(?,?,?)', ref, owner.id, owner.login);
-          }
-          this.store.run(`INSERT INTO github_installation_member_cache(installation_ref,target_id,target_type,repository_selection,installation_revision,
-            owners_etag,owners_uncertain,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)
-            ON CONFLICT(installation_ref) DO UPDATE SET target_id=excluded.target_id,target_type=excluded.target_type,
-            repository_selection=excluded.repository_selection,installation_revision=excluded.installation_revision,
-            owners_etag=excluded.owners_etag,owners_uncertain=excluded.owners_uncertain,
-            synced_at=excluded.synced_at,checked_at=excluded.checked_at,dirty=excluded.dirty,failures=0,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at`,
-            ref, targetId, String(target.type), String(installation.repository_selection), current.revision,
-            ownersOutcome.etag, ownersOutcome.uncertain, committedAt, committedAt, nextInstDirty, rateLimitError, rateLimitRetry);
+          await sql`DELETE FROM github_installation_owners WHERE installation_ref = ${ref}`;
+          const owners = ownersOutcome.owners.map(owner => ({ installation_ref: ref, github_user_id: owner.id, login: owner.login }));
+          if (owners.length) await sql`INSERT INTO github_installation_owners ${sql(owners)}`;
+          await sql`INSERT INTO github_installation_member_cache (installation_ref, target_id, target_type, repository_selection, installation_revision,
+              owners_etag, owners_uncertain, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+            VALUES (${ref}, ${targetId}, ${String(target.type)}, ${String(installation.repository_selection)}, ${current.revision},
+              ${ownersOutcome.etag}, ${ownersOutcome.uncertain}, ${committedAt}, ${committedAt}, ${nextInstDirty}, 0, ${rateLimitError}, ${rateLimitRetry})
+            ON CONFLICT (installation_ref) DO UPDATE SET target_id = excluded.target_id, target_type = excluded.target_type,
+              repository_selection = excluded.repository_selection, installation_revision = excluded.installation_revision,
+              owners_etag = excluded.owners_etag, owners_uncertain = excluded.owners_uncertain, synced_at = excluded.synced_at,
+              checked_at = excluded.checked_at, dirty = excluded.dirty, failures = 0, last_error = excluded.last_error,
+              next_retry_at = excluded.next_retry_at`;
         } else if (ownersOutcome.kind === 'not_modified' || ownersOutcome.kind === 'skipped') {
-          this.store.run(`UPDATE github_installation_member_cache SET target_id=?,target_type=?,repository_selection=?,installation_revision=?,
-            owners_etag=CASE WHEN ? IS NOT NULL THEN ? ELSE owners_etag END,checked_at=?,dirty=?,failures=0,last_error=?,next_retry_at=?
-            WHERE installation_ref=?`,
-            targetId, String(target.type), String(installation.repository_selection), current.revision,
-            ownersOutcome.kind === 'not_modified' ? ownersOutcome.etag : null, ownersOutcome.kind === 'not_modified' ? ownersOutcome.etag : null,
-            committedAt, nextInstDirty, rateLimitError, rateLimitRetry, ref);
+          const etag = ownersOutcome.kind === 'not_modified' ? ownersOutcome.etag : null;
+          await sql`UPDATE github_installation_member_cache SET target_id = ${targetId}, target_type = ${String(target.type)},
+              repository_selection = ${String(installation.repository_selection)}, installation_revision = ${current.revision},
+              owners_etag = COALESCE(${etag}, owners_etag), checked_at = ${committedAt}, dirty = ${nextInstDirty}, failures = 0,
+              last_error = ${rateLimitError}, next_retry_at = ${rateLimitRetry}
+            WHERE installation_ref = ${ref}`;
         } else {
           const failures = Number(prevInst?.failures ?? 0) + 1;
-          const retryAt = committedAt + retryDelayMs(failures - 1);
-          this.store.run(`INSERT INTO github_installation_member_cache(installation_ref,target_id,target_type,repository_selection,installation_revision,
-            owners_etag,owners_uncertain,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-            VALUES(?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?)
-            ON CONFLICT(installation_ref) DO UPDATE SET installation_revision=excluded.installation_revision,
-            checked_at=excluded.checked_at,dirty=excluded.dirty,failures=excluded.failures,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at`,
-            ref, targetId, String(target.type), String(installation.repository_selection), current.revision,
-            committedAt, nextInstDirty, failures, ownersOutcome.code, retryAt);
+          const retryAt = new Date(now + retryDelayMs(failures - 1));
+          await sql`INSERT INTO github_installation_member_cache (installation_ref, target_id, target_type, repository_selection, installation_revision,
+              owners_etag, owners_uncertain, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+            VALUES (${ref}, ${targetId}, ${String(target.type)}, ${String(installation.repository_selection)}, ${current.revision},
+              NULL, NULL, NULL, ${committedAt}, ${nextInstDirty}, ${failures}, ${ownersOutcome.code}, ${retryAt})
+            ON CONFLICT (installation_ref) DO UPDATE SET installation_revision = excluded.installation_revision, checked_at = excluded.checked_at,
+              dirty = excluded.dirty, failures = excluded.failures, last_error = excluded.last_error, next_retry_at = excluded.next_retry_at`;
         }
       });
+      if (outcome === 'rotated') await this.recordInstallationError(snapshot, instDirtyBefore, 'authorization_changed');
     } finally {
       await lease.release();
     }
   }
 
-  private recordInstallationError(snapshot: Row, prevInst: Row | undefined, instDirtyBefore: number, code: string): void {
-    const ref = String(snapshot.ref), now = Date.now(), failures = Number(prevInst?.failures ?? 0) + 1;
-    const retryAt = now + retryDelayMs(failures - 1);
-    const currentDirty = this.store.get('SELECT dirty FROM github_installation_member_cache WHERE installation_ref=?', ref)?.dirty;
-    const nextDirty = currentDirty !== undefined && Number(currentDirty) !== instDirtyBefore ? Number(currentDirty) : 0;
-    this.store.run(`INSERT INTO github_installation_member_cache(installation_ref,target_id,target_type,repository_selection,installation_revision,
-      owners_etag,owners_uncertain,synced_at,checked_at,dirty,failures,last_error,next_retry_at)
-      VALUES(?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?)
-      ON CONFLICT(installation_ref) DO UPDATE SET checked_at=excluded.checked_at,dirty=excluded.dirty,
-      failures=excluded.failures,last_error=excluded.last_error,next_retry_at=excluded.next_retry_at`,
-      ref, String(snapshot.target_id || ''), String(snapshot.target_type || 'Organization'), String(snapshot.repository_selection || 'selected'),
-      Number(snapshot.revision || 0), now, nextDirty, failures, code, retryAt);
+  /** A sync that failed for the installation as a whole: the failure is counted and the next try waits for its backoff. */
+  private async recordInstallationError(snapshot: Row, instDirtyBefore: number, code: string): Promise<void> {
+    const ref = String(snapshot.ref), now = Date.now();
+    await this.store.pg.transaction(async sql => {
+      await lockMemberSync(sql, ref);
+      const [current] = await sql`SELECT dirty, failures FROM github_installation_member_cache WHERE installation_ref = ${ref}`;
+      const failures = Number(current?.failures ?? 0) + 1, retryAt = new Date(now + retryDelayMs(failures - 1));
+      // A change heard of since this sync began is still to be checked.
+      const nextDirty = current && Number(current.dirty) !== instDirtyBefore ? Number(current.dirty) : 0;
+      await sql`INSERT INTO github_installation_member_cache (installation_ref, target_id, target_type, repository_selection, installation_revision,
+          owners_etag, owners_uncertain, synced_at, checked_at, dirty, failures, last_error, next_retry_at)
+        VALUES (${ref}, ${String(snapshot.target_id || '')}, ${String(snapshot.target_type || 'Organization')},
+          ${String(snapshot.repository_selection || 'selected')}, ${Number(snapshot.revision || 0)}, NULL, NULL, NULL, ${new Date(now)}, ${nextDirty},
+          ${failures}, ${code}, ${retryAt})
+        ON CONFLICT (installation_ref) DO UPDATE SET checked_at = excluded.checked_at, dirty = excluded.dirty, failures = excluded.failures,
+          last_error = excluded.last_error, next_retry_at = excluded.next_retry_at`;
+    });
   }
 
   /**
@@ -808,7 +872,7 @@ export class GitHubPermissions {
    */
   async readInstallationAccess(ref: InstallationRef, userId: string, userLogin = ''): Promise<LiveInstallationAccess> {
     installationRef(ref);
-    const account = this.resolveAccount(ref.app_id);
+    const account = await this.resolveAccount(ref.app_id);
     if (!account) return fail(403, 'github_permission_pending');
     const credentials = this.store.secrets.open(account.credentials, `account:${account.id}`);
     const jwtBucket = appBucket(String(account.id));
@@ -893,7 +957,8 @@ export class GitHubPermissions {
       }
       await storeGithubGateway(this.store).revokeToken(this.apiUrl, token, { by: 'github_permissions', bucket: instBucket }).catch(() => false);
       revoked = true;
-      if (this.store.get('SELECT credentials FROM accounts WHERE id=?', account.id)?.credentials !== account.credentials) fail(409, 'authorization_changed');
+      const [fresh] = await this.store.pg.sql`SELECT credentials FROM accounts WHERE id = ${account.id}`;
+      if (fresh?.credentials !== account.credentials) fail(409, 'authorization_changed');
       return { target_id: targetId, owner, repository_ids: repositoryIds, admin_ids: adminIds };
     } finally {
       if (!revoked) await storeGithubGateway(this.store).revokeToken(this.apiUrl, token, { by: 'github_permissions', bucket: instBucket }).catch(() => false);

@@ -4,6 +4,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import type { Store, Row } from '../storage/database.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import type { StoredMessage } from './types.js';
+import { channelAll, channelGet, channelRun, channelTransaction } from './repo.js';
 import type { ChannelLedger } from './ledger.js';
 import type { FeishuAdapter } from './feishu.js';
 import { marked } from 'marked';
@@ -81,7 +82,7 @@ export function removeResourceFiles(store: Store, ids: Iterable<string>): { remo
 }
 
 /** Sweeps unreferenced encrypted files and stale temp files left by a crash; skips fresh files to avoid racing active writes. */
-export function sweepOrphanChannelResources(store: Store, now = Date.now(), graceMs = 3600_000): { count: number; bytes: number; failed: number } {
+export async function sweepOrphanChannelResources(store: Store, now = Date.now(), graceMs = 3600_000): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
   const root = resolve(store.channelResourcesDir);
   if (!existsSync(root)) return result;
@@ -89,9 +90,12 @@ export function sweepOrphanChannelResources(store: Store, now = Date.now(), grac
   try { shards = readdirSync(root, { withFileTypes: true }); }
   catch (error) { result.failed++; console.error('[channel-media] orphan sweep failed reading root:', error); return result; }
   const cutoff = now - graceMs;
+  // Old files of every shard first, then one query for the ids that still have a row, then the removals.
+  const candidates: { path: string; id?: string; size: number }[] = [], shardDirs: string[] = [];
   for (const shard of shards) {
     if (!shard.isDirectory() || !/^[a-zA-Z0-9_-]{2}$/.test(shard.name)) continue;
     const shardDir = join(root, shard.name);
+    shardDirs.push(shardDir);
     let entries;
     try { entries = readdirSync(shardDir, { withFileTypes: true }); }
     catch (error) { result.failed++; console.error('[channel-media] orphan sweep failed reading shard ' + shard.name + ':', error); continue; }
@@ -103,25 +107,20 @@ export function sweepOrphanChannelResources(store: Store, now = Date.now(), grac
       let st;
       try { st = lstatSync(path); } catch (error) { result.failed++; console.error('[channel-media] orphan sweep stat failed:', error); continue; }
       if (!st.isFile() || st.mtimeMs >= cutoff) continue;
-      if (encMatch && store.get('SELECT 1 FROM channel_resources WHERE id=?', encMatch[1]!)) continue;
-      try { rmSync(path, { force: true }); result.count++; result.bytes += st.size; }
-      catch (error) { result.failed++; console.error('[channel-media] orphan sweep remove failed:', error); }
+      candidates.push({ path, ...(encMatch ? { id: encMatch[1]! } : {}), size: st.size });
     }
-    try { rmdirSync(shardDir); } catch { /* Non-empty shard stays. */ }
   }
+  const ids = candidates.flatMap(candidate => candidate.id ? [candidate.id] : []);
+  const kept = new Set(ids.length ? (await channelAll(store, 'SELECT id FROM channel_resources WHERE id=ANY(?::text[])', ids)).map(row => String(row.id)) : []);
+  for (const { path, id, size } of candidates) {
+    if (id && kept.has(id)) continue;
+    try { rmSync(path, { force: true }); result.count++; result.bytes += size; }
+    catch (error) { result.failed++; console.error('[channel-media] orphan sweep remove failed:', error); }
+  }
+  for (const shardDir of shardDirs) try { rmdirSync(shardDir); } catch { /* Non-empty shard stays. */ }
   return result;
 }
 
-export function mediaStorage(store: Store): void {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS channel_resources(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,message_id TEXT NOT NULL,
-    kind TEXT NOT NULL,project_id TEXT NOT NULL DEFAULT '',fence TEXT NOT NULL DEFAULT '',payload TEXT NOT NULL,
-    FOREIGN KEY(chat_id,message_id) REFERENCES channel_messages(chat_id,message_id) ON DELETE CASCADE);
-    CREATE INDEX IF NOT EXISTS channel_resource_source ON channel_resources(chat_id,message_id);
-    CREATE TABLE IF NOT EXISTS channel_resource_data(resource_id TEXT PRIMARY KEY REFERENCES channel_resources(id) ON DELETE CASCADE,payload TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS channel_outbox_parts(outbox_id TEXT NOT NULL REFERENCES channel_outbox(id) ON DELETE CASCADE,
-      part INTEGER NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',first_attempt INTEGER,remote_id TEXT,
-      PRIMARY KEY(outbox_id,part));`);
-}
 
 /** Extract only resource keys carried by the authenticated message, never model-provided keys or URLs. */
 export function incomingFiles(type: string, raw: string): { key: string; type: 'image' | 'file'; name: string }[] {
@@ -220,27 +219,32 @@ export function incomingFiles(type: string, raw: string): { key: string; type: '
   return files;
 }
 
-export function mergeResources(store: Store, chat: Row, message: StoredMessage, hidden: boolean): void {
+/** The incoming resources a message's raw content references, with their stable ids. */
+export function incomingResources(chatId: string, message: Pick<StoredMessage, 'message_id' | 'message_type' | 'raw_content'>): { id: string; ref: ReturnType<typeof incomingFiles>[number] }[] {
+  return incomingFiles(message.message_type, message.raw_content)
+    .map(ref => ({ id: digest(JSON.stringify([chatId, message.message_id, ref.type, ref.key])).slice(0, 48), ref }));
+}
+
+export async function mergeResources(store: Store, chat: Row, message: StoredMessage, hidden: boolean): Promise<void> {
   if (message.deleted || hidden) {
-    const removed = store.all('SELECT id FROM channel_resources WHERE chat_id=? AND message_id=?', chat.id, message.message_id).map(r => String(r.id));
-    store.run('DELETE FROM channel_resources WHERE chat_id=? AND message_id=?', chat.id, message.message_id);
-    if (removed.length) store.afterCommit(() => { removeResourceFiles(store, removed); });
+    const removed = (await channelRun(store, 'DELETE FROM channel_resources WHERE chat_id=? AND message_id=? RETURNING id', chat.id, message.message_id)).rows.map(r => String(r.id));
+    if (removed.length) await store.pg.afterCommit(() => { removeResourceFiles(store, removed); });
     return;
   }
-  const refs = incomingFiles(message.message_type, message.raw_content), ids = new Set<string>();
-  for (const ref of refs) {
-    const id = digest(JSON.stringify([chat.id, message.message_id, ref.type, ref.key])).slice(0, 48); ids.add(id);
-    if (!store.get('SELECT 1 FROM channel_resources WHERE id=?', id)) store.run('INSERT INTO channel_resources(id,chat_id,message_id,kind,payload) VALUES(?,?,?,?,?)', id, chat.id, message.message_id, 'incoming',
+  const ids = new Set<string>();
+  for (const { id, ref } of incomingResources(chat.id, message)) {
+    ids.add(id);
+    await channelRun(store, 'INSERT INTO channel_resources(id,chat_id,message_id,kind,payload) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING', id, chat.id, message.message_id, 'incoming',
       store.secrets.seal({ ...ref, size: null, mime: '', state: 'pending' }, 'channel-resource:' + id));
   }
   const stale: string[] = [];
-  for (const row of store.all("SELECT id FROM channel_resources WHERE chat_id=? AND message_id=? AND kind='incoming'", chat.id, message.message_id)) {
+  for (const row of await channelAll(store, "SELECT id FROM channel_resources WHERE chat_id=? AND message_id=? AND kind='incoming'", chat.id, message.message_id)) {
     if (!ids.has(row.id)) {
-      store.run('DELETE FROM channel_resources WHERE id=?', row.id);
+      await channelRun(store, 'DELETE FROM channel_resources WHERE id=?', row.id);
       stale.push(String(row.id));
     }
   }
-  if (stale.length) store.afterCommit(() => { removeResourceFiles(store, stale); });
+  if (stale.length) await store.pg.afterCommit(() => { removeResourceFiles(store, stale); });
 }
 
 export function resourceMetadata(store: Store, row: Row): Json {
@@ -252,11 +256,15 @@ export function resourceMetadata(store: Store, row: Row): Json {
 /** Bytes stay sealed in dedicated files under channel-resources/ (falling back to legacy SQLite rows). Every use must pass the live guard. */
 export class ChannelMedia {
   constructor(readonly store: Store, readonly ledger: ChannelLedger, readonly adapter: (chat: Row, guard: () => void) => FeishuAdapter) {}
-  async bytes(row: Row, guard: () => void): Promise<{ data: Buffer; mime: string; name: string; image: boolean }> {
-    guard(); let payload = this.store.secrets.open(row.payload, 'channel-resource:' + row.id);
+  /**
+   * `guard` is synchronous (the download checks it between requests); `recheck`, when given, reads the database again
+   * (the resource may have been recalled meanwhile) after the download and before the bytes are returned.
+   */
+  async bytes(row: Row, guard: () => void, recheck?: () => Promise<void>): Promise<{ data: Buffer; mime: string; name: string; image: boolean }> {
+    guard(); await recheck?.(); let payload = this.store.secrets.open(row.payload, 'channel-resource:' + row.id);
     let data = readEncryptedResource(this.store, row.id);
     if (!data) {
-      const legacy = this.store.get('SELECT payload FROM channel_resource_data WHERE resource_id=?', row.id);
+      const legacy = (await channelGet(this.store, 'SELECT payload FROM channel_resource_data WHERE resource_id=?', row.id));
       if (legacy) {
         try { data = Buffer.from(String(this.store.secrets.open(legacy.payload, 'channel-resource-data:' + row.id).data), 'base64'); }
         catch { return fail(409, 'channel_resource_integrity'); }
@@ -266,16 +274,16 @@ export class ChannelMedia {
       if (row.kind !== 'incoming') return fail(404, 'channel_resource_unavailable');
       let wroteFile = false;
       try {
-        const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', row.chat_id)!;
+        const chat = (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', row.chat_id))!;
         const file = await this.adapter(chat, guard).download(row.message_id, String(payload.key), payload.type as 'image' | 'file', inboundBytes);
-        guard();
+        guard(); await recheck?.();
         const mime = detectedMime(file.data, file.mime, String(payload.name));
         payload = { ...payload, mime, size: file.data.length, sha256: hash(file.data), state: 'ready', error: null };
         writeEncryptedResource(this.store, row.id, file.data);
         wroteFile = true;
-        const updated = this.store.transaction(() => {
-          const result = this.store.run('UPDATE channel_resources SET payload=? WHERE id=?', this.store.secrets.seal(payload, 'channel-resource:' + row.id), row.id);
-          if (result.changes) this.store.run('DELETE FROM channel_resource_data WHERE resource_id=?', row.id);
+        const updated = await channelTransaction(this.store, async () => {
+          const result = await channelRun(this.store, 'UPDATE channel_resources SET payload=? WHERE id=?', this.store.secrets.seal(payload, 'channel-resource:' + row.id), row.id);
+          if (result.changes) await channelRun(this.store, 'DELETE FROM channel_resource_data WHERE resource_id=?', row.id);
           return result.changes;
         });
         if (!updated) {
@@ -286,12 +294,12 @@ export class ChannelMedia {
       } catch (error) {
         if (wroteFile) try { removeResourceFile(this.store, row.id); } catch { /* Best-effort cleanup of uncommitted file. */ }
         // A recall/cleanup racing the download must not recreate the source or its bytes.
-        const current = this.store.get('SELECT * FROM channel_resources WHERE id=?', row.id);
-        if (current) this.store.run('UPDATE channel_resources SET payload=? WHERE id=?', this.store.secrets.seal({ ...payload, state: 'failed', error: error instanceof HttpError ? error.code : 'channel_resource_unavailable' }, 'channel-resource:' + row.id), row.id);
+        const current = (await channelGet(this.store, 'SELECT * FROM channel_resources WHERE id=?', row.id));
+        if (current) await channelRun(this.store, 'UPDATE channel_resources SET payload=? WHERE id=?', this.store.secrets.seal({ ...payload, state: 'failed', error: error instanceof HttpError ? error.code : 'channel_resource_unavailable' }, 'channel-resource:' + row.id), row.id);
         throw error;
       }
     }
-    guard();
+    guard(); await recheck?.();
     if (hash(data) !== payload.sha256) return fail(409, 'channel_resource_integrity');
     const storedMime = String(payload.mime || ''), name = String(payload.name);
     const mime = !storedMime || storedMime === 'application/octet-stream' ? detectedMime(data, storedMime, name) : storedMime;
@@ -347,9 +355,11 @@ interface PendingImage {
 export class MediaTurn {
   readonly attachments: string[] = [];
   private readonly images: PendingImage[] = [];
-  constructor(readonly media: ChannelMedia, readonly chat: string, readonly source: string, readonly guard: () => void,
+  constructor(readonly media: ChannelMedia, readonly chat: string, readonly source: string, readonly guard: () => void | Promise<void>,
     readonly computers: MediaComputer | undefined, readonly project: (id: string) => void, readonly scopes?: string[], readonly fence = '',
     readonly imageInput: boolean | (() => boolean) = true) {}
+  /** The guard's synchronous part, for slots that cannot wait (a download between requests); the next awaited guard reruns all of it. */
+  private readonly syncGuard = (): void => { const pending = this.guard(); if (pending) pending.catch(() => {}); };
   private supportsImageInput(): boolean { return typeof this.imageInput === 'function' ? this.imageInput() : this.imageInput; }
   private recoveryGuidance(image: Pick<PendingImage, 'source' | 'resource' | 'path'>): string {
     if (!this.computers) {
@@ -417,28 +427,30 @@ export class MediaTurn {
       image_input: 'next_model_request',
     };
   }
-  row(id: string): Row {
-    this.guard();
-    const row = this.media.store.get('SELECT * FROM channel_resources WHERE id=? AND chat_id=?', id, this.chat);
-    if (!row || !(this.media.ledger.query(this.chat, { message_id: row.message_id, limit: 1 }, this.scopes, this.fence || undefined).messages as Json[]).some(m => !m.deleted && !m.sensitive)) return fail(404, 'channel_resource_unavailable');
+  async row(id: string): Promise<Row> {
+    await this.guard();
+    const row = (await channelGet(this.media.store, 'SELECT * FROM channel_resources WHERE id=? AND chat_id=?', id, this.chat));
+    if (!row || !((await this.media.ledger.query(this.chat, { message_id: row.message_id, limit: 1 }, this.scopes, this.fence || undefined)).messages as Json[]).some(m => !m.deleted && !m.sensitive)) return fail(404, 'channel_resource_unavailable');
+    await this.guard();
     if (row.project_id) this.project(row.project_id);
     if (row.kind === 'artifact' && row.fence !== this.fence) fail(403, 'channel_resource_scope_changed');
     return row;
   }
-  async bytes(id: string) { const row = this.row(id); return this.media.bytes(row, () => { this.row(id); }); }
-  private select(id: string): Json {
-    this.row(id); if (!this.attachments.includes(id)) { if (this.attachments.length >= 20) fail(400, 'channel_attachment_limit'); this.attachments.push(id); }
+  async bytes(id: string) { const row = await this.row(id); return this.media.bytes(row, this.syncGuard, async () => { await this.row(id); }); }
+  private async select(id: string): Promise<Json> {
+    await this.row(id); if (!this.attachments.includes(id)) { if (this.attachments.length >= 20) fail(400, 'channel_attachment_limit'); this.attachments.push(id); }
     return { resource_id: id, selected_for_reply: true, delivery: 'pending' };
   }
-  private artifact(data: Buffer, name: string, project = ''): Json {
-    this.guard(); if (!data.length || data.length > artifactBytes) fail(413, 'channel_resource_too_large');
+  private async artifact(data: Buffer, name: string, project = ''): Promise<Json> {
+    await this.guard(); if (!data.length || data.length > artifactBytes) fail(413, 'channel_resource_too_large');
     if(this.attachments.length>=20)fail(400,'channel_attachment_limit');
-    if (!(this.media.ledger.query(this.chat, { message_id: this.source, limit: 1 }, this.scopes, this.fence || undefined).messages as Json[]).some(m => !m.deleted && !m.sensitive)) fail(403, 'channel_resource_source_required');
+    if (!((await this.media.ledger.query(this.chat, { message_id: this.source, limit: 1 }, this.scopes, this.fence || undefined)).messages as Json[]).some(m => !m.deleted && !m.sensitive)) fail(403, 'channel_resource_source_required');
+    await this.guard();
     const id = randomId(), mime = detectedMime(data, 'text/plain', name);
     writeEncryptedResource(this.media.store, id, data);
     try {
-      this.media.store.transaction(() => {
-        this.media.store.run('INSERT INTO channel_resources VALUES(?,?,?,?,?,?,?)', id, this.chat, this.source, 'artifact', project, this.fence,
+      await channelTransaction(this.media.store, async () => {
+        await channelRun(this.media.store, 'INSERT INTO channel_resources VALUES(?,?,?,?,?,?,?)', id, this.chat, this.source, 'artifact', project, this.fence,
           this.media.store.secrets.seal({ name: safeFilename(name), mime, size: data.length, state: 'ready', sha256: hash(data) }, 'channel-resource:' + id));
       });
     } catch (error) {
@@ -458,9 +470,9 @@ export class MediaTurn {
         : image.source === 'workspace' && image.path === obs.path,
     );
     if (idx < 0) return [];
-    this.guard();
+    this.syncGuard();
+    // The tool call that queued the image checked the resource (row) moments ago, within this same call: synchronous here.
     const candidate = this.images[idx]!;
-    if (candidate.resource) this.row(candidate.resource);
     this.images.splice(idx, 1);
     const match = /^data:([^;,]+);base64,(.+)$/s.exec(candidate.url);
     if (!match) return [];
@@ -474,29 +486,30 @@ export class MediaTurn {
     }];
   }
   async execute(name: string, args: Json): Promise<Json> {
-    this.guard();
+    await this.guard();
     const allowed = mediaTools.find(t => t.function.name === name); if (!allowed) return fail(403, 'tool_not_allowed');
     fields(args, Object.keys(allowed.function.parameters.properties));
     if(name==='read_message_text'){
-      const message=text(args.message_id??this.source),found=(this.media.ledger.query(this.chat,{message_id:message,limit:1},this.scopes,this.fence||undefined).messages as Json[])[0];
+      const message=text(args.message_id??this.source),found=((await this.media.ledger.query(this.chat,{message_id:message,limit:1},this.scopes,this.fence||undefined)).messages as Json[])[0];
+      await this.guard();
       if(!found||found.deleted||found.sensitive)return {error:'channel_message_unavailable'};
       return this.chunk(String(found.content??''),args,{message_id:message});
     }
     if (name === 'list_message_resources') {
-      const message = text(args.message_id ?? this.source), visible = this.media.ledger.query(this.chat, { message_id: message, limit: 1 }, this.scopes, this.fence || undefined).messages as Json[];
-      return { message_id: message, resources: visible.some(m => !m.deleted && !m.sensitive) ? this.media.store.all('SELECT * FROM channel_resources WHERE chat_id=? AND message_id=? ORDER BY id', this.chat, message).filter(row => row.kind === 'incoming' || row.fence === this.fence).map(row => resourceMetadata(this.media.store, row)) : [] };
+      const message = text(args.message_id ?? this.source), visible = (await this.media.ledger.query(this.chat, { message_id: message, limit: 1 }, this.scopes, this.fence || undefined)).messages as Json[];
+      return { message_id: message, resources: visible.some(m => !m.deleted && !m.sensitive) ? (await channelAll(this.media.store, 'SELECT * FROM channel_resources WHERE chat_id=? AND message_id=? ORDER BY id', this.chat, message)).filter(row => row.kind === 'incoming' || row.fence === this.fence).map(row => resourceMetadata(this.media.store, row)) : [] };
     }
     if (name === 'create_reply_file') return this.artifact(Buffer.from(text(args.content, 48000)), text(args.name, 180));
     if (name === 'attach_workspace_file') {
       if (!this.computers) return { error: 'computer_not_configured' };
-      const file = await this.computers.exportFile(text(args.path, 4096), artifactBytes); this.guard(); return this.artifact(file.data, file.name);
+      const file = await this.computers.exportFile(text(args.path, 4096), artifactBytes); await this.guard(); return this.artifact(file.data, file.name);
     }
     if (name === 'view_workspace_image') {
       if (!this.computers) return { error: 'computer_not_configured' };
       const requestedPath = text(args.path, 4096);
       if (!this.supportsImageInput()) return this.unsupportedImageResult({ path: requestedPath });
       const file = await this.computers.exportFile(requestedPath, artifactBytes);
-      this.guard();
+      await this.guard();
       const mime = detectedMime(file.data, '', file.name);
       if (!/^image\/(png|jpeg|gif|webp)$/.test(mime)) fail(415, 'channel_image_format_unsupported');
       return this.queueImage({ source: 'workspace', path: requestedPath, name: file.name, mime, data: file.data });
@@ -504,13 +517,13 @@ export class MediaTurn {
     const id = text(args.resource_id, 100);
     if (name === 'attach_message_resource') return this.select(id);
     if (name === 'view_message_image' && !this.supportsImageInput()) {
-      const meta = resourceMetadata(this.media.store, this.row(id));
+      const meta = resourceMetadata(this.media.store, await this.row(id));
       return this.unsupportedImageResult({ resource_id: id, name: String(meta.name ?? ''), mime: meta.mime ? String(meta.mime) : undefined, size: typeof meta.size === 'number' ? meta.size : null });
     }
     const file = await this.bytes(id);
     if (name === 'import_message_resource') {
       if (!this.computers) return { error: 'computer_not_configured' };
-      const result = await this.computers.importFile(text(args.path, 4096), file.data); this.row(id); return result;
+      const result = await this.computers.importFile(text(args.path, 4096), file.data); await this.row(id); return result;
     }
     if (name === 'view_message_image') {
       if (!/^image\/(png|jpeg|gif|webp)$/.test(file.mime)) fail(415, 'channel_image_format_unsupported');

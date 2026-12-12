@@ -7,6 +7,7 @@ import { machineSample, storageOverview } from '../../../../dist/storage/overvie
 import { storageFootprint } from '../../../../manager/storage-footprint.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
+import { auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const entry = (kind, device, bytes, projects = {}) => ({ kind, device, bytes, projects });
 const sample = entries => ({ measured_at: '2026-01-01T00:00:00Z', entries, missing: [] });
@@ -67,18 +68,22 @@ test('only a bounded, recent, same-boot inventory of distinct filesystems is acc
 });
 
 test('the two allocation breakdowns reconcile, and only matching filesystems enter the host bar', () => {
-  const ctrl = sample([entry('database', '10:abcd', 15), entry('trajectories', '10:abcd', 30, { 101: 20, 999: 5 })]);
+  const ctrl = sample([entry('trajectories', '10:abcd', 30, { 101: 20, 999: 5 })]);
   const manager = sample([entry('knowledge', '11:ffff', 12, { 101: 12 }), entry('other', '10:cafe', 3)]);
   const fs = { measured_at: ctrl.measured_at, filesystems: [{ device: '10:abcd', total: 150, free: 50 }] };
   const projects = [{ repository_id: '101', name: 'a', computer: { total_bytes: 10, complete: true, disk: { device: '10:abcd' } } },
     { repository_id: '102', name: 'b', computer: { total_bytes: 9000, complete: false } }];
-  const view = storageOverview(projects, ctrl, manager, ['101', '102'], fs);
+  const databases = { control: 9, manager: 6 };
+  const view = storageOverview(projects, ctrl, manager, ['101', '102'], fs, databases);
   assert.deepEqual(view.amounts, { database: 15, trajectories: 30, knowledge: 12, workspaces: 10, other: 3 });
   assert.deepEqual(view.rows.map(row => row.bytes), [42, 0]);
   assert.equal(view.shared, 28); assert.equal(view.total, 70); assert.deepEqual(view.missing, ['workspaces']);
-  assert.deepEqual([view.machine.launchpad, view.machine.other, view.machine.free], [55, 45, 50]);
-  fs.filesystems[0].free = 100;
-  assert.equal(storageOverview(projects, ctrl, manager, ['101'], fs).machine.launchpad, null);
+  assert.deepEqual([view.machine.launchpad, view.machine.other, view.machine.free], [40, 60, 50]);
+  const partial = storageOverview(projects, ctrl, manager, ['101'], fs, { ...databases, manager: null });
+  assert.equal(partial.amounts.database, 9);
+  assert.deepEqual(partial.missing, ['database']);
+  fs.filesystems[0].free = 120;
+  assert.equal(storageOverview(projects, ctrl, manager, ['101'], fs, databases).machine.launchpad, null);
   assert.equal(storageOverview(projects, ctrl, null, undefined, null).machine, null);
 });
 
@@ -104,7 +109,7 @@ test('manual reclamation authorizes, joins duplicate clicks, reports partial fai
   const start = () => admin('/api/storage/reclaim', 'POST', {});
   const first = await start(), second = await start();
   assert.equal(first.value.status, 'running'); assert.equal(first.value.started_at, second.value.started_at);
-  assert.equal(h.store.get("SELECT count(*) AS n FROM audit WHERE action='storage.reclaim.started'").n, 1);
+  assert.equal((await auditGet(h.store, "SELECT count(*) AS n FROM audit WHERE action='storage.reclaim.started'")).n, 1);
   const finish = async () => {
     for (let i = 0; i < 200; i++) {
       const { value } = await admin('/api/storage/reclaim');

@@ -14,7 +14,7 @@ function client({ graphql, comments = [] } = {}) {
     pages: async path => { calls.push(['pages', path]); return comments; } };
 }
 // The bot's own pull requests are rows of bot_pull_requests.
-const store = { all: () => [{ number: 7 }] };
+const store = { pg: { sql: async () => [{ number: 7 }] } };
 
 test('claim facts list assignees and other people\'s open linked pull requests, marking those that close the Issue', async () => {
   const github = client({ graphql: () => ({ repository: { issue: {

@@ -1,4 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 
 /**
  * Review cadence & anti-loop guardrails for Issues and PRs:
@@ -65,38 +66,37 @@ function parsePublishes(raw: unknown, now: number): number[] {
     .sort((a, b) => a - b);
 }
 
-/** Reads the recent 60-minute publication history and latest publish timestamp for one Issue/PR. */
-export function objectReviewPublishHistory(
+/**
+ * Reads the recent 60-minute publication history and latest publish timestamp for one Issue/PR, from
+ * `review_publish_state` or, before the first recorded publication, the summary comment's `review_summaries` row.
+ * `lock` keeps the state row locked until the caller's transaction ends.
+ */
+export async function objectReviewPublishHistory(
   store: Store,
   repositoryId: string,
   objectNumber: number,
   now = Date.now(),
   fallbackLastPublishedAt?: number | null,
-): { lastPublishedAt: number; recentCount: number; recentPublishes: number[]; contentSha: string | null } {
+  lock = false,
+): Promise<{ lastPublishedAt: number; recentCount: number; recentPublishes: number[]; contentSha: string | null }> {
   let lastPublishedAt = 0;
   let recentPublishes: number[] = [];
   let contentSha: string | null = null;
-  if (store.hasTable('review_publish_state')) {
-    const row = store.get(
-      'SELECT content_sha, last_published_at, recent_publishes, updated_at FROM review_publish_state WHERE repository_id=? AND object_number=?',
-      repositoryId,
-      objectNumber,
-    );
-    if (row) {
-      contentSha = typeof row.content_sha === 'string' && row.content_sha ? row.content_sha : null;
-      recentPublishes = parsePublishes(row.recent_publishes, now);
-      const latestFromList = recentPublishes.at(-1) ?? 0;
-      const recordedMs = Number(row.last_published_at || 0);
-      const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : NaN;
-      lastPublishedAt = Math.max(latestFromList, Number.isFinite(recordedMs) ? recordedMs : 0, Number.isFinite(updatedMs) ? updatedMs : 0);
-    }
+  const row = await oldSql(store.pg).get(
+    `SELECT content_sha, last_published_at, recent_publishes, updated_at FROM review_publish_state WHERE repository_id=? AND object_number=?${lock ? ' FOR UPDATE' : ''}`,
+    repositoryId,
+    objectNumber,
+  );
+  if (row) {
+    contentSha = typeof row.content_sha === 'string' && row.content_sha ? row.content_sha : null;
+    recentPublishes = parsePublishes(row.recent_publishes, now);
+    const latestFromList = recentPublishes.at(-1) ?? 0;
+    const recordedMs = Number(row.last_published_at || 0);
+    const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) : NaN;
+    lastPublishedAt = Math.max(latestFromList, Number.isFinite(recordedMs) ? recordedMs : 0, Number.isFinite(updatedMs) ? updatedMs : 0);
   }
-  if (!lastPublishedAt && store.hasTable('review_summaries')) {
-    const row = store.get(
-      'SELECT updated_at FROM review_summaries WHERE repository_id=? AND object_number=?',
-      repositoryId,
-      objectNumber,
-    );
+  if (!lastPublishedAt) {
+    const [row] = await store.pg.sql`SELECT updated_at FROM review_summaries WHERE repository_id = ${repositoryId} AND object_number = ${objectNumber}`;
     const updatedMs = row?.updated_at ? Date.parse(String(row.updated_at)) : NaN;
     if (Number.isFinite(updatedMs) && updatedMs > 0) {
       lastPublishedAt = updatedMs;
@@ -111,42 +111,44 @@ export function objectReviewPublishHistory(
 }
 
 /** Persists the semantic summary hash and appends a review publication timestamp into the 60-minute window. */
-export function recordReviewPublishState(
+export async function recordReviewPublishState(
   store: Store,
   repositoryId: string,
   objectNumber: number,
   contentSha: string | null,
   now = Date.now(),
-): void {
-  if (!store.hasTable('review_publish_state')) return;
-  const { recentPublishes } = objectReviewPublishHistory(store, repositoryId, objectNumber, now);
-  recentPublishes.push(now);
-  const trimmed = recentPublishes.slice(-120);
-  store.run(
-    `INSERT INTO review_publish_state(repository_id,object_number,content_sha,last_published_at,recent_publishes,updated_at)
-     VALUES(?,?,?,?,?,?)
-     ON CONFLICT(repository_id,object_number) DO UPDATE SET
-       content_sha=COALESCE(excluded.content_sha,review_publish_state.content_sha),
-       last_published_at=MAX(review_publish_state.last_published_at,excluded.last_published_at),
-       recent_publishes=excluded.recent_publishes,
-       updated_at=excluded.updated_at`,
-    repositoryId,
-    objectNumber,
-    contentSha,
-    now,
-    JSON.stringify(trimmed),
-    new Date(now).toISOString(),
-  );
+): Promise<void> {
+  // The window is read and rewritten with its row locked, so two publications of one object both stay in it.
+  await store.pg.transaction(async () => {
+    const { recentPublishes } = await objectReviewPublishHistory(store, repositoryId, objectNumber, now, undefined, true);
+    recentPublishes.push(now);
+    const trimmed = recentPublishes.slice(-120);
+    await oldSql(store.pg).run(
+      `INSERT INTO review_publish_state(repository_id,object_number,content_sha,last_published_at,recent_publishes,updated_at)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(repository_id,object_number) DO UPDATE SET
+         content_sha=COALESCE(excluded.content_sha,review_publish_state.content_sha),
+         last_published_at=GREATEST(review_publish_state.last_published_at,excluded.last_published_at),
+         recent_publishes=excluded.recent_publishes,
+         updated_at=excluded.updated_at`,
+      repositoryId,
+      objectNumber,
+      contentSha,
+      now,
+      JSON.stringify(trimmed),
+      new Date(now).toISOString(),
+    );
+  });
 }
 
 /** Computes the next run time for a newly created push-triggered review task. */
-export function scheduleNewReviewTask(
+export async function scheduleNewReviewTask(
   store: Store,
   repositoryId: string,
   objectNumber: number | null,
   eventType: string,
   cfg: ReviewPacingConfig = globalConfig,
-): ReviewSchedule {
+): Promise<ReviewSchedule> {
   const now = (cfg.now ?? Date.now)();
   if (eventType === 'issue.mention' || eventType === 'pull_request.mention') {
     return { nextRunAt: 0, delayMs: 0, reason: null, recentHourPublishes: 0, debounceStartedAt: null };
@@ -161,7 +163,7 @@ export function scheduleNewReviewTask(
     reason = 'push_debounce';
   }
   if (objectNumber && objectNumber > 0) {
-    const history = objectReviewPublishHistory(store, repositoryId, objectNumber, now);
+    const history = await objectReviewPublishHistory(store, repositoryId, objectNumber, now);
     recentCount = history.recentCount;
     if (history.lastPublishedAt > 0) {
       if (cfg.maxRoundsPerHour > 0 && cfg.burstCooldownMs > 0 && recentCount >= cfg.maxRoundsPerHour) {
@@ -186,12 +188,12 @@ export function scheduleNewReviewTask(
 }
 
 /** Computes the next run time when a finished review task (`succeeded`) continues to round N+1. */
-export function scheduleReviewContinuation(
+export async function scheduleReviewContinuation(
   store: Store,
   task: Row,
   updates: Array<{ data: any }>,
   cfg: ReviewPacingConfig = globalConfig,
-): ReviewSchedule {
+): Promise<ReviewSchedule> {
   const now = (cfg.now ?? Date.now)();
   const hasMention = updates.some(u => u?.data?.reason === 'mention');
   if (hasMention) {
@@ -211,7 +213,7 @@ export function scheduleReviewContinuation(
   const taskUpdatedMs = task.updated_at ? Date.parse(String(task.updated_at)) : NaN;
   const fallbackAt = Number.isFinite(taskUpdatedMs) && taskUpdatedMs <= now ? taskUpdatedMs : null;
   const history = objectNumber > 0
-    ? objectReviewPublishHistory(store, String(task.repository_id), objectNumber, now, fallbackAt)
+    ? await objectReviewPublishHistory(store, String(task.repository_id), objectNumber, now, fallbackAt)
     : { lastPublishedAt: fallbackAt ?? 0, recentCount: fallbackAt && fallbackAt > now - HOUR_MS ? 1 : 0, recentPublishes: [] };
 
   if (history.lastPublishedAt > 0) {

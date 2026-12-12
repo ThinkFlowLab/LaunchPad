@@ -1,10 +1,14 @@
+import { lockProjectConfiguration, writePolicy } from '../projects/repo/configuration.js';
 import type { IncomingHttpHeaders } from 'node:http';
 import { type Store } from '../storage/database.js';
 import { randomId, verifySignature, type Json } from '../core/security.js';
 import { recordInstallationEvent } from '../installations/sync.js';
 import { archiveInstallationEvent, isInstallationControlEvent, numericId } from '../installations/archive.js';
+import { setRepositoryPrivacy } from '../installations/repositories.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
-import { activeScopes, invalidate, invalidateIfLost } from '../identity/authorization.js';
+import { changeAuthority } from '../identity/authorization.js';
+import { revokeIdentityRows } from '../identity/bindings.js';
+import { raiseRevisions } from '../identity/records.js';
 import { shouldRevokeGithubLoginOnAppWebhook } from '../identity/github-login.js';
 import { markInstallationMemberCacheDirty, markRepositoryMemberCacheDirty } from '../identity/storage.js';
 import { pruneRejectedArchive, rejectionHeaders, rejectionSummary } from './delivery-audit.js';
@@ -16,7 +20,36 @@ import {
   type WebhookInboxRow,
 } from './webhook-processor.js';
 
-function markWebhookMemberCacheDirty(store: Store, accountId: string, event: string, payload: Json): string[] {
+/**
+ * Fail-closed security revocations, before HTTP 200 and without external network calls: a revoked App authorization ends
+ * the sender's GitHub identities, a removed membership sends the member's derived grants back to verification. A
+ * redelivery repeats them harmlessly.
+ */
+async function revokeWebhookAuthority(store: Store, accountId: string, event: string, action: string, payload: Json): Promise<void> {
+  // Only the App the GitHub login uses ends login identities: revoking an old or unrelated App leaves the sessions alone.
+  if (event === 'github_app_authorization' && action === 'revoked' && await shouldRevokeGithubLoginOnAppWebhook(store, accountId)) {
+    const sender = String((payload.sender as Json)?.id || '');
+    await store.pg.transaction(async sql => {
+      const identities = await sql`SELECT * FROM external_identities WHERE provider = 'github' AND external_actor = ${sender}
+        AND status <> 'revoked' ORDER BY id FOR UPDATE`;
+      for (const identity of identities) await revokeIdentityRows(sql, String(identity.principal_id), identity);
+      await raiseRevisions(sql, identities.map(identity => String(identity.principal_id)));
+      if (identities.length) await store.changes.changed('external_identities', 'scoped_grants', 'sessions', 'principals');
+    });
+  }
+  if (event === 'organization' && action === 'member_removed' || event === 'member' && action === 'removed') {
+    const subject = ((payload.membership as Json)?.user || payload.member || payload.user) as Json | undefined;
+    const principals = (await store.pg.sql`SELECT DISTINCT principal_id FROM external_identities WHERE provider = 'github'
+      AND external_actor = ${String(subject?.id || '')} AND status = 'active' ORDER BY principal_id`).map(row => String(row.principal_id));
+    if (principals.length) await changeAuthority(store, principals, async sql => {
+      await sql`UPDATE scoped_grants SET expires_at = now() WHERE principal_id = ANY(${principals}::text[]) AND source = 'github_derived'
+        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`;
+      await store.changes.changed('scoped_grants');
+    });
+  }
+}
+
+async function markWebhookMemberCacheDirty(store: Store, accountId: string, event: string, payload: Json): Promise<string[]> {
   if (!['member', 'organization', 'membership', 'team', 'installation', 'installation_repositories', 'installation_target'].includes(event)) {
     return [];
   }
@@ -27,16 +60,16 @@ function markWebhookMemberCacheDirty(store: Store, accountId: string, event: str
     numericId(((payload.installation as Json | undefined)?.account as Json | undefined)?.id);
 
   if (installationId) {
-    for (const row of store.all(`SELECT g.ref FROM github_installations g
+    for (const row of await store.pg.sql`SELECT DISTINCT g.ref FROM github_installations g
       LEFT JOIN accounts a ON a.app_id=g.app_id AND a.type='github_app'
-      WHERE g.github_host='github.com' AND g.installation_id=? AND (g.account_id=? OR a.id=?)`, installationId, accountId, accountId)) {
+      WHERE g.github_host='github.com' AND g.installation_id=${installationId} AND (g.account_id=${accountId} OR a.id=${accountId}) ORDER BY g.ref`) {
       refs.add(String(row.ref));
     }
   }
   if (!refs.size && orgId && ['organization', 'membership', 'team'].includes(event)) {
-    for (const row of store.all(`SELECT g.ref FROM github_installations g
+    for (const row of await store.pg.sql`SELECT DISTINCT g.ref FROM github_installations g
       LEFT JOIN accounts a ON a.app_id=g.app_id AND a.type='github_app'
-      WHERE g.github_host='github.com' AND g.target_id=? AND (g.account_id=? OR a.id=?)`, orgId, accountId, accountId)) {
+      WHERE g.github_host='github.com' AND g.target_id=${orgId} AND (g.account_id=${accountId} OR a.id=${accountId}) ORDER BY g.ref`) {
       refs.add(String(row.ref));
     }
   }
@@ -44,30 +77,30 @@ function markWebhookMemberCacheDirty(store: Store, accountId: string, event: str
   if (event === 'member' || (event === 'team' && repoId)) {
     if (repoId) {
       if (refs.size) {
-        for (const ref of refs) markRepositoryMemberCacheDirty(store, repoId, ref);
+        for (const ref of refs) await markRepositoryMemberCacheDirty(store, repoId, ref);
       } else {
-        for (const ref of markRepositoryMemberCacheDirty(store, repoId)) refs.add(ref);
+        for (const ref of await markRepositoryMemberCacheDirty(store, repoId)) refs.add(ref);
       }
     }
     return [...refs];
   }
 
   if (event === 'organization' || event === 'installation' || event === 'installation_target') {
-    for (const ref of refs) markInstallationMemberCacheDirty(store, ref, event === 'organization' || event === 'installation');
+    for (const ref of refs) await markInstallationMemberCacheDirty(store, ref, event === 'organization' || event === 'installation');
     return [...refs];
   }
 
   if (event === 'membership' || event === 'team') {
-    for (const ref of refs) markInstallationMemberCacheDirty(store, ref, true);
+    for (const ref of refs) await markInstallationMemberCacheDirty(store, ref, true);
     return [...refs];
   }
 
   if (event === 'installation_repositories') {
     for (const ref of refs) {
-      markInstallationMemberCacheDirty(store, ref, false);
+      await markInstallationMemberCacheDirty(store, ref, false);
       for (const added of Array.isArray(payload.repositories_added) ? payload.repositories_added : []) {
         const id = numericId((added as Json | undefined)?.id);
-        if (id) markRepositoryMemberCacheDirty(store, id, ref);
+        if (id) await markRepositoryMemberCacheDirty(store, id, ref);
       }
     }
   }
@@ -86,8 +119,8 @@ export interface WebhookAcceptResult {
 /**
  * Phase A inbound GitHub webhook acceptance (#1402):
  * Validates size, endpoint, HMAC signature, JSON object and headers, writes large bodies off the event loop,
- * commits deduplication, deliveries archive, fail-closed security revocations, and a durable webhook_inbox row
- * in one short transaction without performing any external network calls.
+ * commits the deduplication receipt, the deliveries archive, fail-closed security revocations and a durable
+ * webhook_inbox row in one short PostgreSQL transaction without performing any external network calls.
  */
 export async function acceptWebhook(
   store: Store,
@@ -97,7 +130,9 @@ export async function acceptWebhook(
   bytes: Buffer,
   complete: boolean,
 ): Promise<WebhookAcceptResult> {
-  const endpoint = store.get('SELECT id,account_id,secret FROM endpoints WHERE id=? AND account_id=?', endpointId, accountId);
+  // The entry with its account's type and owner scope in one read; a delivery to an unknown entry reads nothing more.
+  const [endpoint] = await store.pg.sql`SELECT e.secret, a.type, a.scope_owner_id FROM endpoints e JOIN accounts a ON a.id=e.account_id
+    WHERE e.id=${endpointId} AND e.account_id=${accountId}`;
   const secret = endpoint ? store.secrets.open(endpoint.secret, `endpoint:${endpointId}`).value : '';
   const signature = String(headers['x-hub-signature-256'] || '');
   let status = 200, outcome = 'accepted', payload: Json | null = null;
@@ -117,8 +152,8 @@ export async function acceptWebhook(
   // Control/installation events and unknown repositories remain visible only to the super administrator.
   const candidate = payload?.repository;
   const repoId = candidate && typeof candidate === 'object' ? String((candidate as Json).id || '') : '';
-  const owner = status === 200 && !isInstallationControlEvent(event)
-    ? store.get('SELECT id,account_id FROM repositories WHERE id=? AND account_id=?', repoId, accountId) : undefined;
+  const project = status === 200 && !isInstallationControlEvent(event) ? store.directory.project(repoId) : undefined;
+  const owner = project?.account_id === accountId ? project : undefined;
   const action = typeof payload?.action === 'string' ? payload.action.slice(0, 100) : '';
   const kind = event === 'issues' ? 'issue' : event;
   const route = kind + (action ? `.${action}` : '');
@@ -126,7 +161,7 @@ export async function acceptWebhook(
     /authorization|cookie|token|secret|signature|key/i.test(key) ? '[REDACTED]' : value]));
 
   const id = randomId();
-  const accountRow = status === 200 ? store.get('SELECT type,scope_owner_id FROM accounts WHERE id=?', accountId) : undefined;
+  const accountRow = status === 200 ? endpoint : undefined;
   const accountScopeOwnerId = accountRow?.scope_owner_id ? String(accountRow.scope_owner_id) : null;
   const appControl = status === 200 && isInstallationControlEvent(event) && accountRow?.type === 'github_app';
   // An accepted body goes to its own file before the row that points to it is written (#1403); the write waits for the
@@ -136,99 +171,80 @@ export async function acceptWebhook(
     : null;
 
   try {
-    return store.transaction(() => {
-      const duplicate = status === 200 && (
-        !!store.get('SELECT 1 FROM processed_deliveries WHERE account_id=? AND endpoint_id=? AND delivery_id=?', accountId, endpointId, deliveryId)
-        || (isInstallationControlEvent(event) && !!store.get(`SELECT 1 FROM installation_events e JOIN github_installations g ON g.ref=e.installation_ref
-          JOIN accounts a ON a.app_id=g.app_id WHERE a.id=? AND e.delivery_id=?`, accountId, deliveryId))
-      );
-      const accepted = status === 200;
+    // One transaction records the delivery (design/postgresql W5). Its receipt is the first write: of two receivers of
+    // one delivery the second waits on the receipt's key until the first commits, then finds it and archives a
+    // duplicate. The installation archive, the repositories each account sees and the revocations commit with it.
+    const accepted = status === 200;
+    const receipt = await store.pg.transaction(async sql => {
+      let duplicate = false, archived: 'archived' | 'duplicate' | 'ignored' = 'ignored', recorded = false;
+      if (accepted && payload) {
+        const [fresh] = await sql`INSERT INTO processed_deliveries (account_id, endpoint_id, delivery_id)
+          VALUES (${accountId}, ${endpointId}, ${deliveryId}) ON CONFLICT DO NOTHING RETURNING 1 AS fresh`;
+        duplicate = !fresh;
+      }
+      if (accepted && payload && !duplicate) {
+        // An App's installation event is archived once per App, which also tells a delivery received before through
+        // another account.
+        archived = appControl ? await archiveInstallationEvent(store, accountId, endpointId, deliveryId, event, payload, bytes) : 'ignored';
+        recorded = !appControl && await recordInstallationEvent(store, accountId, event, payload);
+        duplicate = archived === 'duplicate';
+      }
+      if (accepted && payload && !duplicate) {
+        // An organization's own App narrows only its organization's repositories.
+        const candidateOwnerId = candidate && typeof candidate === 'object' && (candidate as Json).owner && typeof (candidate as Json).owner === 'object'
+          ? String(((candidate as Json).owner as Json).id || '') : '';
+        if (candidate && typeof candidate === 'object' && (candidate as Json).private === true && repoId
+          && (!accountScopeOwnerId || (candidateOwnerId && candidateOwnerId === accountScopeOwnerId))) await setRepositoryPrivacy(store, repoId, true);
+        await revokeWebhookAuthority(store, accountId, event, action, payload);
+        const ownerId = String(((payload.installation as Json | undefined)?.account as Json | undefined)?.id || '');
+        const removed = Array.isArray(payload.repositories_removed) ? payload.repositories_removed.map(item => String(item?.id || '')) : [];
+        const revoked = event === 'installation' && ['deleted', 'suspend'].includes(action)
+          ? await sql`SELECT id FROM repositories WHERE account_id=${accountId} AND owner_id=${ownerId} ORDER BY id`
+          : event === 'installation_repositories' && removed.length
+            ? await sql`SELECT id FROM repositories WHERE account_id=${accountId} AND id=ANY(${removed}::text[]) ORDER BY id`
+            : [];
+        for (const row of revoked) {
+          const projectId = String(row.id);
+          await lockProjectConfiguration(sql, projectId);
+          const [binding] = await sql`SELECT id FROM repositories WHERE id=${projectId} AND account_id=${accountId} FOR UPDATE`;
+          if (binding) await writePolicy(store, sql, projectId, { enabled: 0 });
+        }
+      }
       const shouldQueue = accepted && !duplicate && !appControl && !!payload && (!!owner || (!!repoId && event !== 'ping'));
       const response: Json = accepted
         ? { ok: true, record_id: id, duplicate, accepted: true, queued: shouldQueue, tasks_created: 0 }
         : { ok: false, error: outcome, record_id: id };
 
       // A refused request is archived as a bounded digest; only an accepted one keeps its body for replay and audit.
-      if (!accepted) pruneRejectedArchive(store, Date.now());
+      if (!accepted) await pruneRejectedArchive(store, Date.now());
       const archivedPayload = !accepted
         ? rejectionSummary(outcome, bytes, !complete)
         : appControl
           ? Buffer.from(JSON.stringify({ installation_evidence_archived: true, event, action }))
           : bytes;
-
-      store.run(
-        `INSERT INTO deliveries(id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,received_at,
-          http_status,request_headers,payload,body_complete,response,payload_ref,payload_sha256,payload_bytes,payload_summary)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      await sql`INSERT INTO deliveries ${sql({
         id,
-        endpoint ? accountId : null,
-        endpoint ? endpointId : null,
-        owner?.id || null,
-        deliveryId,
+        account_id: endpoint ? accountId : null,
+        endpoint_id: endpoint ? endpointId : null,
+        repository_id: owner?.id ? String(owner.id) : null,
+        delivery_id: deliveryId,
         event,
         route,
-        outcome,
-        Number(duplicate),
-        new Date().toISOString(),
-        status,
-        JSON.stringify(accepted ? safeHeaders : rejectionHeaders(headers)),
-        body ? Buffer.alloc(0) : archivedPayload,
-        Number(complete),
-        JSON.stringify(response),
-        body?.ref ?? null,
-        body?.sha256 ?? null,
-        body?.bytes ?? null,
-        body ? deliverySummary(bytes) : null,
-      );
-      if (accepted && !duplicate) store.run('INSERT INTO processed_deliveries VALUES(?,?,?)', accountId, endpointId, deliveryId);
-
-      // Fail-closed security revocations and privacy narrowing apply before HTTP 200 without external network calls.
-      const candidateOwnerId = candidate && typeof candidate === 'object' && (candidate as Json).owner && typeof (candidate as Json).owner === 'object'
-        ? String(((candidate as Json).owner as Json).id || '')
-        : '';
-      if (
-        accepted && !duplicate && payload && candidate && typeof candidate === 'object'
-        && (candidate as Json).private === true && repoId
-        && (!accountScopeOwnerId || (candidateOwnerId && candidateOwnerId === accountScopeOwnerId))
-      ) {
-        store.run('UPDATE installed_repositories SET private=1 WHERE repository_id=?', repoId);
-      }
-      if (accepted && !duplicate && payload && event === 'github_app_authorization' && action === 'revoked'
-        && shouldRevokeGithubLoginOnAppWebhook(store, accountId)) {
-        const senderId = String((payload.sender as Json)?.id || '');
-        for (const identity of store.all("SELECT * FROM external_identities WHERE provider='github' AND external_actor=? AND status<>'revoked'", senderId)) {
-          store.run("UPDATE external_identities SET status='revoked',credentials=NULL WHERE id=?", identity.id);
-          store.run("UPDATE scoped_grants SET revoked_at=? WHERE principal_id=? AND source='github_derived'", Date.now(), identity.principal_id);
-          store.run('DELETE FROM sessions WHERE identity_id=?', identity.id);
-          invalidate(store, identity.principal_id, 'github.authorization_revoked');
-        }
-      }
-      if (accepted && !duplicate && payload && (event === 'organization' && action === 'member_removed' || event === 'member' && action === 'removed')) {
-        const subject = ((payload.membership as Json)?.user || payload.member || payload.user) as Json | undefined;
-        for (const identity of store.all("SELECT * FROM external_identities WHERE provider='github' AND external_actor=? AND status='active'", String(subject?.id || ''))) {
-          const before = activeScopes(store, identity.principal_id), now = Date.now();
-          store.run("UPDATE scoped_grants SET expires_at=? WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)", now, identity.principal_id, now);
-          invalidateIfLost(store, identity.principal_id, before, 'github.membership_changed');
-        }
-      }
-      const sync = accepted && !!payload && (appControl
-        ? archiveInstallationEvent(store, accountId, endpointId, deliveryId, id, event, payload, bytes)
-        : !duplicate && recordInstallationEvent(store, accountId, event, payload));
-      const memberSync = accepted && !duplicate && payload ? markWebhookMemberCacheDirty(store, accountId, event, payload) : [];
-      if (accepted && appControl) dropUninstalledIntegrations(store);
-      if (accepted && !duplicate && event === 'installation' && ['deleted', 'suspend'].includes(action)) {
-        const installation = payload?.installation as Json | undefined, account = installation?.account as Json | undefined;
-        const ownerId = String(account?.id || '');
-        store.run('UPDATE policies SET enabled=0 WHERE repository_id IN (SELECT id FROM repositories WHERE account_id=? AND owner_id=?)', accountId, ownerId);
-      }
-      if (accepted && !duplicate && event === 'installation_repositories' && Array.isArray(payload?.repositories_removed)) {
-        for (const removed of payload.repositories_removed) if (removed && typeof removed === 'object') {
-          store.run('UPDATE policies SET enabled=0 WHERE repository_id IN (SELECT id FROM repositories WHERE account_id=? AND id=?)', accountId, String(removed.id || ''));
-        }
-      }
-
+        status: outcome,
+        duplicate: Number(duplicate),
+        received_at: new Date(),
+        http_status: status,
+        request_headers: JSON.stringify(accepted ? safeHeaders : rejectionHeaders(headers)),
+        payload: body ? Buffer.alloc(0) : archivedPayload,
+        body_complete: Number(complete),
+        response: JSON.stringify(response),
+        payload_ref: body?.ref ?? null,
+        payload_sha256: body?.sha256 ?? null,
+        payload_bytes: body?.bytes ?? null,
+        payload_summary: body ? deliverySummary(bytes) : null,
+      })}`;
       const inboxRow = shouldQueue
-        ? enqueueWebhookInbox(store, {
+        ? await enqueueWebhookInbox(store, {
           deliveryRecordId: id,
           accountId,
           endpointId,
@@ -238,9 +254,14 @@ export async function acceptWebhook(
           action,
         })
         : null;
-
-      return { status, response, sync, memberSync, queued: shouldQueue, inboxRow };
+      // A repository that left every installation is no longer checked, so its cached status would stay stale for good.
+      if (accepted && (appControl || recorded)) await dropUninstalledIntegrations(store.pg.sql);
+      const sync = accepted && !!payload && (appControl ? archived === 'archived' : recorded);
+      return { status, response, sync, duplicate, queued: shouldQueue, inboxRow };
     });
+    // The member caches the event concerns are checked again, once, by the receiver whose receipt was new.
+    const memberSync = accepted && payload && !receipt.duplicate ? await markWebhookMemberCacheDirty(store, accountId, event, payload) : [];
+    return { status: receipt.status, response: receipt.response, sync: receipt.sync, memberSync, queued: receipt.queued, inboxRow: receipt.inboxRow };
   } catch (error) {
     if (body) try { removeDeliveryBody(store, body.ref); } catch {}
     throw error;

@@ -1,5 +1,7 @@
 import { acceptanceFixture } from '../../../fixtures/acceptance-fixture.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import{createServer}from'node:http';import{once}from'node:events';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import{harness,setup,account,repository}from'../../../fixtures/helpers.mjs';import{TaskEngine}from'../../../../dist/agent/engine.js';import{Publisher,assertOwnedPR}from'../../../../dist/github/publisher.js';import{shortTitle,reviewText}from'../../../../dist/github/text.js';import{blobSha,Redactor}from'../../../../dist/agent/common.js';import{GitHub}from'../../../../dist/github/client.js';import{setGrant}from'../../../../dist/tasks/grants.js';import{TaskRecords}from'../../../../dist/tasks/service.js';import{requestPolicyHash}from'../../../../dist/tasks/pull-request.js';
 
 test('titles truncate at word boundaries; findings are routed once without selection reasons',()=>{
@@ -30,51 +32,51 @@ test('pushed bot PR waits for its delayed head, completes automatically, pushes 
  });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));
  const model=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://model.invalid/v1',api_key:'fixture-only-key',model_name:'fake'})).value.model;
  await admin('/api/repositories/101/policy','PATCH',{model_id:model.id,review_enabled:true,development_enabled:true});
- h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase,head_sha) VALUES('original','101','task.request','pr_opened','original',?,1,'done',?)",JSON.stringify({generic:true,target:{type:'issue',number:1},review:{implementation_goal:'Implement the requested fix'}}),old);
- h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase,head_sha,claim_token,result,workspace_id,generation) VALUES('revision','101','task.request','running','revision',?,7,'publish',?,'claim','{}','ws-rev',1)",JSON.stringify({generic:true,delivery:'pull_request',target:{type:'pr',number:7},object:pr,bot_pr:pr}),old);
- setGrant(h.store,h.store.get("SELECT * FROM tasks WHERE id='revision'"),['pull_request'],'fixture',null);
- h.store.run("INSERT INTO task_claims VALUES('revision','101','claim',?)",new Date().toISOString());
- h.store.run("INSERT INTO bot_branches VALUES('101','bot/issue-1-original','original')");
- h.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'original',0)",old);
+ await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase,head_sha) VALUES('original','101','task.request','pr_opened','original',?,1,'done',?)",JSON.stringify({generic:true,target:{type:'issue',number:1},review:{implementation_goal:'Implement the requested fix'}}),old);
+ await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,phase,head_sha,claim_token,result,workspace_id,generation) VALUES('revision','101','task.request','running','revision',?,7,'publish',?,'claim','{}','ws-rev',1)",JSON.stringify({generic:true,delivery:'pull_request',target:{type:'pr',number:7},object:pr,bot_pr:pr}),old);
+ await setGrant(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='revision'"),['pull_request'],'fixture',null);
+ await seed(h.store, "INSERT INTO task_claims VALUES('revision','101','claim',?)",new Date().toISOString());
+ await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/issue-1-original','original')");
+ await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'original',0)", old);
  const candidate={files:[{path:'fix.js',sha:blobSha(data),base64:data.toString('base64'),mode:'100644'}],tree_sha:tree,branch:pr.head.ref,owner_task_id:'original',expected_sha:old,base_sha:old,base_branch:'main',pr_number:7,date:'2026-10-23T00:00:00Z',summary:'Updated the implementation and ran ten tests.',change_title:'Fix requested behavior',validation:{command:'node --test',exit_code:0}};
- h.store.run("INSERT INTO development_candidates VALUES('revision',?)",JSON.stringify(candidate));
- const records=new TaskRecords(h.store),revTask=h.store.get("SELECT * FROM tasks WHERE id='revision'");
- const submitted=records.submit('revision',[{kind:'code',reference:'task:revision:candidate',version:tree,content:{branch:pr.head.ref,base_sha:old,tree_sha:tree}}],[],{summary:candidate.summary},'claim');
- records.stage('revision',submitted.id,submitted.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},'claim',{policy_hash:requestPolicyHash(h.store,revTask)});
+ await seed(h.store, "INSERT INTO development_candidates VALUES('revision',?)",JSON.stringify(candidate));
+ const records=new TaskRecords(h.store),revTask=copyGet(h.store, "SELECT * FROM tasks WHERE id='revision'");
+ const submitted=await records.submit('revision',[{kind:'code',reference:'task:revision:candidate',version:tree,content:{branch:pr.head.ref,base_sha:old,tree_sha:tree}}],[],{summary:candidate.summary},'claim');
+ await records.stage('revision',submitted.id,submitted.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},'claim',{policy_hash:await requestPolicyHash(h.store,revTask)});
  const manager={call:async()=>({state:'ready',generation:1})},engine=new TaskEngine(h.store,manager,'http://127.0.0.1:'+server.address().port, undefined, acceptanceFixture);
  await engine.run('revision','claim');
- assert.equal(h.store.get("SELECT status FROM tasks WHERE id='revision'").status,'pr_opened');assert.equal(writes,1);assert.ok(readsAfterPush>=4);
- assert.equal(h.store.get("SELECT revisions FROM bot_pull_requests WHERE number=7").revisions,1);
+ assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='revision'").status,'pr_opened');assert.equal(writes,1);assert.ok(readsAfterPush>=4);
+ assert.equal(copyGet(h.store, "SELECT revisions FROM bot_pull_requests WHERE number=7").revisions,1);
  assert.match(pr.body,/ten tests/);assert.doesNotMatch(pr.body,/tests 9/);assert.equal(pr.title,'Fix requested behavior');
  assert.equal(createdAuthor.email,'999+fixture-bot@users.noreply.github.com');assert.equal(commitMessage,'Fix requested behavior');assert.notEqual(createdAuthor.email,'bot@users.noreply.github.com');
  // Re-entering the publication phase retains the candidate and outbox; no second ref push or revision increment.
- records.stage('revision',submitted.id,submitted.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},'claim',{policy_hash:requestPolicyHash(h.store,revTask)});
- h.store.run("UPDATE tasks SET status='running',phase='publish',claim_token='claim' WHERE id='revision'");
- h.store.run("INSERT OR REPLACE INTO task_claims VALUES('revision','101','claim',?)",new Date().toISOString());
- await engine.run('revision','claim');assert.equal(writes,1);assert.equal(h.store.get("SELECT revisions FROM bot_pull_requests WHERE number=7").revisions,1);
+ await records.stage('revision',submitted.id,submitted.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},'claim',{policy_hash:await requestPolicyHash(h.store,revTask)});
+ await seed(h.store, "UPDATE tasks SET status='running',phase='publish',claim_token='claim' WHERE id='revision'");
+ await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES('revision','101','claim',?)",new Date().toISOString());
+ await engine.run('revision','claim');assert.equal(writes,1);assert.equal(copyGet(h.store, "SELECT revisions FROM bot_pull_requests WHERE number=7").revisions,1);
 });
 
 test('head timeout is an auto-resumable wait, leaves revision count unchanged, and ownership changes explain the field',async t=>{
  const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
  const old='a'.repeat(40),next='b'.repeat(40),pr={id:55,number:7,user:{id:999},head:{sha:old,ref:'bot/issue-1-original',repo:{id:101}}};
- h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','development.issue','succeeded','owner',1),('t','101','development.pr','publishing','revision',7)");
- h.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'owner',0)",old);
+ await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','development.issue','succeeded','owner',1),('t','101','development.pr','publishing','revision',7)");
+ await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',7,'55','999','101','bot/issue-1-original',?,'owner',0)", old);
  const github={actorId:'999',object:async()=>pr,path:x=>x,request:async(_m,_p,body)=>({...pr,...body})};let validations=0;
- const publisher=new Publisher(h.store,github,h.store.get("SELECT * FROM tasks WHERE id='t'"),async()=>{validations++;},[0,0]);
+ const publisher=new Publisher(h.store,github,copyGet(h.store, "SELECT * FROM tasks WHERE id='t'"),async()=>{validations++;},[0,0]);
  await assert.rejects(publisher.pullRequest({pr_number:7,summary:'Fix',change_title:'Fix requested behavior',validation:{command:'true',exit_code:0}},next),e=>e.code==='pr_head_pending'&&e.state==='waiting_pr_head');
- assert.equal(h.store.get('SELECT revisions FROM bot_pull_requests WHERE number=7').revisions,0);assert.equal(validations,2);
- const owned=h.store.get('SELECT * FROM bot_pull_requests');
+ assert.equal(copyGet(h.store, 'SELECT revisions FROM bot_pull_requests WHERE number=7').revisions,0);assert.equal(validations,2);
+ const owned=copyGet(h.store, 'SELECT * FROM bot_pull_requests');
  for(const [field,value,code]of [['user',{id:33},'author'],['head',{...pr.head,repo:{id:202}},'head_repository'],['head',{...pr.head,ref:'other'},'branch']])assert.throws(()=>assertOwnedPR(owned,{...pr,[field]:value},'999','101'),e=>e.code===`bot_pr_${code}_changed`);
 });
 
 test('revision scopes retain the original goal and exclude human decisions and unspecified changes',async t=>{
  const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true});
  const sha='a'.repeat(40),pr={id:77,number:7,user:{id:999},head:{sha,ref:'bot/issue-1-owner',repo:{id:101}}};
- h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('owner','101','development.issue','pr_opened','owner',?,1),('r','101','review.pr','succeeded','r','{}',7)",JSON.stringify({review:{implementation_goal:'Add clamp and requested tests'}}));
- h.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'77','999','101','bot/issue-1-owner',?,'owner',0)",sha);
- const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),task={...h.store.get("SELECT * FROM tasks WHERE id='r'"),head_sha:sha},result={requires_code_change:true,clarification_required:false,implementation_goal:'Add unrequested TypeErrors',findings:[{body:'Optional TypeError',actionable:true,within_goal:false,requires_human_decision:true}]};
- engine.queueDevelopment({actorId:'999'},task,{object:pr},result);assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='task.request'").n,0);
- result.findings.push({body:'Fix a failing requested boundary case',actionable:true,within_goal:true,requires_human_decision:false});engine.queueDevelopment({actorId:'999'},task,{object:pr},result);const input=JSON.parse(h.store.get("SELECT input FROM tasks WHERE kind='task.request'").input);assert.equal(input.review.implementation_goal,'Add clamp and requested tests');assert.equal(input.review.findings.length,1);assert.match(input.review.findings[0].body,/failing/);
+ await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('owner','101','development.issue','pr_opened','owner',?,1),('r','101','review.pr','succeeded','r','{}',7)",JSON.stringify({review:{implementation_goal:'Add clamp and requested tests'}}));
+ await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',7,'77','999','101','bot/issue-1-owner',?,'owner',0)", sha);
+ const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),task={...copyGet(h.store, "SELECT * FROM tasks WHERE id='r'"),head_sha:sha},result={requires_code_change:true,clarification_required:false,implementation_goal:'Add unrequested TypeErrors',findings:[{body:'Optional TypeError',actionable:true,within_goal:false,requires_human_decision:true}]};
+ await engine.queueDevelopment({actorId:'999'},task,{object:pr},result);assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE kind='task.request'").n,0);
+ result.findings.push({body:'Fix a failing requested boundary case',actionable:true,within_goal:true,requires_human_decision:false});await engine.queueDevelopment({actorId:'999'},task,{object:pr},result);const input=JSON.parse(copyGet(h.store, "SELECT input FROM tasks WHERE kind='task.request'").input);assert.equal(input.review.implementation_goal,'Add clamp and requested tests');assert.equal(input.review.findings.length,1);assert.match(input.review.findings[0].body,/failing/);
 });
 
 test('the review label is one project setting, and delivery outcomes link tasks without exposing JSON',async t=>{

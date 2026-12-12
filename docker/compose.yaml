@@ -3,26 +3,110 @@
 # BOT_IMAGE_TAG (default latest: the main commit of the most recent Nightly that published images, not necessarily the
 # head of main) pins every image to a release such as v1.2.0 or to sha-<commit>.
 # Upgrade with `docker compose pull` and `docker compose up -d`. Never add --volumes (-v) to `down`: that deletes
-# the master key, the internal credentials and the databases. docker/compose.build.yaml builds the same services from source.
+# the master key, the internal credentials and the databases, PostgreSQL's included. docker/compose.build.yaml builds
+# the same services from source.
 services:
   key-init:
     image: ghcr.io/digmate-org/bot-control-plane:${BOT_IMAGE_TAG:-latest}
     command: ["node", "dist/keygen.js", "/keys/master.key", "/internal/manager.token"]
     environment:
-      BOT_TOOL_RESULTS_DIR: /tool-results
-      BOT_DATABASE_PATH: /data/control.sqlite
       # The API token bot and crawl4ai share, drawn once at the first start and kept in web-read-keys.
       BOT_CRAWL4AI_TOKEN_FILE: /web-read/api_token
+      POSTGRES_PASSWORD_FILE: /database-keys/postgres/password
+      BOT_DATABASE_PASSWORD_FILE: /database-keys/bot/password
+      MANAGER_DATABASE_PASSWORD_FILE: /database-keys/manager/password
     network_mode: none
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     volumes:
       - bot-keys:/keys
-      - bot-data:/data
-      - tool-results:/tool-results
       - internal-keys:/internal
       - web-read-keys:/web-read
+      - database-keys-postgres:/database-keys/postgres
+      - database-keys-bot:/database-keys/bot
+      - database-keys-manager:/database-keys/manager
+    healthcheck:
+      disable: true
+    restart: "no"
+  # PostgreSQL for the control plane (database bot) and the manager (database bot_manager). Only bot, manager and
+  # db-init reach it, on the internal network database; nothing publishes its port. The data stays in the volume
+  # postgres-data across upgrades of the image's minor version; a new major version needs a dump and restore.
+  postgres:
+    image: postgres:18.7-alpine
+    depends_on:
+      key-init:
+        condition: service_completed_successfully
+    # The image's postgres user; a new named volume takes the ownership of the image's /var/lib/postgresql.
+    user: "70:70"
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/database-keys/password
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${BOT_POSTGRES_SHARED_BUFFERS:-1GB}
+      - -c
+      - effective_cache_size=${BOT_POSTGRES_EFFECTIVE_CACHE_SIZE:-4GB}
+      - -c
+      - work_mem=${BOT_POSTGRES_WORK_MEM:-16MB}
+      - -c
+      - maintenance_work_mem=${BOT_POSTGRES_MAINTENANCE_WORK_MEM:-512MB}
+      - -c
+      - max_connections=${BOT_POSTGRES_MAX_CONNECTIONS:-100}
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=on
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_min_duration_statement=${BOT_POSTGRES_LOG_MIN_DURATION:-500ms}
+      - -c
+      - log_lock_waits=on
+    shm_size: 1g
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - database-keys-postgres:/run/database-keys:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5m
+      retries: 5
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:mode=1777
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # The image stops with SIGINT (fast shutdown); give a checkpoint time to finish.
+    stop_grace_period: 120s
+    restart: unless-stopped
+  # Creates or updates the login roles and databases of bot and manager with the passwords from key-init, at every start.
+  db-init:
+    image: ghcr.io/digmate-org/bot-control-plane:${BOT_IMAGE_TAG:-latest}
+    command: ["node", "dist/db-init.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      BOT_TOOL_RESULTS_DIR: /tool-results
+      POSTGRES_PASSWORD_FILE: /database-keys/postgres/password
+      BOT_DATABASE_PASSWORD_FILE: /database-keys/bot/password
+      MANAGER_DATABASE_PASSWORD_FILE: /database-keys/manager/password
+    volumes:
+      - tool-results:/tool-results
+      - database-keys-postgres:/database-keys/postgres:ro
+      - database-keys-bot:/database-keys/bot:ro
+      - database-keys-manager:/database-keys/manager:ro
+    networks: [database]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     healthcheck:
       disable: true
     restart: "no"
@@ -31,12 +115,15 @@ services:
     depends_on:
       key-init:
         condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
       manager:
         condition: service_healthy
     environment:
       TMPDIR: /tmp
-      SQLITE_TMPDIR: /tmp
       BOT_DATABASE_PATH: /data/control.sqlite
+      BOT_DATABASE_URL: postgres://bot@postgres:5432/bot
+      BOT_DATABASE_PASSWORD_FILE: /run/database-keys/password
       BOT_TOOL_RESULTS_DIR: /tool-results
       BOT_PROJECT_TOOLS_DIR: /project-tools
       BOT_SKILL_STORE_DIR: /skill-store
@@ -47,7 +134,6 @@ services:
       BOT_MANAGER_URL: http://manager:8793
       BOT_MODEL_GATEWAY_SOCKET: /run/model-gateway/gateway.sock
       BOT_HOST_STORAGE_DIR: /run/host-storage
-      BOT_SQLITE_SYNCHRONOUS: "${BOT_SQLITE_SYNCHRONOUS:-NORMAL}"
       BOT_STORAGE_SCAN_TIME: "${BOT_STORAGE_SCAN_TIME:-04:00}"
       BOT_STORAGE_SCAN_TIMEZONE: "${BOT_STORAGE_SCAN_TIMEZONE:-Asia/Shanghai}"
       BOT_COMMAND_TIMEOUT_MAX_SECONDS: "${BOT_COMMAND_TIMEOUT_MAX_SECONDS:-600}"
@@ -133,9 +219,10 @@ services:
       - model-gateway:/run/model-gateway
       # The page reader's API token, written by key-init.
       - web-read-keys:/web-read:ro
+      - database-keys-bot:/run/database-keys:ro
     # search and webread: each shared with one helper only (searxng, crawl4ai), so neither reaches the manager or the
-    # public entry.
-    networks: [control, search, webread]
+    # public entry. database: only bot, manager and db-init reach PostgreSQL.
+    networks: [control, search, webread, database]
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -283,11 +370,14 @@ services:
     depends_on:
       key-init:
         condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
       project-image:
         condition: service_completed_successfully
     environment:
       TMPDIR: /tmp
-      SQLITE_TMPDIR: /tmp
+      MANAGER_DATABASE_URL: postgres://bot_manager@postgres:5432/bot_manager
+      MANAGER_DATABASE_PASSWORD_FILE: /run/database-keys/password
       BOT_MANAGER_TOKEN_FILE: /internal/manager.token
       # The manager only inspects this image and never pulls; it must equal the project-image reference below, tag included.
       BOT_PROJECT_IMAGE: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
@@ -297,7 +387,6 @@ services:
       BOT_MODEL_GATEWAY_DIR: /run/model-gateway
       BOT_RUNNER_SOCKETS_DIR: /run/bot-runner
       BOT_PROJECT_EGRESS: "${BOT_PROJECT_EGRESS:-true}"
-      BOT_SQLITE_SYNCHRONOUS: "${BOT_SQLITE_SYNCHRONOUS:-NORMAL}"
       BOT_STORAGE_SCAN_TIME: "${BOT_STORAGE_SCAN_TIME:-04:00}"
       BOT_STORAGE_SCAN_TIMEZONE: "${BOT_STORAGE_SCAN_TIMEZONE:-Asia/Shanghai}"
     volumes:
@@ -317,7 +406,8 @@ services:
       - model-gateway:/run/model-gateway:ro
       # Per-container private UDS sockets (/run/bot-runner/<key>/runner.sock) for resident runner/daemon.mjs transport.
       - runner-sockets:/run/bot-runner
-    networks: [control]
+      - database-keys-manager:/run/database-keys:ro
+    networks: [control, database]
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -362,9 +452,17 @@ volumes:
   manager-data:
   tunnel-keys:
   web-read-keys:
+  postgres-data:
+  database-keys-postgres:
+  database-keys-bot:
+  database-keys-manager:
 networks:
   control:
     driver: bridge
+  # PostgreSQL and its clients only; internal, so the database has no route out.
+  database:
+    driver: bridge
+    internal: true
   edge:
     driver: bridge
   # bot ↔ searxng, with outbound access for searxng's engine queries.

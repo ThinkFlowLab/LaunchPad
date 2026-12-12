@@ -6,6 +6,7 @@ import { consoleSave } from '../helpers/console-save.mjs';
 import { clickAccountMenuEntry } from '../helpers/console-navigation.mjs';
 import { rmSync } from 'node:fs';
 import {harness,setup,account,repository,testPassword} from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 test('项目按所有者分组，筛选和每页 50 条分页保持项目完整，隐藏与恢复仍可用', async ({page, browser}) => {
   const h = await harness(), {admin, password} = await setup(h), a = await account(admin), errors = [];
@@ -34,12 +35,12 @@ test('项目按所有者分组，筛选和每页 50 条分页保持项目完整�
       ['202', '10', 'b-owner/second', 'b-owner'], ['303', '20', 'z-renamed/third', longOwner]
     ]) {
       await repository(admin, a.id, id);
-      h.store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
-      h.store.run('UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, ownerLogin, new Date().toISOString(), id);
-      h.store.run("INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0", id);
+      await seed(h.store, 'UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
+      await seed(h.store, 'UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, ownerLogin, new Date().toISOString(), id);
+      await seed(h.store, "INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0", id);
     }
     for (const [id, name, owner] of [['401', 'a-old/hidden-first', '20'], ['402', 'b-owner/hidden-second', '10'], ['403', 'z-renamed/hidden-third', '20']]) {
-      h.store.run('INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,1,?)', a.id, id, name, owner, owner === '20' ? longOwner : 'b-owner', new Date().toISOString());
+      await seed(h.store, 'INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,1,?)', a.id, id, name, owner, owner === '20' ? longOwner : 'b-owner', new Date().toISOString());
     }
     await login(page, 'administrator', password);
     await expect(groups(page).locator('h2')).toHaveText([longOwner, 'b-owner']);
@@ -78,9 +79,9 @@ test('项目按所有者分组，筛选和每页 50 条分页保持项目完整�
     // More than one page: the owner groups contain exactly the rows returned for that page.
     for (let i = 0; i < 51; i++) {
       const id = String(1000 + i), owner = i % 2 ? '20' : '10', name = `extra/project-${id}`;
-      h.store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, name, owner, a.id);
-      h.store.run('INSERT INTO policies(repository_id) VALUES(?)', id);
-      h.store.run('INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,synced_at) VALUES(?,?,?,?,?,1,?)', a.id, id, name, owner, owner === '20' ? longOwner : 'b-owner', new Date().toISOString());
+      await seed(h.store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', id, name, owner, a.id);
+      await seed(h.store, 'INSERT INTO policies(repository_id) VALUES(?)', id);
+      await seed(h.store, 'INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,synced_at) VALUES(?,?,?,?,?,1,?)', a.id, id, name, owner, owner === '20' ? longOwner : 'b-owner', new Date().toISOString());
     }
     const all = (await admin('/api/installations')).value.repositories.map(item => item.id);
     await page.getByRole('button', {name: '刷新', exact: true}).click(); await expect(page.locator('#rows .row')).toHaveCount(50);
@@ -142,7 +143,7 @@ test('project list shows progress while settings own mutations and project admin
   const h=await harness(undefined,undefined,store=>({engine:new TaskEngine(store,{call:async()=>null})})),{admin,password}=await setup(h),a=await account(admin);
   try{
     for(const id of ['101','202'])await repository(admin,a.id,id);
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('active','101','review.issue','running','Review in progress')");
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('active','101','review.issue','running','Review in progress')");
     await page.goto(h.admin+'/#/projects');
     await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);
     await page.getByRole('button',{name:'登录',exact:true}).click();
@@ -176,7 +177,7 @@ test('project list shows progress while settings own mutations and project admin
 test('hidden repositories can be restored from System Settings -> 组织与用户 and hidden again from the Projects list',async({page})=>{
   const h=await harness(),{admin,password}=await setup(h),a=await account(admin);
   try{
-    h.store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)",a.id,new Date().toISOString());
+    await seed(h.store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)",a.id,new Date().toISOString());
     await page.goto(h.admin+'/#/settings/projects/hidden.0');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
     await expect(page).toHaveURL(/#\/settings\/organizations\?hidden=1$/);
     const fold = page.getByTestId('settings-hidden-repos');
@@ -217,9 +218,9 @@ test('项目列表：组织可折叠、状态按类别成列对齐、主列表�
       ['303', '20', 'alpha/three', 'org-alpha'], ['404', '20', 'alpha/unstarted', 'org-alpha'],
     ]) {
       await repository(admin, a.id, id);
-      h.store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
-      h.store.run('UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, ownerLogin, new Date().toISOString(), id);
-      h.store.run("INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0", id);
+      await seed(h.store, 'UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
+      await seed(h.store, 'UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, ownerLogin, new Date().toISOString(), id);
+      await seed(h.store, "INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0", id);
     }
     await login(page, 'administrator', password);
     await page.setViewportSize({width: 1440, height: 900});
@@ -258,10 +259,7 @@ test('项目列表：组织可折叠、状态按类别成列对齐、主列表�
     await expect(gateChip).toHaveText(/发布检查未完成|门禁/);
 
     // A board change on the backend reaches the table without a manual reload: the same poll refreshes the board cell.
-    h.store.run(
-      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
-    );
+    await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
     const boardCell = row('101').locator('.project-cell[data-label="board"]');
     await expect(boardCell).toHaveText('看板已关闭');
     await admin('/api/installations/101/board', 'PATCH', { enabled: true });
@@ -333,7 +331,7 @@ test('系统设置「组织与用户」移除重复项目大表，提供项目�
   page.on('pageerror', error => errors.push(error.message));
   try {
     await repository(admin, a.id, '101');
-    for (const id of ['601', '602']) h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,hidden,synced_at)
+    for (const id of ['601', '602']) await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,hidden,synced_at)
       VALUES(?,?,?,?,?,0,1,1,?)`, a.id, id, `fixture/hidden-${id}`, '10', 'fixture', new Date().toISOString());
     await page.goto(h.admin + '/#/settings/projects');
     await page.getByLabel('用户名', {exact: true}).fill('administrator'); await page.getByLabel('密码', {exact: true}).fill(password);

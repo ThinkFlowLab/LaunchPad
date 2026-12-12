@@ -1,3 +1,4 @@
+import { oldSql } from '../../../../dist/db/old-sql.js';
 // HTTP-surface and engine tests for the paired skill-variant evaluation
 // (src/roles/skill-candidate-evals.ts), driven in-process through skillCandidateEvalsApi exactly
 // as src/server.ts dispatches it, against a real loopback model upstream.
@@ -52,8 +53,8 @@ test('default deployment: every pairing endpoint fails closed and nothing anywhe
   const fx = await pairingFixture(t, { switches: 'none' });
   // With both switches off the candidates API is closed too, so the candidate row is seeded
   // directly — the pairing gate must still fire first, before any candidate lookup.
-  const candidate = createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
-  const latestBefore = getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version;
+  const candidate = await createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
+  const latestBefore = (await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version;
 
   for (const [method, path, input] of pairingRoutes(fx.skillId, candidate.id)) {
     const error = await httpError(fx, method, path, input);
@@ -63,11 +64,11 @@ test('default deployment: every pairing endpoint fails closed and nothing anywhe
   // Zero behavior change: no pairing rows, no state move, no audit row, no upstream call, and the
   // task bank's own surfaces are untouched.
   for (const table of ['skill_candidate_evals', 'skill_candidate_eval_results', 'skill_candidate_eval_usage', 'eval_runs', 'model_requests']) {
-    assert.equal(fx.store.get(`SELECT count(*) n FROM ${table}`).n, 0, `${table} must stay empty`);
+    assert.equal((await oldSql(fx.store.pg).get(`SELECT count(*) n FROM ${table}`)).n, 0, `${table} must stay empty`);
   }
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, latestBefore);
-  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'draft');
-  assert.equal(fx.store.get("SELECT count(*) n FROM audit WHERE action LIKE 'skill_candidate_eval%'").n, 0);
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, latestBefore);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'draft');
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM audit WHERE action LIKE 'skill_candidate_eval%'")).n, 0);
   assert.equal(fx.upstream.requests.length, 0);
 
   // The switch can only be flipped by the audited super-admin settings PATCH, and the global
@@ -77,9 +78,10 @@ test('default deployment: every pairing endpoint fails closed and nothing anywhe
     /super_admin_required/,
   );
   await settingsApi(fx.store, fx.superUser, 'PATCH', '/api/settings', { eval_skill_variants_pairing: true });
-  assert.equal(fx.store.get("SELECT value FROM settings WHERE key='eval.skill_variants_pairing'")?.value, '1');
+  assert.equal((await oldSql(fx.store.pg).get("SELECT value FROM settings WHERE key='eval.skill_variants_pairing'"))?.value, 1);
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_variants_pairing'")
+    (await oldSql(fx.store.pg).all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_variants_pairing'"))
       .map(row => [row.action, row.resource_id]),
     [['settings.updated', 'eval.skill_variants_pairing']],
   );
@@ -90,7 +92,7 @@ test('default deployment: every pairing endpoint fails closed and nothing anywhe
 
 test('switches are independent: pairing on but candidates off still fails closed, and vice versa', async t => {
   const pairingOnly = await pairingFixture(t, { switches: 'pairing-only' });
-  const candidate = createSkillCandidate(pairingOnly.store, '101', pairingOnly.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
+  const candidate = await createSkillCandidate(pairingOnly.store, '101', pairingOnly.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
   for (const [method, path, input] of pairingRoutes(pairingOnly.skillId, candidate.id)) {
     const error = await httpError(pairingOnly, method, path, input);
     assert.equal(error.code, 'skill_candidates_disabled', `${method} ${path} must report skill_candidates_disabled, got ${error.code}`);
@@ -110,7 +112,7 @@ test('non-super-admins are rejected before the feature even admits to existing: 
     assert.equal(error.status, 403, `${method} ${path} must reject a project admin with 403, got ${error.status}`);
     assert.equal(error.code, 'super_admin_required');
   }
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_evals').n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_evals')).n, 0);
 });
 
 test('a pairing executes both arms per task, records them separately and writes the outcome back', async t => {
@@ -168,13 +170,13 @@ test('a pairing executes both arms per task, records them separately and writes 
 
   // Isolation: the pairing owns its artifacts; the bank's history and the production ledger are
   // never written.
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_runs').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_run_results').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_run_usage').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM model_requests').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_evals').n, 1);
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_eval_results').n, 6, 'three tasks x two arms');
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_eval_usage').n, 4, 'one metered call per arm per contracted task');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_runs')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_run_results')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_run_usage')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM model_requests')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_evals')).n, 1);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_eval_results')).n, 6, 'three tasks x two arms');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_eval_usage')).n, 4, 'one metered call per arm per contracted task');
 
   // The candidate entity carries the whole story: status, transitions and the outcome summary.
   const detail = await fx.callCandidateApi('GET', `${pairingPath(fx.skillId, candidate.id)}`);
@@ -189,8 +191,9 @@ test('a pairing executes both arms per task, records them separately and writes 
   assert.equal(outcome.baseline_version, 1);
   assert.equal(outcome.baseline.passed, 1);
   assert.equal(outcome.candidate.passed, 2);
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY rowid").map(row => row.action),
+    (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq")).map(row => row.action),
     ['skill_candidate.created', 'skill_candidate.evaluation_started', 'skill_candidate_eval.started'],
   );
 
@@ -249,17 +252,17 @@ test('a pairing executes both arms per task, records them separately and writes 
     fx.callCandidateApi('POST', `${pairingPath(fx.skillId, candidate.id)}/withdraw`, { reason: 'superseded' }),
     error => error.code === 'skill_candidate_not_draft',
   );
-  assert.throws(
+  await assert.rejects(
     () => updateConsoleSkill(fx.store, '101', fx.skillId, { expected_version: 1, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Bumped v2.') }] }, 'admin'),
     error => error.code === 'skill_baseline_frozen',
   );
-  assert.throws(
+  await assert.rejects(
     () => deleteProjectSkill(fx.store, '101', fx.skillId, 1, 'admin'),
     error => error.code === 'skill_baseline_frozen',
   );
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, 1, 'latest_version did not move');
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, 1, 'latest_version did not move');
   // promoted stays a reserved bit: nothing wrote it.
-  assert.equal(fx.store.get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'").n, 0);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'")).n, 0);
 });
 
 test('the stored proposal is re-validated at eval start: out-of-scope tampering and content drift fail closed', async t => {
@@ -269,34 +272,36 @@ test('the stored proposal is re-validated at eval start: out-of-scope tampering 
 
   // 1. A stored proposal whose files left the skill's own directory is refused by the same scope
   //    gate that governed creation — the stored rows are never trusted as declarations.
-  fx.store.run('UPDATE skill_candidates SET files=? WHERE id=?', JSON.stringify([
+  await oldSql(fx.store.pg).run('UPDATE skill_candidates SET files=? WHERE id=?', JSON.stringify([
     { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2.'), sha256: 'a'.repeat(64), bytes: 64, encoding: 'utf8' },
     { path: 'src/server.ts', content: 'platform source', sha256: 'b'.repeat(64), bytes: 14, encoding: 'utf8' },
   ]), candidate.id);
   const scopeError = await httpError(fx, 'POST', `${pairingPath(fx.skillId, candidate.id)}/evaluate`, { set_id: set.id, model_id: 'model-1' });
   assert.equal(scopeError.status, 400);
   assert.equal(scopeError.code, 'skill_candidate_invalid_scope');
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate_eval%'").map(row => row.action),
+    (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate_eval%'")).map(row => row.action),
     ['skill_candidate_eval.scope_rejected'],
   );
 
   // 2. In-scope but mutated content no longer hashes to the stored identity: refused.
-  fx.store.run('UPDATE skill_candidates SET files=? WHERE id=?', JSON.stringify([
+  await oldSql(fx.store.pg).run('UPDATE skill_candidates SET files=? WHERE id=?', JSON.stringify([
     { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2. TAMPERED'), sha256: 'c'.repeat(64), bytes: 73, encoding: 'utf8' },
     { path: `.agents/skills/${SLUG}/references/runbook.md`, content: '# Runbook\n', sha256: 'd'.repeat(64), bytes: 10, encoding: 'utf8' },
   ]), candidate.id);
   const driftError = await httpError(fx, 'POST', `${pairingPath(fx.skillId, candidate.id)}/evaluate`, { set_id: set.id, model_id: 'model-1' });
   assert.equal(driftError.status, 409);
   assert.equal(driftError.code, 'skill_candidate_content_drift');
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate_eval%' ORDER BY rowid").map(row => row.action),
+    (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate_eval%' ORDER BY seq")).map(row => row.action),
     ['skill_candidate_eval.scope_rejected', 'skill_candidate_eval.content_drift'],
   );
 
   // Both refusals leave zero pairing rows and the candidate in draft.
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_evals').n, 0);
-  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'draft');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_evals')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'draft');
   assert.equal(fx.upstream.requests.length, 0);
 });
 
@@ -328,11 +333,11 @@ test('a stale proposal, an empty bank, a foreign set and a broken model referenc
 
   // A skill that moved after the draft was created would compare the variant against a version it
   // was not derived from: refused instead of silently re-anchored.
-  updateConsoleSkill(fx.store, '101', fx.skillId, { expected_version: 1, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v2.') }] }, 'admin');
+  await updateConsoleSkill(fx.store, '101', fx.skillId, { expected_version: 1, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v2.') }] }, 'admin');
   const staleError = await httpError(fx, 'POST', evaluate, { set_id: set.id, model_id: 'model-1' });
   assert.equal(staleError.code, 'skill_candidate_base_stale');
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_evals').n, 0);
-  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'draft');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_evals')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'draft');
 });
 
 test('cancelling a pairing keeps what happened, measures nothing and freezes the terminal state', async t => {
@@ -342,7 +347,7 @@ test('cancelling a pairing keeps what happened, measures nothing and freezes the
   const started = holdFirstCompletion(fx, tasks.t1, 500);
   const pending = fx.callApi('POST', `${pairingPath(fx.skillId, candidate.id)}/evaluate`, { set_id: set.id, model_id: 'model-1' });
   await started;
-  const evalId = fx.store.get('SELECT id FROM skill_candidate_evals')?.id;
+  const evalId = (await oldSql(fx.store.pg).get('SELECT id FROM skill_candidate_evals'))?.id;
   assert.ok(evalId, 'the pairing row must exist while the start call is executing');
   await fx.callApi('POST', `${pairingPath(fx.skillId, candidate.id)}/evaluations/${evalId}/cancel`);
   const finished = await pending;
@@ -351,15 +356,15 @@ test('cancelling a pairing keeps what happened, measures nothing and freezes the
   assert.equal(finished.coverage, null, 'a cancelled pairing measures nothing');
   assert.equal(finished.baseline_valid, null);
   assert.equal(finished.candidate_valid, null);
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_candidate_eval_results').n, 0, 'the aborted in-flight attempt leaves no result row');
-  assert.equal(fx.store.get("SELECT count(*) n FROM skill_candidate_eval_usage WHERE state='cancelled'").n, 1, 'the aborted attempt still meters its usage');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_candidate_eval_results')).n, 0, 'the aborted in-flight attempt leaves no result row');
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM skill_candidate_eval_usage WHERE state='cancelled'")).n, 1, 'the aborted attempt still meters its usage');
   const terminal = await httpError(fx, 'POST', `${pairingPath(fx.skillId, candidate.id)}/evaluations/${evalId}/cancel`);
   assert.equal(terminal.code, 'eval_pairing_not_cancellable');
   const events = (await fx.callCandidateApi('GET', `${pairingPath(fx.skillId, candidate.id)}/events`)).events;
   assert.equal(events.find(event => event.event === 'eval_finished').detail.status, 'cancelled');
   // The task bank's history stays untouched here too.
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_runs').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM model_requests').n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_runs')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM model_requests')).n, 0);
 });
 
 test('route and method discipline: unsupported verbs, unknown sub-actions and cross-candidate reads fail loudly', async t => {

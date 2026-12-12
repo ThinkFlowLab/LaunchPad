@@ -6,13 +6,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { treeHash } from '../../../fixtures/agent-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 const call = (name, args) => ({
@@ -217,7 +218,7 @@ function createMultiBranchGitHub() {
 
 test('Issue target.ref selects non-default base branch while keeping trusted skills from main, enforces ref validation, and preserves existing bot_pr precedence', { timeout: 120000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-issue-ref-1308-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const computer = new LocalManager('101', root);
   const gh = createMultiBranchGitHub();
   gh.server.listen(0, '127.0.0.1');
@@ -301,21 +302,21 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-token' }, 'account:a'), 'now');
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
-  scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-token' }, 'account:a'), 'now');
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
+  await scriptedRoles(store, '101');
 
   const commands = new TaskCommands(store);
   const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
   const runTask = async body => {
-    const id = commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', executor_role: 'dev', ...body }).id;
-    store.run("UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
-    store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
-    authorizeKnowledgeTask(store, id);
+    const id = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', executor_role: 'dev', ...body })).id;
+    await seed(store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
+    await seed(store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
+    await authorizeKnowledgeTask(store, id);
     await engine.run(id, 'claim').catch(() => {});
-    return store.get('SELECT * FROM tasks WHERE id=?', id);
+    return copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
   // 1. Issue target.ref = 'release/v2' + HEAD drift guardrail + QA delivery_handoff + trusted main skills boundary
@@ -399,14 +400,10 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     base: { ref: 'release/v2', sha: gh.shas.releaseSha },
     user: { id: 999 },
   });
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-9','101','task.request','pr_opened','prev',?,9,'2026-01-01','2026-01-01')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-9','101','task.request','pr_opened','prev',?,9,'2026-01-01','2026-01-01')",
     JSON.stringify({ target: { type: 'issue', number: 9 } }),
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',99,'9009','999','101','bot/issue-9',?,'prev-issue-9')",
-    gh.shas.existingPrHeadSha,
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',99,'9009','999','101','bot/issue-9',?,'prev-issue-9')", gh.shas.existingPrHeadSha);
   const t5 = await runTask({
     request: 'Continue Issue #9',
     target: { type: 'issue', number: 9 },
@@ -434,17 +431,11 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     base: { ref: 'main', sha: gh.shas.mainSha },
     user: { id: 999 },
   });
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-10','101','task.request','pr_opened','prev',?,10,'2026-01-01','2026-01-01')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-10','101','task.request','pr_opened','prev',?,10,'2026-01-01','2026-01-01')",
     JSON.stringify({ target: { type: 'issue', number: 10 } }),
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',100,'9010','999','101','bot/issue-10',?,'prev-issue-10')",
-    gh.shas.existingPrHeadSha,
-  );
-  store.run(
-    "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-10','prev-issue-10')",
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',100,'9010','999','101','bot/issue-10',?,'prev-issue-10')", gh.shas.existingPrHeadSha);
+  await seed(store, "INSERT INTO bot_branches(repository_id,branch,task_id) VALUES('101','bot/issue-10','prev-issue-10')");
   const t6 = await runTask({
     request: 'Fix Issue #10 on release/v2',
     target: { type: 'issue', number: 10, ref: 'refs/heads/release/v2' },
@@ -482,14 +473,10 @@ test('Issue target.ref selects non-default base branch while keeping trusted ski
     base: { ref: 'main', sha: gh.shas.mainSha },
     user: { id: 999 },
   });
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-11','101','task.request','pr_opened','prev',?,11,'2026-01-01','2026-01-01')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('prev-issue-11','101','task.request','pr_opened','prev',?,11,'2026-01-01','2026-01-01')",
     JSON.stringify({ target: { type: 'issue', number: 11 } }),
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',101,'9011','999','101','bot/issue-11',?,'prev-issue-11')",
-    gh.shas.existingPrHeadSha,
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',101,'9011','999','101','bot/issue-11',?,'prev-issue-11')", gh.shas.existingPrHeadSha);
   const t7 = await runTask({
     request: 'Continue Issue #11 on the branch it already targets',
     target: { type: 'issue', number: 11, ref: 'refs/heads/main' },

@@ -1,6 +1,7 @@
 import { taskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { storeExecutionConfig } from '../../../../dist/storage/execution-configs.js';
 import test from 'node:test';
+import { pgText } from '../../../../dist/db/old-sql.js';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -8,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, pgStatements, seed as seedTable, seedRoleHead, seed } from '../../../fixtures/store.mjs';
 import { FileTree } from '../../../../manager/file-tree.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { runRole, roleRuns } from '../../../../dist/roles/run.js';
@@ -22,6 +23,7 @@ import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs'
 import { validateCandidateRef, validateRunContext, assertSecretFree, protocolRecovery } from '../../../../dist/roles/protocol.js';
 import { allocateLease, leaseCurrent, issueRunToken, verifyRunToken, touchRunToken, revokeRunTokens, appendRunEvent, runEvents, scopeUsage, instanceUsage, recordCheckpoint } from '../../../../dist/roles/role-run.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const tool = name => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: true } } });
 const call = (name, args, id = 'c' + randomBytes(3).toString('hex')) => ({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
@@ -32,16 +34,16 @@ const sha = c => c.repeat(40), hash = c => c.repeat(64);
 
 /** Project r with model m and a running task t; project other with task o. usage() decides the reported token usage. */
 async function fixture(t, handler, { usage = () => ({ prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 } }) } = {}) {
-  const s = new Store(':memory:', randomBytes(32));
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')"); s.run("INSERT INTO repositories VALUES('other','private/other','o','a')");
+  const s = await openStore(':memory:', randomBytes(32));
+  await seedTable(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seedTable(s, "INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')"); await seedTable(s, "INSERT INTO repositories VALUES('other','private/other','o','a')");
   // RoleRun protocol cases drive roles in process, as on the configuration a project had before #1068.
-  scriptedRoles(s, 'r');
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','implement fixture','{}',1,1)");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('o','other','task.request','running','other project','{}',1,1)");
+  await scriptedRoles(s, 'r');
+  await seedTable(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','implement fixture','{}',1,1)");
+  await seedTable(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('o','other','task.request','running','other project','{}',1,1)");
   const records = new TaskRecords(s);
-  records.contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
-  records.contract('o', { goal: 'other secret goal', scope: ['other'], criteria: ['x'], endpoint: 'artifact' });
+  await records.contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
+  await records.contract('o', { goal: 'other secret goal', scope: ['other'], criteria: ['x'], endpoint: 'artifact' });
   let turn = 0;
   const server = createServer(async (req, res) => {
     try { let raw = ''; for await (const c of req) raw += c; const body = JSON.parse(raw); const message = await handler(body, ++turn);
@@ -49,20 +51,20 @@ async function fixture(t, handler, { usage = () => ({ prompt_tokens: 100, comple
     catch (e) { console.error(e); res.writeHead(500); res.end(JSON.stringify({ error: 'fixture_model_failed' })); }
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', 'r', 'http://127.0.0.1:' + server.address().port + '/v1', 'fixture', s.secrets.seal({ value: 'fixture-model-key-169' }, 'model:m'), 'now');
-  s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('r','m',1,1)");
+  await seed(s, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', 'r', 'http://127.0.0.1:' + server.address().port + '/v1', 'fixture', s.secrets.seal({ value: 'fixture-model-key-169' }, 'model:m'), 'now');
+  await seedTable(s, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('r','m',1,1)");
   t.after(() => new Promise(resolve => { s.close(); server.close(resolve); server.closeAllConnections(); }));
-  const task = s.get("SELECT * FROM tasks WHERE id='t'");
-  const put = body => roleApi(s, admin, 'PUT', rolesUrl, { expected_revision: roleApi(s, admin, 'GET', rolesUrl, {}).revision, enabled: true, ...body }).configuration;
+  const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");
+  const put = async body => (await roleApi(s, admin, 'PUT', rolesUrl, { expected_revision: (await roleApi(s, admin, 'GET', rolesUrl, {})).revision, enabled: true, ...body })).configuration;
   const spec = { store: s, task, redactor: new Redactor(), guard: async () => {}, system: 'Task execution', prompt: '{}', tools: [tool('read_task_record'), tool('finish')], finish: { name: 'finish', validate: v => v }, maxTurns: 8 };
   return { s, records, task, put, spec };
 }
 /** A running task_runs row of task t with a lease and a token, built the way a role run binds itself. */
-function bound(s, { task = 't', scope = 'assign-1', project = 'r', role = 'dev', instance = null } = {}) {
-  const run = beginRun(s, s.get('SELECT * FROM tasks WHERE id=?', task), 'execution', {});
-  s.run('UPDATE task_runs SET role=?,role_instance_id=? WHERE id=?', role, instance, run.id);
-  const lease = allocateLease(s, task, scope, run.id);
-  const tenant = s.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', project)?.tenant_id ?? 'account:a';
+async function bound(s, { task = 't', scope = 'assign-1', project = 'r', role = 'dev', instance = null } = {}) {
+  const run = await beginRun(s, copyGet(s, 'SELECT * FROM tasks WHERE id=?', task), 'execution', {});
+  await seedTable(s, 'UPDATE task_runs SET role=?,role_instance_id=? WHERE id=?', role, instance, run.id);
+  const lease = await allocateLease(s, task, scope, run.id);
+  const tenant = copyGet(s, 'SELECT tenant_id FROM identity_projects WHERE project_id=?', project)?.tenant_id ?? 'account:a';
   return { run, epoch: lease.epoch, binding: { tenant_id: tenant, project_id: project, task_id: task, run_id: run.id, lease_epoch: lease.epoch, role } };
 }
 
@@ -88,81 +90,81 @@ test('a role run binds a validated RunContext, a scheduler epoch and a token; ev
   const f = await fixture(t, (body, turn) => turn === 1 ? call('read_task_record', { ref: 'task:t' }) : call('finish', { summary: 'done' }));
   const result = await runRole(f.spec, 'dev');
   assert.equal(result.result.summary, 'done');
-  const run = f.s.get("SELECT * FROM task_runs WHERE role='dev'");
+  const run = copyGet(f.s, "SELECT * FROM task_runs WHERE role='dev'");
   const ctx = validateRunContext(JSON.parse(run.run_context));
   assert.deepEqual([ctx.task_id, ctx.project_id, ctx.tenant_id, ctx.principal_ref, ctx.lease_epoch, run.lease_epoch, ctx.resume_from_run_id], ['t', 'r', 'account:a', 'installation:a', 1, 1, undefined]);
-  assert.match(ctx.assignment_id, /^entry:/); assert.equal(ctx.source_ref, 'contract:revision:' + f.s.get("SELECT revision FROM task_records WHERE task_id='t'").revision); assert.match(ctx.configuration_snapshot_ref, /^role_snapshots:[a-f0-9]{64}$/);
+  assert.match(ctx.assignment_id, /^entry:/); assert.equal(ctx.source_ref, 'contract:revision:' + copyGet(f.s, "SELECT revision FROM task_records WHERE task_id='t'").revision); assert.match(ctx.configuration_snapshot_ref, /^role_snapshots:[a-f0-9]{64}$/);
   assert.equal(ctx.harness_revision, 'scripted@test'); assert.match(ctx.model_revision, /^project:m@/);
   assert.deepEqual(JSON.parse(run.admission).missing, []);
   // The token was short-lived and is revoked once the result is collected.
-  const token = f.s.get('SELECT * FROM role_run_tokens WHERE run_id=?', run.id);
+  const token = copyGet(f.s, 'SELECT * FROM role_run_tokens WHERE run_id=?', run.id);
   assert.equal(token.revoke_reason, 'collected'); assert.ok(token.expires_at - Date.now() <= 15 * 60_000, "a sliding 15-minute window");
-  const events = runEvents(f.s, run.id, 0, 100);
+  const events = await runEvents(f.s, run.id, 0, 100);
   assert.deepEqual(events.events.map(e => e.type), ['run_started', 'tool_call', 'tool_result', 'ended']);
   assert.deepEqual(events.events.map(e => e.seq), [1, 2, 3, 4]); assert.equal(events.ended, true);
   assert.equal(events.events.at(-1).data.candidate_ref.kind, 'artifact');
   // The gateway served the read and recorded the exact version it read.
-  const read = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='gateway_call'").data);
+  const read = JSON.parse(copyGet(f.s, "SELECT data FROM task_history WHERE type='gateway_call'").data);
   assert.deepEqual([read.tool, read.outcome, read.lease_epoch], ['read_task_record', 'served', 1]); assert.match(read.read.version, /^[a-f0-9]{64}$/);
-  const everything = JSON.stringify([f.s.all('SELECT * FROM task_history'), f.s.all('SELECT * FROM task_runs'), f.s.all('SELECT * FROM role_run_events'), f.s.all('SELECT id,token_hash FROM role_run_tokens')]);
+  const everything = JSON.stringify([copyAll(f.s, 'SELECT * FROM task_history'), copyAll(f.s, 'SELECT * FROM task_runs'), copyAll(f.s, 'SELECT * FROM role_run_events'), copyAll(f.s, 'SELECT id,token_hash FROM role_run_tokens')]);
   assert.ok(!everything.includes('fixture-model-key-169')); assert.ok(!/rrt_[\w-]{12}\.[\w-]{43}/.test(everything));
 });
 
 test('a live authority change discards the physical transcript before resuming the same logical role instance', async t => {
   const requests = [], f = await fixture(t, body => { requests.push(body); return call('finish', { summary: 'done' }); });
   await runRole(f.spec, 'dev');
-  const instance = f.s.get("SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
-  f.s.run('UPDATE role_instances SET session=?,harness_state=?,runtime=? WHERE id=?',
+  const instance = copyGet(f.s, "SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
+  await seed(f.s, 'UPDATE role_instances SET session=?,harness_state=?,runtime=? WHERE id=?',
     JSON.stringify([{ role: 'user', content: 'obsolete-authority-transcript' }]), '{"session_id":"obsolete-session"}', 'obsolete-runtime', instance.id);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, permissions: { project_memory: 'none' } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, permissions: { project_memory: 'none' } }] });
   await runRole(f.spec, 'dev');
   assert.ok(!JSON.stringify(requests.at(-1).messages).includes('obsolete-authority-transcript'));
-  const resumed = f.s.get("SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
+  const resumed = copyGet(f.s, "SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
   assert.equal(resumed.id, instance.id); assert.notEqual(resumed.source_fence, instance.source_fence);
   assert.notEqual(resumed.runtime, 'obsolete-runtime');
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE task_id='t' AND type='source_authorization_changed'"));
+  assert.ok(copyGet(f.s, "SELECT 1 FROM task_history WHERE task_id='t' AND type='source_authorization_changed'"));
 });
 
 test('capability tokens are bound to tenant, project, task, run and epoch; reuse, expiry, revocation, a stale lease and forgeries are refused', async t => {
   const f = await fixture(t, () => call('finish', {}));
-  const a = bound(f.s), other = bound(f.s, { task: 'o', project: 'other', scope: 'assign-o' });
-  const issued = issueRunToken(f.s, a.binding, ['gateway:read_task_record'], 60_000);
-  assert.equal(verifyRunToken(f.s, issued.token, { run_id: a.run.id, task_id: 't', role: 'dev' }).run_id, a.run.id);
-  const refuse = (token, expect, code, extra) => assert.throws(() => verifyRunToken(f.s, token, expect, extra?.capability, extra?.at), { code });
-  refuse(issued.token, { project_id: 'other' }, 'run_token_scope_mismatch');
-  refuse(issued.token, { task_id: 'o' }, 'run_token_scope_mismatch');
-  refuse(issued.token, { run_id: other.run.id }, 'run_token_scope_mismatch');
-  refuse(issued.token, { tenant_id: 'account:b' }, 'run_token_scope_mismatch');
-  refuse(issued.token, { role: 'reviewer' }, 'run_token_scope_mismatch');
-  refuse(issued.token, {}, 'run_token_capability_denied', { capability: 'gateway:propose_experience' });
-  refuse(issued.token, {}, 'run_token_expired', { at: issued.expires_at + 1 });
-  refuse('rrt_' + 'A'.repeat(12) + '.' + 'B'.repeat(43), {}, 'run_token_invalid');
-  refuse(issued.token.slice(0, -1) + (issued.token.endsWith('A') ? 'B' : 'A'), {}, 'run_token_invalid');
-  refuse('Bearer anything', {}, 'run_token_invalid');
+  const a = await bound(f.s), other = await bound(f.s, { task: 'o', project: 'other', scope: 'assign-o' });
+  const issued = await issueRunToken(f.s, a.binding, ['gateway:read_task_record'], 60_000);
+  assert.equal((await verifyRunToken(f.s, issued.token, { run_id: a.run.id, task_id: 't', role: 'dev' })).run_id, a.run.id);
+  const refuse = async (token, expect, code, extra) => await assert.rejects(() => verifyRunToken(f.s, token, expect, extra?.capability, extra?.at), { code });
+  await refuse(issued.token, { project_id: 'other' }, 'run_token_scope_mismatch');
+  await refuse(issued.token, { task_id: 'o' }, 'run_token_scope_mismatch');
+  await refuse(issued.token, { run_id: other.run.id }, 'run_token_scope_mismatch');
+  await refuse(issued.token, { tenant_id: 'account:b' }, 'run_token_scope_mismatch');
+  await refuse(issued.token, { role: 'reviewer' }, 'run_token_scope_mismatch');
+  await refuse(issued.token, {}, 'run_token_capability_denied', { capability: 'gateway:propose_experience' });
+  await refuse(issued.token, {}, 'run_token_expired', { at: issued.expires_at + 1 });
+  await refuse('rrt_' + 'A'.repeat(12) + '.' + 'B'.repeat(43), {}, 'run_token_invalid');
+  await refuse(issued.token.slice(0, -1) + (issued.token.endsWith('A') ? 'B' : 'A'), {}, 'run_token_invalid');
+  await refuse('Bearer anything', {}, 'run_token_invalid');
   // The gateway answers the same refusals as tool errors and records them; another task's run cannot use this token.
   const gateway = new TaskToolGateway(f.s);
   assert.deepEqual(await gateway.call(issued.token, { tool: 'read_task_record', arguments: { ref: 'task:t' }, run_id: other.run.id }), { error: 'run_token_scope_mismatch' });
   assert.deepEqual(await gateway.call(issued.token, { tool: 'read_task_record', arguments: { ref: 'task:t' }, role: 'reviewer' }), { error: 'run_token_scope_mismatch' });
   // A takeover (a new run of the same assignment) makes the old epoch stale and revokes its tokens.
-  const next = beginRun(f.s, f.task, 'execution', {}); const takeover = allocateLease(f.s, 't', 'assign-1', next.id);
-  assert.equal(takeover.epoch > a.epoch, true); assert.equal(leaseCurrent(f.s, a.run.id, a.epoch), false);
-  refuse(issued.token, {}, 'run_token_revoked');
-  const fresh = issueRunToken(f.s, a.binding, ['gateway:read_task_record'], 60_000);
-  refuse(fresh.token, {}, 'lease_epoch_stale');
+  const next = await beginRun(f.s, f.task, 'execution', {}); const takeover = await allocateLease(f.s, 't', 'assign-1', next.id);
+  assert.equal(takeover.epoch > a.epoch, true); assert.equal(await leaseCurrent(f.s, a.run.id, a.epoch), false);
+  await refuse(issued.token, {}, 'run_token_revoked');
+  const fresh = await issueRunToken(f.s, a.binding, ['gateway:read_task_record'], 60_000);
+  await refuse(fresh.token, {}, 'lease_epoch_stale');
   // Revocation is immediate.
-  const b = issueRunToken(f.s, other.binding, ['gateway:read_task_record'], 60_000); revokeRunTokens(f.s, other.run.id, 'cancelled');
-  refuse(b.token, {}, 'run_token_revoked');
+  const b = await issueRunToken(f.s, other.binding, ['gateway:read_task_record'], 60_000); await revokeRunTokens(f.s, other.run.id, 'cancelled');
+  await refuse(b.token, {}, 'run_token_revoked');
   // A changed task claim (another engine took the task) also ends the lease.
-  const c = bound(f.s, { scope: 'assign-c' }); f.s.run("UPDATE tasks SET claim_token='claim-2' WHERE id='t'");
-  assert.equal(leaseCurrent(f.s, c.run.id, c.epoch), true, 'the lease started without a claim');
-  const d = beginRun(f.s, f.task, 'execution', {}); const lease = allocateLease(f.s, 't', 'assign-d', d.id, 'claim-2');
-  assert.equal(leaseCurrent(f.s, d.id, lease.epoch), true, 'the lease holds while the claim it was started under stands');
-  f.s.run("UPDATE tasks SET claim_token='claim-3' WHERE id='t'"); assert.equal(leaseCurrent(f.s, d.id, lease.epoch), false);
+  const c = await bound(f.s, { scope: 'assign-c' }); await seedTable(f.s, "UPDATE tasks SET claim_token='claim-2' WHERE id='t'");
+  assert.equal(await leaseCurrent(f.s, c.run.id, c.epoch), true, 'the lease started without a claim');
+  const d = await beginRun(f.s, f.task, 'execution', {}); const lease = await allocateLease(f.s, 't', 'assign-d', d.id, 'claim-2');
+  assert.equal(await leaseCurrent(f.s, d.id, lease.epoch), true, 'the lease holds while the claim it was started under stands');
+  await seedTable(f.s, "UPDATE tasks SET claim_token='claim-3' WHERE id='t'"); assert.equal(await leaseCurrent(f.s, d.id, lease.epoch), false);
 });
 
 test('the gateway fences other tasks and guessed ids while sharing same-task role observations and physical notes (#1121)', async t => {
   const f = await fixture(t, () => call('finish', {}));
-  authorizeKnowledgeTask(f.s);
+  await authorizeKnowledgeTask(f.s);
   const notesDir = mkdtempSync(join(tmpdir(), 'bot-gateway-notes-'));
   t.after(() => rmSync(notesDir, { recursive: true, force: true }));
   const tree = new FileTree(notesDir);
@@ -183,23 +185,22 @@ test('the gateway fences other tasks and guessed ids while sharing same-task rol
   const reviewerNote = await manager.call('POST', '/v1/projects/r/file-tree', { path: 'guides/reviewer.md', content: 'REVIEWER_SHARED_NOTE', actor: 'user:owner', create_parents: true });
   const shared = await manager.call('POST', '/v1/projects/r/file-tree', { path: 'guides/shared.md', content: 'SHARED_NOTE body phrase', actor: 'user:owner', create_parents: true });
   // Seed a historical SQLite project_memories row to verify read-only trace replay authorization + cross-project fencing.
-  f.s.db.exec(`CREATE TABLE IF NOT EXISTS project_memories(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,fact_key TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,updated_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS project_memory_versions(memory_id TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,actor TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(memory_id,revision));`);
-  f.s.run("INSERT INTO project_memories VALUES('hist-1','r','hist',1,?,'now')", JSON.stringify({ body: 'HISTORICAL_TRACE_NOTE', status: 'active' }));
-  f.s.run("INSERT INTO project_memory_versions VALUES('hist-1',1,?,'user:owner','hist','now')", JSON.stringify({ body: 'HISTORICAL_TRACE_NOTE', status: 'active' }));
-  f.s.run("INSERT INTO project_memories VALUES('hist-foreign','other','hist',1,?,'now')", JSON.stringify({ body: 'FOREIGN_TRACE_NOTE', status: 'active' }));
-  f.s.run("INSERT INTO project_memory_versions VALUES('hist-foreign',1,?,'user:owner','hist','now')", JSON.stringify({ body: 'FOREIGN_TRACE_NOTE', status: 'active' }));
-  f.s.run("INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at) VALUES('dev-i','t','dev','{}','process','now'),('rev-i','t','reviewer','{}','process','now')");
-  const dev = bound(f.s, { instance: 'dev-i' }), reviewer = bound(f.s, { role: 'reviewer', scope: 'assign-r', instance: 'rev-i' });
-  f.s.run("INSERT INTO role_snapshots VALUES(?,?,?,?,?,?,?)", hash('9'), 'r', 'dev', 1, 1, JSON.stringify({ schema: 2, legacy: true, role_id: 'dev', kind: 'writer', capability: { id: 'writer', version: 'x', tools: null } }), 'now');
-  f.s.run('UPDATE task_runs SET role_snapshot=? WHERE id IN (?,?)', hash('9'), dev.run.id, reviewer.run.id);
-  const token = issueRunToken(f.s, dev.binding, ['gateway:read_task_record', 'gateway:list_task_records', 'gateway:read_knowledge', 'gateway:search_knowledge', 'gateway:propose_experience'], 60_000).token;
+  const archive = (statement, data) => f.s.pg.sql.unsafe(pgText(statement), [JSON.stringify(data)]);
+  await archive("INSERT INTO project_memories VALUES('hist-1','r','hist',1,?,'now')", { body: 'HISTORICAL_TRACE_NOTE', status: 'active' });
+  await archive("INSERT INTO project_memory_versions VALUES('hist-1',1,?,'user:owner','hist','now')", { body: 'HISTORICAL_TRACE_NOTE', status: 'active' });
+  await archive("INSERT INTO project_memories VALUES('hist-foreign','other','hist',1,?,'now')", { body: 'FOREIGN_TRACE_NOTE', status: 'active' });
+  await archive("INSERT INTO project_memory_versions VALUES('hist-foreign',1,?,'user:owner','hist','now')", { body: 'FOREIGN_TRACE_NOTE', status: 'active' });
+  await seed(f.s, "INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at) VALUES('dev-i','t','dev','{}','process','now'),('rev-i','t','reviewer','{}','process','now')");
+  const dev = await bound(f.s, { instance: 'dev-i' }), reviewer = await bound(f.s, { role: 'reviewer', scope: 'assign-r', instance: 'rev-i' });
+  await seedTable(f.s, "INSERT INTO role_snapshots VALUES(?,?,?,?,?,?,?)", hash('9'), 'r', 'dev', 1, 1, JSON.stringify({ schema: 2, legacy: true, role_id: 'dev', kind: 'writer', capability: { id: 'writer', version: 'x', tools: null } }), 'now');
+  await seedTable(f.s, 'UPDATE task_runs SET role_snapshot=? WHERE id IN (?,?)', hash('9'), dev.run.id, reviewer.run.id);
+  const token = (await issueRunToken(f.s, dev.binding, ['gateway:read_task_record', 'gateway:list_task_records', 'gateway:read_knowledge', 'gateway:search_knowledge', 'gateway:propose_experience'], 60_000)).token;
   const g = new TaskToolGateway(f.s, { manager }), read = ref => g.call(token, { tool: 'read_task_record', arguments: { ref } });
-  const otherTask = traceEvent(f.s, 'o', 'role_result', { result: 'OTHER_PROJECT_RESULT' });
-  const reviewerInput = traceEvent(f.s, 't', 'role_input', { instance_id: 'rev-i', input: 'REVIEWER_PROMPT' }, reviewer.run.id);
-  const ownFinding = traceEvent(f.s, 't', 'role_result', { role: 'reviewer', result: 'FINDING_FOR_DEV' }, reviewer.run.id);
-  f.s.run("INSERT INTO model_requests(id,task_id,repository_id,request_id,model_name,requested_at,run_id,request_snapshot,model_id) VALUES('mr-rev','t','r','x','fixture','now',?,'{\"note\":\"REVIEWER_EXCHANGE\"}','m')", reviewer.run.id);
-  f.s.run("INSERT INTO model_requests(id,task_id,repository_id,request_id,model_name,requested_at,run_id,request_snapshot,model_id) VALUES('mr-other','o','other','y','fixture','now',NULL,'{\"note\":\"FOREIGN_EXCHANGE\"}','m')");
+  const otherTask = await traceEvent(f.s, 'o', 'role_result', { result: 'OTHER_PROJECT_RESULT' });
+  const reviewerInput = await traceEvent(f.s, 't', 'role_input', { instance_id: 'rev-i', input: 'REVIEWER_PROMPT' }, reviewer.run.id);
+  const ownFinding = await traceEvent(f.s, 't', 'role_result', { role: 'reviewer', result: 'FINDING_FOR_DEV' }, reviewer.run.id);
+  await seed(f.s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_name,requested_at,run_id,request_snapshot,model_id) VALUES('mr-rev','t','r','x','fixture','now',?,'{\"note\":\"REVIEWER_EXCHANGE\"}','m')", reviewer.run.id);
+  await seed(f.s, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_name,requested_at,run_id,request_snapshot,model_id) VALUES('mr-other','o','other','y','fixture','now',NULL,'{\"note\":\"FOREIGN_EXCHANGE\"}','m')");
   const served = await read('task:t');
   assert.equal(served.content.includes('implement fixture'), true); assert.match(served.version, /^[a-f0-9]{64}$/);
   assert.equal((await read(ownFinding)).content.includes('FINDING_FOR_DEV'), true, 'shared results stay readable by reference');
@@ -229,37 +230,37 @@ test('the gateway fences other tasks and guessed ids while sharing same-task rol
   const again = await g.call(token, { tool: 'propose_experience', request_id: 'req-1', arguments: { key: 'lesson', body: 'Run the focused tests first.', evidence: [ownFinding, `notes:${shared.id}:1`] } });
   assert.ok(first.receipt?.id && first.receipt.path === 'lesson.md');
   assert.deepEqual(again, { receipt: first.receipt, reused: true });
-  assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='memory_recorded'").n, 1);
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='memory_recorded'").n, 1);
   // Stale epoch and a run that ended are refused, and refusals are in the trace as capability_denied.
-  const takeover = beginRun(f.s, f.task, 'execution', {}); allocateLease(f.s, 't', 'assign-1', takeover.id);
+  const takeover = await beginRun(f.s, f.task, 'execution', {}); await allocateLease(f.s, 't', 'assign-1', takeover.id);
   assert.equal((await read('task:t')).error, 'run_token_revoked');
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='gateway_call' AND json_extract(data,'$.outcome')='denied'") || true);
-  const denied = f.s.all("SELECT data FROM task_history WHERE type='capability_denied'").map(r => JSON.parse(r.data));
+  assert.ok(copyGet(f.s, "SELECT 1 FROM task_history WHERE type='gateway_call' AND json_extract(data,'$.outcome')='denied'") || true);
+  const denied = copyAll(f.s, "SELECT data FROM task_history WHERE type='capability_denied'").map(r => JSON.parse(r.data));
   assert.ok(denied.some(d => d.transport === 'gateway' && d.reason === 'tool_not_allowed'));
-  const trace = JSON.stringify(f.s.all("SELECT data FROM task_history WHERE type IN ('gateway_call','role_record_read')"));
+  const trace = JSON.stringify(copyAll(f.s, "SELECT data FROM task_history WHERE type IN ('gateway_call','role_record_read')"));
   assert.ok(!trace.includes('OTHER_PROJECT_RESULT') && !trace.includes('FOREIGN_TRACE_NOTE'));
 });
 
 test('events detect duplicates, reordering, gaps, conflicts, stale epochs and late arrivals; a cursor continues the same run', async t => {
   const f = await fixture(t, () => call('finish', {}));
-  const a = bound(f.s);
+  const a = await bound(f.s);
   const append = (seq, extra = {}) => appendRunEvent(f.s, { run_id: a.run.id, lease_epoch: a.epoch, seq, type: 'message', category: 'progress', data: { n: seq }, ...extra });
-  assert.equal(append(1).accepted, true); assert.equal(append(2).accepted, true);
-  assert.deepEqual([append(2).duplicate, append(2).accepted], [true, false]);
-  assert.equal(append(2, { data: { n: 'changed' } }).reason, 'event_conflict');
-  assert.equal(append(1, { data: { n: 'x' } }).reason, 'event_conflict');
-  assert.equal(append(5).reason, 'event_sequence_gap');
-  assert.equal(append(3, { lease_epoch: a.epoch + 7 }).reason, 'lease_epoch_stale');
-  assert.equal(append(3, { type: 'unknown' }).reason, 'event.type');
+  assert.equal((await append(1)).accepted, true); assert.equal((await append(2)).accepted, true);
+  assert.deepEqual([(await append(2)).duplicate, (await append(2)).accepted], [true, false]);
+  assert.equal((await append(2, { data: { n: 'changed' } })).reason, 'event_conflict');
+  assert.equal((await append(1, { data: { n: 'x' } })).reason, 'event_conflict');
+  assert.equal((await append(5)).reason, 'event_sequence_gap');
+  assert.equal((await append(3, { lease_epoch: a.epoch + 7 })).reason, 'lease_epoch_stale');
+  assert.equal((await append(3, { type: 'unknown' })).reason, 'event.type');
   // A broken stream reads on from its cursor: same run, nothing lost, nothing repeated.
-  for (let i = 3; i <= 8; i++) append(i);
-  const page = runEvents(f.s, a.run.id, 0, 3), rest = runEvents(f.s, a.run.id, page.next_cursor, 100);
+  for (let i = 3; i <= 8; i++) await append(i);
+  const page = await runEvents(f.s, a.run.id, 0, 3), rest = await runEvents(f.s, a.run.id, page.next_cursor, 100);
   assert.deepEqual([...page.events, ...rest.events].map(e => e.seq), [1, 2, 3, 4, 5, 6, 7, 8]); assert.equal(page.more, true); assert.equal(rest.more, false);
-  appendRunEvent(f.s, { run_id: a.run.id, lease_epoch: a.epoch, type: 'ended', category: 'completed', data: {} });
-  assert.equal(append(10).reason, 'event_after_end');
-  const takeover = beginRun(f.s, f.task, 'execution', {}); allocateLease(f.s, 't', 'assign-1', takeover.id);
-  assert.throws(() => recordCheckpoint(f.s, { run_id: a.run.id, lease_epoch: a.epoch, instance_id: 'x', reason: 'late' }), { code: 'lease_epoch_stale' });
-  assert.ok(f.s.all("SELECT data FROM task_history WHERE type='role_run_event_rejected'").length >= 6);
+  await appendRunEvent(f.s, { run_id: a.run.id, lease_epoch: a.epoch, type: 'ended', category: 'completed', data: {} });
+  assert.equal((await append(10)).reason, 'event_after_end');
+  const takeover = await beginRun(f.s, f.task, 'execution', {}); await allocateLease(f.s, 't', 'assign-1', takeover.id);
+  await assert.rejects(() => recordCheckpoint(f.s, { run_id: a.run.id, lease_epoch: a.epoch, instance_id: 'x', reason: 'late' }), { code: 'lease_epoch_stale' });
+  assert.ok(copyAll(f.s, "SELECT data FROM task_history WHERE type='role_run_event_rejected'").length >= 6);
 });
 
 test('admission fails closed: undeclared adapters, built-in drivers on isolated profiles and unverified environments get unsupported_capability before anything starts', async t => {
@@ -267,18 +268,18 @@ test('admission fails closed: undeclared adapters, built-in drivers on isolated 
   let ran = 0;
   registerRoleHarness({ id: 'undeclared-169', version: '1', session: 'task_records', events: 'none' }, () => async () => { ran++; return { summary: 'should not run' }; });
   await assert.rejects(runRole(f.spec, 'dev', undefined, 'undeclared-169'), { code: 'unsupported_capability' });
-  assert.equal(ran, 0); assert.equal(f.s.get("SELECT count(*) n FROM task_runs WHERE harness='undeclared-169'").n, 0);
-  const admission = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='role_run_admission' ORDER BY id DESC LIMIT 1").data);
+  assert.equal(ran, 0); assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_runs WHERE harness='undeclared-169'").n, 0);
+  const admission = JSON.parse(copyGet(f.s, "SELECT data FROM task_history WHERE type='role_run_admission' ORDER BY id DESC LIMIT 1").data);
   assert.deepEqual(admission.missing, ['cancel', 'version_binding', 'output_validation', 'raw_evidence']);
   // A driver that declares the shared-project-computer contract is admitted cleanly; registration rejects unknown capability vocabulary.
   registerRoleHarness({ id: 'shared-fixture-169', version: '1', session: 'task_records', events: 'run_events', kinds: ['writer', 'observer', 'evaluator'],
     capabilities: { raw_evidence: 'control_plane_tools', cancel: 'protocol_then_kill', isolation: 'none', version_binding: true, output_validation: true, fresh_context: true, recovery: ['rebuilt_from_task_records'] } },
   spec => async () => spec.finish.validate({ summary: 'inspected in shared workspace', findings: [], inspected_scope: ['x'], unknowns: [] }));
-  f.put({ roles: [{ role_id: 'reviewer', harness_ref: { id: 'shared-fixture-169' } }] });
+  await f.put({ roles: [{ role_id: 'reviewer', harness_ref: { id: 'shared-fixture-169' } }] });
   const reviewerSpec = { ...f.spec, finish: { name: 'finish', validate: v => v } };
   const result = await runRole(reviewerSpec, 'reviewer');
   assert.equal(result.result.summary, 'inspected in shared workspace');
-  const passed = JSON.parse(f.s.get("SELECT admission FROM task_runs WHERE harness='shared-fixture-169'").admission);
+  const passed = JSON.parse(copyGet(f.s, "SELECT admission FROM task_runs WHERE harness='shared-fixture-169'").admission);
   assert.equal(passed.admitted, true);
   assert.throws(() => registerRoleHarness({ id: 'bad-caps-169', version: '1', session: 'task_records', events: 'x', capabilities: { isolation: 'verified' } }, () => async () => ({})), /capabilities/);
 });
@@ -292,35 +293,35 @@ test('recovery is a new run of the same instance and assignment with a new epoch
   });
   const first = runRole(f.spec, 'dev', 'assignment-169').catch(error => error);
   while (!release) await new Promise(r => setTimeout(r, 10));
-  const old = f.s.get("SELECT * FROM task_runs WHERE role='dev'");
+  const old = copyGet(f.s, "SELECT * FROM task_runs WHERE role='dev'");
   // A tool call that started without a recorded result: the recovery lists it for checking instead of replaying it.
-  traceEvent(f.s, 't', 'tool_started', { name: 'run_command', call_id: 'unseen' }, old.id, 'agent');
+  await traceEvent(f.s, 't', 'tool_started', { name: 'run_command', call_id: 'unseen' }, old.id, 'agent');
   // What an engine restart does: the running run is interrupted and its tokens revoked.
-  f.s.run("UPDATE task_runs SET status='interrupted',stop_reason='engine_restart' WHERE id=?", old.id);
+  await seedTable(f.s, "UPDATE task_runs SET status='interrupted',stop_reason='engine_restart' WHERE id=?", old.id);
   const recovered = await runRole(f.spec, 'dev', 'assignment-169');
   assert.equal(recovered.result.summary, 'recovered');
-  const runs = f.s.all("SELECT * FROM task_runs WHERE role='dev' ORDER BY rowid");
+  const runs = copyAll(f.s, "SELECT * FROM task_runs WHERE role='dev' ORDER BY rowid");
   assert.equal(runs.length, 2); assert.notEqual(runs[1].id, runs[0].id);
   assert.deepEqual([runs[1].role_instance_id, runs[1].assignment_id, runs[1].resume_from_run_id, runs[1].lease_epoch > runs[0].lease_epoch], [runs[0].role_instance_id, 'assignment-169', runs[0].id, true]);
   assert.equal(runs[1].protocol_recovery, 'checkpoint_restore');
   const ctx = JSON.parse(runs[1].run_context); assert.equal(ctx.resume_from_run_id, runs[0].id); assert.equal(ctx.assignment_id, 'assignment-169');
-  const plan = JSON.parse(f.s.get("SELECT data FROM task_history WHERE type='role_run_recovery'").data);
+  const plan = JSON.parse(copyGet(f.s, "SELECT data FROM task_history WHERE type='role_run_recovery'").data);
   assert.deepEqual(plan.planned.unconfirmed_operations.map(o => o.call_id), ['unseen']);
   // The abandoned run's late result is refused: its lease was taken over.
   release(call('finish', { summary: 'late' }));
   assert.equal((await first).code, 'lease_epoch_stale');
-  assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n, 1);
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n, 1);
   // The same role revision resolving to another model is not a silent switch: recovery is refused.
-  f.s.run("UPDATE task_runs SET status='interrupted' WHERE id=?", runs[1].id);
-  f.s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm2', 'r', f.s.get("SELECT api_url FROM models WHERE id='m'").api_url, 'other-model', f.s.secrets.seal({ value: 'fixture-model-key-2' }, 'model:m2'), 'now');
-  f.s.run("UPDATE policies SET model_id='m2' WHERE repository_id='r'");
+  await seedTable(f.s, "UPDATE task_runs SET status='interrupted' WHERE id=?", runs[1].id);
+  await seed(f.s, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm2', 'r', copyGet(f.s, "SELECT api_url FROM models WHERE id='m'").api_url, 'other-model', f.s.secrets.seal({ value: 'fixture-model-key-2' }, 'model:m2'), 'now');
+  await seedTable(f.s, "UPDATE policies SET model_id='m2' WHERE repository_id='r'");
   await assert.rejects(runRole(f.spec, 'dev', 'assignment-169'), { code: 'model_revision_changed' });
 });
 
 test('explicit recover takes a checkpoint of the same scope; a different scope is refused', async t => {
   const f = await fixture(t, () => call('finish', { summary: 'ok' }));
   await runRole(f.spec, 'dev', 'assign-x');
-  const run = f.s.get("SELECT * FROM task_runs WHERE role='dev'");
+  const run = copyGet(f.s, "SELECT * FROM task_runs WHERE role='dev'");
   await assert.rejects(roleRuns.recover(f.spec, 'dev', 'assign-y', run.id), { code: 'role_recovery_scope_mismatch' });
   const { handle, recovery_mode } = await roleRuns.recover(f.spec, 'dev', 'assign-x', run.id);
   assert.equal(recovery_mode, 'checkpoint_restore');
@@ -333,14 +334,14 @@ test('configured per-run limits replace entry defaults while omitted fields reta
     const f = await fixture(t, () => call('finish', {})), spec = { ...f.spec, maxTurns: undefined, ...entry };
     let prepared = await roleRuns.prepare(spec, 'dev');
     assert.equal(prepared.wrapped.maxTurns, spec.maxTurns); assert.equal(prepared.wrapped.maxOutputTokens, spec.maxOutputTokens);
-    f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200, max_output_tokens: 32768 } }] });
+    await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200, max_output_tokens: 32768 } }] });
     prepared = await roleRuns.prepare(spec, 'dev');
     assert.equal(prepared.wrapped.maxTurns, 200); assert.equal(prepared.wrapped.maxOutputTokens, 32768);
   }
   const f = await fixture(t, () => call('finish', {}));
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_output_tokens: 32768 } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_output_tokens: 32768 } }] });
   assert.equal((await roleRuns.prepare(f.spec, 'dev')).wrapped.maxTurns, 8);
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200 } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200 } }] });
   assert.equal((await roleRuns.prepare({ ...f.spec, maxOutputTokens: 16384 }, 'dev')).wrapped.maxOutputTokens, 16384);
 });
 
@@ -348,9 +349,9 @@ test('configured per-run limits replace entry defaults while omitted fields reta
 for(const harness of ['pi'])test(`${harness} refuses two remaining metered requests before starting a run`,async t=>{
   let requests=0;
   const f=await fixture(t,()=>{requests++;return call('finish',{summary:'must not run'});});
-  f.put({roles:[{role_id:'dev',harness_ref:{id:harness},budget_policy_ref:{id:'metered',max_turns:16,max_model_requests:2}}]});
+  await f.put({roles:[{role_id:'dev',harness_ref:{id:harness},budget_policy_ref:{id:'metered',max_turns:16,max_model_requests:2}}]});
   await assert.rejects(runRole(f.spec,'dev',undefined,harness),{code:'role_budget_exhausted'});
-  assert.equal(requests,0);assert.equal(f.s.get("SELECT count(*) n FROM task_runs WHERE role='dev'").n,0);
+  assert.equal(requests,0);assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_runs WHERE role='dev'").n,0);
 });
 
 test('a configured 200-turn run reserves its last eight turns and sends the configured output limit', async t => {
@@ -365,47 +366,50 @@ test('a configured 200-turn run reserves its last eight turns and sends the conf
     assert.match(body.messages.at(-1).content, /8 turns left/);
     return call('finish', { summary: 'done' });
   });
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200, max_output_tokens: 32768 } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', max_turns: 200, max_output_tokens: 32768 } }] });
   assert.equal((await runRole({ ...f.spec, modelAttempts: 1, finalizationTools: ['finish'], tools: [tool('read_file'), tool('finish')], execute: async () => ({ fixture: true }) }, 'dev')).result.summary, 'done');
-  assert.equal(f.s.get('SELECT count(*) n FROM model_requests').n, 193);
+  assert.equal(copyGet(f.s, 'SELECT count(*) n FROM model_requests').n, 193);
 });
 
 test('metered max_turns limits each run independently of the cumulative model request count', async t => {
   const f = await fixture(t, () => call('finish', { summary: 'done' }));
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'metered', max_turns: 32, max_model_requests: 1000 } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'metered', max_turns: 32, max_model_requests: 1000 } }] });
   await runRole(f.spec, 'dev');
-  const instance = f.s.get("SELECT id FROM role_instances WHERE role='dev'"), original = f.s.get('SELECT id FROM model_requests');
-  const seed = (count, prefix) => f.s.run(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?)
-    INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,run_id,finished_at,http_status,state,input_tokens,output_tokens)
-    SELECT ?||n,task_id,repository_id,?||n,model_id,model_name,requested_at,run_id,finished_at,http_status,state,input_tokens,output_tokens FROM model_requests,seq WHERE id=?`, count, prefix, prefix, original.id);
-  seed(255, 'prior-'); assert.equal(instanceUsage(f.s, instance.id).model_requests, 256);
+  const instance = copyGet(f.s, "SELECT id FROM role_instances WHERE role='dev'"), original = copyGet(f.s, 'SELECT id FROM model_requests');
+  // Copies of the first request, written to the ledger in one statement.
+  const copies = async (count, prefix) => {
+    await f.s.pg.sql`INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,run_id,finished_at,http_status,state,input_tokens,output_tokens)
+      SELECT ${prefix}||n,task_id,repository_id,${prefix}||n,model_id,model_name,requested_at,run_id,finished_at,http_status,state,input_tokens,output_tokens
+      FROM model_requests, generate_series(1, ${count}::int) n WHERE id=${original.id}`;
+  };
+  await copies(255, 'prior-'); assert.equal((await instanceUsage(f.s, instance.id)).model_requests, 256);
   assert.equal((await roleRuns.prepare(f.spec, 'dev')).wrapped.maxTurns, 32);
-  await runRole(f.spec, 'dev'); assert.equal(instanceUsage(f.s, instance.id).model_requests, 257);
-  seed(743, 'later-'); assert.equal(instanceUsage(f.s, instance.id).model_requests, 1000);
+  await runRole(f.spec, 'dev'); assert.equal((await instanceUsage(f.s, instance.id)).model_requests, 257);
+  await copies(743, 'later-'); assert.equal((await instanceUsage(f.s, instance.id)).model_requests, 1000);
   await assert.rejects(runRole(f.spec, 'dev'), { code: 'role_budget_exhausted' });
-  assert.equal(f.s.get('SELECT count(*) n FROM model_requests').n, 1000);
+  assert.equal(copyGet(f.s, 'SELECT count(*) n FROM model_requests').n, 1000);
 });
 
 test('a metered budget spans recoveries, attempts and assignments of the role: exhaustion cancels, keeps a checkpoint and refuses to restart; unknown usage is never zero', async t => {
   const f = await fixture(t, () => call('read_task_record', { ref: 'task:t' }), { usage: turn => turn === 2 ? {} : { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 } } });
-  f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'metered', max_model_requests: 3, max_total_tokens: 100000 } }] });
+  await f.put({ roles: [{ role_id: 'dev', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'metered', max_model_requests: 3, max_total_tokens: 100000 } }] });
   await assert.rejects(runRole(f.spec, 'dev', 'assign-b'), { code: 'role_budget_exhausted' });
-  const run = f.s.get("SELECT * FROM task_runs WHERE role='dev'");
+  const run = copyGet(f.s, "SELECT * FROM task_runs WHERE role='dev'");
   assert.equal(run.stop_reason, 'role_budget_exhausted');
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='role_run_checkpoint' AND run_id=? AND json_extract(data,'$.reason')='budget_exhausted:max_model_requests'", run.id));
-  assert.equal(f.s.get('SELECT revoke_reason FROM role_run_tokens WHERE run_id=?', run.id).revoke_reason, 'budget_exhausted');
-  const usage = scopeUsage(f.s, 'assign-b');
+  assert.ok(copyGet(f.s, "SELECT 1 FROM task_history WHERE type='role_run_checkpoint' AND run_id=? AND json_extract(data,'$.reason')='budget_exhausted:max_model_requests'", run.id));
+  assert.equal(copyGet(f.s, 'SELECT revoke_reason FROM role_run_tokens WHERE run_id=?', run.id).revoke_reason, 'budget_exhausted');
+  const usage = await scopeUsage(f.s, 'assign-b');
   assert.equal(usage.model_requests, 3); assert.equal(usage.unknown_requests, 1); assert.equal(usage.semantics, 'lower_bound');
   assert.equal(usage.total_tokens, 240, 'cached input is part of input and is not added again; the unknown request adds nothing known');
   // The next run of the same assignment, a new assignment of the same role (what a new attempt or a retry creates) and
   // an automatic restart are all refused before they start, and no other model is tried.
   await assert.rejects(runRole(f.spec, 'dev', 'assign-b'), { code: 'role_budget_exhausted' });
   await assert.rejects(runRole(f.spec, 'dev', 'assign-after-retry'), { code: 'role_budget_exhausted' });
-  f.s.run("UPDATE tasks SET attempt=attempt+1 WHERE id='t'"); f.task.attempt = 2;
+  await seedTable(f.s, "UPDATE tasks SET attempt=attempt+1 WHERE id='t'"); f.task.attempt = 2;
   await assert.rejects(runRole(f.spec, 'dev'), { code: 'role_budget_exhausted' });
-  assert.equal(f.s.get("SELECT count(*) n FROM task_runs WHERE role='dev'").n, 1);
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_runs WHERE role='dev'").n, 1);
   assert.equal(JSON.parse(run.run_context).budget.accounting, 'role_instance');
-  assert.deepEqual(f.s.all("SELECT DISTINCT model_id FROM model_requests").map(r => r.model_id), ['m']);
+  assert.deepEqual(copyAll(f.s, "SELECT DISTINCT model_id FROM model_requests").map(r => r.model_id), ['m']);
 });
 
 test('cancel interrupts through the session first, waits a bounded time, then stops the run and revokes its tokens', async t => {
@@ -417,11 +421,11 @@ test('cancel interrupts through the session first, waits a bounded time, then st
   while (!release) await new Promise(r => setTimeout(r, 10));
   const receipt = await roleRuns.cancel(handle, 'operator request', 200);
   assert.deepEqual([receipt.settled, receipt.forced, receipt.tokens_revoked], [false, true, 1]);
-  assert.deepEqual(Object.values(f.s.get('SELECT status,stop_reason FROM task_runs WHERE id=?', handle.run_id)), ['stopped', 'cancel_timeout']);
+  assert.deepEqual(Object.values(copyGet(f.s, 'SELECT status,stop_reason FROM task_runs WHERE id=?', handle.run_id)), ['stopped', 'cancel_timeout']);
   release(call('finish', { summary: 'too late' }));
   await assert.rejects(roleRuns.collect(handle));
-  assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='role_run_cancelled'"));
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
+  assert.ok(copyGet(f.s, "SELECT 1 FROM task_history WHERE type='role_run_cancelled'"));
   // A used operation id cannot start a second run, and one assignment has one running run at a time.
   const again = await roleRuns.prepare(f.spec, 'dev', 'assign-c');
   await assert.rejects(roleRuns.start(again, prepared.operation_id), { code: 'role_run_operation_used' });
@@ -439,22 +443,22 @@ test('the MCP bridge presents the run token; a revoked token is refused', async 
 });
 
 test('observers bind to the fixed candidate: a changed candidate refuses the old inspection result', async t => {
-  const f = await fixture(t, () => {
+  const f = await fixture(t, async () => {
     // The developer's workspace moves on while the reviewer inspects.
-    traceEvent(f.s, 't', 'role_candidate', { role: 'reviewer', version: sha('2'), sha: sha('3') });
+    await traceEvent(f.s, 't', 'role_candidate', { role: 'reviewer', version: sha('2'), sha: sha('3') });
     return call('finish', { summary: 'reviewed', findings: [], inspected_scope: ['x'], unknowns: [] });
   });
-  traceEvent(f.s, 't', 'role_candidate', { role: 'reviewer', version: sha('0'), sha: sha('1') });
+  await traceEvent(f.s, 't', 'role_candidate', { role: 'reviewer', version: sha('0'), sha: sha('1') });
   await assert.rejects(runRole(f.spec, 'reviewer'), { code: 'candidate_changed' });
-  assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
-  const ctx = JSON.parse(f.s.get("SELECT run_context FROM task_runs WHERE role='reviewer'").run_context);
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
+  const ctx = JSON.parse(copyGet(f.s, "SELECT run_context FROM task_runs WHERE role='reviewer'").run_context);
   assert.deepEqual([ctx.candidate_ref.kind, ctx.candidate_ref.tree_hash], ['code', sha('0')]);
 });
 
-test('#1121 retired isolated environment profiles in settings and frozen task_execution_configs downgrade safely to shared profiles', async t => {
-  const { retireIsolatedEnvironmentProfiles, roleConfiguration } = await import('../../../../dist/roles/definition.js');
+test('#1121 retired isolated environment profiles in imported role heads and frozen task_execution_configs read as shared profiles', async t => {
+  const { liveRoleConfiguration } = await import('../../../../dist/roles/definition.js');
   const f = await fixture(t, () => call('finish', {}));
-  const current = roleConfiguration(f.s, 'r');
+  const current = (await liveRoleConfiguration(f.s, 'r'));
   const legacySaved = {
     ...current,
     revision: 3,
@@ -466,15 +470,16 @@ test('#1121 retired isolated environment profiles in settings and frozen task_ex
           : r,
     ),
   };
-  f.s.run("INSERT INTO settings VALUES('roles:r',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(legacySaved));
-  f.s.run("DELETE FROM settings WHERE key='migration:1121:retire-isolated-profiles'");
-  f.s.run('INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot', 't', 1, storeExecutionConfig(f.s, 'r', { roles: legacySaved }).snapshot, 'now');
-  retireIsolatedEnvironmentProfiles(f.s);
-  const migrated = roleConfiguration(f.s, 'r');
+  await seedRoleHead(f.s, 'r', legacySaved);
+  await seedTable(f.s, 'INSERT INTO task_execution_configs(task_id,revision,snapshot,created_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET snapshot=excluded.snapshot', 't', 1, (await storeExecutionConfig(f.s, 'r', { roles: legacySaved })).snapshot, 'now');
+  const migrated = (await liveRoleConfiguration(f.s, 'r'));
   assert.equal(migrated.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, 'task-workspace');
   assert.equal(migrated.roles.find(r => r.role_id === 'reviewer').environment_profile_ref.id, 'candidate-checkout');
   assert.equal(migrated.roles.find(r => r.role_id === 'qa').environment_profile_ref.id, 'evaluation-checkout');
-  const frozen = taskConfiguration(f.s, { id: 't' }).roles;
+  // The frozen snapshot is not rewritten any more (it lives in PostgreSQL, imported after this migration ran); a run reads
+  // it through roleConfiguration, which downgrades the retired profiles in the same way.
+  const { roleConfig } = await import('../../../../dist/roles/run.js');
+  const frozen = await roleConfig(f.s, { id: 't', repository_id: 'r' });
   assert.equal(frozen.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, 'task-workspace');
   assert.equal(frozen.roles.find(r => r.role_id === 'reviewer').environment_profile_ref.id, 'candidate-checkout');
   assert.equal(frozen.roles.find(r => r.role_id === 'qa').environment_profile_ref.id, 'evaluation-checkout');
@@ -482,31 +487,31 @@ test('#1121 retired isolated environment profiles in settings and frozen task_ex
 
 test('a run started under the task claim ends when the task is claimed again; a run outside the task claim does not', async t => {
   let s, reclaim = false;
-  const f = await fixture(t, (body, turn) => {
-    if (turn === 1) { if (reclaim) s.run("UPDATE tasks SET claim_token='claim-B' WHERE id='t'"); return call('read_task_record', { ref: 'task:t' }); }
+  const f = await fixture(t, async (body, turn) => {
+    if (turn === 1) { if (reclaim) await seedTable(s, "UPDATE tasks SET claim_token='claim-B' WHERE id='t'"); return call('read_task_record', { ref: 'task:t' }); }
     return call('finish', { summary: 'done' });
   });
   s = f.s;
-  s.run("UPDATE tasks SET claim_token='claim-A' WHERE id='t'");
+  await seedTable(s, "UPDATE tasks SET claim_token='claim-A' WHERE id='t'");
   reclaim = true;
   await assert.rejects(runRole({ ...f.spec, task: { ...f.task, claim_token: 'claim-A' } }, 'dev', 'claimed-assignment'), { code: 'lease_epoch_stale' });
   // A run outside the task claim passes claim_token null and is not ended when the task is claimed again.
-  s.run("UPDATE tasks SET claim_token='claim-C' WHERE id='t'");
-  const g = await fixture(t, (body, turn) => { if (turn === 1) g.s.run("UPDATE tasks SET claim_token='claim-D' WHERE id='t'"); return call('finish', { summary: 'independent' }); });
-  g.s.run("UPDATE tasks SET claim_token='claim-C' WHERE id='t'");
+  await seedTable(s, "UPDATE tasks SET claim_token='claim-C' WHERE id='t'");
+  const g = await fixture(t, async (body, turn) => { if (turn === 1) await seedTable(g.s, "UPDATE tasks SET claim_token='claim-D' WHERE id='t'"); return call('finish', { summary: 'independent' }); });
+  await seedTable(g.s, "UPDATE tasks SET claim_token='claim-C' WHERE id='t'");
   assert.equal((await runRole({ ...g.spec, task: { ...g.task, claim_token: null } }, 'dev', 'outside-claim')).result.summary, 'independent');
 });
 
 test('a save keeps the Manager defaults next to the validated environment profile', async t => {
   const f = await fixture(t, () => call('finish', {}));
-  const saved = f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'task-workspace' } }] });
+  const saved = await f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'task-workspace' } }] });
   const role = id => saved.roles.find(r => r.role_id === id);
   assert.equal(role('coordinator'), undefined);
   assert.deepEqual([role('manager').permissions.delegation, role('manager').permissions.project_tasks, role('manager').output_schema_ref.id, role('manager').environment_profile_ref.id], ['allow', 'write', 'delivery-nomination', 'control-session']);
   assert.deepEqual([role('reviewer').environment_profile_ref.id, role('qa').environment_profile_ref.id], ['candidate-checkout', 'evaluation-checkout']);
   // Mismatched role kind profile is refused; retired isolated-* profiles safely downgrade for matching kinds (#1121).
-  assert.throws(() => f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'isolated-candidate' } }] }), e => e.code === 'environment_profile_not_allowed' && e.field === 'roles.dev.environment_profile_ref.id');
-  const downgraded = f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'isolated-workspace', version: 'legacy' } }, { role_id: 'reviewer', environment_profile_ref: { id: 'isolated-candidate', version: 'legacy' } }] });
+  await assert.rejects(() => f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'isolated-candidate' } }] }), e => e.code === 'environment_profile_not_allowed' && e.field === 'roles.dev.environment_profile_ref.id');
+  const downgraded = await f.put({ roles: [{ role_id: 'dev', environment_profile_ref: { id: 'isolated-workspace', version: 'legacy' } }, { role_id: 'reviewer', environment_profile_ref: { id: 'isolated-candidate', version: 'legacy' } }] });
   assert.deepEqual([downgraded.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, downgraded.roles.find(r => r.role_id === 'reviewer').environment_profile_ref.id], ['task-workspace', 'candidate-checkout']);
 });
 
@@ -517,47 +522,48 @@ test('rebuildContext starts from the caller\'s durable facts: no stored conversa
   const rebuilt = await runRole({ ...f.spec, prompt: '{"facts":"durable summary"}' }, 'dev', 'rebuild-assignment', undefined, { rebuildContext: true });
   assert.equal(rebuilt.instance_id, first.instance_id, 'the role identity is kept');
   assert.deepEqual(bodies[1].map(m => m.role), ['system', 'user'], 'no stored conversation is restored');
-  const runs = f.s.all("SELECT * FROM task_runs WHERE role='dev' ORDER BY rowid");
+  const runs = copyAll(f.s, "SELECT * FROM task_runs WHERE role='dev' ORDER BY rowid");
   assert.deepEqual([runs[1].recovery_mode, runs[1].protocol_recovery, runs[1].resume_from_run_id, runs[1].role_instance_id], ['rebuilt_from_task_records', 'rebuilt_from_task_records', runs[0].id, runs[0].role_instance_id]);
-  assert.ok(f.s.get("SELECT 1 FROM task_history WHERE type='role_result' AND run_id=?", runs[0].id), 'historical traces remain');
+  assert.ok(copyGet(f.s, "SELECT 1 FROM task_history WHERE type='role_result' AND run_id=?", runs[0].id), 'historical traces remain');
   // Contrast: without the option the stored transcript is restored.
   await runRole(f.spec, 'dev', 'rebuild-assignment');
-  assert.ok(bodies[2].some(m => m.role === 'assistant')); assert.equal(f.s.get("SELECT recovery_mode FROM task_runs WHERE role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'checkpoint_transcript');
+  assert.ok(bodies[2].some(m => m.role === 'assistant')); assert.equal(copyGet(f.s, "SELECT recovery_mode FROM task_runs WHERE role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'checkpoint_transcript');
   // QA's fresh evaluation takes precedence over the option.
   await runRole(f.spec, 'qa', undefined, undefined, { rebuildContext: true });
-  assert.equal(f.s.get("SELECT recovery_mode FROM task_runs WHERE role='qa'").recovery_mode, 'fresh_evaluation');
+  assert.equal(copyGet(f.s, "SELECT recovery_mode FROM task_runs WHERE role='qa'").recovery_mode, 'fresh_evaluation');
 });
 
-test('touchRunToken throttles sliding-expiry SQLite writes while enforcing revocation and expiry immediately on every guard check', async t => {
+test('touchRunToken throttles sliding-expiry writes while enforcing revocation and expiry immediately on every guard check', async t => {
   const f = await fixture(t, () => call('finish', { summary: 'done' }));
-  const a = bound(f.s);
+  const a = await bound(f.s);
   const start = 1_700_000_000_000, ttl = 15 * 60_000;
-  const issued = issueRunToken(f.s, a.binding, ['gateway:read_task_record'], ttl, start);
+  const issued = await issueRunToken(f.s, a.binding, ['gateway:read_task_record'], ttl, start);
 
+  // The token rows are in PostgreSQL: count the statements that extend one.
   let tokenWrites = 0;
-  const origRun = f.s.run.bind(f.s);
-  t.mock.method(f.s, 'run', (sql, ...args) => {
-    if (sql.includes('UPDATE role_run_tokens SET expires_at=')) tokenWrites++;
-    return origRun(sql, ...args);
-  });
+  const touch = async at => {
+    const { result, seen } = await pgStatements(f.s, () => touchRunToken(f.s, issued.id, ttl, at));
+    tokenWrites += seen.filter(statement => /UPDATE role_run_tokens SET expires_at/.test(statement)).length;
+    return result;
+  };
 
-  // Repeated guard checks within the 30 s throttle window validate the token without rewriting SQLite.
+  // Repeated guard checks within the 30 s throttle window validate the token without rewriting it.
   for (const offset of [0, 100, 1_000, 15_000, 29_999]) {
-    assert.equal(touchRunToken(f.s, issued.id, ttl, start + offset), true);
+    assert.equal(await touch(start + offset), true);
   }
-  assert.equal(tokenWrites, 0, 'no WAL write within the 30 s window');
-  assert.equal(f.s.get('SELECT expires_at FROM role_run_tokens WHERE id=?', issued.id).expires_at, start + ttl);
+  assert.equal(tokenWrites, 0, 'no write within the 30 s window');
+  assert.equal(copyGet(f.s, 'SELECT expires_at FROM role_run_tokens WHERE id=?', issued.id).expires_at, start + ttl);
 
-  // Once 30 s have elapsed, the sliding window extends in SQLite, then throttles again for the next 30 s.
-  assert.equal(touchRunToken(f.s, issued.id, ttl, start + 30_000), true);
+  // Once 30 s have elapsed, the sliding window extends, then throttles again for the next 30 s.
+  assert.equal(await touch(start + 30_000), true);
   assert.equal(tokenWrites, 1);
-  assert.equal(f.s.get('SELECT expires_at FROM role_run_tokens WHERE id=?', issued.id).expires_at, start + 30_000 + ttl);
-  assert.equal(touchRunToken(f.s, issued.id, ttl, start + 45_000), true);
+  assert.equal(copyGet(f.s, 'SELECT expires_at FROM role_run_tokens WHERE id=?', issued.id).expires_at, start + 30_000 + ttl);
+  assert.equal(await touch(start + 45_000), true);
   assert.equal(tokenWrites, 1);
 
   // Expiry and revocation are still observed immediately, even inside the throttle window.
-  assert.equal(touchRunToken(f.s, issued.id, ttl, start + 30_000 + ttl), false, 'expired token fails immediately');
-  revokeRunTokens(f.s, a.run.id, 'cancelled', start + 31_000);
-  assert.equal(touchRunToken(f.s, issued.id, ttl, start + 31_050), false, 'revoked token fails immediately without waiting for throttle window');
-  assert.equal(touchRunToken(f.s, 'missing-token', ttl, start), false);
+  assert.equal(await touchRunToken(f.s, issued.id, ttl, start + 30_000 + ttl), false, 'expired token fails immediately');
+  await revokeRunTokens(f.s, a.run.id, 'cancelled', start + 31_000);
+  assert.equal(await touchRunToken(f.s, issued.id, ttl, start + 31_050), false, 'revoked token fails immediately without waiting for throttle window');
+  assert.equal(await touchRunToken(f.s, 'missing-token', ttl, start), false);
 });

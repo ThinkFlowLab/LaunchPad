@@ -6,7 +6,7 @@ import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -25,6 +25,7 @@ import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs'
 import { roleApi } from '../../../../dist/roles/api.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function runSharedDevTeam(workspace, system, prompt, publish, explorer) {
   const { store, task, redactor, guard } = workspace;
@@ -49,19 +50,19 @@ async function runSharedDevTeam(workspace, system, prompt, publish, explorer) {
     const active = spaces.current, role = spaces.role ?? task.active_role;
     if (name === 'read_file') {
       const result = await active.call(`read:${execution}:${randomBytes(6).toString('hex')}`, { type: 'workspace_read', path: String(args.path) });
-      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
+      await traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
       return result;
     }
     if (name === 'write_file') {
       if (role !== 'dev' && !String(args.path).startsWith('../notes/')) return { error: 'read_only_role' };
       await active.write(`write:${execution}:${randomBytes(6).toString('hex')}`, String(args.path), Buffer.from(String(args.content ?? '')));
       const result = { written: true };
-      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result }, spaces.runId, 'role:' + role);
+      await traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result }, spaces.runId, 'role:' + role);
       return result;
     }
     if (name === 'run_command') {
       const result = await runCommand(active, `cmd:${execution}:${randomBytes(6).toString('hex')}`, args, role === 'dev' ? 180 : 120, role);
-      traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
+      await traceEvent(store, task.id, 'execution_evidence', { name, role, arguments: redactor.clean(args), result: redactor.clean(result) }, spaces.runId, 'role:' + role);
       return result;
     }
     if (['github_read', 'github_search', 'read_job_log'].includes(name)) {
@@ -69,7 +70,7 @@ async function runSharedDevTeam(workspace, system, prompt, publish, explorer) {
       return explorer.execute(name, args);
     }
     if (memoryTools.some(t => t.function.name === name)) return memoryTool(store, task, name, args, { call: active.call.bind(active), manager: active.manager });
-    if (taskTools.some(t => t.function.name === name)) return new TaskRecords(store).tool(task.id, name, args, taskTraceAccess(store, { ...task, active_role: role }));
+    if (taskTools.some(t => t.function.name === name)) return new TaskRecords(store).tool(task.id, name, args, await taskTraceAccess(store, { ...task, active_role: role }));
     return { error: 'unknown_tool' };
   };
   let feedback;
@@ -107,7 +108,7 @@ const toolReceipts = body =>
 
 test('#1121 dev -> test -> reviewer -> qa share one task workspace, read preceding role traces, use GitHub read tools, share project memory/notes, and return QA issues in place', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-shared-1121-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   github.listen(0, '127.0.0.1');
   await once(github, 'listening');
@@ -236,12 +237,11 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
   });
 
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  store.run(
-    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')",
     store.secrets.seal({ private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) }, 'account:a'),
   );
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run(
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm',
     '101',
@@ -250,11 +250,10 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
     store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'),
     'now',
   );
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   const env = await manager.call('PUT', '/v1/projects/101');
   const workspaceId = randomBytes(24).toString('hex');
-  store.run(
-    'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)',
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)',
     't1',
     '101',
     'development.issue',
@@ -265,16 +264,16 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
     env.generation,
     workspaceId,
   );
-  authorizeKnowledgeTask(store, 't1');
+  await authorizeKnowledgeTask(store, 't1');
   const records = new TaskRecords(store);
-  records.contract('t1', { goal: 'Implement feature with tests', scope: ['src/feature.js'], criteria: ['Include regression test'], endpoint: 'reviewable_pull_request' });
-  roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
+  await records.contract('t1', { goal: 'Implement feature with tests', scope: ['src/feature.js'], criteria: ['Include regression test'], endpoint: 'reviewable_pull_request' });
+  await roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
     expected_revision: 0,
     enabled: true,
     roles: ['manager', 'dev', 'test', 'reviewer', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })),
   });
 
-  const task = { ...store.get("SELECT * FROM tasks WHERE id='t1'"), trace_run_id: 'trace-t1' };
+  const task = { ...copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), trace_run_id: 'trace-t1' };
   const redactor = new Redactor();
   const guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
@@ -286,7 +285,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
     timeout_ms: 10000,
   });
 
-  const repoRow = store.get("SELECT * FROM repositories WHERE id='101'");
+  const repoRow = copyGet(store, "SELECT * FROM repositories WHERE id='101'");
   const scopes = ['issues', 'pull_requests', 'contents', 'actions', 'checks', 'statuses'];
   const tokens = new ReadTokens(store, repoRow, redactor, guard, ghUrl + '/github', scopes, () => scopes);
   const explorer = new RepositoryExplorer(tokens, redactor, guard);
@@ -297,7 +296,7 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
     '{"goal":"Implement feature"}',
     async (_id, candidateMeta) => {
       const snap = await workspace.artifact('publish:' + randomBytes(6).toString('hex'));
-      const submitted = records.submit(
+      const submitted = await records.submit(
         't1',
         [{ kind: 'code', reference: 'task:t1:candidate', version: snap.tree_sha, content: { ...snap, files: snap.files, summary: candidateMeta.summary } }],
         [],
@@ -306,8 +305,8 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
       qaAttempt++;
       const verdict = await evaluateDelivery(store, task, workspace, redactor, guard);
       if (!verdict.pass) {
-        records.decide('t1', submitted.id, submitted.revision, verdict, 'running', false);
-        store.run("UPDATE tasks SET status='running' WHERE id='t1'");
+        await records.decide('t1', submitted.id, submitted.revision, verdict, 'running', false);
+        await seed(store, "UPDATE tasks SET status='running' WHERE id='t1'");
         return { error: 'acceptance_return', reason: verdict.reason, gaps: verdict.issues };
       }
       return { pr: { number: 42 } };
@@ -324,6 +323,6 @@ test('#1121 dev -> test -> reviewer -> qa share one task workspace, read precedi
   assert.equal(reviewerReadSharedMemory, true, 'reviewer searched and updated shared project memory');
   assert.equal(existsSync(join(root, 'tasks', workspaceId, 'repo', 'test', 'feature.test.js')), true, 'dev repaired in-place in the same workspace');
   assert.equal(readFileSync(join(root, 'project-notes', 'handoff.md'), 'utf8'), 'Shared workspace handoff note\n');
-  const candidates = store.all("SELECT data FROM task_history WHERE task_id='t1' AND type='role_candidate'").map(r => JSON.parse(r.data));
+  const candidates = copyAll(store, "SELECT data FROM task_history WHERE task_id='t1' AND type='role_candidate'").map(r => JSON.parse(r.data));
   assert.ok(candidates.every(c => c.workspace_id === workspaceId), 'all roles worked in the single shared task workspace');
 });

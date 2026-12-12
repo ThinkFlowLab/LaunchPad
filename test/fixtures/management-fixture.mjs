@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { harness, setup, account, repository, testPassword } from './helpers.mjs';
 import { scriptedServiceAssistants, withLentSessionWorkspaces } from './scripted-roles.mjs';
+import { seed } from './store.mjs';
 
 /**
  * The tool results a fixture model has seen, as a model reads them. A result over its share of the context is cut, and the cut
@@ -24,13 +25,13 @@ export async function managementFixture(t,options={},manager=undefined) {
   // The fixture model answers in process: the management assistant and bound groups run the scripted test driver (#1256;
   // scripted-roles.mjs), whose turns borrow an empty session workspace from the assistant computers the fixture lacks.
   const h=await harness(t,manager,withLentSessionWorkspaces(options)),{admin,password}=await setup(h),a=await account(admin);
-  scriptedServiceAssistants(h.store);
+  await scriptedServiceAssistants(h.store);
   await repository(admin,a.id,'101');await repository(admin,a.id,'102');await repository(admin,a.id,'201');
-  h.store.run("UPDATE repositories SET full_name='agent-test-zone/admin-fixture-'||id,owner_id=CASE WHEN id='201' THEN '20' ELSE '10' END");
+  await seed(h.store, "UPDATE repositories SET full_name='agent-test-zone/admin-fixture-'||id,owner_id=CASE WHEN id='201' THEN '20' ELSE '10' END");
   const time=new Date().toISOString();
   for(const [id,project] of [['blocked','101'],['foreign','201']]){
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,error_code,created_at,updated_at) VALUES(?,?,'task.request','waiting_environment','prepare','Inspect task facts','environment_not_ready',?,?)",id,project,time,time);
-    h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)','log-'+id,id,JSON.stringify({type:'fault',code:'environment_not_ready',detail:'Project computer is stopped'}),time);
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,error_code,created_at,updated_at) VALUES(?,?,'task.request','waiting_environment','prepare','Inspect task facts','environment_not_ready',?,?)",id,project,time,time);
+    await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)','log-'+id,id,JSON.stringify({type:'fault',code:'environment_not_ready',detail:'Project computer is stopped'}),time);
   }
   const requests=[],titleRequests=[],modelState={gate:null,failure:0,configurationPrompt:null};
   const provider=createServer(async(req,res)=>{

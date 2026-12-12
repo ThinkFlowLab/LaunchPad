@@ -139,19 +139,17 @@ export function boardDataRoot(boardDirectory: string, repositoryId: string): str
 }
 
 export function boardDataRevision(store: Store, repositoryId: string): number {
-  const row = store.get('SELECT value FROM settings WHERE key=?', `board_data_rev:${repositoryId}`);
-  const parsed = row ? Number(row.value) : 0;
+  const parsed = Number(store.settings.get(`board_data_rev:${repositoryId}`) ?? 0);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function bumpBoardDataRevision(store: Store, repositoryId: string): number {
-  const next = boardDataRevision(store, repositoryId) + 1;
-  store.run(
-    'INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)',
-    `board_data_rev:${repositoryId}`,
-    String(next),
-  );
-  return next;
+/** The next revision, counted in PostgreSQL so two saves never take the same one; the save's audit commits with it. */
+async function bumpBoardDataRevision(store: Store, repositoryId: string, audit: () => void): Promise<number> {
+  return store.pg.transaction(async () => {
+    const next = await store.settings.add(`board_data_rev:${repositoryId}`, 1);
+    audit();
+    return next;
+  });
 }
 
 export function validateBoardDataPath(raw: unknown, field = 'path'): string {
@@ -557,14 +555,14 @@ export async function saveBoardDataBatch(
       });
     }
 
-    const revision = bumpBoardDataRevision(store, repositoryId);
-    if (!options.skipAudit) {
+    const revision = await bumpBoardDataRevision(store, repositoryId, () => {
+      if (options.skipAudit) return;
       const action = options.auditAction || 'repository.board.data_saved';
       const targetRef = savedEntries.length === 1
         ? `${repositoryId}/${savedEntries[0]!.path}`
         : `${repositoryId}/(${savedEntries.length} files)`;
       store.audit(actorId, action, targetRef, repositoryId);
-    }
+    });
 
     return {
       files: savedEntries,
@@ -627,8 +625,8 @@ export async function deleteBoardData(
     }
 
     const after = await walkData(rootDir);
-    const revision = bumpBoardDataRevision(store, repositoryId);
-    store.audit(actorId, 'repository.board.data_deleted', `${repositoryId}/${relPath}`, repositoryId);
+    const revision = await bumpBoardDataRevision(store, repositoryId,
+      () => store.audit(actorId, 'repository.board.data_deleted', `${repositoryId}/${relPath}`, repositoryId));
 
     return {
       deleted: true,

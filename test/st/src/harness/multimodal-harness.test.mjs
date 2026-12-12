@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -21,6 +21,7 @@ import { roleHarness } from '../../../../dist/roles/harness.js';
 import { openModel } from '../../../../dist/agent/model.js';
 import { operationRequestText } from '../../../../dist/storage/payloads.js';
 import { randomWorkspaceId } from '../../../fixtures/helpers.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const piSdkInstalled = existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json');
 const piSkip = !piSdkInstalled && process.env.BOT_REQUIRE_PI !== '1'
@@ -78,9 +79,9 @@ function makeSolidPng(width, height) {
   ]);
 }
 
-function createMediaHarness(store, resources, workspaceFiles = new Map(), imageInput = () => true) {
+async function createMediaHarness(store, resources, workspaceFiles = new Map(), imageInput = () => true) {
   const ledger = new ChannelLedger(store);
-  const chat = ledger.accept({
+  const chat = await ledger.accept({
     kind: 'message',
     connector_id: 'conn-1',
     provider: 'feishu',
@@ -203,7 +204,7 @@ function writeAnthropicSse(res, block) {
 
 test('Pi gateway serviceHarnessTurn delivers 4.5 MiB view_message_image, auto-resizes 2400x2400 view_workspace_image, sets models.json input, and keeps base64 out of events and receipts', { skip: piSkip, timeout: 120000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-mm-pi-gw-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   const redactor = new Redactor();
 
@@ -248,14 +249,14 @@ test('Pi gateway serviceHarnessTurn delivers 4.5 MiB view_message_image, auto-re
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'vision-fixture',?,'now')",
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'vision-fixture',?,'now')",
     `http://127.0.0.1:${modelServer.address().port}/v1`, store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
   const before = serviceRole(store, managementAssistant);
-  updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+  await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
   const role = serviceRole(store, managementAssistant);
   await manager.call('PUT', '/v1/projects/101');
 
-  const { turn: mediaTurn } = createMediaHarness(
+  const { turn: mediaTurn } = await createMediaHarness(
     store,
     new Map([['img_fixture_1', { data: large45MiBPng, mime: 'image/png' }]]),
     new Map([['~/hd-chart.png', { data: hugeDimPng, name: 'hd-chart.png' }]]),
@@ -275,7 +276,7 @@ test('Pi gateway serviceHarnessTurn delivers 4.5 MiB view_message_image, auto-re
     guard: async () => {},
     system: 'Inspect images with media tools.',
     prompt: 'Inspect the message image and ~/hd-chart.png.',
-    model: serviceRoleModel(store, role.id),
+    model: await serviceRoleModel(store, role.id),
     tools: mediaTools,
     execute: async (name, args) => mediaTurn.execute(name, args),
   };
@@ -316,10 +317,10 @@ test('Pi gateway serviceHarnessTurn delivers 4.5 MiB view_message_image, auto-re
   const eventsText = readAllEventsJsonl(root);
   assert.ok(!eventsText.includes(prefix45), 'events.jsonl must not contain raw base64 from 4.5 MiB image');
   assert.ok(!eventsText.includes(prefix2400), 'events.jsonl must not contain raw base64 from workspace image');
-  const harnessEvents = JSON.stringify(store.all('SELECT * FROM service_harness_events'));
+  const harnessEvents = JSON.stringify(copyAll(store, 'SELECT * FROM service_harness_events'));
   assert.ok(!harnessEvents.includes(prefix45) && !harnessEvents.includes(prefix2400), 'service_harness_events must not contain raw base64');
-  for (const row of store.all('SELECT * FROM service_role_operations')) {
-    const reqText = operationRequestText(store, 'service_role_operations', row);
+  for (const row of copyAll(store, 'SELECT * FROM service_role_operations')) {
+    const reqText = await operationRequestText(store, 'service_role_operations', row);
     assert.ok(!reqText.includes(prefix45) && !reqText.includes(prefix2400), 'service_role_operations must not persist tool image base64');
   }
 });
@@ -327,7 +328,7 @@ test('Pi gateway serviceHarnessTurn delivers 4.5 MiB view_message_image, auto-re
 for (const interfaceType of ['openai-chat-completions', 'openai-responses', 'anthropic-messages']) {
   test(`Pi unified passthrough gateway forwards view_message_image over ${interfaceType} without leaking API keys`, { skip: piSkip, timeout: 90000 }, async t => {
     const root = mkdtempSync(join(tmpdir(), `bot-mm-pi-pass-${interfaceType}-`));
-    const store = new Store(':memory:', randomBytes(32));
+    const store = await openStore(':memory:', randomBytes(32));
     const manager = new LocalManager('101', root);
     const redactor = new Redactor();
     const smallBase64 = smallPng.toString('base64');
@@ -378,15 +379,15 @@ for (const interfaceType of ['openai-chat-completions', 'openai-responses', 'ant
     });
 
     const secretApiKey = 'passthrough-secret-key-' + interfaceType;
-    store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture-model',?,'now')",
+    await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture-model',?,'now')",
       `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: secretApiKey }, 'model:m'));
-    saveModelMetadata(store, 'm', { interface_type: interfaceType, capabilities: { image_input: true } });
+    await saveModelMetadata(store, 'm', { interface_type: interfaceType, capabilities: { image_input: true } });
     const before = serviceRole(store, managementAssistant);
-    updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+    await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
     const role = serviceRole(store, managementAssistant);
     await manager.call('PUT', '/v1/projects/101');
 
-    const { turn: mediaTurn } = createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]));
+    const { turn: mediaTurn } = await createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]));
     const computer = {
       async sessionWorkspace(task, workspaceId, r, log) {
         const ws = new Workspace(store, manager, { ...task, repository_id: '101', workspace_id: workspaceId, generation: 1 }, r, async () => {}, log, 'service_role_operations');
@@ -401,7 +402,7 @@ for (const interfaceType of ['openai-chat-completions', 'openai-responses', 'ant
       guard: async () => {},
       system: 'Inspect images via passthrough gateway.',
       prompt: 'Inspect the message image.',
-      model: serviceRoleModel(store, role.id),
+      model: await serviceRoleModel(store, role.id),
       tools: mediaTools,
       execute: async (name, args) => mediaTurn.execute(name, args),
     };
@@ -412,7 +413,7 @@ for (const interfaceType of ['openai-chat-completions', 'openai-responses', 'ant
     });
     assert.match(reply, /ok/);
     assert.equal(captured.length, 3);
-    assert.equal(store.get('SELECT count(*) n FROM model_requests').n, 3);
+    assert.equal(copyGet(store, 'SELECT count(*) n FROM model_requests').n, 3);
     assert.ok(!JSON.stringify(findPiModelsJson(root)).includes(secretApiKey), 'long-lived API key must never enter container models.json');
     const third = captured[2].body;
     if (interfaceType === 'openai-chat-completions') {
@@ -438,7 +439,7 @@ for (const scenario of [
 ]) {
   test(`Pi recovers cleanly from upstream image rejection (${scenario.name}) and strips offending image with recovery guidance`, { skip: piSkip, timeout: 90000 }, async t => {
     const root = mkdtempSync(join(tmpdir(), `bot-mm-pi-recover-${scenario.status}-`));
-    const store = new Store(':memory:', randomBytes(32));
+    const store = await openStore(':memory:', randomBytes(32));
     const manager = new LocalManager('101', root);
     const redactor = new Redactor();
 
@@ -481,14 +482,14 @@ for (const scenario of [
       rmSync(root, { recursive: true, force: true });
     });
 
-    store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture-model',?,'now')",
+    await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture-model',?,'now')",
       `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: 'recover-key' }, 'model:m'));
     const before = serviceRole(store, managementAssistant);
-    updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+    await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
     const role = serviceRole(store, managementAssistant);
     await manager.call('PUT', '/v1/projects/101');
 
-    const { turn: mediaTurn } = createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]));
+    const { turn: mediaTurn } = await createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]));
     const computer = {
       async sessionWorkspace(task, workspaceId, r, log) {
         const ws = new Workspace(store, manager, { ...task, repository_id: '101', workspace_id: workspaceId, generation: 1 }, r, async () => {}, log, 'service_role_operations');
@@ -503,7 +504,7 @@ for (const scenario of [
       guard: async () => {},
       system: 'Inspect images and recover on errors.',
       prompt: 'Inspect the message image.',
-      model: serviceRoleModel(store, role.id),
+      model: await serviceRoleModel(store, role.id),
       tools: mediaTools,
       execute: async (name, args) => mediaTurn.execute(name, args),
     };
@@ -519,7 +520,7 @@ for (const scenario of [
 
 test('Pi models.json writes input:["text"] when image_input=false and view_message_image returns model_image_input_unsupported without downloading', { skip: piSkip, timeout: 90000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-mm-pi-novision-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   const redactor = new Redactor();
 
@@ -549,16 +550,16 @@ test('Pi models.json writes input:["text"] when image_input=false and view_messa
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'text-only',?,'now')",
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'text-only',?,'now')",
     `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: 'key' }, 'model:m'));
-  saveModelMetadata(store, 'm', { capabilities: { image_input: false } });
+  await saveModelMetadata(store, 'm', { capabilities: { image_input: false } });
   const before = serviceRole(store, managementAssistant);
-  updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+  await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
   const role = serviceRole(store, managementAssistant);
   await manager.call('PUT', '/v1/projects/101');
 
-  const model = serviceRoleModel(store, role.id);
-  const { turn: mediaTurn, getDownloads } = createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]), new Map(), () => model.capabilities?.image_input !== false);
+  const model = await serviceRoleModel(store, role.id);
+  const { turn: mediaTurn, getDownloads } = await createMediaHarness(store, new Map([['img_fixture_1', { data: smallPng, mime: 'image/png' }]]), new Map(), () => model.capabilities?.image_input !== false);
   const computer = {
     async sessionWorkspace(task, workspaceId, r, log) {
       const ws = new Workspace(store, manager, { ...task, repository_id: '101', workspace_id: workspaceId, generation: 1 }, r, async () => {}, log, 'service_role_operations');
@@ -591,7 +592,7 @@ test('Pi models.json writes input:["text"] when image_input=false and view_messa
 
 test('Pi task agent native read tool sends workspace image when image_input=true and scrubs base64 from events.jsonl', { skip: piSkip, timeout: 90000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-mm-pi-task-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   const redactor = new Redactor();
   const wsId = randomWorkspaceId();
@@ -623,19 +624,19 @@ test('Pi task agent native read tool sends workspace image when image_input=true
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'vision-task-model',?,'now')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'vision-task-model',?,'now')",
     `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: 'task-key' }, 'model:m'));
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const env = await manager.call('PUT', '/v1/projects/101');
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','review.issue','running','Inspect diagram','{}',1,?,?)", env.generation, wsId);
-  const task = store.get("SELECT * FROM tasks WHERE id='t1'");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','review.issue','running','Inspect diagram','{}',1,?,?)", env.generation, wsId);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t1'");
   const workspace = new Workspace(store, manager, task, redactor, async () => {}, value => logs.push(value));
   await workspace.call('init', { type: 'workspace_init' });
   writeFileSync(join(root, 'tasks', wsId, 'repo', 'diagram.png'), diagramPng);
 
-  const model = openModel(store, store.get("SELECT * FROM models WHERE id='m'"));
+  const model = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m'"));
   const finishTool = {
     type: 'function',
     function: {
@@ -664,7 +665,7 @@ test('Pi task agent native read tool sends workspace image when image_input=true
   assert.equal(sawImageInModelRequest, true, 'Pi native read tool image must reach the model; messages=' + JSON.stringify(lastMessages));
   assert.ok(!readAllEventsJsonl(root).includes(diagramBase64), 'events.jsonl must not contain base64 from native read tool');
   assert.ok(!JSON.stringify(logs).includes(diagramBase64), 'workspace.log must not contain base64 from native read tool');
-  const taskToolRows = store.all('SELECT * FROM task_tools');
+  const taskToolRows = copyAll(store, 'SELECT * FROM task_tools');
   // The session starts with the last piece of its configuration (#1277); that effectful call is recorded, its bytes are not.
   const startRow = taskToolRows.map(row => JSON.parse(row.request)).find(request => request.request?.type === 'workspace_agent_config' && request.request.start === true);
   assert.ok(startRow, 'expected effectful agent start row recorded in task_tools');

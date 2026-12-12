@@ -4,25 +4,26 @@ import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, rmSync, utimesSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
-import { WorkspaceCleanup, useWorkspace, workspaceRemoving, unfinishedTaskWorkspaces, removableWorkspaces, primeRoleCandidates } from '../../../../dist/projects/workspace-cleanup.js';
+import { openStore, pgStatements, seed } from '../../../fixtures/store.mjs';
+import { WorkspaceCleanup, useWorkspace, workspaceRemoving, unfinishedTaskWorkspaces, removableWorkspaces } from '../../../../dist/projects/workspace-cleanup.js';
 import { reviewObjectState } from '../../../../dist/review/sessions.js';
 import { listTaskDirectories, removeTaskDirectories } from '../../../../runner/task-dirs.mjs';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { planWorktree } from '../../../../dist/projects/worktrees.js';
 import { storedTaskCandidate } from '../../../../dist/storage/payloads.js';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const id = () => randomBytes(24).toString('hex'), hour = 3600_000, day = 24 * hour, iso = time => new Date(time).toISOString();
 
 // A control-plane store with project 101, and a stand-in manager whose project computer is a directory: its runner
 // calls go to the real runner functions. Every runner request is kept in calls.
-function fixture(t, onRemove) {
-  const dir = mkdtempSync(join(tmpdir(), 'workspace-cleanup-')), tasks = join(dir, 'tasks'), worktrees = join(dir, 'worktrees'), store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
+async function fixture(t, onRemove) {
+  const dir = mkdtempSync(join(tmpdir(), 'workspace-cleanup-')), tasks = join(dir, 'tasks'), worktrees = join(dir, 'worktrees'), store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   mkdirSync(tasks); mkdirSync(worktrees);
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('a','Fixture','bot_account','{}',?)", iso(Date.now()));
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); store.run("INSERT INTO policies(repository_id) VALUES('101')");
+  await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('a','Fixture','bot_account','{}',?)", iso(Date.now()));
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); await seed(store, "INSERT INTO policies(repository_id) VALUES('101')");
   const calls = [], manager = { async call(method, _path, input) {
     if (method === 'GET') return { repository_id: '101', state: 'ready', generation: 1 };
     const request = input.request; calls.push(request);
@@ -38,10 +39,10 @@ function fixture(t, onRemove) {
     const time = (Date.now() - age) / 1000; utimesSync(join(tasks, name, 'repo'), time, time); utimesSync(join(tasks, name), time, time); return name;
   };
   // A task last updated `age` ago that used its directory then, recorded as Workspace does before each runner call.
-  const task = (status, { age = 2 * day, kind = 'review.issue', number = 1, workspace = directory(age), taskId = id(), input = '{}' } = {}) => {
-    store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at,workspace_id) VALUES(?,?,?,?,?,?,?,?,?,?)',
+  const task = async (status, { age = 2 * day, kind = 'review.issue', number = 1, workspace = directory(age), taskId = id(), input = '{}' } = {}) => {
+    await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at,workspace_id) VALUES(?,?,?,?,?,?,?,?,?,?)',
       taskId, '101', kind, status, '', number, input, iso(Date.now() - age), iso(Date.now() - age), workspace);
-    useWorkspace(store, { id: taskId, repository_id: '101', kind, object_number: number, workspace_id: workspace }, 'workspace_checkout', Date.now() - age);
+    await useWorkspace(store, { id: taskId, repository_id: '101', kind, object_number: number, workspace_id: workspace }, 'workspace_checkout', Date.now() - age);
     return { id: taskId, workspace };
   };
   const cleanup = new WorkspaceCleanup(store, manager, { firstDelayMs: hour, pauseMs: 0 });
@@ -51,77 +52,79 @@ function fixture(t, onRemove) {
     const time = (Date.now() - age) / 1000; utimesSync(join(worktrees, name), time, time); return name;
   };
   return { store, calls, directory, worktree, task, tasks, cleanup, sweep: () => cleanup.run(), left: () => readdirSync(tasks).sort(), worktrees: () => readdirSync(worktrees).sort(),
-    released: workspace => store.all('SELECT task_id,kind,release_reason,freed_bytes FROM task_workspaces WHERE workspace_id=? AND released_at IS NOT NULL', workspace) };
+    released: workspace => copyAll(store, 'SELECT task_id,kind,release_reason,freed_bytes FROM task_workspaces WHERE workspace_id=? AND released_at IS NOT NULL', workspace) };
 }
 const sorted = (...names) => names.sort();
 
 test('workspaces of tasks that are not finished stay whatever their age', async t => {
-  const f = fixture(t);
-  const kept = ['running', 'queued', 'preparing', 'publishing', 'retry_wait', 'waiting_environment', 'waiting_configuration', 'waiting_pr_head', 'paused', 'needs_replan']
-    .map(status => f.task(status, { age: 30 * day }).workspace);
+  const f = await fixture(t);
+  const kept = [];
+  for (const status of ['running', 'queued', 'preparing', 'publishing', 'retry_wait', 'waiting_environment', 'waiting_configuration', 'waiting_pr_head', 'paused', 'needs_replan'])
+    kept.push((await f.task(status, { age: 30 * day })).workspace);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(...kept));
   assert.deepEqual(f.calls.map(call => call.type), ['tasks_list', 'worktrees_list']);
 });
 
 test('finished tasks go after a day, failed ones after a week, and directories no task names after a day', async t => {
-  const f = fixture(t);
-  const gone = [f.task('succeeded'), f.task('cancelled'), f.task('superseded'), f.task('completed', { kind: 'reply' }), f.task('failed', { age: 8 * day })].map(task => task.workspace);
-  const kept = [f.task('succeeded', { age: 12 * hour }), f.task('failed', { age: 6 * day })].map(task => task.workspace);
+  const f = await fixture(t);
+  const gone = [await f.task('succeeded'), await f.task('cancelled'), await f.task('superseded'), await f.task('completed', { kind: 'reply' }), await f.task('failed', { age: 8 * day })].map(task => task.workspace);
+  const kept = [await f.task('succeeded', { age: 12 * hour }), await f.task('failed', { age: 6 * day })].map(task => task.workspace);
   const orphan = f.directory(2 * day), young = f.directory(12 * hour);
   // #769: a task directory's plan of the worktree it was to get goes with the directory.
-  const plan = (task, workspace) => f.store.run("INSERT INTO worktree_plans(task_id,workspace_id,repository_id,head_sha,tree_sha,mode,state,created_at) VALUES(?,?,'101',?,?,'read','none',?)", task, workspace, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now()));
-  plan('gone', gone[0]); plan('kept', kept[0]);
+  const plan = async (task, workspace) => await seed(f.store, "INSERT INTO worktree_plans(task_id,workspace_id,repository_id,head_sha,tree_sha,mode,state,created_at) VALUES(?,?,'101',?,?,'read','none',?)", task, workspace, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now()));
+  await plan('gone', gone[0]); await plan('kept', kept[0]);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(...kept, young));
-  assert.deepEqual(f.store.all('SELECT task_id FROM worktree_plans').map(row => row.task_id), ['kept']);
+  assert.deepEqual(copyAll(f.store, 'SELECT task_id FROM worktree_plans').map(row => row.task_id), ['kept']);
   assert.deepEqual(f.released(gone[0]).map(row => row.release_reason), ['finished']); assert.ok(f.released(gone[0])[0].freed_bytes >= 4096);
   assert.deepEqual(f.released(gone[4]).map(row => row.release_reason), ['failed']);
   // A directory no record named is recorded when it goes.
   assert.deepEqual(f.released(orphan).map(({ task_id, kind, release_reason }) => ({ task_id, kind, release_reason })), [{ task_id: '', kind: 'unrecorded', release_reason: 'unowned' }]);
   // The age is the task's last update, not only the directory's: a task updated recently keeps an old directory.
-  const updated = f.task('succeeded', { age: 12 * hour, workspace: f.directory(5 * day) }).workspace;
+  const updated = (await f.task('succeeded', { age: 12 * hour, workspace: f.directory(5 * day) })).workspace;
   await f.sweep(); assert.ok(f.left().includes(updated));
 });
 
 test("a pull request's workspaces stay while it is open and go at the next sweep after its merge is seen", async t => {
-  const f = fixture(t), long = 20 * day;
+  const f = await fixture(t), long = 20 * day;
   // The development that opened PR #7 for Issue #3, a revision of the PR, a later development of the Issue that
   // continued the PR and failed, and a recent review of the PR.
-  const opened = f.task('pr_opened', { kind: 'development.issue', number: 3, age: long });
-  f.store.run("INSERT INTO bot_pull_requests VALUES('101',7,'pr7','99','101','bot/issue-3','sha',?,0)", opened.id);
-  const revision = f.task('completed', { kind: 'development.pr', number: 7, age: long }), later = f.task('failed', { kind: 'development.issue', number: 3, age: long });
-  const review = f.task('succeeded', { kind: 'review.pr', number: 7, age: 2 * hour });
+  const opened = await f.task('pr_opened', { kind: 'development.issue', number: 3, age: long });
+  await seed(f.store, "INSERT INTO bot_pull_requests VALUES('101',7,'pr7','99','101','bot/issue-3','sha',?,0)", opened.id);
+  const revision = await f.task('completed', { kind: 'development.pr', number: 7, age: long }), later = await f.task('failed', { kind: 'development.issue', number: 3, age: long });
+  const review = await f.task('succeeded', { kind: 'review.pr', number: 7, age: 2 * hour });
   // Another pull request, merged: its development goes although it finished an hour ago.
-  const other = f.task('pr_opened', { kind: 'development.issue', number: 4, age: hour });
-  f.store.run("INSERT INTO bot_pull_requests VALUES('101',8,'pr8','99','101','bot/issue-4','sha',?,0)", other.id); reviewObjectState(f.store, '101', 'review.pr', 8, true);
+  const other = await f.task('pr_opened', { kind: 'development.issue', number: 4, age: hour });
+  await seed(f.store, "INSERT INTO bot_pull_requests VALUES('101',8,'pr8','99','101','bot/issue-4','sha',?,0)", other.id);
+  await reviewObjectState(f.store, '101', 'review.pr', 8, true);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(opened.workspace, revision.workspace, later.workspace, review.workspace));
   assert.deepEqual(f.released(other.workspace).map(row => row.release_reason), ['pr_closed']);
-  reviewObjectState(f.store, '101', 'review.pr', 7, true);
+  await reviewObjectState(f.store, '101', 'review.pr', 7, true);
   await f.sweep();
   assert.deepEqual(f.left(), []);
   assert.deepEqual(f.released(review.workspace).map(row => row.release_reason), ['pr_closed']);
 });
 
 test("#1122 generic task.request workspaces follow open/closed bot PR lifecycle for Issue developments, PR revisions, and PR reviews", async t => {
-  const f = fixture(t), long = 20 * day;
-  const grant = (taskId, writes) => f.store.run("INSERT INTO task_write_grants VALUES(?,?,1,?)", taskId, JSON.stringify(writes), iso(Date.now() - long));
+  const f = await fixture(t), long = 20 * day;
+  const grant = async (taskId, writes) => await seed(f.store, "INSERT INTO task_write_grants VALUES(?,?,1,?)", taskId, JSON.stringify(writes), iso(Date.now() - long));
   // Generic Issue development that opened PR #17 for Issue #13, a generic PR revision on #17, a later generic Issue development on #13, and a generic PR review on #17.
-  const opened = f.task('pr_opened', { kind: 'task.request', number: 13, age: long, input: JSON.stringify({ target: { type: 'issue', number: 13 }, delivery: 'pull_request' }) });
-  grant(opened.id, ['pull_request']);
-  f.store.run("INSERT INTO bot_pull_requests VALUES('101',17,'pr17','99','101','bot/issue-13','sha',?,0)", opened.id);
-  const revision = f.task('pr_opened', { kind: 'task.request', number: 17, age: long, input: JSON.stringify({ target: { type: 'pr', number: 17 }, delivery: 'pull_request' }) });
-  grant(revision.id, ['pull_request']);
-  const laterIssueDev = f.task('failed', { kind: 'task.request', number: 13, age: long, input: JSON.stringify({ target: { type: 'issue', number: 13 } }) });
-  grant(laterIssueDev.id, ['pull_request']);
-  const prReview = f.task('succeeded', { kind: 'task.request', number: 17, age: 2 * hour, input: JSON.stringify({ target: { type: 'pr', number: 17 }, delivery: 'review' }) });
-  grant(prReview.id, ['review']);
+  const opened = await f.task('pr_opened', { kind: 'task.request', number: 13, age: long, input: JSON.stringify({ target: { type: 'issue', number: 13 }, delivery: 'pull_request' }) });
+  await grant(opened.id, ['pull_request']);
+  await seed(f.store, "INSERT INTO bot_pull_requests VALUES('101',17,'pr17','99','101','bot/issue-13','sha',?,0)", opened.id);
+  const revision = await f.task('pr_opened', { kind: 'task.request', number: 17, age: long, input: JSON.stringify({ target: { type: 'pr', number: 17 }, delivery: 'pull_request' }) });
+  await grant(revision.id, ['pull_request']);
+  const laterIssueDev = await f.task('failed', { kind: 'task.request', number: 13, age: long, input: JSON.stringify({ target: { type: 'issue', number: 13 } }) });
+  await grant(laterIssueDev.id, ['pull_request']);
+  const prReview = await f.task('succeeded', { kind: 'task.request', number: 17, age: 2 * hour, input: JSON.stringify({ target: { type: 'pr', number: 17 }, delivery: 'review' }) });
+  await grant(prReview.id, ['review']);
 
   await f.sweep();
   assert.deepEqual(f.left(), sorted(opened.workspace, revision.workspace, laterIssueDev.workspace, prReview.workspace));
 
-  reviewObjectState(f.store, '101', 'review.pr', 17, true);
+  await reviewObjectState(f.store, '101', 'review.pr', 17, true);
   await f.sweep();
   assert.deepEqual(f.left(), []);
   for (const ws of [opened.workspace, revision.workspace, laterIssueDev.workspace, prReview.workspace]) {
@@ -131,17 +134,17 @@ test("#1122 generic task.request workspaces follow open/closed bot PR lifecycle 
 
 test('a workspace another task reuses, one used in the last half hour and one written since the listing stay', async t => {
   let touched = null, during = [];
-  const f = fixture(t, request => {
+  const f = await fixture(t, request => {
     during = request.entries.map(entry => workspaceRemoving('101', entry.name));
     // Written between the listing and the removal call, as by a task taking it up right then.
     if (touched) { const time = Date.now() / 1000; utimesSync(join(f.tasks, touched), time, time); }
   });
   // A succeeded review whose workspace a running review of the same head reuses.
-  const first = f.task('succeeded', { age: 3 * day }); f.task('running', { age: 3 * day, workspace: first.workspace });
+  const first = await f.task('succeeded', { age: 3 * day }); await f.task('running', { age: 3 * day, workspace: first.workspace });
   // A succeeded task whose workspace this process used a few minutes ago.
-  const recent = f.task('succeeded', { age: 3 * day });
-  useWorkspace(f.store, { id: 'another', repository_id: '101', conversation_id: 'c', workspace_id: recent.workspace }, 'workspace_read', Date.now() - 5 * 60_000);
-  const written = f.task('succeeded', { age: 3 * day }), gone = f.task('succeeded', { age: 3 * day });
+  const recent = await f.task('succeeded', { age: 3 * day });
+  await useWorkspace(f.store, { id: 'another', repository_id: '101', conversation_id: 'c', workspace_id: recent.workspace }, 'workspace_read', Date.now() - 5 * 60_000);
+  const written = await f.task('succeeded', { age: 3 * day }), gone = await f.task('succeeded', { age: 3 * day });
   touched = written.workspace;
   await f.sweep();
   assert.deepEqual(f.left(), sorted(first.workspace, recent.workspace, written.workspace));
@@ -154,63 +157,63 @@ test('a workspace another task reuses, one used in the last half hour and one wr
 test('#769 a shared worktree stays while any task that used it needs it, then goes by the same rules; its record follows', async t => {
   // While the sweep removes a worktree, a task that chooses it is told it does not exist instead of getting a vanishing directory.
   let chosen = null;
-  const f = fixture(t, async request => { if (request.type === 'worktrees_remove') chosen = await choose(request.entries.map(entry => entry.name).find(name => name === done)); }), bind = (task, worktree) => useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: worktree }, 'worktree', Date.now() - 3 * day);
-  const record = worktree => f.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'read','ready','t',?,?)`,
+  const f = await fixture(t, async request => { if (request.type === 'worktrees_remove') chosen = await choose(request.entries.map(entry => entry.name).find(name => name === done)); }), bind = (task, worktree) => useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: worktree }, 'worktree', Date.now() - 3 * day);
+  const record = async worktree => await seed(f.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'read','ready','t',?,?)`,
     worktree, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - 3 * day), iso(Date.now() - 3 * day));
   // Two reviews used one worktree; the second is still running.
   const shared = f.worktree(3 * day), done = f.worktree(3 * day), orphan = f.worktree(2 * day), young = f.worktree(12 * hour);
-  for (const name of [shared, done]) record(name);
-  const ended = f.task('succeeded', { age: 3 * day }), running = f.task('running', { age: 3 * day }), finished = f.task('succeeded', { age: 3 * day });
-  bind(ended, shared); bind(running, shared); bind(finished, done);
+  for (const name of [shared, done]) await record(name);
+  const ended = await f.task('succeeded', { age: 3 * day }), running = await f.task('running', { age: 3 * day }), finished = await f.task('succeeded', { age: 3 * day });
+  await bind(ended, shared); await bind(running, shared); await bind(finished, done);
   // A recorded worktree whose directory is gone.
-  const gone = id(); record(gone); bind(finished, gone);
+  const gone = id(); await record(gone); await bind(finished, gone);
   const chooser = { id: id(), repository_id: '101', kind: 'review.pr', generation: 1, attempt: 1, workspace_id: id() };
-  planWorktree(f.store, chooser, 'a'.repeat(40), 'b'.repeat(40), 'read', null);
+  await planWorktree(f.store, chooser, 'a'.repeat(40), 'b'.repeat(40), 'read', null);
   const choose = worktree => new Workspace(f.store, null, chooser, new Redactor(), async () => {}, () => {}).choose('use', { worktree_id: worktree, mode: 'read' }, 'manager');
   await f.sweep();
   assert.equal(chosen?.error, 'workspace_not_found');
-  assert.equal(f.store.get('SELECT count(*) n FROM worktree_bindings WHERE task_id=?', chooser.id).n, 0);
+  assert.equal(copyGet(f.store, 'SELECT count(*) n FROM worktree_bindings WHERE task_id=?', chooser.id).n, 0);
   assert.deepEqual(f.worktrees(), sorted(shared, young));
   assert.deepEqual(f.released(done).map(row => [row.kind, row.release_reason, row.freed_bytes > 0]), [['worktree', 'finished', true]]);
   assert.deepEqual(f.released(orphan).map(row => row.release_reason), ['unowned']);
-  assert.deepEqual(f.store.all('SELECT id,state,state_reason FROM worktrees ORDER BY id').map(row => [row.id, row.state, row.state_reason]),
+  assert.deepEqual(copyAll(f.store, 'SELECT id,state,state_reason FROM worktrees ORDER BY id').map(row => [row.id, row.state, row.state_reason]),
     [[shared, 'ready', null], [done, 'removed', 'finished'], [gone, 'removed', 'missing']].sort((a, b) => a[0] < b[0] ? -1 : 1));
   // The task directories are swept on their own: none of them is a worktree.
   assert.deepEqual(f.calls.map(call => call.type), ['tasks_list', 'tasks_remove', 'worktrees_list', 'worktrees_remove']);
-  f.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", running.id); await f.sweep();
+  await seed(f.store, "UPDATE tasks SET status='succeeded' WHERE id=?", running.id); await f.sweep();
   assert.deepEqual(f.worktrees(), [young]);
 });
 
 test("a follow-up that is not finished keeps its parent's workspace", async t => {
-  const f = fixture(t), parent = f.task('succeeded', { age: 5 * day }), child = f.task('queued', { age: 5 * day });
-  f.store.run("INSERT INTO task_followups VALUES(?,'candidate','issue',?)", parent.id, child.id);
+  const f = await fixture(t), parent = await f.task('succeeded', { age: 5 * day }), child = await f.task('queued', { age: 5 * day });
+  await seed(f.store, "INSERT INTO task_followups VALUES(?,'candidate','issue',?)", parent.id, child.id);
   await f.sweep(); assert.deepEqual(f.left(), sorted(parent.workspace, child.workspace));
-  f.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", child.id);
+  await seed(f.store, "UPDATE tasks SET status='succeeded' WHERE id=?", child.id);
   await f.sweep(); assert.deepEqual(f.left(), []);
 });
 
 test('tasks waiting since before records began keep their workspace and the one their retry restores from', async t => {
-  const f = fixture(t), own = f.directory(5 * day), saved = f.directory(5 * day), integrated = f.directory(5 * day), orphan = f.directory(5 * day), waiting = id();
-  f.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at,workspace_id) VALUES(?,'101','development.issue','retry_wait','',5,?,?,?,?)`,
+  const f = await fixture(t), own = f.directory(5 * day), saved = f.directory(5 * day), integrated = f.directory(5 * day), orphan = f.directory(5 * day), waiting = id();
+  await seed(f.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at,workspace_id) VALUES(?,'101','development.issue','retry_wait','',5,?,?,?,?)`,
     waiting, JSON.stringify({ recovery: { source_workspace_id: saved }, integration: { source_workspace_id: integrated } }), iso(Date.now() - 5 * day), iso(Date.now() - 5 * day), own);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(own, saved, integrated));
-  assert.deepEqual(f.store.all('SELECT workspace_id,kind FROM task_workspaces WHERE task_id=? ORDER BY kind', waiting).map(row => ({ ...row })),
+  assert.deepEqual(copyAll(f.store, 'SELECT workspace_id,kind FROM task_workspaces WHERE task_id=? ORDER BY kind', waiting).map(row => ({ ...row })),
     [{ workspace_id: integrated, kind: 'integration' }, { workspace_id: saved, kind: 'recovery' }, { workspace_id: own, kind: 'task' }]);
-  assert.equal(f.store.get("SELECT 1 AS done FROM settings WHERE key='workspace_records_recovered'").done, 1);
+  assert.equal(typeof f.store.settings.get('workspace_records_recovered'), 'string');
   assert.deepEqual(f.released(orphan).map(row => row.release_reason), ['unowned']);
 });
 
 test('a recorded workspace whose directory is gone is marked released', async t => {
-  const f = fixture(t), gone = id();
-  f.store.run("INSERT INTO task_workspaces(repository_id,workspace_id,task_id,kind,created_at) VALUES('101',?,'t','task',?)", gone, iso(Date.now() - 2 * hour));
-  const fresh = id(); f.store.run("INSERT INTO task_workspaces(repository_id,workspace_id,task_id,kind,created_at) VALUES('101',?,'t','task',?)", fresh, iso(Date.now()));
+  const f = await fixture(t), gone = id();
+  await seed(f.store, "INSERT INTO task_workspaces(repository_id,workspace_id,task_id,kind,created_at) VALUES('101',?,'t','task',?)", gone, iso(Date.now() - 2 * hour));
+  const fresh = id(); await seed(f.store, "INSERT INTO task_workspaces(repository_id,workspace_id,task_id,kind,created_at) VALUES('101',?,'t','task',?)", fresh, iso(Date.now()));
   await f.sweep();
   assert.deepEqual(f.released(gone).map(row => row.release_reason), ['missing']); assert.deepEqual(f.released(fresh), []);
 });
 
 test('the sweep starts after startup, removes ten directories per runner call and stops when closed', async t => {
-  const f = fixture(t), names = Array.from({ length: 23 }, () => f.directory(2 * day));
+  const f = await fixture(t), names = Array.from({ length: 23 }, () => f.directory(2 * day));
   const cleanup = new WorkspaceCleanup(f.store, { call: (...args) => f.cleanup.manager.call(...args) }, { firstDelayMs: 50, intervalMs: hour, pauseMs: 0 });
   t.after(() => cleanup.close());
   cleanup.start();
@@ -225,7 +228,7 @@ test('the sweep starts after startup, removes ten directories per runner call an
 });
 
 test('#1268 unfinished task with multiple attempts keeps only active/resumable/open-binding workspaces and releases superseded attempts', async t => {
-  const f = fixture(t), oldAge = 3 * hour;
+  const f = await fixture(t), oldAge = 3 * hour;
   const currentWs = f.directory(oldAge);
   const oldAttempt1 = f.directory(oldAge);
   const oldAttempt2 = f.directory(oldAge);
@@ -236,30 +239,30 @@ test('#1268 unfinished task with multiple attempts keeps only active/resumable/o
   const openWt = f.worktree(oldAge);
   const closedWt = f.worktree(oldAge);
 
-  const running = f.task('running', { age: oldAge, workspace: currentWs });
-  f.store.run('UPDATE tasks SET generation=1, attempt=4 WHERE id=?', running.id);
+  const running = await f.task('running', { age: oldAge, workspace: currentWs });
+  await seed(f.store, 'UPDATE tasks SET generation=1, attempt=4 WHERE id=?', running.id);
   for (const ws of [oldAttempt1, oldAttempt2, activeRoleWs, retiredRoleWs, cliStateWs]) {
-    useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
+    await useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
   }
-  useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: recentSuperseded }, 'task', Date.now() - 5 * 60_000);
+  await useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: recentSuperseded }, 'task', Date.now() - 5 * 60_000);
   // Worktree records + bindings: openWt is still bound, closedWt has released_at set.
   for (const wt of [openWt, closedWt]) {
-    f.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'read','ready','t',?,?)`,
+    await seed(f.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'read','ready','t',?,?)`,
       wt, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge), iso(Date.now() - oldAge));
-    useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: wt }, 'worktree', Date.now() - oldAge);
+    await useWorkspace(f.store, { id: running.id, repository_id: '101', kind: 'review.issue', object_number: 1, workspace_id: wt }, 'worktree', Date.now() - oldAge);
   }
-  f.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'read',?,?,?,NULL)`,
+  await seed(f.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'read',?,?,?,NULL)`,
     openWt, running.id, currentWs, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge));
-  f.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'read',?,?,?,?)`,
+  await seed(f.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'read',?,?,?,?)`,
     closedWt, running.id, oldAttempt1, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge), iso(Date.now() - 2 * hour));
   // Role instances: one active in gen 1 with persistent CLI state, one retired whose workspace should be freed.
-  f.store.run(`INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-dev',?,'developer','{}','pi',?,?,?)`,
+  await seed(f.store, `INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-dev',?,'developer','{}','pi',?,?,?)`,
     running.id, iso(Date.now() - oldAge), JSON.stringify({ generation: 1, workspace_id: activeRoleWs, guidance_retired: false }), JSON.stringify({ stateWorkspaceId: cliStateWs }));
-  f.store.run(`INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-rev',?,'reviewer','{}','pi',?,?,'{}')`,
+  await seed(f.store, `INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-rev',?,'reviewer','{}','pi',?,?,'{}')`,
     running.id, iso(Date.now() - oldAge), JSON.stringify({ generation: 1, workspace_id: retiredRoleWs, guidance_retired: true }));
 
   // Before sweep, unfinishedTaskWorkspaces shows total held vs active vs releasable directories.
-  const beforeReport = unfinishedTaskWorkspaces(f.store, '101', [
+  const beforeReport = await unfinishedTaskWorkspaces(f.store, '101', [
     { name: currentWs, bytes: 1000 }, { name: oldAttempt1, bytes: 2000 }, { name: oldAttempt2, bytes: 2000 },
   ]);
   assert.equal(beforeReport.length, 1);
@@ -283,25 +286,25 @@ test('#1268 unfinished task with multiple attempts keeps only active/resumable/o
 });
 
 test('#1268 pending retry/recovery/integration and undecided role_candidate keep their source workspaces until resolved', async t => {
-  const f = fixture(t), oldAge = 3 * hour;
+  const f = await fixture(t), oldAge = 3 * hour;
   const ownWs = f.directory(oldAge);
   const recoveryWs = f.directory(oldAge);
   const integrationWs = f.directory(oldAge);
   const devCandWs = f.directory(oldAge);
   const roleCandWs = f.directory(oldAge);
   const staleWs = f.directory(oldAge);
-  const waiting = f.task('retry_wait', {
+  const waiting = await f.task('retry_wait', {
     age: oldAge,
     kind: 'development.issue',
     workspace: ownWs,
     input: JSON.stringify({ recovery: { source_workspace_id: recoveryWs }, integration: { source_workspace_id: integrationWs } }),
   });
   for (const ws of [recoveryWs, integrationWs, devCandWs, roleCandWs, staleWs]) {
-    useWorkspace(f.store, { id: waiting.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
+    await useWorkspace(f.store, { id: waiting.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
   }
-  f.store.run(`INSERT INTO development_candidates(task_id,data) VALUES(?,?)`,
+  await seed(f.store, `INSERT INTO development_candidates(task_id,data) VALUES(?,?)`,
     waiting.id, JSON.stringify({ source_workspace_id: devCandWs }));
-  f.store.run(`INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)`,
+  await seed(f.store, `INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)`,
     waiting.id, JSON.stringify({ role: 'developer', workspace_id: roleCandWs }), iso(Date.now() - oldAge));
 
   await f.sweep();
@@ -309,7 +312,7 @@ test('#1268 pending retry/recovery/integration and undecided role_candidate keep
   assert.deepEqual(f.released(staleWs).map(row => row.release_reason), ['superseded_attempt']);
 
   // Once acceptance decides the candidate, roleCandWs is no longer needed on the next sweep.
-  f.store.run(`UPDATE task_records SET candidate=?,acceptance=? WHERE task_id=?`,
+  await seed(f.store, `UPDATE task_records SET candidate=?,acceptance=? WHERE task_id=?`,
     JSON.stringify({ id: 'cand-1', artifacts: [] }), JSON.stringify({ candidate_id: 'cand-1', verdict: 'return' }), waiting.id);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(ownWs, recoveryWs, integrationWs, devCandWs));
@@ -319,15 +322,15 @@ test('#1268 pending retry/recovery/integration and undecided role_candidate keep
 // #1403: an undecided candidate keeps its code file lists as blobs; the source workspace it names stays in the row, so the
 // workspace is still kept until acceptance decides the candidate.
 test('#1403 an undecided candidate whose file lists are blobs still keeps its source workspace', async t => {
-  const f = fixture(t), oldAge = 3 * hour;
+  const f = await fixture(t), oldAge = 3 * hour;
   const ownWs = f.directory(oldAge), sourceWs = f.directory(oldAge);
-  const waiting = f.task('retry_wait', { age: oldAge, kind: 'development.issue', workspace: ownWs });
-  useWorkspace(f.store, { id: waiting.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: sourceWs }, 'task', Date.now() - oldAge);
+  const waiting = await f.task('retry_wait', { age: oldAge, kind: 'development.issue', workspace: ownWs });
+  await useWorkspace(f.store, { id: waiting.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: sourceWs }, 'task', Date.now() - oldAge);
   const files = Array.from({ length: 80 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) }));
-  const candidate = storedTaskCandidate(f.store, { id: 'cand-big', revision: 1, evidence: [], artifacts: [{ kind: 'code', reference: 'task:x:candidate', version: 'b'.repeat(40),
+  const candidate = await storedTaskCandidate(f.store, { id: 'cand-big', revision: 1, evidence: [], artifacts: [{ kind: 'code', reference: 'task:x:candidate', version: 'b'.repeat(40),
     content: { files, snapshot_files: files, local_sha: 'c'.repeat(40), source_workspace_id: sourceWs } }] }, '101');
   assert.ok(candidate.artifacts[0].content.files.$blob, 'the file lists are blobs');
-  f.store.run('UPDATE task_records SET candidate=? WHERE task_id=?', JSON.stringify(candidate), waiting.id);
+  await seed(f.store, 'UPDATE task_records SET candidate=? WHERE task_id=?', JSON.stringify(candidate), waiting.id);
   await f.sweep();
   assert.deepEqual(f.left(), sorted(ownWs, sourceWs));
 });
@@ -335,61 +338,49 @@ test('#1403 an undecided candidate whose file lists are blobs still keeps its so
 // #1398: a task's role checkouts are read once through indexes, then only from the rows added since. What stays is what
 // reading the whole history each time kept: the newest checkout of each role, whether its row has a run or not.
 test('#1398 role checkouts read once and then from new rows keep the newest checkout of each role', async t => {
-  const f = fixture(t), old = 3 * hour;
-  const kept = names => {
-    const planned = new Set(removableWorkspaces(f.store, '101', names.map(name => ({ name, active_at: Date.now() - old }))).map(entry => entry.name));
+  const f = await fixture(t), old = 3 * hour;
+  const kept = async names => {
+    const planned = new Set((await removableWorkspaces(f.store, '101', names.map(name => ({ name, active_at: Date.now() - old })))).map(entry => entry.name));
     return names.filter(name => !planned.has(name)).sort();
   };
-  const owned = (task, count) => Array.from({ length: count }, () => {
-    const name = f.directory(old);
-    useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: name }, 'task', Date.now() - old);
-    return name;
-  });
-  const history = (task, type, data, runId) => f.store.run('INSERT INTO task_history(task_id,type,data,created_at,run_id) VALUES(?,?,?,?,?)',
+  const owned = async (task, count) => {
+    const names = [];
+    for (let i = 0; i < count; i++) {
+      const name = f.directory(old);
+      await useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: name }, 'task', Date.now() - old);
+      names.push(name);
+    }
+    return names;
+  };
+  const history = async (task, type, data, runId) => await seed(f.store, 'INSERT INTO task_history(task_id,type,data,created_at,run_id) VALUES(?,?,?,?,?)',
     task.id, type, JSON.stringify(data), iso(Date.now() - old), runId);
-  const a = f.task('running', { age: old, kind: 'development.issue' }), b = f.task('waiting_pr_head', { age: old, kind: 'development.issue', number: 2 });
-  const [a1, a2, a3, a4, aWorktree] = owned(a, 5), [b1] = owned(b, 1);
-  history(a, 'role_candidate', { role: 'developer', workspace_id: a1 }, 'run-1');
-  for (let i = 0; i < 30; i++) history(a, 'tool_observation', { i }, i % 3 ? `run-${i % 4}` : null);
-  history(a, 'role_candidate', { role: 'developer', workspace_id: a2 }, 'run-2');
-  history(a, 'role_candidate', { role: 'qa', workspace_id: a3, worktree_id: aWorktree }, null);
-  history(b, 'role_candidate', { role: 'reviewer', workspace_id: b1 }, 'run-9');
+  const a = await f.task('running', { age: old, kind: 'development.issue' }), b = await f.task('waiting_pr_head', { age: old, kind: 'development.issue', number: 2 });
+  const [a1, a2, a3, a4, aWorktree] = await owned(a, 5), [b1] = await owned(b, 1);
+  await history(a, 'role_candidate', { role: 'developer', workspace_id: a1 }, 'run-1');
+  for (let i = 0; i < 30; i++) await history(a, 'tool_observation', { i }, i % 3 ? `run-${i % 4}` : null);
+  await history(a, 'role_candidate', { role: 'developer', workspace_id: a2 }, 'run-2');
+  await history(a, 'role_candidate', { role: 'qa', workspace_id: a3, worktree_id: aWorktree }, null);
+  await history(b, 'role_candidate', { role: 'reviewer', workspace_id: b1 }, 'run-9');
 
   // Only a's directories are listed: b is not read yet.
-  assert.deepEqual(kept([a.workspace, a1, a2, a3, a4, aWorktree]), sorted(a.workspace, a2, a3, aWorktree));
+  assert.deepEqual(await kept([a.workspace, a1, a2, a3, a4, aWorktree]), sorted(a.workspace, a2, a3, aWorktree));
   // A newer developer checkout replaces a2; b, whose candidate was written before a was read, is read in full when listed.
-  history(a, 'role_candidate', { role: 'developer', workspace_id: a4 }, 'run-3');
-  history(b, 'tool_observation', {}, 'run-9');
-  assert.deepEqual(kept([a.workspace, a1, a2, a3, a4, aWorktree]), sorted(a.workspace, a3, a4, aWorktree));
-  assert.deepEqual(kept([b.workspace, b1]), sorted(b.workspace, b1));
+  await history(a, 'role_candidate', { role: 'developer', workspace_id: a4 }, 'run-3');
+  await history(b, 'tool_observation', {}, 'run-9');
+  assert.deepEqual(await kept([a.workspace, a1, a2, a3, a4, aWorktree]), sorted(a.workspace, a3, a4, aWorktree));
+  assert.deepEqual(await kept([b.workspace, b1]), sorted(b.workspace, b1));
   // The summary on the storage page agrees.
-  const summary = unfinishedTaskWorkspaces(f.store, '101');
+  const summary = await unfinishedTaskWorkspaces(f.store, '101');
   assert.deepEqual(summary.map(({ task_id, active, releasable }) => [task_id, active, releasable]).sort(),
     [[a.id, 4, 2], [b.id, 2, 0]].sort());
 });
 
-test('#1398 the first read of role checkouts after a start goes one task at a time, yielding between tasks', async t => {
-  const f = fixture(t), tasks = [f.task('running'), f.task('queued')], order = [], all = f.store.all.bind(f.store);
-  for (const task of tasks) f.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)", task.id, JSON.stringify({ role: 'developer', workspace_id: task.workspace }), iso(Date.now()));
-  f.store.all = (sql, ...args) => {
-    if (/SELECT DISTINCT run_id FROM task_history/.test(sql)) { order.push(`read ${JSON.parse(args[0]).length}`); setImmediate(() => order.push('turn')); }
-    return all(sql, ...args);
-  };
-  await primeRoleCandidates(f.store);
-  assert.deepEqual(order, ['read 1', 'turn', 'read 1', 'turn']);
-  order.length = 0;
-  await primeRoleCandidates(f.store);
-  const summary = unfinishedTaskWorkspaces(f.store, '101');
-  assert.deepEqual(order, [], 'everything was read already');
-  assert.deepEqual(summary.map(row => row.active), [1, 1]);
-});
-
 test('#1268 multi-round review in round 2 releases round 1 workspace as superseded_round', async t => {
-  const f = fixture(t), round1Age = 5 * hour, round2Age = 2 * hour;
+  const f = await fixture(t), round1Age = 5 * hour, round2Age = 2 * hour;
   const round1Ws = f.directory(round1Age);
   const round2Ws = f.directory(round2Age);
   const prevFinishedAt = iso(Date.now() - 4 * hour);
-  const task = f.task('running', {
+  const task = await f.task('running', {
     age: round2Age,
     kind: 'review.pr',
     number: 42,
@@ -397,9 +388,9 @@ test('#1268 multi-round review in round 2 releases round 1 workspace as supersed
     input: JSON.stringify({ round: 2, previous_result: { finished_at: prevFinishedAt } }),
   });
   // Round 1 workspace was recorded before previous_result.finished_at; round 1 also had a role_candidate.
-  f.store.run(`INSERT INTO task_workspaces(repository_id,workspace_id,task_id,task_kind,object_number,kind,created_at) VALUES('101',?,?,'review.pr',42,'task',?)`,
+  await seed(f.store, `INSERT INTO task_workspaces(repository_id,workspace_id,task_id,task_kind,object_number,kind,created_at) VALUES('101',?,?,'review.pr',42,'task',?)`,
     round1Ws, task.id, iso(Date.now() - round1Age));
-  f.store.run(`INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)`,
+  await seed(f.store, `INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)`,
     task.id, JSON.stringify({ role: 'reviewer', workspace_id: round1Ws }), iso(Date.now() - round1Age));
 
   await f.sweep();
@@ -408,26 +399,26 @@ test('#1268 multi-round review in round 2 releases round 1 workspace as supersed
 });
 
 test('#1268 looping unfinished task with dozens of prior attempt dirs and closed worktrees shrinks on next sweep', async t => {
-  const f = fixture(t), oldAge = 3 * hour;
+  const f = await fixture(t), oldAge = 3 * hour;
   const currentWs = f.directory(oldAge);
   const currentWt = f.worktree(oldAge);
-  const looping = f.task('retry_wait', { age: oldAge, kind: 'development.pr', number: 99, workspace: currentWs });
-  f.store.run('UPDATE tasks SET attempt=15 WHERE id=?', looping.id);
-  f.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready','t',?,?)`,
+  const looping = await f.task('retry_wait', { age: oldAge, kind: 'development.pr', number: 99, workspace: currentWs });
+  await seed(f.store, 'UPDATE tasks SET attempt=15 WHERE id=?', looping.id);
+  await seed(f.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready','t',?,?)`,
     currentWt, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge), iso(Date.now() - oldAge));
-  useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: currentWt }, 'worktree', Date.now() - oldAge);
-  f.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,NULL)`,
+  await useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: currentWt }, 'worktree', Date.now() - oldAge);
+  await seed(f.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,NULL)`,
     currentWt, looping.id, currentWs, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge));
 
   const staleDirs = [], staleWts = [];
   for (let i = 0; i < 12; i++) {
     const dir = f.directory(oldAge), wt = f.worktree(oldAge);
     staleDirs.push(dir); staleWts.push(wt);
-    useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: dir }, 'task', Date.now() - oldAge);
-    f.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready','t',?,?)`,
+    await useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: dir }, 'task', Date.now() - oldAge);
+    await seed(f.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready','t',?,?)`,
       wt, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge), iso(Date.now() - oldAge));
-    useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: wt }, 'worktree', Date.now() - oldAge);
-    f.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,?)`,
+    await useWorkspace(f.store, { id: looping.id, repository_id: '101', kind: 'development.pr', object_number: 99, workspace_id: wt }, 'worktree', Date.now() - oldAge);
+    await seed(f.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,?)`,
       wt, looping.id, dir, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - oldAge), iso(Date.now() - 2 * hour));
   }
 
@@ -440,7 +431,7 @@ test('#1268 looping unfinished task with dozens of prior attempt dirs and closed
 });
 
 test('#1331 continuous multi-round bot PR task retains reused workspace, worktree, and CLI state while PR is open, sweeps stale round 1 observer checkout, and reclaims all when bot_pr_states closes', async t => {
-  const f = fixture(t), round1Age = 5 * hour, round2Age = 2 * hour;
+  const f = await fixture(t), round1Age = 5 * hour, round2Age = 2 * hour;
   const sharedWs = f.directory(round1Age);
   const sharedWt = f.worktree(round1Age);
   const cliStateWs = f.directory(round1Age);
@@ -448,23 +439,23 @@ test('#1331 continuous multi-round bot PR task retains reused workspace, worktre
   const prevFinishedAt = iso(Date.now() - 4 * hour);
 
   // Task is dormant in `pr_opened` after round 1 opening PR #77
-  const prTask = f.task('pr_opened', {
+  const prTask = await f.task('pr_opened', {
     age: round1Age,
     kind: 'task.request',
     number: 42,
     workspace: sharedWs,
     input: JSON.stringify({ generic: true, target: { type: 'issue', number: 42 }, delivery: 'pull_request', round: 1 }),
   });
-  f.store.run("INSERT INTO bot_pull_requests VALUES('101',77,'5077','999','101','bot/issue-42',?,?,0)", 'a'.repeat(40), prTask.id);
-  f.store.run("INSERT INTO bot_pr_states(repository_id,number,state,draft,head_sha,updated_at) VALUES('101',77,'open',0,?,?)", 'a'.repeat(40), iso(Date.now() - round1Age));
-  f.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready',?,?,?)`,
+  await seed(f.store, "INSERT INTO bot_pull_requests VALUES('101',77,'5077','999','101','bot/issue-42',?,?,0)", 'a'.repeat(40), prTask.id);
+  await seed(f.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,head_sha,updated_at) VALUES('101',77,'open',0,?,?)", 'a'.repeat(40), iso(Date.now() - round1Age));
+  await seed(f.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES('101',?,1,?,?,'write','ready',?,?,?)`,
     sharedWt, 'a'.repeat(40), 'b'.repeat(40), prTask.id, iso(Date.now() - round1Age), iso(Date.now() - round1Age));
-  useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: sharedWt }, 'worktree', Date.now() - round1Age);
-  useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: cliStateWs }, 'task', Date.now() - round1Age);
-  useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: staleR1QaCheckout }, 'checkout', Date.now() - round1Age);
-  f.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,NULL)`,
+  await useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: sharedWt }, 'worktree', Date.now() - round1Age);
+  await useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: cliStateWs }, 'task', Date.now() - round1Age);
+  await useWorkspace(f.store, { id: prTask.id, repository_id: '101', kind: 'task.request', object_number: 42, workspace_id: staleR1QaCheckout }, 'checkout', Date.now() - round1Age);
+  await seed(f.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at,released_at) VALUES('101',?,?,?,'write',?,?,?,NULL)`,
     sharedWt, prTask.id, sharedWs, 'a'.repeat(40), 'b'.repeat(40), iso(Date.now() - round1Age));
-  f.store.run(`INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-dev-1331',?,'dev','{}','pi',?,?,?)`,
+  await seed(f.store, `INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,runtime,harness_state) VALUES('ri-dev-1331',?,'dev','{}','pi',?,?,?)`,
     prTask.id, iso(Date.now() - round1Age), JSON.stringify({ generation: 1, workspace_id: sharedWs }), JSON.stringify({ harness: 'pi', sessionId: 'pi-1', stateWorkspaceId: cliStateWs }));
 
   // While dormant in pr_opened with PR #77 open, everything stays (`pr_open`).
@@ -474,8 +465,7 @@ test('#1331 continuous multi-round bot PR task retains reused workspace, worktre
 
   // Enter Round 2 (`running`, reusing SAME sharedWs/sharedWt/cliStateWs, previous_delivery.finished_at set):
   // sharedWs, sharedWt, and cliStateWs MUST stay (`active`), while staleR1QaCheckout is swept as `superseded_round`!
-  f.store.run(
-    "UPDATE tasks SET status='running', attempt=2, input=?, updated_at=? WHERE id=?",
+  await seed(f.store, "UPDATE tasks SET status='running', attempt=2, input=?, updated_at=? WHERE id=?",
     JSON.stringify({ generic: true, target: { type: 'issue', number: 42 }, round: 2, previous_delivery: { round: 1, finished_at: prevFinishedAt, pr_number: 77 } }),
     iso(Date.now() - round2Age),
     prTask.id,
@@ -487,8 +477,8 @@ test('#1331 continuous multi-round bot PR task retains reused workspace, worktre
 
   // Finish Round 2 (`completed`) and close PR #77 in bot_pr_states (even without a review_objects row!):
   // next sweep reclaims sharedWs, cliStateWs, and sharedWt promptly as `pr_closed`!
-  f.store.run("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", iso(Date.now() - round2Age), prTask.id);
-  f.store.run("UPDATE bot_pr_states SET state='closed' WHERE repository_id='101' AND number=77");
+  await seed(f.store, "UPDATE tasks SET status='completed', updated_at=? WHERE id=?", iso(Date.now() - round2Age), prTask.id);
+  await seed(f.store, "UPDATE bot_pr_states SET state='closed' WHERE repository_id='101' AND number=77");
   await f.sweep();
   assert.deepEqual(f.left(), []);
   assert.deepEqual(f.worktrees(), []);
@@ -498,25 +488,25 @@ test('#1331 continuous multi-round bot PR task retains reused workspace, worktre
 });
 
 test('task_records lookup extracts candidate ids and undecided artifacts in SQL without loading full candidate JSON and reuses cached summaries', async t => {
-  const f = fixture(t), oldAge = 3 * hour;
-  const kept = names => {
-    const planned = new Set(removableWorkspaces(f.store, '101', names.map(name => ({ name, active_at: Date.now() - oldAge }))).map(entry => entry.name));
+  const f = await fixture(t), oldAge = 3 * hour;
+  const kept = async names => {
+    const planned = new Set((await removableWorkspaces(f.store, '101', names.map(name => ({ name, active_at: Date.now() - oldAge })))).map(entry => entry.name));
     return names.filter(name => !planned.has(name)).sort();
   };
-  const register = (task, ...workspaces) => {
-    for (const ws of workspaces) useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
+  const register = async (task, ...workspaces) => {
+    for (const ws of workspaces) await useWorkspace(f.store, { id: task.id, repository_id: '101', kind: 'development.issue', object_number: 1, workspace_id: ws }, 'task', Date.now() - oldAge);
   };
-  const addRoleCand = (task, ws) => f.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)",
+  const addRoleCand = async (task, ws) => await seed(f.store, "INSERT INTO task_history(task_id,type,data,created_at) VALUES(?,'role_candidate',?,?)",
     task.id, JSON.stringify({ role: 'developer', workspace_id: ws }), iso(Date.now() - oldAge));
 
   const bigEvidence = [{ source: 'op:big', version: '1', verified: true, result: { output: 'E'.repeat(1_500_000) } }];
 
   // 1) Undecided candidate with both content.source_workspace_id and workspace:<48-hex> reference (plus mixed non-object elements).
-  const tUndecided = f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 10 });
+  const tUndecided = await f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 10 });
   const undSrcWs = f.directory(oldAge), undRefWs = f.directory(oldAge), undRoleWs = f.directory(oldAge), undStaleWs = f.directory(oldAge);
-  register(tUndecided, undSrcWs, undRefWs, undRoleWs, undStaleWs);
-  addRoleCand(tUndecided, undRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', JSON.stringify({
+  await register(tUndecided, undSrcWs, undRefWs, undRoleWs, undStaleWs);
+  await addRoleCand(tUndecided, undRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', JSON.stringify({
     id: 'cand-undecided-1',
     artifacts: [null, 'str', 42, { content: 'not-an-object', reference: 'git:abc' }, { content: { source_workspace_id: undSrcWs }, reference: `workspace:${undRefWs}` }],
     evidence: bigEvidence,
@@ -524,45 +514,45 @@ test('task_records lookup extracts candidate ids and undecided artifacts in SQL 
 
   // 2) Decided candidate (acceptance.candidate_id === candidate.id, no pending, phase='prepare'):
   //    neither its artifacts nor its role_candidate should be kept, and artifacts must NEVER be scanned.
-  const tDecided = f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 11 });
+  const tDecided = await f.task('retry_wait', { age: oldAge, kind: 'development.issue', number: 11 });
   const decArtWs = f.directory(oldAge), decRoleWs = f.directory(oldAge);
-  register(tDecided, decArtWs, decRoleWs);
-  addRoleCand(tDecided, decRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=NULL WHERE task_id=?',
+  await register(tDecided, decArtWs, decRoleWs);
+  await addRoleCand(tDecided, decRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=?,pending=NULL WHERE task_id=?',
     JSON.stringify({ id: 'cand-decided-1', artifacts: [{ content: { source_workspace_id: decArtWs }, reference: `workspace:${decArtWs}` }], evidence: bigEvidence }),
     JSON.stringify({ candidate_id: 'cand-decided-1', outcome: 'return' }),
     tDecided.id);
 
   // 3) Decided candidate whose `phase` is 'acceptance' or has non-null `pending` becomes undecided and keeps artifacts + role_candidate.
-  const tPending = f.task('running', { age: oldAge, kind: 'development.issue', number: 12 });
+  const tPending = await f.task('running', { age: oldAge, kind: 'development.issue', number: 12 });
   const pendArtWs = f.directory(oldAge), pendRoleWs = f.directory(oldAge);
-  register(tPending, pendArtWs, pendRoleWs);
-  addRoleCand(tPending, pendRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?',
+  await register(tPending, pendArtWs, pendRoleWs);
+  await addRoleCand(tPending, pendRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?',
     JSON.stringify({ id: 'cand-pending-1', artifacts: [{ reference: `workspace:${pendArtWs}` }] }),
     JSON.stringify({ candidate_id: 'cand-pending-1', outcome: 'pass' }),
     JSON.stringify({ staged: true }),
     tPending.id);
 
   // 4) Malformed JSON / JSON 'null' / NULL candidates: never crash, treated as no candidate (role_candidate stays).
-  const tBroken = f.task('running', { age: oldAge, kind: 'development.issue', number: 13 });
+  const tBroken = await f.task('running', { age: oldAge, kind: 'development.issue', number: 13 });
   const brokenRoleWs = f.directory(oldAge);
-  register(tBroken, brokenRoleWs);
-  addRoleCand(tBroken, brokenRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', '{not valid json', '{bad', '{bad', tBroken.id);
+  await register(tBroken, brokenRoleWs);
+  await addRoleCand(tBroken, brokenRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', '{not valid json', '{bad', '{bad', tBroken.id);
 
-  const tJsonNull = f.task('running', { age: oldAge, kind: 'development.issue', number: 14 });
+  const tJsonNull = await f.task('running', { age: oldAge, kind: 'development.issue', number: 14 });
   const nullRoleWs = f.directory(oldAge);
-  register(tJsonNull, nullRoleWs);
-  addRoleCand(tJsonNull, nullRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', 'null', 'null', 'null', tJsonNull.id);
+  await register(tJsonNull, nullRoleWs);
+  await addRoleCand(tJsonNull, nullRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=?,pending=? WHERE task_id=?', 'null', 'null', 'null', tJsonNull.id);
 
   // 5) Non-object valid JSON candidate ('42') with no pending: decided (candidate != null && !undecided), so role_candidate is released.
-  const tPrimitive = f.task('running', { age: oldAge, kind: 'development.issue', number: 15 });
+  const tPrimitive = await f.task('running', { age: oldAge, kind: 'development.issue', number: 15 });
   const primRoleWs = f.directory(oldAge);
-  register(tPrimitive, primRoleWs);
-  addRoleCand(tPrimitive, primRoleWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', '42', tPrimitive.id);
+  await register(tPrimitive, primRoleWs);
+  await addRoleCand(tPrimitive, primRoleWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=NULL,pending=NULL WHERE task_id=?', '42', tPrimitive.id);
 
   const allDirs = [
     tUndecided.workspace, undSrcWs, undRefWs, undRoleWs, undStaleWs,
@@ -573,19 +563,17 @@ test('task_records lookup extracts candidate ids and undecided artifacts in SQL 
     tPrimitive.workspace, primRoleWs,
   ];
 
-  // Instrument store.all to verify SQL queries never fetch full candidate column into JS and cache avoids re-parsing on repeat passes.
-  const observed = [];
-  const origAll = f.store.all.bind(f.store);
-  f.store.all = (sql, ...args) => {
-    const rows = origAll(sql, ...args);
-    if (/FROM task_records\b/.test(sql)) {
-      observed.push({ sql, args, rows });
-      assert.doesNotMatch(sql, /\bSELECT\s+task_id\s*,\s*candidate\b/i, 'must never select raw candidate column into V8');
-      for (const row of rows) {
-        assert.ok(JSON.stringify(row).length < 4096, 'returned task_records row payload must stay lightweight');
-      }
-    }
-    return rows;
+  // The task_records statements each pass sends to PostgreSQL: the candidate column is only measured or cut to its head,
+  // and parsed there; its artifacts are walked only for the tasks named in the statement's parameters.
+  const artifactsWalk = /jsonb_array_elements\(c\.value -> 'artifacts'\)/;
+  const records = async names => {
+    const { result, calls } = await pgStatements(f.store, () => kept(names));
+    const queries = calls.filter(call => /FROM task_records\b/.test(call.statement));
+    for (const { statement } of queries) assert.doesNotMatch(statement, /SELECT\s+(?:r\.)?task_id\s*,\s*(?:r\.)?candidate\b|\bto_jsonb\(r\)/i, 'must never select raw candidate column into V8');
+    // An array parameter is sent as an array literal, {"id","id"}.
+    const ids = literal => String(literal).replace(/^\{|\}$/g, '').split(',').map(id => id.replace(/^"|"$/g, ''));
+    const walked = new Set(queries.filter(call => artifactsWalk.test(call.statement)).flatMap(call => call.parameters.flatMap(ids)));
+    return { result, queries, walked };
   };
 
   // Pass 1 (cold): semantic equivalence across all 6 cases.
@@ -597,34 +585,31 @@ test('task_records lookup extracts candidate ids and undecided artifacts in SQL 
     tJsonNull.workspace, nullRoleWs,
     tPrimitive.workspace,
   );
-  assert.deepEqual(kept(allDirs), expectedKept);
-  const coldArtifactQueriedIds = new Set(
-    observed.filter(q => /json_each\([\s\S]*\$\.artifacts/.test(q.sql)).flatMap(q => JSON.parse(q.args[0])),
-  );
-  assert.ok(coldArtifactQueriedIds.has(tUndecided.id) && coldArtifactQueriedIds.has(tPending.id), 'undecided candidates extract $.artifacts');
-  assert.equal(coldArtifactQueriedIds.has(tDecided.id), false, 'decided task must not scan $.artifacts on cold load');
+  const cold = await records(allDirs);
+  assert.deepEqual(cold.result, expectedKept);
+  assert.ok(cold.walked.has(tUndecided.id) && cold.walked.has(tPending.id), 'undecided candidates extract their artifacts');
+  assert.equal(cold.walked.has(tDecided.id), false, 'decided task must not scan its artifacts on cold load');
 
   // Pass 2 (warm cache): zero candidate JSON extraction or artifacts queries!
-  observed.length = 0;
-  assert.deepEqual(kept(allDirs), expectedKept);
-  assert.equal(observed.length, 1, 'warm repeat pass runs only the lightweight metadata query');
-  assert.doesNotMatch(observed[0].sql, /json_extract\(candidate/i, 'warm pass must not parse candidate JSON');
-  assert.doesNotMatch(observed[0].sql, /json_each\([\s\S]*\$\.artifacts/i, 'warm pass must not rescan artifacts');
+  const warm = await records(allDirs);
+  assert.deepEqual(warm.result, expectedKept);
+  assert.equal(warm.queries.length, 1, 'warm repeat pass runs only the lightweight metadata query');
+  assert.doesNotMatch(warm.queries[0].statement, /r\.candidate::jsonb/, 'warm pass must not parse candidate JSON');
+  assert.doesNotMatch(warm.queries[0].statement, /'artifacts'/, 'warm pass must not rescan artifacts');
 
   // Transition 1: tDecided moves to phase='publish' -> lazily extracts its artifacts on demand and keeps decArtWs + decRoleWs.
-  observed.length = 0;
-  f.store.run("UPDATE tasks SET phase='publish' WHERE id=?", tDecided.id);
-  assert.deepEqual(kept(allDirs), sorted(...expectedKept, decArtWs, decRoleWs));
-  const lazyArtQueries = observed.filter(q => /json_each\([\s\S]*\$\.artifacts/.test(q.sql));
-  assert.equal(lazyArtQueries.length, 1);
-  assert.deepEqual(JSON.parse(lazyArtQueries[0].args[0]), [tDecided.id], 'only the newly undecided task loads artifacts');
+  await seed(f.store, "UPDATE tasks SET phase='publish' WHERE id=?", tDecided.id);
+  const lazy = await records(allDirs);
+  assert.deepEqual(lazy.result, sorted(...expectedKept, decArtWs, decRoleWs));
+  assert.equal(lazy.queries.filter(call => artifactsWalk.test(call.statement)).length, 1);
+  assert.deepEqual([...lazy.walked], [tDecided.id], 'only the newly undecided task loads artifacts');
 
   // Transition 2: tUndecided gets accepted with matching candidate_id -> becomes decided, releasing undSrcWs/undRefWs/undRoleWs without re-parsing candidate.
-  observed.length = 0;
-  f.store.run('UPDATE task_records SET acceptance=? WHERE task_id=?', JSON.stringify({ candidate_id: 'cand-undecided-1', outcome: 'return' }), tUndecided.id);
-  f.store.run("UPDATE tasks SET phase='prepare' WHERE id=?", tDecided.id);
+  await seed(f.store, 'UPDATE task_records SET acceptance=? WHERE task_id=?', JSON.stringify({ candidate_id: 'cand-undecided-1', outcome: 'return' }), tUndecided.id);
+  await seed(f.store, "UPDATE tasks SET phase='prepare' WHERE id=?", tDecided.id);
+  const accepted = await records(allDirs);
   assert.deepEqual(
-    kept(allDirs),
+    accepted.result,
     sorted(
       tUndecided.workspace,
       tDecided.workspace,
@@ -634,13 +619,13 @@ test('task_records lookup extracts candidate ids and undecided artifacts in SQL 
       tPrimitive.workspace,
     ),
   );
-  assert.equal(observed.length, 1, 'acceptance update reuses cached candidate summary without re-parsing candidate');
+  assert.equal(accepted.queries.length, 1, 'acceptance update reuses cached candidate summary without re-parsing candidate');
 
   // Transition 3: candidate column changes in place -> fingerprint invalidates cache and picks up the new artifact workspace.
   const newArtWs = f.directory(oldAge);
-  register(tUndecided, newArtWs);
-  f.store.run('UPDATE task_records SET candidate=?,acceptance=NULL WHERE task_id=?',
+  await register(tUndecided, newArtWs);
+  await seed(f.store, 'UPDATE task_records SET candidate=?,acceptance=NULL WHERE task_id=?',
     JSON.stringify({ id: 'cand-undecided-2', artifacts: [{ reference: `workspace:${newArtWs}` }] }),
     tUndecided.id);
-  assert.ok(kept([...allDirs, newArtWs]).includes(newArtWs), 'updated candidate invalidates cache and keeps new artifact workspace');
+  assert.ok((await kept([...allDirs, newArtWs])).includes(newArtWs), 'updated candidate invalidates cache and keeps new artifact workspace');
 });

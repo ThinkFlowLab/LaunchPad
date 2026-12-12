@@ -1,7 +1,9 @@
 import ssh2 from 'ssh2';
+import { clusterSql } from '../cluster/repo.js';
 import type { Duplex } from 'node:stream';
 import { fail } from '../core/security.js';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { sshTargetView } from './ssh-view.js';
 import {
   SERVER_HOST_KEY_ALGORITHMS,
   checkRelayNodeAvailability,
@@ -257,6 +259,9 @@ export interface TestSshTargetOptions {
   }) => { token: string; expiresInSeconds: number };
 }
 
+const lookupColumns = ['alias', 'host', 'port', 'host_key_sha256', 'username', 'auth', 'relay_node', 'public_key', 'sealed',
+  'jump_host', 'jump_port', 'jump_username', 'jump_host_key_sha256', 'verified'];
+
 /**
  * Tests an already saved SSH target from the control plane.
  * - If host key fingerprint(s) are already pinned, strictly verifies them (detecting MITM) and marks `verified = 1`.
@@ -270,11 +275,16 @@ export async function testSshTarget(
   project: string | null,
   options: TestSshTargetOptions = {},
 ) {
-  const lookup = () => store.get(`SELECT alias,host,port,host_key_sha256,username,auth,relay_node,public_key,sealed,
-      jump_host,jump_port,jump_username,jump_host_key_sha256,verified
+  const lookupText = `SELECT ${lookupColumns.join(',')}
     FROM ssh_targets
     WHERE id=? AND (owner_project IS ? OR (owner_project IS NULL AND EXISTS
-        (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`, id, project, id, project);
+        (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`;
+  // The probe checks the target again on every step, synchronously: from the in-memory view, in the columns above.
+  const lookup = (): Row | undefined => {
+    const targets = sshTargetView(store), row = targets.target(id);
+    if (!row || !((row.owner_project ?? null) === project || (row.owner_project == null && project !== null && targets.linked(id, project)))) return undefined;
+    return Object.fromEntries(lookupColumns.map(key => [key, row[key]]));
+  };
   const target = lookup();
   if (!target) return fail(404, 'ssh_target_not_found');
   if (target.auth !== 'key') {
@@ -406,13 +416,15 @@ export async function testSshTarget(
   }
 
   const verifiedAt = new Date().toISOString();
-  const commitError = store.transaction((): SshTestError | null => {
-    const err = current();
-    if (err) return err;
-    store.run('UPDATE ssh_targets SET verified=1,verified_at=? WHERE id=?', verifiedAt, id);
-    store.audit(actorId, 'ssh_target.test.ok', id, project);
+  // Checked again in PostgreSQL with the target locked: an edit committed during the probe is seen, one sent now waits.
+  const commitError = await store.pg.transaction(async (): Promise<SshTestError | null> => {
+    try { store.checkAuthorization(); } catch { return 'ssh_target_denied'; }
+    const row = await clusterSql.get(store, `${lookupText} FOR UPDATE OF ssh_targets`, id, project, id, project);
+    if (!row || !Object.keys(target).every(key => row[key] === target[key])) return 'ssh_target_changed';
+    await clusterSql.run(store, 'UPDATE ssh_targets SET verified=1,verified_at=? WHERE id=?', verifiedAt, id);
     return null;
   });
+  if (!commitError) store.audit(actorId, 'ssh_target.test.ok', id, project);
   if (commitError) {
     store.audit(actorId, 'ssh_target.test.' + commitError, id, project);
     return { ok: false, error: commitError };

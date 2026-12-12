@@ -32,15 +32,24 @@ export async function machineSample(directory: string | undefined, bootIdFile = 
 
 interface Project { repository_id: string | null; name: string; computer?: Record<string, any> }
 const categories: Category[] = ['database', 'trajectories', 'knowledge', 'workspaces', 'other'];
+/**
+ * `databases`: the size of the control plane's and the manager's PostgreSQL database (`pg_database_size`), null when not
+ * read. They sit in PostgreSQL's volume, whose device neither process can see, so they count in the amounts but never in
+ * the verified split of a host filesystem.
+ */
 export function storageOverview(projects: Project[], control: Footprint | null, manager: Footprint | null,
-  workspaceProjects: string[] | undefined, sample: MachineSample | null) {
+  workspaceProjects: string[] | undefined, sample: MachineSample | null, databases: { control: number | null; manager: number | null } = { control: null, manager: null }) {
   const amounts = { database: 0, trajectories: 0, knowledge: 0, workspaces: 0, other: 0 };
   const missing = new Set<Category>();
-  for (const kind of control?.missing ?? ['database', 'trajectories', 'other'] as const) missing.add(kind);
-  for (const kind of manager?.missing ?? ['database', 'trajectories', 'knowledge'] as const) missing.add(kind);
+  for (const kind of control?.missing ?? ['trajectories', 'other'] as const) missing.add(kind);
+  for (const kind of manager?.missing ?? ['trajectories', 'knowledge'] as const) missing.add(kind);
   const rows = new Map(projects.filter(p => p.repository_id).map(p => [p.repository_id!, { id: p.repository_id!, name: p.name, bytes: 0 }]));
   const deviceBytes = new Map<string, number>();
   const entries = [...control?.entries ?? [], ...manager?.entries ?? []];
+  for (const bytes of [databases.control, databases.manager]) {
+    if (validBytes(bytes)) entries.push({ kind: 'database', bytes, device: null, projects: {} });
+    else missing.add('database');
+  }
   if (!Array.isArray(workspaceProjects)) missing.add('workspaces');
   const computers = new Map(projects.map(p => [p.repository_id, p.computer]));
   for (const id of workspaceProjects ?? []) {

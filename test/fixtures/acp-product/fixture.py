@@ -15,7 +15,10 @@ run = Path(os.environ["FIXTURE_RUN"])
 
 
 def record(name, data):
-    (run / name).write_text(json.dumps(data))
+    # The test reads these files as soon as they exist: write elsewhere and rename, so it never sees one half written.
+    temporary = run / (name + ".tmp")
+    temporary.write_text(json.dumps(data))
+    os.replace(temporary, run / name)
 
 
 def post(url, headers, body):

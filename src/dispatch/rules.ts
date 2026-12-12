@@ -1,4 +1,4 @@
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { isObjectContinuation, type Decision, type DispatchContext } from './store.js';
 
@@ -34,10 +34,6 @@ export const builtinRules: StandingRule[] = [
   { id: 'pull-request-update', event: 'pull_request.updated', action: 'continue_active', reason: '常设规则：更新并入还在进行的 PR 任务。' },
 ];
 
-export function rulesStorage(store: Store) {
-  store.db.exec('CREATE TABLE IF NOT EXISTS manager_rules(repository_id TEXT NOT NULL,revision INTEGER NOT NULL,rules TEXT NOT NULL,PRIMARY KEY(repository_id,revision))');
-}
-
 /** Normalizes legacy work-based rule records saved before #1122 into role + writes. */
 export function normalizeSavedRule(raw: any): StandingRule | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -64,8 +60,12 @@ export function normalizeSavedRule(raw: any): StandingRule | null {
 }
 
 /** The rules in force: the ones saved with the latest Manager revision that had rules, else the built-in ones (revision 0). */
-export function standingRules(store: Store, repositoryId: string): { revision: number; source: 'builtin' | 'saved'; rules: StandingRule[] } {
-  const row = store.hasTable('manager_rules') ? store.get('SELECT revision,rules FROM manager_rules WHERE repository_id=? ORDER BY revision DESC LIMIT 1', repositoryId) : undefined;
+export async function readStandingRules(store: Store, repositoryId: string) {
+  const [row] = await store.pg.sql`SELECT revision,rules FROM manager_rules WHERE repository_id=${repositoryId} ORDER BY revision DESC LIMIT 1`;
+  return storedRules(row);
+}
+
+function storedRules(row: Row | undefined): { revision: number; source: 'builtin' | 'saved'; rules: StandingRule[] } {
   if (!row) return { revision: 0, source: 'builtin', rules: builtinRules };
   try {
     const parsed = JSON.parse(String(row.rules));
@@ -148,20 +148,22 @@ const labelsOf = (facts: any): string[] => (Array.isArray(facts?.object?.labels)
  * The decision the first matching rule makes for this event, or null when no rule settles it (the Object Manager decides).
  * `canCreate` checks whether creating the rule's generic task is allowed under the current capability ceiling and object state.
  */
-export function ruleDecision(
+export async function ruleDecision(
   store: Store,
   context: DispatchContext,
-  canCreate: (role: string | null, writes: string[]) => boolean,
-): (Decision & { rule: { id: string; revision: number } }) | null {
-  const { revision, rules } = standingRules(store, String(context.event.repository_id)), labels = labelsOf(context.facts);
+  canCreate: (role: string | null, writes: string[]) => boolean | Promise<boolean>,
+  saved?: Awaited<ReturnType<typeof readStandingRules>>,
+): Promise<(Decision & { rule: { id: string; revision: number } }) | null> {
+  saved ??= await readStandingRules(store, String(context.event.repository_id));
+  const { revision, rules } = saved, labels = labelsOf(context.facts);
   for (const rule of rules) {
     if (rule.enabled === false || rule.event !== context.event.type) continue;
     if (rule.when?.labels_any && !rule.when.labels_any.some(label => labels.includes(label.toLowerCase()))) continue;
     if (rule.when?.labels_none && rule.when.labels_none.some(label => labels.includes(label.toLowerCase()))) continue;
     const decided = (decision: Omit<Decision, 'reason'>) => ({ ...decision, reason: rule.reason, model: null, rule: { id: rule.id, revision } });
-    const create = () => {
+    const create = async () => {
       const role = rule.role ?? null, writes = rule.writes ?? (role === 'reviewer' ? ['review'] : []);
-      if (!canCreate(role, writes)) return null;
+      if (!await canCreate(role, writes)) return null;
       return decided({ decision: 'create', option_ids: [], role, writes });
     };
     const continued = (active: boolean) => {
@@ -171,8 +173,8 @@ export function ruleDecision(
       const target = context.continuations.find(task => isObjectContinuation(task) && (!active || !['succeeded', 'completed', 'pr_opened'].includes(task.status)));
       return target ? decided({ decision: 'continue', option_ids: [target.id] }) : null;
     };
-    const decision = rule.action === 'ignore' ? decided({ decision: 'ignore', option_ids: [] }) : rule.action === 'create' ? create()
-      : rule.action === 'continue' ? continued(false) : rule.action === 'continue_active' ? continued(true) : continued(false) ?? create();
+    const decision = rule.action === 'ignore' ? decided({ decision: 'ignore', option_ids: [] }) : rule.action === 'create' ? await create()
+      : rule.action === 'continue' ? continued(false) : rule.action === 'continue_active' ? continued(true) : continued(false) ?? await create();
     if (decision) return decision;
   }
   return null;

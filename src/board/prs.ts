@@ -1,11 +1,12 @@
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
-import { type Actor, repository, scope } from '../app/auth.js';
+import { type Actor, repository } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
+import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBoardTasks, latestDispatch, objectKeys, type CheckSummary } from './projection-reads.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import { synthesizeHumanDecision } from './decision.js';
 import { readDeliveryHealthRow, safeJsonArray } from '../pr-metrics/storage.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export type PrProgressStatus =
   | 'needs_attention'
@@ -49,14 +50,6 @@ const devStateNames: Record<string, string> = {
 function clip(value: unknown, limit = 240): string {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
   return text.length > limit ? text.slice(0, limit - 1) + '…' : text;
-}
-
-export interface CheckSummary {
-  total: number;
-  passed: number;
-  failed: number;
-  running: number;
-  failed_names: string[];
 }
 
 export interface BotPrInfo {
@@ -338,184 +331,89 @@ export function derivePrRow(
   };
 }
 
-const sqlInChunkSize = 500;
-function chunkArray<T>(items: T[], size = sqlInChunkSize): T[][] {
-  const result: T[][] = [];
-  for (let i = 0; i < items.length; i += size) result.push(items.slice(i, i + size));
-  return result;
-}
-
-function groupObjectNumbersByRepo(objects: Row[]): Map<string, number[]> {
-  const byRepo = new Map<string, number[]>();
-  const seen = new Map<string, Set<number>>();
-  for (const obj of objects) {
-    const repoId = String(obj.repository_id ?? '');
-    const num = Number(obj.object_number);
-    if (!repoId || !Number.isSafeInteger(num) || num < 1) continue;
-    let nums = seen.get(repoId);
-    if (!nums) seen.set(repoId, nums = new Set());
-    if (nums.has(num)) continue;
-    nums.add(num);
-    let list = byRepo.get(repoId);
-    if (!list) byRepo.set(repoId, list = []);
-    list.push(num);
-  }
-  return byRepo;
-}
-
-export function loadPrContextMaps(store: ReadStore, objects: Row[]) {
-  const numbersByRepo = groupObjectNumbersByRepo(objects);
-  const latestReview = new Map<string, Row>();
-  const latestDev = new Map<string, Row>();
+export async function loadPrContextMaps(store: Store, objects: Row[]) {
+  const sql = store.pg.sql, keys = objectKeys(objects);
   const botPrMap = new Map<string, BotPrInfo>();
   const checksByPr = new Map<string, CheckSummary>();
-  const latestReviewDispatch = new Map<string, Row>();
-  const latestIntakeDispatch = new Map<string, Row>();
-  if (!numbersByRepo.size) return { latestReview, latestDev, botPrMap, checksByPr, latestReviewDispatch, latestIntakeDispatch };
-
-  if (store.hasTable('board_pr_tasks')) {
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        const taskRows = store.all(
-          `SELECT * FROM (
-             SELECT t.*, row_number() OVER (
-               PARTITION BY t.repository_id, t.object_number, t.role_kind
-               ORDER BY t.updated_at DESC, t.created_at DESC, t.rowid DESC
-             ) AS rn
-             FROM board_pr_tasks t
-             WHERE t.repository_id=? AND t.object_number IN (${numMarks})
-           ) WHERE rn=1`,
-          repoId,
-          ...batch,
-        );
-        for (const row of taskRows) {
-          const key = `${row.repository_id}:${row.object_number}`;
-          if (row.role_kind === 'review') latestReview.set(key, row);
-          else if (row.role_kind === 'development') latestDev.set(key, row);
-        }
-      }
-    }
-  }
+  const [{ review: latestReview, development: latestDev }, dispatch, botRows] = await Promise.all([
+    latestBoardTasks(sql, 'board_pr_tasks', keys),
+    latestDispatch(sql, 'pr', keys, ['pull_request.opened', 'pull_request.reopened', 'pull_request.ready_for_review', 'pull_request.synchronize']),
+    // The bot's own PRs among the objects, with the Issue the development that opened each worked on and that task's state.
+    keys.repos.length ? sql`SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id, it.object_number AS source_issue_number,
+        it.task_id AS source_it_task_id, it.status AS source_it_status, it.error_code AS source_it_error_code,
+        it.no_changes AS source_it_no_changes, it.summary AS source_it_summary, it.created_at AS source_it_created_at,
+        ps.head_updated_at,
+        it.diff_files_count AS source_it_diff_files_count,
+        it.workflows_touched AS source_it_workflows_touched,
+        it.delivered_at AS source_it_delivered_at,
+        it.human_action AS source_it_human_action,
+        it.human_decision_json AS source_it_human_decision_json,
+        it.updated_at AS source_it_updated_at
+      FROM bot_pull_requests p
+      JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON p.repository_id=k.r AND p.number=k.n
+      LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number
+      LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'` : Promise.resolve([]),
+  ]);
 
   const shaByPr = new Map<string, { repoId: string; sha: string }>();
+  // Source tasks of bot PRs that the Issue projection does not hold (scheduled or manual requests): read by id below.
   const missingSourcePrsByTaskId = new Map<string, Array<{ key: string; repoId: string }>>();
-  if (store.hasTable('bot_pull_requests')) {
-    const hasIssueTasks = store.hasTable('board_issue_tasks');
-    const hasPrStates = store.hasTable('bot_pr_states');
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        const botRows = store.all(
-          hasIssueTasks
-            ? `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
-                      ${hasPrStates ? 'ps.head_updated_at' : 'NULL'} AS head_updated_at,
-                      it.object_number AS source_issue_number,
-                      it.task_id AS source_it_task_id, it.status AS source_it_status,
-                      it.error_code AS source_it_error_code, it.no_changes AS source_it_no_changes,
-                      it.diff_files_count AS source_it_diff_files_count,
-                      it.workflows_touched AS source_it_workflows_touched,
-                      it.delivered_at AS source_it_delivered_at,
-                      it.human_action AS source_it_human_action,
-                      it.human_decision_json AS source_it_human_decision_json,
-                      it.summary AS source_it_summary, it.created_at AS source_it_created_at,
-                      it.updated_at AS source_it_updated_at
-               FROM bot_pull_requests p
-               ${hasPrStates ? 'LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number' : ''}
-               LEFT JOIN board_issue_tasks it ON it.task_id=p.source_task_id AND it.role_kind='development'
-               WHERE p.repository_id=? AND p.number IN (${numMarks})`
-            : `SELECT p.repository_id, p.number, p.branch, p.sha, p.revisions, p.source_task_id,
-                      ${hasPrStates ? 'ps.head_updated_at' : 'NULL'} AS head_updated_at,
-                      NULL AS source_issue_number,
-                      NULL AS source_it_task_id, NULL AS source_it_status,
-                      NULL AS source_it_error_code, NULL AS source_it_no_changes,
-                      NULL AS source_it_diff_files_count,
-                      0 AS source_it_workflows_touched,
-                      NULL AS source_it_delivered_at,
-                      NULL AS source_it_human_action,
-                      NULL AS source_it_human_decision_json,
-                      NULL AS source_it_summary, NULL AS source_it_created_at,
-                      NULL AS source_it_updated_at
-               FROM bot_pull_requests p
-               ${hasPrStates ? 'LEFT JOIN bot_pr_states ps ON ps.repository_id=p.repository_id AND ps.number=p.number' : ''}
-               WHERE p.repository_id=? AND p.number IN (${numMarks})`,
-          repoId,
-          ...batch,
-        );
-        for (const r of botRows) {
-          const key = `${r.repository_id}:${r.number}`;
-          const sha = r.sha ? String(r.sha) : null;
-          const sourceTaskId = r.source_task_id ? String(r.source_task_id) : null;
-          botPrMap.set(key, {
-            branch: r.branch ? String(r.branch) : null,
-            sha,
-            revisions: Number(r.revisions ?? 0),
-            source_task_id: sourceTaskId,
-            source_issue_number: r.source_issue_number ? Number(r.source_issue_number) : null,
-            head_updated_at: r.head_updated_at ? String(r.head_updated_at) : null,
-          });
-          if (sha) shaByPr.set(key, { repoId: String(r.repository_id), sha });
-          if (r.source_it_task_id) {
-            const srcRow: Row = {
-              task_id: String(r.source_it_task_id),
-              repository_id: String(r.repository_id),
-              status: String(r.source_it_status),
-              error_code: r.source_it_error_code ?? null,
-              no_changes: Number(r.source_it_no_changes ?? 0),
-              diff_files_count: r.source_it_diff_files_count ?? null,
-              workflows_touched: Number(r.source_it_workflows_touched ?? 0),
-              delivered_at: r.source_it_delivered_at ?? null,
-              human_action: r.source_it_human_action ?? null,
-              human_decision_json: r.source_it_human_decision_json ?? null,
-              summary: r.source_it_summary ?? null,
-              created_at: String(r.source_it_created_at || ''),
-              updated_at: String(r.source_it_updated_at || r.source_it_created_at || ''),
-            };
-            const existing = latestDev.get(key);
-            if (!existing || preferSourceDevTask(srcRow, existing)) latestDev.set(key, srcRow);
-          } else if (sourceTaskId) {
-            const existing = latestDev.get(key);
-            if (!existing || String(existing.task_id) !== sourceTaskId) {
-              let list = missingSourcePrsByTaskId.get(sourceTaskId);
-              if (!list) missingSourcePrsByTaskId.set(sourceTaskId, list = []);
-              list.push({ key, repoId: String(r.repository_id) });
-            }
-          }
-        }
+  for (const r of oldRows(botRows)) {
+    const key = `${r.repository_id}:${r.number}`;
+    const sha = r.sha ? String(r.sha) : null;
+    const sourceTaskId = r.source_task_id ? String(r.source_task_id) : null;
+    botPrMap.set(key, {
+      branch: r.branch ? String(r.branch) : null,
+      sha,
+      revisions: Number(r.revisions ?? 0),
+      source_task_id: sourceTaskId,
+      head_updated_at: r.head_updated_at ? String(r.head_updated_at) : null,
+      source_issue_number: r.source_issue_number ? Number(r.source_issue_number) : null,
+    });
+    if (sha) shaByPr.set(key, { repoId: String(r.repository_id), sha });
+    // The development task that opened the PR governs its status until the PR's own tasks are newer (or active).
+    if (r.source_it_task_id) {
+      const srcRow: Row = {
+        task_id: String(r.source_it_task_id),
+        repository_id: String(r.repository_id),
+        status: String(r.source_it_status),
+        error_code: r.source_it_error_code ?? null,
+        no_changes: Number(r.source_it_no_changes ?? 0),
+        summary: r.source_it_summary ?? null,
+        diff_files_count: r.source_it_diff_files_count ?? null,
+        workflows_touched: r.source_it_workflows_touched ?? null,
+        delivered_at: r.source_it_delivered_at ?? null,
+        human_action: r.source_it_human_action ?? null,
+        human_decision_json: r.source_it_human_decision_json ?? null,
+        created_at: String(r.source_it_created_at || ''),
+        updated_at: String(r.source_it_updated_at || r.source_it_created_at || ''),
+      };
+      const existing = latestDev.get(key);
+      if (!existing || preferSourceDevTask(srcRow, existing)) latestDev.set(key, srcRow);
+    } else if (sourceTaskId) {
+      const existing = latestDev.get(key);
+      if (!existing || String(existing.task_id) !== sourceTaskId) {
+        let list = missingSourcePrsByTaskId.get(sourceTaskId);
+        if (!list) missingSourcePrsByTaskId.set(sourceTaskId, list = []);
+        list.push({ key, repoId: String(r.repository_id) });
       }
     }
   }
 
-  // Fallback PK lookup for Bot PR source tasks that are not projected into board_issue_tasks (e.g. scheduled/manual requests).
+  // One primary-key read for all of them.
   if (missingSourcePrsByTaskId.size) {
-    for (const batch of chunkArray([...missingSourcePrsByTaskId.keys()])) {
-      const idMarks = batch.map(() => '?').join(',');
-      const srcRows = store.all(
-        `SELECT id AS task_id, repository_id, status, error_code, head_sha, summary,
-                0 AS no_changes,
-                CASE WHEN json_valid(result) THEN coalesce(
-                  CASE WHEN typeof(json_extract(result,'$.diff_files_count'))='integer' THEN json_extract(result,'$.diff_files_count') END,
-                  CASE WHEN typeof(json_extract(result,'$.changed_files_count'))='integer' THEN json_extract(result,'$.changed_files_count') END
-                ) END AS diff_files_count,
-                CASE WHEN json_valid(result) AND (
-                  json_extract(result,'$.workflows_touched')=1
-                  OR json_extract(result,'$.workflows_touched')='true'
-                  OR (json_type(result,'$.workflow_files')='array' AND json_array_length(result,'$.workflow_files')>0)
-                ) THEN 1 ELSE 0 END AS workflows_touched,
-                CASE WHEN status IN ('succeeded','completed','pr_opened') THEN coalesce(nullif(updated_at,''), created_at) END AS delivered_at,
-                created_at, coalesce(nullif(updated_at,''), created_at) AS updated_at
-         FROM tasks
-         WHERE id IN (${idMarks})`,
-        ...batch,
-      );
-      for (const row of srcRows) {
-        const refs = missingSourcePrsByTaskId.get(String(row.task_id));
-        if (!refs) continue;
-        for (const { key, repoId } of refs) {
-          if (String(row.repository_id) !== repoId) continue;
-          const existing = latestDev.get(key);
-          if (!existing || preferSourceDevTask(row, existing)) latestDev.set(key, row);
-        }
+    const srcRows = oldRows(await sql`SELECT id AS task_id, repository_id, status, error_code, head_sha, summary,
+        0 AS no_changes, created_at, updated_at, board_diff_count(result) AS diff_files_count,
+        board_touches_workflows(result, input) AS workflows_touched,
+        CASE WHEN status IN ('succeeded','completed','pr_opened') THEN updated_at END AS delivered_at
+      FROM tasks WHERE id = ANY(${[...missingSourcePrsByTaskId.keys()]}::text[])`);
+    for (const row of srcRows) {
+      const refs = missingSourcePrsByTaskId.get(String(row.task_id));
+      if (!refs) continue;
+      for (const { key, repoId } of refs) {
+        if (String(row.repository_id) !== repoId) continue;
+        const existing = latestDev.get(key);
+        if (!existing || preferSourceDevTask(row as Row, existing)) latestDev.set(key, row as Row);
       }
     }
   }
@@ -537,96 +435,30 @@ export function loadPrContextMaps(store: ReadStore, objects: Row[]) {
     }
   }
 
-  if (shaByPr.size && store.hasTable('commit_checks')) {
-    const shasByRepo = new Map<string, Set<string>>();
-    for (const { repoId, sha } of shaByPr.values()) {
-      let set = shasByRepo.get(repoId);
-      if (!set) shasByRepo.set(repoId, set = new Set());
-      set.add(sha);
-    }
-    const checksBySha = new Map<string, CheckSummary>();
-    for (const [repoId, shaSet] of shasByRepo.entries()) {
-      for (const batch of chunkArray([...shaSet])) {
-        const shaMarks = batch.map(() => '?').join(',');
-        for (const c of store.all(
-          `SELECT repository_id, head_sha, name, status, conclusion FROM commit_checks WHERE repository_id=? AND head_sha IN (${shaMarks})`,
-          repoId,
-          ...batch,
-        )) {
-          const ck = `${c.repository_id}:${c.head_sha}`;
-          const acc = checksBySha.get(ck) ?? { total: 0, passed: 0, failed: 0, running: 0, failed_names: [] };
-          acc.total++;
-          const st = String(c.status || '').toLowerCase(), conc = String(c.conclusion || '').toLowerCase();
-          if (st !== 'completed') acc.running++;
-          else if (['success', 'neutral', 'skipped'].includes(conc)) acc.passed++;
-          else {
-            acc.failed++;
-            const name = clip(c.name, 80);
-            if (name && acc.failed_names.length < 20 && !acc.failed_names.includes(name)) acc.failed_names.push(name);
-          }
-          checksBySha.set(ck, acc);
-        }
-      }
-    }
-    for (const acc of checksBySha.values()) acc.failed_names.sort((a, b) => a.localeCompare(b));
-    for (const [key, { repoId, sha }] of shaByPr.entries()) {
-      const found = checksBySha.get(`${repoId}:${sha}`);
-      if (found) checksByPr.set(key, found);
-    }
+  const checksBySha = await checkSummaries(sql, [...new Map([...shaByPr.values()].map(p => [`${p.repoId}:${p.sha}`, p])).values()], { failedNames: true });
+  for (const [key, { repoId, sha }] of shaByPr.entries()) {
+    const found = checksBySha.get(`${repoId}:${sha}`);
+    if (found) checksByPr.set(key, found);
   }
 
-  if (store.hasTable('dispatch_events')) {
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        const dispatchRows = store.all(
-          `SELECT id, repository_id, object_number, type, state, decision, reason, summary, created_at, decided_at, bucket
-           FROM (
-             SELECT id, repository_id, object_number, type, state, decision, reason, summary, created_at, decided_at,
-               CASE WHEN type='review.published' THEN 'review' ELSE 'intake' END AS bucket,
-               row_number() OVER (
-                 PARTITION BY repository_id, object_number, CASE WHEN type='review.published' THEN 'review' ELSE 'intake' END
-                 ORDER BY coalesce(nullif(decided_at,''), created_at) DESC, created_at DESC, rowid DESC
-               ) AS rn
-             FROM dispatch_events
-             WHERE repository_id=? AND object_type='pr' AND object_number IN (${numMarks})
-               AND type IN ('review.published','pull_request.opened','pull_request.reopened','pull_request.ready_for_review','pull_request.synchronize')
-           ) WHERE rn=1`,
-          repoId,
-          ...batch,
-        );
-        for (const row of dispatchRows) {
-          const key = `${row.repository_id}:${row.object_number}`;
-          if (row.bucket === 'review') latestReviewDispatch.set(key, row);
-          else latestIntakeDispatch.set(key, row);
-        }
-      }
-    }
-  }
-
-  return { latestReview, latestDev, botPrMap, checksByPr, latestReviewDispatch, latestIntakeDispatch };
+  return { latestReview, latestDev, botPrMap, checksByPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake };
 }
 
-export interface BoardPrsListQuery {
-  accessSql: string;
-  accessArgs: (string | number)[];
-  repoId: string;
-  statusFilter: string;
-  includeClosed: boolean;
-  botOnly: boolean;
-  highRiskStaleOnly?: boolean;
-  conflictedOnly?: boolean;
-  q: string;
-  limit: number;
-  offset: number;
+function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadPrContextMaps>>): Json {
+  const key = `${obj.repository_id}:${obj.object_number}`;
+  return derivePrRow(
+    obj,
+    maps.latestReview.get(key),
+    maps.latestDev.get(key),
+    maps.botPrMap.get(key) ?? null,
+    maps.checksByPr.get(key) ?? null,
+    maps.latestReviewDispatch.get(key),
+    maps.latestIntakeDispatch.get(key),
+  );
 }
 
-export interface BoardPrDetailQuery {
-  repoId: string;
-  prNumber: number;
-}
-
-function parseBoardPrsList(store: Store, user: Actor, url: URL): BoardPrsListQuery {
+/** The PR board: every matching PR is derived (its status comes from its tasks), then a page of the filtered list. */
+export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise<Json> {
   const repoId = url.searchParams.get('repository_id')?.trim() || '';
   if (repoId) repository(store, user, repoId);
 
@@ -655,337 +487,88 @@ function parseBoardPrsList(store: Store, user: Actor, url: URL): BoardPrsListQue
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) {
     fail(400, 'invalid_pagination');
   }
-  const access = scope(user, 'o.repository_id');
-  return { accessSql: access.sql, accessArgs: access.args, repoId, statusFilter, includeClosed, botOnly, highRiskStaleOnly, conflictedOnly, q, limit, offset };
+
+  const objects = await boardObjects(store, user, 'pr', { repoId, includeClosed, q });
+  const maps = await loadPrContextMaps(store, objects);
+  const allDerived = objects.map(obj => deriveWithMaps(obj, maps));
+
+  const botScoped = botOnly ? allDerived.filter(item => item.is_bot_pr === true) : allDerived;
+  const counts: Record<string, number> = {
+    all: 0,
+    needs_attention: 0,
+    revising: 0,
+    reviewing: 0,
+    ready_for_human_review: 0,
+    reviewed: 0,
+    draft: 0,
+    pending: 0,
+    bot_pr: allDerived.filter(item => item.is_bot_pr === true).length,
+  };
+  for (const item of botScoped) {
+    const st = String(item.status) as PrProgressStatus;
+    counts.all = (counts.all ?? 0) + 1;
+    counts[st] = (counts[st] ?? 0) + 1;
+  }
+
+  botScoped.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
+  const filtered = statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === statusFilter);
+  const page = filtered.slice(offset, offset + limit);
+
+  return {
+    prs: page,
+    counts,
+    total: filtered.length,
+    has_more: offset + page.length < filtered.length,
+    limit,
+    offset,
+    sampled_at: new Date().toISOString(),
+  };
 }
 
-export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): Json {
-  return store.readTransaction(() => {
-    const clauses: string[] = [input.accessSql, "o.object_type='pr'"];
-    const args: (string | number)[] = [...input.accessArgs];
-    if (input.repoId) { clauses.push('o.repository_id=?'); args.push(input.repoId); }
-    if (!input.includeClosed) clauses.push("coalesce(o.github_state,'open')<>'closed'");
-    if (input.q) {
-      const numMatch = /^#?([1-9]\d*)$/.exec(input.q);
-      const pattern = '%' + input.q.replace(/[\\%_]/g, '\\$&') + '%';
-      if (numMatch && Number.isSafeInteger(Number(numMatch[1]))) {
-        clauses.push("(o.object_number=? OR o.title LIKE ? ESCAPE '\\')");
-        args.push(Number(numMatch[1]), pattern);
-      } else {
-        clauses.push("o.title LIKE ? ESCAPE '\\'");
-        args.push(pattern);
-      }
-    }
-
-    const objects = store.all(
-      `SELECT o.repository_id, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
-       FROM board_objects o
-       JOIN repositories r ON r.id=o.repository_id
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY o.last_seen DESC, o.repository_id, o.object_number DESC`,
-      ...args,
-    );
-
-    // Supplement open PRs discovered via backfill in pr_lifecycle_metrics when not yet in board_objects
-    const metricByKey = new Map<string, Row>();
-    const slaByRepo = new Map<string, number>();
-    const nowMs = Date.now();
-    if (store.hasTable('pr_lifecycle_metrics')) {
-      const mAccessSql = input.accessSql.replace(/\bo\.repository_id\b/g, 'm.repository_id');
-      const mClauses: string[] = [mAccessSql];
-      const mArgs: (string | number)[] = [...input.accessArgs];
-      if (input.repoId) { mClauses.push('m.repository_id=?'); mArgs.push(input.repoId); }
-      if (!input.includeClosed) mClauses.push("m.state='open'");
-      if (input.q) {
-        const numMatch = /^#?([1-9]\d*)$/.exec(input.q);
-        const pattern = '%' + input.q.replace(/[\\%_]/g, '\\$&') + '%';
-        if (numMatch && Number.isSafeInteger(Number(numMatch[1]))) {
-          mClauses.push("(m.pr_number=? OR m.title LIKE ? ESCAPE '\\')");
-          mArgs.push(Number(numMatch[1]), pattern);
-        } else {
-          mClauses.push("m.title LIKE ? ESCAPE '\\'");
-          mArgs.push(pattern);
-        }
-      }
-      const metricRows = store.all(
-        `SELECT m.*, r.full_name
-         FROM pr_lifecycle_metrics m
-         JOIN repositories r ON r.id = m.repository_id
-         WHERE ${mClauses.join(' AND ')}`,
-        ...mArgs,
-      );
-      const seenKeys = new Set(objects.map(o => `${o.repository_id}:${o.object_number}`));
-      for (const m of metricRows) {
-        const key = `${m.repository_id}:${m.pr_number}`;
-        metricByKey.set(key, m);
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          objects.push({
-            repository_id: m.repository_id,
-            object_number: m.pr_number,
-            title: m.title,
-            github_state: m.state === 'open' ? 'open' : 'closed',
-            draft: m.is_draft,
-            last_seen: m.updated_at || m.created_at,
-            full_name: m.full_name,
+export async function boardPrDetail(store: Store, user: Actor, repoId: string, prNumber: number): Promise<Json> {
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) fail(400, 'invalid_object_number');
+  repository(store, user, repoId);
+  const obj = await boardObject(store, 'pr', repoId, prNumber);
+  if (!obj) return fail(404, 'board_pr_not_found');
+  const maps = await loadPrContextMaps(store, [obj]);
+  const botPr = maps.botPrMap.get(`${repoId}:${prNumber}`) ?? null;
+  const pr = deriveWithMaps(obj, maps);
+  type Task = { id: string; created_at: string; updated_at: string } & Record<string, unknown>;
+  const history = await boardDetailHistory(store, 'pr', repoId, prNumber) as Json & { tasks: Task[]; tasks_total: number };
+  // A bot PR's source task (often an Issue task kept alive for the PR's follow-up rounds) is part of its chain, though
+  // it is not one of the PR's own tasks.
+  if (botPr?.source_task_id) {
+    const srcTask = oldRows(await store.pg.sql`SELECT id, repository_id, kind, status, summary, error_code, object_number, target_type, created_at, updated_at
+      FROM tasks WHERE id=${botPr.source_task_id}`)[0];
+    if (srcTask && String(srcTask.repository_id) === repoId) {
+      const srcKind = String(srcTask.kind || '');
+      const ownTask = Number(srcTask.object_number) === prNumber && (['review.pr', 'development.pr', 'workflow.pr'].includes(srcKind)
+        || (srcKind === 'task.request' && String(srcTask.target_type || '') === 'pr'));
+      if (!ownTask) {
+        const tasks = history.tasks;
+        const tasksTotal = Number(history.tasks_total) + 1;
+        if (!tasks.some(t => t.id === String(srcTask.id))) {
+          tasks.push({
+            id: String(srcTask.id),
+            kind: srcKind,
+            role_kind: 'development',
+            status: String(srcTask.status),
+            summary: srcTask.summary ? String(srcTask.summary) : null,
+            error_code: srcTask.error_code ? String(srcTask.error_code) : null,
+            error_cause: explainFailure(srcTask.error_code as string | null, String(srcTask.status)),
+            created_at: String(srcTask.created_at),
+            updated_at: String(srcTask.updated_at || srcTask.created_at),
           });
+          tasks.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.created_at.localeCompare(a.created_at));
+          if (tasks.length > 20) tasks.length = 20;
         }
+        history.tasks_total = tasksTotal;
+        history.tasks_truncated = tasksTotal > tasks.length;
       }
     }
-
-    const maps = loadPrContextMaps(store, objects);
-    const allDerived = objects.map((obj): Json => {
-      const key = `${obj.repository_id}:${obj.object_number}`;
-      const derived = derivePrRow(
-        obj,
-        maps.latestReview.get(key),
-        maps.latestDev.get(key),
-        maps.botPrMap.get(key) ?? null,
-        maps.checksByPr.get(key) ?? null,
-        maps.latestReviewDispatch.get(key),
-        maps.latestIntakeDispatch.get(key),
-      );
-      const metric = metricByKey.get(key);
-      if (metric) {
-        const repoIdStr = String(obj.repository_id);
-        let slaHours = slaByRepo.get(repoIdStr);
-        if (slaHours === undefined) {
-          slaHours = readDeliveryHealthRow(store, repoIdStr).high_risk_sla_hours;
-          slaByRepo.set(repoIdStr, slaHours);
-        }
-        const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
-          ? metric.ready_for_review_at
-          : String(metric.created_at || '');
-        const readyMs = Date.parse(readyIso);
-        const endMs = String(metric.state) === 'open'
-          ? nowMs
-          : Date.parse(String(metric.merged_at || metric.closed_at || metric.updated_at || readyIso));
-        const ageHours = Number.isFinite(readyMs) && Number.isFinite(endMs)
-          ? Number(Math.max(0, (endMs - readyMs) / 3_600_000).toFixed(1))
-          : 0;
-        const isHighRisk = Number(metric.is_high_risk) === 1;
-        const isOpenNonDraft = String(metric.state) === 'open' && Number(metric.is_draft) === 0;
-        const mergeableState = String(metric.mergeable_state || 'unknown');
-        const hasConflict = isOpenNonDraft && mergeableState === 'dirty';
-        const highRiskStale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
-        return {
-          ...derived,
-          is_high_risk: isHighRisk,
-          high_risk_stale: highRiskStale,
-          high_risk_sla_hours: slaHours,
-          high_risk_reasons: safeJsonArray(metric.high_risk_reasons),
-          age_hours: ageHours,
-          mergeable_state: mergeableState,
-          has_conflict: hasConflict,
-          target_is_default_branch: Number(metric.target_is_default_branch) === 1,
-          formal_non_author_approved: Number(metric.formal_non_author_approved) === 1,
-          reverted_by_pr_number: metric.reverted_by_pr_number == null ? null : Number(metric.reverted_by_pr_number),
-        };
-      }
-      return {
-        ...derived,
-        is_high_risk: false,
-        high_risk_stale: false,
-        high_risk_sla_hours: null,
-        high_risk_reasons: [],
-        age_hours: null,
-        mergeable_state: 'unknown',
-        has_conflict: false,
-        target_is_default_branch: true,
-        formal_non_author_approved: false,
-        reverted_by_pr_number: null,
-      };
-    });
-
-    const botScoped = input.botOnly ? allDerived.filter(item => item.is_bot_pr === true) : allDerived;
-    const counts: Record<string, number> = {
-      all: 0,
-      needs_attention: 0,
-      ready_for_human_review: 0,
-      revising: 0,
-      reviewing: 0,
-      reviewed: 0,
-      draft: 0,
-      pending: 0,
-      bot_pr: allDerived.filter(item => item.is_bot_pr === true).length,
-      high_risk_stale: botScoped.filter(item => item.high_risk_stale === true).length,
-      conflicted: botScoped.filter(item => item.has_conflict === true).length,
-    };
-    for (const item of botScoped) {
-      const st = String(item.status) as PrProgressStatus;
-      counts.all = (counts.all ?? 0) + 1;
-      counts[st] = (counts[st] ?? 0) + 1;
-    }
-
-    botScoped.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
-    let filtered = input.statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === input.statusFilter);
-    if (input.highRiskStaleOnly) filtered = filtered.filter(item => item.high_risk_stale === true);
-    if (input.conflictedOnly) filtered = filtered.filter(item => item.has_conflict === true);
-    const page = filtered.slice(input.offset, input.offset + input.limit);
-
-    return {
-      prs: page,
-      counts,
-      total: filtered.length,
-      has_more: input.offset + page.length < filtered.length,
-      limit: input.limit,
-      offset: input.offset,
-      sampled_at: new Date().toISOString(),
-    };
-  });
-}
-
-export function listBoardPrs(store: Store, user: Actor, url: URL): Json {
-  return queryBoardPrsList(store, parseBoardPrsList(store, user, url));
-}
-
-export async function listBoardPrsAsync(store: Store, user: Actor, url: URL): Promise<Json> {
-  const input = parseBoardPrsList(store, user, url);
-  if (store.canUseReadPool()) return store.readPool!.run('board.prs.list', input, { priority: 'interactive' });
-  return queryBoardPrsList(store, input);
-}
-
-export function queryBoardPrDetail(store: ReadStore, { repoId, prNumber }: BoardPrDetailQuery): Json {
-  return store.readTransaction(() => {
-    const obj = store.get(
-      `SELECT o.repository_id, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
-       FROM board_objects o
-       JOIN repositories r ON r.id=o.repository_id
-       WHERE o.repository_id=? AND o.object_type='pr' AND o.object_number=?`,
-      repoId, prNumber,
-    );
-    if (!obj) return fail(404, 'board_pr_not_found');
-
-    const maps = loadPrContextMaps(store, [obj]);
-    const key = `${repoId}:${prNumber}`;
-    const botPr = maps.botPrMap.get(key) ?? null;
-    const pr = derivePrRow(
-      obj,
-      maps.latestReview.get(key),
-      maps.latestDev.get(key),
-      botPr,
-      maps.checksByPr.get(key) ?? null,
-      maps.latestReviewDispatch.get(key),
-      maps.latestIntakeDispatch.get(key),
-    );
-
-    const roleByTask = new Map<string, string>();
-    if (store.hasTable('board_pr_tasks')) {
-      for (const r of store.all('SELECT task_id, role_kind FROM board_pr_tasks WHERE repository_id=? AND object_number=?', repoId, prNumber)) {
-        roleByTask.set(String(r.task_id), String(r.role_kind));
-      }
-    }
-
-    const formatTask = (t: Row, fallbackRole: string | null = null) => ({
-      id: String(t.id),
-      kind: String(t.kind),
-      role_kind: roleByTask.get(String(t.id)) ?? fallbackRole ?? (String(t.kind).startsWith('development.') ? 'development' : String(t.kind).startsWith('review.') ? 'review' : null),
-      status: String(t.status),
-      summary: t.summary ? String(t.summary) : null,
-      error_code: t.error_code ? String(t.error_code) : null,
-      error_cause: explainFailure(t.error_code, t.status),
-      created_at: String(t.created_at),
-      updated_at: String(t.updated_at || t.created_at),
-    });
-
-    const taskWhere = `repository_id=? AND object_number=?
-      AND (kind IN ('review.pr','development.pr','workflow.pr')
-        OR (kind='task.request' AND json_valid(input) AND json_extract(input,'$.target.type')='pr'))`;
-    let tasksTotal = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${taskWhere}`, repoId, prNumber)?.n ?? 0);
-    // `+created_at`: keep SQLite on board_task_object(repository_id,object_number) instead of scanning tasks_repo_created (#1457).
-    const tasks = store.all(
-      `SELECT id, kind, status, summary, error_code, created_at, updated_at
-       FROM tasks
-       WHERE ${taskWhere}
-       ORDER BY +created_at DESC, rowid DESC
-       LIMIT 20`,
-      repoId, prNumber,
-    ).map(t => formatTask(t));
-
-    // Include Bot PR's source task (often an Issue task kept alive for PR follow-up rounds) via PK lookup without disturbing board_task_object.
-    if (botPr?.source_task_id) {
-      const srcTask = store.get(
-        `SELECT id, repository_id, kind, status, summary, error_code, object_number,
-                CASE WHEN json_valid(input) THEN json_extract(input,'$.target.type') END AS target_type,
-                created_at, updated_at
-         FROM tasks
-         WHERE id=?`,
-        botPr.source_task_id,
-      );
-      if (srcTask && String(srcTask.repository_id) === repoId) {
-        const srcKind = String(srcTask.kind || '');
-        const matchedPrWhere = Number(srcTask.object_number) === prNumber && (
-          srcKind === 'review.pr'
-          || srcKind === 'development.pr'
-          || srcKind === 'workflow.pr'
-          || (srcKind === 'task.request' && String(srcTask.target_type || '') === 'pr')
-        );
-        if (!matchedPrWhere) {
-          tasksTotal += 1;
-          if (!tasks.some(t => t.id === String(srcTask.id))) {
-            tasks.push(formatTask(srcTask, 'development'));
-            tasks.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.created_at.localeCompare(a.created_at));
-            if (tasks.length > 20) tasks.length = 20;
-          }
-        }
-      }
-    }
-
-    const tKey = `${repoId}:pr:${prNumber}`;
-    const dispatchEventsTotal = store.hasTable('dispatch_events')
-      ? Number(store.get(
-          `SELECT count(*) AS n FROM dispatch_events WHERE repository_id=? AND (thread_key=? OR (object_type='pr' AND object_number=?))`,
-          repoId, tKey, prNumber,
-        )?.n ?? 0)
-      : 0;
-    const dispatchEvents = store.hasTable('dispatch_events')
-      ? store.all(
-          `SELECT id, type, source, state, decision, reason, summary, created_at, decided_at
-           FROM dispatch_events
-           WHERE repository_id=? AND (thread_key=? OR (object_type='pr' AND object_number=?))
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT 20`,
-          repoId, tKey, prNumber,
-        ).map(e => ({
-          id: String(e.id),
-          type: String(e.type),
-          source: String(e.source),
-          state: String(e.state),
-          decision: e.decision ? String(e.decision) : null,
-          reason: e.reason ? String(e.reason) : null,
-          summary: String(e.summary || ''),
-          created_at: String(e.created_at),
-          decided_at: e.decided_at ? String(e.decided_at) : null,
-        }))
-      : [];
-
-    let thread = readDispatchThread(store, tKey, repoId);
-    if (!thread.summary && botPr?.source_issue_number) {
-      thread = readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId);
-    }
-
-    return {
-      pr,
-      tasks,
-      tasks_total: tasksTotal,
-      tasks_truncated: tasksTotal > tasks.length,
-      dispatch_events: dispatchEvents,
-      dispatch_events_total: dispatchEventsTotal,
-      dispatch_events_truncated: dispatchEventsTotal > dispatchEvents.length,
-      thread_summary: thread.summary,
-    };
-  });
-}
-
-export function boardPrDetail(store: Store, user: Actor, repoId: string, prNumber: number): Json {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1) fail(400, 'invalid_object_number');
-  repository(store, user, repoId);
-  return queryBoardPrDetail(store, { repoId, prNumber });
-}
-
-export async function boardPrDetailAsync(store: Store, user: Actor, repoId: string, prNumber: number): Promise<Json> {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1) fail(400, 'invalid_object_number');
-  repository(store, user, repoId);
-  if (store.canUseReadPool()) return store.readPool!.run('board.prs.detail', { repoId, prNumber }, { priority: 'interactive' });
-  return queryBoardPrDetail(store, { repoId, prNumber });
+  }
+  // The PR's own thread may have no summary yet while the Issue that opened it has one.
+  if (!history.thread_summary && botPr?.source_issue_number)
+    history.thread_summary = (await readDispatchThread(store, `${repoId}:issue:${botPr.source_issue_number}`, repoId)).summary;
+  return { pr, ...history };
 }

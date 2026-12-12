@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import { Redactor } from '../../runner/credential-redaction.mjs';
+import { channelCredentialRows } from '../channels/repo.js';
+import { sshTargetView } from '../projects/ssh-view.js';
+import { credentialView } from './credential-view.js';
+import { modelCatalog } from '../models/catalog.js';
 
 export { githubTokenSource, publicText, publicContent } from '../../runner/credential-redaction.mjs';
 
@@ -19,14 +23,18 @@ const cachedProjects = 256;
 const redactionFingerprintVersion = 'public-board-redaction:v2';
 
 function loadConfiguredRedactor(store: Store, project: string | null = null) {
-  const rows = store.all(`SELECT 'account' AS kind,id,credentials AS sealed FROM accounts WHERE credentials!='{}'
-    UNION ALL SELECT 'model',id,api_key FROM models WHERE api_key IS NOT NULL
-    UNION ALL SELECT 'endpoint',id,secret FROM endpoints
-    UNION ALL SELECT 'ssh-target',id,sealed FROM ssh_targets WHERE owner_project=? OR id IN
-        (SELECT target_id FROM ssh_target_projects WHERE repository_id=?)
-    UNION ALL SELECT 'project-secret',id,value_sealed FROM project_secret_variables
-        WHERE is_secret=1 AND has_value=1 AND value_sealed IS NOT NULL AND (? IS NULL OR repository_id=?)
-    UNION ALL SELECT 'channel-credential',id,sealed FROM channel_credentials`,project,project,project,project);
+  // Accounts, webhook entries, project secrets, channel credentials and SSH targets live in PostgreSQL only; their
+  // in-memory sets follow every commit that writes one (src/core/credential-view.ts), and the models' keys come from the
+  // model catalog's view (src/models/catalog.ts), which the store loads first at start. A project's SSH secrets are its
+  // own targets' and those of the shared ones bound to it.
+  const ssh = sshTargetView(store), credentials = credentialView(store);
+  const rows = [...credentials.accounts().map(row => ({ kind: 'account', id: row.id, sealed: row.sealed })),
+    ...modelCatalog(store).models().filter(row => row.api_key !== null).map(row => ({ kind: 'model', id: row.id, sealed: row.api_key })),
+    ...credentials.secrets(project).map(row => ({ kind: 'project-secret', id: row.id, sealed: row.sealed })),
+    ...(project === null ? [] : ssh.all().filter(row => row.owner_project === project || ssh.linked(String(row.id), project))
+      .map(row => ({ kind: 'ssh-target', id: row.id, sealed: row.sealed }))),
+    ...credentials.endpoints().map(row => ({ kind: 'endpoint', id: row.id, sealed: row.sealed })),
+    ...channelCredentialRows(store).map(row => ({ kind: 'channel-credential', id: row.id, sealed: row.sealed }))];
   const revision = JSON.stringify(rows), entries = cache.get(store) ?? new Map(), key = project ?? '', current = entries.get(key);
   if (!cache.has(store)) cache.set(store, entries);
   if (current?.revision === revision) return current;

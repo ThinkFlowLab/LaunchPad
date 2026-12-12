@@ -17,17 +17,6 @@ const MIGRATION_ACTOR = 'migration:legacy-project-memory';
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 const MAX_STEM_UTF8_BYTES = 200;
 
-export function memoryMigrationStorage(store: Store): void {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS project_memory_migrations(
-    memory_id TEXT PRIMARY KEY,
-    repository_id TEXT NOT NULL,
-    note_path TEXT,
-    status TEXT NOT NULL,
-    migrated_at TEXT NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS project_memory_migrations_repo ON project_memory_migrations(repository_id);`);
-}
-
 function truncateUtf8Bytes(input: string, maxBytes: number): string {
   if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
   let out = '';
@@ -107,31 +96,25 @@ export async function migrateLegacyProjectMemories(
   repositoryId?: string,
 ): Promise<LegacyMigrationResult> {
   const result: LegacyMigrationResult = { migrated: 0, skipped: 0, failed: 0, items: [] };
-  if (!manager || !store.hasTable('project_memories')) return result;
-  memoryMigrationStorage(store);
+  if (!manager) return result;
 
-  const sql = repositoryId
-    ? `SELECT m.id, m.repository_id, m.fact_key, m.revision, m.data, m.updated_at
-       FROM project_memories m
-       JOIN repositories r ON r.id = m.repository_id
-       WHERE m.repository_id = ?
-         AND NOT EXISTS (SELECT 1 FROM project_memory_migrations g WHERE g.memory_id = m.id)
-       ORDER BY m.fact_key, m.id`
-    : `SELECT m.id, m.repository_id, m.fact_key, m.revision, m.data, m.updated_at
-       FROM project_memories m
-       JOIN repositories r ON r.id = m.repository_id
-       WHERE NOT EXISTS (SELECT 1 FROM project_memory_migrations g WHERE g.memory_id = m.id)
-       ORDER BY m.repository_id, m.fact_key, m.id`;
-  const rows = repositoryId ? store.all(sql, repositoryId) : store.all(sql);
+  const sql = store.pg.sql;
+  const rows = await sql`SELECT m.id, m.repository_id, m.fact_key, m.revision, m.data, m.updated_at
+    FROM project_memories m
+    WHERE NOT EXISTS (SELECT 1 FROM project_memory_migrations done WHERE done.memory_id=m.id)
+      ${repositoryId === undefined ? sql`` : sql`AND m.repository_id=${repositoryId}`}
+    ORDER BY m.repository_id, m.fact_key, m.id`;
   if (!rows.length) return result;
 
   const redactor = configuredRedactor(store);
   const ensuredDirs = new Set<string>();
-  const record = (memoryId: string, repoId: string, notePath: string | null, status: string) => {
-    store.run(
-      'INSERT OR IGNORE INTO project_memory_migrations(memory_id, repository_id, note_path, status, migrated_at) VALUES(?,?,?,?,?)',
-      memoryId, repoId, notePath, status, new Date().toISOString(),
-    );
+  // A memory another process recorded first keeps that outcome; the audit of a migrated one commits with its record.
+  const record = async (memoryId: string, repoId: string, notePath: string | null, status: string) => {
+    await store.pg.transaction(async tx => {
+      const inserted = await tx`INSERT INTO project_memory_migrations (memory_id, repository_id, note_path, status, migrated_at)
+        VALUES (${memoryId}, ${repoId}, ${notePath}, ${status}, now()) ON CONFLICT (memory_id) DO NOTHING`;
+      if (inserted.count && status === 'migrated') store.audit('system', 'memory.migrated', String(notePath), repoId);
+    });
     result.items.push({ memory_id: memoryId, repository_id: repoId, status, note_path: notePath });
   };
 
@@ -144,22 +127,22 @@ export async function migrateLegacyProjectMemories(
     } catch { /* corrupt JSON isolated below */ }
 
     if (!data) {
-      record(memoryId, repoId, null, 'skipped_corrupt');
+      await record(memoryId, repoId, null, 'skipped_corrupt');
       result.skipped++;
       continue;
     }
     if (data.authority === 'repository') {
-      record(memoryId, repoId, null, 'skipped_repository');
+      await record(memoryId, repoId, null, 'skipped_repository');
       result.skipped++;
       continue;
     }
     if (['archived', 'revoked'].includes(String(data.status ?? ''))) {
-      record(memoryId, repoId, null, 'skipped_inactive');
+      await record(memoryId, repoId, null, 'skipped_inactive');
       result.skipped++;
       continue;
     }
     if (typeof data.body !== 'string' || !data.body.trim()) {
-      record(memoryId, repoId, null, 'skipped_empty');
+      await record(memoryId, repoId, null, 'skipped_empty');
       result.skipped++;
       continue;
     }
@@ -214,17 +197,16 @@ export async function migrateLegacyProjectMemories(
       }
 
       if (!migratedPath) {
-        record(memoryId, repoId, null, 'skipped_path_conflict');
+        await record(memoryId, repoId, null, 'skipped_path_conflict');
         result.skipped++;
         continue;
       }
-      record(memoryId, repoId, migratedPath, 'migrated');
-      store.audit('system', 'memory.migrated', migratedPath, repoId);
+      await record(memoryId, repoId, migratedPath, 'migrated');
       result.migrated++;
     } catch (error) {
       if (isPermanentRowError(error)) {
         // Non-retryable per-row path/content validation error: record in ledger so one bad entry cannot trigger infinite retries.
-        record(memoryId, repoId, null, 'skipped_invalid');
+        await record(memoryId, repoId, null, 'skipped_invalid');
         result.skipped++;
         continue;
       }

@@ -2,7 +2,8 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, testPassword, repository } from '../../fixtures/helpers.mjs';
-import { recordAccountActor } from '../../../dist/github/mentions.js';
+import { recordAccountActor } from '../../../dist/app/accounts.js';
+import { seed } from '../../fixtures/store.mjs';
 
 // 公网接入页：公网地址、它的检查结果、Tunnel 状态和 GitHub 登录配置要能同屏读完。登录配置在这里只读，
 // 编辑仍然只在接入向导第 3 步，所以这一页不新增请求，也不出现能改配置的控件。
@@ -86,9 +87,9 @@ test('已启用现有工作 GitHub App 时只读页展示关联 App 与回调地
     const { admin, password } = await setup(h), secret = testPassword();
     const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
     const app = await account(admin, { name: 'Launchpad Work App', type: 'github_app', app_id: '555', token: undefined, private_key: pem });
-    h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+    await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
       h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.work-555', oauth_client_secret: secret }, `account:${app.id}`), app.id);
-    recordAccountActor(h.store, app.id, 'launchpad-work[bot]');
+    await recordAccountActor(h.store, app.id, 'launchpad-work[bot]');
     const saved = await admin('/api/onboarding/github-login', 'PUT', { enabled: true, application_type: 'github_app', account_id: app.id });
     expect(saved.status).toBe(200);
     await localLogin(page, h.admin, password);
@@ -120,8 +121,8 @@ test('登录仍使用历史未关联 GitHub App 时只读页提示重新关联�
   try {
     const { password } = await setup(h);
     // 入口改成新地址，登录配置却还是旧地址保存的：回调留在旧域名上。
-    h.store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.com', checked_at: new Date().toISOString() }));
-    h.store.run("INSERT INTO settings VALUES('identity.github_login',?)", h.store.secrets.seal({ enabled: true, client_id: 'Iv1.legacy', client_secret: testPassword(), admin_origin: 'https://old.example.com', account_id: 'repository-app' }, 'identity.github_login'));
+    await h.store.settings.set('onboarding.public', { origin: 'https://bot.example.com', checked_at: new Date().toISOString() });
+    await h.store.settings.set('identity.github_login', h.store.secrets.seal({ enabled: true, client_id: 'Iv1.legacy', client_secret: testPassword(), admin_origin: 'https://old.example.com', account_id: 'repository-app' }, 'identity.github_login'));
     await localLogin(page, h.admin, password);
     await page.goto(h.admin + '/#/settings/access');
     const card = loginCard(page);
@@ -145,7 +146,7 @@ test.describe('unstarted-project', () => {
     page.on('pageerror', error => errors.push(error.message));
     try {
       await repository(admin, a.id, '101');
-      for (const id of ['501', '502']) h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+      for (const id of ['501', '502']) await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
         VALUES(?,?,?,?,?,0,1,?)`, a.id, id, `fixture/unstarted-${id}`, '10', 'fixture', new Date().toISOString());
       await page.goto(h.admin + '/#/projects');
       await page.getByLabel('用户名', {exact: true}).fill('administrator'); await page.getByLabel('密码', {exact: true}).fill(password);

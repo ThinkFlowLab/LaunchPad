@@ -4,6 +4,8 @@ import { TaskError } from '../agent/common.js';
 import { sendMessageName } from './stage-messages.js';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { ownTasksChanged } from './view.js';
 
 // A service role's own independent tasks (#312): it works one question through in a separate context, with the same tools
 // and permissions as the conversation that started it, and only the conclusion returns to that conversation. They are not
@@ -36,85 +38,114 @@ export interface OwnTaskHost {
   check: () => unknown; redact: (value: string) => string;
 }
 
+// A round holds its task by a lease. The round renews it on a timer while it runs, not only at its checks, so one model
+// call or command longer than what is left of the lease does not lose the conclusion. A process that stopped leaves its
+// running tasks to the start-up sweep (failInterruptedOwnTasks); the control plane is one process.
+export interface OwnTaskLease { leaseMs: number; renewMs: number }
+const ownLease: OwnTaskLease = { leaseMs: 15 * 60_000, renewMs: 5 * 60_000 };
+
+export async function pageOwnTasks(store: Store, owner: OwnTaskOwner, limit: number, offset: number, ownerIds = [owner.owner_id]) {
+  const sql = store.pg.sql;
+  const scope = sql`owner_kind=${owner.kind} AND owner_id=ANY(${ownerIds}) AND service_role_id=${owner.service_role_id}
+    AND principal_id=${owner.principal_id} AND fence=${owner.fence}`;
+  const [count] = await sql`SELECT count(*) AS n FROM service_role_own_tasks WHERE ${scope}`;
+  const rows = oldRows(await sql`SELECT * FROM service_role_own_tasks WHERE ${scope}
+    ORDER BY updated_at DESC,seq DESC LIMIT ${limit} OFFSET ${offset}`);
+  return { rows, total: Number(count!.n) };
+}
+
+export async function findOwnTask(store: Store, owner: OwnTaskOwner, id: string, ownerIds = [owner.owner_id], lock = false): Promise<Row | undefined> {
+  const sql = store.pg.sql;
+  return oldRows(await sql`SELECT * FROM service_role_own_tasks WHERE id=${id} AND owner_kind=${owner.kind}
+    AND owner_id=ANY(${ownerIds}) AND service_role_id=${owner.service_role_id} AND principal_id=${owner.principal_id} AND fence=${owner.fence}
+    ${lock ? sql`FOR UPDATE` : sql``}`)[0];
+}
+
 export class OwnTasks {
-  constructor(readonly store: Store) {
-    store.db.exec(`CREATE TABLE IF NOT EXISTS service_role_own_tasks(id TEXT PRIMARY KEY,service_role_id TEXT NOT NULL,
-      owner_kind TEXT NOT NULL CHECK(owner_kind IN ('management','channel')),owner_id TEXT NOT NULL,principal_id TEXT NOT NULL,fence TEXT NOT NULL,
-      title TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('running','completed','failed')),rounds INTEGER NOT NULL DEFAULT 0,history TEXT NOT NULL,
-      error TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS service_role_own_task_owner ON service_role_own_tasks(owner_kind,owner_id,updated_at)`);
-    // A process restart cannot resume a running own task; the conclusion so far stays readable.
-    store.run("UPDATE service_role_own_tasks SET state='failed',error='own_task_interrupted',updated_at=? WHERE state='running'", Date.now());
-    if(!store.all('PRAGMA table_info(service_role_own_tasks)').some(c=>c.name==='control'))store.db.exec('ALTER TABLE service_role_own_tasks ADD COLUMN control TEXT');
-  }
+  constructor(readonly store: Store, private readonly timing: OwnTaskLease = ownLease) {}
   private history(row: Row): { instruction: string; conclusion: string; at: number }[] {
     return (this.store.secrets.open(row.history, 'own-task:' + row.id) as Json).rounds as any[];
   }
-  private visible(owner: OwnTaskOwner, limit = 20, offset = 0): Row[] {
-    return this.store.all(`SELECT * FROM service_role_own_tasks WHERE owner_kind=? AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=?
-      ORDER BY updated_at DESC,rowid DESC LIMIT ? OFFSET ?`, owner.kind, owner.owner_id, owner.service_role_id, owner.principal_id, owner.fence, limit, offset);
-  }
-  /** One task by id, still fenced: paging the list never decides whether a task its host names can be read or continued. */
-  private find(owner: OwnTaskOwner, id: string): Row | undefined {
-    return this.store.get(`SELECT * FROM service_role_own_tasks WHERE owner_kind=? AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=? AND id=?`,
-      owner.kind, owner.owner_id, owner.service_role_id, owner.principal_id, owner.fence, id);
-  }
-  list(owner: OwnTaskOwner, offset = 0): Json {
-    const total = Number(this.store.get(`SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind=? AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=?`,
-      owner.kind, owner.owner_id, owner.service_role_id, owner.principal_id, owner.fence)?.n ?? 0);
-    const rows = this.visible(owner, 20, offset);
+  async list(owner: OwnTaskOwner, offset = 0): Promise<Json> {
+    const { rows, total } = await pageOwnTasks(this.store, owner, 20, offset);
     return { own_tasks: rows.map(row => ({ task_id: row.id, title: row.title, state: row.control??row.state, rounds: row.rounds, error: row.error ?? null,
       updated_at: row.updated_at, last_conclusion: (this.history(row).at(-1)?.conclusion ?? '').slice(0, 2000) })),
       total, next_offset: offset + rows.length < total ? offset + rows.length : null };
   }
+
   /** Runs one own-task tool for the host. Failures are observations for the host model; a stopped host still stops. */
   async invoke(name: string, args: unknown, host: OwnTaskHost): Promise<unknown> {
     if (!args || typeof args !== 'object' || Array.isArray(args)) return { error: 'invalid_arguments' };
-    const input = args as Json;
+    const input = args as Json, owner = host.owner, store = this.store, sql = store.pg.sql;
+    const lease = randomId();
     let row: Row | undefined;
     try {
+      await host.check();
       if (name === 'list_own_tasks') {
         fields(input, ['offset']);
         const offset = input.offset === undefined ? 0 : Number(input.offset);
         if (!Number.isSafeInteger(offset) || offset < 0) return { error: 'invalid_arguments' };
-        return this.list(host.owner, offset);
+        return await this.list(owner, offset);
       }
-      if(name==='read_own_task'||name==='manage_own_task'){
-        fields(input,name==='read_own_task'?['task_id']:['task_id','operation']);
-        const own=this.find(host.owner,text(input.task_id,100));
-        if(!own)return {error:'own_task_not_found'};
-        if(name==='read_own_task')return {task_id:own.id,title:own.title,state:own.control??own.state,history:this.history(own)};
-        if(!['pause','cancel'].includes(String(input.operation)))return {error:'invalid_arguments'};
-        const control=input.operation==='pause'?'paused':'cancelled';
-        this.store.run('UPDATE service_role_own_tasks SET control=?,updated_at=? WHERE id=?',control,Date.now(),own.id);
+      if (name === 'read_own_task') {
+        fields(input, ['task_id']);
+        const own = await findOwnTask(store, owner, text(input.task_id,100));
+        if (!own) return { error:'own_task_not_found' };
+        return {task_id:own.id,title:own.title,state:own.control??own.state,history:this.history(own)};
+      }
+      if (name === 'manage_own_task') {
+        fields(input, ['task_id','operation']);
+        if (!['pause','cancel'].includes(String(input.operation))) return {error:'invalid_arguments'};
+        const id = text(input.task_id,100), control = input.operation==='pause'?'paused':'cancelled';
+        const updated = await store.pg.transaction(async tx => {
+          const own = await findOwnTask(store, owner, id, undefined, true);
+          if (!own) return false;
+          await tx`UPDATE service_role_own_tasks SET control=${control},updated_at=${Date.now()} WHERE id=${id}`;
+          await ownTasksChanged(store, [id]);
+          return true;
+        });
+        if (!updated) return {error:'own_task_not_found'};
         sshAccess.reconcile();
         secretAccess.reconcile();
-        return {task_id:own.id,state:control};
+        return {task_id:id,state:control};
       }
       if (name === 'start_own_task') {
         fields(input, ['title', 'instruction']);
         const id = randomId(), time = Date.now(), title = text(input.title, 200).trim() || '独立任务';
-        this.store.run(`INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,'running',?,?,?)`, id, host.owner.service_role_id, host.owner.kind, host.owner.owner_id, host.owner.principal_id, host.owner.fence,
-          title, this.store.secrets.seal({ rounds: [] }, 'own-task:' + id), time, time);
-        row = this.store.get('SELECT * FROM service_role_own_tasks WHERE id=?', id)!;
+        row = await store.pg.transaction(async tx => {
+          const [saved] = oldRows(await tx`INSERT INTO service_role_own_tasks(id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at,lease,lease_until)
+            VALUES(${id},${owner.service_role_id},${owner.kind},${owner.owner_id},${owner.principal_id},${owner.fence},${title},'running',
+              ${store.secrets.seal({rounds:[]},'own-task:'+id)},${time},${time},${lease},${time+this.timing.leaseMs}) RETURNING *`);
+          await ownTasksChanged(store, [id]);
+          return saved!;
+        });
       } else if (name === 'continue_own_task') {
         fields(input, ['task_id', 'instruction']);
-        row = this.find(host.owner, text(input.task_id, 100));
-        if (!row) return { error: 'own_task_not_found', detail: '只能继续本会话当前可见的独立任务；授权或绑定变化后，旧的独立任务不再可见。' };
-        if(row.control==='cancelled')return {error:'own_task_cancelled'};
-        if (row.state === 'running') return { error: 'own_task_running' };
-        this.store.run("UPDATE service_role_own_tasks SET state='running',control=NULL,error=NULL,updated_at=? WHERE id=?", Date.now(), row.id);
+        const id = text(input.task_id,100);
+        const result = await store.pg.transaction(async tx => {
+          const own = await findOwnTask(store, owner, id, undefined, true), now = Date.now();
+          if (!own) return {error:'own_task_not_found',detail:'只能继续本会话当前可见的独立任务；授权或绑定变化后，旧的独立任务不再可见。'};
+          if (own.control==='cancelled') return {error:'own_task_cancelled'};
+          if (own.state==='running' && Number(own.lease_until)>now) return {error:'own_task_running'};
+          const [saved] = oldRows(await tx`UPDATE service_role_own_tasks SET state='running',control=NULL,error=NULL,
+            lease=${lease},lease_until=${now+this.timing.leaseMs},updated_at=${now} WHERE id=${id} RETURNING *`);
+          await ownTasksChanged(store, [id]);
+          return {row:saved!};
+        });
+        if (!result.row) return result;
+        row = result.row;
       } else return { error: 'tool_not_allowed' };
-      return await this.work(row!, text(input.instruction, 8000), host);
+      return await this.work(row, lease, text(input.instruction, 8000), host);
     } catch (error) {
+      if (row) await sql`UPDATE service_role_own_tasks SET state='failed',error=${String((error as any).code??'own_task_interrupted')},
+        updated_at=${Date.now()},lease=NULL,lease_until=0 WHERE id=${String(row.id)} AND state='running' AND lease=${lease}`;
       if (!(error instanceof HttpError || error instanceof TaskError)) throw error;
-      if (row) this.store.run("UPDATE service_role_own_tasks SET state='failed',error=?,updated_at=? WHERE id=? AND state='running'", error.code, Date.now(), row.id);
       await host.check();
       return { error: error.code, ...(row ? { task_id: row.id } : {}) };
     }
   }
-  private async work(row: Row, request: string, host: OwnTaskHost): Promise<Json> {
+
+  private async work(row: Row, lease: string, request: string, host: OwnTaskHost): Promise<Json> {
     const previous = this.history(row), round = previous.length;
     // Own tasks run with the host's tools minus the own-task tools themselves (no recursion, nothing the host may not do)
     // and minus progress messages: only the host conversation addresses its people.
@@ -125,13 +156,35 @@ export class OwnTasks {
     while (shown.length > 1 && Buffer.byteLength(JSON.stringify(shown)) > roundsBytes) { shown.shift(); omitted++; }
     // No step or round limit (#435): a run ends with an answer, when it or its host is stopped, or when the service role's
     // budget runs out.
-    const check = async () => { await host.check(); const control = this.store.get('SELECT control FROM service_role_own_tasks WHERE id=?', row.id)?.control; if (control) fail(409, 'own_task_' + control); };
+    const sql = this.store.pg.sql, id = String(row.id), { leaseMs } = this.timing;
+    const check = async () => {
+      await host.check();
+      const at = Date.now();
+      const [current] = await sql`SELECT control,lease_until FROM service_role_own_tasks WHERE id=${id} AND lease=${lease}
+        AND state='running' AND lease_until>${at}`;
+      if (!current) return fail(409, 'own_task_interrupted');
+      if (current.control) return fail(409, 'own_task_' + current.control);
+      if (Number(current.lease_until)-at<leaseMs/2 && !(await sql`UPDATE service_role_own_tasks SET lease_until=${at+leaseMs}
+        WHERE id=${id} AND lease=${lease} AND state='running' AND lease_until>${at} AND control IS NULL`).count)
+        return fail(409, 'own_task_interrupted');
+    };
     const prompt = JSON.stringify({ own_task: { title: row.title, previous_rounds: shown, ...(omitted ? { earlier_rounds_omitted: omitted } : {}) }, instruction: request });
+    // A renewal that finds the lease gone or the task stopped changes nothing; the next check reports it.
+    const renew = setInterval(() => {
+      const at = Date.now();
+      void sql`UPDATE service_role_own_tasks SET lease_until=${at+leaseMs}
+        WHERE id=${id} AND lease=${lease} AND state='running' AND lease_until>${at} AND control IS NULL`.then(() => {}, () => {});
+    }, this.timing.renewMs);
+    renew.unref?.();
     // The whole conclusion is kept (#532): the rounds byte budget bounds what the next round reads, not what is saved.
-    const conclusion = host.redact(await host.run({ system: host.system + suffix, prompt, tools: tools(), scope: row.id, check, execute: host.execute }));
+    let conclusion: string;
+    try { conclusion = host.redact(await host.run({ system: host.system + suffix, prompt, tools: tools(), scope: row.id, check, execute: host.execute })); }
+    finally { clearInterval(renew); }
     await check(); if (!conclusion.trim()) fail(502, 'own_task_reply_invalid');
-    this.store.run("UPDATE service_role_own_tasks SET state='completed',rounds=rounds+1,history=?,error=NULL,updated_at=? WHERE id=? AND state='running'",
-      this.store.secrets.seal({ rounds: [...previous, { instruction: request, conclusion, at: Date.now() }] }, 'own-task:' + row.id), Date.now(), row.id);
+    const at = Date.now(), history = this.store.secrets.seal({ rounds: [...previous, { instruction: request, conclusion, at }] }, 'own-task:' + id);
+    const saved = await sql`UPDATE service_role_own_tasks SET state='completed',rounds=rounds+1,history=${history},error=NULL,
+      updated_at=${at},lease=NULL,lease_until=0 WHERE id=${id} AND lease=${lease} AND state='running' AND control IS NULL AND lease_until>${at}`;
+    if (!saved.count) return fail(409, 'own_task_interrupted');
     return { task_id: row.id, title: row.title, state: 'completed', round: round + 1, conclusion };
   }
 }

@@ -13,10 +13,11 @@ import type { Row, Store } from '../storage/database.js';
 import { traceSnapshot } from '../tasks/trace.js';
 import { networkReason, TaskError, type Redactor } from '../agent/common.js';
 import type { AgentSpec } from '../agent/runtime.js';
-import { openModel, resolveModelWireUrl, type RuntimeModel } from '../agent/model.js';
-import { beginModelRequest, finishModelRequest, pricingFor, type Pricing } from '../metrics/accounting.js';
-import { modelGaps } from '../service-roles/roles.js';
-import { scopeProjects } from '../channels/service-bindings.js';
+import { openModel, resolveModelWireUrl, servesProject, type RuntimeModel } from '../agent/model.js';
+import { consolidationModel } from '../agent/gateway.js';
+import { oldRow } from '../tasks/repo/shape.js';
+import { beginModelRequest, deleteCodexEventRequests, finishModelRequest, pricingFor, type Pricing } from '../metrics/accounting.js';
+import { readModel, updateModelRequest } from '../models/repo.js';
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   entryCapabilities,
@@ -49,6 +50,7 @@ import {
   type DownstreamEndpoint,
   type PassthroughResponseSummary,
 } from './model-formats.js';
+import { measured } from '../db/query-stats.js';
 
 export const DEFAULT_MODEL_GATEWAY_SOCKET = '/run/model-gateway/gateway.sock';
 export const maxGatewayRequestBytes = 20 * 1024 * 1024;
@@ -283,28 +285,6 @@ function matchesModelIdentity(
   return false;
 }
 
-function consolidationAuthorizedRow(store: Store, task: Row, modelId: string, projectClause: string): Row | undefined {
-  if (task.consolidation_scope === 'project') {
-    if (!task.repository_id) return undefined;
-    return store.get(`SELECT m.* FROM models m WHERE m.id=? AND ${projectClause}`, modelId, task.repository_id, task.repository_id);
-  }
-  if (task.consolidation_scope === 'group_assistant') {
-    if (!task.consolidation_scope_id) return undefined;
-    const binding = store.get('SELECT principal_id,scope FROM channel_service_bindings WHERE chat_id=? AND enabled=1', task.consolidation_scope_id);
-    if (!binding) return undefined;
-    const projects = scopeProjects(store, String(binding.principal_id));
-    if (!projects.length) return undefined;
-    const row = store.get('SELECT m.* FROM models m WHERE m.id=?', modelId);
-    if (!row) return undefined;
-    if (binding.scope === 'organization' && row.repository_id !== null) return undefined;
-    return modelGaps(store, String(row.id), projects).length === 0 ? row : undefined;
-  }
-  if (task.consolidation_scope === 'personal_assistant') {
-    return store.get('SELECT m.* FROM models m WHERE m.id=? AND m.repository_id IS NULL', modelId);
-  }
-  return undefined;
-}
-
 function extractUpstreamErrorMessage(parsed: any): string | null {
   if (!parsed || typeof parsed !== 'object') return null;
   const err = parsed.error;
@@ -394,61 +374,46 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     also?.addEventListener('abort', () => resolve(), { once: true });
   });
 
-  const projectClause =
-    '(m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?))))';
-
+  let taskExists: boolean | undefined;
   const checkLiveAuthorization = async (presentedToken: string) => {
     if (closed || sessionAbort.signal.aborted) throw new TaskError('run_token_revoked', 'cancelled');
-    runAccess.check(presentedToken, 'model:invoke');
-    if (task.repository_id) {
-      const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', task.repository_id);
-      if (policy && !policy.enabled) throw new TaskError('repository_policy_disabled', 'cancelled', '项目已停用');
-    }
+    if (runAccess.verify) await runAccess.verify(presentedToken, 'model:invoke'); else runAccess.check(presentedToken, 'model:invoke');
+    // One PostgreSQL read per request: whether the project is still enabled, and whether the task has a row the ledger
+    // may reference (kept for the request's ledger entry below).
+    const [live] = await store.pg.sql`SELECT (SELECT enabled FROM policies WHERE repository_id=${String(task.repository_id ?? '')}) AS enabled,
+      ${task.id ? store.pg.sql`EXISTS(SELECT 1 FROM tasks WHERE id=${String(task.id)})` : store.pg.sql`false`} AS task_exists`;
+    taskExists = live?.task_exists === true;
+    if (task.repository_id && live?.enabled !== null && live?.enabled !== undefined && !Number(live.enabled)) throw new TaskError('repository_policy_disabled', 'cancelled', '项目已停用');
     await guard?.();
   };
 
-  const visibleModelRows = (): Row[] => {
-    const billedOnly = Boolean(task.onboarding) || !task.repository_id;
+  const visibleModelRows = async (): Promise<Row[]> => {
+    const billedOnly = Boolean(task.onboarding) || !task.repository_id, sql = store.pg.sql, repositoryId = String(task.repository_id ?? '');
+    const rows = (found: readonly Record<string, unknown>[]) => found.map(row => oldRow(row) as Row);
     if (task.kind === 'memory.consolidation') {
       if (!primaryModel) return [];
-      const row = consolidationAuthorizedRow(store, task, primaryModel.id, projectClause);
+      const row = await consolidationModel(store, task, primaryModel.id);
       return row ? [row] : [];
     }
     if (task.service_role_id && task.trusted_owner) {
-      return store.all(
-        `SELECT m.* FROM models m JOIN trusted_organizations o ON o.model_id=m.id JOIN service_roles s ON s.id=? AND s.enabled=1
-         WHERE o.owner_id=? AND m.repository_id IS NULL`,
-        task.service_role_id,
-        task.trusted_owner,
-      );
+      const [role] = await sql`SELECT enabled FROM service_roles WHERE id=${String(task.service_role_id)}`;
+      return role?.enabled ? rows(await sql`SELECT m.* FROM models m JOIN trusted_organizations o ON o.model_id=m.id
+        WHERE o.owner_id=${String(task.trusted_owner)} AND m.repository_id IS NULL`) : [];
     }
     if (task.kind === 'channel.service' && task.conversation_id) {
-      return store.all(
-        `SELECT m.* FROM models m JOIN channel_service_bindings b ON b.model_id=m.id
-         WHERE b.chat_id=? AND b.enabled=1 AND ${billedOnly ? 'm.repository_id IS NULL' : projectClause}`,
-        task.conversation_id,
-        ...(billedOnly ? [] : [task.repository_id, task.repository_id]),
-      );
+      return rows(await sql`SELECT m.* FROM models m JOIN channel_service_bindings b ON b.model_id=m.id
+         WHERE b.chat_id=${String(task.conversation_id)} AND b.enabled=1 AND ${billedOnly ? sql`m.repository_id IS NULL` : servesProject(sql, repositoryId)}`);
     }
     if (task.service_role_id) {
-      return store.all(
-        `SELECT m.* FROM models m JOIN service_roles s ON s.model_id=m.id
-         WHERE s.id=? AND s.enabled=1 AND ${billedOnly ? 'm.repository_id IS NULL' : projectClause}`,
-        task.service_role_id,
-        ...(billedOnly ? [] : [task.repository_id, task.repository_id]),
-      );
+      const [role] = await sql`SELECT enabled,model_id FROM service_roles WHERE id=${String(task.service_role_id)}`;
+      if (!role?.enabled || !role.model_id) return [];
+      return rows(await sql`SELECT m.* FROM models m WHERE m.id=${String(role.model_id)} AND ${billedOnly ? sql`m.repository_id IS NULL` : servesProject(sql, repositoryId)}`);
     }
-    if (task.repository_id) {
-      return store.all(
-        `SELECT m.* FROM models m WHERE ${projectClause} ORDER BY m.updated_at DESC`,
-        task.repository_id,
-        task.repository_id,
-      );
-    }
+    if (task.repository_id) return rows(await sql`SELECT m.* FROM models m WHERE ${servesProject(sql, repositoryId)} ORDER BY m.updated_at DESC`);
     return [];
   };
 
-  const buildModelsListResponse = () => {
+  const buildModelsListResponse = async () => {
     const catalog = modelCatalog(store);
     const items: Record<string, any>[] = [];
     const seen = new Set<string>();
@@ -488,11 +453,11 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
 
     const candidates: Row[] = [];
     if (primaryModel) {
-      const row = store.get('SELECT * FROM models WHERE id=?', primaryModel.id);
+      const row = await readModel(store.pg.sql, primaryModel.id);
       if (row) candidates.push(row);
     }
     if (allowVisibleModels) {
-      for (const row of visibleModelRows()) {
+      for (const row of await visibleModelRows()) {
         if (row.api_key !== null && !candidates.some(c => c.id === row.id)) candidates.push(row);
       }
     }
@@ -535,7 +500,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     };
   };
 
-  const resolveTargetModel = (requestedModel: string): ResolvedTargetModel | null => {
+  const resolveTargetModel = async (requestedModel: string): Promise<ResolvedTargetModel | null> => {
     if (fileProvider && matchesModelIdentity(store, { api_url: fileProvider.baseUrl, model_name: fileProvider.model }, requestedModel)) {
       const key = fileProvider.apiKey ? fileProvider.apiKey : readProviderCredentialFile(fileProvider.credentialFile || '').key;
       redactor.add(key);
@@ -617,7 +582,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
       (requestedModel === 'selected' ||
         matchesModelIdentity(store, { id: primaryModel.id, api_url: primaryModel.url, model_name: primaryModel.model }, requestedModel))
     ) {
-      const visible = visibleModelRows().find(r => String(r.id) === primaryModel.id);
+      const visible = (await visibleModelRows()).find(r => String(r.id) === primaryModel.id);
       if (!visible) {
         const msg =
           task.kind === 'memory.consolidation'
@@ -633,7 +598,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     }
 
     if (allowVisibleModels) {
-      const rows = visibleModelRows().filter(r => r.api_key !== null);
+      const rows = (await visibleModelRows()).filter(r => r.api_key !== null);
       const matched = rows.find(r => matchesModelIdentity(store, r as any, requestedModel));
       if (matched) return openCheckedRow(matched);
     }
@@ -685,28 +650,28 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
     let finalUsage: CanonicalUsage = { input_tokens: null, output_tokens: null, cached_input_tokens: null };
     let secretToScrub = '';
 
-    const recordResponseTrajectory = (value: unknown) => {
+    const recordResponseTrajectory = async (value: unknown) => {
       if (!requestLogId) return;
       const cleaned = redactor.clean(value);
       const scope = store.trajectories.scopeOf(task);
       if (scope) {
-        store.run(
-          'UPDATE model_requests SET response_ref=? WHERE id=?',
-          store.trajectories.appendModelResponse(scope, requestLogId, cleaned),
-          requestLogId,
-        );
+        // A ref is saved once its file's entry is committed.
+        const ref = store.trajectories.appendModelResponse(scope, requestLogId, cleaned);
+        await store.trajectories.indexed(ref);
+        await updateModelRequest(store, requestLogId, { response_ref: ref });
       } else {
         const snap = task.conversation_id
           ? store.secrets.seal({ snapshot: traceSnapshot(cleaned) }, 'conversation-model-response:' + requestLogId)
           : traceSnapshot(cleaned);
-        store.run('UPDATE model_requests SET response_snapshot=? WHERE id=?', snap, requestLogId);
+        await updateModelRequest(store, requestLogId, { response_snapshot: snap });
       }
     };
 
     const isSubagent = req.headers['x-bot-subagent'] === '1';
     const isCompaction = req.headers['x-bot-compaction'] === '1';
 
-    const work = (async () => {
+    // A listing of the models is not a model request; both are measured (src/db/query-stats.ts).
+    const work = measured(endpoint === 'models' ? 'model_list' : 'model_request', async () => {
       try {
         try {
           await checkLiveAuthorization(presentedToken);
@@ -718,7 +683,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         }
 
         if (endpoint === 'models') {
-          sendJson(res, 200, JSON.stringify(buildModelsListResponse()), {
+          sendJson(res, 200, JSON.stringify(await buildModelsListResponse()), {
             'x-bot-run-id': runId,
             'x-bot-lease-epoch': String(leaseEpoch),
           });
@@ -826,7 +791,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
 
         let target: ResolvedTargetModel | null;
         try {
-          target = resolveTargetModel(requestedModel);
+          target = await resolveTargetModel(requestedModel);
         } catch (err) {
           const taskErr = err instanceof TaskError ? err : new TaskError('model_not_available', 'waiting_configuration', String(err));
           onSessionFault?.(taskErr);
@@ -881,8 +846,9 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         ));
 
         const clientRequestId = randomUUID();
-        const ledgerTask = { ...task, id: task.id && store.get('SELECT id FROM tasks WHERE id=?', task.id) ? task.id : null };
-        requestLogId = beginModelRequest(
+        // checkLiveAuthorization read whether the task row exists for this request.
+        const ledgerTask = { ...task, id: task.id && (taskExists ?? (await store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(task.id)}`).length > 0) ? task.id : null };
+        requestLogId = await beginModelRequest(
           store,
           ledgerTask,
           `${task.kind ?? 'role'}:${task.id ?? runId}:gateway:${++requestSeq}:${clientRequestId}`,
@@ -890,23 +856,20 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         );
         const scope = store.trajectories.scopeOf(task);
         const recordedRunId = task.trace_run_id ?? runId;
-        store.run("DELETE FROM model_requests WHERE run_id=? AND accounting_source='codex_events'", recordedRunId);
-        const recordRequestTrajectory = (capturedRequest: Record<string, any>) => {
+        await deleteCodexEventRequests(store, recordedRunId);
+        const recordRequestTrajectory = async (capturedRequest: Record<string, any>) => {
           if (scope) {
-            store.run(
-              'UPDATE model_requests SET run_id=?,request_ref=? WHERE id=?',
-              recordedRunId,
-              store.trajectories.appendModelRequest(scope, requestLogId!, capturedRequest),
-              requestLogId,
-            );
+            const ref = store.trajectories.appendModelRequest(scope, requestLogId!, capturedRequest);
+            await store.trajectories.indexed(ref);
+            await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: ref });
           } else {
             const snap = task.conversation_id
               ? store.secrets.seal({ snapshot: traceSnapshot(capturedRequest) }, 'conversation-model-request:' + requestLogId)
               : traceSnapshot(capturedRequest);
-            store.run('UPDATE model_requests SET run_id=?,request_ref=NULL,request_snapshot=? WHERE id=?', recordedRunId, snap, requestLogId);
+            await updateModelRequest(store, requestLogId!, { run_id: recordedRunId, request_ref: null, request_snapshot: snap });
           }
         };
-        recordRequestTrajectory(redactor.clean(rawBody));
+        await recordRequestTrajectory(redactor.clean(rawBody));
 
         let wireUrl = resolveModelWireUrl(target.url, target.interfaceType);
         if (query && !wireUrl.includes('?')) {
@@ -990,16 +953,16 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
                 effectiveMaxOutputTokens,
                 allowedTools ? { allowedTools } : undefined,
               ));
-              recordRequestTrajectory(upstreamBody);
+              await recordRequestTrajectory(upstreamBody);
               continue;
             }
           }
-          recordResponseTrajectory(parsedErr ?? { status: upstream.status, error: rawErr.slice(0, 2000) });
+          await recordResponseTrajectory(parsedErr ?? { status: upstream.status, error: rawErr.slice(0, 2000) });
           const rejectedClientUsage =
             upstream.status >= 400 && upstream.status < 500
               ? { input_tokens: 0, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } }
               : null;
-          finishModelRequest(store, requestLogId, rejectedClientUsage, upstream.status, 'http_error', false);
+          await finishModelRequest(store, requestLogId, rejectedClientUsage, upstream.status, 'http_error', false);
           const errHeaders: Record<string, string> = {
             'content-type': upstream.headers.get('content-type') || 'application/json',
           };
@@ -1136,8 +1099,8 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
           res.end();
         }
 
-        recordResponseTrajectory(summary);
-        finishModelRequest(store, requestLogId, accountingUsagePayload(finalUsage), upstream.status, 'received', true);
+        await recordResponseTrajectory(summary);
+        await finishModelRequest(store, requestLogId, accountingUsagePayload(finalUsage), upstream.status, 'received', true);
         try {
           onResponseComplete?.(summary, tap, isSubagent, isCompaction);
         } catch (inspectErr) {
@@ -1156,9 +1119,9 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
                 : isTimeout
                   ? 'provider_timeout'
                   : 'transport_error';
-            recordResponseTrajectory({ error: errCode, detail: redactor.text(String(err?.message || errCode)).slice(0, 500) });
+            await recordResponseTrajectory({ error: errCode, detail: redactor.text(String(err?.message || errCode)).slice(0, 500) });
             const hasPartialUsage = finalUsage.input_tokens !== null || finalUsage.output_tokens !== null;
-            finishModelRequest(
+            await finishModelRequest(
               store,
               requestLogId,
               hasPartialUsage ? accountingUsagePayload(finalUsage) : null,
@@ -1197,7 +1160,7 @@ function createRegisteredSession(options: ModelGatewaySessionOptions): Registere
         res.off('close', onClientClose);
         requestAbort.abort();
       }
-    })();
+    });
 
     inFlight.add(work);
     try {

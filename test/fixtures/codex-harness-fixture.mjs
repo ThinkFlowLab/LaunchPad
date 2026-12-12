@@ -3,27 +3,28 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, chmodSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Store } from '../../dist/storage/database.js';
 import { historyData } from '../../dist/storage/payloads.js';
 import { TaskRecords } from '../../dist/tasks/service.js';
 import { Redactor } from '../../dist/agent/common.js';
 import { fixtureStore } from './database-fixture.mjs';
 import { scriptedRoles } from './scripted-roles.mjs';
+import { openStore, seed } from './store.mjs';
+import { copyGet, copyAll } from './identity-copies.mjs';
 
 export const tool = name => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: true } } });
 
-export function fixture(t, env = {}, config = {}) {
+export async function fixture(t, env = {}, config = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bot-codex-'));
   chmodSync(root, 0o700);
   const sessionsDir = join(root, 'sessions');
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   const key = randomBytes(32), file = join(root, 'db'), home = join(root, 'codex-home');
-  let s = fixtureStore(file, key, { readWorkers: 0 });
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
-  scriptedRoles(s, 'r');
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','codex fixture','{}')");
-  new TaskRecords(s).contract('t', { goal: 'codex fixture', scope: ['fixture'], criteria: ['Read the task fact'], endpoint: 'artifact' });
+  let s = await fixtureStore(file, key, { readWorkers: 0 });
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
+  await scriptedRoles(s, 'r');
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','codex fixture','{}')");
+  await new TaskRecords(s).contract('t', { goal: 'codex fixture', scope: ['fixture'], criteria: ['Read the task fact'], endpoint: 'artifact' });
   const path = join(root, 'codex.json');
   const configure = (e = env, c = config) =>
     writeFileSync(
@@ -51,7 +52,7 @@ export function fixture(t, env = {}, config = {}) {
   });
   const spec = {
     store: s,
-    task: s.get("SELECT * FROM tasks WHERE id='t'"),
+    task: copyGet(s, "SELECT * FROM tasks WHERE id='t'"),
     redactor: new Redactor(),
     guard: async () => {},
     system: 'Fixture role',
@@ -68,15 +69,15 @@ export function fixture(t, env = {}, config = {}) {
     home,
     configure,
     lines,
-    state: role => JSON.parse(s.get('SELECT harness_state FROM role_instances WHERE role=?', role ?? 'dev').harness_state),
-    events: () => s.all("SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => JSON.parse(r.data)),
-    runEvents: () => s.all("SELECT type,data FROM task_history WHERE type='role_run_event' ORDER BY id").map(r => JSON.parse(historyData(s, r))),
-    get reads() { return s.get("SELECT count(*) n FROM task_history WHERE type='role_record_read' AND json_extract(data,'$.via')='gateway'").n; },
-    reopen() { s.close(); s = new Store(file, key, { readWorkers: 0 }); return { ...spec, store: s, task: s.get("SELECT * FROM tasks WHERE id='t'") }; },
+    state: role => JSON.parse(copyGet(s, 'SELECT harness_state FROM role_instances WHERE role=?', role ?? 'dev').harness_state),
+    events: () => copyAll(s, "SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => JSON.parse(r.data)),
+    runEvents: () => Promise.all(copyAll(s, "SELECT type,data FROM task_history WHERE type='role_run_event' ORDER BY id").map(async r => JSON.parse(await historyData(s, r)))),
+    get reads() { return copyGet(s, "SELECT count(*) n FROM task_history WHERE type='role_record_read' AND json_extract(data,'$.via')='gateway'").n; },
+    async reopen() { s.close(); s = await openStore(file, key, { readWorkers: 0 }); return { ...spec, store: s, task: copyGet(s, "SELECT * FROM tasks WHERE id='t'") }; },
   };
 }
 
-export const results = s => s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n;
+export const results = s => copyGet(s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n;
 export const DEFAULT_CANCEL_GRACE_MS = 5000;
 export const TERMINAL_GRACE_MS = 15_000;
 export const HANG_MS = 120_000;

@@ -4,6 +4,7 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { consoleNavigate, selectLocale } from '../helpers/console-navigation.mjs';
 import { rmSync } from 'node:fs';
 
+import { seed } from '../../fixtures/store.mjs';
 const out='.tmp/project-navigation', work=[['overview','项目总览'],['inbox','待处理'],['management','管理助手'],['release','发版本'],['knowledge','项目知识'],['activity','运行状态']];
 async function login(page,h,user,password,hash='#/projects') {
   await page.goto(h.admin+'/'+hash);await page.getByLabel('用户名',{exact:true}).fill(user);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#rows .row')).toHaveCount(1);
@@ -80,7 +81,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
 test('retired menu replaces its history entry and task detail resolves project links without an active item',async({page})=>{
  const h=await harness();try{const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await login(page,h,'administrator',password);
  await page.evaluate(()=>{location.hash='#/projects/101/menu';});await expect(page).toHaveURL(/#\/projects\/101\/overview$/);await expect(page.locator('.workspace-overview')).toBeVisible();await expect(page.getByText('项目入口',{exact:false})).toHaveCount(0);await page.goBack();await expect(page).toHaveURL(/#\/projects$/);
- h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)','nav-task','101','review.issue','queued','Navigation detail');await page.goto(h.admin+'/#/tasks/nav-task');await expect(page.locator('#task-title')).toHaveText('Navigation detail');await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
+ await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)','nav-task','101','review.issue','queued','Navigation detail');await page.goto(h.admin+'/#/tasks/nav-task');await expect(page.locator('#task-title')).toHaveText('Navigation detail');await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');await expect(page.locator('#tabs [aria-current=page]')).toHaveCount(0);
  }finally{await h.stop();}
 });
 
@@ -89,7 +90,7 @@ test.describe('console-addresses', () => {
     const h = await harness(), errors = []; page.on('pageerror', e => errors.push(e.message));
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-      for (let i = 1; i <= 4; i++) h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha,attempt) VALUES(?,?,?,?,?,?,?,?,1)",
+      for (let i = 1; i <= 4; i++) await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha,attempt) VALUES(?,?,?,?,?,?,?,?,1)",
         't' + i, '101', 'review.issue', i === 1 ? 'running' : 'succeeded', 'Task ' + i, i, i === 1 ? 'model' : 'done', 'a'.repeat(40));
       await page.goto(h.admin); await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();

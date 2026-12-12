@@ -1,5 +1,4 @@
 import { type Store } from '../storage/database.js';
-import { type ReadStore } from '../storage/sql-telemetry.js';
 import { type Actor, superAdmin } from './auth.js';
 import { fail, fields, type Json } from '../core/security.js';
 import type { Manager } from '../projects/service.js';
@@ -13,18 +12,19 @@ import {
 
 // Tasks one project computer runs at the same time: a global default, optionally overridden per project.
 export const concurrencyBounds = [1, 32] as const;
-const concurrencyKey = 'tasks.concurrency';
+const concurrencyKey = 'tasks.concurrency' as const;
 export function concurrencyValue(value: unknown): number {
   if (!Number.isSafeInteger(value) || (value as number) < concurrencyBounds[0] || (value as number) > concurrencyBounds[1]) return fail(400, 'invalid_task_concurrency');
   return value as number;
 }
-export function defaultConcurrency(store: ReadStore): number {
-  const value = Number(store.get('SELECT value FROM settings WHERE key=?', concurrencyKey)?.value);
-  return Number.isSafeInteger(value) && value >= concurrencyBounds[0] && value <= concurrencyBounds[1] ? value : 1;
+export function defaultConcurrency(store: Store): number {
+  const value = store.settings.get(concurrencyKey);
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= concurrencyBounds[0] && value <= concurrencyBounds[1] ? value : 1;
 }
-export function repositoryConcurrency(store: ReadStore, repositoryId: string): number {
-  const own = store.get('SELECT task_concurrency FROM policies WHERE repository_id=?', repositoryId)?.task_concurrency;
-  return own == null ? defaultConcurrency(store) : Number(own);
+/** How many tasks the project may run at once: its own setting, else the default. */
+export async function repositoryConcurrency(store: Store, repositoryId: string): Promise<number> {
+  const [row] = await store.pg.sql`SELECT task_concurrency FROM policies WHERE repository_id=${repositoryId}`;
+  return row?.task_concurrency == null ? defaultConcurrency(store) : Number(row.task_concurrency);
 }
 // The image tag the control plane runs, from BOT_IMAGE_TAG; empty means it runs from a source checkout.
 export function runningVersion(imageTag: string | undefined): Json {
@@ -34,9 +34,9 @@ export function runningVersion(imageTag: string | undefined): Json {
 // The experimental evaluation task-bank console UI (#83) ships dark: one super-admin switch stored in
 // the settings table like every other platform value. The key being absent reads as off, so an
 // upgraded deployment keeps rendering the console exactly as before until a super admin opts in.
-export const EVAL_TASK_BANK_UI_KEY = 'eval.task_bank_ui';
+export const EVAL_TASK_BANK_UI_KEY = 'eval.task_bank_ui' as const;
 export function evalTaskBankUiEnabled(store: Store): boolean {
-  return store.get('SELECT value FROM settings WHERE key=?', EVAL_TASK_BANK_UI_KEY)?.value === '1';
+  return store.settings.get(EVAL_TASK_BANK_UI_KEY) === true;
 }
 // The experimental skill-candidate pipeline (RSI step 3) ships dark the same way: one super-admin
 // switch in the settings table, the key being absent reads as off. Unlike the eval task bank the
@@ -46,7 +46,7 @@ export function evalTaskBankUiEnabled(store: Store): boolean {
 // its exact pre-flag shape, so the global settings response stays byte-identical for everyone.
 export const EVAL_SKILL_CANDIDATES_UI_KEY = 'eval.skill_candidates_ui';
 export function evalSkillCandidatesUiEnabled(store: Store): boolean {
-  return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_CANDIDATES_UI_KEY)?.value === '1';
+  return store.settings.get(EVAL_SKILL_CANDIDATES_UI_KEY) === true;
 }
 // The paired skill-variant evaluation (RSI step 3) ships dark the same way: one
 // super-admin switch in the settings table, the key being absent reads as off. While off every
@@ -55,7 +55,7 @@ export function evalSkillCandidatesUiEnabled(store: Store): boolean {
 // only through the super-admin /api/auth/me payload; the /api/settings view keeps its exact shape.
 export const EVAL_SKILL_VARIANTS_PAIRING_KEY = 'eval.skill_variants_pairing';
 export function evalSkillVariantsPairingEnabled(store: Store): boolean {
-  return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_VARIANTS_PAIRING_KEY)?.value === '1';
+  return store.settings.get(EVAL_SKILL_VARIANTS_PAIRING_KEY) === true;
 }
 // The promotion gate (RSI step 4) ships dark the same way: one super-admin switch in the settings
 // table, the key being absent reads as off. While off every promotion, rejection and rollback
@@ -104,25 +104,17 @@ export async function settingsApi(store: Store, user: Actor, method: string, pat
   // The manager checks the values against its bounds and the host's CPUs.
   const computer = defaults === undefined ? undefined : await manager!.call('PUT', '/v1/defaults', defaults);
   if (input.assistant_computers !== undefined) { await assistants!.saveSettings(input.assistant_computers as Json); store.audit(user.id, 'settings.updated', 'assistant_computers'); }
-  store.transaction(() => {
-    if (value !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', concurrencyKey, String(value));
-      store.audit(user.id, 'settings.updated', concurrencyKey);
-    }
-    if (toolsQuota !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', PROJECT_TOOLS_QUOTA_KEY, String(toolsQuota));
-      store.audit(user.id, 'settings.updated', PROJECT_TOOLS_QUOTA_KEY);
-    }
-    if (input.eval_task_bank_ui !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_TASK_BANK_UI_KEY, input.eval_task_bank_ui ? '1' : '0');
-      store.audit(user.id, 'settings.updated', EVAL_TASK_BANK_UI_KEY);
-    }
+  // Each setting commits with its audit; the computer defaults the manager already applied are audited with them.
+  await store.pg.transaction(async () => {
+    if (value !== undefined) { await store.settings.set(concurrencyKey, value, user.id); store.audit(user.id, 'settings.updated', concurrencyKey); }
+    if (toolsQuota !== undefined) { await store.settings.set(PROJECT_TOOLS_QUOTA_KEY, toolsQuota, user.id); store.audit(user.id, 'settings.updated', PROJECT_TOOLS_QUOTA_KEY); }
+    if (input.eval_task_bank_ui !== undefined) { await store.settings.set(EVAL_TASK_BANK_UI_KEY, input.eval_task_bank_ui as boolean, user.id); store.audit(user.id, 'settings.updated', EVAL_TASK_BANK_UI_KEY); }
     if (input.eval_skill_candidates_ui !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_SKILL_CANDIDATES_UI_KEY, input.eval_skill_candidates_ui ? '1' : '0');
+      await store.settings.set(EVAL_SKILL_CANDIDATES_UI_KEY, input.eval_skill_candidates_ui as boolean, user.id);
       store.audit(user.id, 'settings.updated', EVAL_SKILL_CANDIDATES_UI_KEY);
     }
     if (input.eval_skill_variants_pairing !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_SKILL_VARIANTS_PAIRING_KEY, input.eval_skill_variants_pairing ? '1' : '0');
+      await store.settings.set(EVAL_SKILL_VARIANTS_PAIRING_KEY, input.eval_skill_variants_pairing as boolean, user.id);
       store.audit(user.id, 'settings.updated', EVAL_SKILL_VARIANTS_PAIRING_KEY);
     }
     if (input.eval_skill_promotion !== undefined) {

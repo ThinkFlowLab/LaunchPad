@@ -13,22 +13,26 @@ import type {PiServiceTurn} from '../agent/pi.js';
 import {chatContextBytes} from '../agent/tool-context.js';
 import {staySilentName} from '../service-roles/stay-silent.js';
 import {traceEvent} from '../tasks/trace.js';
+import { callbackWrites } from '../roles/role-run.js';
+import { startServiceHarnessTurn, withServiceHarnessTurn } from '../service-roles/repo.js';
 import {configuredRedactor} from '../core/redaction.js';
 import {progressText,serviceProgressReader,type ServiceProgress} from './service-progress.js';
-import {maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
+import {isPaused,maintenanceResumeMessage,safeShutdown} from '../maintenance/safe-shutdown.js';
 
 /** Incremental session feeding hooks for persistent group Pi sessions (#1508):
  * warm turns feed only messages and edit/recall notices since the persisted cursor, while missing session files
  * fall back lazily to a full cold-start prompt at `boundary('start')`. */
 export interface ServiceTurnIncremental {
  /** Build the turn prompt given persisted harness state (warm incremental when resuming, cold start otherwise). */
- prompt: (state:Record<string,any>)=>string;
+ prompt: (state:Record<string,any>)=>string|Promise<string>;
  /** Prepare cursor/revision state for a maintenance-paused native resume without consuming unseen edit/recall revisions. */
- resume?: (state:Record<string,any>)=>string;
+ resume?: (state:Record<string,any>)=>string|Promise<string>;
  /** Rebuild a full cold-start prompt when a persisted Pi session file is missing on disk (`recovery !== 'native_resume'`). */
- coldPrompt: (recovery?:string)=>string;
+ coldPrompt: (recovery?:string)=>string|Promise<string>;
  /** Incremental edit/recall notices observed since the prompt or previous steer (injected via Pi steer without wiping the session). */
  steerNotices: ()=>string[];
+ /** The notices as of now, for a step that can wait for them (a tool boundary): the edits committed before it are read. */
+ noticesNow?: ()=>Promise<string[]>;
  /** Updated cursor to persist onto `service_harness_sessions.state` when the turn completes cleanly. */
  cursor: (meta:{resumedNative:boolean})=>Record<string,any>;
 }
@@ -46,7 +50,7 @@ export interface ServiceTurnControl {
  merged?: (batch:IncomingBatch)=>void;
  /** The request's source. When its version changes (an edit), the session ends and the turn starts again from prompt().
   * `seen` is the version the turn's prompt was built from. */
- source?: {version:()=>unknown;prompt:()=>string;seen:unknown};
+ source?: {version:()=>unknown;prompt:()=>string|Promise<string>;seen:unknown};
  /** Incremental session feeding + non-destructive edit/recall steer notices for persistent group Pi sessions (#1508). */
  incremental?: ServiceTurnIncremental;
  /** Answers a stay_silent call (#489) when the turn offers that tool. A silent answer ends the turn without a reply. */
@@ -69,19 +73,34 @@ export async function serviceHarnessTurn(
  if(!computer)return stop('harness_environment_required','waiting_environment','所选 Harness 需要助手会话运行环境。');
  const driver=roleHarness(String(role.harness)),digest=(v:string)=>createHash('sha256').update(v).digest('hex');
  const binding=digest(scope+':'+role.id+':'+role.revision);
- const previous=spec.store.get('SELECT state FROM service_harness_sessions WHERE id=?',binding);
- let state=previous?JSON.parse(previous.state):{};
  const turnId=spec.task.id+':'+binding;
- spec.store.run("INSERT INTO service_harness_sessions(id,service_role_id,turn_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET turn_id=excluded.turn_id,updated_at=excluded.updated_at",binding,role.id,turnId,Date.now());
- spec={...spec,task:{...spec.task,id:turnId}};
+ await spec.guard();
+ const held=await startServiceHarnessTurn(spec.store,binding,String(role.id),turnId),writes=callbackWrites(spec.store);
+ let state=JSON.parse(held.state);
+ spec={...spec,task:{...spec.task,id:turnId,service_session_id:binding}};
  const workspaceId=digest('workspace:'+binding).slice(0,48);
- const save=(value:Record<string,any>)=>{state=spec.redactor.clean(value);spec.store.run('UPDATE service_harness_sessions SET state=?,updated_at=? WHERE id=?',JSON.stringify(state),Date.now(),binding);};
+ const save=(value:Record<string,any>)=>{
+  state=spec.redactor.clean(value);
+  const encoded=JSON.stringify(state);
+  writes.write(()=>withServiceHarnessTurn(spec.store,binding,turnId,async()=>{
+   await spec.store.pg.sql`UPDATE service_harness_sessions SET state=${encoded},updated_at=${Date.now()} WHERE id=${binding}`;
+  }));
+ };
+ const guard=async()=>{
+  await writes.flush();
+  await spec.guard();
+  await withServiceHarnessTurn(spec.store,binding,turnId,async()=>{});
+ };
  // A turn on a steering driver (Pi): merged messages, streamed text, a restart after an edit and stay_silent as its ending.
  const steered=driver.steered_turns?control:undefined;
  const attempt=async(prompt:string,version:unknown):Promise<string>=>{
   // A session kept from earlier turns holds the source as it was then; after an edit or a recall it is not continued.
   if(steered?.source&&state.harness&&!Object.is(state.source_version??null,version??null))save({});
-  const workspace=await computer.sessionWorkspace(spec.task,workspaceId,spec.redactor,event=>traceEvent(spec.store,spec.task.id,'harness_event',event));
+  // The workspace and runtime callbacks are synchronous: their events are recorded one after another, in the order they
+  // came, and the turn waits for them before it ends.
+  let recorded:Promise<unknown>=Promise.resolve();
+  const record=(data:any)=>{const at=new Date();recorded=recorded.then(()=>traceEvent(spec.store,spec.task.id,'harness_event',data,undefined,'framework',[],at));recorded.catch(()=>{});};
+  const workspace=await computer.sessionWorkspace(spec.task,workspaceId,spec.redactor,record);
   const egress=computer.egress??true;
   const token=randomId();spec.redactor.add(token);
   // Nothing done on the old source counts: no tool runs, no answer or silence is accepted (a response to an older projection
@@ -99,16 +118,18 @@ export async function serviceHarnessTurn(
     if(stage==='start'){
      if(steered.incremental){
       usedColdFallback=true;
-      const cold=steered.incremental.coldPrompt(recovery);
+      const cold=await steered.incremental.coldPrompt(recovery);
       const more=merge();
-      const notices=steered.incremental.steerNotices();
+      const notices=await (steered.incremental.noticesNow?.()??steered.incremental.steerNotices());
       return {prompt:cold,messages:[...initialIncoming,...more,...notices]};
      }
      return {messages:[...initialIncoming,...merge()]};
     }
     steered.incoming?.resume();
+    // A tool boundary can wait: messages queued while admission was closed join before the ones that arrived after.
+    await steered.incoming?.ready?.();
     const incoming=merge();
-    const notices=steered.incremental?steered.incremental.steerNotices():[];
+    const notices=steered.incremental?await (steered.incremental.noticesNow?.()??steered.incremental.steerNotices()):[];
     return {messages:[...incoming,...notices]};
    },
    text:async delta=>{steered.incoming?.pause();await steered.text?.(delta);},
@@ -134,10 +155,10 @@ export async function serviceHarnessTurn(
    live:()=>!silenced&&(!steered?.source||Object.is(steered.source.version(),version))&&spec.assistantSecrets!.live(),
   }:undefined;
   const finishTool={type:'function',function:{name:'finish',description:'Finish this conversational turn. This does not accept or complete a business task.',parameters:{type:'object',properties:{message:{type:'string'}},required:['message'],additionalProperties:false}}};
-  const current:AgentSpec<string>={...spec,adapter:undefined,prompt,tools:[...(spec.tools??[]).filter(t=>t.function.name!=='finish'),...(steered?[]:[finishTool])],
+  const current:AgentSpec<string>={...spec,adapter:undefined,prompt,guard,tools:[...(spec.tools??[]).filter(t=>t.function.name!=='finish'),...(steered?[]:[finishTool])],
    ...(assistantSsh?{assistantSsh}:{}),
    ...(assistantSecrets?{assistantSecrets}:{}),
-   ...(steered?{execute:async(name:string,args:any)=>{edited();return spec.execute?.(name,args);}}:{}),
+   execute:async(name:string,args:any)=>{await guard();edited();return spec.execute?.(name,args);},
    ...(media?{takeToolImages:(name,observation)=>media.takeToolImages(name,observation)}:{}),
    finish:steered?(silent?{name:staySilentName,validate:async args=>{
     edited();const result=await steered.silence!(args);
@@ -156,21 +177,36 @@ export async function serviceHarnessTurn(
     }
     save(value);
    }},
-   runAccess:{token,check:presented=>{if(presented!==token)stop('run_token_invalid','failed');}},
+   runAccess:{token,check:presented=>{if(presented!==token)stop('run_token_invalid','failed');},verify:async presented=>{
+    if(presented!==token)stop('run_token_invalid','failed');
+    await guard();edited();
+   }},
    runContext:()=>({protocol:'bot.role-run/1',candidate_ref:null,task_id:null,conversation_id:binding,assignment_id:binding,run_id:String(spec.task.trace_run_id??spec.task.id),tenant_id:'service',project_id:'service',principal_ref:'service:'+role.id,source_ref:'conversation:'+binding,configuration_snapshot_ref:'service:'+role.revision,lease_epoch:1,contract_revision:0,policy_revision:'service:'+role.revision,role_revision:String(role.revision),harness_revision:driver.version,skill_revisions:spec.harnessSkillRevisions??[],...(spec.harnessSkillSet?{skill_set_hash:spec.harnessSkillSet.setHash}:{}),model_revision:String(spec.model?.version??1),budget:{policy_ref:'entry-default',accounting:'per_run',max_turns:null,max_output_tokens:null,max_total_tokens:null,max_model_requests:null,max_tool_calls:null,max_wall_ms:null,max_concurrency:1},execution_context:{role_instance_id:binding,role:String(role.id),kind:'controller',environment_profile:'assistant'}}),
    // Safe shutdown (#1463): a Pi turn pauses at its next model request; continued, it reopens its session with a short message.
    ...(steered&&steered.pausable!==false?{pause:{requested:()=>safeShutdown.pausing,onLimit:(cut:()=>void)=>safeShutdown.onLimit(cut)}}:{}),
    ...(resumingNative?{resumeMessage:maintenanceResumeMessage}:{}),
-   pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>traceEvent(spec.store,spec.task.id,'harness_event',{type:'runtime',...event})},...(service?{service}:{})},
+   pi:{workspace,key:'service:'+binding+':'+randomId(),resume:false,runtime:{version:driver.version,report:event=>record({type:'runtime',...event})},...(service?{service}:{})},
   };
   if(driver.prepare)await driver.prepare(current);
-  traceEvent(spec.store,spec.task.id,'harness_session',{binding,harness:driver.id,workspace_id:workspaceId,access:current.harnessAccess});
-  const nativeServices:AgentServices={...services,request:(body,id,onToken,onFinish,options)=>services.request(body,id,onToken,onFinish,{...options,harnessTools:true})};
-  try{const text=await driver.adapter(current)(nativeServices);if(!silenced)edited();if(steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});return text;}finally{await workspace.release(false);}
+  await traceEvent(spec.store,spec.task.id,'harness_session',{binding,harness:driver.id,workspace_id:workspaceId,access:current.harnessAccess});
+  const nativeServices:AgentServices={...services,guard,request:async(body,id,onToken,onFinish,options)=>{
+   await guard();edited();
+   return services.request(body,id,onToken,onFinish,{...options,harnessTools:true});
+  }};
+  try{
+   // A model request made after an edit is refused, and the Pi runner ends the turn on that refusal
+   // (model_response_invalid): the edit, not the failure it caused, decides that the turn starts again.
+   const text=await driver.adapter(current)(nativeServices).catch(error=>{if(!silenced&&!isPaused(error))edited();throw error;});
+   await recorded;await guard();
+   if(!silenced)edited();
+   if(steered?.incremental&&state.harness)save({...state,cursor:steered.incremental.cursor({resumedNative:resumingNative&&!usedColdFallback})});
+   await writes.flush();
+   return text;
+  }finally{await writes.settle();await workspace.release(false);}
  };
  const resumingIncremental=Boolean(steered?.resume&&state.harness===driver.id&&typeof state.sessionId==='string');
  let prompt=steered?.incremental
-  ?(resumingIncremental&&steered.incremental.resume?steered.incremental.resume(state):steered.incremental.prompt(state))
+  ?(resumingIncremental&&steered.incremental.resume?await steered.incremental.resume(state):await steered.incremental.prompt(state))
   :spec.prompt,version=steered?.source?.seen;
  for(;;){
   try{return await attempt(prompt,version);}
@@ -178,10 +214,10 @@ export async function serviceHarnessTurn(
    if(!(error instanceof TaskError&&error.code===sourceEdited))throw error;
    // The request was edited: a new session answers the edited request, never the one built on the old request, and the
    // messages merged so far are offered to it again.
-   traceEvent(spec.store,spec.task.id,'harness_event',{type:'source_edited'});
+   await traceEvent(spec.store,spec.task.id,'harness_event',{type:'source_edited'});
    try{steered!.progress?.({kind:'notice',notice:'restarted'});}catch{}
    // The version is read first: an edit made while the context is rebuilt starts the turn once more.
-   save({});version=steered!.source!.version();prompt=steered!.source!.prompt();steered!.incoming?.refresh?.();
+   save({});version=steered!.source!.version();prompt=await steered!.source!.prompt();await steered!.incoming?.refresh?.();
   }
  }
 }

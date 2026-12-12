@@ -9,7 +9,9 @@ import { Projects } from '../../../../manager/projects.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { ManagerClient, ProjectService } from '../../../../dist/projects/service.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function listen(t, server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -18,16 +20,17 @@ async function listen(t, server) {
 }
 
 test('the manager stays fenced until every saved project has recovered and uncertain work has stopped', async t => {
-  const directory = mkdtempSync(join(tmpdir(), 'readiness-'));
-  const docker = new FakeDocker(), options = { database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' };
+  const directory = mkdtempSync(join(tmpdir(), 'readiness-')), db = await managerDatabase(t);
+  const docker = new FakeDocker(), options = { db, data: directory, docker, deployment: 'fixture', image: 'approved' };
   docker.df = { LayersSize: 1000, Images: [], Containers: [{ SizeRw: 20 }], BuildCache: [] };
   let projects = new Projects(options);
   for (const repo of ['101', '202']) {
     await projects.register(repo);
-    projects.db.prepare("INSERT INTO operations(id,repository_id,action,generation,input,state,result) VALUES(?,?, 'execute',1,'{}','running',NULL)").run('old-' + repo, repo);
+    await db.sql`INSERT INTO operations (id, repository_id, action, generation, input, input_sha256, input_ref, state)
+      VALUES (${'old-' + repo}, ${repo}, 'execute', 1, '{}', 'h', 'f:0:1:h', 'running')`;
   }
   const starts = docker.starts;
-  projects.db.close(); projects = new Projects(options);
+  projects = new Projects(options);
   const entered = [Promise.withResolvers(), Promise.withResolvers()], stopped = [Promise.withResolvers(), Promise.withResolvers()];
   const request = docker.request.bind(docker); let stopping = 0;
   docker.request = async (method, path, body) => {
@@ -38,7 +41,8 @@ test('the manager stays fenced until every saved project has recovered and uncer
   };
   const token = Buffer.from('readiness-fixture'), { server, recovered } = createManagerServer({ projects, token });
   const base = await listen(t, server), client = new ManagerClient(base, token);
-  t.after(async () => { stopped.forEach(gate => gate.resolve()); await recovered; projects.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  db.beforeClose(async () => { stopped.forEach(gate => gate.resolve()); await recovered; });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const readiness = async () => { const response = await fetch(base + '/ready'); return [response.status, await response.json()]; };
   await entered[0].promise;
   assert.deepEqual(await readiness(), [503, { ready: false }]);
@@ -49,18 +53,18 @@ test('the manager stays fenced until every saved project has recovered and uncer
     ['PUT', '/v1/defaults', { cpus: 4 }], ['PUT', '/v1/projects/101/parallel', { tasks: 2 }],
     ['GET', '/v1/projects/101/notes']
   ]) await assert.rejects(client.call(method, path, input), error => error.status === 503 && error.code === 'manager_not_ready');
-  assert.equal(projects.get('303'), undefined);
-  assert.equal(projects.db.prepare("SELECT count(*) AS n FROM operations WHERE id='new-reset'").get().n, 0);
+  assert.equal(await projects.get('303'), undefined);
+  assert.equal((await db.sql`SELECT count(*) AS n FROM operations WHERE id = 'new-reset'`)[0].n, 0);
   assert.equal(docker.starts, starts, 'refused calls never start or reset a computer');
 
   stopped[0].resolve(); await entered[1].promise;
-  assert.equal(projects.get('101').state, 'ready');
+  assert.equal((await projects.get('101')).state, 'ready');
   assert.equal(docker.starts, starts + 1);
   assert.deepEqual(await readiness(), [503, { ready: false }], 'finishing one project does not open the gate');
   stopped[1].resolve(); await recovered;
   assert.deepEqual(await readiness(), [200, { ready: true }]);
   assert.equal(docker.starts, starts + 2, 'recovery stopped and restarted both old computers');
-  assert.deepEqual(projects.db.prepare('SELECT state FROM operations ORDER BY id').all().map(row => row.state), ['interrupted', 'interrupted']);
+  assert.deepEqual((await db.sql`SELECT state FROM operations ORDER BY id`).map(row => row.state), ['interrupted', 'interrupted']);
   assert.deepEqual((await client.call('GET', '/v1/projects')).map(row => row.state), ['ready', 'ready']);
   // /v1/storage carries the Docker usage the manager read in the background, in the shape the storage page renders:
   // `docker` at the top level, each kind `{count, bytes}`, not the superseded flat `host.docker` of four byte fields.
@@ -93,27 +97,27 @@ test('reconciliation preserves saved states and pending operation ids throughout
     recover: () => gate.promise, describe: row,
     operate: async (repo, action, input) => { operations.push({ repo, action, input }); return row(repo); }
   } });
-  const base = await listen(t, server), store = new Store(':memory:', Buffer.alloc(32)); t.after(() => store.close());
+  const base = await listen(t, server), store = await openStore(':memory:', Buffer.alloc(32)); t.after(() => store.close());
   t.after(() => gate.resolve());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
   for (const repo of ['101', '202', '303']) {
-    store.run('INSERT INTO repositories VALUES(?,?,?,?)', repo, 'fixture/project-' + repo, '10', 'account');
-    store.run('INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repo);
+    await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', repo, 'fixture/project-' + repo, '10', 'account');
+    await seed(store, 'INSERT INTO policies(repository_id,enabled) VALUES(?,1)', repo);
   }
   const projects = new ProjectService(store, new ManagerClient(base, token));
-  projects.save({ ...row('101'), revision: 1 }); projects.save({ ...row('202'), revision: 1 });
-  store.run("INSERT INTO environment_operations VALUES('saved-stop','101','stop',?,'pending',NULL)", JSON.stringify({ operation_id: 'saved-stop', generation: 1 }));
-  const saved = store.all('SELECT * FROM project_environments ORDER BY repository_id');
+  await projects.save({ ...row('101'), revision: 1 }); await projects.save({ ...row('202'), revision: 1 });
+  await seed(store, "INSERT INTO environment_operations VALUES('saved-stop','101','stop',?,'pending',NULL)", JSON.stringify({ operation_id: 'saved-stop', generation: 1 }));
+  const saved = copyAll(store, 'SELECT * FROM project_environments ORDER BY repository_id');
   for (let i = 0; i < 3; i++) await projects.reconcile();
-  assert.deepEqual(store.all('SELECT * FROM project_environments ORDER BY repository_id'), saved);
-  assert.equal(store.get("SELECT state FROM environment_operations WHERE id='saved-stop'").state, 'pending');
+  assert.deepEqual(copyAll(store, 'SELECT * FROM project_environments ORDER BY repository_id'), saved);
+  assert.equal(copyGet(store, "SELECT state FROM environment_operations WHERE id='saved-stop'").state, 'pending');
   assert.deepEqual(operations, []);
   assert.ok(!lines.some(line => line.includes('manager_unavailable') || line.includes('works again') || line.includes('given up')));
   gate.resolve(); await recovered; await projects.reconcile();
   assert.deepEqual(operations, [{ repo: '101', action: 'stop', input: { operation_id: 'saved-stop', generation: 1 } }]);
-  assert.equal(store.get("SELECT state FROM environment_operations WHERE id='saved-stop'").state, 'completed');
-  assert.equal(store.get("SELECT state FROM project_environments WHERE repository_id='303'").state, 'ready');
-  assert.deepEqual(store.all("SELECT state,error FROM project_environments WHERE repository_id='202'").map(row => ({ ...row })), [{ state: 'reset_failed', error: 'reset_interrupted' }]);
+  assert.equal(copyGet(store, "SELECT state FROM environment_operations WHERE id='saved-stop'").state, 'completed');
+  assert.equal(copyGet(store, "SELECT state FROM project_environments WHERE repository_id='303'").state, 'ready');
+  assert.deepEqual(copyAll(store, "SELECT state,error FROM project_environments WHERE repository_id='202'").map(row => ({ ...row })), [{ state: 'reset_failed', error: 'reset_interrupted' }]);
   assert.ok(!lines.some(line => line.includes('project 202: works again')), 'a reset_failed computer is not reported as fixed');
 });
 
@@ -142,17 +146,17 @@ test('manager failures retain bounded connection diagnostics without credentials
 
 // Production: the ledger keeps every runner call (3.8M rows, ~100 GB); recovery looked up each project's running
 // operations with a scan of it, twice per project, and the manager stayed unready for minutes after every start.
-test('recovery reads only the running operations, through their partial index', t => {
-  const directory = mkdtempSync(join(tmpdir(), 'readiness-')); t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker: new FakeDocker(), deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
-  for (const sql of ["SELECT action FROM operations WHERE repository_id=? AND state='running'",
-    "UPDATE operations SET state='interrupted' WHERE repository_id=? AND state='running'"]) {
-    const plan = projects.db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => row.detail).join(' | ');
-    assert.match(plan, /SEARCH operations USING (COVERING )?INDEX operations_running \(repository_id=\?\)/, `${sql}: ${plan}`);
-  }
-  // A finished operation leaves the index; a running one is in it.
-  projects.db.prepare("INSERT INTO operations(id,repository_id,action,generation,input,state,result) VALUES('a','101','execute',1,'{}','running',NULL)").run();
-  projects.db.prepare("INSERT INTO operations(id,repository_id,action,generation,input,state,result) VALUES('b','101','execute',1,'{}','completed','{}')").run();
-  assert.equal(projects.db.prepare("SELECT count(*) n FROM operations INDEXED BY operations_running WHERE repository_id='101' AND state='running'").get().n, 1);
+test('recovery reads only the running operations, through their partial index', async t => {
+  const db = await managerDatabase(t);
+  // With sequential scans off the planner takes an index whenever one can serve the statement: the partial index must.
+  const plan = query => db.transaction(async sql => {
+    await sql`SET LOCAL enable_seqscan = off`;
+    return (await sql.unsafe('EXPLAIN ' + query)).map(row => row['QUERY PLAN']).join(' | ');
+  });
+  const statement = "UPDATE operations SET state = 'interrupted' WHERE repository_id = '101' AND state = 'running' RETURNING action";
+  assert.match(await plan(statement), /Index Scan using operations_running/, statement);
+  // Recovery interrupts the running operation and leaves the finished one alone.
+  await db.sql`INSERT INTO operations (id, repository_id, action, generation, input, input_sha256, input_ref, state, result_ref)
+    VALUES ('a', '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'running', NULL), ('b', '101', 'execute', 1, '{}', 'h', 'f:0:1:h', 'completed', 'f:1:1:h')`;
+  assert.deepEqual((await db.sql`UPDATE operations SET state = 'interrupted' WHERE repository_id = '101' AND state = 'running' RETURNING id`).map(row => row.id), ['a']);
 });

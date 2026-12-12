@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   parseMergeQueueBranch,
   isDequeuedCheckFailureReason,
@@ -14,13 +14,17 @@ import {
 import { eventFilters, saveManager } from '../../../../dist/dispatch/settings.js';
 import { dispatchContext, recordEvent, genericRefusal } from '../../../../dist/dispatch/store.js';
 import { promptedBy } from '../../../../dist/github/text.js';
+import { readPolicy } from '../../../../dist/projects/repo/configuration.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+// The filters of a project's policy, as the webhook reads them.
+const filters = async (store, id) => eventFilters(store, id, await readPolicy(store, id));
 
-function repoFixture(t, policyCols = {}) {
-  const store = new Store(':memory:', randomBytes(32));
+async function repoFixture(t, policyCols = {}) {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','fixture/project','o','a')");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/project','o','a')");
+  await seed(store,
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')",
     store.secrets.seal({ value: 'fixture-key' }, 'model:m'),
   );
@@ -28,8 +32,7 @@ function repoFixture(t, policyCols = {}) {
   const reviewPrs = policyCols.review_pull_requests ?? 1;
   const ceiling = policyCols.capability_ceiling ?? 'develop';
   const filters = JSON.stringify(policyCols.event_filters ?? {});
-  store.run(
-    'INSERT INTO policies(repository_id,enabled,model_id,review_pull_requests,capability_ceiling,event_filters) VALUES(?,?,?,?,?,?)',
+  await seed(store, 'INSERT INTO policies(repository_id,enabled,model_id,review_pull_requests,capability_ceiling,event_filters) VALUES(?,?,?,?,?,?)',
     'r',
     enabled,
     'm',
@@ -124,25 +127,25 @@ test('isDequeuedCheckFailureReason accepts CI/check/timeout dequeue reasons and 
   }
 });
 
-test('pull_request.checks_failed event filter follows review_pull_requests by default and toggles independently', t => {
-  const s1 = repoFixture(t, { review_pull_requests: 1 });
-  assert.equal(eventFilters(s1, 'r')['pull_request.checks_failed'], true);
+test('pull_request.checks_failed event filter follows review_pull_requests by default and toggles independently', async t => {
+  const s1 = await repoFixture(t, { review_pull_requests: 1 });
+  assert.equal((await filters(s1, 'r'))['pull_request.checks_failed'], true);
 
-  saveManager(s1, 'r', { expected_revision: 0, events: { 'pull_request.checks_failed': false } }, 'owner');
-  assert.equal(eventFilters(s1, 'r')['pull_request.checks_failed'], false);
-  assert.equal(eventFilters(s1, 'r')['pull_request.opened'], true);
+  await saveManager(s1, 'r', { expected_revision: 0, events: { 'pull_request.checks_failed': false } }, 'owner');
+  assert.equal((await filters(s1, 'r'))['pull_request.checks_failed'], false);
+  assert.equal((await filters(s1, 'r'))['pull_request.opened'], true);
 
-  const s2 = repoFixture(t, { review_pull_requests: 0 });
-  assert.equal(eventFilters(s2, 'r')['pull_request.checks_failed'], false);
-  saveManager(s2, 'r', { expected_revision: 0, events: { 'pull_request.checks_failed': true } }, 'owner');
-  assert.equal(eventFilters(s2, 'r')['pull_request.checks_failed'], true);
+  const s2 = await repoFixture(t, { review_pull_requests: 0 });
+  assert.equal((await filters(s2, 'r'))['pull_request.checks_failed'], false);
+  await saveManager(s2, 'r', { expected_revision: 0, events: { 'pull_request.checks_failed': true } }, 'owner');
+  assert.equal((await filters(s2, 'r'))['pull_request.checks_failed'], true);
 });
 
-test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_request writes while allowing read/github writes and bot PR writes', t => {
-  const store = repoFixture(t, { capability_ceiling: 'develop' });
+test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_request writes while allowing read/github writes and bot PR writes', async t => {
+  const store = await repoFixture(t, { capability_ceiling: 'develop' });
   const head = 'a'.repeat(40);
   const nonBotKey = 'r:pull_request.checks_failed:90:' + head + ':run:1:1';
-  recordEvent(store, {
+  await recordEvent(store, {
     repositoryId: 'r',
     key: nonBotKey,
     type: 'pull_request.checks_failed',
@@ -152,19 +155,19 @@ test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_req
     object: { type: 'pr', number: 90 },
     options: [],
   });
-  const ctxNonBot = dispatchContext(store, store.get('SELECT * FROM dispatch_events WHERE event_key=?', nonBotKey));
+  const ctxNonBot = await dispatchContext(store, copyGet(store, 'SELECT * FROM dispatch_events WHERE event_key=?', nonBotKey));
 
   // Attempting to grant `pull_request` write on a non-bot PR (targeting PR #90 or even a different target) is hard-refused.
-  assert.equal(genericRefusal(store, ctxNonBot, 'dev', ['pull_request'], { type: 'pr', number: 90 })?.code, 'non_bot_pr_write_forbidden');
-  assert.equal(genericRefusal(store, ctxNonBot, null, ['pull_request'], { type: 'branch', ref: 'alice/feat' })?.code, 'non_bot_pr_write_forbidden');
+  assert.equal((await genericRefusal(store, ctxNonBot, 'dev', ['pull_request'], { type: 'pr', number: 90 }))?.code, 'non_bot_pr_write_forbidden');
+  assert.equal((await genericRefusal(store, ctxNonBot, null, ['pull_request'], { type: 'branch', ref: 'alice/feat' }))?.code, 'non_bot_pr_write_forbidden');
   // Read-only or comment-only analysis tasks remain allowed.
-  assert.equal(genericRefusal(store, ctxNonBot, 'reviewer', [], { type: 'pr', number: 90 }), null);
-  assert.equal(genericRefusal(store, ctxNonBot, 'dev', ['github'], { type: 'pr', number: 90 }), null);
+  assert.equal(await genericRefusal(store, ctxNonBot, 'reviewer', [], { type: 'pr', number: 90 }), null);
+  assert.equal(await genericRefusal(store, ctxNonBot, 'dev', ['github'], { type: 'pr', number: 90 }), null);
 
   // Owned bot PR #88 is NOT blocked by `non_bot_pr_write_forbidden`.
-  store.run("INSERT INTO bot_pull_requests VALUES('r',88,'5088','999','r','bot/issue-42',?,'src-88',0)", head);
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('r',88,'5088','999','r','bot/issue-42',?,'src-88',0)", head);
   const botKey = 'r:pull_request.checks_failed:88:' + head + ':run:2:1';
-  recordEvent(store, {
+  await recordEvent(store, {
     repositoryId: 'r',
     key: botKey,
     type: 'pull_request.checks_failed',
@@ -174,13 +177,13 @@ test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_req
     object: { type: 'pr', number: 88 },
     options: [],
   });
-  const ctxBot = dispatchContext(store, store.get('SELECT * FROM dispatch_events WHERE event_key=?', botKey));
-  assert.equal(genericRefusal(store, ctxBot, null, ['pull_request'], { type: 'pr', number: 88 }), null);
+  const ctxBot = await dispatchContext(store, copyGet(store, 'SELECT * FROM dispatch_events WHERE event_key=?', botKey));
+  assert.equal(await genericRefusal(store, ctxBot, null, ['pull_request'], { type: 'pr', number: 88 }), null);
 
   // Explicit `bot_pull_request: false` on non-bot PR update/mention events also blocks `writes: ['pull_request']`
   // targeting that PR while allowing review/comment tasks and separate Issue development tasks.
   const nonBotUpdatedKey = 'r:pull_request.updated:90:update:d1';
-  recordEvent(store, {
+  await recordEvent(store, {
     repositoryId: 'r',
     key: nonBotUpdatedKey,
     type: 'pull_request.updated',
@@ -190,10 +193,10 @@ test('genericRefusal enforces non_bot_pr_write_forbidden for non-bot PR pull_req
     object: { type: 'pr', number: 90 },
     options: [],
   });
-  const ctxNonBotUpdated = dispatchContext(store, store.get('SELECT * FROM dispatch_events WHERE event_key=?', nonBotUpdatedKey));
-  assert.equal(genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'pr', number: 90 })?.code, 'non_bot_pr_write_forbidden');
-  assert.equal(genericRefusal(store, ctxNonBotUpdated, 'reviewer', ['review'], { type: 'pr', number: 90 }), null);
-  assert.equal(genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'issue', number: 42 }), null);
+  const ctxNonBotUpdated = await dispatchContext(store, copyGet(store, 'SELECT * FROM dispatch_events WHERE event_key=?', nonBotUpdatedKey));
+  assert.equal((await genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'pr', number: 90 }))?.code, 'non_bot_pr_write_forbidden');
+  assert.equal(await genericRefusal(store, ctxNonBotUpdated, 'reviewer', ['review'], { type: 'pr', number: 90 }), null);
+  assert.equal(await genericRefusal(store, ctxNonBotUpdated, null, ['pull_request'], { type: 'issue', number: 42 }), null);
 });
 
 test('promptedBy maps edited review and review comment reasons consistently', () => {
@@ -203,8 +206,8 @@ test('promptedBy maps edited review and review comment reasons consistently', ()
   assert.equal(promptedBy('comment_edited'), 'comment');
 });
 
-test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suite with empty pull_requests even when review is off and no local task exists', t => {
-  const store = repoFixture(t, {
+test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suite with empty pull_requests even when review is off and no local task exists', async t => {
+  const store = await repoFixture(t, {
     review_pull_requests: 0,
     capability_ceiling: 'comment',
     event_filters: {
@@ -215,7 +218,7 @@ test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suit
   });
   const head = 'b'.repeat(40);
 
-  const crPlan = botWakePreflightPlan(store, 'r', 'check_run', {
+  const crPlan = await botWakePreflightPlan(store, 'r', 'check_run', {
     action: 'completed',
     check_run: { id: 101, name: 'ci', status: 'completed', conclusion: 'failure', head_sha: head, check_suite: { id: 201, head_branch: 'alice/feat' }, pull_requests: [] },
   });
@@ -223,7 +226,7 @@ test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suit
   assert.equal(crPlan?.lookupPullsByCommit, true);
   assert.deepEqual(crPlan?.prNumbers, []);
 
-  const csPlan = botWakePreflightPlan(store, 'r', 'check_suite', {
+  const csPlan = await botWakePreflightPlan(store, 'r', 'check_suite', {
     action: 'completed',
     check_suite: { id: 202, status: 'completed', conclusion: 'startup_failure', head_sha: head, head_branch: 'alice/feat', pull_requests: [] },
   });
@@ -231,7 +234,7 @@ test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suit
   assert.equal(csPlan?.lookupPullsByCommit, true);
 
   // Fork PR opened from `fork:main` -> `upstream:main` with empty pull_requests[] still triggers commit->pulls lookup.
-  const forkMainCr = botWakePreflightPlan(store, 'r', 'check_run', {
+  const forkMainCr = await botWakePreflightPlan(store, 'r', 'check_run', {
     action: 'completed',
     check_run: { id: 102, name: 'ci', status: 'completed', conclusion: 'failure', head_sha: head, check_suite: { id: 203, head_branch: 'main' }, pull_requests: [] },
   });
@@ -243,11 +246,11 @@ test('botWakePreflightPlan enables commit->pulls lookup for check_run/check_suit
     { id: 302, event: 'workflow_dispatch', head_branch: 'main', head_sha: head, status: 'completed', conclusion: 'failure', pull_requests: [] },
     { id: 303, event: 'push', head_branch: 'main', head_sha: head, status: 'completed', conclusion: 'failure', pull_requests: [] },
   ]) {
-    assert.equal(botWakePreflightPlan(store, 'r', 'workflow_run', { action: 'completed', workflow_run: wf }), null, wf.event);
+    assert.equal(await botWakePreflightPlan(store, 'r', 'workflow_run', { action: 'completed', workflow_run: wf }), null, wf.event);
   }
 
   // Feature-branch push workflow_run with empty pull_requests[] enables commit->pulls lookup.
-  const featPush = botWakePreflightPlan(store, 'r', 'workflow_run', {
+  const featPush = await botWakePreflightPlan(store, 'r', 'workflow_run', {
     action: 'completed',
     workflow_run: { id: 304, event: 'push', head_branch: 'alice/feat', head_sha: head, status: 'completed', conclusion: 'failure', pull_requests: [] },
   });

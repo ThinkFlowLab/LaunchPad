@@ -1,0 +1,73 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Database } from '../../../../dist/db/database.js';
+import { Notifications } from '../../../../dist/db/notify.js';
+import { PlatformSettings } from '../../../../dist/app/platform-settings.js';
+import { testDatabase } from '../../../fixtures/postgres.mjs';
+import { openStore } from '../../../fixtures/store.mjs';
+
+// Two control planes on one database: each has its own pool and its own snapshot of the platform settings.
+async function processes(t, count = 2) {
+  const { url, drop } = await testDatabase(null);
+  const opened = [];
+  t.after(async () => {
+    for (const { settings, db } of opened) { await settings.stop(); await db.close(); }
+    await drop();
+  });
+  for (let i = 0; i < count; i++) {
+    const db = new Database({ url, applicationName: `settings-${i}`, log: () => {} });
+    const settings = new PlatformSettings(db, new Notifications(db));
+    opened.push({ db, settings });
+  }
+  return opened;
+}
+async function eventually(read, expected) {
+  for (let i = 0; i < 200; i++) { if (read() === expected) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+  assert.equal(read(), expected);
+}
+
+test('a write is in its own snapshot when it returns and reaches another process through the notification', async t => {
+  const [a, b] = await processes(t);
+  assert.throws(() => a.settings.get('tasks.concurrency'), /before the settings were loaded/);
+  await a.settings.start(); await b.settings.start();
+  assert.equal(a.settings.get('tasks.concurrency'), undefined);
+  await a.settings.set('tasks.concurrency', 4, 'admin');
+  assert.equal(a.settings.get('tasks.concurrency'), 4);
+  await eventually(() => b.settings.get('tasks.concurrency'), 4);
+  const [row] = await a.db.sql`SELECT value, updated_by FROM settings WHERE key = 'tasks.concurrency'`;
+  assert.deepEqual(row, { value: 4, updated_by: 'admin' });
+  await assert.rejects(a.settings.set('unknown.key', 1), /unknown platform setting/);
+});
+
+test('a write rolled back with its transaction changes no snapshot', async t => {
+  const [a, b] = await processes(t);
+  await a.settings.start(); await b.settings.start();
+  await a.settings.set('project_tools.quota_gb', 20);
+  await eventually(() => b.settings.get('project_tools.quota_gb'), 20);
+  await assert.rejects(a.db.transaction(async () => {
+    await a.settings.set('project_tools.quota_gb', 30);
+    throw new Error('validation failed later');
+  }), /validation failed later/);
+  assert.equal(a.settings.get('project_tools.quota_gb'), 20);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(b.settings.get('project_tools.quota_gb'), 20);
+});
+
+test('a process whose listening connection dropped reads again once it listens again', async t => {
+  const [a, b] = await processes(t);
+  await a.settings.start(); await b.settings.start();
+  // A change b never hears about: written without a notification, as one sent while b's connection was down is lost.
+  await a.db.sql`INSERT INTO settings (key, value) VALUES ('tasks.concurrency', '7'::jsonb)`;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(b.settings.get('tasks.concurrency'), undefined);
+  await a.db.sql`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'settings-1' AND pid <> pg_backend_pid()`;
+  await eventually(() => b.settings.get('tasks.concurrency'), 7);
+});
+
+test('platform settings reject keys that have no runtime owner', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 3));
+  t.after(() => store.closeAsync());
+  await assert.rejects(store.settings.set('roles:101', {}), /unknown platform setting/);
+  await store.settings.set('tasks.concurrency', 4);
+  assert.equal(store.settings.get('tasks.concurrency'), 4);
+});

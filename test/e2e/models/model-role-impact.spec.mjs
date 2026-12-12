@@ -3,6 +3,8 @@ import { openModelCatalog } from '../helpers/open-model-folds.mjs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { auditAll, copyAll } from '../../fixtures/identity-copies.mjs';
 async function prepared(page, shared = false) {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -30,7 +32,7 @@ test('role-only references remain clear before cancelling deletion on desktop an
   const { h, admin, model } = await prepared(page), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     await expect(row(page).locator('.model-usage')).toHaveText('无项目默认引用');
-    const before = h.store.all('SELECT * FROM audit');
+    const before = (await auditAll(h.store, 'SELECT * FROM audit'));
     await row(page).getByRole('button', { name: '删除', exact: true }).click();
     await expect(dialog(page)).toContainText('fixture/project-101 · Release reviewer（reviewer） · 已停用');
     await expect(dialog(page)).toContainText('显式模型引用会保留为不可用');
@@ -42,16 +44,16 @@ test('role-only references remain clear before cancelling deletion on desktop an
       await expect(cancel).toBeInViewport();
     }
     await dialog(page).getByRole('button', { name: '取消', exact: true }).click(); await expect(dialog(page)).toHaveCount(0);
-    expect((await admin(`/api/models/${model.id}`)).status).toBe(200); expect(h.store.all('SELECT * FROM audit')).toEqual(before); expect(errors).toEqual([]);
+    expect((await admin(`/api/models/${model.id}`)).status).toBe(200); expect((await auditAll(h.store, 'SELECT * FROM audit'))).toEqual(before); expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
 
 test('shared deletion names management assistant, group bindings and onboarding without changing them on cancellation', async ({ page }) => {
   const { h, admin, model } = await prepared(page, true);
   try {
-    h.store.run("INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,display_name,created_at,last_received_at) VALUES('chat-impact','feishu','cli_1','t1','oc_impact','group','conn-1','研发值班群',0,0)");
-    h.store.run("INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,enabled,revision,model_id,prompt,harness,created_at,updated_at) VALUES('bind-impact','chat-impact','group-assistant','repositories','p-impact','admin','admin',1,1,?,'','pi',0,0)", model.id);
-    const roles = h.store.all('SELECT * FROM service_roles');
+    await seed(h.store, "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,display_name,created_at,last_received_at) VALUES('chat-impact','feishu','cli_1','t1','oc_impact','group','conn-1','研发值班群',0,0)");
+    await seed(h.store, "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,enabled,revision,model_id,prompt,harness,created_at,updated_at) VALUES('bind-impact','chat-impact','group-assistant','repositories','p-impact','admin','admin',1,1,?,'','pi',0,0)", model.id);
+    const roles = copyAll(h.store, 'SELECT * FROM service_roles');
     await expect(page.getByText('部署共享模型可供项目、管理助手和飞书群聊助手选用。', { exact: false })).toContainText('项目角色的显式引用保留为不可用');
     await row(page).getByRole('button', { name: '删除', exact: true }).click();
     await expect(dialog(page)).toContainText('管理助手（management-assistant）');
@@ -59,7 +61,7 @@ test('shared deletion names management assistant, group bindings and onboarding 
     await expect(dialog(page)).toContainText('系统初始化的默认模型');
     await page.setViewportSize({ width: 390, height: 568 });
     await dialog(page).getByRole('button', { name: '取消', exact: true }).click();
-    expect(h.store.all('SELECT * FROM service_roles')).toEqual(roles); expect((await admin('/api/onboarding')).value.model_id).toBe(model.id);
+    expect(copyAll(h.store, 'SELECT * FROM service_roles')).toEqual(roles); expect((await admin('/api/onboarding')).value.model_id).toBe(model.id);
   } finally { await h.stop(); }
 });
 

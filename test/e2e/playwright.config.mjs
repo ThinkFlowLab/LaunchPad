@@ -42,6 +42,8 @@ export default defineConfig({
   shard,
   timeout: 30000,
   outputDir: resolve('.tmp/e2e-results'),
+  // The run's PostgreSQL server, shared by the workers; its teardown removes the server.
+  globalSetup: fileURLToPath(new URL('./global-setup.mjs', import.meta.url)),
   globalTeardown: fileURLToPath(new URL('./global-teardown.mjs', import.meta.url)),
   // PLAYWRIGHT_JUNIT: a JUnit report as well, which Nightly uploads for the public board's scheduled-run charts (#938).
   reporter: reporters,

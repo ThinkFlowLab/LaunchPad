@@ -1,6 +1,8 @@
-import type { ReadStore, Row } from '../storage/sql-telemetry.js';
+import type { Database } from '../db/database.js';
+import type { Row } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { legacyKindName, legacyTaskCategories } from '../projects/legacy-kinds.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export interface CostsQueryInput {
   start: string;
@@ -10,101 +12,59 @@ export interface CostsQueryInput {
   currency: string;
   timezone: string;
   repo: string | null;
-  accessSql: string;
-  accessArgs: (string | number)[];
-  taskAccessSql: string;
-  taskAccessArgs: (string | number)[];
+  /** The projects the reader may see; null for every project. */
+  repositories: string[] | null;
   nowMs: number;
+  /** When collecting run time and usage began (a platform setting the start records); null before. */
+  collectionStartedAt: string | null;
 }
 
 /**
- * Pure read-only SQLite aggregation for `/api/costs`.
- * Runs inside a single read snapshot (`BEGIN DEFERRED`) either in the read-only SQLite worker pool
- * or on the main thread when using an in-memory database.
+ * The aggregation for `/api/costs`, in PostgreSQL: four reads in one read-only snapshot. A day is the reader's calendar
+ * day (`AT TIME ZONE`, historical offsets included); the timestamp bounds `since`/`until` keep the indexed range
+ * (model_request_date, tasks_repo_created) and the local date predicate removes the padding on either side.
  */
-export function queryCosts(store: ReadStore, input: CostsQueryInput): Json {
-  let calendar: Intl.DateTimeFormat;
-  try {
-    calendar = new Intl.DateTimeFormat('en-CA', { timeZone: input.timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
-  } catch {
-    fail(400, 'invalid_statistics_timezone');
-  }
-  const localDate = (value: string | null): string | null => {
-    if (!value) return null;
-    const time = new Date(value);
-    if (!Number.isFinite(time.getTime())) return null;
-    const parts = calendar.formatToParts(time);
-    const part = (type: string) => parts.find(p => p.type === type)!.value;
-    return `${part('year')}-${part('month')}-${part('day')}`;
-  };
-  // Each query uses the browser's calendar, including historical DST offsets.
-  store.db.function('statistics_date', { deterministic: true }, value => localDate(value as string | null));
-
-  return store.readTransaction(() => {
-    const scoped = [
-      input.accessSql,
-      'q.requested_at>=?',
-      'q.requested_at<?',
-      'statistics_date(q.requested_at)>=?',
-      'statistics_date(q.requested_at)<=?',
-    ];
-    const scopedArgs: (string | number)[] = [...input.accessArgs, input.since, input.until, input.start, input.end];
-    if (input.repo) {
-      scoped.push('q.repository_id=?');
-      scopedArgs.push(input.repo);
-    }
-    const clauses = [...scoped, '(q.currency=? OR q.currency IS NULL)'];
-    const args = [...scopedArgs, input.currency];
-
-    const rows = store.all(
-      `SELECT statistics_date(q.requested_at) date,q.repository_id,r.full_name,sum(q.cost) cost,count(*) requests,
-        sum(CASE WHEN q.cost IS NULL THEN 1 ELSE 0 END) unpriced_requests,
-        sum(CASE WHEN q.input_tokens IS NULL OR q.output_tokens IS NULL THEN 1 ELSE 0 END) usage_missing_requests,
-        sum(q.input_tokens) input_tokens,sum(q.output_tokens) output_tokens,sum(q.cached_input_tokens) cached_input_tokens
-        FROM model_requests q JOIN repositories r ON r.id=q.repository_id WHERE ${clauses.join(' AND ')}
-        GROUP BY date,q.repository_id ORDER BY date,q.repository_id LIMIT 5001`,
-      ...args,
-    );
-    if (rows.length > 5000) fail(400, 'cost_range_too_large');
-
-    const prices = store.all(
-      `SELECT DISTINCT q.model_name,q.currency,q.input_per_million,q.output_per_million,q.cache_per_million
-        FROM model_requests q WHERE ${clauses.join(' AND ')} AND q.currency IS NOT NULL
+export async function queryCosts(db: Database, input: CostsQueryInput): Promise<Json> {
+  return db.transaction(async sql => {
+    const day = (column: string) => sql`to_char(${sql.unsafe(column)} AT TIME ZONE ${input.timezone}, 'YYYY-MM-DD')`;
+    const visible = (column: string) => input.repositories === null ? sql`true` : sql`${sql.unsafe(column)} = ANY(${input.repositories}::text[])`;
+    const project = (column: string) => input.repo ? sql`AND ${sql.unsafe(column)} = ${input.repo}` : sql``;
+    const scoped = sql`${visible('q.repository_id')} AND q.requested_at >= ${input.since}::timestamptz AND q.requested_at < ${input.until}::timestamptz
+      AND ${day('q.requested_at')} BETWEEN ${input.start} AND ${input.end} ${project('q.repository_id')}`;
+    const priced = sql`${scoped} AND (q.currency = ${input.currency} OR q.currency IS NULL)`;
+    const [rows, prices, others, taskRows] = await Promise.all([
+      sql`SELECT ${day('q.requested_at')} AS date,q.repository_id,r.full_name,sum(q.cost) AS cost,count(*)::int AS requests,
+        count(*) FILTER (WHERE q.cost IS NULL)::int AS unpriced_requests,
+        count(*) FILTER (WHERE q.input_tokens IS NULL OR q.output_tokens IS NULL)::int AS usage_missing_requests,
+        sum(q.input_tokens)::float8 AS input_tokens,sum(q.output_tokens)::float8 AS output_tokens,sum(q.cached_input_tokens)::float8 AS cached_input_tokens
+        FROM model_requests q JOIN repositories r ON r.id=q.repository_id WHERE ${priced}
+        GROUP BY 1,q.repository_id,r.full_name ORDER BY 1,q.repository_id LIMIT 5001`,
+      sql`SELECT DISTINCT q.model_name,q.currency,q.input_per_million,q.output_per_million,q.cache_per_million
+        FROM model_requests q WHERE ${priced} AND q.currency IS NOT NULL
         AND q.input_per_million IS NOT NULL AND q.output_per_million IS NOT NULL AND q.cache_per_million IS NOT NULL
         ORDER BY q.model_name,q.currency,q.input_per_million,q.output_per_million,q.cache_per_million`,
-      ...args,
-    );
-
-    const others = store.all(
-      `SELECT q.currency currency,count(*) requests FROM model_requests q JOIN repositories r ON r.id=q.repository_id
-        WHERE ${scoped.join(' AND ')} AND q.currency IS NOT NULL AND q.currency<>? GROUP BY q.currency ORDER BY q.currency`,
-      ...scopedArgs,
-      input.currency,
-    );
+      sql`SELECT q.currency,count(*)::int AS requests FROM model_requests q JOIN repositories r ON r.id=q.repository_id
+        WHERE ${scoped} AND q.currency IS NOT NULL AND q.currency<>${input.currency} GROUP BY q.currency ORDER BY q.currency`,
+      // Run time accumulates closed intervals in runtime_ms; a running task adds the open one since active_since.
+      sql`SELECT ${day('t.created_at')} AS date,t.repository_id,r.full_name,t.kind,
+        CASE WHEN t.kind IN ('workflow.issue','workflow.pr') THEN 'reply' ELSE t.kind END AS workflow,count(*)::int AS count,
+        sum(CASE WHEN NOT t.runtime_complete AND t.runtime_ms=0 AND t.active_since IS NULL THEN NULL
+          ELSE t.runtime_ms+CASE WHEN t.active_since IS NOT NULL THEN greatest(0,${input.nowMs}::float8-extract(epoch FROM t.active_since)*1000)::bigint ELSE 0 END END)::float8 AS runtime_ms,
+        count(*) FILTER (WHERE NOT t.runtime_complete)::int AS incomplete_tasks,
+        count(*) FILTER (WHERE t.active_since IS NOT NULL)::int AS running_tasks
+        FROM tasks t JOIN repositories r ON r.id=t.repository_id
+        WHERE ${visible('t.repository_id')} AND t.created_at >= ${input.since}::timestamptz AND t.created_at < ${input.until}::timestamptz
+          AND ${day('t.created_at')} BETWEEN ${input.start} AND ${input.end} ${project('t.repository_id')}
+        GROUP BY 1,t.repository_id,r.full_name,t.kind ORDER BY 1,t.repository_id,t.kind,5`,
+    ]).catch(error => {
+      // A zone the JavaScript calendar knows but PostgreSQL does not (22023: time zone not recognized).
+      if ((error as { code?: string })?.code === '22023') fail(400, 'invalid_statistics_timezone');
+      throw error;
+    });
+    if (rows.length > 5000) fail(400, 'cost_range_too_large');
+    return { rows: oldRows(rows) as Row[], prices: oldRows(prices) as Row[], others: oldRows(others) as Row[], taskRows: oldRows(taskRows) as Row[] };
+  }, { isolation: 'repeatable read', readOnly: true }).then(({ rows, prices, others, taskRows }) => {
     const otherCurrencies = others.map(row => ({ currency: String(row.currency), requests: Number(row.requests) }));
-
-    const taskClauses = [
-      input.taskAccessSql,
-      '(statistics_date(t.created_at) BETWEEN ? AND ? OR statistics_date(t.created_at) IS NULL)',
-    ];
-    const taskArgs: (string | number)[] = [...input.taskAccessArgs, input.start, input.end];
-    if (input.repo) {
-      taskClauses.push('t.repository_id=?');
-      taskArgs.push(input.repo);
-    }
-    const taskRows = store.all(
-      `SELECT statistics_date(t.created_at) date,t.repository_id,r.full_name,t.kind,
-        CASE WHEN t.kind IN ('workflow.issue','workflow.pr') THEN 'reply' ELSE t.kind END workflow,count(*) count,
-        sum(CASE WHEN m.task_id IS NULL OR (m.complete=0 AND m.runtime_ms=0 AND m.active_since IS NULL) THEN NULL
-          ELSE m.runtime_ms+CASE WHEN m.active_since IS NOT NULL THEN max(0,?-m.active_since) ELSE 0 END END) runtime_ms,
-        sum(CASE WHEN m.task_id IS NULL OR m.complete=0 THEN 1 ELSE 0 END) incomplete_tasks,
-        sum(CASE WHEN m.active_since IS NOT NULL THEN 1 ELSE 0 END) running_tasks
-        FROM tasks t JOIN repositories r ON r.id=t.repository_id LEFT JOIN task_metrics m ON m.task_id=t.id
-        WHERE ${taskClauses.join(' AND ')} GROUP BY date,t.repository_id,t.kind,workflow ORDER BY date,t.repository_id,t.kind,workflow`,
-      input.nowMs,
-      ...taskArgs,
-    );
-
     const workflowName = (row: Row) => legacyKindName(String(row.workflow)) ?? String(row.kind);
     for (const row of taskRows) row.name = workflowName(row);
     const taskDays = taskRows.filter(r => r.date !== null);
@@ -129,7 +89,7 @@ export function queryCosts(store: ReadStore, input: CostsQueryInput): Json {
       return at < 0 ? legacyTaskCategories.length : at;
     };
     const summaryRows = [...taskSummary.values()].sort((a, b) => order(a) - order(b) || String(a.name).localeCompare(String(b.name)));
-    const collectionStartedAt = store.get("SELECT value FROM settings WHERE key='task_metrics_v1'")?.value || null;
+    const collectionStartedAt = input.collectionStartedAt;
 
     return {
       from: input.start,

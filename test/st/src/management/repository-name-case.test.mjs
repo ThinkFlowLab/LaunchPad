@@ -43,7 +43,7 @@ test('management turns resolve a case-different repository name, correct an unkn
 
 test('an onboarding turn resolves a case-different name of its unstarted repository', async t => {
   const f = await identityFixture(t, { github: true }), { admin, state } = f;
-  installed(f, '103');
+  await installed(f, '103');
   state.accessible = ['101', '103'];
   repositoryRoutes(f);
   const provider = await scripted(t, () => [

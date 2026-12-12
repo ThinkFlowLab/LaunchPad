@@ -1,7 +1,8 @@
 import type { Store } from '../storage/database.js';
+import { onboardingObject } from '../onboarding/settings.js';
 import { listEffectiveProjectAccess, listEffectiveScopes } from './authorization.js';
 import { rewriteGithubAppInstallUrl } from '../github/app-install-url.js';
-import { repositoryAccountCandidates, type RepositoryAccountCandidate } from '../app/account-switch.js';
+import { repositoryCandidates, type RepositoryAccountCandidate } from '../app/account-switch.js';
 
 // A computed GitHub connection summary for the identity page: one state, one sentence, and the
 // next step. "已验证" on an identity row only means the binding is live; this object is what
@@ -34,60 +35,62 @@ function byName(left: GitHubRepositoryRef, right: GitHubRepositoryRef): number {
 // settings page, account ids and webhook addresses stay on the super-admin onboarding APIs. Stored
 // `/installations/new` addresses are rewritten to `select_target` on read.
 export function githubAppInstallUrl(store: Store): string | null {
-  const raw = store.get('SELECT value FROM settings WHERE key=?', 'onboarding.app')?.value;
-  if (typeof raw !== 'string' || !raw) return null;
-  let saved: { slug?: unknown; install_url?: unknown };
-  try { saved = JSON.parse(raw); } catch { return null; }
+  const saved = onboardingObject(store, 'app');
+  if (!saved) return null;
   return rewriteGithubAppInstallUrl(typeof saved.install_url === 'string' ? saved.install_url : '', typeof saved.slug === 'string' ? saved.slug : undefined);}
 
-/** Installed repositories this principal already administers, but that a platform administrator has not started.
- *  When a tenant is selected, only grants of that tenant are considered, matching the project list. */
-export function pendingInstalledRepositories(store: Store, principal: string, tenantId?: string | null): PendingRepository[] {
-  // Only administration counts: a collaborator's derived grant (#847) does not make a repository theirs to start.
-  const active = listEffectiveScopes(store, principal).filter(g => g.source === 'github_derived' && g.state === 'active'
-    && (g.role === 'project_admin' || g.role === 'org_admin') && (!tenantId || g.tenant_id === tenantId));
-  const seen = new Map<string, PendingRepository>();
-  for (const grant of active) {
-    const row = store.get('SELECT installation_ref,project_id FROM scoped_grants WHERE id=?', grant.grant_id);
-    if (!row?.installation_ref) continue;
-    const repos = store.all(`SELECT r.repository_id AS id,r.full_name,r.owner_id,EXISTS(SELECT 1 FROM trusted_organizations o WHERE o.owner_id=r.owner_id) AS self_start
-      FROM installation_repositories r
-      JOIN github_installations g ON g.ref=r.installation_ref
-      LEFT JOIN accounts a ON a.id=g.account_id
-      WHERE r.installation_ref=? AND r.present=1 AND NOT EXISTS(SELECT 1 FROM repositories p WHERE p.id=r.repository_id)
-      AND (a.id IS NULL OR a.scope_owner_id IS NULL OR a.scope_owner_id=r.owner_id)
-      AND (? IS NULL OR r.repository_id=?)`, row.installation_ref, row.project_id, row.project_id);
-    for (const repo of repos) {
-      if (typeof repo.id === 'string' && typeof repo.full_name === 'string' && repo.full_name) {
-        const selfStart = !!repo.self_start;
-        const candidates = selfStart ? repositoryAccountCandidates(store, repo.id, null, String(repo.owner_id || '')) : [];
-        seen.set(repo.id, {
-          id: repo.id,
-          full_name: repo.full_name,
-          self_start: selfStart,
-          ...(selfStart && candidates.length ? { available_accounts: candidates } : {}),
-        });
-      }
-    }
-  }
-  return [...seen.values()].sort(byName);
+// The principal's active administration grants (a collaborator's derived grant, #847, does not make a repository theirs to
+// start) with the installation each one covers and the project it is limited to ('' for none).
+function adminInstallations(store: Store, principal: string, tenantId?: string | null): { ref: string; project: string }[] {
+  return listEffectiveScopes(store, principal).filter(g => g.source === 'github_derived' && g.state === 'active'
+    && (g.role === 'project_admin' || g.role === 'org_admin') && (!tenantId || g.tenant_id === tenantId))
+    .map(grant => store.directory.grant(grant.grant_id)).filter(row => !!row?.installation_ref)
+    .map(row => ({ ref: row!.installation_ref!, project: row!.project_id ?? '' }));
+}
+
+/**
+ * Installed repositories this principal already administers, but that a platform administrator has not started, with the
+ * accounts a self-started repository can use: two reads for any number of grants (the repositories, then their candidate
+ * accounts), plus the candidates' own. When a tenant is selected, only grants of that tenant are considered, matching the
+ * project list.
+ */
+export async function pendingRepositories(store: Store, principal: string, tenantId?: string | null, withAccounts = true): Promise<PendingRepository[]> {
+  const grants = adminInstallations(store, principal, tenantId);
+  if (!grants.length) return [];
+  const repos = await store.pg.sql`SELECT DISTINCT ON (r.repository_id) r.repository_id AS id, r.full_name, r.owner_id,
+      EXISTS (SELECT 1 FROM trusted_organizations o WHERE o.owner_id = r.owner_id) AS self_start
+    FROM installation_repositories r
+    JOIN unnest(${grants.map(grant => grant.ref)}::text[], ${grants.map(grant => grant.project)}::text[]) AS w(ref, project)
+      ON r.installation_ref = w.ref AND (w.project = '' OR r.repository_id = w.project)
+    JOIN github_installations g ON g.ref = r.installation_ref
+    LEFT JOIN accounts a ON a.id = g.account_id
+    WHERE r.present AND NOT EXISTS (SELECT 1 FROM repositories p WHERE p.id = r.repository_id)
+      AND (a.id IS NULL OR a.scope_owner_id IS NULL OR a.scope_owner_id = r.owner_id)
+    ORDER BY r.repository_id, r.installation_ref`;
+  const listed = repos.filter(repo => typeof repo.id === 'string' && typeof repo.full_name === 'string' && repo.full_name);
+  const selfStarted = withAccounts ? listed.filter(repo => repo.self_start) : [];
+  const candidates = await repositoryCandidates(store, selfStarted.map(repo => ({ repository_id: String(repo.id), owner_id: String(repo.owner_id || '') })));
+  return listed.map(repo => {
+    const available = repo.self_start ? candidates.get(String(repo.id)) ?? [] : [];
+    return { id: String(repo.id), full_name: String(repo.full_name), self_start: !!repo.self_start, ...(available.length ? { available_accounts: available } : {}) };
+  }).sort(byName);
 }
 
 /**
  * `visible` is the project list this session actually gets (the ids /api/repositories filters by), and `tenant` the
  * organization the session is confined to. A count the project list cannot show is not reported as "openable".
  */
-export function githubConnection(store: Store, principal: string, scope: { visible?: string[]; tenant?: string | null } = {}): GitHubConnection {
+export async function githubConnection(store: Store, principal: string, scope: { visible?: string[]; tenant?: string | null } = {}): Promise<GitHubConnection> {
   const granted = listEffectiveProjectAccess(store, principal)
     .map(p => ({ id: p.id, full_name: p.full_name })).sort(byName);
   const visible = scope.visible ? new Set(scope.visible) : null;
   const repositories = visible
     ? granted.filter(r => visible.has(r.id))
-    : granted.filter(p => !scope.tenant || !!store.get('SELECT 1 FROM identity_projects WHERE project_id=? AND tenant_id=?', p.id, scope.tenant));
+    : granted.filter(p => !scope.tenant || store.directory.project(p.id)?.tenant_id === scope.tenant);
   const hidden = granted.length - repositories.length;
-  const pending = pendingInstalledRepositories(store, principal, scope.tenant);
-  const identity = store.get(`SELECT status,credentials FROM external_identities
-    WHERE principal_id=? AND provider='github' AND status<>'revoked' ORDER BY verified_at DESC LIMIT 1`, principal);
+  const pending = await pendingRepositories(store, principal, scope.tenant);
+  const identity = store.directory.identities(principal).filter(i => i.provider === 'github' && i.status !== 'revoked')
+    .sort((a, b) => b.verified_at - a.verified_at)[0];
   const scopes = listEffectiveScopes(store, principal);
   const githubPending = scopes.some(g => g.source === 'github_derived' && g.state === 'pending_verification');
   const install_url = githubAppInstallUrl(store);
@@ -99,7 +102,7 @@ export function githubConnection(store: Store, principal: string, scope: { visib
   if (!identity) {
     return result('disconnected', '尚未连接 GitHub', '连接 GitHub，然后选择要授权的仓库。', 'connect');
   }
-  if (!identity.credentials) {
+  if (!identity.has_credentials) {
     return result('reauthorization_required', 'GitHub 授权已失效', '重新连接 GitHub 后再查看仓库。', 'reconnect');
   }
   // Started repositories the person can already open (including by explicit delegation) win over a pending
@@ -109,7 +112,7 @@ export function githubConnection(store: Store, principal: string, scope: { visib
   }
   // Granted, but not in the list this session reads: say where they are instead of sending the person to an empty list.
   if (hidden && scope.tenant) {
-    const name = store.get('SELECT display_name FROM tenants WHERE id=?', scope.tenant)?.display_name || scope.tenant;
+    const name = store.directory.tenant(scope.tenant)?.display_name || scope.tenant;
     return result('outside_tenant', '已连接 GitHub，但当前组织下没有你能打开的项目',
       `你有权访问的 ${hidden} 个仓库不在当前组织「${name}」里。切换到「所有已授权组织与项目」后，就能在项目列表中打开。`, 'switch_tenant',
       { hidden, tenant_name: name });

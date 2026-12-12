@@ -3,8 +3,9 @@ import { stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import type { Store } from '../storage/database.js';
+import type { SettingValue } from './platform-settings.js';
 import type { Manager } from '../projects/service.js';
-import { scope, superAdmin, type Actor } from './auth.js';
+import { superAdmin, type Actor } from './auth.js';
 import { RetentionCleanup, retentionBounds, retentionDefaults, retentionSettings, saveRetention } from '../storage/retention.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import type { StallMonitor } from '../core/stalls.js';
@@ -23,22 +24,31 @@ import {
 } from '../../manager/storage-schedule.mjs';
 import { machineSample, storageOverview, type MachineSample } from '../storage/overview.js';
 import { ManualReclaim } from '../storage/reclaim.js';
-import { primeRoleCandidates } from '../projects/workspace-cleanup.js';
-import { computeStorageDbSnapshot, type StorageComputerClassifyInput } from './storage-snapshot.js';
+import { computeStorageDbSnapshot, computeTaskWorkspaces, databaseStats, type StorageComputerClassifyInput } from './storage-snapshot.js';
+import { projectToolUsage, projectToolsQuotaBytes } from '../projects/tools.js';
+import { queryStats } from '../db/query-stats.js';
+import { slowStatements } from '../storage/sql-telemetry.js';
+import { openFiles, usageRows } from '../storage/repo/trajectories.js';
+import { channelGet } from '../channels/repo.js';
 
-export { databaseSize } from './storage-snapshot.js';
+/** An object a platform setting holds, or an empty one. */
+const objectSetting = (store: Store, key: 'workspace_cleanup') => {
+  const value = store.settings.get(key);
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+};
 
 // The storage page (#436, #671): every kind of storage the bot uses. Per project, what its trajectory files, records and
 // blobs take on the control plane, its runner-call files in the manager, and its project computer's work volume (task
 // workspaces by retention class, runner journal, git store, HOME caches, other files). For platform administrators also
-// the two databases (live data, free pages, WAL), the control plane's git cache and public boards, the data disk with
+// the two PostgreSQL databases (size, largest tables, dead rows), the control plane's git cache and public boards, the data disk with
 // Docker's images, containers, build cache, the volumes outside what is already counted and the assistant HOME, "other"
 // (used less everything known), what can be reclaimed and what the last
 // cleanups freed, and an alert for each data disk below its reserve, when background writes pause.
 //
-// A page load reads the counters added when files close (trajectory_usage, a few rows per project), one statfs and a
+// A page load reads the counters added when files close (trajectory_usage in PostgreSQL, a few rows per project
+// updated every ten seconds), one statfs and a
 // snapshot the background refresh keeps: it never walks files or scans tables. The refresh (every five minutes) sizes
-// the files still open, asks the manager for its numbers (which carry the computers' last volume scans and Docker's
+// the files still open, reads the database's statistics views, asks the manager for its numbers (which carry the computers' last volume scans and Docker's
 // usage, both measured once per day at the configured local scan time), classifies each newly scanned computer's task
 // directories, and measures the control-plane directories with du once per day at the same configured local scan time.
 
@@ -75,7 +85,7 @@ export class StorageReport {
   private readonly extra: string[];
   private readonly paths: Record<string, string>;
   constructor(private readonly store: Store, private readonly manager?: Manager, paths: { git_cache?: string; public_boards?: string; homes?: string; tools?: string; project_tools?: string; skill_store?: string; machine?: string } = {},
-    private readonly vacuum?: { state(): unknown }, retention = new RetentionCleanup(store, manager), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
+    retention = new RetentionCleanup(store, manager), workspaces?: { run(): Promise<{ count: number; bytes: number; failed: number }> },
     private readonly stalls?: StallMonitor) {
     this.machineDirectory = paths.machine;
     this.extra = [paths.homes, paths.tools].filter((path): path is string => Boolean(path));
@@ -94,17 +104,16 @@ export class StorageReport {
 
   private loadScanSchedule(): StorageScanSchedule {
     try {
-      const raw = this.store.get("SELECT value FROM settings WHERE key='storage_scan_schedule'")?.value;
-      if (raw) return normalizeStorageScanSchedule(JSON.parse(raw), defaultStorageScanSchedule());
+      const saved = this.store.settings.get('storage_scan_schedule');
+      if (saved) return normalizeStorageScanSchedule(saved, defaultStorageScanSchedule());
     } catch {}
     return defaultStorageScanSchedule();
   }
 
   private hydrateFootprint(): void {
     try {
-      const raw = this.store.get("SELECT value FROM settings WHERE key='storage_footprint'")?.value;
-      if (!raw) return;
-      const saved = JSON.parse(raw) as Footprint;
+      const saved = this.store.settings.get('storage_footprint') as unknown as Footprint | undefined;
+      if (!saved) return;
       const measuredAt = saved && typeof saved === 'object' && typeof saved.measured_at === 'string' ? Date.parse(saved.measured_at) : NaN;
       if (!Number.isFinite(measuredAt) || measuredAt <= 0 || !Array.isArray(saved.entries)) return;
       this.footprint = saved;
@@ -181,12 +190,12 @@ export class StorageReport {
               ['other', this.store.trajectories.results.root], ...this.extra.map(path => ['other', path] as [Category, string]),
               ...Object.entries(this.paths).map(([name, path]) => ['other', path, name === 'project_tools', name] as [Category, string, boolean, string]),
             ];
-            const measured = await storageFootprint(this.store.path, locations);
+            // The database is in PostgreSQL's volume, out of reach: what else /data holds (an SQLite file left from
+            // before the move included) counts as "other".
+            const measured = await storageFootprint(null, locations, dirname(this.store.path));
             this.footprint = options.now !== undefined ? { ...measured, measured_at: measuredAtIso } : measured;
             try {
-              if (!this.store.isClosed) {
-                this.store.run("INSERT INTO settings(key,value) VALUES('storage_footprint',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(this.footprint));
-              }
+              if (!this.store.isClosed) await this.store.settings.set('storage_footprint', this.footprint as unknown as SettingValue);
             } catch {}
           }
           const timestamp = this.footprint?.measured_at ?? measuredAtIso;
@@ -223,19 +232,25 @@ export class StorageReport {
           scanned_tasks: scannedTasksRecord,
           cached_unfinished_repos: cachedUnfinishedRepos,
           tools_footprint: toolsFootprint,
+          tools_quota_bytes: projectToolsQuotaBytes(this.store),
+          tools_usage: await projectToolUsage(this.store),
         };
-        const dbSnapshot = this.store.canUseReadPool()
-          ? await this.store.readPool!.run('storage.refresh', snapshotInput, { priority: 'background' })
-          : await (async () => {
-              if (classify.length) await primeRoleCandidates(this.store);
-              return computeStorageDbSnapshot(this.store, snapshotInput);
-            })();
+        const dbSnapshot = computeStorageDbSnapshot(this.store, snapshotInput);
+        // A failed read keeps the figures of the last one, with the error beside them.
+        let database = (previous?.control as Record<string, any> | undefined)?.database ?? null, databaseError: string | null = null;
+        try { database = await databaseStats(this.store.pg); }
+        catch (error) {
+          console.error('[storage] reading the database statistics failed:', error);
+          const code = (error as { code?: unknown })?.code;
+          databaseError = typeof code === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(code) ? code : 'database_unavailable';
+        }
+        const taskWorkspaces = await computeTaskWorkspaces(this.store, snapshotInput, dbSnapshot.repository_ids);
 
         const open: Record<string, Usage> = {};
-        for (const row of dbSnapshot.open_files) {
+        for (const row of await openFiles(this.store.pg)) {
           let bytes = 0;
           try { bytes = (await stat(join(this.store.trajectories.root, row.path))).size; } catch {}
-          const entry = open[row.repository_id] ??= { count: 0, bytes: 0 };
+          const entry = open[row.repository_id ?? ''] ??= { count: 0, bytes: 0 };
           entry.count++;
           entry.bytes += bytes;
         }
@@ -247,9 +262,9 @@ export class StorageReport {
             const repo = String(row.repository_id), result = (row.result ?? {}) as Record<string, any>, { tasks, ...scan } = result;
             let classes = this.classified.get(repo);
             if (!classes || classes.scanned_at !== row.scanned_at) {
-              const value = Object.hasOwn(dbSnapshot.classified, repo) ? dbSnapshot.classified[repo]! : null;
+              const value = Object.hasOwn(taskWorkspaces.classified, repo) ? taskWorkspaces.classified[repo]! : null;
               if (Array.isArray(tasks)) {
-                try { noteTaskUsage(this.store, repo, tasks); }
+                try { await noteTaskUsage(this.store, repo, tasks); }
                 catch (error) { console.error(`[storage] recording project ${repo} task usage failed:`, error); }
               }
               this.classified.set(repo, classes = { scanned_at: String(row.scanned_at), value });
@@ -263,8 +278,8 @@ export class StorageReport {
         for (const repoId of dbSnapshot.repository_ids) {
           const scanKey = scannedTasks.get(repoId)?.scanned_at ?? '';
           let cached = this.unfinishedCache.get(repoId);
-          if (Object.hasOwn(dbSnapshot.unfinished, repoId)) {
-            cached = { scanKey, at: finishedAt, value: dbSnapshot.unfinished[repoId]! };
+          if (Object.hasOwn(taskWorkspaces.unfinished, repoId)) {
+            cached = { scanKey, at: finishedAt, value: taskWorkspaces.unfinished[repoId]! };
             this.unfinishedCache.set(repoId, cached);
           }
           if (cached?.value) unfinished[repoId] = cached.value;
@@ -275,19 +290,16 @@ export class StorageReport {
           open,
           manager,
           computers,
-          cleanup: dbSnapshot.cleanup,
+          // What each project's last workspace sweep freed (platform settings, written by the sweep).
+          cleanup: objectSetting(this.store, 'workspace_cleanup') as Record<string, Json>,
           unfinished,
           project_tools: dbSnapshot.project_tools,
           manager_error: managerError,
           manager_read_at: managerReadAt,
           control: {
-            database: dbSnapshot.database,
+            database, database_error: databaseError,
             disk: this.disk(),
-            migration: dbSnapshot.migration,
             directories: this.directories.values,
-            // The compaction at the last start and the incremental vacuum since (#671).
-            compaction: dbSnapshot.compaction,
-            vacuum: (this.vacuum?.state() ?? null) as Json | null,
           },
         };
       } finally { this.refreshing = undefined; }
@@ -317,7 +329,7 @@ export class StorageReport {
     }
     if (path === '/api/storage/reclaim') {
       superAdmin(user);
-      if (method === 'POST') return this.reclaim.start(user.id);
+      if (method === 'POST') return await this.reclaim.start(user.id);
       if (method === 'GET') return this.reclaim.state();
       return fail(405, 'method_not_allowed');
     }
@@ -326,7 +338,7 @@ export class StorageReport {
     if (path !== '/api/storage' || method !== 'GET') return undefined;
     // While the production sampler warms up, return an explicitly incomplete overview without waiting on du.
     if (!this.snapshot && !this.timer) await this.refresh().catch(() => {});
-    return this.view(user);
+    return await this.view(user);
   }
 
   /** Daily disk-scan schedule (platform administrators only): GET reads the active schedule, PUT validates, persists, audits, and syncs to manager. */
@@ -336,9 +348,11 @@ export class StorageReport {
       let saved: StorageScanSchedule;
       try { saved = parseStorageScanScheduleInput(input, this.scanScheduleCache); }
       catch (error) { return fail(400, (error as { code?: string })?.code || 'invalid_storage_scan_schedule'); }
-      this.store.run("INSERT INTO settings(key,value) VALUES('storage_scan_schedule',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(saved));
+      await this.store.pg.transaction(async () => {
+        await this.store.settings.set('storage_scan_schedule', { ...saved }, user.id);
+        this.store.audit(user.id, 'storage.scan_schedule.updated', 'storage_scan_schedule');
+      });
       this.scanScheduleCache = saved;
-      this.store.audit(user.id, 'storage.scan_schedule.updated', 'storage_scan_schedule');
       const managerSynced = this.manager
         ? await this.manager.call('PUT', '/v1/storage/scan-schedule', { ...saved }).then(() => true, () => false)
         : true;
@@ -356,20 +370,19 @@ export class StorageReport {
   private async retention(user: Actor, method: string, input: Json): Promise<Json> {
     superAdmin(user);
     if (method === 'PUT') {
-      const saved = saveRetention(this.store, user.id, input);
+      const saved = await saveRetention(this.store, user.id, input);
       // The manager uses the new window from its next pass; the daily cleanup sends it again if this fails.
       if (input.manager_payload_days !== undefined) await this.manager?.call('PUT', '/v1/storage/retention', { payload_days: saved.manager_payload_days }).catch(() => null);
     } else if (method !== 'GET') fail(405, 'method_not_allowed');
-    let cleanup: Json | null = null; try { cleanup = JSON.parse(this.store.get("SELECT value FROM settings WHERE key='retention_cleanup'")?.value ?? 'null'); } catch {}
-    let chats: Json | null = null;
-    if (this.store.hasTable('channel_chats')) chats = this.store.get('SELECT count(*) AS chats,count(retention_days) AS configured,min(retention_days) AS min_days,max(retention_days) AS max_days FROM channel_chats') ?? null;
+    const cleanup = (this.store.settings.get('retention_cleanup') ?? null) as Json | null;
+    const chats: Json | null = (await channelGet(this.store, 'SELECT count(*) AS chats,count(retention_days) AS configured,min(retention_days) AS min_days,max(retention_days) AS max_days FROM channel_chats')) ?? null;
     return { settings: retentionSettings(this.store), defaults: retentionDefaults, bounds: retentionBounds, last_cleanup: cleanup, reclaim: this.reclaim.state(), chats,
-      projects: this.store.all('SELECT id,full_name FROM repositories ORDER BY full_name').map(row => ({ id: String(row.id), name: String(row.full_name) })) };
+      projects: this.store.directory.projects().map(row => ({ id: row.id, name: row.full_name })) };
   }
 
   /** Projects the user may see: every one for a platform administrator (plus records without a project), else their own. */
-  view(user: Actor): Json {
-    const platform = user.role === 'super_admin' && !user.context?.tenant_id, visible = scope(user, 'id');
+  async view(user: Actor): Promise<Json> {
+    const platform = user.role === 'super_admin' && !user.context?.tenant_id, directory = this.store.directory;
     const projects = new Map<string, Record<string, any>>(), snapshot = this.snapshot;
     const project = (id: string, name: string | null) => {
       let entry = projects.get(id);
@@ -380,17 +393,17 @@ export class StorageReport {
         computer: snapshot?.computers[id] ? { ...snapshot.computers[id] as object, cleanup: snapshot.cleanup[id] ?? null } : null });
       return entry;
     };
-    for (const row of this.store.all(`SELECT id,full_name FROM repositories WHERE ${visible.sql} ORDER BY full_name`, ...visible.args)) project(String(row.id), String(row.full_name));
+    // The projects from the identity directory, in name order as before; nothing is read per record below.
+    for (const row of directory.projects()) if (platform || user.repositories.includes(row.id)) project(row.id, row.full_name);
     const registered = new Set(projects.keys());
-    const allowed = (id: string) => projects.has(id) || platform && !this.store.get('SELECT 1 FROM repositories WHERE id=?', id);
+    const allowed = (id: string) => projects.has(id) || platform && !directory.project(id);
     const add = (target: Record<string, any>, kind: string, value: Usage) => {
       // expired: the manager's files removed after their retention window (#671).
       if (kind === 'files' || kind === 'blobs' || kind === 'open' || kind === 'expired') target[kind] = value;
       else if (kind.startsWith('records:')) target.records[kind.slice(8)] = value;
     };
-    for (const row of this.store.all('SELECT repository_id,kind,count,bytes FROM trajectory_usage ORDER BY repository_id,kind')) {
-      const id = String(row.repository_id);
-      if (allowed(id)) add(project(id, null), String(row.kind), { count: Number(row.count), bytes: Number(row.bytes) });
+    for (const row of await usageRows(this.store.pg)) {
+      if (allowed(row.repository_id)) add(project(row.repository_id, null), row.kind, { count: row.count, bytes: row.bytes });
     }
     const manager = snapshot?.manager as Record<string, any> | null | undefined;
     for (const row of (Array.isArray(manager?.usage) ? manager!.usage : []) as Record<string, any>[]) {
@@ -406,19 +419,21 @@ export class StorageReport {
     const managerError = snapshot?.manager_error ?? null, managerReadAt = snapshot?.manager_read_at ?? null;
     const scanSchedule = this.scanScheduleView();
     if (!platform) return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, scan_schedule: scanSchedule, projects: list };
-    const control = snapshot ? { ...snapshot.control as Record<string, any>, disk: this.disk() as Record<string, any> | null } : null;
+    const control: Record<string, any> | null = snapshot ? { ...snapshot.control, disk: this.disk() } : null;
     // An alert the manager's last read raised stays, marked stale when the numbers beside it could not be read again (#793).
     const alerts = ([['control', control?.disk], ['manager', manager?.disk]] as [string, any][]).filter(([, disk]) => disk?.low)
       .map(([where, disk]) => ({ where, free_bytes: disk.free_bytes, total_bytes: disk.total_bytes, reserve_bytes: disk.reserve_bytes, stale: where === 'manager' && managerError !== null }));
-    return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, scan_schedule: scanSchedule, projects: list, alerts, overview: storageOverview(list.filter(p => registered.has(p.repository_id)) as {repository_id: string | null; name: string}[], this.footprint, manager?.footprint, manager?.workspace_projects, this.machine && Date.now() - Date.parse(this.machine.measured_at) <= 15 * 60_000 ? this.machine : null), ...summary(list, control, manager, snapshot?.cleanup ?? {}),
+    return { refreshed_at: snapshot?.refreshed_at ?? null, manager_read_at: managerReadAt, manager_error: managerError, scan_schedule: scanSchedule, projects: list, alerts, overview: storageOverview(list.filter(p => registered.has(p.repository_id)) as {repository_id: string | null; name: string}[], this.footprint, manager?.footprint, manager?.workspace_projects, this.machine && Date.now() - Date.parse(this.machine.measured_at) <= 15 * 60_000 ? this.machine : null,
+      { control: measured(control?.database?.bytes), manager: manager ? measured(manager.database?.bytes) : null }), ...summary(list, control, manager, snapshot?.cleanup ?? {}),
       runtime: {
         sampled_at: new Date().toISOString(),
-        worker_pool: this.store.readPoolStatus(),
         stalls: this.stalls?.summary() ?? null,
-        slow_sql: this.store.slowSql.summary(),
+        slow_sql: slowStatements.summary(),
+        // Statements per guard check and per model request in this process (design/postgresql W2 §4.3).
+        database_queries: queryStats(),
       },
-      totals: { control, manager: manager ? { database: manager.database ?? null, disk: manager.disk ?? null, migration: manager.migration ?? null, expiry: manager.expiry ?? null, docker: manager.docker ?? null,
-        compaction: manager.compaction ?? null, vacuum: manager.vacuum ?? null, precompiled_images: manager.precompiled_images ?? null } : null } };
+      totals: { control, manager: manager ? { database: manager.database ?? null, disk: manager.disk ?? null, expiry: manager.expiry ?? null, docker: manager.docker ?? null,
+        precompiled_images: manager.precompiled_images ?? null } : null } };
   }
 }
 
@@ -432,11 +447,10 @@ const measured = (value: any) => value === null || value === undefined || !Numbe
  */
 function summary(projects: Record<string, any>[], control: Record<string, any> | null, manager: Record<string, any> | null | undefined, cleanup: Record<string, any>): Json {
   const sum = (pick: (project: Record<string, any>) => unknown) => projects.reduce((total, project) => total + bytesOf(pick(project)), 0);
-  const database = (value: any) => value ? bytesOf(value.bytes) + bytesOf(value.wal_bytes) : null;
   // A computer whose last scan failed or did not finish counts as not fully measured.
   const scans = projects.map(p => p.computer).filter(Boolean), partial = scans.some(scan => scan.error || scan.complete === false);
   const known: Record<string, number | null> = {
-    control_database: database(control?.database),
+    control_database: measured(control?.database?.bytes),
     control_trajectories: sum(p => bytesOf(p.files.bytes) + bytesOf(p.open.bytes) + bytesOf(p.blobs.bytes)),
     git_cache: measured(control?.directories?.git_cache?.bytes), public_boards: measured(control?.directories?.public_boards?.bytes),
     browser_evidence: measured(control?.directories?.browser_evidence?.bytes),
@@ -448,7 +462,7 @@ function summary(projects: Record<string, any>[], control: Record<string, any> |
     webhook_bodies: measured(control?.directories?.webhook_bodies?.bytes),
     ...(control?.directories && Object.hasOwn(control.directories, 'project_tools') ? { project_tools: measured(control.directories.project_tools?.bytes) } : {}),
     ...(control?.directories && Object.hasOwn(control.directories, 'skill_store') ? { skill_store: measured(control.directories.skill_store?.bytes) } : {}),
-    manager_database: database(manager?.database),
+    manager_database: measured(manager?.database?.bytes),
     manager_trajectories: manager ? sum(p => bytesOf(p.manager?.files?.bytes) + bytesOf(p.manager?.open?.bytes)) : null,
     computers: manager?.computers ? sum(p => p.computer?.total_bytes) : null,
     docker_images: measured(manager?.docker?.images?.bytes), docker_build_cache: measured(manager?.docker?.build_cache?.bytes),
@@ -460,8 +474,6 @@ function summary(projects: Record<string, any>[], control: Record<string, any> |
   const knownBytes = Object.values(known).reduce((total: number, value) => total + (value ?? 0), 0), disk = control?.disk;
   const used = disk && Number.isFinite(disk.used_bytes) ? disk.used_bytes : disk ? bytesOf(disk.total_bytes) - bytesOf(disk.free_bytes) : null;
   const reclaimable = [
-    { key: 'control_free_pages', bytes: measured(control?.database?.free_bytes) },
-    { key: 'manager_free_pages', bytes: measured(manager?.database?.free_bytes) },
     { key: 'expiring_workspaces', bytes: sum(p => p.computer?.workspaces?.expiring?.bytes), count: projects.reduce((total, p) => total + bytesOf(p.computer?.workspaces?.expiring?.count), 0) },
     { key: 'docker_build_cache', bytes: measured(manager?.docker?.build_cache?.reclaimable_bytes) },
     { key: 'docker_unused_images', bytes: measured(manager?.docker?.images?.reclaimable_bytes), count: manager?.docker ? bytesOf(manager.docker.images?.unused_count) : null },

@@ -6,29 +6,42 @@ import { GitHub } from './client.js';
 import { blobSha, operationId, sha, stop, TaskError, treeSha } from '../agent/common.js';
 import { implementationText, reviewLanguage, reviewText, summaryComment, humanItems, markHuman, type HumanItem, type Place, type Prompted } from './text.js';
 import { inlineLocation } from '../review/findings.js';
+import { botBranchOwner, indexedReviewSummary, ownedBotPr, recordBotPrHead, registerBotPr, saveReviewSummary } from '../review/repo.js';
 import { applyPullRequestLabels } from './pull-request-labels.js';
 import { assertTaskExternalEffect } from '../tasks/management.js';
-import { planPullRequestMedia, publishPullRequestMedia, type CandidateMedia } from './pull-request-media.js';
+import { planPullRequestMedia, preparePullRequestMedia, type CandidateMedia } from './pull-request-media.js';
 import { hostedMediaUrl } from './hosted-pr-media.js';
 import { assertWorkflowChangesAuthorized, workflowsPermissionMissingDetail } from './workflow-changes.js';
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { pushCandidateCommitViaGit } from './git-push.js';
 import { objectReviewPublishHistory, recordReviewPublishState, reviewPacingConfig } from '../review/pacing.js';
+import { tracePublication } from '../tasks/trace.js';
 
 /**
  * A bot pull request now at `sha`. Only a confirmed head and its refreshed description count, once across retries. `revisions`
  * counts the revisions not asked for by a request; it is informational since the revision budget was retired (#1104).
  */
-export function recordRevision(store:Store,task:Row,number:number,sha:string){
+export async function recordRevision(store:Store,task:Row,number:number,sha:string){
   const requested=taskInput(store, task.input).revision?.source==='request';
-  store.run('UPDATE bot_pull_requests SET revisions=revisions+CASE WHEN sha<>? AND ? THEN 1 ELSE 0 END,sha=? WHERE repository_id=? AND number=?',sha,requested?0:1,sha,task.repository_id,number);
+  await recordBotPrHead(store,String(task.repository_id),number,sha,requested);
 }
 /** The key space of a task's GitHub writes: each later round of a review (#770) publishes anew, round 1 keeps the task's own. */
 export const publicationScope=(task:Row)=>{let round=1;try{round=Number(JSON.parse(task.input||'{}').round)||1;}catch{round=1;}return round>1?`${task.id}:round:${round}`:String(task.id);};
+type Effect={id:string;task_id:string;kind:string;request:string;state:string;response:string|null;marker:string};
+/**
+ * Changes a GitHub write's receipt (its state, its response or both) together with its row on the task's timeline. With
+ * `from`, only while the receipt is still in that state; false when it was not.
+ */
+const changeEffect=(store:Store,id:string,state:string|null,response?:string,from?:string)=>store.pg.transaction(async sql=>{
+  const [row]=await sql<Effect[]>`UPDATE github_effects SET state=coalesce(${state}::text,state),response=${response===undefined?sql`response`:sql`${response}::text`}
+    WHERE id=${id} ${from===undefined?sql``:sql`AND state=${from}`} RETURNING *`;
+  if(row)await tracePublication(store,row);
+  return !!row;
+});
 export class Publisher {
   private readonly scope:string;
-  constructor(readonly store:Store,readonly github:GitHub,readonly task:Row,readonly validate:()=>Promise<void>, readonly headDelays = [0, 250, 750, 1500, 2500],readonly log:(value:any)=>void=()=>{},readonly beforeWrite?:()=>void,scopeOverride?:string,readonly gitCache?:GitCache){this.scope=scopeOverride??publicationScope(task);}
+  constructor(readonly store:Store,readonly github:GitHub,readonly task:Row,readonly validate:()=>Promise<void>, readonly headDelays = [0, 250, 750, 1500, 2500],readonly log:(value:any)=>void=()=>{},readonly beforeWrite?:()=>void|Promise<void>,scopeOverride?:string,readonly gitCache?:GitCache){this.scope=scopeOverride??publicationScope(task);}
   private resolveTarget(override?: { type: 'issue' | 'pr'; number: number }): { type: 'issue' | 'pr'; number: number } {
     if (override && Number.isSafeInteger(override.number) && override.number > 0) return override;
     try {
@@ -42,46 +55,65 @@ export class Publisher {
   }
   // replayable effects (such as adding a label) are idempotent on GitHub, so an unknown response may be sent again.
   async effect(key:string,kind:string,request:any,send:()=>Promise<any>,find:()=>Promise<any>,replayable=false){
-    assertTaskExternalEffect(this.store,this.task,kind);
+    await assertTaskExternalEffect(this.store,this.task,kind);
     const id=operationId(this.scope+':'+key),marker=`<!-- dept-bot:${id} -->`;
-    let row=this.store.get('SELECT * FROM github_effects WHERE id=?',id);
-    if(!row){this.store.run("INSERT INTO github_effects VALUES(?,?,?,?, 'pending',NULL,?)",id,this.task.id,kind,JSON.stringify(request),marker);row=this.store.get('SELECT * FROM github_effects WHERE id=?',id);}
+    const row=await this.store.pg.transaction(async sql=>{
+      const [created]=await sql<Effect[]>`INSERT INTO github_effects (id,task_id,kind,request,state,response,marker)
+        VALUES (${id},${String(this.task.id)},${kind},${JSON.stringify(request)},'pending',NULL,${marker}) ON CONFLICT (id) DO NOTHING RETURNING *`;
+      if(created){await tracePublication(this.store,created);return created;}
+      return (await sql<Effect[]>`SELECT * FROM github_effects WHERE id=${id}`)[0];
+    });
     if(kind==='branch' && row!.request!==JSON.stringify(request))stop('publication_receipt_mismatch','needs_replan','Publication request differs from its retained receipt. Query read_publication_context before deciding how to continue.');
-    if(row!.state==='sent')return JSON.parse(row!.response);
+    if(row!.state==='sent')return JSON.parse(row!.response!);
     // pending means never sent, or refused for certain: only an inflight or unknown request can have landed, so only then
     // is GitHub searched for it. recheck is an unconfirmed write a person released with 重试: it is searched for once
     // more (it may have appeared since the pause) and sent only if still missing. The task is validated right before
     // sending either way.
     const existing=row!.state==='pending'?null:await find();
-    if(existing){this.store.run("UPDATE github_effects SET state='sent',response=? WHERE id=?",JSON.stringify(existing),id);return existing;}
-    if(!replayable&&['unknown','inflight'].includes(row!.state))return stop('github_publication_unknown','waiting_publication',`GitHub 发布操作 ${key}（${kind}）上次请求没有得到确定结果（状态=${row!.state}），在 GitHub 上也没找到这次写入，已暂停以免重复发布。`);
-    this.store.run("UPDATE github_effects SET state='inflight' WHERE id=?",id);
+    if(existing){await changeEffect(this.store,id,'sent',JSON.stringify(existing));return existing;}
+    const unknown=(state:string)=>stop('github_publication_unknown','waiting_publication',`GitHub 发布操作 ${key}（${kind}）上次请求没有得到确定结果（状态=${state}），在 GitHub 上也没找到这次写入，已暂停以免重复发布。`);
+    if(!replayable&&['unknown','inflight'].includes(row!.state))return unknown(row!.state);
+    // The claim is a compare-and-set on the state read above: of two calls for one write at once only one sends, and the
+    // other finds it inflight, as a call after it would.
+    if(!await changeEffect(this.store,id,'inflight',undefined,row!.state)){
+      const [now]=await this.store.pg.sql<Effect[]>`SELECT * FROM github_effects WHERE id=${id}`;
+      if(now?.state==='sent')return JSON.parse(now.response!);
+      if(!replayable)return unknown(String(now?.state));
+      await changeEffect(this.store,id,'inflight');
+    }
     const previous=this.github.beforeWrite;
     try {
       await this.validate();
-      assertTaskExternalEffect(this.store,this.task,kind);
-      this.github.beforeWrite = () => {
-        assertTaskExternalEffect(this.store,this.task,kind);
-        previous?.();
-        this.beforeWrite?.();
+      await assertTaskExternalEffect(this.store,this.task,kind);
+      this.github.beforeWrite = async () => {
+        await assertTaskExternalEffect(this.store,this.task,kind);
+        await previous?.();
+        await this.beforeWrite?.();
         if (['comment','review','pull_request'].includes(kind)) Object.assign(request, this.published(request));
       };
       const result = await send();
-      this.store.run("UPDATE github_effects SET state='sent',response=? WHERE id=?",JSON.stringify(result),id);
+      await changeEffect(this.store,id,'sent',JSON.stringify(result));
       return result;
     }
-    catch(error){this.store.run('UPDATE github_effects SET state=? WHERE id=?',error instanceof TaskError&&error.code==='github_response_unknown'?'unknown':'pending',id);throw error;}
+    catch(error){await changeEffect(this.store,id,error instanceof TaskError&&error.code==='github_response_unknown'?'unknown':'pending');throw error;}
     finally{this.github.beforeWrite=previous;}
   }
   marker(key:string){return `<!-- dept-bot:${operationId(this.scope+':'+key)} -->`;}
+  // The marker of the first pull request write of a task (the one that opened its PR). The receipts have no insertion
+  // order of their own: their first rows on the task's timeline give it.
+  private async originMarker(taskId:string):Promise<string|null>{
+    const [row]=await this.store.pg.sql`SELECT e.marker FROM github_effects e WHERE e.task_id=${taskId} AND e.kind='pull_request'
+      ORDER BY (SELECT min(h.id) FROM task_history h WHERE h.task_id=e.task_id AND h.type='publication' AND h.source_ref='github_effects:'||e.id) NULLS LAST,e.id LIMIT 1`;
+    return row?String(row.marker):null;
+  }
   // The platform's words in a development PR follow the repository's review language, else the summary's (#1106).
   private published<T>(value:T):T {
     const redactor = registeredRedactor(this.store);
     for (const secret of this.github.redactor?.values ?? []) redactor.add(secret);
     return publicContent(value, redactor);
   }
-  private pullRequestText(candidate:any,issue:number|null){
-    const setting=this.store.get('SELECT review_language FROM policies WHERE repository_id=?',this.task.repository_id)?.review_language;
+  private async pullRequestText(candidate:any,issue:number|null){
+    const setting=(await this.store.pg.sql`SELECT review_language FROM policies WHERE repository_id=${String(this.task.repository_id)}`)[0]?.review_language;
     const prepared: CandidateMedia = candidate;
     const media = prepared.media;
     const summary = media?.length ? planPullRequestMedia(prepared.summary, media.map(file => file.source)).render(source => {
@@ -142,7 +174,7 @@ export class Publisher {
       const comments=await this.github.pages(path+'/'+review.id+'/comments');
       const output={...review,inline_comments:comments.map(c=>({id:c.id,html_url:c.html_url,path:c.path,line:c.line,commit_id:c.commit_id,
         finding_id:result.findings.find((f:any)=>String(c.body).includes('dept-bot-finding:'+f.id))?.id||null}))};
-      this.store.run('UPDATE github_effects SET response=? WHERE id=?',JSON.stringify(output),operationId(this.scope+':inline'));outputs.push(output);
+      await changeEffect(this.store,operationId(this.scope+':inline'),null,JSON.stringify(output));outputs.push(output);
     }
     const urls=new Map<string,string>([...(outputs[0]?.inline_comments||[]).filter((c:any)=>c.finding_id).map((c:any)=>[c.finding_id,c.html_url]),
       ...[...kept].map(([id,c]):[string,string]=>[id,String(c.html_url||'')])]);
@@ -152,7 +184,7 @@ export class Publisher {
     // Every review publishes one summary discussion comment, even when all findings are inline; later reviews of the same
     // Issue or PR edit it. Skip a no-op PATCH when nothing semantically changed (same commit, same summary/findings, no
     // new inline comments, no newly resolved threads, and no explicit person trigger to acknowledge).
-    const count=this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
+    const count=await this.earlierReviews(objectNumber),conclusion=!pr&&typeof result.conclusion==='string'?result.conclusion:null;
     const openPlaces=[...kept.values()].map(place);
     const semanticSha=sha(JSON.stringify({language,conclusion,overview:text.overview,discussion:text.discussion,coverage,human,resolved,open:openPlaces,sha:result.reviewed_sha}));
     const skipUnchanged=!inline.length&&!resolved.length&&!options.trigger?.actor;
@@ -163,17 +195,20 @@ export class Publisher {
     await this.validate();return outputs;
   }
   // How many other reviews of this Issue or PR published a summary comment: other tasks, and this task's earlier rounds.
-  earlierReviews(objectNumber=this.resolveTarget().number):number{
-    return Number(this.store.get(`SELECT count(*) AS n FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=? AND t.object_number=?
-      AND t.kind IN ('review.issue','review.pr','task.request') AND e.kind='comment' AND e.state='sent' AND e.id<>?`,this.task.repository_id,objectNumber,operationId(this.scope+':discussion'))!.n);
+  async earlierReviews(objectNumber=this.resolveTarget().number):Promise<number>{
+    const [row]=await this.store.pg.sql`SELECT count(*)::int AS n FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=${String(this.task.repository_id)} AND t.object_number=${objectNumber}
+      AND t.kind IN ('review.issue','review.pr','task.request') AND e.kind='comment' AND e.state='sent' AND e.id<>${operationId(this.scope+':discussion')}`;
+    return Number(row?.n ?? 0);
   }
   // The summary comment later reviews edit: the one recorded for the object, or for objects reviewed before that was
   // recorded, the earliest summary comment a review of it published.
-  summaryAnchor(objectNumber=this.resolveTarget().number):string|null{
-    const row=this.store.get('SELECT comment_id FROM review_summaries WHERE repository_id=? AND object_number=?',this.task.repository_id,objectNumber);
-    if(row)return String(row.comment_id);
-    const first=this.store.get(`SELECT e.response FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=? AND t.object_number=?
-      AND t.kind IN ('review.issue','review.pr','task.request') AND e.kind='comment' AND e.state='sent' AND e.id<>? ORDER BY t.created_at,t.rowid LIMIT 1`,this.task.repository_id,objectNumber,operationId(this.scope+':discussion'));
+  async summaryAnchor(objectNumber=this.resolveTarget().number):Promise<string|null>{
+    const indexed=await indexedReviewSummary(this.store,String(this.task.repository_id),objectNumber);
+    return indexed??this.previousSummary(objectNumber);
+  }
+  private async previousSummary(objectNumber:number):Promise<string|null>{
+    const [first]=await this.store.pg.sql`SELECT e.response FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=${String(this.task.repository_id)} AND t.object_number=${objectNumber}
+      AND t.kind IN ('review.issue','review.pr','task.request') AND e.kind='comment' AND e.state='sent' AND e.id<>${operationId(this.scope+':discussion')} ORDER BY t.created_at,t.id LIMIT 1`;
     const id=first?.response?JSON.parse(first.response)?.id:null;return /^[1-9]\d*$/.test(String(id??''))?String(id):null;
   }
   // The first review posts the summary comment; later ones replace its body (an edit, so it is safe to repeat). A comment
@@ -181,18 +216,23 @@ export class Publisher {
   // becomes the one later reviews edit. If POST also returns 403, the real permission shortage propagates untouched.
   async summary(body:string,objectNumber=this.resolveTarget().number,options:{semanticSha?:string;skipUnchanged?:boolean}={}){
     const issues=this.github.path(`/issues/${objectNumber}/comments`),marker=this.marker('discussion'),payload={body:this.published(body)+'\n\n'+marker};
-    const anchor=this.summaryAnchor(objectNumber),comment=(id:string)=>this.github.path('/issues/comments/'+id);
+    const repository=String(this.task.repository_id);
+    const indexed=await indexedReviewSummary(this.store,repository,objectNumber);
+    const [receipt]=await this.store.pg.sql`SELECT state FROM github_effects WHERE id=${operationId(this.scope+':discussion')}`;
+    const anchor=indexed??await this.previousSummary(objectNumber),comment=(id:string)=>this.github.path('/issues/comments/'+id);
     if(anchor&&options.skipUnchanged&&options.semanticSha){
       const nowMs=(reviewPacingConfig().now??Date.now)();
-      const prev=objectReviewPublishHistory(this.store,String(this.task.repository_id),objectNumber,nowMs);
+      const prev=await objectReviewPublishHistory(this.store,repository,objectNumber,nowMs);
       if(prev.contentSha&&prev.contentSha===options.semanticSha){
-        const prevRow=this.store.get(`SELECT e.response FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=? AND t.object_number=? AND e.kind='comment' AND e.state='sent' ORDER BY e.rowid DESC LIMIT 1`,this.task.repository_id,objectNumber);
+        // The newest sent comment of the object; PostgreSQL has no insertion order, so the newest task's wins.
+        const [prevRow]=await this.store.pg.sql`SELECT e.response FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE t.repository_id=${repository} AND t.object_number=${objectNumber}
+          AND e.kind='comment' AND e.state='sent' ORDER BY t.created_at DESC,t.id DESC LIMIT 1`;
         const prevUrl=(()=>{try{const u=JSON.parse(String(prevRow?.response||'null'))?.html_url;return typeof u==='string'?u:undefined;}catch{return undefined;}})();
         const skipped={id:Number(anchor),...(prevUrl?{html_url:prevUrl}:{}),unchanged:true};
-        const id=operationId(this.scope+':discussion');
-        if(!this.store.get('SELECT 1 FROM github_effects WHERE id=?',id)){
-          this.store.run("INSERT INTO github_effects VALUES(?,?,?,?, 'sent',?,?)",id,this.task.id,'comment',JSON.stringify({skipped:true,comment_id:anchor}),JSON.stringify(skipped),marker);
-        }
+        const [created]=await this.store.pg.sql<Effect[]>`INSERT INTO github_effects (id,task_id,kind,request,state,response,marker)
+          VALUES (${operationId(this.scope+':discussion')},${String(this.task.id)},'comment',${JSON.stringify({skipped:true,comment_id:anchor})},'sent',${JSON.stringify(skipped)},${marker})
+          ON CONFLICT (id) DO NOTHING RETURNING *`;
+        if(created)await tracePublication(this.store,created);
         this.log({type:'summary_comment_unchanged',comment_id:anchor,reason:'semantic_content_identical'});
         return skipped;
       }
@@ -214,9 +254,9 @@ export class Publisher {
     },!!anchor);
     if(/^[1-9]\d*$/.test(String(result?.id??''))){
       const nowMs=(reviewPacingConfig().now??Date.now)();
-      this.store.run(`INSERT INTO review_summaries(repository_id,object_number,comment_id,updated_at) VALUES(?,?,?,?) ON CONFLICT(repository_id,object_number)
-        DO UPDATE SET comment_id=excluded.comment_id,updated_at=excluded.updated_at`,this.task.repository_id,objectNumber,String(result.id),new Date(nowMs).toISOString());
-      recordReviewPublishState(this.store,String(this.task.repository_id),objectNumber,options.semanticSha??null,nowMs);
+      // A replayed receipt keeps the recorded summary unless none is recorded yet.
+      if(receipt?.state!=='sent' || indexed===null) await saveReviewSummary(this.store,repository,objectNumber,String(result.id),indexed,new Date(nowMs).toISOString());
+      await recordReviewPublishState(this.store,repository,objectNumber,options.semanticSha??null,nowMs);
     }
     return result;
   }
@@ -286,18 +326,20 @@ export class Publisher {
     },true);
   }
   async branch(candidate:any){
-    const branch=this.store.get('SELECT * FROM bot_branches WHERE repository_id=? AND branch=?',this.task.repository_id,candidate.branch);
-    const direct=this.store.get("SELECT 1 FROM tasks WHERE id=? AND repository_id=? AND kind IN ('task.request','task.development')",candidate.owner_task_id,this.task.repository_id)&&candidate.branch==='bot/task-'+candidate.owner_task_id;
-    if(!branch||branch.task_id!==candidate.owner_task_id||candidate.branch===this.github.defaultBranch||!candidate.branch.startsWith('bot/issue-')&&!direct)stop('branch_not_owned','waiting_permission',`分支 ${candidate.branch} 不属于已登记的任务分支，禁止发布。`);
+    const branchOwner=await botBranchOwner(this.store,String(this.task.repository_id),String(candidate.branch));
+    const direct=candidate.branch==='bot/task-'+candidate.owner_task_id&&(await this.store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(candidate.owner_task_id)} AND repository_id=${String(this.task.repository_id)} AND kind IN ('task.request','task.development')`).length>0;
+    if(!branchOwner||branchOwner!==candidate.owner_task_id||candidate.branch===this.github.defaultBranch||!candidate.branch.startsWith('bot/issue-')&&!direct)stop('branch_not_owned','waiting_permission',`分支 ${candidate.branch} 不属于已登记的任务分支，禁止发布。`);
     await this.validate();
     const workflowFiles=assertWorkflowChangesAuthorized(this.github,candidate);
-    const save=()=>saveDevelopmentCandidate(this.store,this.task.id,candidate,String(this.task.repository_id));
+    const save=()=>saveDevelopmentCandidate(this.store,this.task.id,candidate,String(this.task.repository_id),this.task);
     if(candidate.media?.length&&!candidate.hosted_media){
-      this.store.transaction(()=>{
-        assertTaskExternalEffect(this.store,this.task,'pull_request');
-        this.github.beforeWrite?.(); this.beforeWrite?.();
-        candidate.hosted_media=publishPullRequestMedia(this.github,candidate.media);
-        save();
+      // Check the external grant before saving the media tokens and the candidate together.
+      await assertTaskExternalEffect(this.store,this.task,'pull_request');
+      await this.github.beforeWrite?.(); await this.beforeWrite?.();
+      const publish=await preparePullRequestMedia(this.github,candidate.media!);
+      await this.store.pg.transaction(async()=>{
+        candidate.hosted_media=await publish();
+        await save();
       });
     }
     // Operation identity belongs to this exact candidate, not a task attempt or a previous QA revision.
@@ -305,12 +347,12 @@ export class Publisher {
     const rebase=Boolean(candidate.rebase&&candidate.expected_sha&&candidate.base_sha&&candidate.base_sha!==candidate.expected_sha);
     const identity=sha(JSON.stringify({branch:candidate.branch,tree:expected,base:candidate.base_sha,previous:candidate.expected_sha??null,...(rebase?{rebase:true}:{}),title:implementationText(candidate,this.task.object_number).title,date:candidate.date}));
     const key='branch:v2:'+identity;
-    const observe=async()=>{const ref=await this.github.ref(candidate.branch);publicationFact(this.store,this.task,'branch_observed',{operation_key:key,branch:candidate.branch,expected_sha:candidate.expected_sha??null,target_sha:candidate.created_commit_sha??null,observed_sha:ref?.object?.sha??null});return ref;};
+    const observe=async()=>{const ref=await this.github.ref(candidate.branch);await publicationFact(this.store,this.task,'branch_observed',{operation_key:key,branch:candidate.branch,expected_sha:candidate.expected_sha??null,target_sha:candidate.created_commit_sha??null,observed_sha:ref?.object?.sha??null});return ref;};
     // Legacy remote_sha can mean only "commit created". It is not evidence of a confirmed branch update.
-    if(candidate.publication_identity!==identity){candidate.publication_identity=identity;delete candidate.created_commit_sha;delete candidate.remote_sha;delete candidate.branch_confirmed;delete candidate.published_tree_sha;save();}
+    if(candidate.publication_identity!==identity){candidate.publication_identity=identity;delete candidate.created_commit_sha;delete candidate.remote_sha;delete candidate.branch_confirmed;delete candidate.published_tree_sha;await save();}
     if(candidate.created_commit_sha){
       const current=await observe(),actual=current?.object?.sha;
-      if(actual===candidate.created_commit_sha){candidate.remote_sha=actual;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:actual,observed_at:new Date().toISOString()};save();this.store.run("UPDATE github_effects SET state='sent',response=? WHERE id=?",JSON.stringify(current),operationId(this.scope+':'+key));publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:actual,tree_sha:expected});return actual;}
+      if(actual===candidate.created_commit_sha){candidate.remote_sha=actual;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:actual,observed_at:new Date().toISOString()};await save();await changeEffect(this.store,operationId(this.scope+':'+key),'sent',JSON.stringify(current));await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:actual,tree_sha:expected});return actual;}
       if(candidate.branch_confirmed || actual && actual!==candidate.expected_sha || !actual && candidate.expected_sha)stop('branch_head_changed','needs_replan','Publication branch differs from the expected head. Query read_publication_context; choose investigation, coordination, integration or help.');
     }
     const pushBranch=async(writeToken?:string)=>{
@@ -345,19 +387,19 @@ export class Publisher {
           writeToken,
           workflowFiles,
           redactor:this.github.redactor,
-          beforePush:()=>{assertTaskExternalEffect(this.store,this.task,'branch');this.github.beforeWrite?.();this.beforeWrite?.();},
+          beforePush:async()=>{await assertTaskExternalEffect(this.store,this.task,'branch');await this.github.beforeWrite?.();await this.beforeWrite?.();},
         });
         if(pushedCommit){
-          candidate.created_tree_sha=expected;candidate.created_commit_sha=pushedCommit;save();
-          publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected,expected_sha:candidate.expected_sha??null});
+          candidate.created_tree_sha=expected;candidate.created_commit_sha=pushedCommit;await save();
+          await publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected,expected_sha:candidate.expected_sha??null});
           const request=candidate.expected_sha?{sha:pushedCommit,force:rebase}:{ref:'refs/heads/'+candidate.branch,sha:pushedCommit};
           const find=async()=>{const state=await this.github.ref(candidate.branch);return state?.object?.sha===pushedCommit?state:null;};
-          publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:pushedCommit,expected_sha:candidate.expected_sha??null});
+          await publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:pushedCommit,expected_sha:candidate.expected_sha??null});
           await this.effect(key,'branch',request,async()=>({ref:'refs/heads/'+candidate.branch,object:{sha:pushedCommit}}),find,true);
           const confirmed=await observe();
           if(confirmed?.object?.sha!==pushedCommit)stop('branch_not_confirmed',undefined,'Branch update receipt exists, but the current remote head is not confirmed. Query read_publication_context.');
-          candidate.remote_sha=pushedCommit;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:pushedCommit,observed_at:new Date().toISOString()};save();
-          publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected});
+          candidate.remote_sha=pushedCommit;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:pushedCommit,observed_at:new Date().toISOString()};await save();
+          await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:pushedCommit,tree_sha:expected});
           return pushedCommit;
         }
       }
@@ -389,8 +431,8 @@ export class Publisher {
       const commit=candidate.created_commit_sha?{sha:candidate.created_commit_sha,tree:{sha:expected}}:await translateWorkflow403(()=>writeRequest('POST',this.github.path('/git/commits'),{message:this.published(implementationText(candidate,this.task.object_number).title),
         tree:expected,parents:rebase?[candidate.base_sha]:[candidate.base_sha,...(candidate.expected_sha&&candidate.expected_sha!==candidate.base_sha?[candidate.expected_sha]:[])],author,committer:author}));
       if(commit.tree?.sha!==expected)stop('github_commit_tree_mismatch',undefined,`GitHub 提交 ${commit.sha} 的文件树不一致：预期 ${expected}，实际 ${commit.tree?.sha}。`);
-      candidate.created_commit_sha=commit.sha;save();
-      publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected,expected_sha:candidate.expected_sha??null});
+      candidate.created_commit_sha=commit.sha;await save();
+      await publicationFact(this.store,this.task,'commit_created',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected,expected_sha:candidate.expected_sha??null});
       await this.validate();
       const current=await observe();
       if(current&&current.object.sha!==commit.sha&&current.object.sha!==candidate.expected_sha)stop('branch_head_changed','needs_replan',`发布分支 ${candidate.branch} 前发现 head 已变化，当前提交=${current.object.sha}。`);
@@ -410,13 +452,13 @@ export class Publisher {
           throw error;
         }
       };
-      publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:commit.sha,expected_sha:candidate.expected_sha??null});
+      await publicationFact(this.store,this.task,'branch_update_requested',{operation_key:key,branch:candidate.branch,target_sha:commit.sha,expected_sha:candidate.expected_sha??null});
       const ref=await this.effect(key,'branch',request,send,find,true);
       if(ref.object?.sha!==commit.sha)stop('branch_not_confirmed',undefined,`分支 ${candidate.branch} 发布未确认：预期提交 ${commit.sha}，返回 ${ref.object?.sha||'无提交'}。`);
       const confirmed=await observe();
       if(confirmed?.object?.sha!==commit.sha)stop('branch_not_confirmed',undefined,'Branch update receipt exists, but the current remote head is not confirmed. Query read_publication_context.');
-      candidate.remote_sha=commit.sha;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:commit.sha,observed_at:new Date().toISOString()};save();
-      publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected});
+      candidate.remote_sha=commit.sha;candidate.published_tree_sha=expected;candidate.branch_confirmed={sha:commit.sha,observed_at:new Date().toISOString()};await save();
+      await publicationFact(this.store,this.task,'branch_confirmed',{operation_key:key,branch:candidate.branch,commit_sha:commit.sha,tree_sha:expected});
       return commit.sha;
     };
     const needWorkflowToken=workflowFiles.length>0&&this.github.permissions?.workflows!=='write'&&this.github.isAppInstallation&&typeof this.github.withPermissions==='function';
@@ -439,7 +481,7 @@ export class Publisher {
     if(candidate.media?.some((file: { path: string })=>!hostedMediaUrl(candidate.hosted_media,file.path)))
       stop('pull_request_media_unconfirmed','retry_wait','The pull request media has no confirmed hosted URL.');
     if(candidate.pr_number){
-      const owned=this.store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?',this.task.repository_id,candidate.pr_number);
+      const owned=await ownedBotPr(this.store,String(this.task.repository_id),Number(candidate.pr_number));
       let pr:any;
       for(const delay of this.headDelays){
         if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
@@ -449,28 +491,29 @@ export class Publisher {
         this.log({type:'pr_head_wait',expected_sha:sha,observed_sha:pr.head.sha,pr_number:candidate.pr_number});
       }
       if(pr?.head.sha!==sha)stop('pr_head_pending','waiting_pr_head',`PR #${candidate.pr_number} 尚未更新到提交 ${sha}，当前 head=${pr?.head.sha||'未知'}。`);
-      const source=this.store.get('SELECT object_number FROM tasks WHERE id=?',owned!.source_task_id);
-      const content=this.pullRequestText(candidate,Number(source?.object_number||this.task.object_number));
-      const updateKey='pr-update:'+sha+':'+operationId(JSON.stringify(content)) ,marker=this.marker(updateKey),originMarker=this.store.get("SELECT marker FROM github_effects WHERE task_id=? AND kind='pull_request' ORDER BY rowid ASC LIMIT 1",owned!.source_task_id)?.marker||'',payload={...content,body:content.body+'\n\n'+originMarker+'\n\n'+marker};
+      const [source]=await this.store.pg.sql`SELECT object_number FROM tasks WHERE id=${String(owned!.source_task_id)}`;
+      const content=await this.pullRequestText(candidate,Number(source?.object_number||this.task.object_number));
+      const updateKey='pr-update:'+sha+':'+operationId(JSON.stringify(content)) ,marker=this.marker(updateKey),originMarker=(await this.originMarker(String(owned!.source_task_id)))||'',payload={...content,body:content.body+'\n\n'+originMarker+'\n\n'+marker};
       await this.effect(updateKey,'pull_request',payload,()=>this.github.request('PATCH',this.github.path('/pulls/'+pr.number),payload),async()=>{
         const current=await this.github.object('review.pr',pr.number);assertOwnedPR(owned,current,this.github.actorId,this.task.repository_id);
         return current.head.sha===sha&&current.title===payload.title&&current.body===payload.body?current:null;
       },true);
-      recordRevision(this.store,this.task,candidate.pr_number,sha);
-      syncBotPullRequestState(this.store,this.task.repository_id,{...pr,...payload,head:{...pr.head,sha}});
+      await recordRevision(this.store,this.task,candidate.pr_number,sha);
+      await syncBotPullRequestState(this.store,this.task.repository_id,{...pr,...payload,head:{...pr.head,sha}});
       await applyPullRequestLabels(this.github, pr.number, candidate.labels, value => this.log(value));
-      publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
+      await publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
       return {...pr,...payload};
     }
-    const marker=this.marker('pr'),path=this.github.path('/pulls'),content=this.pullRequestText(candidate,this.task.object_number);
+    const marker=this.marker('pr'),path=this.github.path('/pulls'),content=await this.pullRequestText(candidate,this.task.object_number);
     const request={head:candidate.branch,base:candidate.base_branch,...content,body:content.body+'\n\n'+marker};
     const pr=await this.effect('pr','pull_request',request,()=>this.github.request('POST',path,request),async()=>
       (await this.github.pages(path+'?state=all&head='+encodeURIComponent(this.github.fullName.split('/')[0]+':'+candidate.branch))).find(p=>p.head?.ref===candidate.branch&&String(p.head?.repo?.id)===this.task.repository_id&&String(p.body).includes(marker)));
     if(String(pr.user?.id)!==this.github.actorId||String(pr.head?.repo?.id)!==this.task.repository_id||pr.head?.ref!==candidate.branch||pr.head.sha!==sha)stop('bot_pr_ownership_unconfirmed','waiting_permission',`新建 PR #${pr.number} 的作者、来源仓库、分支或提交与候选分支 ${candidate.branch} 不一致。`);
-    this.store.run(`INSERT INTO bot_pull_requests VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(repository_id,number) DO NOTHING`,this.task.repository_id,pr.number,String(pr.id),String(pr.user.id),String(pr.head.repo.id),candidate.branch,sha,this.task.id);
-    syncBotPullRequestState(this.store,this.task.repository_id,pr);
+    await registerBotPr(this.store,{repository_id:String(this.task.repository_id),number:Number(pr.number),pr_id:String(pr.id),
+      author_id:String(pr.user.id),head_repository_id:String(pr.head.repo.id),branch:candidate.branch,sha,source_task_id:String(this.task.id)});
+    await syncBotPullRequestState(this.store,this.task.repository_id,pr);
     await applyPullRequestLabels(this.github, pr.number, candidate.labels, value => this.log(value));
-    publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
+    await publicationFact(this.store,this.task,'pr_confirmed',{pr_number:pr.number,commit_sha:sha});
     return pr;
   }
 }

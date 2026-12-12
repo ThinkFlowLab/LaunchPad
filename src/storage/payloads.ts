@@ -1,6 +1,6 @@
 import { configuredRedactor } from '../core/redaction.js';
 import type { Row, Store } from './database.js';
-import { parseRef, payloadHeader, TrajectoryError, type RecordType, type TrajectoryScope } from './trajectories.js';
+import { payloadHeader, TrajectoryError, type TrajectoryScope } from './trajectories.js';
 import { currentRunTrace, traceSnapshot } from '../tasks/trace.js';
 import { randomId } from '../core/security.js';
 import { resolvedTaskCandidate, taskCandidateBlobs } from './task-payload-blobs.js';
@@ -15,8 +15,7 @@ export {
   inputBlobKeys,
   inputBlobObjectKeys,
   isBlobRef,
-  loadDevelopmentCandidate,
-  loadDevelopmentCandidateMeta,
+  readDevelopmentCandidate,
   resolvedTaskCandidate,
   saveDevelopmentCandidate,
   storedCandidate,
@@ -35,14 +34,14 @@ export type OperationTable = 'task_tools' | 'role_conversation_operations' | 'se
 const sealed = (table: OperationTable) => table !== 'task_tools';
 
 /** The whole request of a recorded runner call, as the JSON text it was recorded with. */
-export function operationRequestText(store: Store, table: OperationTable, row: Row): string {
-  if (row.request_ref) return JSON.stringify(store.trajectories.read(row.request_ref).data);
+export async function operationRequestText(store: Store, table: OperationTable, row: Row): Promise<string> {
+  if (row.request_ref) return JSON.stringify((await store.trajectories.read(row.request_ref)).data);
   return sealed(table) ? JSON.stringify(store.secrets.open(row.request, 'conversation-operation:' + row.id + ':request')) : String(row.request);
 }
 
 /** The whole result of a completed runner call, or null while it has none. */
-export function operationResult(store: Store, table: OperationTable, row: Row): any {
-  if (row.result_ref) return store.trajectories.read(row.result_ref).data;
+export async function operationResult(store: Store, table: OperationTable, row: Row): Promise<any> {
+  if (row.result_ref) return (await store.trajectories.read(row.result_ref)).data;
   if (row.result === null || row.result === undefined) return null;
   return sealed(table) ? store.secrets.open(row.result, 'conversation-operation:' + row.id + ':result') : JSON.parse(row.result);
 }
@@ -54,20 +53,20 @@ export function logData(content: string): unknown {
 }
 
 /** The whole content of a task log, the same text it was inserted with. */
-export function logContent(store: Store, row: Row): string {
+export async function logContent(store: Store, row: Row): Promise<string> {
   if (!row.content_ref) return String(row.content);
-  const data = store.trajectories.read(row.content_ref).data;
+  const data = (await store.trajectories.read(row.content_ref)).data;
   return data && typeof data.$text === 'string' && Object.keys(data).length === 1 ? data.$text : JSON.stringify(data);
 }
 
 /** The trace snapshot of a model request or response, as stored before #436 (traceSnapshot JSON), or null. */
-export function modelSnapshot(store: Store, row: Row, part: 'request' | 'response'): string | null {
+export async function modelSnapshot(store: Store, row: Row, part: 'request' | 'response'): Promise<string | null> {
   const ref = row[part + '_ref'];
   if (!ref) return legacySnapshot(store, row, part);
   // A snapshot moved from its column by the background migration is kept as it was stored.
-  const data = store.trajectories.read(ref).data;
+  const data = (await store.trajectories.read(ref)).data;
   if (data && typeof data === 'object' && '$snapshot' in data) return JSON.stringify(data.$snapshot);
-  return traceSnapshot(part === 'request' ? store.trajectories.readModelRequest(ref) : data);
+  return traceSnapshot(part === 'request' ? await store.trajectories.readModelRequest(ref) : data);
 }
 
 /** A snapshot still in its column: a conversation's was sealed as {snapshot}, any other is the snapshot JSON itself. */
@@ -101,12 +100,12 @@ const refBytes = (ref: unknown) => typeof ref === 'string' ? Number(ref.split(':
  * its result if the call had one at that state. A call recorded with trajectory refs reads like a #436 row did; one
  * recorded inline is masked with the registered credentials, as the trigger masked its copy.
  */
-function operationSnapshot(store: Store, call: { id: string; state: unknown; result: boolean }): string {
-  const row = store.get('SELECT id,request,result,request_ref,result_ref FROM task_tools WHERE id=?', call.id);
+async function operationSnapshot(store: Store, call: { id: string; state: unknown; result: boolean }): Promise<string> {
+  const [row] = await store.pg.sql`SELECT id, request, result, request_ref, result_ref FROM task_tools WHERE id = ${call.id}`;
   if (!row) throw new TrajectoryError('trajectory_missing', 'task_tools:' + call.id);
   if (typeof row.request_ref === 'string') {
-    const result = call.result && typeof row.result_ref === 'string' ? JSON.stringify(store.trajectories.read(row.result_ref).data) : null;
-    return traceSnapshot({ operation_id: call.id, state: call.state, request: JSON.stringify(store.trajectories.read(row.request_ref).data), result });
+    const result = call.result && typeof row.result_ref === 'string' ? JSON.stringify((await store.trajectories.read(row.result_ref)).data) : null;
+    return traceSnapshot({ operation_id: call.id, state: call.state, request: JSON.stringify((await store.trajectories.read(row.request_ref)).data), result });
   }
   const value = { operation_id: call.id, state: call.state, request: row.request ?? null, result: call.result ? row.result ?? null : null };
   return traceSnapshot(configuredRedactor(store).clean(value));
@@ -117,7 +116,7 @@ function operationSnapshot(store: Store, call: { id: string; state: unknown; res
  * refs; it is rebuilt from the trajectory file exactly as the full snapshot was stored before. An operation row since
  * #1459 is rebuilt from its task_tools row.
  */
-export function historyData(store: Store, row: Row): string {
+export async function historyData(store: Store, row: Row): Promise<string> {
   const raw = typeof row.data === 'string' ? historyBody(store, row.data) : row.data;
   // A submitted candidate keeps its file lists as blobs (#1403); it is read back whole, exactly as it was stored before.
   if (row.type === 'candidate') {
@@ -128,15 +127,15 @@ export function historyData(store: Store, row: Row): string {
   if (row.type !== 'operation' && row.type !== 'runtime_log') return raw;
   const stored = JSON.parse(raw), data = stored?.data;
   const call = row.type === 'operation' ? operationHistoryCall(stored) : null;
-  if (call) return operationSnapshot(store, call);
+  if (call) return await operationSnapshot(store, call);
   // A snapshot the background migration moved to a file as it was.
-  if (typeof stored?.$trajectory === 'string') return JSON.stringify(store.trajectories.read(stored.$trajectory).data);
+  if (typeof stored?.$trajectory === 'string') return JSON.stringify((await store.trajectories.read(stored.$trajectory)).data);
   if (row.type === 'operation' && typeof data?.request_ref === 'string') {
-    const request = JSON.stringify(store.trajectories.read(data.request_ref).data);
-    const result = typeof data.result_ref === 'string' ? JSON.stringify(store.trajectories.read(data.result_ref).data) : null;
+    const request = JSON.stringify((await store.trajectories.read(data.request_ref)).data);
+    const result = typeof data.result_ref === 'string' ? JSON.stringify((await store.trajectories.read(data.result_ref)).data) : null;
     return traceSnapshot({ operation_id: data.operation_id, state: data.state, request, result });
   }
-  if (row.type === 'runtime_log' && typeof data?.content_ref === 'string') return traceSnapshot(JSON.parse(logContent(store, { content_ref: data.content_ref })));
+  if (row.type === 'runtime_log' && typeof data?.content_ref === 'string') return traceSnapshot(JSON.parse(await logContent(store, { content_ref: data.content_ref })));
   return raw;
 }
 
@@ -144,7 +143,7 @@ export function historyData(store: Store, row: Row): string {
  * The size of the body a history snapshot refers to (characters when recorded, else record bytes), or null for one that
  * holds its own data. An operation row since #1459 counts its task_tools row's request and result.
  */
-export function historyRefBytes(store: Store, row: Row): number | null {
+export async function historyRefBytes(store: Store, row: Row): Promise<number | null> {
   if (row.type === 'candidate') {
     let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
     const refs = taskCandidateBlobs(stored);
@@ -154,7 +153,7 @@ export function historyRefBytes(store: Store, row: Row): number | null {
   let stored: any; try { stored = JSON.parse(row.data); } catch { return null; }
   const call = row.type === 'operation' ? operationHistoryCall(stored) : null;
   if (call) {
-    const tool = store.get('SELECT length(request) AS request_chars,length(result) AS result_chars,request_ref,result_ref FROM task_tools WHERE id=?', call.id);
+    const [tool] = await store.pg.sql`SELECT length(request) AS request_chars, length(result) AS result_chars, request_ref, result_ref FROM task_tools WHERE id = ${call.id}`;
     if (!tool) return 0;
     const request = typeof tool.request_ref === 'string' ? refBytes(tool.request_ref) : Number(tool.request_chars ?? 0);
     const result = !call.result ? 0 : typeof tool.result_ref === 'string' ? refBytes(tool.result_ref) : Number(tool.result_chars ?? 0);
@@ -183,25 +182,26 @@ export function runSnapshotHeader(stored: unknown): RunSnapshotHeader | null {
 }
 
 /** A task_runs snapshot column's snapshot, the same text traceSnapshot produced when the run started. */
-export function runSnapshot(store: Store, stored: string): string {
+export async function runSnapshot(store: Store, stored: string): Promise<string> {
   const header = runSnapshotHeader(stored);
-  return header ? JSON.stringify(store.trajectories.read(header.$trajectory).data) : stored;
+  return header ? JSON.stringify((await store.trajectories.read(header.$trajectory)).data) : stored;
 }
 
 /**
  * The text a task_runs snapshot column is stored as. text is a snapshot as traceSnapshot wrote it (JSON that serializes
  * back to the same text). A large one is appended to scope's file as an event record, unless `same` — the column of an
  * earlier run of the task — refers to a record of an identical snapshot (same sha256 and size) that has not expired:
- * a run started on unchanged context then shares that record instead of writing it again. append writes the record;
- * the background migration passes its own, which keeps the number of files it holds open bounded.
+ * a run started on unchanged context then shares that record instead of writing it again.
  */
-export function storedRunSnapshot(store: Store, scope: TrajectoryScope | null, id: string, text: string, same?: unknown,
-  append: (scope: TrajectoryScope, type: RecordType, id: string, data: unknown) => string = (...args) => store.trajectories.append(...args)): string {
+export async function storedRunSnapshot(store: Store, scope: TrajectoryScope | null, id: string, text: string, same?: unknown): Promise<string> {
   if (!scope || Buffer.byteLength(text) <= inlineSnapshotBytes) return text;
   const snapshot = JSON.parse(text), earlier = runSnapshotHeader(same);
   let reuse = !!earlier && typeof snapshot?.sha256 === 'string' && earlier.sha256 === snapshot.sha256 && earlier.original_bytes === snapshot.original_bytes;
-  try { reuse &&= !!store.get('SELECT 1 FROM trajectory_files WHERE id=? AND expired_at IS NULL', parseRef(earlier!.$trajectory).file); } catch { reuse = false; }
-  const header: Record<string, unknown> = { $trajectory: reuse ? earlier!.$trajectory : append(scope, 'event', id, snapshot) };
+  try { reuse &&= await store.trajectories.live(earlier!.$trajectory); } catch { reuse = false; }
+  // The column is written after the record's file is indexed.
+  const ref = reuse ? earlier!.$trajectory : store.trajectories.append(scope, 'event', id, snapshot);
+  if (!reuse) await store.trajectories.indexed(ref);
+  const header: Record<string, unknown> = { $trajectory: ref };
   if (snapshot && typeof snapshot === 'object') for (const key of snapshotHeaderKeys) if (key in snapshot) header[key] = snapshot[key];
   return JSON.stringify(header);
 }
@@ -210,14 +210,15 @@ export function storedRunSnapshot(store: Store, scope: TrajectoryScope | null, i
  * Inserts a task log. A large log of a task inside a run goes to the run's trajectory file: the row keeps its small
  * fields (type, phase, code, a clipped detail…) for queries and a ref for the whole text. Callers mask registered credentials before serializing the log.
  */
-export function insertTaskLog(store: Store, task: Row, content: string, createdAt = new Date().toISOString(), id = randomId()): string {
+export async function insertTaskLog(store: Store, task: Row, content: string, createdAt = new Date().toISOString(), id = randomId()): Promise<string> {
   content = configuredRedactor(store).text(content);
   const { runId, role } = currentRunTrace(task);
   const scopedTask = runId && runId !== task.trace_run_id ? { ...task, trace_run_id: runId } : task;
   const scope = Buffer.byteLength(content) > inlineLogBytes ? store.trajectories.scopeOf(scopedTask) : null, data = scope ? logData(content) : null;
-  if (scope && data && !('$text' in (data as object))) {
-    const ref = store.trajectories.append(scope, 'log', id, data);
-    store.run('INSERT INTO task_logs(id,task_id,content,created_at,content_ref,run_id,role) VALUES(?,?,?,?,?,?,?)', id, task.id, JSON.stringify(payloadHeader(data, ['detail'])), createdAt, ref, runId, role);
-  } else store.run('INSERT INTO task_logs(id,task_id,content,created_at,run_id,role) VALUES(?,?,?,?,?,?)', id, task.id, content, createdAt, runId, role);
+  const repository = task.repository_id ?? (await store.pg.sql`SELECT repository_id FROM tasks WHERE id = ${String(task.id)}`)[0]?.repository_id;
+  const ref = scope && data && !('$text' in (data as object)) ? store.trajectories.append(scope, 'log', id, data) : null;
+  if (ref) await store.trajectories.indexed(ref);
+  await store.pg.sql`INSERT INTO task_logs (id, task_id, repository_id, content, created_at, content_ref, run_id, role)
+    VALUES (${id}, ${String(task.id)}, ${String(repository)}, ${ref ? JSON.stringify(payloadHeader(data, ['detail'])) : content}, ${createdAt}, ${ref}, ${runId}, ${role})`;
   return id;
 }

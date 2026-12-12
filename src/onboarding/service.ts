@@ -1,7 +1,9 @@
+import { holdModel } from '../models/repo.js';
 import { createPrivateKey } from 'node:crypto';
 import { mkdir, writeFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, randomId, text, type Json } from '../core/security.js';
 import { publicOrigin, probeGet, registrationPath, sameOriginHostname, setupPath } from './public-url.js';
@@ -18,7 +20,7 @@ import { tunnelToken } from './tunnel-token.js';
 import { appSettingsUrl, githubOrigin, installationSettingsUrl, rememberAppSettings } from '../app/github-links.js';
 import type { GitHubLogin } from '../identity/github-login.js';
 import { adoptDefaultModel } from '../service-roles/roles.js';
-import { recordAccountActor } from '../github/mentions.js';
+import type { PlatformSettingKey, SettingValue } from '../app/platform-settings.js';
 import { numericId } from '../installations/archive.js';
 import { trustedOrganization } from '../app/trusted-organizations.js';
 import {
@@ -29,34 +31,43 @@ import {
   resolveScopeOwnerLogin,
   resolveScopeOwnerType,
 } from '../app/account-scope.js';
+import { createAccount, firstEndpoint, recordAccountActor, scopedAccountCount, updateAccount } from '../app/accounts.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
+type OnboardingKey = 'public' | 'app' | 'model' | 'tunnel' | 'installation_skipped' | 'complete';
 interface Options { tunnelFile?: string; tunnelMetrics?: string; githubUrl?: string; fetcher?: typeof fetch; probe?: typeof probeGet; githubLogin?: GitHubLogin }
+/** A GitHub App account in its old row shape (sealed credentials as text), or undefined. */
+async function githubApp(store: Store, id: string): Promise<Row | undefined> {
+  return await oldSql(store.pg).get("SELECT * FROM accounts WHERE id=? AND type='github_app'", id) as Row | undefined;
+}
+
 export class Onboarding {
   readonly challenges = new Map<string, { proof: string; until: number }>();
-  constructor(readonly store: Store, readonly options: Options = {}) {
-    store.db.exec(`CREATE TABLE IF NOT EXISTS app_manifest_states(state TEXT PRIMARY KEY,user_id TEXT NOT NULL,account_id TEXT NOT NULL,endpoint_id TEXT NOT NULL,expires_at INTEGER NOT NULL,status TEXT NOT NULL);`);
-    const cols = store.all('PRAGMA table_info(app_manifest_states)').map(col => col.name);
-    if (!cols.includes('scope_owner_id')) store.db.exec('ALTER TABLE app_manifest_states ADD COLUMN scope_owner_id TEXT');
-    if (!cols.includes('mode')) store.db.exec("ALTER TABLE app_manifest_states ADD COLUMN mode TEXT NOT NULL DEFAULT 'onboarding'");
-    if (!cols.includes('return_path')) store.db.exec('ALTER TABLE app_manifest_states ADD COLUMN return_path TEXT');
-  }
-  saved(key: string): any {
-    const value = this.store.get('SELECT value FROM settings WHERE key=?', 'onboarding.' + key)?.value;
-    if (!value) return null;
-    const parsed = JSON.parse(value);
+  constructor(readonly store: Store, readonly options: Options = {}) {}
+  // The wizard's settings are platform settings in PostgreSQL (onboarding.*), read from the in-process snapshot.
+  saved(key: OnboardingKey): any {
+    const parsed = this.store.settings.get(('onboarding.' + key) as PlatformSettingKey) ?? null;
     // Legacy /installations/new addresses are rewritten on read so a stored wizard record keeps working.
-    return key === 'app' && parsed && typeof parsed === 'object' ? withGithubAppInstallUrl(parsed) : parsed;
+    return key === 'app' && parsed && typeof parsed === 'object' ? withGithubAppInstallUrl(parsed as any) : parsed;
   }
-  save(key: string, value: unknown) { this.store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', 'onboarding.' + key, JSON.stringify(value)); }
-  readiness() {
+  async save(key: OnboardingKey, value: unknown): Promise<void> {
+    const name = ('onboarding.' + key) as PlatformSettingKey;
+    // The settings column holds no SQL NULL: a cleared value (the tunnel token) is no row, read back as null.
+    if (value === null || value === undefined) await this.store.settings.remove(name);
+    else await this.store.settings.set(name, value as SettingValue);
+  }
+  async readiness() {
     const app = this.saved('app');
-    const selected = !!app && !!this.store.get("SELECT 1 FROM accounts WHERE id=? AND type='github_app' AND app_id=?", app.account_id, String(app.app_id));
-    // The saved App metadata is historical. Completion depends on the current installation projection and model.
-    const installations = selected ? Number(this.store.get(`SELECT count(*) n FROM github_installations
-      WHERE account_id=? AND app_id=? AND status='active' AND completeness='complete' AND scope_pending=0`, app.account_id, String(app.app_id))!.n) : 0;
+    // The saved App metadata is historical. Completion depends on the current installation projection and model: one read.
+    const [state] = await this.store.pg.sql`SELECT
+        EXISTS(SELECT 1 FROM accounts WHERE id=${app ? String(app.account_id) : null} AND type='github_app' AND app_id=${app ? String(app.app_id) : null}) AS selected,
+        (SELECT count(*) FROM github_installations WHERE account_id=${app ? String(app.account_id) : null} AND app_id=${app ? String(app.app_id) : null}
+          AND status='active' AND completeness='complete' AND NOT scope_pending)::int AS installations,
+        EXISTS(SELECT 1 FROM models WHERE id=${String(this.saved('model') || '')} AND repository_id IS NULL AND api_key IS NOT NULL) AS model`;
+    const selected = !!app && !!state!.selected, installations = selected ? Number(state!.installations) : 0;
     const ready = { public_address: !!this.saved('public')?.origin, app: selected,
       installation: installations > 0 && !this.saved('installation_skipped'), installation_count: installations,
-      model: !!this.store.get('SELECT 1 FROM models WHERE id=? AND repository_id IS NULL AND api_key IS NOT NULL', this.saved('model') || '') };
+      model: !!state!.model };
     return { ...ready, can_complete: ready.public_address && ready.app && ready.installation && ready.model };
   }
   probe(nonce: string): Json {
@@ -85,7 +96,7 @@ export class Onboarding {
       }
     }
     await this.probeOrigin(origin);
-    this.save('public', { origin, checked_at: new Date().toISOString() }); return this.saved('public');
+    await this.save('public', { origin, checked_at: new Date().toISOString() }); return this.saved('public');
   }
   async checkBoardOrigin(origin: string, consoleOrigins: readonly (string | undefined)[] = []) {
     const candidates = [this.saved('public')?.origin, ...consoleOriginCandidates(this.store), ...consoleOrigins];
@@ -95,16 +106,7 @@ export class Onboarding {
       }
     }
     await this.probeOrigin(origin);
-    this.store.run(
-      'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-      'public_board.origin',
-      JSON.stringify({ origin, checked_at: new Date().toISOString() }),
-    );
-    return boardOriginView(this.store);
-  }
-  clearBoardOrigin() {
-    this.store.run("DELETE FROM settings WHERE key='public_board.origin'");
-    return boardOriginView(this.store);
+    return { origin, checked_at: new Date().toISOString() };
   }
   async tunnelStatus(): Promise<Json> {
     const result: Json = { available: !!this.options.tunnelFile, token_configured: !!this.saved('tunnel'), origin: 'http://webhook:8791', state: 'waiting_token', routes: [] };
@@ -121,14 +123,14 @@ export class Onboarding {
   async writeTunnel(value: string | null) {
     if (!this.options.tunnelFile) return fail(503, 'tunnel_service_not_configured');
     const file = this.options.tunnelFile;
-    if (value === null) { await unlink(file).catch(() => {}); this.save('tunnel', null); return; }
+    if (value === null) { await unlink(file).catch(() => {}); await this.save('tunnel', null); return; }
     const tmp = file + '.' + randomId(); await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(tmp, value, { mode: 0o600 }); await rename(tmp, file);
-    this.save('tunnel', this.store.secrets.seal({ value }, 'onboarding:tunnel'));
+    await this.save('tunnel', this.store.secrets.seal({ value }, 'onboarding:tunnel'));
   }
   async installationTarget(target:unknown):Promise<Json>{
     const name=installationAccount(target),app=this.saved('app');
-    const account=app&&this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app'",app.account_id);
+    const account=app&&await githubApp(this.store,String(app.account_id));
     if(!account||!app.slug)return fail(409,'github_app_not_selected');
     const get=async(path:string,token?:string,bucket=anonymousBucket()):Promise<any>=>{
       let response:Response;
@@ -150,7 +152,7 @@ export class Onboarding {
     const organization=targetAccount.type==='Organization';
     const installed=await get((organization?'/orgs/':'/users/')+encodeURIComponent(targetAccount.login)+'/installation',jwt,appBucket(account.id));
     if(installed&&(!Number.isSafeInteger(installed.id)||installed.id<=0||String(installed.account?.id)!==String(targetAccount.id)||String(installed.app_id)!==String(account.app_id)))return fail(502,'installation_target_lookup_failed');
-    const intent = !installed ? new InstallationSetup(this.store).begin(account.id, String(targetAccount.id)) : null;
+    const intent = !installed ? await new InstallationSetup(this.store).begin(account.id, String(targetAccount.id)) : null;
     const installUrl = new URL(installed ? installationSettingsUrl({ html_url: app.settings_url }, targetAccount, installed.id) : accountInstallUrl(app.slug, targetAccount.id));
     if (intent) installUrl.searchParams.set('state', intent.state);
     const origin = githubOrigin(app.settings_url);
@@ -166,7 +168,7 @@ export class Onboarding {
   async refreshApp(accountId: string): Promise<Json> {
     const selected = this.saved('app');
     if (!selected || selected.account_id !== accountId) return fail(409, 'github_app_changed');
-    const account = this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app'", accountId);
+    const account = await githubApp(this.store, accountId);
     if (!account || String(account.app_id) !== String(selected.app_id)) return fail(409, 'github_app_changed');
     let app: any, owner: Json;
     try {
@@ -188,34 +190,42 @@ export class Onboarding {
     const current = this.saved('app');
     if (current?.account_id !== accountId || String(current.app_id) !== String(account.app_id)) return fail(409, 'github_app_changed');
     const value = { ...current, slug: app.slug, ...owner, install_url: githubAppInstallUrl(app.slug) };
-    recordAccountActor(this.store, accountId, `${app.slug}[bot]`);
-    rememberAppSettings(this.store, accountId, app);
-    this.save('app', value);
+    await recordAccountActor(this.store, accountId, `${app.slug}[bot]`);
+    await rememberAppSettings(this.store, accountId, app);
+    await this.save('app', value);
     return value;
   }
   /** consoleOrigin is where the administrator uses the console; it only receives the one-time manifest return. */
   async api(user: Actor, method: string, url: URL, input: Json, consoleOrigin: string, extraConsoleOrigins: readonly (string | undefined)[] = []): Promise<Json | undefined> {
     if (!url.pathname.startsWith('/api/onboarding')) return undefined; superAdmin(user);
     if (method === 'GET' && url.pathname === '/api/onboarding') {
-      const tunnel = await this.tunnelStatus(), readiness = this.readiness();
+      const tunnel = await this.tunnelStatus(), readiness = await this.readiness();
       return { public_address: this.saved('public'), public_board_origin: boardOriginView(this.store), tunnel, app: this.saved('app'), model_id: this.saved('model'), defaults, readiness,
-        installation_skipped: !!this.saved('installation_skipped'), complete: !!this.saved('complete') && readiness.can_complete, github_login: this.options.githubLogin?.view(consoleOrigin) };
+        installation_skipped: !!this.saved('installation_skipped'), complete: !!this.saved('complete') && readiness.can_complete, github_login: await this.options.githubLogin?.view(consoleOrigin) };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/app/refresh') {
       fields(input, ['account_id']); return { app: await this.refreshApp(text(input.account_id)) };
     }
     if (url.pathname === '/api/onboarding/github-login' && method === 'PUT') {
       if (!this.options.githubLogin) return fail(503, 'github_login_configuration_unavailable');
-      return { github_login: this.options.githubLogin.update(user, input, consoleOrigin) };
+      return { github_login: await this.options.githubLogin.update(user, input, consoleOrigin) };
     }
     if(method==='POST'&&url.pathname==='/api/onboarding/installation-target'){fields(input,['target']);return this.installationTarget(input.target);}
     if (method === 'POST' && url.pathname === '/api/onboarding/model') {
-      fields(input, ['model_id']); const model = this.store.get('SELECT id FROM models WHERE id=? AND repository_id IS NULL AND api_key IS NOT NULL', text(input.model_id));
+      fields(input, ['model_id']); const model = (await this.store.pg.sql`SELECT id FROM models WHERE id=${text(input.model_id)} AND repository_id IS NULL AND api_key IS NOT NULL`)[0];
       if (!model) fail(400, 'shared_model_required');
-      this.store.transaction(() => { this.save('model', model!.id); adoptDefaultModel(this.store, model!.id, user.id); }); return { model_id: model!.id };
+      // The setting and the management assistant's adoption of the model commit together, the model held meanwhile: a
+      // deletion that came first leaves none to choose, one that comes later removes the setting (src/app/models.ts).
+      await this.store.pg.transaction(async sql => {
+        const held = await holdModel(sql, String(model!.id));
+        if (!held || held.repository_id !== null || held.api_key === null) return fail(400, 'shared_model_required');
+        await this.save('model', model!.id);
+        await adoptDefaultModel(this.store, String(model!.id), user.id);
+      });
+      return { model_id: model!.id };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/use-app') {
-      fields(input, ['account_id','update_webhook']); const account = this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app'", text(input.account_id));
+      fields(input, ['account_id','update_webhook']); const account = await githubApp(this.store, text(input.account_id));
       if (!account) return fail(404, 'github_app_not_found');
       if (account.scope_owner_id) return fail(409, 'org_scoped_app_not_allowed');
       const secrets = this.store.secrets.open(account!.credentials, 'account:' + account!.id), jwt = appJwt(account!.app_id, String(secrets.private_key || ''));
@@ -225,19 +235,22 @@ export class Onboarding {
         const get = async (path: string) => { const { response: r } = await gateway.request({ apiUrl, method: 'GET', path, token: jwt, bucket, timeoutMs: 30000, fetcher: this.options.fetcher }); if (!r.ok) throw new Error(); return r.json(); };
         app = await get('/app'); installations = await get('/app/installations?per_page=100'); if (!app.slug || !Array.isArray(installations)) throw new Error();
         if(input.update_webhook===true){
-          const address=this.saved('public'),endpoint=this.store.get('SELECT id FROM endpoints WHERE account_id=? ORDER BY rowid LIMIT 1',account!.id);
+          const address=this.saved('public'),endpoint=await firstEndpoint(this.store,String(account!.id));
           if(!address?.origin||!endpoint)fail(409,'public_address_not_verified');
-          webhookUrl=address.origin+`/hooks/github/${account!.id}/${endpoint!.id}`;
+          webhookUrl=address.origin+`/hooks/github/${account!.id}/${endpoint}`;
           const { response: r } = await gateway.request({ apiUrl, method: 'PATCH', path: '/app/hook/config', token: jwt, bucket, body: { url: webhookUrl, content_type: 'json' }, timeoutMs: 30000, fetcher: this.options.fetcher });
           if(!r.ok)throw new Error();const confirmed:any=await get('/app/hook/config');if(confirmed.url!==webhookUrl)throw new Error();
         }
       } catch { return fail(502, 'github_app_check_failed'); }
       const value = { account_id: account!.id, app_id: String(app.id), slug: app.slug, ...this.owner(app), installations: installations.length, ...(webhookUrl?{webhook_url:webhookUrl}:{}), install_url: githubAppInstallUrl(app.slug) };
-      if (typeof app.client_id === 'string') this.store.run('UPDATE accounts SET credentials=? WHERE id=?',
-        this.store.secrets.seal({ ...secrets, oauth_client_id: app.client_id }, 'account:' + account!.id), account!.id);
-      recordAccountActor(this.store, String(account!.id), `${app.slug}[bot]`);
-      rememberAppSettings(this.store, String(account!.id), app);
-      this.save('app', value); this.save('installation_skipped', false); return { app: value };
+      // Merged into the credentials as they are now: the key may have been replaced while GitHub was asked.
+      if (typeof app.client_id === 'string' && !await updateAccount(this.store, String(account!.id), current => ({
+        credentials: this.store.secrets.seal({ ...this.store.secrets.open(current.credentials, 'account:' + account!.id), oauth_client_id: app.client_id }, 'account:' + account!.id) })))
+        return fail(404, 'github_app_not_found');
+      await recordAccountActor(this.store, String(account!.id), `${app.slug}[bot]`);
+      await rememberAppSettings(this.store, String(account!.id), app);
+      await this.store.pg.transaction(async () => { await this.save('app', value); await this.save('installation_skipped', false); });
+      return { app: value };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/address') {
       fields(input, ['origin']); const result = await this.check(publicOrigin(input.origin)); this.store.audit(user.id, 'onboarding.public_address', result.origin); return { public_address: result };
@@ -245,20 +258,25 @@ export class Onboarding {
     if (method === 'POST' && url.pathname === '/api/onboarding/board-origin') {
       fields(input, ['origin']);
       const normalized = publicOrigin(input.origin);
-      const result = await this.checkBoardOrigin(normalized, [
+      const checked = await this.checkBoardOrigin(normalized, [
         this.options.githubLogin?.entry,
         this.options.githubLogin?.savedOrigin,
         ...extraConsoleOrigins,
         consoleOrigin,
       ]);
-      this.store.audit(user.id, 'public_board.origin_updated', normalized);
-      return { public_board_origin: result };
+      await this.store.pg.transaction(async () => {
+        await this.store.settings.set('public_board.origin', checked, user.id);
+        this.store.audit(user.id, 'public_board.origin_updated', normalized);
+      });
+      return { public_board_origin: boardOriginView(this.store) };
     }
     if (method === 'DELETE' && url.pathname === '/api/onboarding/board-origin') {
       fields(input, []);
-      const result = this.clearBoardOrigin();
-      this.store.audit(user.id, 'public_board.origin_cleared', 'public_board.origin');
-      return { public_board_origin: result };
+      await this.store.pg.transaction(async () => {
+        await this.store.settings.remove('public_board.origin');
+        this.store.audit(user.id, 'public_board.origin_cleared', 'public_board.origin');
+      });
+      return { public_board_origin: boardOriginView(this.store) };
     }
     if (method === 'POST' && url.pathname === '/api/onboarding/tunnel') {
       fields(input, ['token', 'revoke']);
@@ -275,10 +293,8 @@ export class Onboarding {
       if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,99}$/.test(org)) fail(400, 'invalid_organization');
       if (!address?.origin) fail(409, 'public_address_not_verified');
       const state = randomId(), account = randomId(), endpoint = randomId();
-      this.store.run(
-        "INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path) VALUES(?,?,?,?,?,'pending',NULL,'onboarding','/#/settings/onboarding/2')",
-        state, user.id, account, endpoint, Date.now() + 15 * 60000,
-      );
+      await this.store.pg.sql`INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path)
+        VALUES(${state},${user.id},${account},${endpoint},${Date.now() + 15 * 60000},'pending',NULL,'onboarding','/#/settings/onboarding/2')`;
       // Everything GitHub keeps in the App lives on the verified entry. redirect_url only returns this browser once, to the
       // console it started from.
       const manifest = { name, url: address.origin, redirect_url: consoleOrigin + registrationPath, setup_url: address.origin + setupPath, public: input.public===true,
@@ -286,12 +302,12 @@ export class Onboarding {
         default_permissions: { ...allPermissions }, default_events: [...allEvents] };
       return { manifest, create_url: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${state}`, expires_in: 900 };
     }
-    if (method === 'POST' && url.pathname === '/api/onboarding/installation') { fields(input, ['skip']); if (typeof input.skip !== 'boolean') fail(400, 'invalid_skip'); this.save('installation_skipped', input.skip); return { skipped: input.skip }; }
+    if (method === 'POST' && url.pathname === '/api/onboarding/installation') { fields(input, ['skip']); if (typeof input.skip !== 'boolean') fail(400, 'invalid_skip'); await this.save('installation_skipped', input.skip); return { skipped: input.skip }; }
     if (method === 'POST' && url.pathname === '/api/onboarding/complete') {
       fields(input, []);
-      const ready = this.readiness();
+      const ready = await this.readiness();
       if (!ready.can_complete) return fail(409, 'onboarding_incomplete');
-      this.save('complete', true); this.store.audit(user.id, 'onboarding.completed', 'system'); return { complete: true };
+      await this.save('complete', true); this.store.audit(user.id, 'onboarding.completed', 'system'); return { complete: true };
     }
     return fail(404, 'not_found');
   }
@@ -300,11 +316,11 @@ export class Onboarding {
    * Defaults to private (`public: false`) and returns to `#/identity/github-apps/<account_id>` after conversion
    * without touching the global `onboarding.app` setting.
    */
-  prepareOrgManifest(user: Actor, input: Json, consoleOrigin: string): Json {
+  async prepareOrgManifest(user: Actor, input: Json, consoleOrigin: string): Promise<Json> {
     fields(input, ['owner_id', 'name', 'public', 'owner_type']);
     const ownerId = text(input.owner_id, 64);
-    requireTrustedOrgAppAccess(this.store, user, ownerId, { requireTrusted: true });
-    if (orgGithubAppCount(this.store, ownerId) >= MAX_ORG_GITHUB_APPS) {
+    await requireTrustedOrgAppAccess(this.store, user, ownerId, { requireTrusted: true });
+    if (await orgGithubAppCount(this.store, ownerId) >= MAX_ORG_GITHUB_APPS) {
       fail(409, 'org_github_app_limit_reached');
     }
     const name = text(input.name, 100);
@@ -314,17 +330,15 @@ export class Onboarding {
     }
     const address = this.saved('public');
     if (!address?.origin) fail(409, 'public_address_not_verified');
-    const ownerLogin = resolveScopeOwnerLogin(this.store, ownerId);
-    const ownerType = (input.owner_type as 'Organization' | 'User' | undefined) ?? resolveScopeOwnerType(this.store, ownerId);
+    const ownerLogin = await resolveScopeOwnerLogin(this.store, ownerId);
+    const ownerType = (input.owner_type as 'Organization' | 'User' | undefined) ?? await resolveScopeOwnerType(this.store, ownerId);
     if (ownerType === 'Organization' && (!ownerLogin || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,99}$/.test(ownerLogin))) {
       fail(400, 'invalid_organization');
     }
     const state = randomId(), account = randomId(), endpoint = randomId();
     const returnPath = `/#/settings/github/org-apps/${encodeURIComponent(account)}?created=1`;
-    this.store.run(
-      "INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path) VALUES(?,?,?,?,?,'pending',?,'org_app',?)",
-      state, user.id, account, endpoint, Date.now() + 15 * 60000, ownerId, returnPath,
-    );
+    await this.store.pg.sql`INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path)
+      VALUES(${state},${user.id},${account},${endpoint},${Date.now() + 15 * 60000},'pending',${ownerId},'org_app',${returnPath})`;
     const manifest = {
       name,
       url: address.origin,
@@ -342,34 +356,25 @@ export class Onboarding {
   }
   async callback(code: string, state: string): Promise<{ redirect: string; account_id: string; scope_owner_id: string | null }> {
     if (!/^[a-f0-9]{48}$/.test(state) || !/^[a-zA-Z0-9_\-]{1,200}$/.test(code)) fail(400, 'invalid_manifest_callback');
-    const pending = this.store.get(
-      "SELECT s.*, u.role AS user_role FROM app_manifest_states s JOIN users u ON u.id=s.user_id WHERE s.state=? AND s.status='pending' AND s.expires_at>? AND u.active=1",
-      state, Date.now(),
-    );
+    const sql = this.store.pg.sql;
+    // One callback claims the state (pending and not expired → exchanging); a second one, or a replay, finds it taken.
+    const [pending] = oldRows(await sql`UPDATE app_manifest_states SET status='exchanging'
+      WHERE state=${state} AND status='pending' AND expires_at>${Date.now()} RETURNING *`);
     if (!pending) return fail(409, 'manifest_state_invalid_or_used');
+    const failed = () => sql`UPDATE app_manifest_states SET status='failed' WHERE state=${state} AND status='exchanging'`;
+    const refuse = async (status: number, code: string): Promise<never> => { await failed(); return fail(status, code); };
+    const owner = this.store.directory.user(String(pending.user_id));
+    if (!owner?.active) return refuse(409, 'manifest_state_invalid_or_used');
     const scopeOwnerId = pending.scope_owner_id ? String(pending.scope_owner_id) : null;
     const isOrgApp = pending.mode === 'org_app' || !!scopeOwnerId;
     if (!isOrgApp) {
-      if (pending.user_role !== 'super_admin') return fail(409, 'manifest_state_invalid_or_used');
+      if (owner.role !== 'super_admin') return refuse(409, 'manifest_state_invalid_or_used');
     } else {
-      if (!scopeOwnerId || !numericId(scopeOwnerId)) {
-        this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state);
-        return fail(409, 'manifest_state_invalid_or_used');
-      }
-      if (!trustedOrganization(this.store, scopeOwnerId)) {
-        this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state);
-        return fail(403, 'organization_not_trusted');
-      }
-      if (!principalHasOrgAdminAuthority(this.store, String(pending.user_id), scopeOwnerId)) {
-        this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state);
-        return fail(403, 'org_github_app_forbidden');
-      }
-      if (orgGithubAppCount(this.store, scopeOwnerId) >= MAX_ORG_GITHUB_APPS) {
-        this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state);
-        return fail(409, 'org_github_app_limit_reached');
-      }
+      if (!scopeOwnerId || !numericId(scopeOwnerId)) return refuse(409, 'manifest_state_invalid_or_used');
+      if (!await trustedOrganization(this.store, scopeOwnerId)) return refuse(403, 'organization_not_trusted');
+      if (!await principalHasOrgAdminAuthority(this.store, String(pending.user_id), scopeOwnerId)) return refuse(403, 'org_github_app_forbidden');
+      if (await orgGithubAppCount(this.store, scopeOwnerId) >= MAX_ORG_GITHUB_APPS) return refuse(409, 'org_github_app_limit_reached');
     }
-    this.store.run("UPDATE app_manifest_states SET status='exchanging' WHERE state=?", state);
     let value: any;
     try {
       // GitHub's manifest-code conversion is deliberately unauthenticated: do not attach a PAT.
@@ -383,55 +388,40 @@ export class Onboarding {
       });
       if (!response.ok) throw new Error(); value = await response.json();
       if (!value.id || !value.slug || !value.webhook_secret || createPrivateKey(value.pem).asymmetricKeyType !== 'rsa') throw new Error();
-    } catch { this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state); return fail(502, 'manifest_conversion_failed'); }
+    } catch { return refuse(502, 'manifest_conversion_failed'); }
     if (isOrgApp) {
       const returnedOwnerId = numericId(value?.owner?.id);
-      if (!returnedOwnerId || returnedOwnerId !== scopeOwnerId) {
-        this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=?", state);
-        return fail(403, 'manifest_owner_mismatch');
-      }
+      if (!returnedOwnerId || returnedOwnerId !== scopeOwnerId) return refuse(403, 'manifest_owner_mismatch');
     }
+    const accountId = String(pending.account_id);
     try {
-      this.store.transaction(() => {
-        if (isOrgApp && scopeOwnerId) {
-          if (!trustedOrganization(this.store, scopeOwnerId)) fail(403, 'organization_not_trusted');
-          if (!principalHasOrgAdminAuthority(this.store, String(pending.user_id), scopeOwnerId)) fail(403, 'org_github_app_forbidden');
-          if (orgGithubAppCount(this.store, scopeOwnerId) >= MAX_ORG_GITHUB_APPS) fail(409, 'org_github_app_limit_reached');
-        }
-        this.store.run(
-          'INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id,created_by) VALUES(?,?,?,?,?,?,?,?)',
-          pending!.account_id,
-          value.name || value.slug,
-          'github_app',
-          String(value.id),
-          this.store.secrets.seal({
-            private_key: value.pem,
-            ...(typeof value.client_id === 'string' && typeof value.client_secret === 'string'
-              ? { oauth_client_id: value.client_id, oauth_client_secret: value.client_secret }
-              : {}),
-          }, 'account:' + pending!.account_id),
-          new Date().toISOString(),
-          isOrgApp ? scopeOwnerId : null,
-          String(pending!.user_id),
-        );
-        this.store.run('INSERT INTO endpoints VALUES(?,?,?)', pending!.endpoint_id, pending!.account_id, this.store.secrets.seal({ value: value.webhook_secret }, 'endpoint:' + pending!.endpoint_id));
-        recordAccountActor(this.store, String(pending!.account_id), `${value.slug}[bot]`);
-        rememberAppSettings(this.store, String(pending!.account_id), value);
-        if (!isOrgApp) {
-          this.save('app', { account_id: pending!.account_id, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
-        }
-        this.store.run("UPDATE app_manifest_states SET status='completed' WHERE state=?", state);
-        this.store.audit(pending!.user_id, isOrgApp ? 'org_github_app.created' : 'onboarding.app_created', pending!.account_id);
+      // The account, its webhook entry, its actor, the wizard's App choice and the completed state commit together: a
+      // failure leaves no account behind. An organization's App is counted against its limit in this transaction.
+      await this.store.pg.transaction(async tx => {
+        await createAccount(this.store, { id: accountId, name: value.name || value.slug, type: 'github_app', app_id: String(value.id), credentials: this.store.secrets.seal({ private_key: value.pem,
+          ...(typeof value.client_id === 'string' && typeof value.client_secret === 'string' ? { oauth_client_id: value.client_id, oauth_client_secret: value.client_secret } : {}) }, 'account:' + accountId),
+          scope_owner_id: isOrgApp ? scopeOwnerId : null, created_by: String(pending.user_id) },
+          [{ id: String(pending.endpoint_id), secret: this.store.secrets.seal({ value: value.webhook_secret }, 'endpoint:' + pending.endpoint_id) }],
+          isOrgApp && scopeOwnerId ? async sql => {
+            if (!await trustedOrganization(this.store, scopeOwnerId)) fail(403, 'organization_not_trusted');
+            if (!await principalHasOrgAdminAuthority(this.store, String(pending.user_id), scopeOwnerId)) fail(403, 'org_github_app_forbidden');
+            if (await scopedAccountCount(sql, scopeOwnerId) >= MAX_ORG_GITHUB_APPS) fail(409, 'org_github_app_limit_reached');
+          } : undefined);
+        await recordAccountActor(this.store, accountId, `${value.slug}[bot]`);
+        await rememberAppSettings(this.store, accountId, value);
+        if (!isOrgApp) await this.save('app', { account_id: accountId, app_id: String(value.id), slug: value.slug, ...this.owner(value), install_url: githubAppInstallUrl(value.slug) });
+        await tx`UPDATE app_manifest_states SET status='completed' WHERE state=${state} AND status='exchanging'`;
+        this.store.audit(String(pending.user_id), isOrgApp ? 'org_github_app.created' : 'onboarding.app_created', accountId);
       });
-    } catch (err) {
-      this.store.run("UPDATE app_manifest_states SET status='failed' WHERE state=? AND status='exchanging'", state);
-      throw err;
+    } catch (error) {
+      await failed();
+      throw error;
     }
     const redirect = typeof pending.return_path === 'string' && pending.return_path.startsWith('/#/')
       ? pending.return_path
       : isOrgApp
-        ? `/#/settings/github/org-apps/${encodeURIComponent(String(pending!.account_id))}?created=1`
+        ? `/#/settings/github/org-apps/${encodeURIComponent(accountId)}?created=1`
         : '/#/settings/onboarding/2';
-    return { redirect, account_id: String(pending!.account_id), scope_owner_id: isOrgApp ? scopeOwnerId : null };
+    return { redirect, account_id: accountId, scope_owner_id: isOrgApp ? scopeOwnerId : null };
   }
 }

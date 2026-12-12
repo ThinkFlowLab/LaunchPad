@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
+import { oldSql } from '../db/old-sql.js';
 import { type Actor, repository, scope } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure, failureCause } from '../agent/failures.js';
 import { currentOperation } from '../agent/workspace.js';
 import { repositoryConcurrency } from '../app/settings.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { liveRoleConfiguration, type RoleConfiguration } from '../roles/definition.js';
 import { attributeCapacityWaitingRole } from '../roles/flow.js';
 import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { deriveIssueRow, loadContextMaps } from './issues.js';
@@ -197,21 +197,21 @@ function formatClockHHMM(ms: number): string {
   return `${hh}:${mm}`;
 }
 
-function classifyWaitReason(
-  store: ReadStore,
+async function classifyWaitReason(
+  store: Store,
   task: Row,
   runningCount: number,
   slots: number,
   nowMs: number,
-  roleConfig: ReturnType<typeof roleConfiguration> | null,
-): { code: string; label: string } {
+  roleConfig: RoleConfiguration | null,
+): Promise<{ code: string; label: string }> {
   const status = String(task.status ?? '');
   const errorCode = String(task.error_code ?? '');
-  const nextRunAt = Number(task.next_run_at ?? 0);
+  const nextRunAt = Date.parse(String(task.next_run_at));
   const futureTime = nextRunAt > nowMs + 10_000 ? formatClockHHMM(nextRunAt) : null;
 
   if (status === 'retry_wait' && errorCode === 'role_capacity') {
-    const waitingRole = roleConfig ? attributeCapacityWaitingRole(store, String(task.id), roleConfig) : null;
+    const waitingRole = roleConfig ? await attributeCapacityWaitingRole(store, String(task.id), roleConfig) : null;
     const roleName = waitingRole ? (roleConfig?.roles.find(r => r.role_id === waitingRole)?.name || waitingRole) : null;
     return {
       code: 'role_capacity',
@@ -280,20 +280,20 @@ function prReviewTier(checks: { total: number; passed: number; failed: number; r
   return { tier: 'ci_passed', rank: 0 };
 }
 
-function loadDecisionTaskEnrichment(store: ReadStore, taskIds: string[]) {
+async function loadDecisionTaskEnrichment(store: Store, taskIds: string[]) {
   const dispositionByTask = new Map<string, any>();
   const acceptanceByTask = new Map<string, any>();
   const boardRefByTask = new Map<string, { object_type: 'issue' | 'pr'; object_number: number }>();
   if (!taskIds.length) return { dispositionByTask, acceptanceByTask, boardRefByTask };
   const marks = taskIds.map(() => '?').join(',');
 
-  if (store.hasTable('task_history')) {
-    const rows = store.all(
+  {
+    const rows = await oldSql(store.pg).all(
       `SELECT task_id, data FROM (
          SELECT task_id, data, row_number() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn
          FROM task_history
          WHERE task_id IN (${marks}) AND type='manager_disposition' AND length(data)<=32768
-       ) WHERE rn=1`,
+       ) ranked WHERE rn=1`,
       ...taskIds,
     );
     for (const row of rows) {
@@ -301,27 +301,27 @@ function loadDecisionTaskEnrichment(store: ReadStore, taskIds: string[]) {
       if (parsed && typeof parsed === 'object') dispositionByTask.set(String(row.task_id), parsed);
     }
   }
-  if (store.hasTable('task_records')) {
-    for (const row of store.all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...taskIds)) {
+  {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, acceptance FROM task_records WHERE task_id IN (${marks}) AND acceptance IS NOT NULL`, ...taskIds)) {
       const parsed = parseJsonSafe(row.acceptance);
       if (parsed && typeof parsed === 'object') acceptanceByTask.set(String(row.task_id), parsed);
     }
   }
-  if (store.hasTable('board_issue_tasks')) {
-    for (const row of store.all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
+  {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_issue_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
       boardRefByTask.set(String(row.task_id), { object_type: 'issue', object_number: Number(row.object_number) });
     }
   }
-  if (store.hasTable('board_pr_tasks')) {
-    for (const row of store.all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
+  {
+    for (const row of await oldSql(store.pg).all(`SELECT task_id, object_number FROM board_pr_tasks WHERE task_id IN (${marks})`, ...taskIds)) {
       boardRefByTask.set(String(row.task_id), { object_type: 'pr', object_number: Number(row.object_number) });
     }
   }
   return { dispositionByTask, acceptanceByTask, boardRefByTask };
 }
 
-function collectDecisionsAndReviews(
-  store: ReadStore,
+async function collectDecisionsAndReviews(
+  store: Store,
   accessSql: string,
   accessArgs: (string | number)[],
   repoId: string | null,
@@ -332,7 +332,7 @@ function collectDecisionsAndReviews(
     objClauses.push('o.repository_id=?');
     objArgs.push(repoId);
   }
-  const openObjects = store.all(
+  const openObjects = await oldSql(store.pg).all(
     `SELECT o.repository_id, o.object_type, o.object_number, o.title, o.github_state, o.draft, o.last_seen, r.full_name
      FROM board_objects o
      JOIN repositories r ON r.id=o.repository_id
@@ -343,8 +343,8 @@ function collectDecisionsAndReviews(
   const issueObjects = openObjects.filter(o => o.object_type === 'issue');
   const prObjects = openObjects.filter(o => o.object_type === 'pr');
 
-  const issueMaps = loadContextMaps(store, issueObjects);
-  const prMaps = loadPrContextMaps(store, prObjects);
+  const issueMaps = await loadContextMaps(store, issueObjects);
+  const prMaps = await loadPrContextMaps(store, prObjects);
 
   // Load needs_help / needs_replan tasks across the same scope via partial open-task index.
   const taskClauses = [
@@ -353,7 +353,7 @@ function collectDecisionsAndReviews(
     `t.status IN ${DECISION_TASK_SQL}`,
   ];
   const taskArgs: (string | number)[] = repoId ? [repoId] : [...accessArgs];
-  const decisionTaskRows = store.all(
+  const decisionTaskRows = await oldSql(store.pg).all(
     `SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.error_code, t.created_at, t.updated_at, r.full_name
      FROM tasks t
      JOIN repositories r ON r.id=t.repository_id
@@ -363,7 +363,7 @@ function collectDecisionsAndReviews(
     ...taskArgs,
   );
   const decisionTaskById = new Map(decisionTaskRows.map(r => [String(r.id), r]));
-  const { dispositionByTask, acceptanceByTask, boardRefByTask } = loadDecisionTaskEnrichment(
+  const { dispositionByTask, acceptanceByTask, boardRefByTask } = await loadDecisionTaskEnrichment(
     store,
     decisionTaskRows.map(r => String(r.id)),
   );
@@ -628,7 +628,7 @@ function collectDecisionsAndReviews(
   // Attach plain-language task origin metadata (#699) to task-backed decisions.
   const decisionOriginTaskIds = [...new Set(decisions.map(d => d.task_id).filter((tid): tid is string => Boolean(tid)))];
   if (decisionOriginTaskIds.length) {
-    const decisionOrigins = taskOriginsForDisplay(store, decisionOriginTaskIds, true);
+    const decisionOrigins = await taskOriginsForDisplay(store, decisionOriginTaskIds, true);
     for (const d of decisions) {
       if (d.task_id) d.origin = decisionOrigins.get(String(d.task_id)) ?? null;
     }
@@ -719,17 +719,17 @@ function collectDecisionsAndReviews(
   return { decisions, botPrReviews, humanPrReviews };
 }
 
-function queryBlockers(
-  store: ReadStore,
+async function queryBlockers(
+  store: Store,
   whereSql: string,
   whereArgs: (string | number)[],
   limit: number,
   offset: number,
 ) {
   const total = Number(
-    store.get(`SELECT count(*) AS n FROM tasks t WHERE ${whereSql} AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${BLOCKER_TASK_SQL}`, ...whereArgs)?.n ?? 0,
+    (await oldSql(store.pg).get(`SELECT count(*) AS n FROM tasks t WHERE ${whereSql} AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${BLOCKER_TASK_SQL}`, ...whereArgs))?.n ?? 0,
   );
-  const rows = store.all(
+  const rows = await oldSql(store.pg).all(
     `SELECT t.id, t.repository_id, t.kind, t.status, t.summary, t.priority, t.object_number, t.error_code, t.created_at, t.updated_at, r.full_name
      FROM tasks t
      JOIN repositories r ON r.id=t.repository_id
@@ -740,7 +740,7 @@ function queryBlockers(
     limit,
     offset,
   );
-  const origins = rows.length ? taskOriginsForDisplay(store, rows.map(r => String(r.id)), true) : new Map();
+  const origins = rows.length ? await taskOriginsForDisplay(store, rows.map(r => String(r.id)), true) : new Map();
   const items = rows.map(row => {
     const repoId = String(row.repository_id);
     const status = String(row.status);
@@ -769,8 +769,8 @@ function queryBlockers(
   return { items, total, has_more: offset + items.length < total };
 }
 
-function buildRecentActivity(
-  store: ReadStore,
+async function buildRecentActivity(
+  store: Store,
   repoId: string,
   fullName: string,
   filter: string,
@@ -779,21 +779,19 @@ function buildRecentActivity(
   nowMs: number,
 ) {
   const cutoffIso = new Date(nowMs - 7 * 86400_000).toISOString();
-  const hasIssueTasks = store.hasTable('board_issue_tasks');
-  const hasPrTasks = store.hasTable('board_pr_tasks');
   const validRepoName = /^[\w.-]+\/[\w.-]+$/.test(fullName);
   const githubUrl = (type: 'issue' | 'pr' | null, num: number | null) => {
     if (!validRepoName || !type || !num) return null;
     return `https://github.com/${fullName}/${type === 'pr' ? 'pull' : 'issues'}/${num}`;
   };
 
-  const completedRows = store.all(
+  const completedRows = await oldSql(store.pg).all(
     `SELECT t.id, t.kind, t.status, t.summary, t.object_number, t.created_at, t.updated_at
-            ${hasIssueTasks ? ', bit.role_kind AS issue_role_kind, bit.conclusion AS issue_conclusion, bit.recommendation AS issue_recommendation, bit.human_action AS issue_human_action, bit.pr_number AS issue_pr_number, bit.pr_url AS issue_pr_url, bit.diff_files_count AS issue_diff_files_count, bit.workflows_touched AS issue_workflows_touched' : ''}
-            ${hasPrTasks ? ', bpt.role_kind AS pr_role_kind, bpt.conclusion AS pr_conclusion, bpt.recommendation AS pr_recommendation, bpt.human_action AS pr_human_action, bpt.diff_files_count AS pr_diff_files_count, bpt.workflows_touched AS pr_workflows_touched, bpt.findings_count AS pr_findings_count, bpt.actionable_findings_count AS pr_actionable_findings_count' : ''}
+            , bit.role_kind AS issue_role_kind, bit.conclusion AS issue_conclusion, bit.recommendation AS issue_recommendation, bit.human_action AS issue_human_action, bit.pr_number AS issue_pr_number, bit.pr_url AS issue_pr_url, bit.diff_files_count AS issue_diff_files_count, bit.workflows_touched AS issue_workflows_touched
+            , bpt.role_kind AS pr_role_kind, bpt.conclusion AS pr_conclusion, bpt.recommendation AS pr_recommendation, bpt.human_action AS pr_human_action, bpt.diff_files_count AS pr_diff_files_count, bpt.workflows_touched AS pr_workflows_touched, bpt.findings_count AS pr_findings_count, bpt.actionable_findings_count AS pr_actionable_findings_count
      FROM tasks t
-     ${hasIssueTasks ? 'LEFT JOIN board_issue_tasks bit ON bit.task_id=t.id' : ''}
-     ${hasPrTasks ? 'LEFT JOIN board_pr_tasks bpt ON bpt.task_id=t.id' : ''}
+     LEFT JOIN board_issue_tasks bit ON bit.task_id=t.id
+     LEFT JOIN board_pr_tasks bpt ON bpt.task_id=t.id
      WHERE t.repository_id=? AND t.status IN ${DONE_TASK_SQL} AND t.updated_at >= ?
      ORDER BY t.updated_at DESC, t.id DESC
      LIMIT 200`,
@@ -902,12 +900,12 @@ function buildRecentActivity(
     });
   }
 
-  if (store.hasTable('dispatch_events')) {
-    const skippedRows = store.all(
+  {
+    const skippedRows = await oldSql(store.pg).all(
       `SELECT id, type, source, object_type, object_number, state, decision, reason, summary, created_at, decided_at
        FROM dispatch_events
        WHERE repository_id=? AND decision='ignore' AND created_at >= ?
-       ORDER BY created_at DESC, rowid DESC
+       ORDER BY created_at DESC, seq DESC
        LIMIT 100`,
       repoId,
       cutoffIso,
@@ -958,8 +956,8 @@ function buildRecentActivity(
   };
 }
 
-function computeRepoStatusData(store: ReadStore, repoId: string) {
-  const statusRows = store.all(
+async function computeRepoStatusData(store: Store, repoId: string) {
+  const statusRows = await oldSql(store.pg).all(
     `SELECT status, count(*) AS n, max(updated_at) AS latest
      FROM tasks
      WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ('running','preparing','implementing','validating','publishing','result_ready','queued','retry_wait','waiting_coordination','waiting_event','waiting_pr_head','failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','needs_help','needs_replan')
@@ -986,24 +984,18 @@ function computeRepoStatusData(store: ReadStore, repoId: string) {
   }
   sigParts.sort();
 
-  const latestDone = store.get(
+  const latestDone = (await oldSql(store.pg).get(
     `SELECT max(updated_at) AS latest FROM tasks WHERE repository_id=? AND status IN ${DONE_TASK_SQL}`,
     repoId,
-  )?.latest ?? '';
-  const latestObj = store.hasTable('board_objects')
-    ? (store.get('SELECT max(last_seen) AS latest FROM board_objects WHERE repository_id=?', repoId)?.latest ?? '')
-    : '';
-  const latestIgnore = store.hasTable('dispatch_events')
-    ? (store.get("SELECT max(created_at) AS latest FROM dispatch_events WHERE repository_id=? AND decision='ignore'", repoId)?.latest ?? '')
-    : '';
-  const latestCheck = store.hasTable('commit_checks')
-    ? (store.get('SELECT max(updated_at) AS latest FROM commit_checks WHERE repository_id=?', repoId)?.latest ?? '')
-    : '';
+  ))?.latest ?? '';
+  const latestObj = ((await oldSql(store.pg).get('SELECT max(last_seen) AS latest FROM board_objects WHERE repository_id=?', repoId))?.latest ?? '');
+  const latestIgnore = ((await oldSql(store.pg).get("SELECT max(created_at) AS latest FROM dispatch_events WHERE repository_id=? AND decision='ignore'", repoId))?.latest ?? '');
+  const latestCheck = ((await oldSql(store.pg).get('SELECT max(updated_at) AS latest FROM commit_checks WHERE repository_id=?', repoId))?.latest ?? '');
   const runningIds = running > 0
-    ? store.all(`SELECT id FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL} ORDER BY id ASC LIMIT 50`, repoId).map(r => String(r.id))
+    ? (await oldSql(store.pg).all(`SELECT id FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL} ORDER BY id ASC LIMIT 50`, repoId)).map(r => String(r.id))
     : [];
-  const slots = repositoryConcurrency(store, repoId);
-  const deliveryGuardrails = getRepositoryDeliveryGuardrails(store, repoId);
+  const slots = await repositoryConcurrency(store, repoId);
+  const deliveryGuardrails = await getRepositoryDeliveryGuardrails(store, repoId);
   const guardSig = `dg:${deliveryGuardrails.main_ci.status}:${deliveryGuardrails.main_ci.breached ? 1 : 0}:${deliveryGuardrails.main_ci.broken_since ?? ''}:${deliveryGuardrails.high_risk_stale.count}:${deliveryGuardrails.open_conflicts.conflicted_count}/${deliveryGuardrails.open_conflicts.open_non_draft_count}`;
 
   return {
@@ -1050,18 +1042,18 @@ export interface GlobalWorkbenchQuery {
   writableRepoIds: string[] | null; // null => super_admin (all writable)
 }
 
-/** Pure read-only SQLite execution for `GET /api/repositories/:id/workbench`. */
-export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery): Json {
-  return store.readTransaction(() => {
-    const repo = store.get('SELECT r.id, r.full_name, coalesce(p.enabled, 1) AS enabled FROM repositories r LEFT JOIN policies p ON p.repository_id=r.id WHERE r.id=?', input.repoId);
+/** A read-only PostgreSQL snapshot for `GET /api/repositories/:id/workbench`. */
+export async function queryRepoWorkbench(store: Store, input: RepoWorkbenchQuery): Promise<Json> {
+  return store.pg.transaction(async () => {
+    const repo = (await oldSql(store.pg).get('SELECT r.id, r.full_name, coalesce(p.enabled, 1) AS enabled FROM repositories r LEFT JOIN policies p ON p.repository_id=r.id WHERE r.id=?', input.repoId));
     if (!repo) return fail(404, 'repository_not_found');
     const fullName = String(repo.full_name || '');
     const validRepoName = /^[\w.-]+\/[\w.-]+$/.test(fullName);
-    const roleConfig = roleConfiguration(store, input.repoId);
+    const roleConfig = await liveRoleConfiguration(store, input.repoId);
     const roleDefs = new Map(roleConfig.roles.map(r => [r.role_id, r]));
-    const slots = repositoryConcurrency(store, input.repoId);
+    const slots = await repositoryConcurrency(store, input.repoId);
 
-    const { decisions, botPrReviews, humanPrReviews } = collectDecisionsAndReviews(
+    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
       store,
       'o.repository_id=?',
       [input.repoId],
@@ -1069,7 +1061,7 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
     );
 
     // Running tasks (index-backed via partial board_tasks_open_repo_status)
-    const runningRows = store.all(
+    const runningRows = await oldSql(store.pg).all(
       `SELECT id, repository_id, kind, status, phase, summary, priority, object_number, error_code, created_at, updated_at
        FROM tasks
        WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL}
@@ -1082,10 +1074,10 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
     const modelTurnsByTask = new Map<string, number>();
     if (runningIds.length) {
       const marks = runningIds.map(() => '?').join(',');
-      if (store.hasTable('task_runs')) {
-        for (const r of store.all(
+      {
+        for (const r of await oldSql(store.pg).all(
           `SELECT id, task_id, role, harness, status, started_at, ended_at
-           FROM task_runs WHERE task_id IN (${marks}) AND role IS NOT NULL ORDER BY rowid ASC`,
+           FROM task_runs WHERE task_id IN (${marks}) AND role IS NOT NULL ORDER BY seq ASC`,
           ...runningIds,
         )) {
           const list = runsByTask.get(String(r.task_id)) ?? [];
@@ -1093,8 +1085,8 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
           runsByTask.set(String(r.task_id), list);
         }
       }
-      if (store.hasTable('model_requests')) {
-        for (const r of store.all(
+      {
+        for (const r of await oldSql(store.pg).all(
           `SELECT task_id, count(*) AS turns FROM model_requests WHERE task_id IN (${marks}) GROUP BY task_id`,
           ...runningIds,
         )) {
@@ -1140,9 +1132,9 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
 
     // Queued & waiting tasks
     const queuedTotal = Number(
-      store.get(`SELECT count(*) AS n FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}`, input.repoId)?.n ?? 0,
+      (await oldSql(store.pg).get(`SELECT count(*) AS n FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}`, input.repoId))?.n ?? 0,
     );
-    const queuedRows = store.all(
+    const queuedRows = await oldSql(store.pg).all(
       `SELECT id, kind, status, phase, summary, priority, queue_seq, object_number, error_code, rate_limit_bucket, next_run_at, created_at, updated_at
        FROM tasks
        WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${QUEUED_WAITING_SQL}
@@ -1150,8 +1142,8 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
        LIMIT 30`,
       input.repoId,
     );
-    const queued = queuedRows.map((t, index) => {
-      const wait = classifyWaitReason(store, t, running.length, slots, input.nowMs, roleConfig);
+    const queued = await Promise.all(queuedRows.map(async (t, index) => {
+      const wait = await classifyWaitReason(store, t, running.length, slots, input.nowMs, roleConfig);
       const objNum = t.object_number ? Number(t.object_number) : null;
       const isPr = String(t.kind).endsWith('.pr');
       return {
@@ -1167,9 +1159,9 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
         wait_reason: wait.label,
         queued_at: String(t.created_at),
       };
-    });
+    }));
 
-    const recentActivity = buildRecentActivity(
+    const recentActivity = await buildRecentActivity(
       store,
       input.repoId,
       fullName,
@@ -1179,8 +1171,8 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
       input.nowMs,
     );
 
-    const blockersData = queryBlockers(store, 't.repository_id=?', [input.repoId], 50, 0);
-    const statusData = computeRepoStatusData(store, input.repoId);
+    const blockersData = await queryBlockers(store, 't.repository_id=?', [input.repoId], 50, 0);
+    const statusData = await computeRepoStatusData(store, input.repoId);
 
     return {
       repository: {
@@ -1214,15 +1206,15 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
       blockers_total: blockersData.total,
       delivery_guardrails: statusData.delivery_guardrails,
     };
-  });
+  }, { isolation: 'repeatable read', readOnly: true });
 }
 
-/** Pure read-only SQLite execution for `GET /api/repositories/:id/workbench/status`. */
-export function queryRepoWorkbenchStatus(store: ReadStore, input: RepoWorkbenchStatusQuery): Json {
-  return store.readTransaction(() => {
-    const exists = store.get('SELECT 1 FROM repositories WHERE id=?', input.repoId);
+/** A read-only PostgreSQL snapshot for `GET /api/repositories/:id/workbench/status`. */
+export async function queryRepoWorkbenchStatus(store: Store, input: RepoWorkbenchStatusQuery): Promise<Json> {
+  return store.pg.transaction(async () => {
+    const exists = (await oldSql(store.pg).get('SELECT 1 FROM repositories WHERE id=?', input.repoId));
     if (!exists) return fail(404, 'repository_not_found');
-    const data = computeRepoStatusData(store, input.repoId);
+    const data = await computeRepoStatusData(store, input.repoId);
     return {
       repository_id: input.repoId,
       running: data.running,
@@ -1234,14 +1226,14 @@ export function queryRepoWorkbenchStatus(store: ReadStore, input: RepoWorkbenchS
       sig_parts: data.sig_parts,
       sampled_at: new Date().toISOString(),
     };
-  });
+  }, { isolation: 'repeatable read', readOnly: true });
 }
 
-/** Pure read-only SQLite execution for global `GET /api/workbench`. */
-export function queryGlobalWorkbench(store: ReadStore, input: GlobalWorkbenchQuery): Json {
-  return store.readTransaction(() => {
+/** A read-only PostgreSQL snapshot for global `GET /api/workbench`. */
+export async function queryGlobalWorkbench(store: Store, input: GlobalWorkbenchQuery): Promise<Json> {
+  return store.pg.transaction(async () => {
     const writableSet = input.writableRepoIds ? new Set(input.writableRepoIds) : null;
-    const { decisions, botPrReviews, humanPrReviews } = collectDecisionsAndReviews(
+    const { decisions, botPrReviews, humanPrReviews } = await collectDecisionsAndReviews(
       store,
       input.accessSql,
       input.accessArgs,
@@ -1257,7 +1249,7 @@ export function queryGlobalWorkbench(store: ReadStore, input: GlobalWorkbenchQue
       ? 't.repository_id=?'
       : input.accessSql.replace(/\bo\.repository_id\b/g, 't.repository_id');
     const blockerArgs = input.repoId ? [input.repoId] : [...input.accessArgs];
-    const blockersData = queryBlockers(store, blockerWhere, blockerArgs, input.limit, input.offset);
+    const blockersData = await queryBlockers(store, blockerWhere, blockerArgs, input.limit, input.offset);
 
     // Aggregate per-repository counts for the project filter bar on global #/inbox.
     const repoMap = new Map<string, { id: string; full_name: string; decisions: number; human_reviews: number; blockers: number; total: number }>();
@@ -1279,12 +1271,12 @@ export function queryGlobalWorkbench(store: ReadStore, input: GlobalWorkbenchQue
       r.human_reviews++;
       r.total++;
     }
-    const blockerCountsByRepo = store.all(
+    const blockerCountsByRepo = await oldSql(store.pg).all(
       `SELECT t.repository_id, r.full_name, count(*) AS n
        FROM tasks t
        JOIN repositories r ON r.id=t.repository_id
        WHERE ${blockerWhere} AND t.${NON_TERMINAL_PREDICATE} AND t.status IN ${BLOCKER_TASK_SQL}
-       GROUP BY t.repository_id`,
+       GROUP BY t.repository_id, r.full_name`,
       ...blockerArgs,
     );
     for (const row of blockerCountsByRepo) {
@@ -1294,8 +1286,8 @@ export function queryGlobalWorkbench(store: ReadStore, input: GlobalWorkbenchQue
       r.total += n;
     }
 
-    const startRequests = input.includeStartRequests && !input.repoId && store.hasTable('onboarding_requests')
-      ? Number(store.get("SELECT count(*) AS n FROM onboarding_requests WHERE state='pending'")?.n ?? 0)
+    const startRequests = input.includeStartRequests && !input.repoId
+      ? Number((await oldSql(store.pg).get("SELECT count(*) AS n FROM onboarding_requests WHERE state='pending'"))?.n ?? 0)
       : 0;
 
     const repositories = [...repoMap.values()].sort((a, b) => b.total - a.total || a.full_name.localeCompare(b.full_name));
@@ -1318,7 +1310,7 @@ export function queryGlobalWorkbench(store: ReadStore, input: GlobalWorkbenchQue
       offset: input.offset,
       sampled_at: new Date().toISOString(),
     };
-  });
+  }, { isolation: 'repeatable read', readOnly: true });
 }
 
 function finalizeRepoWorkbench(raw: any): Json {
@@ -1381,9 +1373,7 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
     const repoId = statusMatch[1]!;
     repository(store, user, repoId);
     const input: RepoWorkbenchStatusQuery = { repoId };
-    const raw = store.canUseReadPool()
-      ? await store.readPool!.run('board.workbench.status', input, { priority: 'interactive' })
-      : queryRepoWorkbenchStatus(store, input);
+    const raw = await queryRepoWorkbenchStatus(store, input);
     return finalizeRepoStatus(raw);
   }
 
@@ -1406,9 +1396,7 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       activityOffset,
       nowMs: Date.now(),
     };
-    const raw = store.canUseReadPool()
-      ? await store.readPool!.run('board.workbench.repo', input, { priority: 'interactive' })
-      : queryRepoWorkbench(store, input);
+    const raw = await queryRepoWorkbench(store, input);
     return finalizeRepoWorkbench(raw);
   }
 
@@ -1436,9 +1424,7 @@ export async function workbenchApi(store: Store, user: Actor, method: string, ur
       includeStartRequests: user.role === 'super_admin' && !user.context?.tenant_id,
       writableRepoIds,
     };
-    return store.canUseReadPool()
-      ? store.readPool!.run('board.workbench.global', input, { priority: 'interactive' })
-      : queryGlobalWorkbench(store, input);
+    return await queryGlobalWorkbench(store, input);
   }
 
   return undefined;

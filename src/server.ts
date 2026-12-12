@@ -1,4 +1,5 @@
 import { sshTargetsApi } from './projects/ssh-targets.js';
+import { onboardingObject } from './onboarding/settings.js';
 import { projectSecretsApi } from './projects/secrets.js';
 import { secretAccess } from './projects/secret-access.js';
 import { RelayBinariesService, resolveRelayBinariesDir } from './projects/relay-binaries.js';
@@ -9,7 +10,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { consoleAssets } from './console/assets.js';
 import { readStaticAsset } from './console/modules.js';
 import { type Store } from './storage/database.js';
-import { actor, publicActor, session, sessionToken, superAdmin } from './app/auth.js';
+import { actor, publicActor, sessionToken, superAdmin } from './app/auth.js';
+import { createSession, createUser, endSessions, usersChanged } from './identity/users.js';
 import { sendBrowserEvidence } from './browser/evidence.js';
 import { management } from './app/management.js';
 import { accountSwitchApi } from './app/account-switch.js';
@@ -43,7 +45,6 @@ import { AgentToolManager, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tool
 import { activeCliVersions } from './roles/role-run.js';
 import { StorageReport } from './app/storage.js';
 import { serviceRolesApi } from './service-roles/api.js';
-import { migrateServiceRoleMemory } from './service-roles/memory-migration.js';
 import { trustedOrganizationsApi } from './app/trusted-organizations.js';
 import { ProjectRemoval } from './projects/removal.js';
 import { DEFAULT_PROJECT_TOOLS_ROOT, ProjectToolsService } from './projects/tools.js';
@@ -92,9 +93,9 @@ import { MemoryConsolidationApi } from './memory/consolidation-api.js';
 import { feedbackApi } from './feedback/api.js';
 import { evalApi } from './eval/api.js';
 import { skillLibraryApi } from './roles/skill-library-api.js';
-import { skillCandidatesApi } from './roles/skill-candidates.js';
 import { skillCandidateEvalsApi } from './roles/skill-candidate-evals.js';
 import { skillPromotionApi } from './roles/skill-promotion.js';
+import { skillCandidatesApi } from './roles/skill-candidates.js';
 import { createDefaultSyncRuntime, syncTokensApi, type CreateDefaultSyncRuntimeOptions, type SyncRuntime } from './sync/index.js';
 import { clusterApi, ClusterManager } from './cluster/index.js';
 import { defaultWaitMs, readPauseStatus, safeShutdown } from './maintenance/safe-shutdown.js';
@@ -164,7 +165,7 @@ async function notesReport(store: Store, options: Options): Promise<ReclaimRepor
   // One instance per process: a reclaimer created per readiness call would report retrying/abandoned as zero forever.
   const reclaimer = options.notesReclaimer ?? (options.projects ? new NotesReclaimer(store, options.projects) : null);
   if (reclaimer) return await reclaimer.report(threshold, maxAgeMs, warnAgeMs);
-  const intents = notesOrphanIntents(store), ages = intents.map(intent => Date.parse(intent.first_failed_at)).filter(Number.isFinite);
+  const intents = await notesOrphanIntents(store), ages = intents.map(intent => Date.parse(intent.first_failed_at)).filter(Number.isFinite);
   const oldest = ages.length ? Math.max(0, Math.round((Date.now() - Math.min(...ages)) / 1000)) : null;
   return { orphans: intents.length, threshold, oldest_seconds: oldest, max_age_seconds: Math.round(maxAgeMs / 1000), warn_age_seconds: Math.round(warnAgeMs / 1000),
     retrying: 0, abandoned: 0, trajectory_orphans: orphanTrajectoryDirectories(store).length,
@@ -195,7 +196,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     verifyInstallation: (session, installation) => githubLogin.identity?.verifyInstallation(session, installation) || Promise.resolve(null),
   });
   const rules = options.engine?.rules || new RuleService(store, options.projects?.manager);
-  const taskCommands = new TaskCommands(store,{active:id=>!!options.engine?.active.has(id),tick:()=>{ if(options.engine)queueMicrotask(()=>options.engine!.tick()); }});
+  const taskCommands = new TaskCommands(store,{active:id=>!!options.engine?.active.has(id),tick:()=>options.engine?.tick()});
   const sharedManagement = new ManagementService(store,rules,taskCommands,options.projects?.manager??options.engine?.manager,options.githubUrl);
   const assistants = new AssistantComputerService(store, options.projects?.manager ?? options.engine?.manager, options.assistantHomes);
   const toolsManager = options.projects?.manager ?? options.engine?.manager;
@@ -258,9 +259,6 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   options.onChannels?.(channels);
   const schedules = new ScheduleService(store, sharedManagement, channels, options.schedules?.clock);
   registerScheduledChecks(schedules);
-  // Daily report plans move to their chats' timers once (#1027); the report stays readable per project.
-  for (const row of migrateDailyReports(schedules)) console.log(`[schedules] daily report plan ${row.schedule_id} (project ${row.project_id}): ${row.outcome}`
-    + (row.channel_schedule_id ? ` to ${row.chat_type} timer ${row.channel_schedule_id}` : '') + (row.reason ? ` (${row.reason})` : ''));
   const scheduler = new Scheduler(schedules); options.onSchedules?.(scheduler);
   const consolidation = new MemoryConsolidationService({
     store,
@@ -277,12 +275,12 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   });
   const consolidationApi = new MemoryConsolidationApi(store, consolidation, sharedManagement, channels, assistants);
   const prevOnDisabled = channels.serviceBindings.onDisabled;
-  channels.serviceBindings.onDisabled = chatId => { prevOnDisabled?.(chatId); consolidation.stopScope('group_assistant', chatId); };
+  channels.serviceBindings.onDisabled = chatId => { prevOnDisabled?.(chatId); void consolidation.stopScope('group_assistant', chatId).catch(error => console.error('[memory-consolidation] stopping a disabled group failed:', error)); };
   options.onConsolidation?.(consolidation);
   const webhooks = new WebhookProcessor(store, { githubUrl: options.githubUrl, engine: options.engine, actionsScheduleGuard: options.actionsScheduleGuard, ...options.webhooks });
   options.onWebhooks?.(webhooks);
   const removal = new ProjectRemoval(store, options.installations, options.projects, options.engine, 120_000, projectTools, consolidation, webhooks, options.boards);
-  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, undefined, options.stalls);
+  const storage = options.storage ?? new StorageReport(store, options.projects?.manager, {}, undefined, undefined, options.stalls);
   const releases = options.releases || new ReleaseService(store, options.githubUrl);
   const loginAttempts = new Map<string, { n: number; until: number }>();
   const requestOrigin = (req: IncomingMessage) => `${options.secureCookies ? 'https' : 'http'}://${req.headers.host}`;
@@ -315,7 +313,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
   const cookie = (req: IncomingMessage, token: string, age = 43200) => `bot_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${secureCookie(req) ? '; Secure' : ''}`;
   const browserCookie = (req: IncomingMessage, token: string) => `bot_oauth=${token}; HttpOnly; SameSite=Lax; Path=/auth/github; Max-Age=600${secureCookie(req) ? '; Secure' : ''}`;
   const browserToken = (req: IncomingMessage) => req.headers.cookie?.split(';').map(c => c.trim()).find(c => c.startsWith('bot_oauth='))?.slice(10) || '';
-  const initialized = () => !!store.get("SELECT 1 FROM settings WHERE key='initialized'");
+  // Setup creates the first super administrator, the last one can be neither demoted nor deleted, and GitHub sign-in
+  // (which creates project administrators) only starts once set up: a super administrator exists exactly when set up.
+  const initialized = () => store.directory.users().some(u => u.role === 'super_admin');
   // Errors contain stable codes only: never echo a request, credential, SQL statement or stack.
   const wrap = (fn: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => async (req: IncomingMessage, res: ServerResponse) => {
     const done = options.stalls?.request(req.method || 'GET', req.url?.includes('/pr-media') ? '/pr-media' : req.url);
@@ -357,7 +357,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }
       return fail(404, 'not_found');
     }
-    if (invokesHostedMedia(req.url || '')) return serveHostedMedia(store, req, res);
+    if (invokesHostedMedia(req.url || '')) return await serveHostedMedia(store, req, res);
     if (method === 'GET' && path === '/.well-known/bot-webhook-probe') { respond(res, 200, onboarding.probe(url.searchParams.get('nonce') || '')); return; }
     if (/^\/(dashboard|boards)(\/|$)/.test(path)) {
       if (boardOrigin && ['GET', 'HEAD'].includes(method)) {
@@ -367,18 +367,18 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       }
       return fail(404, 'not_found');
     }
-    if (req.method === 'GET' && path === '/healthz') { store.get('SELECT 1'); respond(res, 200, { ok: true }); return; }
+    if (req.method === 'GET' && path === '/healthz') { if (store.isClosed) fail(503, 'closed'); respond(res, 200, { ok: true }); return; }
     // Readiness carries the data condition liveness must not (#771): a deletion answers 200 once its rows commit and
     // reclaims the notes volume afterwards (#758), so a volume left behind is a promise to watch, not to restart for.
     if (req.method === 'GET' && path === '/readyz') {
-      store.get('SELECT 1');
+      await store.pg.sql`SELECT 1`;
       const report = await notesReport(store, options);
       respond(res, report.over_threshold || report.over_age ? 503 : 200, { ok: !report.over_threshold && !report.over_age, notes_volumes: report }); return;
     }
     const feishu = /^\/hooks\/feishu\/([a-f0-9]{48})$/.exec(path);
     if (req.method === 'POST' && feishu) {
       const raw = await body(req, 2 * 1024 * 1024); if (!raw.complete) fail(413, 'payload_too_large');
-      respond(res, 200, channels.receiveHTTP(feishu[1]!, req.headers, raw.bytes)); return;
+      respond(res, 200, await channels.receiveHTTP(feishu[1]!, req.headers, raw.bytes)); return;
     }
     if(req.method==='GET'&&path==='/external/events'){
       if(url.search)fail(400,'unexpected_query');
@@ -415,7 +415,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
             () => { if (refs.length) githubLogin.identity?.scheduleMemberSync(refs); },
           );
         } else {
-          if (result.sync) githubLogin.identity?.reconcileAllGrants();
+          if (result.sync) await githubLogin.identity?.reconcileAllGrants();
           if (refs.length) githubLogin.identity?.scheduleMemberSync(refs);
         }
       }
@@ -425,7 +425,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (method === 'GET' && path === '/api/auth/github/status') { respond(res, 200, { enabled: !!githubIdentity }); return; }
     if (method === 'GET' && path === '/auth/channels/start') {
       const challenge = text(url.searchParams.get('challenge'));
-      channels.bindings.request(challenge);
+      await channels.bindings.request(challenge);
       res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('Cache-Control', 'no-store');
       res.writeHead(303, { Location: '/#/identity/feishu?challenge=' + encodeURIComponent(challenge) }); res.end(); return;
     }
@@ -433,9 +433,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       if (!initialized()) return fail(409, 'local_recovery_setup_required');
       if (!githubIdentity) return fail(503, 'github_login_not_configured');
       const channelChallenge = url.searchParams.get('channel_challenge');
-      if (channelChallenge !== null) channels.bindings.request(text(channelChallenge));
-      const browser = randomId(), result = githubIdentity.begin(browser, 'login');
-      if (channelChallenge !== null) channels.bindings.associateOAuth(channelChallenge, new URL(result.url).searchParams.get('state')!);
+      if (channelChallenge !== null) await channels.bindings.request(text(channelChallenge));
+      const browser = randomId(), result = await githubIdentity.begin(browser, 'login');
+      if (channelChallenge !== null) await channels.bindings.associateOAuth(channelChallenge, new URL(result.url).searchParams.get('state')!);
       res.setHeader('Set-Cookie', browserCookie(req, browser)); res.writeHead(303, { Location: result.url }); res.end(); return;
     }
     if (method === 'GET' && path === '/auth/github/callback') {
@@ -443,12 +443,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       res.setHeader('Referrer-Policy', 'no-referrer');
       try {
         const result = await githubIdentity.callback(browserToken(req), url.searchParams.get('state') || '', url.searchParams.get('code') || '', sessionToken(req));
-        const credentials = store.transaction(() => {
-          if (githubLogin.identity !== githubIdentity) return fail(409, 'github_login_configuration_changed');
-          return session(store, result.principal_id, result.identity_id);
-        });
+        if (githubLogin.identity !== githubIdentity) return fail(409, 'github_login_configuration_changed');
+        const credentials = await createSession(store, result.principal_id, result.identity_id);
         const channelBinding = await channels.bindings.githubAuthenticated(url.searchParams.get('state') || '', credentials.token);
-        if (result.setup_state) installationSetup.bindIdentity(result.setup_state, githubIdentity.sessionReference(credentials.token));
+        if (result.setup_state) await installationSetup.bindIdentity(result.setup_state, githubIdentity.sessionReference(credentials.token));
         res.setHeader('Set-Cookie', [cookie(req, credentials.token), browserCookie(req, '')]); res.writeHead(303, { Location: channelBinding ? '/?github_auth=1#/identity/feishu' : '/?github_auth=1#/identity' }); res.end();
       } catch (error) {
         const code = error instanceof HttpError ? error.code : 'github_oauth_unavailable';
@@ -510,7 +508,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       uploadGuard();
       req.setTimeout(0);
       res.setTimeout(0);
-      const uploaded = await store.withAuthorizationGuard(uploadGuard, () => projectTools.handleUpload(uploadActor, uploadRepoId, url, req));
+      const uploaded = await store.withAuthorizationGuard(uploadGuard, () => projectTools.handleUpload(uploadActor, uploadRepoId, url, req), uploadContext.principal_id);
       void options.projects?.reconcile().catch(() => {});
       respond(res, 201, uploaded);
       return;
@@ -538,14 +536,15 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/setup' && method === 'POST') {
       fields(input, ['username', 'password']);
       const username = text(input.username, 100), encoded = await hashPassword(password(input.password)), id = randomId();
-      const credentials = store.transaction(() => {
-        // Recheck after the asynchronous hash, under SQLite's write lock.
-        if (initialized() || store.get("SELECT 1 FROM users WHERE role='super_admin'")) fail(409, 'already_initialized');
-        store.run("INSERT INTO users(id,username,password_hash,role) VALUES(?,?,?,'super_admin')", id, username, encoded);
-        store.run("INSERT INTO settings VALUES('initialized','1')");
-        store.audit(id, 'system.initialized', id);
-        return session(store, id);
+      await store.pg.transaction(async sql => {
+        // Recheck after the asynchronous hash; the table lock orders two setups racing for the first account.
+        await sql`LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE`;
+        if ((await sql`SELECT 1 FROM users WHERE role = 'super_admin' LIMIT 1`).length) fail(409, 'already_initialized');
+        await createUser(sql, { id, username, passwordHash: encoded, role: 'super_admin' });
+        await usersChanged(store);
       });
+      store.audit(id, 'system.initialized', id);
+      const credentials = await createSession(store, id);
       res.setHeader('Set-Cookie', cookie(req, credentials.token)); respond(res, 201, { ok: true, csrf_token: credentials.csrf }); return;
     }
     if (path === '/api/auth/login' && method === 'POST') {
@@ -558,28 +557,29 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       const attempt = loginAttempts.get(key) || { n: 0, until: now + 15 * 60_000 };
       if (attempt.n >= 20 || loginAttempts.size > 10000) fail(429, 'login_rate_limited');
       attempt.n++; loginAttempts.set(key, attempt);
-      const row = store.get('SELECT * FROM users WHERE username=? AND active=1', username);
+      // Usernames are unique in any letter case, so the sign-in matches them that way too.
+      const [row] = await store.pg.sql<{ id: string; password_hash: string }[]>`SELECT id, password_hash FROM users WHERE lower(username) = lower(${username}) AND active`;
       const valid = row ? await verifyPassword(value, row.password_hash) : (await hashPassword(value), false);
       if (!valid) fail(401, 'invalid_login');
       // A concurrent administrator may have disabled this user during hashing.
-      if (!store.get('SELECT id FROM users WHERE id=? AND active=1', row!.id)) fail(401, 'invalid_login');
-      const credentials = store.transaction(() => session(store, row!.id)); loginAttempts.delete(key);
+      if (!(await store.pg.sql`SELECT 1 FROM users WHERE id = ${row!.id} AND active`).length) fail(401, 'invalid_login');
+      const credentials = await createSession(store, row!.id); loginAttempts.delete(key);
       // A local account bound to GitHub reads valid cached derived grants directly (#1158); only a cold cache or a
       // pending proof triggers a non-blocking background check.
       if (githubIdentity) {
-        if (githubIdentity.lapsed(row!.id)) void Promise.resolve().then(() => githubIdentity.renewIfLapsed(row!.id)).catch(() => {});
-        else githubIdentity.syncPrincipalFromCache(row!.id);
+        if (await githubIdentity.lapsed(row!.id)) void Promise.resolve().then(() => githubIdentity.renewIfLapsed(row!.id)).catch(() => {});
+        else await githubIdentity.syncPrincipalFromCache(row!.id);
       }
       res.setHeader('Set-Cookie', cookie(req, credentials.token)); respond(res, 200, { ok: true, csrf_token: credentials.csrf }); return;
     }
     if (!user) return fail(401, 'login_required');
-    if (method === 'GET' && sendBrowserEvidence(store, user, url, req, res)) return;
+    if (method === 'GET' && await sendBrowserEvidence(store, user, url, req, res)) return;
     // github_verification: the progress of a GitHub permission check running for this account (at sign-in, say), else null.
     if (path === '/api/auth/me' && method === 'GET') {
       respond(res, 200, {
         ...publicActor(user),
-        can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
-        can_manage_feishu_apps: user.context ? applicationConsole(store, user.context) : false,
+        can_manage_org_github_apps: await canManageAnyOrgGithubApp(store, user),
+        can_manage_feishu_apps: user.context ? await applicationConsole(store, user.context) : false,
         // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
         // exists, so every other session's identity payload stays byte-identical with the flag off.
         ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store), eval_skill_promotion: evalSkillPromotionEnabled(store) } : {}),
@@ -590,24 +590,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/identity/github/bind' && method === 'POST') {
       fields(input, ['setup_state']);
       if (!githubIdentity) return fail(503, 'github_login_not_configured');
-      const browser = randomId(), result = githubIdentity.begin(browser, 'bind', sessionToken(req), input.setup_state === undefined ? null : text(input.setup_state));
+      const browser = randomId(), result = await githubIdentity.begin(browser, 'bind', sessionToken(req), input.setup_state === undefined ? null : text(input.setup_state));
       res.setHeader('Set-Cookie', [cookie(req, sessionToken(req)), browserCookie(req, browser)]); respond(res, 201, result); return;
     }
     if (path === '/api/identity/github/install' && method === 'POST') {
       fields(input, []);
       if (!githubIdentity) return fail(503, 'github_login_not_configured');
       const installUrl = githubAppInstallUrl(store);
-      const raw = store.get('SELECT value FROM settings WHERE key=?', 'onboarding.app')?.value;
+      const saved = onboardingObject(store, 'app');
       let accountId: string | undefined;
-      if (typeof raw === 'string' && raw) {
-        try {
-          const saved = JSON.parse(raw) as { account_id?: unknown };
-          if (typeof saved.account_id === 'string' && saved.account_id) accountId = saved.account_id;
-        } catch { /* malformed onboarding state is treated as unconfigured */ }
+      {
+        if (typeof saved?.account_id === 'string' && saved.account_id) accountId = saved.account_id;
       }
       if (!installUrl || !accountId) return fail(409, 'github_app_not_configured');
-      const intent = installationSetup.begin(accountId);
-      installationSetup.bindIdentity(intent.state, githubIdentity.sessionReference(sessionToken(req)));
+      const intent = await installationSetup.begin(accountId);
+      await installationSetup.bindIdentity(intent.state, githubIdentity.sessionReference(sessionToken(req)));
       const url = new URL(installUrl);
       url.searchParams.set('state', intent.state);
       respond(res, 201, { url: url.href }); return;
@@ -632,7 +629,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/auth/logout' && method === 'POST') {
       fields(input, []);
       const token = req.headers.cookie?.split(';').map(x => x.trim()).find(x => x.startsWith('bot_session='))?.slice(12) || '';
-      store.run('DELETE FROM sessions WHERE token_hash=?', digest(token));
+      await endSessions(store, { token_hash: digest(token) });
       res.setHeader('Set-Cookie', cookie(req, '', 0)); respond(res, 200, { ok: true }); return;
     }
     if (path === '/api/channels/bindings/confirm' && method === 'POST') {
@@ -643,11 +640,11 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (path === '/api/channels/bindings/issue' && method === 'POST') {
       fields(input, ['connector_id']);
       // The console writes a one-time code for the chosen bot; the private-chat message carrying it completes the binding.
-      respond(res, 201, channels.bindings.issue(text(input.connector_id, 48), sessionToken(req))); return;
+      respond(res, 201, await channels.bindings.issue(text(input.connector_id, 48), sessionToken(req))); return;
     }
     const bindingRequest = /^\/api\/channels\/bindings\/requests\/([a-f0-9]{64})$/.exec(path);
     if (bindingRequest && method === 'GET') {
-      respond(res, 200, channels.bindings.requestStatus(bindingRequest[1]!, sessionToken(req))); return;
+      respond(res, 200, await channels.bindings.requestStatus(bindingRequest[1]!, sessionToken(req))); return;
     }
     if (path === '/api/channels/bindings/claim' && method === 'POST') {
       fields(input, ['challenge']);
@@ -668,7 +665,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         safeShutdown.cancel('user:' + user.id);
         store.audit(user.id, 'maintenance.safe_shutdown', 'cancel');
       }
-      respond(res, method === 'POST' ? 202 : 200, { pausing: safeShutdown.pausing, status: safeShutdown.current ?? readPauseStatus(store) }); return;
+      respond(res, method === 'POST' ? 202 : 200, { pausing: safeShutdown.pausing, status: safeShutdown.current ?? await readPauseStatus(store) }); return;
     }
     if (path === '/api/maintenance/orphans' && method === 'GET') {
       superAdmin(user);
@@ -694,7 +691,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     const current = user, context = current.context!;
     if (path.startsWith('/api/channels/')) {
       const result = await consolidationApi.channelApi(context, method, url, input) ?? await channelApi.api(context, method, url, input);
-      if (mutation && options.channels?.longConnections !== false) channelConnections.reconcile();
+      if (mutation && options.channels?.longConnections !== false) await channelConnections.reconcile();
       respond(res, method === 'POST' ? 201 : 200, result); return;
     }
     if(path.startsWith('/api/management/')){
@@ -706,7 +703,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     }
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
     const taskId = /^\/api\/tasks\/([^/]+)/.exec(path)?.[1];
-    if (taskId) resourceProject = store.get('SELECT repository_id FROM tasks WHERE id=?', taskId)?.repository_id;
+    if (taskId) resourceProject = (await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
     const capability = /\/releases(?:\/|$)/.test(path) ? 'release.manage' : /\/(?:roles|skills)(?:\/|$)/.test(path) ? 'roles.edit'
       : /\/(?:memory|memories|memory-consolidation|knowledge|knowledge-files|knowledge-directories|notes)(?:\/|$)/.test(path) ? 'knowledge.write'
       : (path.startsWith('/api/tasks') || /\/overview\/(?:evaluate|goals|findings)(?:\/|$)/.test(path)) ? 'tasks.write' : 'config.write';
@@ -732,7 +729,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       boards: options.boards,
       onSwitched: (ids: string[]) => { for (const id of ids) githubLogin.identity?.scheduleRepositoryMemberSync(id); },
     };
-    const agentTokensRes = agentTokensConsoleApi(store, current, method, url, input, agentApiOrigin(req));
+    const agentTokensRes = await agentTokensConsoleApi(store, current, method, url, input, agentApiOrigin(req));
     if (agentTokensRes) {
       if (agentTokensRes.headers) {
         for (const [k, v] of Object.entries(agentTokensRes.headers)) res.setHeader(k, v);
@@ -741,28 +738,28 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       return;
     }
     const result = await store.withAuthorizationGuard(guard, async () =>
-      syncTokensApi(sync.tokens, user, method, url, input)
+      await syncTokensApi(sync.tokens, user, method, url, input)
       ?? await clusterApi(cluster, user, method, url, input, {
         origin: mutation && req.headers.origin || deploymentOrigin(req),
         imageTag: options.imageTag,
         relayBinaries,
         onRebound: () => { void options.projects?.reconcile().catch(() => {}); }
       })
-      ?? feedbackApi(store, current, method, url, input)
+      ?? await feedbackApi(store, current, method, url, input)
       ?? await evalApi(store, current, method, url, input)
       ?? await consolidationApi.api(current, method, url, input)
-      ?? identityApi(store, current, sessionToken(req), method, url, input)
+      ?? await identityApi(store, current, sessionToken(req), method, url, input)
       ?? await releases.api(user, method, url, input)
       ?? await settingsApi(store, user, method, path, input, options.imageTag, options.projects?.manager, assistants)
       ?? await agentToolsApi(store, agentTools, user, method, path, input)
       ?? await assistantComputersApi(assistants, user, method, path)
       ?? await storage.api(user, method, path, input)
-      ?? serviceRolesApi(store, user, method, path, input)
-      ?? trustedOrganizationsApi(store, user, method, path, input)
+      ?? await serviceRolesApi(store, user, method, path, input)
+      ?? await trustedOrganizationsApi(store, user, method, path, input)
       ?? await boardApi(store, user, method, url, input)
       ?? await workbenchApi(store, user, method, url)
-      ?? overviewApi(store, user, method, url, input)
-      ?? prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
+      ?? await overviewApi(store, user, method, url, input)
+      ?? await prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
       ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))
       ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {
@@ -779,16 +776,16 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await managerApi(store, rules, user, method, url, input)
       ?? await rules.api(user, method, url, input)
       ?? await skillCandidateEvalsApi(store, current, method, url, input)
-      ?? skillPromotionApi(store, current, method, url, input)
-      ?? skillCandidatesApi(store, current, method, url, input)
+      ?? await skillPromotionApi(store, current, method, url, input)
+      ?? await skillCandidatesApi(store, current, method, url, input)
       ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
-      ?? external.api(user, method, url, input)
+      ?? await external.api(user, method, url, input)
       ?? await sshTargetsApi(store, user, method, url, input)
-      ?? projectSecretsApi(store, user, method, url, input, ()=>secretAccess.reconcile())
+      ?? await projectSecretsApi(store, user, method, url, input, ()=>secretAccess.reconcile())
       ?? await knowledgeFilesApi(store, options.projects?.manager, user, method, url, input)
       ?? await projectTools.api(user, method, url, input)
       ?? await options.engine?.api(user, method, url, input)
-      ?? taskCommands.api(user, method, url, input)
+      ?? await taskCommands.api(user, method, url, input)
       ?? await removal.api(user, method, url, input)
       ?? await installationApi(store, options.installations, user, method, url, input, githubIdentity ? {
         verifyInstallation: (_ref, installation) => githubIdentity.verifyInstallation(sessionToken(req), installation)
@@ -796,19 +793,19 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await options.projects?.api(user, method, url, input)
       ?? (options.integrations ? await integrationsApi(store, options.integrations, user, method, url, input) : undefined)
       ?? retiredApi(url)
-      ?? accountSwitchApi(store, user, method, url, input, switchRuntime)
+      ?? await accountSwitchApi(store, user, method, url, input, switchRuntime)
       ?? await management(store, user, method, url, input)
       ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl)
-      ?? (method === 'GET' ? await costsApi(store, user, url) ?? await queriesAsync(store, user, url) : undefined)
-    );
+      ?? (method === 'GET' ? await costsApi(store, user, url) ?? await queriesAsync(store, user, url) : undefined),
+    context.principal_id);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
     const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);
-    if (method === 'POST' && path === '/api/onboarding/board-origin') options.boards?.seed();
+    if (method === 'POST' && path === '/api/onboarding/board-origin') await options.boards?.seed();
     respond(res, method === 'POST' ? 201 : 200, result);
   }));
   server.requestTimeout = 30_000; server.headersTimeout = 10_000;
@@ -821,34 +818,40 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (!cluster.hub.handleUpgrade(req, socket, head)) socket.destroy();
   });
   let connectionTimer: ReturnType<typeof setInterval>;
-  let closing = false;
+  let closing = false, channelsStarted = Promise.resolve();
   server.once('listening', () => {
     cluster.start();
-    channels.start(); void assistants.warnIfRequired().catch(() => {});
-    // Run legacy service_role_memory migration to completion before assistants.start() schedules retention so dormant
-    // owners' HOMEs cannot be swept before or while their migrated memory is written and touched.
-    assistants.runMaintenance(async () => {
-      try {
-        const migrated = await migrateServiceRoleMemory(store, sharedManagement, channels.serviceBindings, assistants.homes);
-        if (migrated.status === 'migrated' && (migrated.migrated || migrated.skipped_stale || migrated.skipped_invalid)) {
-          console.log(`[assistant-memory] migrated legacy service_role_memory to ~/memory/ (migrated=${migrated.migrated}, stale=${migrated.skipped_stale}, invalid=${migrated.skipped_invalid})`);
-        }
-      } finally {
-        if (!closing) assistants.start();
-        // Web console messages a safe shutdown kept (#1463) continue once assistant computers are maintained.
-        if (!closing) managementApi.agent.resumeWeb();
-      }
-    });
-    if (options.schedules?.automatic !== false) scheduler.start();
+    // Channel start-up recovery runs first; daily report plans then move to their chats' timers once (#1027), before the
+    // scheduler runs; the report stays readable per project.
+    channelsStarted = (async () => {
+      await channels.start();
+      if (closing) return;
+      for (const row of await migrateDailyReports(schedules)) console.log(`[schedules] daily report plan ${row.schedule_id} (project ${row.project_id}): ${row.outcome}`
+        + (row.channel_schedule_id ? ` to ${row.chat_type} timer ${row.channel_schedule_id}` : '') + (row.reason ? ` (${row.reason})` : ''));
+    })().catch(error => console.error('[channels] start failed:', error));
+    void assistants.warnIfRequired().catch(() => {});
+    assistants.start();
+    // Web console messages a safe shutdown kept (#1463) continue.
+    void managementApi.agent.resumeWeb().catch(error => console.error('[management] resume failed:', error));
+    if (options.schedules?.automatic !== false) void channelsStarted.then(() => { if (!closing) scheduler.start(); });
     if (options.consolidation?.automatic !== false) consolidation.start();
-    if (options.webhooks?.automatic !== false) webhooks.start();
+    if (options.webhooks?.automatic !== false) void webhooks.start().catch(error => console.error('[webhook-inbox] start failed:', error));
     if (options.channels?.longConnections !== false) {
-      channelConnections.reconcile();
-      connectionTimer = setInterval(() => channelConnections.reconcile(), 1000); connectionTimer.unref();
+      void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error));
+      connectionTimer = setInterval(() => { void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error)); }, 1000); connectionTimer.unref();
     }
   });
   let drained:Promise<unknown>=Promise.resolve();
-  server.once('close',()=>{ closing = true; clearInterval(connectionTimer); unbindStoreClusterHub(store, cluster.hub); channels.close(); channelConnections.close(); githubLogin.identity?.close(); drained=Promise.allSettled([cluster.close(),webhooks.close(),channels.drain(),assistants.close(),projectTools.stop(),scheduler.close(),consolidation.stop(),managementApi.agent.close(),githubLogin.identity?.drain()]); });
+  server.once('close', () => {
+    closing = true;
+    clearInterval(connectionTimer);
+    unbindStoreClusterHub(store, cluster.hub);
+    channels.close();
+    channelConnections.close();
+    githubLogin.identity?.close();
+    drained = Promise.allSettled([cluster.close(), webhooks.close(), channelsStarted.then(() => channels.drain()),
+      assistants.close(), projectTools.stop(), scheduler.close(), consolidation.stop(), managementApi.agent.close(), githubLogin.identity?.drain()]);
+  });
   const close=server.close.bind(server);
   // Close active cluster WebSocket/poll streams before net.Server.close(), because http.Server.closeAllConnections()
   // does not close upgraded sockets; and wait for every background consumer before invoking the caller's callback.

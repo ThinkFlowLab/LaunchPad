@@ -1,22 +1,26 @@
+import { pgStatements, seed } from '../../../fixtures/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { Dispatcher } from '../../../../dist/dispatch/worker.js';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 // The dispatcher claims due events from one bounded scan window. Events of one Issue are decided in order, so a backlog
 // of that Issue cannot run anyway; it must not fill the window and hide the work of other objects and projects.
 const offered = JSON.stringify([{ id: 'review', work: 'review.issue', title: '检视 Issue',
   spec: { type: 'object', kind: 'review.issue', number: 5, head: null, input: {}, delivery: null } }]);
 
-function add(store, row) {
-  store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,lease,lease_until,next_run_at,created_at)
+async function add(store, row) {
+  await seed(store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,lease,lease_until,next_run_at,created_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.id, row.repository, 'key-' + row.id, 'issue.updated', 'webhook', 'issue', row.number, '积压事件 ' + row.id, '{}',
     offered, row.state ?? 'pending', row.lease ?? null, row.leaseUntil ?? null, row.nextRunAt ?? 0, row.createdAt);
 }
 // A decider that never answers: claimed events stay dispatching, so a claim is visible without running a model.
 function held() {
   const seen = [];
-  return { seen, decide: (store, context) => { seen.push(String(context.event.id)); return new Promise(() => {}); } };
+  // A claimed event reaches the decider once its context is read (PostgreSQL), after the scan that claimed it.
+  const reached = async count => { for (const until = Date.now() + 10000; seen.length < count && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 5)); };
+  return { seen, reached, decide: (store, context) => { seen.push(String(context.event.id)); return new Promise(() => {}); } };
 }
 async function projects(t) {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
@@ -29,31 +33,31 @@ test('a backlog of one Issue filling the scan window does not starve another pro
   for (const id of ['101', '202']) await admin(`/api/repositories/${id}/policy`, 'PATCH', { review_enabled: true });
   const base = Date.parse('2026-11-11T00:00:00.000Z'), at = i => new Date(base + i * 1000).toISOString();
   // The Issue's oldest event waits for its next attempt; 200 later updates of it are due but cannot run before it.
-  add(h.store, { id: 'a-first', repository: '101', number: 5, createdAt: at(0), nextRunAt: Date.now() + 600000 });
-  for (let i = 0; i < 200; i++) add(h.store, { id: 'a-' + i, repository: '101', number: 5, createdAt: at(i + 1) });
-  add(h.store, { id: 'b', repository: '202', number: 9, createdAt: at(1000) });
+  await add(h.store, { id: 'a-first', repository: '101', number: 5, createdAt: at(0), nextRunAt: Date.now() + 600000 });
+  for (let i = 0; i < 200; i++) await add(h.store, { id: 'a-' + i, repository: '101', number: 5, createdAt: at(i + 1) });
+  await add(h.store, { id: 'b', repository: '202', number: 9, createdAt: at(1000) });
   const decider = held(), dispatcher = new Dispatcher(h.store, decider.decide);
-  dispatcher.tick();
+  dispatcher.tick(); await decider.reached(1);
   assert.deepEqual(decider.seen, ['b'], 'the scan reaches the other project instead of walking one Issue backlog');
-  assert.equal(h.store.get('SELECT state FROM dispatch_events WHERE id=?', 'b').state, 'dispatching');
-  assert.deepEqual(h.store.all("SELECT id FROM dispatch_events WHERE id<>'b' AND state<>'pending'"), [], 'the blocked backlog keeps waiting');
+  assert.equal(copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', 'b').state, 'dispatching');
+  assert.deepEqual(copyAll(h.store, "SELECT id FROM dispatch_events WHERE id<>'b' AND state<>'pending'"), [], 'the blocked backlog keeps waiting');
 });
 
 test('a live lease and a waiting predecessor keep an object in order; an expired lease is taken over', async t => {
   const { h, admin, a } = await projects(t);
   for (const id of ['303', '404']) { await repository(admin, a.id, id); await admin(`/api/repositories/${id}/policy`, 'PATCH', { review_enabled: true }); }
   const base = Date.parse('2026-11-11T00:00:00.000Z'), at = i => new Date(base + i * 1000).toISOString(), now = Date.now();
-  add(h.store, { id: 'c-first', repository: '303', number: 7, createdAt: at(0), state: 'dispatching', lease: 'live-lease', leaseUntil: now + 60000 });
-  add(h.store, { id: 'c-later', repository: '303', number: 7, createdAt: at(1) });
-  add(h.store, { id: 'd-first', repository: '404', number: 8, createdAt: at(2), state: 'dispatching', lease: 'stale-lease', leaseUntil: now - 1000 });
-  add(h.store, { id: 'd-later', repository: '404', number: 8, createdAt: at(3) });
+  await add(h.store, { id: 'c-first', repository: '303', number: 7, createdAt: at(0), state: 'dispatching', lease: 'live-lease', leaseUntil: now + 60000 });
+  await add(h.store, { id: 'c-later', repository: '303', number: 7, createdAt: at(1) });
+  await add(h.store, { id: 'd-first', repository: '404', number: 8, createdAt: at(2), state: 'dispatching', lease: 'stale-lease', leaseUntil: now - 1000 });
+  await add(h.store, { id: 'd-later', repository: '404', number: 8, createdAt: at(3) });
   const decider = held(), dispatcher = new Dispatcher(h.store, decider.decide);
-  dispatcher.tick();
+  dispatcher.tick(); await decider.reached(1);
   assert.deepEqual(decider.seen, ['d-first'], 'only the event whose lease ran out is taken over');
-  assert.equal(h.store.get('SELECT lease FROM dispatch_events WHERE id=?', 'c-first').lease, 'live-lease', 'a valid lease is left alone');
-  assert.equal(h.store.get('SELECT state FROM dispatch_events WHERE id=?', 'c-later').state, 'pending', 'a waiting predecessor keeps the object in order');
-  assert.equal(h.store.get('SELECT state FROM dispatch_events WHERE id=?', 'd-later').state, 'pending', 'the successor waits for the event taken over before it');
-  assert.notEqual(h.store.get('SELECT lease FROM dispatch_events WHERE id=?', 'd-first').lease, 'stale-lease');
+  assert.equal(copyGet(h.store, 'SELECT lease FROM dispatch_events WHERE id=?', 'c-first').lease, 'live-lease', 'a valid lease is left alone');
+  assert.equal(copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', 'c-later').state, 'pending', 'a waiting predecessor keeps the object in order');
+  assert.equal(copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', 'd-later').state, 'pending', 'the successor waits for the event taken over before it');
+  assert.notEqual(copyGet(h.store, 'SELECT lease FROM dispatch_events WHERE id=?', 'd-first').lease, 'stale-lease');
 });
 
 test('a scan with more runnable objects than slots still claims no more than the configured concurrency', async t => {
@@ -62,20 +66,17 @@ test('a scan with more runnable objects than slots still claims no more than the
   for (let i = 0; i < 6; i++) {
     const id = String(500 + i);
     await repository(admin, a.id, id); await admin(`/api/repositories/${id}/policy`, 'PATCH', { review_enabled: true });
-    add(h.store, { id: 'e-' + i, repository: id, number: 20 + i, createdAt: at(i) });
+    await add(h.store, { id: 'e-' + i, repository: id, number: 20 + i, createdAt: at(i) });
   }
   const decider = held(), dispatcher = new Dispatcher(h.store, decider.decide, undefined, 2);
-  dispatcher.tick();
+  dispatcher.tick(); await decider.reached(2);
   assert.equal(decider.seen.length, 2, 'two slots, two events');
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='dispatching'").n, 2);
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='pending'").n, 4);
-  // While all concurrency slots are full, repeated tick() calls skip scanning dispatch_events altogether.
-  let scanQueries = 0;
-  const all = h.store.all.bind(h.store);
-  h.store.all = (sql, ...args) => { if (/FROM dispatch_events/.test(sql)) scanQueries++; return all(sql, ...args); };
-  dispatcher.tick();
-  h.store.all = all;
-  assert.equal(scanQueries, 0, 'tick() exits before querying dispatch_events when concurrency is saturated');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE state='dispatching'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE state='pending'").n, 4);
+  // While all concurrency slots are full, repeated tick() calls skip scanning dispatch_events for due events altogether.
+  const { seen } = await pgStatements(h.store, () => dispatcher.tick());
+  assert.equal(seen.filter(statement => /SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events/.test(statement)).length, 0,
+    'tick() exits before querying dispatch_events when concurrency is saturated');
 });
 
 test('draining a synchronous ignore backlog yields to timers between batches and does not wake onApplied', async t => {
@@ -86,7 +87,7 @@ test('draining a synchronous ignore backlog yields to timers between batches and
   // Insert 24 subscription.check events with empty options/continuations (no active subscriptions): each resolves
   // synchronously to ignore with zero awaits.
   for (let i = 0; i < 24; i++) {
-    h.store.run(
+    await seed(h.store,
       `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,next_run_at,created_at)
        VALUES(?,'701',?,'subscription.check','github',NULL,NULL,?,'{}','[]',?,'pending',0,?)`,
       `sub-${i}`, `key-sub-${i}`, `stale check ${i}`, `701:sub:${i}`, at(i),
@@ -98,7 +99,7 @@ test('draining a synchronous ignore backlog yields to timers between batches and
   let decidedWhenTimerFired = null;
   const timerRan = new Promise(resolve => {
     setTimeout(() => {
-      decidedWhenTimerFired = Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='decided'").n);
+      decidedWhenTimerFired = Number(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE state='decided'").n);
       resolve();
     }, 0);
   });
@@ -106,12 +107,13 @@ test('draining a synchronous ignore backlog yields to timers between batches and
   await timerRan;
   assert.ok(decidedWhenTimerFired !== null && decidedWhenTimerFired < 24,
     `timer must run before the entire 24-event synchronous backlog drains (got ${decidedWhenTimerFired}/24)`);
-  // Wait for the remaining scheduled macrotask batches to finish draining.
-  const deadline = Date.now() + 5000;
-  while (Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='pending'").n) > 0) {
+  // Wait for the remaining scheduled macrotask batches to finish draining. A claimed event is no longer pending but is
+  // decided only once its decision committed, so both states count as not drained (read in PostgreSQL, not the copy).
+  const deadline = Date.now() + 5000, left = async () => Number((await h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE state IN ('pending','dispatching')`)[0].n);
+  while (await left() > 0) {
     assert.ok(Date.now() < deadline, 'backlog must finish draining');
     await new Promise(resolve => setImmediate(resolve));
   }
-  assert.equal(Number(h.store.get("SELECT count(*) n FROM dispatch_events WHERE state='decided' AND decision='ignore'").n), 24);
+  assert.equal(Number((await h.store.pg.sql`SELECT count(*) n FROM dispatch_events WHERE state='decided' AND decision='ignore'`)[0].n), 24);
   assert.equal(appliedCalls, 0, 'pure ignore decisions must not trigger redundant engine ticks');
 });

@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { selectLocale } from '../helpers/console-navigation.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 // #527 slice: the project list itself. Its columns already come from the dictionary (project-columns-i18n.spec.mjs),
 // but the page around them — the title, the count, the filter fold, the row's state badge, the 检视/开发 switches, the
@@ -20,13 +21,13 @@ async function openProjects(page, h) {
   // owner-id fallback rather than a login: the one owner title an English read must also translate.
   for (const [id, owner, name, login] of [['101', '20', 'alpha/one', 'org-20'], ['202', '10', 'beta/two', 'org-10'], ['303', '30', 'gamma', '']]) {
     await repository(admin, a.id, id);
-    h.store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
-    h.store.run('UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, login, new Date().toISOString(), id);
-    h.store.run('INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
+    await seed(h.store, 'UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, login, new Date().toISOString(), id);
+    await seed(h.store, 'INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
   }
   // A bot account with Read but not Write is a real access_gaps reading: one role gap plus the App-only account gap.
   // Keeping it on 101 means the English page renders the actionable chip instead of only the Unchecked placeholder.
-  h.store.run("UPDATE installed_repositories SET permissions=? WHERE repository_id='101'", JSON.stringify({ admin: false, maintain: false, push: false, triage: false, pull: true }));
+  await seed(h.store, "UPDATE installed_repositories SET permissions=? WHERE repository_id='101'", JSON.stringify({ admin: false, maintain: false, push: false, triage: false, pull: true }));
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(h.admin + '/#/projects');
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -107,9 +108,9 @@ async function fixtureProjects(h, role = null) {
   const { admin, password } = await setup(h), a = await account(admin);
   for (const [id, owner, name, login] of [['101', '20', 'alpha/one', 'org-20'], ['202', '10', 'beta/two', 'org-10']]) {
     await repository(admin, a.id, id);
-    h.store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
-    h.store.run('UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, login, new Date().toISOString(), id);
-    h.store.run('INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
+    await seed(h.store, 'UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, login, new Date().toISOString(), id);
+    await seed(h.store, 'INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
   }
   if (!role) return { admin, password, account: a };
   const memberPassword = testPassword();
@@ -208,7 +209,7 @@ test('English 界面：已隐藏仓库视图的计数、徽章和恢复按钮', 
   try {
     const { admin, password } = await fixtureProjects(h);
     const a = (await admin('/api/accounts')).value.accounts[0];
-    h.store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)", a.id, new Date().toISOString());
+    await seed(h.store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)", a.id, new Date().toISOString());
     await signIn(page, h, 'administrator', password);
     await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');

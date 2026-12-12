@@ -1,4 +1,5 @@
 import https from 'node:https';
+import { onboardingObject } from './settings.js';
 import { lookup } from 'node:dns/promises';
 import { publicAddress } from '../external/target.js';
 import { fail, text } from '../core/security.js';
@@ -9,14 +10,8 @@ export const loginCallbackPath = '/auth/github/callback', setupPath = '/onboardi
 
 /** The public HTTPS origin the wizard verified for this instance, if any. */
 export function verifiedOrigin(store: Store): string | undefined {
-  const row = store.get("SELECT value FROM settings WHERE key='onboarding.public'");
-  if (!row) return undefined;
-  try {
-    const origin = JSON.parse(row.value)?.origin;
-    return typeof origin === 'string' && origin ? origin : undefined;
-  } catch {
-    return undefined;
-  }
+  const origin = onboardingObject(store, 'public')?.origin;
+  return typeof origin === 'string' && origin ? origin : undefined;
 }
 
 export interface SavedOriginRecord {
@@ -26,10 +21,9 @@ export interface SavedOriginRecord {
 
 /** The independent public board origin saved in global settings, if any. */
 export function savedBoardOriginRecord(store: Store): SavedOriginRecord | null {
-  const row = store.get("SELECT value FROM settings WHERE key='public_board.origin'");
-  if (!row) return null;
+  const parsed = store.settings.get('public_board.origin') as { origin?: unknown; checked_at?: unknown } | null | undefined;
+  if (!parsed || typeof parsed !== 'object') return null;
   try {
-    const parsed = JSON.parse(row.value);
     const origin = typeof parsed?.origin === 'string' ? parsed.origin.trim() : '';
     if (!origin) return null;
     const url = new URL(origin);

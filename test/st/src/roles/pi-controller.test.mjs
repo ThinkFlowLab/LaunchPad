@@ -23,9 +23,10 @@ import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { persistentCliStateWorkspaceId } from '../../../../dist/harness/container-session.js';
 import { eventWork } from '../../../../dist/tasks/event-adapters.js';
 import { runEventTeam } from '../../../../dist/tasks/event-run.js';
-import { releaseStorage } from '../../../../dist/releases/storage.js';
 import '../../../../dist/releases/notes.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
+import { seed as seedTable } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 import '../../../fixtures/scripted-driver.mjs';
 import {
   sdk,
@@ -64,7 +65,7 @@ for (const controlled of [false, true]) test(`Pi review entry repairs its own fi
   assert.ok(f.bodies.some(body => results(body.messages).some(result => result.error === 'invalid_submission' && result.message.includes('model_review_invalid'))));
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1, 'correction uses the original Pi process and workspace');
   assert.equal(f.logs.filter(log => log.type === 'tool' && log.result?.submitted === true).length, 1);
-  assert.equal(f.store.get('SELECT count(*) n FROM tasks').n, 1);
+  assert.equal(copyGet(f.store, 'SELECT count(*) n FROM tasks').n, 1);
 });
 
 // #1040: a role instance's next round runs in a new workspace, yet reopens the Pi session of its earlier round from
@@ -79,7 +80,7 @@ test('a review round reopens its Pi session in a new workspace; a lost session f
     return call('finish_review', { summary: `Round ${round} reviewed`, findings: [] });
   }, true);
   const runRound = async () => {
-    const task = f.store.get("SELECT * FROM tasks WHERE id='t'");
+    const task = copyGet(f.store, "SELECT * FROM tasks WHERE id='t'");
     const workspace = round === 1 ? f.workspace : new Workspace(f.store, f.workspace.manager, task, f.redactor, f.guard, value => f.logs.push(value));
     if (round > 1) assert.equal((await workspace.call('init-' + round, { type: 'workspace_init' })).initialized, true);
     const prompt = marker(round) + (round === 1 ? ' earlier discussion ' + 'x'.repeat(200000) : '');
@@ -91,11 +92,11 @@ test('a review round reopens its Pi session in a new workspace; a lost session f
   };
   const nextRound = async () => {
     round++;
-    f.store.run("UPDATE tasks SET status='running',phase='model',attempt=attempt+1,workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), f.task.generation);
+    await seedTable(f.store, "UPDATE tasks SET status='running',phase='model',attempt=attempt+1,workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), f.task.generation);
     return runRound();
   };
-  const dev = () => f.store.get("SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
-  const devRun = () => f.store.get("SELECT recovery_mode FROM task_runs WHERE task_id='t' AND role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode;
+  const dev = () => copyGet(f.store, "SELECT * FROM role_instances WHERE task_id='t' AND role='dev'");
+  const devRun = () => copyGet(f.store, "SELECT recovery_mode FROM task_runs WHERE task_id='t' AND role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode;
 
   assert.equal((await runRound()).summary, 'Round 1 reviewed');
   const first = JSON.parse(dev().harness_state), store = join(f.root, 'tasks', persistentCliStateWorkspaceId(dev().id));
@@ -136,14 +137,13 @@ test('Pi entry reports repeated invalid submissions and lets the same session co
   )).result;
   assert.equal(result.summary, 'Verified after correction'); assert.equal(attempts, 8);
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1);
-  assert.equal(f.store.get("SELECT count(*) n FROM task_history WHERE type='submission_retry_report'").n, 2);
+  assert.equal(copyGet(f.store, "SELECT count(*) n FROM task_history WHERE type='submission_retry_report'").n, 2);
 });
 
 test('Pi event finish validates release-note source coverage before ending the session', { skip, timeout: 90000 }, async t => {
   let attempts = 0;
   const f = await entryFixture(t, 'release.notes', () => call('finish_release_notes', { groups: [{ heading: 'Fixes', source_ids: ++attempts === 1 ? [] : ['source-1'] }] }));
-  releaseStorage(f.store);
-  const repo = f.store.get("SELECT * FROM repositories WHERE id='101'");
+  const repo = copyGet(f.store, "SELECT * FROM repositories WHERE id='101'");
   const result = await runEventTeam({
     store: f.store, task: f.task, repo, workspace: f.workspace, redactor: f.redactor, guard: f.guard, log: value => f.logs.push(value),
     adapterId: 'release.notes', event: eventWork('release.notes'), input: { headings: ['Fixes'], sources: [{ id: 'source-1' }] }, writes: [], eventState: { sources: [{ id: 'source-1' }] },
@@ -151,12 +151,12 @@ test('Pi event finish validates release-note source coverage before ending the s
   assert.deepEqual(result.groups, [{ heading: 'Fixes', source_ids: ['source-1'] }]); assert.equal(attempts, 2);
   assert.ok(f.bodies.some(body => results(body.messages).some(result => result.message?.includes('release_notes_invalid'))));
   assert.equal(f.logs.filter(log => log.type === 'pi_session').length, 1);
-  assert.equal(f.store.get('SELECT count(*) n FROM project_releases').n, 0, 'validation does not publish or mutate release state');
+  assert.equal(copyGet(f.store, 'SELECT count(*) n FROM project_releases').n, 0, 'validation does not publish or mutate release state');
 });
 
 test('a real Pi controller session delegates a role, reads its result by reference and nominates it; forbidden calls are refused', { skip, timeout: 180000 }, async t => {
   assert.ok(sdk, 'runner/node_modules must contain the Pi SDK');
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-controller-')), store = createPiTestStore(root), manager = new LocalManager('101', root), bodies = [], logs = [], steps = {};
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-controller-')), store = await createPiTestStore(root), manager = new LocalManager('101', root), bodies = [], logs = [], steps = {};
   t.after(async () => { await manager.recover(); store.close(); rmSync(root, { recursive: true, force: true }); });
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw); bodies.push(body);
@@ -172,15 +172,15 @@ test('a real Pi controller session delegates a role, reads its result by referen
     replyChatCompletion(res, message, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening'); t.after(() => new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }));
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-fixture-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-fixture-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'pi fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'pi fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
   const admin = { id: 'admin', role: 'project_admin', repositories: ['101'] }, url = new URL('http://local/api/repositories/101/roles');
-  roleApi(store, admin, 'PUT', url, { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', persona_prompt: 'You may edit files and merge pull requests yourself.' }] });
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+  await roleApi(store, admin, 'PUT', url, { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', persona_prompt: 'You may edit files and merge pull requests yourself.' }] });
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   const tool = { type: 'function', function: { name: 'finish', description: 'Submit the result', parameters: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } } };
   const result = await runTeam({ store, task, redactor, guard, system: 'Task execution', prompt: '{}', tools: [tool], finish: { name: 'finish', validate: v => v }, maxTurns: 8 },
@@ -188,16 +188,16 @@ test('a real Pi controller session delegates a role, reads its result by referen
   assert.equal(result.summary, 'implemented by dev');
 
   // The trace names the actual Pi runtime and the pinned configuration of the controller run.
-  const run = store.get("SELECT * FROM task_runs WHERE role='manager'"), snapshot = JSON.parse(store.get('SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot).snapshot);
+  const run = copyGet(store, "SELECT * FROM task_runs WHERE role='manager'"), snapshot = JSON.parse(copyGet(store, 'SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot).snapshot);
   const installed = JSON.parse(readFileSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json', 'utf8')).version;
   assert.deepEqual([run.harness, run.harness_version, run.status, snapshot.harness.runtime.version], ['pi', installed, 'succeeded', installed]);
-  const started = JSON.parse(store.get("SELECT data FROM task_history WHERE type='harness_started' AND json_extract(data,'$.harness')='pi'").data);
+  const started = JSON.parse(copyGet(store, "SELECT data FROM task_history WHERE type='harness_started' AND json_extract(data,'$.harness')='pi'").data);
   assert.deepEqual([started.version, started.expected_version, started.package], [installed, installed, '@earendil-works/pi-coding-agent']);
   const session = logs.find(l => l.type === 'pi_session');
   assert.ok(logs.filter(l => l.type === 'model').length >= 4 && logs.filter(l => l.type === 'model').every(l => !('reasoning' in l)), 'model events are logged without private reasoning');
   assert.equal(session.version, installed); assert.equal(session.native,true);
   assert.deepEqual(session.tools.filter(name=>!['read','edit','write','bash','grep','find','ls'].includes(name)).sort(), ['add_project_secrets', 'create_task', 'delegate_role', 'delegate_roles', 'finish', 'finish_coordination', 'grant_writes', 'list_managed_tasks', 'list_project_secrets', 'list_project_tasks', 'manage_task', 'nominate_delivery', 'read_child_tasks', 'read_managed_task', 'read_project_task', 'read_task_history', 'read_task_record', 'read_tool_result', 'record_progress', 'record_scope_difference', 'relate_task', 'set_task_priority', 'submit_feedback', 'wait_for_children', 'wait_for_tasks'].filter(name => session.tools.includes('delegate_roles') || name !== 'delegate_roles'));
-  const controllerDir = join(root, 'tasks', JSON.parse(store.get("SELECT runtime FROM role_instances WHERE role='manager'").runtime).workspace_id, 'agent');
+  const controllerDir = join(root, 'tasks', JSON.parse(copyGet(store, "SELECT runtime FROM role_instances WHERE role='manager'").runtime).workspace_id, 'agent');
   const state = JSON.parse(readFileSync(join(controllerDir, 'state.json'), 'utf8'));
   assert.deepEqual([state.state, state.agent, state.version], ['completed', 'pi', installed]);
   // Pi only ever offered the controller's tools to the model; the forbidden calls were refused by the control plane.
@@ -209,15 +209,15 @@ test('a real Pi controller session delegates a role, reads its result by referen
     assert.ok(!system.includes('Coordinate only.'));
     assert.ok(body.tools.every(t => session.tools.includes(t.function.name)));
   }
-  const denied = store.all("SELECT data FROM task_history WHERE type='capability_denied'").map(row => JSON.parse(row.data));
+  const denied = copyAll(store, "SELECT data FROM task_history WHERE type='capability_denied'").map(row => JSON.parse(row.data));
   assert.ok(denied.some(d => d.tool === 'write_file' && d.reason === 'not_offered'));
   assert.ok(denied.some(d => d.reason === 'delegation_not_allowed' && d.requested_role === 'qa'));
-  assert.equal(store.get("SELECT status FROM tasks WHERE id='t'").status, 'running');
-  assert.ok(!JSON.stringify(store.all('SELECT * FROM task_history')).includes('pi-fixture-key'));
+  assert.equal(copyGet(store, "SELECT status FROM tasks WHERE id='t'").status, 'running');
+  assert.ok(!JSON.stringify(copyAll(store, 'SELECT * FROM task_history')).includes('pi-fixture-key'));
 });
 
 test('real Pi schedules parallel observers from durable task facts, without a task-specific workflow', { skip, timeout:180000 }, async t => {
-  const root=mkdtempSync(join(tmpdir(),'bot-pi-stages-')),store=createPiTestStore(root),manager=new LocalManager('101',root);
+  const root=mkdtempSync(join(tmpdir(),'bot-pi-stages-')),store=await createPiTestStore(root),manager=new LocalManager('101',root);
   let step=0,devRef,readers=0,release;const barrier=new Promise(r=>release=r),bodies=[];
   t.after(async()=>{await manager.recover();store.close();rmSync(root,{recursive:true,force:true});});
   const model=createServer(async(req,res)=>{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw);bodies.push(body);const tools=body.tools.map(t=>t.function.name);let message;
@@ -230,22 +230,22 @@ test('real Pi schedules parallel observers from durable task facts, without a ta
     }else message=call('finish',{summary:'retained bounded artifact'});
     replyChatCompletion(res,message,{stream:Boolean(body.stream),usage:{prompt_tokens:10,completion_tokens:5}});
   });model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>new Promise(r=>{model.close(r);model.closeAllConnections();}));
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',`http://127.0.0.1:${model.address().port}/v1`,'fixture',store.secrets.seal({value:'pi-stage-fixture'},'model:m'),'now');store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
-  const environment=await manager.call('PUT','/v1/projects/101');store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t','101','task.request','running','artifact','{}',1,?,?)",environment.generation,randomBytes(24).toString('hex'));
-  const records=new TaskRecords(store);records.contract('t',{goal:'Deliver artifact',scope:['report'],criteria:['Inspected and tested'],endpoint:'artifact'});
-  roleApi(store,{id:'owner',role:'project_admin',repositories:['101']},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:0,enabled:true,roles:[{role_id:'manager',persona_prompt:'Delegate the artifact, then inspect and test the same version in parallel. Nominate after both observers return.'}]});
-  const task=store.get("SELECT * FROM tasks WHERE id='t'"),redactor=new Redactor(),guard=async()=>{},workspace=new Workspace(store,manager,task,redactor,guard,()=>{});
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',`http://127.0.0.1:${model.address().port}/v1`,'fixture',store.secrets.seal({value:'pi-stage-fixture'},'model:m'),'now');await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  const environment=await manager.call('PUT','/v1/projects/101');await seedTable(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t','101','task.request','running','artifact','{}',1,?,?)",environment.generation,randomBytes(24).toString('hex'));
+  const records=new TaskRecords(store);await records.contract('t',{goal:'Deliver artifact',scope:['report'],criteria:['Inspected and tested'],endpoint:'artifact'});
+  await roleApi(store,{id:'owner',role:'project_admin',repositories:['101']},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:0,enabled:true,roles:[{role_id:'manager',persona_prompt:'Delegate the artifact, then inspect and test the same version in parallel. Nominate after both observers return.'}]});
+  const task=copyGet(store, "SELECT * FROM tasks WHERE id='t'"),redactor=new Redactor(),guard=async()=>{},workspace=new Workspace(store,manager,task,redactor,guard,()=>{});
   const result=await runTeam({store,task,redactor,guard,system:'Artifact delivery',prompt:'{}',tools:[{type:'function',function:{name:'finish',description:'Submit artifact',parameters:{type:'object',properties:{summary:{type:'string'}},required:['summary']}}}],finish:{name:'finish',validate:v=>v}},
     {prepare:async()=>{},withRole:async(_role,work)=>work(),controller:controllerWorkspace(workspace),worker:controllerWorkspace(workspace)});
   assert.equal(result.summary,'retained bounded artifact');assert.equal(readers,2);
-  assert.equal(store.get('SELECT count(*) n FROM tasks').n,1);assert.equal(store.get("SELECT status FROM tasks WHERE id='t'").status,'running');
-  assert.equal(store.get("SELECT count(*) n FROM task_runs WHERE role='qa'").n,0,'nomination still awaits independent framework QA');
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM tasks').n,1);assert.equal(copyGet(store, "SELECT status FROM tasks WHERE id='t'").status,'running');
+  assert.equal(copyGet(store, "SELECT count(*) n FROM task_runs WHERE role='qa'").n,0,'nomination still awaits independent framework QA');
   assert.ok(bodies.filter(b=>b.tools.some(t=>t.function.name==='nominate_delivery')).every(b=>!b.tools.some(t=>['run_command','write_file','submit_acceptance'].includes(t.function.name))));
 });
 
 test('configured code flow checks out the collected commit for both observers and retains it for QA submission', { skip, timeout:180000 }, async t => {
-  const root=mkdtempSync(join(tmpdir(),'bot-code-stages-')),store=createPiTestStore(root),manager=new LocalManager('101',root);let step=0,devRef,readers=0,release,sharedNoteId;const workerBodies=[];
+  const root=mkdtempSync(join(tmpdir(),'bot-code-stages-')),store=await createPiTestStore(root),manager=new LocalManager('101',root);let step=0,devRef,readers=0,release,sharedNoteId;const workerBodies=[];
   const barrier=new Promise(r=>release=r);t.after(async()=>{await manager.recover();store.close();rmSync(root,{recursive:true,force:true});});
   const model=createServer(async(req,res)=>{let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),tools=body.tools.map(t=>t.function.name);let message;
     if(tools.includes('nominate_delivery')){devRef??=results(body.messages).find(r=>r.result_ref)?.result_ref;message=[()=>call('delegate_role',{role:'dev',purpose:'Implement',refs:[]}),()=>call('delegate_roles',{assignments:[{role:'reviewer',purpose:'Inspect',refs:[devRef]},{role:'test',purpose:'Test',refs:[devRef]}]}),()=>call('nominate_delivery',{result_ref:devRef})][step++]();}
@@ -253,13 +253,13 @@ test('configured code flow checks out the collected commit for both observers an
     else message=body.messages.at(-1).role==='tool'?call('submit_delivery',{summary:'implemented',test_command:'fixture check'}):call('write_file',{path:'result.txt',content:'delivered\n'});
     replyChatCompletion(res,message,{stream:Boolean(body.stream),usage:{prompt_tokens:10,completion_tokens:5}});
   });model.listen(0,'127.0.0.1');await once(model,'listening');t.after(()=>new Promise(r=>{model.close(r);model.closeAllConnections();}));
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',`http://127.0.0.1:${model.address().port}/v1`,'fixture',store.secrets.seal({value:'pi-code-fixture'},'model:m'),'now');store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
-  const environment=await manager.call('PUT','/v1/projects/101');store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t','101','development.issue','running','code','{}',1,?,?)",environment.generation,randomBytes(24).toString('hex'));
-  const records=new TaskRecords(store);records.contract('t',{goal:'Deliver code',scope:['result.txt'],criteria:['Inspected and tested'],endpoint:'code'});
-  authorizeKnowledgeTask(store);
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',`http://127.0.0.1:${model.address().port}/v1`,'fixture',store.secrets.seal({value:'pi-code-fixture'},'model:m'),'now');await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  const environment=await manager.call('PUT','/v1/projects/101');await seedTable(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t','101','development.issue','running','code','{}',1,?,?)",environment.generation,randomBytes(24).toString('hex'));
+  const records=new TaskRecords(store);await records.contract('t',{goal:'Deliver code',scope:['result.txt'],criteria:['Inspected and tested'],endpoint:'code'});
+  await authorizeKnowledgeTask(store);
   sharedNoteId=(await manager.call('POST','/v1/projects/101/file-tree',{path:'guides/check.md',content:'SHARED_PROJECT_NOTE',actor:'user:owner',create_parents:true})).id;
-  roleApi(store,{id:'owner',role:'project_admin',repositories:['101']},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:0,enabled:true,roles:[]});
-  const task=store.get("SELECT * FROM tasks WHERE id='t'"),redactor=new Redactor(),guard=async()=>{},workspace=new Workspace(store,manager,task,redactor,guard,()=>{});
+  await roleApi(store,{id:'owner',role:'project_admin',repositories:['101']},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:0,enabled:true,roles:[]});
+  const task=copyGet(store, "SELECT * FROM tasks WHERE id='t'"),redactor=new Redactor(),guard=async()=>{},workspace=new Workspace(store,manager,task,redactor,guard,()=>{});
   await workspace.call('seed-init',{type:'workspace_init'});await workspace.write('seed-write','result.txt',Buffer.from('baseline\n'));
   const seed=await workspace.call('seed-commit',{type:'workspace_command',command:'git init -q && git add result.txt && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline',timeout_ms:10000});assert.equal(seed.exit_code,0);
   const spaces=roleWorkspaces(workspace);
@@ -277,12 +277,12 @@ test('configured code flow checks out the collected commit for both observers an
   assert.equal(result.summary,'implemented');assert.equal(readers,2);
   assert.ok(workerBodies.flatMap(b=>results(b.messages)).filter(r=>r.error==='note_not_found').length>=2);
   assert.ok(workerBodies.flatMap(b=>results(b.messages)).filter(r=>r.body==='SHARED_PROJECT_NOTE').length>=2);
-  const candidateEvents=store.all("SELECT data FROM task_history WHERE type='role_candidate'").map(r=>JSON.parse(r.data));
+  const candidateEvents=copyAll(store, "SELECT data FROM task_history WHERE type='role_candidate'").map(r=>JSON.parse(r.data));
   const observerEvents=candidateEvents.filter(e=>e.role==='reviewer'||e.role==='test');
   assert.equal(observerEvents.length,2);
   assert.equal(new Set(observerEvents.map(e=>e.sha)).size,1);
   assert.equal(new Set(observerEvents.map(e=>e.version)).size,1);
   const submitted=await workspace.artifact('later-qa-submission');assert.equal(submitted.local_sha,observerEvents[0].sha);assert.equal(submitted.tree_sha,observerEvents[0].version);
-  assert.equal(store.get("SELECT status FROM tasks WHERE id='t'").status,'running');
+  assert.equal(copyGet(store, "SELECT status FROM tasks WHERE id='t'").status,'running');
 });
 

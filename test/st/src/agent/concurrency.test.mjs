@@ -12,6 +12,8 @@ import { explainFailure } from '../../../../dist/agent/failures.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 const commit = 'a'.repeat(40), tree = treeSha([]);
 const settle = () => new Promise(resolve => setTimeout(resolve, 30));
 // Issue reviews on one repository whose agents keep working until the test lets each one finish.
@@ -54,13 +56,13 @@ async function fixture(t, { holdReaps = 0, beforeQueue = null } = {}) {
     if (request.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
     if (['workspace_agent_gateway', 'workspace_agent_config', 'workspace_context'].includes(request.type)) return { ok: true, result: { written: true } };
     if (request.type === 'workspace_agent_poll') {
-      const taskRow = h.store.get('SELECT object_number FROM tasks WHERE workspace_id=?', request.workspace_id)
-        ?? h.store.get("SELECT t.object_number FROM role_instances r JOIN tasks t ON t.id=r.task_id WHERE json_extract(r.runtime,'$.workspace_id')=?", request.workspace_id);
+      const taskRow = copyGet(h.store, 'SELECT object_number FROM tasks WHERE workspace_id=?', request.workspace_id)
+        ?? copyGet(h.store, "SELECT t.object_number FROM role_instances r JOIN tasks t ON t.id=r.task_id WHERE json_extract(r.runtime,'$.workspace_id')=?", request.workspace_id);
       const number = taskRow.object_number, g = gate(number);
       g.reach(); await g.released;
       return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
     }
-    if (request.type === 'reap' && holdReaps && h.store.get('SELECT 1 FROM tasks WHERE workspace_id=?', request.workspace_id)) {
+    if (request.type === 'reap' && holdReaps && copyGet(h.store, 'SELECT 1 FROM tasks WHERE workspace_id=?', request.workspace_id)) {
       await new Promise(resolve => { heldReaps.push(resolve); if (heldReaps.length >= holdReaps) heldReaps.forEach(release => release()); setTimeout(resolve, 3000); });
     }
     return { ok: true, result: {} };
@@ -73,8 +75,8 @@ async function fixture(t, { holdReaps = 0, beforeQueue = null } = {}) {
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   await beforeQueue?.({h,admin,model});
   for (const number of [1, 2, 3]) await h.hook(a.path, a.secret, 'issue-' + number, { repository: { id: 101 }, action: 'opened', issue: { number, title: 'Issue ' + number, body: 'Please review.' } });
-  pinLegacyTaskConfiguration(h.store);
-  const task = number => h.store.get('SELECT * FROM tasks WHERE object_number=?', number);
+  await pinLegacyTaskConfiguration(h.store);
+  const task = number => copyGet(h.store, 'SELECT * FROM tasks WHERE object_number=?', number);
   const statuses = () => [1, 2, 3].map(number => task(number).status);
   const finish = async number => { const id = task(number).id; gate(number).release(); await engine.active.get(id); };
   return { h, admin, engine, calls, task, statuses, finish, reached: number => gate(number).reached };
@@ -82,13 +84,13 @@ async function fixture(t, { holdReaps = 0, beforeQueue = null } = {}) {
 
 test('with nothing configured a repository runs one task at a time and the next waits for the first to end', async t => {
   const f = await fixture(t);
-  f.engine.tick(); await f.reached(1); f.engine.tick(); await settle();
+  await f.engine.tick(); await f.reached(1); await f.engine.tick(); await settle();
   assert.deepEqual(f.statuses(), ['running', 'queued', 'queued']); assert.equal(f.engine.active.size, 1);
   let activity = (await f.admin('/api/environments/101')).value;
   assert.deepEqual(activity.running_tasks.map(task => task.id), [f.task(1).id]);
   assert.deepEqual(activity.queued_tasks.map(task => task.id), [f.task(2).id, f.task(3).id]);
   assert.deepEqual(f.calls.filter(c => c.path.endsWith('/parallel')).map(c => c.body), [{ tasks: 1 }]);
-  await f.finish(1); f.engine.tick(); await f.reached(2);
+  await f.finish(1); await f.engine.tick(); await f.reached(2);
   assert.deepEqual(f.statuses(), ['succeeded', 'running', 'queued']);
   activity = (await f.admin('/api/environments/101')).value;
   assert.deepEqual(activity.running_tasks.map(task => task.id), [f.task(2).id]);
@@ -96,28 +98,28 @@ test('with nothing configured a repository runs one task at a time and the next 
   // A task alone on its computer clears it when it ends.
   const reaps = f.calls.filter(c => c.body?.request?.type === 'reap' && c.body.request.workspace_id === f.task(1).workspace_id);
   assert.deepEqual(reaps.map(c => [c.body.request.workspace_id, c.body.request.idle]), [[f.task(1).workspace_id, true]]);
-  await f.finish(2); f.engine.tick(); await f.reached(3); await f.finish(3);
+  await f.finish(2); await f.engine.tick(); await f.reached(3); await f.finish(3);
   assert.deepEqual(f.statuses(), ['succeeded', 'succeeded', 'succeeded']);
 });
 
 test('no task starts on a computer while it is rebuilt with new default resources', async t => {
   const f = await fixture(t);
-  f.h.store.run("INSERT INTO environment_operations VALUES('refresh-1','101','refresh','{}','pending',NULL)");
-  f.engine.tick(); await settle();
+  await seed(f.h.store, "INSERT INTO environment_operations VALUES('refresh-1','101','refresh','{}','pending',NULL)");
+  await f.engine.tick(); await settle();
   assert.deepEqual(f.statuses(), ['queued', 'queued', 'queued']); assert.equal(f.engine.active.size, 0);
-  f.h.store.run("UPDATE environment_operations SET state='completed' WHERE id='refresh-1'");
-  f.engine.tick(); await f.reached(1); await f.finish(1);
+  await seed(f.h.store, "UPDATE environment_operations SET state='completed' WHERE id='refresh-1'");
+  await f.engine.tick(); await f.reached(1); await f.finish(1);
   assert.equal(f.task(1).status, 'succeeded');
 });
 
 test('a project concurrency of 2 runs two tasks at once in their own workspaces and keeps the third queued', async t => {
   const f = await fixture(t);
   assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 2 })).status, 200);
-  f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]); f.engine.tick(); await settle();
+  await f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]); await f.engine.tick(); await settle();
   assert.deepEqual(f.statuses(), ['running', 'running', 'queued']);
-  assert.equal(f.h.store.get("SELECT count(*) AS n FROM tasks WHERE status='running' AND phase='model'").n, 2);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM tasks WHERE status='running' AND phase='model'").n, 2);
   assert.notEqual(f.task(1).workspace_id, f.task(2).workspace_id);
-  assert.deepEqual(f.h.store.all('SELECT task_id FROM task_claims ORDER BY task_id').map(r => r.task_id), [f.task(1).id, f.task(2).id].sort());
+  assert.deepEqual(copyAll(f.h.store, 'SELECT task_id FROM task_claims ORDER BY task_id').map(r => r.task_id), [f.task(1).id, f.task(2).id].sort());
   // The manager was told to admit two runner calls before the second task's first one.
   const parallel = f.calls.findIndex(c => c.path.endsWith('/parallel') && c.body.tasks === 2);
   const secondTask = f.calls.findIndex(c => c.body?.request?.workspace_id === f.task(2).workspace_id);
@@ -126,17 +128,17 @@ test('a project concurrency of 2 runs two tasks at once in their own workspaces 
   await f.finish(1);
   const taskWorkspaces = () => new Set([1, 2, 3].map(n => f.task(n).workspace_id).filter(Boolean));
   assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap' && taskWorkspaces().has(c.body.request.workspace_id)).map(c => [c.body.request.workspace_id, c.body.request.idle]), [[f.task(1).workspace_id, undefined]]);
-  f.engine.tick(); await f.reached(3);
+  await f.engine.tick(); await f.reached(3);
   assert.deepEqual(f.statuses(), ['succeeded', 'running', 'running']);
   await f.finish(2); await f.finish(3);
   assert.deepEqual(f.calls.filter(c => c.body?.request?.type === 'reap' && taskWorkspaces().has(c.body.request.workspace_id)).map(c => c.body.request.idle), [undefined, undefined, true]);
-  assert.equal(f.h.store.get('SELECT count(*) AS n FROM task_claims').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) AS n FROM task_claims').n, 0);
 });
 
 test('of two tasks that finish together, exactly one clears the computer', async t => {
   const f = await fixture(t, { holdReaps: 2 });
   assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { task_concurrency: 2 })).status, 200);
-  f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]);
+  await f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]);
   // Both releases are in flight at the same time: each task still sees the other as running.
   await Promise.all([f.finish(1), f.finish(2)]);
   const taskWs = new Set([f.task(1).workspace_id, f.task(2).workspace_id]);
@@ -150,10 +152,10 @@ test('a project without its own value follows the global default, and each task 
   const f = await fixture(t);
   assert.equal((await f.admin('/api/settings', 'PATCH', { task_concurrency: 2 })).status, 200);
   assert.equal((await f.admin('/api/repositories/101')).value.policy.task_concurrency, null);
-  f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]);
+  await f.engine.tick(); await Promise.all([f.reached(1), f.reached(2)]);
   assert.deepEqual(f.statuses(), ['running', 'running', 'queued']);
   // Revoking one task's claim stops that task only.
-  f.h.store.run('DELETE FROM task_claims WHERE task_id=?', f.task(2).id);
+  await seed(f.h.store, 'DELETE FROM task_claims WHERE task_id=?', f.task(2).id);
   await f.finish(2); await f.finish(1);
   assert.deepEqual([f.task(1).status, f.task(2).status, f.task(2).error_code], ['succeeded', 'cancelled', 'task_claim_revoked']);
   // An explicit project value wins over the default; clearing it returns to the default.
@@ -173,13 +175,13 @@ test('only super administrators read and change global settings; project adminis
   assert.equal((await admin('/api/assistant-computers')).status, 503);
   for (const value of [0, 33, 1.5, '2', null]) assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: value })).status, 400);
   assert.equal((await admin('/api/settings', 'PATCH', { task_concurrency: 4 })).value.settings.task_concurrency, 4);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='settings.updated'"));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='settings.updated'")));
   // The experimental eval task-bank console (#83) ships dark: off until a super admin opts in, and
   // only then does the super-admin /api/auth/me payload grow the flag (other sessions never see it).
   assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, false);
   assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: 'yes' })).status, 400);
   assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: true })).value.settings.eval_task_bank_ui, true);
-  assert.equal(h.store.get("SELECT value FROM settings WHERE key='eval.task_bank_ui'")?.value, '1');
+  assert.equal(h.store.settings.get('eval.task_bank_ui'), true);
   assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, true);
   assert.equal((await admin('/api/settings', 'PATCH', { eval_task_bank_ui: false })).value.settings.eval_task_bank_ui, false);
   assert.equal((await admin('/api/auth/me')).value.eval_task_bank_ui, false);
@@ -252,7 +254,7 @@ test('global settings switch to a registered App through the wizard API, updatin
   // The webhook goes to the verified address, so an App is not switched before one exists.
   assert.notEqual((await admin('/api/onboarding/use-app', 'POST', { account_id: app.id, update_webhook: true })).status, 201);
   assert.equal((await admin('/api/onboarding')).value.app, null); assert.equal(hook, null);
-  h.store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://hooks.example.com', checked_at: new Date().toISOString() }));
+  await h.store.settings.set('onboarding.public', { origin: 'https://hooks.example.com', checked_at: new Date().toISOString() });
   const used = await admin('/api/onboarding/use-app', 'POST', { account_id: app.id, update_webhook: true });
   assert.equal(used.status, 201);
   assert.deepEqual(hook, { url: `https://hooks.example.com${app.endpoints[0].webhook_path}`, content_type: 'json' });
@@ -419,7 +421,7 @@ test('global settings change the wizard settings and shared models without a pro
 test('TaskEngine runs a task using its pinned model snapshot even after policy model_id is cleared', {timeout: 15000}, async t => {
   const f = await fixture(t);
   await f.admin('/api/repositories/101/policy', 'PATCH', {model_id: null});
-  f.engine.tick(); await f.reached(1);
+  await f.engine.tick(); await f.reached(1);
   assert.equal(f.task(1).status, 'running'); await f.finish(1);
   assert.equal(f.task(1).status, 'succeeded');
 });
@@ -427,13 +429,13 @@ test('TaskEngine runs a task using its pinned model snapshot even after policy m
 test('TaskEngine rejects a revoked pinned model before workspace execution, even with a valid current default', {timeout: 15000}, async t => {
   let chosen, fallback;
   const f = await fixture(t,{beforeQueue:async({admin,h})=>{
-    fallback = h.store.get("SELECT model_id FROM policies WHERE repository_id='101'").model_id;
+    fallback = copyGet(h.store, "SELECT model_id FROM policies WHERE repository_id='101'").model_id;
     chosen=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://other.invalid/v1',api_key:testPassword(),model_name:'override'})).value.model;
     await admin('/api/repositories/101/policy','PATCH',{model_id:chosen.id});
   }});
   await f.admin('/api/repositories/101/policy', 'PATCH', {model_id: fallback});
   await f.admin(`/api/models/${chosen.id}/credentials/revoke`, 'POST', {});
-  f.engine.tick(); await f.engine.active.get(f.task(1).id);
+  await f.engine.tick(); await f.engine.active.get(f.task(1).id);
   assert.equal(f.task(1).status, 'waiting_configuration');
   assert.equal(f.task(1).error_code, 'model_not_configured');
   assert.equal(f.calls.filter(call => call.body?.request?.type === 'workspace_agent_start').length, 0);
@@ -444,38 +446,38 @@ test('TaskEngine rejects a revoked pinned model before workspace execution, even
 // its attempt, workspace and ticket, and continues where it stood once a slot frees.
 test('#476: a strictly higher priority task takes the slot of a running one in the same tick', {timeout: 20000}, async t => {
   const f = await fixture(t);
-  f.engine.tick(); await f.reached(1); await settle();
+  await f.engine.tick(); await f.reached(1); await settle();
   const victim = f.task(1), workspace = victim.workspace_id, attempt = victim.attempt, sequence = victim.queue_seq;
-  const config = () => f.h.store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', victim.id)?.snapshot, pinned = config();
+  const config = () => copyGet(f.h.store, 'SELECT snapshot FROM task_execution_configs WHERE task_id=?', victim.id)?.snapshot, pinned = config();
   assert.equal(typeof pinned, 'string');
   assert.equal(victim.status, 'running');
-  const roleRun = f.h.store.get("SELECT id,harness FROM task_runs WHERE task_id=? AND status='running' AND role IS NOT NULL", victim.id);
+  const roleRun = copyGet(f.h.store, "SELECT id,harness FROM task_runs WHERE task_id=? AND status='running' AND role IS NOT NULL", victim.id);
   assert.equal(roleRun.harness, 'pi');
-  f.h.store.run("UPDATE tasks SET priority='P0' WHERE id=?", f.task(2).id);
+  await seed(f.h.store, "UPDATE tasks SET priority='P0' WHERE id=?", f.task(2).id);
   // A run inside the protected slice is not interrupted, however urgent the waiting task: it just started spending.
-  await settle(); f.engine.tick(); await settle();
+  await settle(); await f.engine.tick(); await settle();
   assert.deepEqual([f.task(2).status, f.task(1).status], ['queued', 'running']);
-  f.h.store.run("UPDATE task_runs SET started_at=? WHERE id=?", new Date(Date.now() - 4 * 60000).toISOString(), roleRun.id);
-  f.engine.tick(); await f.reached(2);
+  await seed(f.h.store, "UPDATE task_runs SET started_at=? WHERE id=?", new Date(Date.now() - 4 * 60000).toISOString(), roleRun.id);
+  await f.engine.tick(); await f.reached(2);
   // The higher priority task runs while the victim is still at its poll: those two calls overlap until its next guard.
   assert.equal(f.task(2).status, 'running');
   assert.deepEqual([f.task(1).status, f.task(1).error_code, f.task(1).priority], ['queued', 'preempted_by_priority', 'P2']);
   assert.deepEqual([f.task(1).queue_seq, f.task(1).attempt, f.task(1).workspace_id, f.task(1).phase], [sequence, attempt, workspace, 'model']);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM task_claims WHERE task_id=?', victim.id).n, 0);
-  assert.deepEqual(f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='queue_preempted'", victim.id).map(row => JSON.parse(row.data)),
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM task_claims WHERE task_id=?', victim.id).n, 0);
+  assert.deepEqual(copyAll(f.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='queue_preempted'", victim.id).map(row => JSON.parse(row.data)),
     [{ priority: 'P2', sequence, by: f.task(2).id, by_priority: 'P0' }]);
   // The victim leaves at its next guard: it waits in the queue, spending no attempt, retry or workspace.
   await f.finish(1);
   const waiting = f.task(1);
   assert.deepEqual([waiting.status, waiting.error_code, waiting.attempt, waiting.retry_count, waiting.workspace_id], ['queued', 'preempted_by_priority', attempt, 0, workspace]);
-  assert.deepEqual([...Object.values(f.h.store.get('SELECT stop_reason FROM task_runs WHERE id=?', roleRun.id))], ['preempted_by_priority']);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM task_runs WHERE task_id=? AND status='running'", victim.id).n, 0);
+  assert.deepEqual([...Object.values(copyGet(f.h.store, 'SELECT stop_reason FROM task_runs WHERE id=?', roleRun.id))], ['preempted_by_priority']);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_runs WHERE task_id=? AND status='running'", victim.id).n, 0);
   // Its pinned execution configuration is not rewritten either.
   assert.deepEqual([config(), 'json'], [pinned, 'json']);
 
   // A slot frees: the task that gave way continues at the attempt and workspace it kept, and it no longer carries the
   // preemption code — the console's fault row and error cause describe a waiting task, not a healthy running one.
-  await f.finish(2); f.engine.tick(); await f.reached(1);
+  await f.finish(2); await f.engine.tick(); await f.reached(1);
   assert.deepEqual([f.task(1).status, f.task(1).attempt, f.task(1).workspace_id], ['running', attempt, workspace]);
   assert.equal(f.task(1).error_code, null);
   // The console derives `error_cause` from the code, so a cleared code is what keeps the fault row off a running task.

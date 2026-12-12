@@ -1,3 +1,4 @@
+import { withServiceHarnessTurn } from '../service-roles/repo.js';
 import { commandResult, ResultSession, projectResultOwner } from './tool-results.js';
 import { type Store, type Row } from '../storage/database.js';
 import { type Manager } from '../projects/service.js';
@@ -5,14 +6,15 @@ import { GitHub, repositoryTree } from '../github/client.js';
 import { blobSha, executionBaseline, clip, describeEntries, operationId, Redactor, safePath, stop, treeSha, TaskError, workspaceToolPath } from './common.js';
 import { HttpError, randomId } from '../core/security.js';
 import { eventHistory, historyOrder } from '../roles/role-run.js';
-import { traceEvent } from '../tasks/trace.js';
+import { traceEvent, traceOperation } from '../tasks/trace.js';
+import { oldRow } from '../tasks/repo/shape.js';
 import { type Mirror } from './git-cache.js';
 import { open, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { payloadHeader, TrajectoryError } from '../storage/trajectories.js';
 import { historyData, operationRequestText, operationResult, taskInput } from '../storage/payloads.js';
 import { useWorkspace, workspaceRemoving } from '../projects/workspace-cleanup.js';
-import { claimWorktree, decidePlan, movePlan, planWorktree, refuseWorktree, registerWorktree, releaseBinding, releaseWorktrees, reusableWorktrees, taskPlan, taskWorktree, worktreeRestored, type WorktreeMode } from '../projects/worktrees.js';
+import { claimWorktree, decidePlan, liveWorktree, movePlan, planWorktree, refuseWorktree, registerWorktree, releaseBinding, releaseWorktrees, reusableWorktrees, taskPlan, taskWorktree, worktreeRestored, type WorktreeMode } from '../projects/worktrees.js';
 import { sanitizeAgentPollTrajectory } from '../../runner/image-budget.mjs';
 import { MAX_ARTIFACT_COMPRESSED_BYTES } from '../../runner/artifact-zip.mjs';
 import { RUNNER_TRANSFER_CHUNK_BYTES, requestTooLarge } from '../../runner/command-policy.mjs';
@@ -89,33 +91,59 @@ export class Workspace {
     await this.guard();
     // A task gets its worktree when it first needs one (#769): the one its controller or agent chose, or the system's.
     if(!aside(request)){const ready=await this.ensure();if(ready.error)return ready;}
-    useWorkspace(this.store,this.task,request.type);
+    await useWorkspace(this.store,this.task,request.type);
     request=this.redactor.clean(request);
     const id=this.operationOf(key),input={operation_id:id,generation:this.task.generation,request:{...request,workspace_id:this.task.workspace_id}};
     const conversation = !!this.task.conversation_id;
     const table=conversation?(this.operations??'role_conversation_operations'):'task_tools',owner=conversation?'turn_id':'task_id';
     const encoded=JSON.stringify(input),digest=createHash('sha256').update(encoded).digest('hex');
-    const row=this.store.get(`SELECT * FROM ${table} WHERE id=?`,id);
+    const sql=this.store.pg.sql;
+    const turnWrite=<T>(write:()=>Promise<T>)=>table==='role_conversation_operations'
+      ?withConversationTurn(this.store,String(this.task.id),undefined,write)
+      :this.task.service_session_id?withServiceHarnessTurn(this.store,String(this.task.service_session_id),String(this.task.id),write):write();
+    const row=(await sql`SELECT * FROM ${sql(table)} WHERE id=${id}`).map(oldRow)[0];
+    // The stored request text, which the operation's timeline rows name.
+    let requestText=row?String(row.request):'';
     // A row recorded since #436 keeps the request's hash (its body is in the trajectory file); an older row keeps the
     // whole request.
-    if(row&&(row.request_sha256?row.request_sha256!==digest:this.readable(()=>operationRequestText(this.store,table,row))!==encoded)){
+    if(row&&(row.request_sha256?row.request_sha256!==digest:await this.readable(()=>operationRequestText(this.store,table,row))!==encoded)){
       // The recorded request names the fields that differ; its header if its file cannot be read.
-      let previous:any;try{previous=JSON.parse(operationRequestText(this.store,table,row));}catch{previous=JSON.parse(row.request);}
+      let previous:any;try{previous=JSON.parse(await operationRequestText(this.store,table,row));}catch{previous=JSON.parse(String(row.request));}
       const changed=['generation','workspace_id','path','command','offset'].filter(field=>
         JSON.stringify(field==='generation'?previous.generation:previous.request?.[field])!==JSON.stringify(field==='generation'?input.generation:input.request[field]));
       // Report field names only: request payloads can contain file contents, tokens and model credentials.
       stop('tool_operation_conflict',undefined,this.redactor.text(`操作 key=${key}（type=${input.request.type}）与已存请求冲突：${changed.length?changed.join('、')+' 不同':'请求内容不同'}。`));
     }
-    if(row?.state==='completed'){const result=this.readable(()=>operationResult(this.store,table,row));volumeFull(input.request,result);return result;}
+    if(row?.state==='completed'){const result=await this.readable(()=>operationResult(this.store,table,row));volumeFull(input.request,result);return result;}
     // The request and result go to the run's trajectory file; the row keeps their refs. Without a run (or conversation
     // turn) to file them under, the row keeps them as before.
     const trajectories=this.store.trajectories,scope=trajectories.scopeOf(this.task);
     if(!row){
       // Conversation rows were sealed before: they keep no fields of the request at all, only its ref and hash.
       const recordedInput=['workspace_agent_config','workspace_harness_config','workspace_agent_token','workspace_agent_gateway'].includes(input.request?.type)?{...input,request:{...input.request,base64:'[redacted]'}}:input;
-      if(scope)this.store.run(`INSERT INTO ${table}(id,${owner},request,result,state,request_ref,request_sha256) VALUES(?,?,?,NULL,'pending',?,?)`,id,this.task.id,
-        conversation?'{}':JSON.stringify(payloadHeader(recordedInput)),trajectories.append(scope,'tool_call',id,recordedInput),digest);
-      else this.store.run(`INSERT INTO ${table}(id,${owner},request,result,state,request_sha256) VALUES(?,?,?,NULL,'pending',?)`,id,this.task.id,conversation?this.store.secrets.seal(recordedInput,'conversation-operation:'+id+':request'):JSON.stringify(recordedInput),digest);
+      if(conversation){
+        // A ref is stored only once its file's entry is committed.
+        const ref=scope?trajectories.append(scope,'tool_call',id,recordedInput):null;
+        if(ref)await trajectories.indexed(ref);
+        const stored=ref?'{}':this.store.secrets.seal(recordedInput,'conversation-operation:'+id+':request');
+        const replay=await turnWrite(async()=>{
+          const inserted=await sql`INSERT INTO ${sql(table)}(id,${sql(owner)},request,state,request_ref,request_sha256)
+            VALUES(${id},${String(this.task.id)},${stored},'pending',${ref},${digest}) ON CONFLICT (id) DO NOTHING`;
+          if(inserted.count)return undefined;
+          const [existing]=await sql`SELECT * FROM ${sql(table)} WHERE id=${id}`;
+          if(existing?.request_sha256!==digest)stop('tool_operation_conflict');
+          return existing?.state==='completed'?oldRow(existing):undefined;
+        });
+        if(replay){const result=await this.readable(()=>operationResult(this.store,table,replay));volumeFull(input.request,result);return result;}
+      }else{
+        const text=JSON.stringify(scope?payloadHeader(recordedInput):recordedInput),ref=scope?trajectories.append(scope,'tool_call',id,recordedInput):null;requestText=text;
+        if(ref)await trajectories.indexed(ref);
+        // The row and its timeline entry commit together.
+        await this.store.pg.transaction(async sql=>{
+          await sql`INSERT INTO task_tools (id, task_id, request, result, state, request_ref, request_sha256) VALUES (${id}, ${String(this.task.id)}, ${text}, NULL, 'pending', ${ref}, ${digest})`;
+          await traceOperation(this.store,String(this.task.id),{id,state:'pending',request:text,result:false});
+        });
+      }
     }
     if(request.type==='workspace_command'&&!key.startsWith('model:'))this.log({type:'phase',phase:'validate',operation_id:id,command:request.command,detail:`正在运行测试：${request.command}`});
     let response;
@@ -156,8 +184,23 @@ export class Workspace {
     let resultRef:string|null=null;
     if(scope){resultRef=trajectories.append(scope,'tool_result',id,storedResult);await trajectories.sync(resultRef);}
     await this.guard();
-    if(resultRef)this.store.run(`UPDATE ${table} SET state='completed',result=?,result_ref=? WHERE id=?`,conversation?null:JSON.stringify(payloadHeader(storedResult)),resultRef,id);
-    else this.store.run(`UPDATE ${table} SET state='completed',result=? WHERE id=?`,conversation?this.store.secrets.seal(storedResult,'conversation-operation:'+id+':result'):JSON.stringify(storedResult),id);
+    if(conversation){
+      const replay=await turnWrite(async()=>{
+        const stored=resultRef?null:this.store.secrets.seal(storedResult,'conversation-operation:'+id+':result');
+        const updated=await sql`UPDATE ${sql(table)} SET state='completed',result=${stored},result_ref=${resultRef}
+          WHERE id=${id} AND state<>'completed'`;
+        if(updated.count)return undefined;
+        const [existing]=await sql`SELECT * FROM ${sql(table)} WHERE id=${id}`;
+        return existing?oldRow(existing):undefined;
+      });
+      if(replay)result=await this.readable(()=>operationResult(this.store,table,replay));
+    }else{
+      const text=JSON.stringify(resultRef?payloadHeader(storedResult):storedResult);
+      await this.store.pg.transaction(async sql=>{
+        const updated=resultRef?await sql`UPDATE task_tools SET state='completed', result=${text}, result_ref=${resultRef} WHERE id=${id}`:await sql`UPDATE task_tools SET state='completed', result=${text} WHERE id=${id}`;
+        if(updated.count)await traceOperation(this.store,String(this.task.id),{id,state:'completed',request:requestText,result:true});
+      });
+    }
     // Model commands are logged by the agent loop together with the tool call; others (tests) are logged here.
     if(request.type==='workspace_command'&&!key.startsWith('model:'))this.log({type:'command',command:request.command,...result,output:clip(result.output)});
     // Locks a git process that ended abnormally left in the worktree, which the runner removed before this operation (#712).
@@ -168,8 +211,8 @@ export class Workspace {
   }
   // A recorded call whose file fails verification stops the task: running it again could repeat its effect. One whose
   // file was removed after its retention window (#671) cannot be answered either: a new attempt runs with new keys.
-  private readable<T>(read:()=>T):T{
-    try{return read();}
+  private async readable<T>(read:()=>Promise<T>):Promise<T>{
+    try{return await read();}
     catch(error){
       if(error instanceof TrajectoryError&&error.code==='trajectory_expired')stop('operation_result_expired','waiting_environment',`控制面中这次调用的记录已过保留期被删除：${error.detail}`);
       if(error instanceof TrajectoryError)stop('trajectory_unreadable',undefined,`${error.code}: ${error.detail}`);throw error;
@@ -179,7 +222,7 @@ export class Workspace {
   // a lost answer is safe to repeat.
   async deliver(request:any,{ssh,secrets}:{ssh?:SshGrantPayload;secrets?:SecretGrantPayload}={}){
     await this.guard();
-    useWorkspace(this.store,this.task,request.type);
+    await useWorkspace(this.store,this.task,request.type);
     let response:any;
     try {
       response=await this.manager.call('POST',`/v1/projects/${this.task.repository_id}/execute`,{operation_id:randomId(),generation:this.task.generation,
@@ -243,12 +286,12 @@ export class Workspace {
    * Returns null when this way is not available.
    */
   async plan(github:GitHub,commitSha:string,mirror:Mirror,also:string[],mode:WorktreeMode){
-    if(taskWorktree(this.store,this.task))return this.bind(github,commitSha,mirror,also,mode);
+    if(await taskWorktree(this.store,this.task))return this.bind(github,commitSha,mirror,also,mode);
     const listing=await this.listing(commitSha,mirror,`正在准备提交 ${commitSha}：工作区在任务第一次用到仓库文件时建立…`);if(!listing)return null;
     const packed=await this.transfer(commitSha,mirror,also);if(packed===null)return null;
     // Bindings of earlier workspaces of this task (an earlier attempt) end now: this workspace has none yet.
-    releaseWorktrees(this.store,String(this.task.id),'new_workspace',this.task.workspace_id);
-    planWorktree(this.store,this.task,commitSha,listing.tree_sha,mode,github.authorEmail());this.settled=undefined;
+    await releaseWorktrees(this.store,String(this.task.id),'new_workspace',this.task.workspace_id);
+    await planWorktree(this.store,this.task,commitSha,listing.tree_sha,mode,github.authorEmail());this.settled=undefined;
     return {...this.checkedOut(commitSha,listing,mirror,packed,'提交已就绪，worktree 在第一次用到文件时建立；共'),worktree:null};
   }
   /** The plan of the task's current workspace (#769), if it was prepared by plan(). */
@@ -261,8 +304,8 @@ export class Workspace {
     if(this.settled&&this.settled===this.task.workspace_id)return {};
     return serialized(`${this.task.id}:${this.task.workspace_id}`,async()=>{
       if(this.settled&&this.settled===this.task.workspace_id)return {};
-      const plan=taskPlan(this.store,this.task);
-      if(!plan||plan.state==='bound'&&taskWorktree(this.store,this.task)){this.settled=String(this.task.workspace_id);return {};}
+      const plan=await taskPlan(this.store,this.task);
+      if(!plan||plan.state==='bound'&&await taskWorktree(this.store,this.task)){this.settled=String(this.task.workspace_id);return {};}
       const taken=await this.take(plan.head_sha,plan.tree_sha,plan.mode,plan.author_email,'system');
       if(!taken)return {error:'workspace_unavailable',message:'No worktree could be made for this task on the project computer.'};
       this.settled=String(this.task.workspace_id);
@@ -275,9 +318,9 @@ export class Workspace {
    */
   private async take(commitSha:string,tree:string,mode:WorktreeMode,author:string|null,by:string){
     // Bindings of earlier workspaces of this task (an earlier attempt) end; one this workspace already took is checked again.
-    releaseWorktrees(this.store,String(this.task.id),'new_workspace',this.task.workspace_id);
-    const own=taskWorktree(this.store,this.task);
-    if(own&&(own.head_sha!==commitSha||own.tree_sha!==tree))releaseBinding(this.store,Number(own.id),'task_commit_changed');
+    await releaseWorktrees(this.store,String(this.task.id),'new_workspace',this.task.workspace_id);
+    const own=await taskWorktree(this.store,this.task);
+    if(own&&(own.head_sha!==commitSha||own.tree_sha!==tree))await releaseBinding(this.store,Number(own.id),'task_commit_changed');
     const offered=own&&own.head_sha===commitSha&&own.tree_sha===tree?[{id:own.worktree_id,binding:Number(own.id)}]:[];
     return this.handOver(commitSha,tree,mode,author,by,offered);
   }
@@ -291,33 +334,33 @@ export class Workspace {
    * the caller clones as before.
    */
   async observe(source:Row,commitSha:string,tree:string){
-    if(!taskWorktree(this.store,source))return null;
-    useWorkspace(this.store,this.task,'checkout');
+    if(!await taskWorktree(this.store,source))return null;
+    await useWorkspace(this.store,this.task,'checkout');
     return serialized(`${this.task.id}:${this.task.workspace_id}`,()=>this.handOver(commitSha,tree,'read',null,'system',[],{source_workspace_id:String(source.workspace_id)}));
   }
   /** This workspace's run is over (an observer's or the acceptance check's): the worktree it read may go to the next reader. */
-  releaseWorktree(reason:string){const own=taskWorktree(this.store,this.task);if(own)releaseBinding(this.store,Number(own.id),reason);}
+  async releaseWorktree(reason:string){const own=await taskWorktree(this.store,this.task);if(own)await releaseBinding(this.store,Number(own.id),reason);}
   /**
    * Hands a worktree to this workspace: the one offered (the workspace's own), else for a reader a free unchanged one made
    * for reading at the commit, else a new one. `extra` goes with each runner call. Null when none could be made.
    */
   private async handOver(commitSha:string,tree:string,mode:WorktreeMode,author:string|null,by:string,offered:{id:string;binding:number}[],extra:Record<string,string>={}){
     const repo=String(this.task.repository_id),email=author??undefined;
-    if(!offered.length&&mode==='read')for(const row of reusableWorktrees(this.store,repo,Number(this.task.generation),commitSha))
-      if(row.tree_sha===tree){const binding=claimWorktree(this.store,this.task,row,mode);if(binding){offered.push({id:row.id,binding});break;}}
+    if(!offered.length&&mode==='read')for(const row of await reusableWorktrees(this.store,repo,Number(this.task.generation),commitSha))
+      if(row.tree_sha===tree){const binding=await claimWorktree(this.store,this.task,row,mode);if(binding){offered.push({id:row.id,binding});break;}}
     for(const {id,binding} of offered){
       const bound=await this.call(`worktree:bind:${id}:${this.task.workspace_id}`,{type:'workspace_worktree_bind',worktree_id:id,sha:commitSha,tree_sha:tree,author_email:email,...extra});
-      if(!bound.error&&!bound.refused&&bound.tree_sha===tree)return this.bound(id,mode,true,commitSha,tree,by);
+      if(!bound.error&&!bound.refused&&bound.tree_sha===tree)return await this.bound(id,mode,true,commitSha,tree,by);
       // Changed by its last task, moved or gone: it is not offered again, and the task gets a new one.
-      refuseWorktree(this.store,repo,id,binding,String(bound.refused||'bind_failed'));
+      await refuseWorktree(this.store,repo,id,binding,String(bound.refused||'bind_failed'));
       // Shown in the console's snapshot block with the other preparation steps.
       this.log({type:'snapshot_progress',sha:commitSha,worktree_refused:{worktree_id:id,reason:bound.refused||bound.error,head:bound.head??null,changed_count:bound.changed_count??null},
         detail:`worktree ${id.slice(0,12)} 未通过交接核对（${bound.refused||bound.detail||bound.error}${bound.changed_count?`，有 ${bound.changed_count} 个文件改动`:''}），改为新建 worktree。`});
     }
-    const id=randomId(),binding=registerWorktree(this.store,this.task,id,mode,commitSha,tree);
+    const id=randomId(),binding=await registerWorktree(this.store,this.task,id,mode,commitSha,tree);
     const created=await this.call('worktree:create:'+id,{type:'workspace_worktree_create',worktree_id:id,sha:commitSha,tree_sha:tree,author_email:email,...extra});
-    if(created.error||created.refused||created.tree_sha!==tree){refuseWorktree(this.store,repo,id,binding,String(created.refused||'create_failed'));return null;}
-    return this.bound(id,mode,false,commitSha,tree,by);
+    if(created.error||created.refused||created.tree_sha!==tree){await refuseWorktree(this.store,repo,id,binding,String(created.refused||'create_failed'));return null;}
+    return await this.bound(id,mode,false,commitSha,tree,by);
   }
   /**
    * The task's own choice (#769), made by its controller or by its agent (`by`): an existing worktree of the project
@@ -331,9 +374,9 @@ export class Workspace {
     return serialized(`${this.task.id}:${this.task.workspace_id}`,()=>this.chooseNow(action,args,by,callId));
   }
   private async chooseNow(action:'use'|'create',args:{worktree_id?:string;mode?:string;on_changes?:string},by:string,callId:string):Promise<any>{
-    const plan=taskPlan(this.store,this.task),repo=String(this.task.repository_id);
+    const plan=await taskPlan(this.store,this.task),repo=String(this.task.repository_id);
     if(!plan)return {error:'workspace_not_selectable',message:'This task\'s workspace was prepared without the computer\'s git store; it cannot be chosen.'};
-    const held=taskWorktree(this.store,this.task);
+    const held=await taskWorktree(this.store,this.task);
     if(held)return {error:'workspace_already_bound',message:'This task already holds a worktree for this attempt; it keeps it.',worktree_id:held.worktree_id,mode:held.mode,head:held.head_sha};
     const mode=args.mode===undefined?plan.mode:args.mode;
     if(mode!=='read'&&mode!=='write')return {error:'invalid_arguments',message:'mode is read or write.'};
@@ -342,38 +385,38 @@ export class Workspace {
     if(onChanges!==undefined&&onChanges!=='reset'&&onChanges!=='keep_changes')return {error:'invalid_arguments',message:'on_changes is reset or keep_changes.'};
     if(onChanges==='keep_changes'&&mode!=='write')return {error:'workspace_mode_not_allowed',message:'Only a writer keeps a worktree\'s changes.'};
     if(action==='create'){
-      const id=randomId(),binding=registerWorktree(this.store,this.task,id,mode,plan.head_sha,plan.tree_sha);
+      const id=randomId(),binding=await registerWorktree(this.store,this.task,id,mode,plan.head_sha,plan.tree_sha);
       const created=await this.call('worktree:create:'+id,{type:'workspace_worktree_create',worktree_id:id,sha:plan.head_sha,tree_sha:plan.tree_sha,author_email:plan.author_email??undefined});
-      if(created.error||created.refused||created.tree_sha!==plan.tree_sha){refuseWorktree(this.store,repo,id,binding,String(created.refused||'create_failed'));return {error:'workspace_unavailable',message:String(created.detail||created.refused||created.error||'the worktree could not be made')};}
-      this.bound(id,mode,false,plan.head_sha,plan.tree_sha,by);
+      if(created.error||created.refused||created.tree_sha!==plan.tree_sha){await refuseWorktree(this.store,repo,id,binding,String(created.refused||'create_failed'));return {error:'workspace_unavailable',message:String(created.detail||created.refused||created.error||'the worktree could not be made')};}
+      await this.bound(id,mode,false,plan.head_sha,plan.tree_sha,by);
       return {worktree_id:id,mode,created:true,head:plan.head_sha,tree_sha:plan.tree_sha,changed_count:0,changed:[]};
     }
     if(!/^[a-f0-9]{48}$/.test(String(args.worktree_id||'')))return {error:'invalid_arguments',message:'worktree_id is the id list_workspaces shows.'};
-    const row=this.store.get("SELECT * FROM worktrees WHERE repository_id=? AND id=? AND generation=? AND state<>'removed'",repo,String(args.worktree_id),Number(this.task.generation));
+    const row=await liveWorktree(this.store,repo,String(args.worktree_id),Number(this.task.generation));
     // One the cleanup is removing right now is not listed, nor handed over: its directory may be gone the next moment.
     if(!row||workspaceRemoving(repo,row.id))return {error:'workspace_not_found',message:'No such worktree of this project on this computer; call list_workspaces.'};
     // A reader shares a worktree with other readers; a writer takes one nobody holds.
-    const binding=claimWorktree(this.store,this.task,row,mode,true,plan.head_sha,plan.tree_sha);
+    const binding=await claimWorktree(this.store,this.task,row,mode,true,plan.head_sha,plan.tree_sha);
     if(binding===null)return {error:'workspace_busy',message:mode==='write'?'Another unfinished task holds this worktree; a writer needs one nobody holds.':'An unfinished task holds this worktree for writing.'};
     const bound=await this.call(`worktree:use:${callId}`,{type:'workspace_worktree_bind',worktree_id:row.id,sha:plan.head_sha,tree_sha:plan.tree_sha,author_email:plan.author_email??undefined,...(onChanges?{on_changes:onChanges}:{})});
     if(bound.error||bound.refused||bound.tree_sha!==plan.tree_sha){
       // A refused choice changes nothing: the worktree stays as it is for others; one that is gone is not listed again.
-      if(bound.refused==='workspace_missing')refuseWorktree(this.store,repo,row.id,binding,'workspace_missing');else releaseBinding(this.store,binding,'choice_refused');
+      if(bound.refused==='workspace_missing')await refuseWorktree(this.store,repo,row.id,binding,'workspace_missing');else await releaseBinding(this.store,binding,'choice_refused');
       const refused=bound.refused||'workspace_unavailable';
       return {error:refused,head:bound.head??null,tree_sha:bound.tree_sha??null,changed_count:bound.changed_count??null,changed:bound.changed??undefined,...(bound.detail?{detail:String(bound.detail)}:{}),
         message:refused==='workspace_mismatch'?`This worktree is at ${bound.head}, not at the task's commit ${plan.head_sha}${mode==='write'?'; on_changes reset restores it to the task\'s commit (saving its changes as a patch)':''}.`
           :refused==='workspace_dirty'?`This worktree has ${bound.changed_count} changed files${mode==='write'?'; choose on_changes reset (saves them as a patch, then restores the worktree) or keep_changes (work on top of them)':'; a reader only takes an unchanged one'}.`
           :refused==='workspace_missing'?'This worktree is gone from the computer.':'The runner could not hand the worktree over.'};
     }
-    if(onChanges==='reset')worktreeRestored(this.store,repo,row.id,plan.head_sha,plan.tree_sha);
-    this.bound(row.id,mode,true,plan.head_sha,plan.tree_sha,by,onChanges,bound.saved);
+    if(onChanges==='reset')await worktreeRestored(this.store,repo,row.id,plan.head_sha,plan.tree_sha);
+    await this.bound(row.id,mode,true,plan.head_sha,plan.tree_sha,by,onChanges,bound.saved);
     return {worktree_id:row.id,mode,head:bound.head,tree_sha:bound.tree_sha,changed_count:bound.changed_count,changed:bound.changed,...(bound.saved?{saved_changes:bound.saved}:{})};
   }
   // The task history's evidence of which worktree this run uses at which commit, and who chose it.
-  private bound(id:string,mode:WorktreeMode,reused:boolean,head:string,tree:string,by:string,onChanges?:string,saved?:any){
-    traceEvent(this.store,String(this.task.id),'workspace_bound',{worktree_id:id,workspace_id:this.task.workspace_id,mode,reused,head_sha:head,tree_sha:tree,attempt:this.task.attempt,decided_by:by,...(onChanges?{on_changes:onChanges}:{}),...(saved?{saved_changes:saved}:{})},this.task.trace_run_id);
-    if(taskPlan(this.store,this.task)){
-      decidePlan(this.store,this.task,'bound',by);
+  private async bound(id:string,mode:WorktreeMode,reused:boolean,head:string,tree:string,by:string,onChanges?:string,saved?:any){
+    await traceEvent(this.store,String(this.task.id),'workspace_bound',{worktree_id:id,workspace_id:this.task.workspace_id,mode,reused,head_sha:head,tree_sha:tree,attempt:this.task.attempt,decided_by:by,...(onChanges?{on_changes:onChanges}:{}),...(saved?{saved_changes:saved}:{})},this.task.trace_run_id);
+    if(await taskPlan(this.store,this.task)){
+      await decidePlan(this.store,this.task,'bound',by);
       this.log({type:'workspace_chosen',decided_by:by,choice:reused?'use':'create',worktree_id:id,mode,head,...(onChanges?{on_changes:onChanges}:{}),...(saved?{saved_changes:saved}:{}),
         detail:`${who(by)}${reused?`选用 worktree ${id.slice(0,12)}`:`新建 worktree ${id.slice(0,12)}`}（${mode==='read'?'读':'写'}，提交 ${head.slice(0,7)}）${onChanges==='reset'?`，先还原${saved?`，原有改动（${saved.count} 个文件）已保存到 ${saved.path}`:''}`:onChanges==='keep_changes'?'，保留其中的改动':''}。`});
     }
@@ -390,12 +433,12 @@ export class Workspace {
     const listing=await this.listing(commitSha,mirror,`正在把工作区移到新提交 ${commitSha}…`);if(!listing)return null;
     const packed=await this.transfer(commitSha,mirror,also);if(packed===null)return null;
     // A workspace without its worktree yet follows the new commit by its plan alone (#769).
-    const plan=taskPlan(this.store,this.task);
-    if(plan&&plan.state!=='bound'){movePlan(this.store,this.task,commitSha,listing.tree_sha);return {...this.checkedOut(commitSha,listing,mirror,packed,'已改为新提交，worktree 在第一次用到文件时建立；共'),previous_sha:plan.head_sha,saved:null};}
+    const plan=await taskPlan(this.store,this.task);
+    if(plan&&plan.state!=='bound'){await movePlan(this.store,this.task,commitSha,listing.tree_sha);return {...this.checkedOut(commitSha,listing,mirror,packed,'已改为新提交，worktree 在第一次用到文件时建立；共'),previous_sha:plan.head_sha,saved:null};}
     const moved=await this.call(`advance:${key}:${commitSha}`,{type:'workspace_advance',sha:commitSha,tree_sha:listing.tree_sha});
     if(moved.error||moved.tree_sha!==listing.tree_sha)return null;
     // The task now works on the new commit: list_workspaces compares worktrees with it, its own included.
-    if(plan)movePlan(this.store,this.task,commitSha,listing.tree_sha);
+    if(plan)await movePlan(this.store,this.task,commitSha,listing.tree_sha);
     return {...this.checkedOut(commitSha,listing,mirror,packed,'已移到新提交'),previous_sha:String(moved.previous_sha),saved:moved.saved??null};
   }
   // The files of a commit the mirror holds, after the checks every checkout makes; null when the mirror lacks it.
@@ -568,12 +611,12 @@ export class Workspace {
     const enriched={...result,...(headMatches!==undefined?{head_matches_baseline:headMatches}:{})};
     // Finalizing unchanged files can mint a different commit timestamp. Observers and Publisher must keep the exact
     // collected writer commit while its tree and execution baseline are unchanged.
-    const pinned=this.store.get(`SELECT h.data,r.run_context FROM role_run_events e JOIN task_runs r ON r.id=e.run_id
-      JOIN task_history h ON ${eventHistory}
-      WHERE e.task_id=? AND e.type='ended' AND e.category='completed' AND r.role='dev'
+    const sql=this.store.pg.sql,[pinned]=await sql`SELECT h.data,r.run_context FROM role_run_events e JOIN task_runs r ON r.id=e.run_id
+      JOIN task_history h ON ${sql.unsafe(eventHistory)}
+      WHERE e.task_id=${String(this.task.id)} AND e.type='ended' AND e.category='completed' AND r.role='dev'
         AND r.revision=(SELECT revision FROM task_records WHERE task_id=e.task_id)
-      ORDER BY ${historyOrder} DESC LIMIT 1`,this.task.id);
-    if(pinned){const output=JSON.parse(historyData(this.store,pinned)).data,candidate=output.candidate_ref?.kind==='code'?output.candidate_ref:output.source_snapshot,ctx=JSON.parse(pinned.run_context??'{}'),base=executionBaseline(this.task);
+      ORDER BY ${sql.unsafe(historyOrder)} DESC LIMIT 1`;
+    if(pinned){const output=JSON.parse(await historyData(this.store,pinned)).data,candidate=output.candidate_ref?.kind==='code'?output.candidate_ref:output.source_snapshot,ctx=JSON.parse(pinned.run_context??'{}'),base=executionBaseline(this.task);
       const source=base&&/^[a-f0-9]{40}$/.test(base)?'commit:'+base:'contract:revision:'+ctx.contract_revision;
       if(candidate?.commit_sha&&candidate.tree_hash===enriched.tree_sha&&ctx.source_ref===source)return {...enriched,local_sha:candidate.commit_sha};}
     return enriched;
@@ -603,3 +646,4 @@ export class Workspace {
     return files;
   }
 }
+import { withConversationTurn } from '../roles/repo/conversations.js';

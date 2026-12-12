@@ -1,11 +1,15 @@
 import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { randomId } from '../core/security.js';
 import { registeredRedactor } from '../core/redaction.js';
 import { stop, TaskError } from '../agent/common.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { GitHub, renewBeforeMs } from '../github/client.js';
-import { installationExecutionDenied } from '../installations/archive.js';
+import { executionDenials } from '../installations/archive.js';
+import { registeredProject } from '../projects/registry.js';
+import { readAccount } from '../tasks/repo/reads.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
 import {
   isWorkflowFilePath,
@@ -42,14 +46,14 @@ type Connected = {
   repoPermissions: Record<string, unknown> | null;
 };
 
-const installationRevision = (store: Store, repo: Row) =>
-  store.get(
-    `SELECT i.revision FROM installed_repositories r
+const installationRevision = async (store: Store, repo: Row) => {
+  const [row] = await store.pg.sql`SELECT i.revision FROM installed_repositories r
      JOIN github_installations i ON i.account_id=r.account_id AND i.installation_id=r.installation_id
-     WHERE r.account_id=? AND r.repository_id=?`,
-    repo.account_id,
-    repo.id,
-  )?.revision ?? null;
+     WHERE r.account_id=${String(repo.account_id)} AND r.repository_id=${String(repo.id)} ORDER BY i.ref LIMIT 1`;
+  return row ? Number(row.revision) : null;
+};
+// An enabled project's repository row (id, full name, owner, account), from the identity directory.
+const enabledProject = (store: Store, id: string) => store.directory.project(id)?.enabled ? registeredProject(store, id) : undefined;
 
 export interface ActionsScheduleGuardOptions {
   apiUrl?: string;
@@ -99,6 +103,9 @@ export class ActionsScheduleGuard {
   private readonly lateCheckIntervalMs: number;
   private readonly dispatchLookupDelayMs: number;
   private readonly cancelSettleMs: number;
+
+  /** The guard's statements on PostgreSQL; each one outside a transaction commits on its own. */
+  private get db() { return oldSql(this.store.pg); }
 
   constructor(readonly store: Store, options: ActionsScheduleGuardOptions = {}) {
     this.apiUrl = options.apiUrl || 'https://api.github.com';
@@ -152,24 +159,13 @@ export class ActionsScheduleGuard {
 
   /** Immediately forces a trusted default-branch scan for a single repository (used by console/management API). */
   async scanRepository(repositoryId: string, options: { force?: boolean } = {}): Promise<{ scanned: boolean; error?: string | null }> {
-    const repo = this.store.get(
-      'SELECT r.* FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE r.id=? AND p.enabled=1',
-      repositoryId,
-    );
+    const repo = enabledProject(this.store, repositoryId);
     if (!repo) return { scanned: false, error: 'project_disabled' };
     const nowMs = this.now();
-    ensureScheduleGuardState(this.store, repositoryId, nowMs);
-    if (options.force !== false) requestScheduleGuardScan(this.store, repositoryId, nowMs, false);
+    await ensureScheduleGuardState(this.store, repositoryId, nowMs);
+    if (options.force !== false) await requestScheduleGuardScan(this.store, repositoryId, nowMs, false);
     const lease = randomId();
-    if (
-      !this.store.run(
-        'UPDATE actions_schedule_guard_state SET lease=?, lease_until=? WHERE repository_id=? AND lease_until<=?',
-        lease,
-        nowMs + LEASE_TTL_MS,
-        repositoryId,
-        nowMs,
-      ).changes
-    ) {
+    if (!await this.claimLease(repositoryId, lease, nowMs)) {
       return { scanned: false, error: 'schedule_guard_busy' };
     }
     try {
@@ -180,7 +176,7 @@ export class ActionsScheduleGuard {
     } catch (error) {
       await this.drop(repositoryId);
       const code = error instanceof TaskError ? error.code : 'schedule_guard_scan_failed';
-      this.store.run(
+      await this.db.run(
         'UPDATE actions_schedule_guard_state SET last_error=?, next_scan_at_ms=?, scan_needed=0, updated_at=? WHERE repository_id=? AND lease=?',
         code,
         this.now() + this.scanIntervalMs,
@@ -190,19 +186,32 @@ export class ActionsScheduleGuard {
       );
       return { scanned: false, error: code };
     } finally {
-      this.store.run(
-        'UPDATE actions_schedule_guard_state SET lease=NULL, lease_until=0 WHERE repository_id=? AND lease=?',
-        repositoryId,
-        lease,
-      );
+      await this.releaseLease(repositoryId, lease);
     }
   }
 
+  /**
+   * Takes the repository's lease unless another scan or tick holds an unexpired one. One conditional UPDATE: PostgreSQL
+   * locks the row, and a concurrent claim re-reads it after this one commits and then finds the lease taken.
+   */
+  private async claimLease(repositoryId: string, lease: string, nowMs: number): Promise<boolean> {
+    return (await this.db.run(
+      'UPDATE actions_schedule_guard_state SET lease=?, lease_until=? WHERE repository_id=? AND lease_until<=?',
+      lease,
+      nowMs + LEASE_TTL_MS,
+      repositoryId,
+      nowMs,
+    )).changes > 0;
+  }
+
+  private async releaseLease(repositoryId: string, lease: string): Promise<void> {
+    await this.db.run('UPDATE actions_schedule_guard_state SET lease=NULL, lease_until=0 WHERE repository_id=? AND lease=?', repositoryId, lease);
+  }
+
   private async work(): Promise<void> {
-    if (!this.store.hasTable('actions_schedule_guard_state')) return;
-    const repos = this.store.all(
-      'SELECT r.* FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE p.enabled=1',
-    );
+    const repos = this.store.directory.projects().filter(p => p.enabled).map(p => registeredProject(this.store, p.id)!);
+    // Every project's installation in one read; the GitHub client checks it again before each request.
+    const denied = await executionDenials(this.store, repos.map(r => ({ account_id: String(r.account_id), repository_id: String(r.id) })));
     const enabledIds = new Set(repos.map(r => String(r.id)));
     for (const id of [...this.clients.keys()]) {
       if (!enabledIds.has(id)) await this.drop(id);
@@ -211,38 +220,28 @@ export class ActionsScheduleGuard {
     for (const repo of repos) {
       if (this.closing) break;
       const repoId = String(repo.id);
-      if (installationExecutionDenied(this.store, String(repo.account_id), repoId)) {
+      if (denied.has(`${repo.account_id}\n${repoId}`)) {
         await this.drop(repoId);
         continue;
       }
       const nowMs = this.now();
-      const state = ensureScheduleGuardState(this.store, repoId, nowMs);
-      const settings = getActionsScheduleGuardSettings(this.store, repoId);
+      const state = await ensureScheduleGuardState(this.store, repoId, nowMs);
+      const settings = await getActionsScheduleGuardSettings(this.store, repoId);
 
       const needsScan = Boolean(state.scan_needed) || (settings.enabled && Number(state.next_scan_at_ms) <= nowMs);
       const hasPendingCancel = Boolean(
-        this.store.get(
+        await this.db.get(
           "SELECT 1 FROM actions_schedule_guard_cancels WHERE repository_id=? AND decision='pending' LIMIT 1",
           repoId,
         ),
       );
-      const hasDueDispatch = settings.enabled && this.hasLocalDueCandidate(repoId, settings, state, nowMs);
-      const hasLateFallbackPoll = settings.enabled && settings.cancel_late_duplicate && this.hasActiveDispatchForLatePoll(repoId, nowMs);
+      const hasDueDispatch = settings.enabled && await this.hasLocalDueCandidate(repoId, settings, state, nowMs);
+      const hasLateFallbackPoll = settings.enabled && settings.cancel_late_duplicate && await this.hasActiveDispatchForLatePoll(repoId, nowMs);
 
       if (!needsScan && !hasPendingCancel && !hasDueDispatch && !hasLateFallbackPoll) continue;
 
       const lease = randomId();
-      if (
-        !this.store.run(
-          'UPDATE actions_schedule_guard_state SET lease=?, lease_until=? WHERE repository_id=? AND lease_until<=?',
-          lease,
-          nowMs + LEASE_TTL_MS,
-          repoId,
-          nowMs,
-        ).changes
-      ) {
-        continue;
-      }
+      if (!await this.claimLease(repoId, lease, nowMs)) continue;
 
       try {
         await this.processRepository(repo, lease, { needsScan, hasPendingCancel, hasDueDispatch, hasLateFallbackPoll });
@@ -252,7 +251,7 @@ export class ActionsScheduleGuard {
         const backoffMs = error instanceof TaskError && error.code === 'github_rate_limited' && error.retryAfterMs
           ? Math.max(60_000, Math.min(error.retryAfterMs, this.scanIntervalMs))
           : this.scanIntervalMs;
-        this.store.run(
+        await this.db.run(
           'UPDATE actions_schedule_guard_state SET last_error=?, next_scan_at_ms=?, scan_needed=0, updated_at=? WHERE repository_id=? AND lease=?',
           code,
           this.now() + backoffMs,
@@ -261,28 +260,24 @@ export class ActionsScheduleGuard {
           lease,
         );
       } finally {
-        this.store.run(
-          'UPDATE actions_schedule_guard_state SET lease=NULL, lease_until=0 WHERE repository_id=? AND lease=?',
-          repoId,
-          lease,
-        );
+        await this.releaseLease(repoId, lease);
       }
     }
   }
 
-  private hasLocalDueCandidate(
+  private async hasLocalDueCandidate(
     repoId: string,
     settings: ActionsScheduleGuardSettings,
     state: ActionsScheduleGuardStateRow,
     nowMs: number,
-  ): boolean {
-    const policy = this.store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
+  ): Promise<boolean> {
+    const policy = await readPolicy(this.store, repoId);
     if (!policy?.enabled || !covers(projectCeiling(this.store, repoId, policy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING)) {
       return false;
     }
     if (state.actions_permission && !['write', 'admin'].includes(state.actions_permission)) return false;
 
-    const rows = this.store.all(
+    const rows = await this.db.all(
       'SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?',
       repoId,
     );
@@ -302,38 +297,39 @@ export class ActionsScheduleGuard {
       const baselineMs = Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms));
       const due = resolveDueWorkflowCycle(crons, nowMs, graceMs, baselineMs, maxStaleLagMs);
       if (!due) continue;
-      if (
-        this.store.get(
-          'SELECT 1 FROM actions_schedule_guard_dispatches WHERE repository_id=? AND workflow_path=? AND cycle_key=?',
-          repoId,
-          wfPath,
-          due.cycleKey,
-        )
-      ) {
-        continue;
-      }
-      if (
-        due.subGrace
-        && this.store.get(
-          `SELECT 1 FROM actions_schedule_guard_dispatches
-           WHERE repository_id=? AND workflow_path=? AND state IN ('inflight','dispatched','unknown') AND dispatched_at_ms > ?`,
-          repoId,
-          wfPath,
-          nowMs - graceMs,
-        )
-      ) {
-        continue;
-      }
+      if (await this.cycleHandled(repoId, wfPath, due, nowMs - graceMs)) continue;
       return true;
     }
     return false;
   }
 
-  private hasActiveDispatchForLatePoll(repoId: string, nowMs: number): boolean {
+  /**
+   * Whether the due cycle already has a dispatch row (dispatched, skipped or observed), or, inside the grace period, the
+   * workflow has a recent fallback dispatch.
+   */
+  private async cycleHandled(repoId: string, wfPath: string, due: { cycleKey: string; subGrace?: boolean }, recentAfterMs: number): Promise<boolean> {
+    if (await this.db.get(
+      'SELECT 1 FROM actions_schedule_guard_dispatches WHERE repository_id=? AND workflow_path=? AND cycle_key=?',
+      repoId,
+      wfPath,
+      due.cycleKey,
+    )) {
+      return true;
+    }
+    return Boolean(due.subGrace && await this.db.get(
+      `SELECT 1 FROM actions_schedule_guard_dispatches
+       WHERE repository_id=? AND workflow_path=? AND state IN ('inflight','dispatched','unknown') AND dispatched_at_ms > ?`,
+      repoId,
+      wfPath,
+      recentAfterMs,
+    ));
+  }
+
+  private async hasActiveDispatchForLatePoll(repoId: string, nowMs: number): Promise<boolean> {
     const cutoff = nowMs - this.lateCheckIntervalMs;
     const minDispatched = nowMs - 6 * 3600_000;
     return Boolean(
-      this.store.get(
+      await this.db.get(
         `SELECT 1 FROM actions_schedule_guard_dispatches
          WHERE repository_id=?
            AND state='dispatched'
@@ -351,8 +347,8 @@ export class ActionsScheduleGuard {
 
   private async client(repo: Row, lease: string, refresh = false): Promise<Connected> {
     const repoId = String(repo.id);
-    const account = this.store.get('SELECT type, credentials FROM accounts WHERE id=?', repo.account_id);
-    const installation = installationRevision(this.store, repo);
+    const account = await readAccount(this.store, String(repo.account_id), true);
+    const installation = await installationRevision(this.store, repo);
     const held = this.clients.get(repoId);
     if (held) {
       const known = held.github.repository;
@@ -377,17 +373,17 @@ export class ActionsScheduleGuard {
     const scan = { lease };
     const guard = async () => {
       if (this.closing) stop('schedule_guard_closing');
-      const policy = this.store.get('SELECT enabled FROM policies WHERE repository_id=?', repoId);
+      const policy = await readPolicy(this.store, repoId);
       if (!policy?.enabled) stop('repository_policy_disabled');
       const nowMs = this.now();
       if (
-        !this.store.run(
+        !(await this.db.run(
           'UPDATE actions_schedule_guard_state SET lease_until=? WHERE repository_id=? AND lease=? AND lease_until>?',
           nowMs + LEASE_TTL_MS,
           repoId,
           scan.lease,
           nowMs,
-        ).changes
+        )).changes
       ) {
         stop('schedule_guard_lease_lost');
       }
@@ -418,7 +414,7 @@ export class ActionsScheduleGuard {
 
   private async syncPreflightMetadata(repo: Row, connected: Connected): Promise<ActionsScheduleGuardStateRow> {
     const repoId = String(repo.id);
-    const account = this.store.get('SELECT type FROM accounts WHERE id=?', repo.account_id);
+    const account = await readAccount(this.store, String(repo.account_id));
     const accountType = account?.type ? String(account.type) : null;
     const github = connected.github;
     let actionsPermission: string | null = null;
@@ -441,7 +437,7 @@ export class ActionsScheduleGuard {
       }
     }
 
-    this.store.run(
+    await this.db.run(
       `UPDATE actions_schedule_guard_state
        SET default_branch=?, account_type=?, actions_permission=?, contents_permission=?,
            has_workflow_run_webhook=?, has_push_webhook=?, updated_at=?
@@ -455,7 +451,11 @@ export class ActionsScheduleGuard {
       new Date(this.now()).toISOString(),
       repoId,
     );
-    return this.store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repoId) as unknown as ActionsScheduleGuardStateRow;
+    return this.state(repoId);
+  }
+
+  private async state(repoId: string): Promise<ActionsScheduleGuardStateRow> {
+    return await this.db.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repoId) as unknown as ActionsScheduleGuardStateRow;
   }
 
   private canWriteActions(state: ActionsScheduleGuardStateRow): boolean {
@@ -485,8 +485,8 @@ export class ActionsScheduleGuard {
       await this.scanWorkflows(github, repo, lease, Boolean(state.scan_needed));
     }
 
-    const freshSettings = getActionsScheduleGuardSettings(this.store, repoId);
-    const freshState = this.store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repoId) as unknown as ActionsScheduleGuardStateRow;
+    const freshSettings = await getActionsScheduleGuardSettings(this.store, repoId);
+    const freshState = await this.state(repoId);
 
     if (freshSettings.enabled) {
       await this.checkDueWorkflows(github, repo, freshSettings, freshState);
@@ -500,16 +500,25 @@ export class ActionsScheduleGuard {
   private async scanWorkflows(github: GitHub, repo: Row, lease: string, force: boolean): Promise<void> {
     const repoId = String(repo.id);
     const nowMs = this.now();
-    const state = this.store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repoId) as unknown as ActionsScheduleGuardStateRow;
-    if (!this.canReadContents(state)) {
-      this.store.run(
-        'UPDATE actions_schedule_guard_state SET last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=? WHERE repository_id=? AND lease=?',
+    const state = await this.state(repoId);
+    // Records the scan only while it still holds the lease; the workflows it found replace the stored ones in the same
+    // transaction, so a scan that lost its lease writes nothing.
+    const finish = (sha: string | null | undefined, workflows?: readonly ParsedScheduledWorkflow[]) => this.store.pg.transaction(async () => {
+      const held = await this.db.run(
+        `UPDATE actions_schedule_guard_state
+         SET ${sha === undefined ? '' : 'last_scanned_sha=?, '}last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=?
+         WHERE repository_id=? AND lease=?`,
+        ...(sha === undefined ? [] : [sha]),
         nowMs,
         nowMs + this.scanIntervalMs,
         new Date(nowMs).toISOString(),
         repoId,
         lease,
       );
+      if (held.changes && workflows) await saveScannedScheduledWorkflows(this.store, repoId, sha ?? null, workflows, nowMs);
+    });
+    if (!this.canReadContents(state)) {
+      await finish(undefined);
       return;
     }
 
@@ -519,27 +528,12 @@ export class ActionsScheduleGuard {
       : null;
 
     if (!headSha) {
-      saveScannedScheduledWorkflows(this.store, repoId, null, [], nowMs);
-      this.store.run(
-        'UPDATE actions_schedule_guard_state SET last_scanned_sha=NULL, last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=? WHERE repository_id=? AND lease=?',
-        nowMs,
-        nowMs + this.scanIntervalMs,
-        new Date(nowMs).toISOString(),
-        repoId,
-        lease,
-      );
+      await finish(null, []);
       return;
     }
 
     if (!force && state.last_scanned_sha === headSha && Number(state.last_scanned_at_ms) > 0) {
-      this.store.run(
-        'UPDATE actions_schedule_guard_state SET last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=? WHERE repository_id=? AND lease=?',
-        nowMs,
-        nowMs + this.scanIntervalMs,
-        new Date(nowMs).toISOString(),
-        repoId,
-        lease,
-      );
+      await finish(undefined);
       return;
     }
 
@@ -550,16 +544,7 @@ export class ActionsScheduleGuard {
       if (wf) parsed.push(wf);
     }
     parsed.sort((a, b) => a.workflow_path.localeCompare(b.workflow_path, 'en'));
-    saveScannedScheduledWorkflows(this.store, repoId, headSha, parsed, nowMs);
-    this.store.run(
-      'UPDATE actions_schedule_guard_state SET last_scanned_sha=?, last_scanned_at_ms=?, next_scan_at_ms=?, scan_needed=0, last_error=NULL, updated_at=? WHERE repository_id=? AND lease=?',
-      headSha,
-      nowMs,
-      nowMs + this.scanIntervalMs,
-      new Date(nowMs).toISOString(),
-      repoId,
-      lease,
-    );
+    await finish(headSha, parsed);
   }
 
   private async readWorkflowFilesFromTrustedCommit(
@@ -633,13 +618,14 @@ export class ActionsScheduleGuard {
     state: ActionsScheduleGuardStateRow,
   ): Promise<void> {
     const repoId = String(repo.id);
-    const policy = this.store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
+    const policy = await readPolicy(this.store, repoId);
     if (!policy?.enabled || !settings.enabled) return;
     if (!covers(projectCeiling(this.store, repoId, policy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING)) return;
     if (!this.canWriteActions(state)) return;
 
-    const rows = this.store.all(
-      'SELECT * FROM actions_schedule_guard_workflows WHERE repository_id=? ORDER BY workflow_path ASC',
+    // COLLATE "C": SQLite ordered the paths by their bytes.
+    const rows = await this.db.all(
+      'SELECT * FROM actions_schedule_guard_workflows WHERE repository_id=? ORDER BY workflow_path COLLATE "C" ASC',
       repoId,
     );
     const excluded = new Set(settings.excluded_workflows.map(w => w.toLowerCase()));
@@ -662,29 +648,7 @@ export class ActionsScheduleGuard {
       const baselineMs = Math.max(Number(state.activated_at_ms), Number(row.first_seen_at_ms));
       const due = resolveDueWorkflowCycle(crons, nowMs, graceMs, baselineMs, maxStaleLagMs);
       if (!due) continue;
-
-      if (
-        this.store.get(
-          'SELECT 1 FROM actions_schedule_guard_dispatches WHERE repository_id=? AND workflow_path=? AND cycle_key=?',
-          repoId,
-          wfPath,
-          due.cycleKey,
-        )
-      ) {
-        continue;
-      }
-      if (
-        due.subGrace
-        && this.store.get(
-          `SELECT 1 FROM actions_schedule_guard_dispatches
-           WHERE repository_id=? AND workflow_path=? AND state IN ('inflight','dispatched','unknown') AND dispatched_at_ms > ?`,
-          repoId,
-          wfPath,
-          nowMs - graceMs,
-        )
-      ) {
-        continue;
-      }
+      if (await this.cycleHandled(repoId, wfPath, due, nowMs - graceMs)) continue;
 
       // Confirm live on GitHub right before dispatching.
       const listing = await github.request(
@@ -695,7 +659,7 @@ export class ActionsScheduleGuard {
       );
       if (!listing) {
         // Workflow file not found on GitHub Actions API: schedule a fresh default-branch scan.
-        requestScheduleGuardScan(this.store, repoId, nowMs, false);
+        await requestScheduleGuardScan(this.store, repoId, nowMs, false);
         continue;
       }
       const runs = Array.isArray(listing.workflow_runs) ? listing.workflow_runs : [];
@@ -710,11 +674,11 @@ export class ActionsScheduleGuard {
       const scheduleRun = cycleRuns.find((r: any) => String(r?.event || '').toLowerCase() === 'schedule');
       if (scheduleRun) {
         const nowIso = new Date(this.now()).toISOString();
-        this.store.run(
-          `INSERT OR IGNORE INTO actions_schedule_guard_dispatches
+        await this.db.run(
+          `INSERT INTO actions_schedule_guard_dispatches
             (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
              cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, observed_run_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', 'schedule_already_ran', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', 'schedule_already_ran', ?, ?, ?) ON CONFLICT DO NOTHING`,
           `asgd_${randomId().slice(0, 16)}`,
           repoId,
           wfPath,
@@ -728,7 +692,7 @@ export class ActionsScheduleGuard {
           nowIso,
           nowIso,
         );
-        pruneScheduleGuardHistory(this.store, repoId, this.now());
+        await pruneScheduleGuardHistory(this.store, repoId, this.now());
         continue;
       }
 
@@ -740,11 +704,11 @@ export class ActionsScheduleGuard {
       if (activeOrSuccess) {
         const st = String(activeOrSuccess.status || '').toLowerCase();
         const nowIso = new Date(this.now()).toISOString();
-        this.store.run(
-          `INSERT OR IGNORE INTO actions_schedule_guard_dispatches
+        await this.db.run(
+          `INSERT INTO actions_schedule_guard_dispatches
             (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
              cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, observed_run_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
           `asgd_${randomId().slice(0, 16)}`,
           repoId,
           wfPath,
@@ -759,13 +723,13 @@ export class ActionsScheduleGuard {
           nowIso,
           nowIso,
         );
-        pruneScheduleGuardHistory(this.store, repoId, this.now());
+        await pruneScheduleGuardHistory(this.store, repoId, this.now());
         continue;
       }
 
-      // Re-verify live policy/settings immediately before sending workflow_dispatch.
-      const recheckPolicy = this.store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
-      const recheckSettings = getActionsScheduleGuardSettings(this.store, repoId);
+      // Re-verify live policy/settings immediately before sending workflow_dispatch: the policy PostgreSQL has now.
+      const recheckPolicy = await readPolicy(this.store, repoId);
+      const recheckSettings = await getActionsScheduleGuardSettings(this.store, repoId);
       if (
         !recheckPolicy?.enabled
         || !recheckSettings.enabled
@@ -793,40 +757,43 @@ export class ActionsScheduleGuard {
     const nowIso = new Date(dispatchedAtMs).toISOString();
     const dispatchKey = `schedule_guard:${wfPath}:${due.cycleKey}`;
 
-    const inserted = this.store.run(
-      `INSERT OR IGNORE INTO actions_schedule_guard_dispatches
-        (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
-         cycle_at_ms, next_cycle_at_ms, grace_minutes, state, dispatched_at_ms, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'inflight', ?, ?, ?)`,
-      dispatchId,
-      repoId,
-      wfPath,
-      wfBasename,
-      defaultBranch,
-      due.cycleKey,
-      due.cycleAtMs,
-      due.nextCycleAtMs,
-      graceMinutes,
-      dispatchedAtMs,
-      nowIso,
-      nowIso,
-    );
-    if (!inserted.changes) return;
-
-    const botDispatchId = recordBotWorkflowDispatch(this.store, {
-      repositoryId: repoId,
-      taskId: null,
-      triggerId: null,
-      source: 'schedule_guard',
-      dispatchKey,
-      workflow: wfPath,
-      ref: defaultBranch,
-      state: 'inflight',
-      dispatchedAtMs,
+    // Claims the cycle: the in-flight row (unique per workflow and cycle) and its bot dispatch record commit together
+    // before GitHub is called; a concurrent claim of the same cycle waits for this one and then inserts nothing.
+    const botDispatchId = await this.store.pg.transaction(async () => {
+      const inserted = await this.db.run(
+        `INSERT INTO actions_schedule_guard_dispatches
+          (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
+           cycle_at_ms, next_cycle_at_ms, grace_minutes, state, dispatched_at_ms, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'inflight', ?, ?, ?) ON CONFLICT DO NOTHING`,
+        dispatchId,
+        repoId,
+        wfPath,
+        wfBasename,
+        defaultBranch,
+        due.cycleKey,
+        due.cycleAtMs,
+        due.nextCycleAtMs,
+        graceMinutes,
+        dispatchedAtMs,
+        nowIso,
+        nowIso,
+      );
+      if (!inserted.changes) return null;
+      const botId = await recordBotWorkflowDispatch(this.store, {
+        repositoryId: repoId,
+        taskId: null,
+        triggerId: null,
+        source: 'schedule_guard',
+        dispatchKey,
+        workflow: wfPath,
+        ref: defaultBranch,
+        state: 'inflight',
+        dispatchedAtMs,
+      });
+      await this.db.run('UPDATE actions_schedule_guard_dispatches SET bot_dispatch_id=? WHERE id=?', botId, dispatchId);
+      return botId;
     });
-    if (botDispatchId) {
-      this.store.run('UPDATE actions_schedule_guard_dispatches SET bot_dispatch_id=? WHERE id=?', botDispatchId, dispatchId);
-    }
+    if (botDispatchId === null) return;
 
     try {
       const response = await github.withPermissions({ actions: 'write' }, writeToken =>
@@ -858,63 +825,64 @@ export class ActionsScheduleGuard {
 
       const doneMs = this.now();
       const doneIso = new Date(doneMs).toISOString();
-      this.store.run(
-        `UPDATE actions_schedule_guard_dispatches
-         SET state='dispatched', reason='delayed_schedule_fallback', dispatch_run_id=?, dispatch_html_url=?,
-             dispatched_at_ms=?, dispatched_at=?, updated_at=?
-         WHERE id=?`,
-        runId,
-        htmlUrl,
-        dispatchedAtMs,
-        nowIso,
-        doneIso,
-        dispatchId,
-      );
-      if (botDispatchId && this.store.hasTable('bot_workflow_dispatches')) {
-        this.store.run(
+      // Both records and the audit of the dispatch commit together.
+      await this.store.pg.transaction(async () => {
+        await this.db.run(
+          `UPDATE actions_schedule_guard_dispatches
+           SET state='dispatched', reason='delayed_schedule_fallback', dispatch_run_id=?, dispatch_html_url=?,
+               dispatched_at_ms=?, dispatched_at=?, updated_at=?
+           WHERE id=?`,
+          runId,
+          htmlUrl,
+          dispatchedAtMs,
+          nowIso,
+          doneIso,
+          dispatchId,
+        );
+        await this.db.run(
           "UPDATE bot_workflow_dispatches SET state='sent', run_id=?, html_url=?, updated_at=? WHERE id=?",
           runId,
           htmlUrl,
           doneIso,
           botDispatchId,
         );
-      }
-      this.store.audit(
-        'system:actions_schedule_guard',
-        'actions_schedule_guard.dispatched',
-        `${wfPath}@${defaultBranch} cycle=${due.cycleKey}${runId ? ` #${runId}` : ''}`,
-        repoId,
-      );
-      pruneScheduleGuardHistory(this.store, repoId, doneMs);
+        this.store.audit(
+          'system:actions_schedule_guard',
+          'actions_schedule_guard.dispatched',
+          `${wfPath}@${defaultBranch} cycle=${due.cycleKey}${runId ? ` #${runId}` : ''}`,
+          repoId,
+        );
+      });
+      await pruneScheduleGuardHistory(this.store, repoId, doneMs);
     } catch (error) {
       const errIso = new Date(this.now()).toISOString();
       if (error instanceof TaskError && error.code === 'github_rate_limited') {
         // Request was not sent when blocked by rate limiter; clear inflight so retry runs after backoff.
-        this.store.run('DELETE FROM actions_schedule_guard_dispatches WHERE id=? AND state=?', dispatchId, 'inflight');
-        if (botDispatchId && this.store.hasTable('bot_workflow_dispatches')) {
-          this.store.run('DELETE FROM bot_workflow_dispatches WHERE id=? AND state=?', botDispatchId, 'inflight');
-        }
+        await this.store.pg.transaction(async () => {
+          await this.db.run('DELETE FROM actions_schedule_guard_dispatches WHERE id=? AND state=?', dispatchId, 'inflight');
+          await this.db.run('DELETE FROM bot_workflow_dispatches WHERE id=? AND state=?', botDispatchId, 'inflight');
+        });
         throw error;
       }
       const isUnknown = error instanceof TaskError && error.code === 'github_response_unknown';
       const code = error instanceof TaskError ? error.code : 'dispatch_failed';
-      this.store.run(
-        'UPDATE actions_schedule_guard_dispatches SET state=?, reason=?, updated_at=? WHERE id=?',
-        isUnknown ? 'unknown' : 'failed',
-        code,
-        errIso,
-        dispatchId,
-      );
-      if (botDispatchId && this.store.hasTable('bot_workflow_dispatches')) {
-        this.store.run(
+      await this.store.pg.transaction(async () => {
+        await this.db.run(
+          'UPDATE actions_schedule_guard_dispatches SET state=?, reason=?, updated_at=? WHERE id=?',
+          isUnknown ? 'unknown' : 'failed',
+          code,
+          errIso,
+          dispatchId,
+        );
+        await this.db.run(
           'UPDATE bot_workflow_dispatches SET state=?, updated_at=? WHERE id=?',
           isUnknown ? 'unknown' : 'failed',
           errIso,
           botDispatchId,
         );
-      }
+      });
       if (code === 'github_http_422' || code === 'github_permission_404') {
-        requestScheduleGuardScan(this.store, repoId, this.now(), false);
+        await requestScheduleGuardScan(this.store, repoId, this.now(), false);
       }
     }
   }
@@ -926,20 +894,6 @@ export class ActionsScheduleGuard {
     defaultBranch: string,
     dispatchedAtMs: number,
   ): Promise<{ runId: number; htmlUrl: string | null } | null> {
-    const claimedIds = new Set(
-      this.store.all(
-        'SELECT dispatch_run_id FROM actions_schedule_guard_dispatches WHERE repository_id=? AND dispatch_run_id IS NOT NULL',
-        repoId,
-      ).map(r => Number(r.dispatch_run_id)),
-    );
-    if (this.store.hasTable('bot_workflow_dispatches')) {
-      for (const row of this.store.all(
-        'SELECT run_id FROM bot_workflow_dispatches WHERE repository_id=? AND run_id IS NOT NULL',
-        repoId,
-      )) {
-        claimedIds.add(Number(row.run_id));
-      }
-    }
     const attempts = this.dispatchLookupDelayMs > 0 ? 2 : 1;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt > 0 && this.dispatchLookupDelayMs > 0) {
@@ -957,6 +911,7 @@ export class ActionsScheduleGuard {
         return null;
       }
       const runs = Array.isArray(listing?.workflow_runs) ? listing.workflow_runs : [];
+      const claimedIds = await this.claimedRunIds(repoId, runs.map((r: any) => Number(r?.id)));
       const matching = runs
         .filter((r: any) => {
           const id = Number(r?.id);
@@ -984,6 +939,20 @@ export class ActionsScheduleGuard {
   }
 
   /**
+   * The listed runs a fallback or bot dispatch already claimed, looked up by run rather than reading every claimed run id
+   * of the repository.
+   */
+  private async claimedRunIds(repoId: string, listed: number[]): Promise<Set<number>> {
+    const ids = listed.filter(id => Number.isSafeInteger(id) && id > 0).map(String);
+    if (!ids.length) return new Set();
+    const sql = this.store.pg.sql;
+    const rows = await sql`SELECT dispatch_run_id AS run_id FROM actions_schedule_guard_dispatches
+        WHERE repository_id=${repoId} AND dispatch_run_id = ANY(${ids}::bigint[])
+      UNION SELECT run_id FROM bot_workflow_dispatches WHERE repository_id=${repoId} AND run_id = ANY(${ids}::bigint[])`;
+    return new Set(rows.map(row => Number(row.run_id)));
+  }
+
+  /**
    * Low-frequency fallback discovery of late duplicate `schedule` runs for active fallback cycles
    * (covers installations where `workflow_run` webhook delivery was dropped or not subscribed).
    */
@@ -998,7 +967,7 @@ export class ActionsScheduleGuard {
     const nowMs = this.now();
     const cutoff = nowMs - this.lateCheckIntervalMs;
     const minDispatched = nowMs - 6 * 3600_000;
-    const activeDispatches = this.store.all(
+    const activeDispatches = await this.db.all(
       `SELECT * FROM actions_schedule_guard_dispatches
        WHERE repository_id=?
          AND state='dispatched'
@@ -1018,14 +987,14 @@ export class ActionsScheduleGuard {
     for (const d of activeDispatches) {
       if (this.closing) break;
       const wfPath = String(d.workflow_path);
-      this.store.run(
+      await this.db.run(
         'UPDATE actions_schedule_guard_dispatches SET last_late_check_at_ms=?, updated_at=? WHERE id=?',
         nowMs,
         nowIso,
-        d.id,
+        String(d.id),
       );
       if (excluded.has(wfPath.toLowerCase())) continue;
-      const wfMeta = this.store.get(
+      const wfMeta = await this.db.get(
         'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
         repoId,
         wfPath,
@@ -1055,16 +1024,16 @@ export class ActionsScheduleGuard {
         const st = String(r?.status || '').toLowerCase();
         if (st === 'completed') continue;
         const htmlUrl = typeof r?.html_url === 'string' && /^https:\/\//.test(r.html_url) ? r.html_url : null;
-        this.store.run(
-          `INSERT OR IGNORE INTO actions_schedule_guard_cancels
+        await this.db.run(
+          `INSERT INTO actions_schedule_guard_cancels
             (id, repository_id, dispatch_id, workflow_path, cycle_key, late_run_id, late_run_created_at, late_run_html_url,
              dispatch_run_id, decision, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?) ON CONFLICT DO NOTHING`,
           `asgc_${randomId().slice(0, 16)}`,
           repoId,
-          d.id,
+          String(d.id),
           wfPath,
-          d.cycle_key,
+          String(d.cycle_key),
           lateId,
           new Date(createdMs).toISOString(),
           htmlUrl,
@@ -1091,26 +1060,29 @@ export class ActionsScheduleGuard {
     state: ActionsScheduleGuardStateRow,
   ): Promise<void> {
     const repoId = String(repo.id);
-    const pending = this.store.all(
+    const pending = await this.db.all(
       "SELECT * FROM actions_schedule_guard_cancels WHERE repository_id=? AND decision='pending' ORDER BY created_at ASC LIMIT 20",
       repoId,
     );
     if (!pending.length) return;
 
+    // A candidate's first decision is final (the lease makes this tick its only processor); the audit of a decision
+    // commits with it.
     const recordDecision = (
       cancelId: string,
       decision: GuardCancelDecision,
       detail: string,
       runAInfo?: { id?: number | null; status?: string | null; conclusion?: string | null },
-    ) => {
-      this.store.run(
+      audit?: { action: string; resource: string },
+    ) => this.store.pg.transaction(async () => {
+      const recorded = await this.db.run(
         `UPDATE actions_schedule_guard_cancels
          SET decision=?, detail=?,
              dispatch_run_id=COALESCE(?, dispatch_run_id),
              dispatch_run_status=COALESCE(?, dispatch_run_status),
              dispatch_run_conclusion=COALESCE(?, dispatch_run_conclusion),
              updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND decision='pending'`,
         decision,
         detail,
         runAInfo?.id ?? null,
@@ -1119,36 +1091,37 @@ export class ActionsScheduleGuard {
         new Date(this.now()).toISOString(),
         cancelId,
       );
-    };
+      if (recorded.changes && audit) this.store.audit('system:actions_schedule_guard', audit.action, audit.resource, repoId);
+    });
 
     for (const item of pending) {
       if (this.closing) break;
       const cancelId = String(item.id);
       const lateRunId = Number(item.late_run_id);
-      const dispatch = this.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE id=?', item.dispatch_id);
+      const dispatch = await this.db.get('SELECT * FROM actions_schedule_guard_dispatches WHERE id=?', String(item.dispatch_id));
       if (!dispatch) {
-        recordDecision(cancelId, 'preserved_run_a_unconfirmed', '未找到关联的补触发周期记录，已放行迟到运行。');
+        await recordDecision(cancelId, 'preserved_run_a_unconfirmed', '未找到关联的补触发周期记录，已放行迟到运行。');
         continue;
       }
 
-      const policy = this.store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
-      const latestSettings = getActionsScheduleGuardSettings(this.store, repoId);
+      const policy = await readPolicy(this.store, repoId);
+      const latestSettings = await getActionsScheduleGuardSettings(this.store, repoId);
       const excluded = latestSettings.excluded_workflows.some(w => w.toLowerCase() === String(dispatch.workflow_path).toLowerCase());
       if (!policy?.enabled || !latestSettings.enabled || !latestSettings.cancel_late_duplicate || excluded) {
-        recordDecision(cancelId, 'preserved_cancel_disabled', '项目停用、已排除该工作流或已关闭迟到重复自动取消开关，已放行该运行。');
+        await recordDecision(cancelId, 'preserved_cancel_disabled', '项目停用、已排除该工作流或已关闭迟到重复自动取消开关，已放行该运行。');
         continue;
       }
-      const wfCancelMeta = this.store.get(
+      const wfCancelMeta = await this.db.get(
         'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
         repoId,
-        dispatch.workflow_path,
+        String(dispatch.workflow_path),
       );
       if (wfCancelMeta && parseEventBranchMismatchJobsJson(wfCancelMeta.event_branch_mismatch_jobs_json).length > 0) {
-        recordDecision(cancelId, 'preserved_cancel_disabled', '该工作流 schedule 与无参 workflow_dispatch 事件分支不一致，已放行原生 schedule 运行。');
+        await recordDecision(cancelId, 'preserved_cancel_disabled', '该工作流 schedule 与无参 workflow_dispatch 事件分支不一致，已放行原生 schedule 运行。');
         continue;
       }
       if (!covers(projectCeiling(this.store, repoId, policy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING) || !this.canWriteActions(state)) {
-        recordDecision(cancelId, 'preserved_permission_missing', '项目能力上限不足（需 issue 档位）或缺少 actions: write 权限，已放行该运行。');
+        await recordDecision(cancelId, 'preserved_permission_missing', '项目能力上限不足（需 issue 档位）或缺少 actions: write 权限，已放行该运行。');
         continue;
       }
 
@@ -1165,27 +1138,29 @@ export class ActionsScheduleGuard {
         if (found) {
           runAId = found.runId;
           const nowIso = new Date(this.now()).toISOString();
-          this.store.run(
-            "UPDATE actions_schedule_guard_dispatches SET dispatch_run_id=?, dispatch_html_url=COALESCE(dispatch_html_url, ?), state=CASE WHEN state='unknown' THEN 'dispatched' ELSE state END, updated_at=? WHERE id=?",
-            runAId,
-            found.htmlUrl,
-            nowIso,
-            dispatch.id,
-          );
-          if (dispatch.bot_dispatch_id && this.store.hasTable('bot_workflow_dispatches')) {
-            this.store.run(
-              'UPDATE bot_workflow_dispatches SET run_id=?, html_url=COALESCE(html_url, ?), updated_at=? WHERE id=? AND run_id IS NULL',
+          await this.store.pg.transaction(async () => {
+            await this.db.run(
+              "UPDATE actions_schedule_guard_dispatches SET dispatch_run_id=?, dispatch_html_url=COALESCE(dispatch_html_url, ?), state=CASE WHEN state='unknown' THEN 'dispatched' ELSE state END, updated_at=? WHERE id=?",
               runAId,
               found.htmlUrl,
               nowIso,
-              dispatch.bot_dispatch_id,
+              String(dispatch.id),
             );
-          }
+            if (dispatch.bot_dispatch_id) {
+              await this.db.run(
+                'UPDATE bot_workflow_dispatches SET run_id=?, html_url=COALESCE(html_url, ?), updated_at=? WHERE id=? AND run_id IS NULL',
+                runAId,
+                found.htmlUrl,
+                nowIso,
+                dispatch.bot_dispatch_id,
+              );
+            }
+          });
         }
       }
 
       if (runAId === null || !Number.isSafeInteger(runAId) || runAId < 1 || runAId === lateRunId) {
-        recordDecision(
+        await recordDecision(
           cancelId,
           'preserved_run_a_unconfirmed',
           runAId === lateRunId
@@ -1202,7 +1177,7 @@ export class ActionsScheduleGuard {
         liveRunB = await github.request('GET', github.path('/actions/runs/' + lateRunId), undefined, true);
       } catch (error) {
         if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
-        recordDecision(cancelId, 'preserved_run_a_unconfirmed', `无法核验迟到运行 #${lateRunId} 的最新状态，已放行。`, { id: runAId });
+        await recordDecision(cancelId, 'preserved_run_a_unconfirmed', `无法核验迟到运行 #${lateRunId} 的最新状态，已放行。`, { id: runAId });
         continue;
       }
       if (
@@ -1210,7 +1185,7 @@ export class ActionsScheduleGuard {
         || Number(liveRunB.id) !== lateRunId
         || (liveRunB.repository?.id != null && String(liveRunB.repository.id) !== repoId)
       ) {
-        recordDecision(cancelId, 'preserved_run_a_unconfirmed', `迟到运行 #${lateRunId} 不存在或仓库身份不匹配，已放弃取消。`, { id: runAId });
+        await recordDecision(cancelId, 'preserved_run_a_unconfirmed', `迟到运行 #${lateRunId} 不存在或仓库身份不匹配，已放弃取消。`, { id: runAId });
         continue;
       }
       const liveBEvent = String(liveRunB.event || '').toLowerCase();
@@ -1225,7 +1200,7 @@ export class ActionsScheduleGuard {
         || liveBCreatedMs < Number(dispatch.cycle_at_ms)
         || liveBCreatedMs >= Number(dispatch.next_cycle_at_ms)
       ) {
-        recordDecision(
+        await recordDecision(
           cancelId,
           'preserved_run_a_unconfirmed',
           `实时核验发现运行 #${lateRunId}（event=${liveBEvent || 'unknown'}, branch=${liveBBranch || 'unknown'}）不完全归属已补触发周期 ${dispatch.cycle_key}，已放行。`,
@@ -1234,16 +1209,16 @@ export class ActionsScheduleGuard {
         continue;
       }
       if (liveBStatus === 'completed') {
-        recordDecision(cancelId, 'already_completed', `迟到运行 #${lateRunId} 已结束（conclusion=${liveRunB.conclusion || 'unknown'}），无需取消。`, { id: runAId });
+        await recordDecision(cancelId, 'already_completed', `迟到运行 #${lateRunId} 已结束（conclusion=${liveRunB.conclusion || 'unknown'}），无需取消。`, { id: runAId });
         continue;
       }
 
       // If the workflow has cancel-in-progress: true/expression and runB just appeared, wait briefly before
       // reading runA so GitHub's concurrency engine finishes preempting runA if it was going to cancel it.
-      const wfRow = this.store.get(
+      const wfRow = await this.db.get(
         'SELECT cancel_in_progress FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
         repoId,
-        dispatch.workflow_path,
+        String(dispatch.workflow_path),
       );
       if (
         this.cancelSettleMs > 0
@@ -1262,7 +1237,7 @@ export class ActionsScheduleGuard {
         liveRunA = await github.request('GET', github.path('/actions/runs/' + runAId), undefined, true);
       } catch (error) {
         if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
-        recordDecision(
+        await recordDecision(
           cancelId,
           'preserved_run_a_unconfirmed',
           `无法实时回查补触发运行 #${runAId} 的 GitHub 状态，按防双杀原则放行迟到运行 #${lateRunId}。`,
@@ -1275,7 +1250,7 @@ export class ActionsScheduleGuard {
         || Number(liveRunA.id) !== runAId
         || (liveRunA.repository?.id != null && String(liveRunA.repository.id) !== repoId)
       ) {
-        recordDecision(
+        await recordDecision(
           cancelId,
           'preserved_run_a_unconfirmed',
           `补触发运行 #${runAId} 在 GitHub 不可查或仓库不匹配，按防双杀原则放行迟到运行 #${lateRunId}。`,
@@ -1303,13 +1278,10 @@ export class ActionsScheduleGuard {
           decision = 'preserved_run_a_unconfirmed';
           detail = `实时核验发现补触发运行 #${runAId} 状态为 ${statusA || 'unknown'}${conclusionA ? `/${conclusionA}` : ''}，不符合安全取消条件，已放行迟到 schedule 运行 #${lateRunId}。`;
         }
-        recordDecision(cancelId, decision, detail, { id: runAId, status: statusA || null, conclusion: conclusionA });
-        this.store.audit(
-          'system:actions_schedule_guard',
-          'actions_schedule_guard.late_preserved',
-          `${dispatch.workflow_path} late=#${lateRunId} runA=#${runAId}(${statusA || 'unknown'}${conclusionA ? '/' + conclusionA : ''}) decision=${decision}`,
-          repoId,
-        );
+        await recordDecision(cancelId, decision, detail, { id: runAId, status: statusA || null, conclusion: conclusionA }, {
+          action: 'actions_schedule_guard.late_preserved',
+          resource: `${dispatch.workflow_path} late=#${lateRunId} runA=#${runAId}(${statusA || 'unknown'}${conclusionA ? '/' + conclusionA : ''}) decision=${decision}`,
+        });
         continue;
       }
 
@@ -1318,22 +1290,20 @@ export class ActionsScheduleGuard {
         await github.withPermissions({ actions: 'write' }, writeToken =>
           github.request('POST', github.path(`/actions/runs/${lateRunId}/cancel`), undefined, false, writeToken),
         );
-        recordDecision(
+        await recordDecision(
           cancelId,
           'cancelled',
           `已实时确认补触发运行 #${runAId} 为 ${statusA}${conclusionA ? `/${conclusionA}` : ''}，安全取消同周期迟到 schedule 运行 #${lateRunId}。`,
           { id: runAId, status: statusA, conclusion: conclusionA },
-        );
-        this.store.audit(
-          'system:actions_schedule_guard',
-          'actions_schedule_guard.late_cancelled',
-          `${dispatch.workflow_path} late=#${lateRunId} kept=#${runAId}(${statusA}${conclusionA ? '/' + conclusionA : ''})`,
-          repoId,
+          {
+            action: 'actions_schedule_guard.late_cancelled',
+            resource: `${dispatch.workflow_path} late=#${lateRunId} kept=#${runAId}(${statusA}${conclusionA ? '/' + conclusionA : ''})`,
+          },
         );
       } catch (error) {
         if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
         if (error instanceof TaskError && error.code === 'github_http_409') {
-          recordDecision(
+          await recordDecision(
             cancelId,
             'already_completed',
             `取消迟到运行 #${lateRunId} 时 GitHub 返回 409（运行可能已结束或已取消）。`,
@@ -1342,7 +1312,7 @@ export class ActionsScheduleGuard {
           continue;
         }
         const code = error instanceof TaskError ? error.code : 'cancel_failed';
-        recordDecision(
+        await recordDecision(
           cancelId,
           'cancel_failed',
           `尝试取消迟到运行 #${lateRunId} 失败（${code}），迟到运行未被确认取消。`,
@@ -1350,6 +1320,6 @@ export class ActionsScheduleGuard {
         );
       }
     }
-    pruneScheduleGuardHistory(this.store, repoId, this.now());
+    await pruneScheduleGuardHistory(this.store, repoId, this.now());
   }
 }

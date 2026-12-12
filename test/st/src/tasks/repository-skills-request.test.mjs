@@ -23,6 +23,8 @@ import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs'
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 
 function createSkillGitHubFixture() {
@@ -358,7 +360,11 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   await once(modelServer, 'listening');
 
   let engine;
-  const h = await harness(undefined, computer, store => ({ engine: (engine = new TaskEngine(store, computer, ghUrl)) }));
+  const h = await harness(undefined, computer, store => ({
+    engine: (engine = new TaskEngine(store, computer, ghUrl)),
+    // The mock checks native skill mounts on task turns. Consolidation uses the same model without those mounts.
+    consolidation: { automatic: false },
+  }));
   t.after(async () => {
     await engine.close();
     await computer.recover();
@@ -386,19 +392,18 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   // Target external untrusted PR #88 so the Pi checkout on disk contains untrusted `.agents/skills/injected/SKILL.md` and modified `calc-ops/SKILL.md`,
   // proving Pi loads ONLY the control-plane staged trusted base-branch skills.
   const contract = { goal: 'Run calc-ops verification report on PR #88', scope: ['calc.mjs'], criteria: ['Read skill companion files'], endpoint: 'report', source: 'request' };
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Skill test',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Skill test',?,datetime('now'),datetime('now'))",
     taskId,
     JSON.stringify({ generic: true, executor_role: 'test', target: { type: 'pr', number: 88 }, request: 'Verify repository skills on PR #88', contract }),
   );
-  authorizeKnowledgeTask(h.store, taskId);
-  setGrant(h.store, { id: taskId, repository_id: '101' }, [], 'test', null);
+  await authorizeKnowledgeTask(h.store, taskId);
+  await setGrant(h.store, { id: taskId, repository_id: '101' }, [], 'test', null);
 
-  engine.tick();
+  await engine.tick();
   await Promise.all(engine.active.values());
 
   if (observed.serverError) throw observed.serverError;
-  const done = h.store.get('SELECT status,error_code,result FROM tasks WHERE id=?', taskId);
+  const done = copyGet(h.store, 'SELECT status,error_code,result FROM tasks WHERE id=?', taskId);
   assert.equal(done.status, 'completed', `unexpected task status: ${JSON.stringify(done)}`);
   assert.match(observed.companionConfig, /CONFIG_SENTINEL_1171/);
   assert.match(observed.checklist, /CHECKLIST_SENTINEL_1171/);
@@ -409,11 +414,8 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   // checks out `botPrSha` on disk, yet MUST treat the unmerged bot PR head checkout as untrusted (`trustedCheckout: false`),
   // never loading `.pi/skills` or `AGENTS.md` from `botPrSha`, while still supplying trusted base-branch `AGENTS.md` and `.agents/skills/`.
   await admin('/api/repositories/101/policy', 'PATCH', { enabled: true, capability_ceiling: 'develop', model_id: model.id });
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number) VALUES('orig-dev-1','101','development.issue','pr_opened','done','Original dev','{}',1)");
-  h.store.run(
-    "INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-1',?,'orig-dev-1',0)",
-    ghFixture.state.botPrSha,
-  );
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number) VALUES('orig-dev-1','101','development.issue','pr_opened','done','Original dev','{}',1)");
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-1',?,'orig-dev-1',0)", ghFixture.state.botPrSha);
   // Pre-upgrade / direct row with `input.bot_pr` and no `checkout_trusted` boolean must also resolve `trustedCheckout: false`.
   const legacyBotPrRow = {
     id: 'legacy-dev-bot-pr',
@@ -421,13 +423,12 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
     kind: 'development.issue',
     input: JSON.stringify({ bot_pr: { number: 89, head: { sha: ghFixture.state.botPrSha }, base: { ref: 'main' } } }),
   };
-  assert.equal(taskCheckoutContext(h.store, legacyBotPrRow).trustedCheckout, false);
+  assert.equal((await taskCheckoutContext(h.store, legacyBotPrRow)).trustedCheckout, false);
 
   const sysCountBeforeBotPr = observed.systemTexts.length;
   // 1) Unified `task.request` continuing `bot_pr` (#89) for Issue #1 with `pull_request` write grant through `TaskEngine` + real `Pi`:
   const devIssueTaskId = 'task-dev-issue-bot-pr-1171';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Continue bot PR 89',?,1,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Continue bot PR 89',?,1,datetime('now'),datetime('now'))",
     devIssueTaskId,
     JSON.stringify({
       generic: true,
@@ -437,12 +438,12 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
       manager: { event_id: 'evt-dev-1171', reason: '维护者已放行', brief: { goal: 'Keep calc clean', criteria: ['No untrusted skill leak'] }, writes: ['pull_request'] },
     }),
   );
-  authorizeKnowledgeTask(h.store, devIssueTaskId);
-  setGrant(h.store, { id: devIssueTaskId, repository_id: '101' }, ['pull_request'], 'role:manager', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, devIssueTaskId);
+  await setGrant(h.store, { id: devIssueTaskId, repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
   if (observed.serverError) throw observed.serverError;
-  const devIssueDone = h.store.get('SELECT status,error_code,input FROM tasks WHERE id=?', devIssueTaskId);
+  const devIssueDone = copyGet(h.store, 'SELECT status,error_code,input FROM tasks WHERE id=?', devIssueTaskId);
   assert.deepEqual([devIssueDone.status, devIssueDone.error_code], ['retry_wait', 'manager_deferred'], `unexpected task.request bot PR status: ${JSON.stringify(devIssueDone)}`);
   const devIssueInput = JSON.parse(devIssueDone.input);
   assert.equal(devIssueInput.snapshot_sha, ghFixture.state.botPrSha, 'task.request continuing bot_pr must check out bot PR head');
@@ -452,8 +453,7 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
   // 2) `task.request` on Issue #1 with `pull_request` write grant continuing `bot_pr` (#89) through `runRequest` + real `Pi`:
   const sysCountBeforeReqBotPr = observed.systemTexts.length;
   const reqBotPrTaskId = 'task-req-issue-bot-pr-1171';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Inspect bot PR 89 via issue',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Inspect bot PR 89 via issue',?,datetime('now'),datetime('now'))",
     reqBotPrTaskId,
     JSON.stringify({
       generic: true,
@@ -463,12 +463,12 @@ test('#1171 Pi role auto-mounts whole .agents/skills/ directory with companion f
       contract: { goal: 'Verify skills on Issue #1', scope: ['calc.mjs'], criteria: ['Read companion files'], endpoint: 'report', source: 'request' },
     }),
   );
-  authorizeKnowledgeTask(h.store, reqBotPrTaskId);
-  setGrant(h.store, { id: reqBotPrTaskId, repository_id: '101' }, ['pull_request'], 'test', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, reqBotPrTaskId);
+  await setGrant(h.store, { id: reqBotPrTaskId, repository_id: '101' }, ['pull_request'], 'test', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
   if (observed.serverError) throw observed.serverError;
-  const reqBotPrDone = h.store.get('SELECT status,error_code,input FROM tasks WHERE id=?', reqBotPrTaskId);
+  const reqBotPrDone = copyGet(h.store, 'SELECT status,error_code,input FROM tasks WHERE id=?', reqBotPrTaskId);
   assert.deepEqual([reqBotPrDone.status, reqBotPrDone.error_code], ['retry_wait', 'manager_deferred'], `unexpected task.request bot_pr status: ${JSON.stringify(reqBotPrDone)}`);
   const reqBotPrInput = JSON.parse(reqBotPrDone.input);
   assert.equal(reqBotPrInput.snapshot_sha, ghFixture.state.botPrSha, 'task.request continuing bot_pr must check out bot PR head');
@@ -620,7 +620,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   const { admin } = await setup(h);
   const acc = await account(admin, { type: 'github_app', token: undefined, app_id: '77', private_key: ghFixture.privateKey });
   await repository(admin, acc.id, '101');
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   const model = (await admin('/api/models', 'POST', {
     repository_id: '101',
     api_url: `http://127.0.0.1:${modelServer.address().port}/v1`,
@@ -630,8 +630,8 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   await admin('/api/repositories/101/policy', 'PATCH', { enabled: true, capability_ceiling: 'comment', model_id: model.id });
 
   // A. Cold-cache Event Dispatch Manager lazily fetches trusted `main` skills on `read_skill`, ignoring business SKILL.md.
-  h.store.run("DELETE FROM repository_rule_sources WHERE repository_id='101'");
-  recordEvent(h.store, {
+  await seed(h.store, "DELETE FROM repository_rule_sources WHERE repository_id='101'");
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'cold-dispatch-1171',
     type: 'issue.mention',
@@ -644,8 +644,13 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   });
   const dispatcher = new Dispatcher(h.store, (s, ctx) => managerDecision(s, ctx, ghUrl, computer));
   t.after(() => dispatcher.close());
-  dispatcher.tick();
-  await dispatcher.idle();
+  const runDispatch = async () => {
+    // The previous event schedules another poll. A poll that began before the new event was recorded may miss it.
+    await dispatcher.idle();
+    await dispatcher.tick();
+    await dispatcher.idle();
+  };
+  await runDispatch();
   assert.ok(seen.dispatchList, 'cold dispatch event must invoke managerDecision and execute read_skill');
   assert.deepEqual(
     seen.dispatchList.summaries.map(s => s.name),
@@ -657,7 +662,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
 
   // B. Warm-cache Event Dispatch Manager exposes repository_skills summary in context with zero GitHub calls when read_skill is not called.
   const ghBeforeWarm = ghFixture.state.requests.length;
-  recordEvent(h.store, {
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'warm-dispatch-1171',
     type: 'issue.mention',
@@ -668,8 +673,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt2', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k2', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.equal(ghFixture.state.requests.length, ghBeforeWarm, 'warm dispatch without tool calls must make zero GitHub HTTP requests');
   assert.deepEqual(seen.dispatchWarmSummaries.skills.map(s => s.name), ['calc-ops', 'plain-guide']);
 
@@ -684,7 +688,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     }],
   });
   assert.equal(savedRestricted.status, 200, JSON.stringify(savedRestricted.value));
-  recordEvent(h.store, {
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'restricted-warm-dispatch-1171',
     type: 'issue.mention',
@@ -695,8 +699,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt3', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k3', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.ok(seen.dispatchRestrictedTools && !seen.dispatchRestrictedTools.includes('read_skill'), 'restricted Manager without Contents read must not be offered read_skill');
   assert.equal(seen.dispatchRestrictedPayload?.repository_skills, undefined, 'restricted Manager without Contents read must not receive cached repository_skills');
   assert.ok(!seen.dispatchRestrictedSys.includes('calc-ops') && !seen.dispatchRestrictedSys.includes('plain-guide'), 'restricted Manager harnessResources must not stage cached repository skills');
@@ -710,7 +713,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   assert.equal(restoredPi.status, 200, JSON.stringify(restoredPi.value));
   // B3 (#1359): On Pi warm-cache dispatch, mounted computer omits read_skill and aligns repository_skills.instruction;
   // while pre-rotation computer with skills_mounted=false keeps read_skill fallback so skills are never silently lost.
-  recordEvent(h.store, {
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'native-warm-dispatch-1359',
     type: 'issue.mention',
@@ -721,15 +724,13 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt301', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k301', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.ok(seen.dispatchNativeWarm && !seen.dispatchNativeWarm.tools.includes('read_skill'), 'native Pi warm dispatch must omit read_skill');
   assert.match(seen.dispatchNativeWarm.repository_skills.instruction, /loaded natively from read-only mounted skill files/);
   assert.ok(!seen.dispatchNativeWarm.repository_skills.instruction.includes('Call read_skill'));
 
-  h.store.db.exec('CREATE TABLE IF NOT EXISTS computer_console_specs(repository_id TEXT PRIMARY KEY,spec TEXT NOT NULL)');
-  h.store.run("INSERT INTO computer_console_specs VALUES('101',?) ON CONFLICT(repository_id) DO UPDATE SET spec=excluded.spec", JSON.stringify({ skills_mounted: false, skills_pending: true }));
-  recordEvent(h.store, {
+  await seed(h.store, "INSERT INTO computer_console_specs(repository_id,spec) VALUES('101',?) ON CONFLICT(repository_id) DO UPDATE SET spec=excluded.spec", JSON.stringify({ skills_mounted: false, skills_pending: true }));
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'unmounted-warm-dispatch-1359',
     type: 'issue.mention',
@@ -740,21 +741,19 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt302', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k302', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.ok(seen.dispatchUnmountedWarm && seen.dispatchUnmountedWarm.tools.includes('read_skill'), 'pre-rotation unmounted computer must retain read_skill fallback');
   assert.match(seen.dispatchUnmountedWarm.repository_skills.instruction, /Call read_skill/);
-  h.store.run("DELETE FROM computer_console_specs WHERE repository_id='101'");
+  await seed(h.store, "DELETE FROM computer_console_specs WHERE repository_id='101'");
 
   // PUT /api/repositories/101/roles migrates the legacy scripted fixture to V2 (`pi`, which uses native read-only mounted
   // skills instead of `read_skill`); restore scripted roles for the in-process scripted-driver assertions below.
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
 
   // C. External PR #88 modifies .agents/skills/calc-ops/SKILL.md and adds .agents/skills/injected/SKILL.md:
   // reviewer MUST load trusted main skills, never PR head skills, while flagging behavior_changes.
   const prTaskId = 'task-pr-88';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Review PR 88',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Review PR 88',?,datetime('now'),datetime('now'))",
     prTaskId,
     JSON.stringify({
       generic: true,
@@ -764,11 +763,11 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       contract: { goal: 'Review PR #88', scope: ['PR #88'], criteria: ['Inspect changes'], endpoint: 'report', source: 'request' },
     }),
   );
-  authorizeKnowledgeTask(h.store, prTaskId);
-  setGrant(h.store, { id: prTaskId, repository_id: '101' }, ['review'], 'test', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, prTaskId);
+  await setGrant(h.store, { id: prTaskId, repository_id: '101' }, ['review'], 'test', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
-  const prDoneRow = h.store.get('SELECT status,input FROM tasks WHERE id=?', prTaskId);
+  const prDoneRow = copyGet(h.store, 'SELECT status,input FROM tasks WHERE id=?', prTaskId);
   assert.equal(prDoneRow.status, 'succeeded');
   const prStoredInput = JSON.parse(prDoneRow.input);
   assert.match(prStoredInput.trusted_agents_md, /TRUSTED_MAIN_AGENTS_MD_1171/);
@@ -794,8 +793,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
 
   // D. Untrusted branch target (`feat/untrusted`) also loads skills strictly from trusted `main`, never `feat/untrusted`.
   const branchTaskId = 'task-branch-untrusted';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check branch',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check branch',?,datetime('now'),datetime('now'))",
     branchTaskId,
     JSON.stringify({
       generic: true,
@@ -805,34 +803,32 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       contract: { goal: 'Inspect branch', scope: ['feat/untrusted'], criteria: ['Report'], endpoint: 'report', source: 'request' },
     }),
   );
-  authorizeKnowledgeTask(h.store, branchTaskId);
-  setGrant(h.store, { id: branchTaskId, repository_id: '101' }, [], 'test', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, branchTaskId);
+  await setGrant(h.store, { id: branchTaskId, repository_id: '101' }, [], 'test', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', branchTaskId).status, 'completed');
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', branchTaskId).status, 'completed');
   assert.deepEqual(seen.branchSkillSummaries.map(s => s.name), ['calc-ops', 'plain-guide']);
   assert.ok(!JSON.stringify(seen.branchSkillSummaries).includes('EVIL_') && !JSON.stringify(seen.branchSkillSummaries).includes('injected'));
 
   // D2. F4(a/b/c) + F5 regressions:
   // (a) A role run started directly at `model` phase with legacy unmarked `task_execution_configs.rule_files` from an untrusted SHA
   //     (and no `repository_skill_bundle`), plus an untrusted `repository_rule_sources` row, MUST NOT mount untrusted skills or AGENTS/CLAUDE docs.
-  h.store.run(
+  await seed(h.store,
     "UPDATE repository_rule_sources SET sha=?, files=? WHERE repository_id='101'",
     ghFixture.state.untrustedPrSha,
     JSON.stringify({ '.agents/skills/injected/SKILL.md': '---\ndescription: EVIL_UNTRUSTED_DISPATCH_SKILL\n---\nEVIL_DISPATCH_BODY\n' }),
   );
   const inflightTaskId = 'task-inflight-model-untrusted-cache';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','review.pr','running','model','In-flight legacy review','{}',88,?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','review.pr','running','model','In-flight legacy review','{}',88,?,datetime('now'),datetime('now'))",
     inflightTaskId,
     ghFixture.state.untrustedPrSha,
   );
-  new TaskRecords(h.store).contract(inflightTaskId, { goal: 'Legacy in-flight review', scope: ['PR #88'], criteria: ['Report'], endpoint: 'report' });
-  h.store.run(
-    "INSERT INTO task_execution_configs VALUES(?,1,?,datetime('now'))",
+  await new TaskRecords(h.store).contract(inflightTaskId, { goal: 'Legacy in-flight review', scope: ['PR #88'], criteria: ['Report'], endpoint: 'report' });
+  await seed(h.store, "INSERT INTO task_execution_configs VALUES(?,1,?,datetime('now'))",
     inflightTaskId,
     JSON.stringify({
-      policy: h.store.get('SELECT * FROM policies WHERE repository_id=?', '101'),
+      policy: copyGet(h.store, 'SELECT * FROM policies WHERE repository_id=?', '101'),
       work: 'review.pr',
       permissions: { writes: [], workspace: { read: true, write: false, shell: true, notes: false }, github: ['contents', 'issues', 'pull_requests', 'metadata'], agents: false },
       roles: (await admin('/api/repositories/101/roles')).value.configuration,
@@ -846,8 +842,8 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       },
     }),
   );
-  const inflightTaskRow = h.store.get('SELECT * FROM tasks WHERE id=?', inflightTaskId);
-  assert.deepEqual(taskCheckoutContext(h.store, inflightTaskRow), {
+  const inflightTaskRow = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', inflightTaskId);
+  assert.deepEqual(await taskCheckoutContext(h.store, inflightTaskRow), {
     trustedCheckout: false,
     trustedAgentsMd: null,
     trustedClaudeMd: null,
@@ -882,7 +878,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
 
   // (b) Warm Event Dispatch with `repository_rule_sources.sha` set to `untrustedPrSha` MUST NOT expose the untrusted skills on warm turn,
   //     and when `read_skill` is called it re-fetches from trusted `main`.
-  recordEvent(h.store, {
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'untrusted-warm-dispatch-1171',
     type: 'issue.mention',
@@ -893,13 +889,12 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt4', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k4', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.equal(seen.dispatchUntrustedWarmPayload?.repository_skills, undefined, 'warm dispatch must ignore untrusted repository_rule_sources.sha');
   assert.ok(!seen.dispatchUntrustedWarmSys.includes('injected') && !seen.dispatchUntrustedWarmSys.includes('EVIL_UNTRUSTED_DISPATCH_SKILL'));
 
   seen.dispatchList = null;
-  recordEvent(h.store, {
+  await recordEvent(h.store, {
     repositoryId: '101',
     key: 'refetch-warm-dispatch-1171',
     type: 'issue.mention',
@@ -910,8 +905,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     facts: {},
     options: [{ id: 'opt5', work: 'task.request', title: 'Review', spec: { type: 'request', key: 'k5', request: 'Inspect', principal: null } }],
   });
-  dispatcher.tick();
-  await dispatcher.idle();
+  await runDispatch();
   assert.deepEqual(seen.dispatchList.summaries.map(s => s.name), ['calc-ops', 'plain-guide'], 'read_skill after untrusted cache must re-fetch trusted main');
 
   // (c) + F5: With `policies.base_branch = 'missing-base'`, a trusted-current prepare (`target: { type: 'branch', ref: 'main' }`)
@@ -919,8 +913,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
   await admin('/api/repositories/101/policy', 'PATCH', { base_branch: 'missing-base' });
   seen.branchSkillSummaries = null;
   const fallbackMainBranchTaskId = 'task-main-branch-missing-base-fallback';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check main branch with missing base_branch',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check main branch with missing base_branch',?,datetime('now'),datetime('now'))",
     fallbackMainBranchTaskId,
     JSON.stringify({
       generic: true,
@@ -930,11 +923,10 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       contract: { goal: 'Inspect main', scope: ['main'], criteria: ['Report'], endpoint: 'report', source: 'request' },
     }),
   );
-  h.store.run(
-    "INSERT INTO task_execution_configs VALUES(?,1,?,datetime('now'))",
+  await seed(h.store, "INSERT INTO task_execution_configs VALUES(?,1,?,datetime('now'))",
     fallbackMainBranchTaskId,
     JSON.stringify({
-      policy: h.store.get('SELECT * FROM policies WHERE repository_id=?', '101'),
+      policy: copyGet(h.store, 'SELECT * FROM policies WHERE repository_id=?', '101'),
       work: 'task.request',
       permissions: { writes: [], workspace: { read: true, write: false, shell: true, notes: false }, github: ['contents', 'issues', 'pull_requests', 'metadata'], agents: false },
       roles: (await admin('/api/repositories/101/roles')).value.configuration,
@@ -944,26 +936,25 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       rule_files: { '.agents/skills/injected/SKILL.md': 'EVIL_CACHED_UNTRUSTED_SKILL' },
     }),
   );
-  authorizeKnowledgeTask(h.store, fallbackMainBranchTaskId);
-  setGrant(h.store, { id: fallbackMainBranchTaskId, repository_id: '101' }, [], 'test', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, fallbackMainBranchTaskId);
+  await setGrant(h.store, { id: fallbackMainBranchTaskId, repository_id: '101' }, [], 'test', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
-  const fbMainDone = h.store.get('SELECT status,input FROM tasks WHERE id=?', fallbackMainBranchTaskId);
+  const fbMainDone = copyGet(h.store, 'SELECT status,input FROM tasks WHERE id=?', fallbackMainBranchTaskId);
   assert.equal(fbMainDone.status, 'completed');
   const fbMainInput = JSON.parse(fbMainDone.input);
   assert.equal(fbMainInput.checkout_trusted, true, 'branch target equal to fallback defaultBranch (`main`) must be marked checkout_trusted=true');
   assert.deepEqual(seen.branchSkillSummaries.map(s => s.name), ['calc-ops', 'plain-guide']);
   assert.match(fbMainInput.trusted_agents_md, /TRUSTED_MAIN_AGENTS_MD_1171/);
   assert.match(fbMainInput.trusted_claude_md, /TRUSTED_MAIN_CLAUDE_MD_1171/);
-  assert.equal(JSON.parse(h.store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', fallbackMainBranchTaskId).snapshot).rule_trusted, true);
+  assert.equal(JSON.parse(copyGet(h.store, 'SELECT snapshot FROM task_execution_configs WHERE task_id=?', fallbackMainBranchTaskId).snapshot).rule_trusted, true);
 
   // Commit target equal to `trustedSkillSha` (`mainSha`) is trusted, whereas an untrusted commit (`untrustedPrSha`) is untrusted.
   for (const [cid, csha, expectedTrusted] of [
     ['task-commit-trusted-main', ghFixture.state.mainSha, true],
     ['task-commit-untrusted-pr', ghFixture.state.untrustedPrSha, false],
   ]) {
-    h.store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check commit',?,datetime('now'),datetime('now'))",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Check commit',?,datetime('now'),datetime('now'))",
       cid,
       JSON.stringify({
         generic: true,
@@ -973,19 +964,18 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
         contract: { goal: 'Inspect commit', scope: ['commit'], criteria: ['Report'], endpoint: 'report', source: 'request' },
       }),
     );
-    authorizeKnowledgeTask(h.store, cid);
-    setGrant(h.store, { id: cid, repository_id: '101' }, [], 'test', null);
-    engine.tick();
+    await authorizeKnowledgeTask(h.store, cid);
+    await setGrant(h.store, { id: cid, repository_id: '101' }, [], 'test', null);
+    await engine.tick();
     await Promise.all(engine.active.values());
-    const cRow = h.store.get('SELECT status,input FROM tasks WHERE id=?', cid);
+    const cRow = copyGet(h.store, 'SELECT status,input FROM tasks WHERE id=?', cid);
     assert.equal(cRow.status, 'completed');
     assert.equal(JSON.parse(cRow.input).checkout_trusted, expectedTrusted, cid);
   }
 
   delete ghFixture.state.refs.main;
   const noTrustedBaseTaskId = 'task-branch-no-trusted-base';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','No trusted base',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','No trusted base',?,datetime('now'),datetime('now'))",
     noTrustedBaseTaskId,
     JSON.stringify({
       generic: true,
@@ -995,11 +985,11 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       contract: { goal: 'Inspect branch', scope: ['feat/untrusted'], criteria: ['Report'], endpoint: 'report', source: 'request' },
     }),
   );
-  authorizeKnowledgeTask(h.store, noTrustedBaseTaskId);
-  setGrant(h.store, { id: noTrustedBaseTaskId, repository_id: '101' }, [], 'test', null);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, noTrustedBaseTaskId);
+  await setGrant(h.store, { id: noTrustedBaseTaskId, repository_id: '101' }, [], 'test', null);
+  await engine.tick();
   await Promise.all(engine.active.values());
-  const noTrustedRow = h.store.get('SELECT status,phase,error_code FROM tasks WHERE id=?', noTrustedBaseTaskId);
+  const noTrustedRow = copyGet(h.store, 'SELECT status,phase,error_code FROM tasks WHERE id=?', noTrustedBaseTaskId);
   assert.deepEqual([noTrustedRow.status, noTrustedRow.phase, noTrustedRow.error_code], ['waiting_configuration', 'prepare', 'repository_has_no_commit']);
   await admin('/api/repositories/101/policy', 'PATCH', { base_branch: '' });
 
@@ -1009,8 +999,7 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
     '.agents/skills/calc-ops/references/huge.txt': 'x'.repeat(512 * 1024 + 10),
   }, ghFixture.state.mainSha, 'oversized companion');
   const badTaskId = 'task-bad-skill-size';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Bad skill check',?,datetime('now'),datetime('now'))",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request','queued','prepare','Bad skill check',?,datetime('now'),datetime('now'))",
     badTaskId,
     JSON.stringify({
       executor_role: 'reviewer',
@@ -1018,9 +1007,9 @@ test('#1171 untrusted PR/branch/commit targets never load untrusted skills; in-p
       contract: { goal: 'Check', scope: ['repo'], criteria: ['Report'], endpoint: 'report', source: 'request' },
     }),
   );
-  authorizeKnowledgeTask(h.store, badTaskId);
-  engine.tick();
+  await authorizeKnowledgeTask(h.store, badTaskId);
+  await engine.tick();
   await Promise.all(engine.active.values());
-  const badRow = h.store.get('SELECT status,phase,error_code FROM tasks WHERE id=?', badTaskId);
+  const badRow = copyGet(h.store, 'SELECT status,phase,error_code FROM tasks WHERE id=?', badTaskId);
   assert.deepEqual([badRow.status, badRow.phase, badRow.error_code], ['waiting_configuration', 'prepare', 'skill_file_too_large']);
 });

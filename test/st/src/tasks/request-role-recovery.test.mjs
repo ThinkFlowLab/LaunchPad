@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { configureModelRetry } from '../../../../dist/agent/runtime.js';
@@ -14,6 +14,7 @@ import { setGrant } from '../../../../dist/tasks/grants.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const pass = { outcome: 'pass', reason: 'Reviewed the fixed candidate and its evidence.', gaps: [], residuals: [], core_complete: true, required_evidence_complete: true, acceptable_risk: true };
 const call = (name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id: 'call_' + randomBytes(6).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
@@ -22,7 +23,7 @@ async function fixture(t, respond) {
   configureModelRetry({ baseMs: 1 });
   t.after(() => configureModelRetry(null));
   const root = mkdtempSync(join(tmpdir(), 'bot-request-role-recovery-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   github.listen(0, '127.0.0.1');
   await once(github, 'listening');
@@ -59,28 +60,28 @@ async function fixture(t, respond) {
     return new Promise(resolve => { model.closeAllConnections(); model.close(resolve); });
   });
 
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  scriptedRoles(store, '101');
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'comment')");
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'comment')");
   const engine = new TaskEngine(store, manager, gh + '/github');
   t.after(async () => {
     await engine.close();
   });
 
-  const addTask = (input, kind = 'task.request') => {
+  const addTask = async (input, kind = 'task.request') => {
     const id = randomBytes(24).toString('hex');
-    store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101',?,'queued','prepare','fixture',?,datetime('now'),datetime('now'))", id, kind, JSON.stringify(input));
-    authorizeKnowledgeTask(store, id);
-    setGrant(store, { id, repository_id: '101' }, Array.isArray(input.writes) ? input.writes : [], 'owner', null);
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,created_at,updated_at) VALUES(?,'101',?,'queued','prepare','fixture',?,datetime('now'),datetime('now'))", id, kind, JSON.stringify(input));
+    await authorizeKnowledgeTask(store, id);
+    await setGrant(store, { id, repository_id: '101' }, Array.isArray(input.writes) ? input.writes : [], 'owner', null);
     return id;
   };
   const tick = async () => {
-    engine.tick();
+    await engine.tick();
     await Promise.all(engine.active.values());
   };
-  const due = id => store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', id);
+  const due = async id => await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id);
   return { store, engine, addTask, tick, due, gh };
 }
 
@@ -113,19 +114,19 @@ test('#1261 single-role reviewer records role_candidate and recovers after QA re
     throw new Error('unexpected model request: ' + tools.join(','));
   });
 
-  const id = h.addTask(reviewInput());
+  const id = await h.addTask(reviewInput());
   await h.tick();
-  const afterFirst = h.store.get('SELECT status,phase,error_code,input FROM tasks WHERE id=?', id);
-  assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
-  const directDeliveries = h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", id).map(row => JSON.parse(row.data));
+  const afterFirst = copyGet(h.store, 'SELECT status,phase,error_code,input FROM tasks WHERE id=?', id);
+  assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
+  const directDeliveries = copyAll(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", id).map(row => JSON.parse(row.data));
   assert.equal(directDeliveries.length, 1, 'Manager team direct review must record manager_direct_delivery before QA');
   assert.equal(reviewerRuns, 1);
   assert.equal(qaRuns, 1);
 
-  h.due(id);
+  await h.due(id);
   await h.tick();
-  const done = h.store.get('SELECT status,phase,error_code FROM tasks WHERE id=?', id);
-  assert.deepEqual([done.status, done.phase, done.error_code], ['succeeded', 'done', null], JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
+  const done = copyGet(h.store, 'SELECT status,phase,error_code FROM tasks WHERE id=?', id);
+  assert.deepEqual([done.status, done.phase, done.error_code], ['succeeded', 'done', null], JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
   assert.equal(reviewerRuns, 2, 'QA return must start a second reviewer run');
   assert.equal(qaRuns, 2);
   const state = await (await fetch(h.gh + '/fixture/state')).json();
@@ -148,23 +149,23 @@ test('#1261 a consumed move_to_sha is not written back, so retries keep the work
   const moved = await (await fetch(h.gh + '/fixture/ref', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: '101', branch: 'contributor' }) })).json();
   assert.match(moved.sha, /^[a-f0-9]{40}$/);
   const input = { ...reviewInput(), move_to_sha: moved.sha };
-  const id = h.addTask(input);
+  const id = await h.addTask(input);
   await h.tick();
 
-  const phaseStarts = () => h.store.all("SELECT id FROM task_logs WHERE task_id=? AND json_valid(content) AND json_extract(content,'$.type')='phase' AND json_extract(content,'$.phase')='prepare'", id);
+  const phaseStarts = () => copyAll(h.store, "SELECT id FROM task_logs WHERE task_id=? AND json_valid(content) AND json_extract(content,'$.type')='phase' AND json_extract(content,'$.phase')='prepare'", id);
   preparationRuns = phaseStarts().length;
   assert.equal(preparationRuns, 1);
-  const first = h.store.get('SELECT status,phase,error_code,wait_count,input FROM tasks WHERE id=?', id);
-  assert.equal(first.status, 'retry_wait', JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
+  const first = copyGet(h.store, 'SELECT status,phase,error_code,wait_count,input FROM tasks WHERE id=?', id);
+  assert.equal(first.status, 'retry_wait', JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
   // The invalid inline anchor is retried until the reviewer run reaches its turn limit, which is the retryable failure
   // this fixture actually produces.
   assert.equal(first.error_code, 'agent_turn_limit', 'the fixture review must stop on the failure its invalid inline anchor causes');
   assert.equal(first.wait_count, 0);
   assert.equal(JSON.parse(first.input).move_to_sha, undefined, 'the consumed move_to_sha must not be persisted again');
 
-  h.due(id);
+  await h.due(id);
   await h.tick();
-  const second = h.store.get('SELECT status,phase,error_code,wait_count,input FROM tasks WHERE id=?', id);
+  const second = copyGet(h.store, 'SELECT status,phase,error_code,wait_count,input FROM tasks WHERE id=?', id);
   assert.equal(second.status, 'retry_wait');
   assert.equal(second.error_code, first.error_code);
   assert.equal(second.wait_count, 1, 'the same failure must increment the backoff count instead of resetting it');
@@ -195,9 +196,9 @@ test('#1261 a different move_to_sha requested during the reviewer run is synced 
         secondSha = moved.sha;
         assert.match(secondSha, /^[a-f0-9]{40}$/);
         assert.notEqual(secondSha, firstSha, 'the newly requested head must differ from the consumed one');
-        const live = JSON.parse(String(h.store.get('SELECT input FROM tasks WHERE id=?', id).input));
+        const live = JSON.parse(String(copyGet(h.store, 'SELECT input FROM tasks WHERE id=?', id).input));
         live.move_to_sha = secondSha;
-        h.store.run('UPDATE tasks SET input=?, updated_at=? WHERE id=?', JSON.stringify(live), new Date().toISOString(), id);
+        await seed(h.store, 'UPDATE tasks SET input=?, updated_at=? WHERE id=?', JSON.stringify(live), new Date().toISOString(), id);
       }
       return call('post_review', { pull_number: 42, summary: `Round ${reviewerRuns}: the arithmetic change is consistent with its tests.` });
     }
@@ -210,20 +211,20 @@ test('#1261 a different move_to_sha requested during the reviewer run is synced 
   const initial = await (await fetch(h.gh + '/fixture/ref', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: '101', branch: 'contributor' }) })).json();
   firstSha = initial.sha;
   assert.match(firstSha, /^[a-f0-9]{40}$/);
-  id = h.addTask({ ...reviewInput(), move_to_sha: firstSha });
+  id = await h.addTask({ ...reviewInput(), move_to_sha: firstSha });
   await h.tick();
 
-  const afterFirst = h.store.get('SELECT status,phase,head_sha,input FROM tasks WHERE id=?', id);
-  assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
+  const afterFirst = copyGet(h.store, 'SELECT status,phase,head_sha,input FROM tasks WHERE id=?', id);
+  assert.notEqual(afterFirst.status, 'waiting_configuration', JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
   assert.equal(afterFirst.head_sha, firstSha, 'the first preparation targets the consumed move_to_sha');
   assert.equal(JSON.parse(afterFirst.input).move_to_sha, secondSha, 'a different move_to_sha requested during the run must be synced and persisted');
   assert.equal(reviewerRuns, 1);
   assert.equal(qaRuns, 1);
 
-  h.due(id);
+  await h.due(id);
   await h.tick();
-  const done = h.store.get('SELECT status,phase,head_sha,error_code,input FROM tasks WHERE id=?', id);
-  assert.deepEqual([done.status, done.phase, done.error_code], ['succeeded', 'done', null], JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', id)));
+  const done = copyGet(h.store, 'SELECT status,phase,head_sha,error_code,input FROM tasks WHERE id=?', id);
+  assert.deepEqual([done.status, done.phase, done.error_code], ['succeeded', 'done', null], JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', id)));
   assert.equal(done.head_sha, secondSha, 'the next preparation must target the newly requested head');
   assert.equal(JSON.parse(done.input).move_to_sha, undefined, 'the newly requested move_to_sha is consumed by that preparation');
   assert.equal(reviewerRuns, 2);

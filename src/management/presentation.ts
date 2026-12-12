@@ -1,6 +1,6 @@
 import type { Store } from '../storage/database.js';
 import { githubProof } from '../identity/github.js';
-import { pendingInstalledRepositories } from '../identity/github-status.js';
+import { pendingRepositories } from '../identity/github-status.js';
 
 const reauthorize='你的 GitHub 授权已失效（可能已在 GitHub 上撤销，或需要重新授权），平台暂时无法确认你在仓库上的权限。请登录控制台并用 GitHub 重新登录，完成后再发消息。';
 
@@ -107,11 +107,11 @@ export function groupMaintainerFailureAlert(input:GroupMaintainerFailureAlertInp
   return lines.join('\n');
 }
 /** What the management assistant answers a person who can open no project (#846): why, as GitHub's latest check tells it. */
-export function noProjectsReply(store:Store,principal:string):string {
-  const proof=githubProof(store,principal);
+export async function noProjectsReply(store:Store,principal:string):Promise<string> {
+  const proof=await githubProof(store,principal);
   if(proof?.state==='reauthorize')return reauthorize;
   if(proof?.state==='pending')return '暂时无法在 GitHub 上核验你的仓库权限，平台会自动重试；请稍后再发消息。持续出现时，请在控制台「身份与权限」点击「重新验证 GitHub 权限」。';
-  const pending=proof?pendingInstalledRepositories(store,principal).length:0;
+  const pending=proof?(await pendingRepositories(store,principal,undefined,false)).length:0;
   if(pending)return `你在 GitHub 上管理的 ${pending} 个仓库已安装，但还没有被超级管理员启动，所以当前没有可访问的项目。请联系超级管理员在控制台启动这些仓库。`;
   if(proof)return 'GitHub 的最新核验显示，你在已接入的仓库上没有可用的权限，所以当前没有可访问的项目。如果刚在 GitHub 上调整过权限，请联系仓库管理员；详情见控制台「身份与权限」。';
   return '当前账户没有可访问的项目。身份绑定不会增加项目权限；请先在身份与权限页面检查授权，或联系项目管理员。';
@@ -120,17 +120,17 @@ export function noProjectsReply(store:Store,principal:string):string {
  * Why a group's repositories are paused (#846): per grantor whose authority no longer covers them, who they are and what has
  * to happen, so that the group is not left with an assistant that silently sees nothing.
  */
-export function pausedGroupNotice(store:Store,paused:{full_name:string;grantor_id:string}[]):string {
+export async function pausedGroupNotice(store:Store,paused:{full_name:string;grantor_id:string}[]):Promise<string> {
   const byGrantor=new Map<string,string[]>();
   for(const project of paused)byGrantor.set(project.grantor_id,[...byGrantor.get(project.grantor_id)??[],project.full_name]);
-  return [...byGrantor].map(([grantor,repositories])=>{
-    const proof=githubProof(store,grantor),name=proof?.login||store.get('SELECT username FROM users WHERE id=?',grantor)?.username||'本群的授权人';
+  return (await Promise.all([...byGrantor].map(async([grantor,repositories])=>{
+    const proof=await githubProof(store,grantor),name=proof?.login||store.directory.user(grantor)?.username||'本群的授权人';
     const list=repositories.slice(0,3).join('、')+(repositories.length>3?` 等 ${repositories.length} 个仓库`:'');
-    if(!store.get('SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.active=1 AND u.active=1',grantor))
+    if(!store.directory.activePerson(grantor))
       return `${list} 暂停使用：本群的授权人 ${name} 的账号已停用。请项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
     if(proof?.state==='reauthorize')return `${list} 暂停使用：本群的授权人 ${name} 的 GitHub 授权已失效。请 ${name} 登录控制台并用 GitHub 重新登录，本群随后自动恢复。`;
     if(proof?.state==='pending')return `${list} 暂停使用：暂时无法在 GitHub 上核验本群授权人 ${name} 的权限，平台会自动重试；持续出现时，请 ${name} 登录控制台查看「身份与权限」。`;
     return `${list} 暂停使用：本群的授权人 ${name} 在这些仓库上已没有配置权限。请有权限的项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
-  }).join('\n');
+  }))).join('\n');
 }
 export const managementStates:Record<string,string>={pending:'等待处理',running:'处理中',completed:'处理完成',succeeded:'已执行',failed:'未完成',unknown:'执行结果待确认，请先对账，勿重复提交',rejected:'审批已拒绝',interrupted:'服务重启中断，请检查已有回执',stopped:'已停止后续调用',executing:'正在执行'};

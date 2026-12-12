@@ -3,6 +3,8 @@ import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
 import { harness, setup, account } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 test.beforeEach(async ({ page }) => {
   await page.route('https://avatars.githubusercontent.com/**', route => route.fulfill({ contentType: 'image/svg+xml',
@@ -42,32 +44,32 @@ test('a pending grant says which condition it waits on, and an older server with
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
     await openIdentityAdvanced(page);
     await expect(page.getByRole('heading', { name: '当前角色与授权来源' })).toBeVisible();
-    const grant = f.h.store.get("SELECT * FROM scoped_grants WHERE source='github_derived'");
-    f.h.store.run('UPDATE github_installations SET revision=revision+1 WHERE ref=?', grant.installation_ref);
+    const grant = copyGet(f.h.store, "SELECT * FROM scoped_grants WHERE source='github_derived'");
+    await seed(f.h.store, 'UPDATE github_installations SET revision=revision+1 WHERE ref=?', grant.installation_ref);
     await page.evaluate(() => start());
     await expect(page.locator('#identity-panel')).toContainText('安装待同步');
 
-    f.h.store.run("UPDATE external_identities SET status='pending_verification' WHERE principal_id=?", grant.principal_id);
+    await seed(f.h.store, "UPDATE external_identities SET status='pending_verification' WHERE principal_id=?", grant.principal_id);
     await page.evaluate(() => start());
     await expect(page.locator('#identity-panel')).toContainText('待验证／权限不足，请重新授权');
     await expect(page.locator('#identity-panel')).not.toContainText('安装待同步');
     await expect(page.getByRole('button', { name: '重新验证 GitHub 权限' })).toBeVisible();
-    f.h.store.run("UPDATE external_identities SET status='active' WHERE principal_id=?", grant.principal_id);
+    await seed(f.h.store, "UPDATE external_identities SET status='active' WHERE principal_id=?", grant.principal_id);
     await page.evaluate(() => start());
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator('#identity-panel')).toContainText('安装待同步');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 1000 });
 
-    f.h.store.run('UPDATE github_installations SET revision=?, scope_pending=1 WHERE ref=?', grant.installation_revision, grant.installation_ref);
+    await seed(f.h.store, 'UPDATE github_installations SET revision=?, scope_pending=1 WHERE ref=?', grant.installation_revision, grant.installation_ref);
     await page.evaluate(() => start());
     await expect(page.locator('#identity-panel')).toContainText('安装或权限待核验');
     await expect(page.locator('#identity-panel')).not.toContainText('安装仍有效');
-    f.h.store.run("UPDATE github_installations SET scope_pending=0, status='suspended' WHERE ref=?", grant.installation_ref);
+    await seed(f.h.store, "UPDATE github_installations SET scope_pending=0, status='suspended' WHERE ref=?", grant.installation_ref);
     await page.evaluate(() => start());
     await expect(page.locator('#identity-panel')).toContainText('安装或权限待核验');
     await expect(page.locator('#identity-panel')).not.toContainText('安装仍有效');
-    f.h.store.run("UPDATE github_installations SET status='active' WHERE ref=?", grant.installation_ref);
+    await seed(f.h.store, "UPDATE github_installations SET status='active' WHERE ref=?", grant.installation_ref);
 
     // Backward compatibility: a server that predates the field sends no reason, and the console keeps its sentence.
     await page.route('**/api/identity', async route => {
@@ -75,7 +77,7 @@ test('a pending grant says which condition it waits on, and an older server with
       for (const scope of body.scopes) delete scope.reason;
       await route.fulfill({ response, json: body });
     });
-    f.h.store.run('UPDATE github_installations SET revision=revision+1 WHERE ref=?', grant.installation_ref);
+    await seed(f.h.store, 'UPDATE github_installations SET revision=revision+1 WHERE ref=?', grant.installation_ref);
     await page.evaluate(() => start());
     await expect(page.locator('#identity-panel')).toContainText('待验证／权限不足，请重新授权');
     await expect(page.locator('#identity-panel')).not.toContainText('安装待同步');

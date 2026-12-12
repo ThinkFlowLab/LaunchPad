@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { githubWrite, writeRoute, routeTier, projectOnlyRoute } from '../../../../dist/github/write.js';
 import { ceilingLevels } from '../../../../dist/projects/ceiling.js';
 import { sourceRefusal } from '../../../../dist/tasks/grants.js';
 import { defaultPermissions, fullPermissions, githubWriteTier, normalizePermissions, updatePermissions } from '../../../../dist/roles/permissions.js';
 import { levelPermissions } from '../../../../dist/channels/service-bindings.js';
+import { auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #1540: one ladder (read < comment < issue < develop < merge) for every GitHub write. Each github_write route has a tier;
 // the project's ceiling and the caller's tier must both reach it. Assistants and groups never get the project-only routes,
@@ -58,10 +59,10 @@ const routes = [
 const below = tier => ceilingLevels[ceilingLevels.indexOf(tier) - 1];
 
 async function fixture(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 9)); t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy,direct_branch_writes) VALUES('r',1,'merge','allow_all',1)");
+  const store = await openStore(':memory:', Buffer.alloc(32, 9)); t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling,auto_merge_policy,direct_branch_writes) VALUES('r',1,'merge','allow_all',1)");
   const requests = [];
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -83,7 +84,7 @@ async function fixture(t) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const repository = store.get("SELECT * FROM repositories WHERE id='r'");
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
   let calls = 0;
   const write = (actor, tier, [method, path, body], extra = {}) => githubWrite({ store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl: 'http://127.0.0.1:' + server.address().port,
     scope: 'test:' + (++calls), actor, tier: typeof tier === 'function' ? tier : () => tier, ...extra }, { method, path, key: 'k', ...(body === undefined ? {} : { body }) });
@@ -107,11 +108,11 @@ test('a project role writes a route at its tier, not one below it, and the proje
     const before = f.sent();
     const lower = await f.write(manager, below(needed), route);
     assert.deepEqual([lower.error, lower.needed, lower.tier], ['github_write_tier_insufficient', needed, below(needed)], label);
-    f.store.run("UPDATE policies SET capability_ceiling=?", below(needed));
+    await seed(f.store, "UPDATE policies SET capability_ceiling=?", below(needed));
     const capped = await f.write(manager, 'merge', route);
     assert.deepEqual([capped.error, capped.needed, capped.ceiling], ['capability_ceiling', needed, below(needed)], label);
     assert.equal(f.sent(), before, `${label}: nothing reached GitHub`);
-    f.store.run("UPDATE policies SET capability_ceiling='merge'");
+    await seed(f.store, "UPDATE policies SET capability_ceiling='merge'");
     const done = await f.write(manager, needed, route);
     assert.equal(done.error, undefined, `${label}: ${JSON.stringify(done)}`);
     assert.equal(f.sent(), before + 1, label);
@@ -137,7 +138,7 @@ test('assistants and groups never get pull request opening, retargeting, branch 
 
 test('direct branch writes need the project to allow them; bot pull requests and merges do not (#1540)', async t => {
   const f = await fixture(t);
-  f.store.run('UPDATE policies SET direct_branch_writes=0');
+  await seed(f.store, 'UPDATE policies SET direct_branch_writes=0');
   for (const route of routes) {
     const [method, path, , , , direct] = route, label = `${method} ${path}`;
     const before = f.sent(), result = await f.write(manager, 'merge', route);
@@ -147,7 +148,7 @@ test('direct branch writes need the project to allow them; bot pull requests and
       assert.equal(f.sent(), before, label);
     } else assert.equal(result.error, undefined, `${label}: ${JSON.stringify(result)}`);
   }
-  assert.ok(f.store.get("SELECT 1 FROM audit WHERE action='github.write.refused'"));
+  assert.ok((await auditGet(f.store, "SELECT 1 FROM audit WHERE action='github.write.refused'")));
 });
 
 test('the tier, the ceiling and the direct-write setting are read again right before sending (#1540)', async t => {
@@ -158,7 +159,7 @@ test('the tier, the ceiling and the direct-write setting are read again right be
   const dropped = await f.write(manager, () => ++reads > 1 ? 'develop' : 'merge', file);
   assert.equal(dropped.error, 'github_write_tier_insufficient');
   // The setting is turned off while the write is prepared (after the move check read the default branch).
-  const guard = async () => { f.store.run('UPDATE policies SET direct_branch_writes=0'); };
+  const guard = async () => { await seed(f.store, 'UPDATE policies SET direct_branch_writes=0'); };
   const closed = await f.write(manager, 'merge', file, { guard });
   assert.equal(closed.error, 'direct_branch_writes_disabled');
   assert.equal(f.requests.filter(r => r.method === 'PUT' && r.path.includes('/contents/')).length, 0);

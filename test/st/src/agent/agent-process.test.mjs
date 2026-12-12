@@ -18,13 +18,13 @@ import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { autoMergePolicy } from '../../../../dist/github/merge-policy.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 async function legacyAgentLoop(store, task, workspace, redactor, guard, context = {}, readTokens, createPullRequest) {
-  pinLegacyTaskConfiguration(store, task.id);
-  const profile = workspaceProfile(task.kind, context, taskPermissions(store, task), undefined, autoMergePolicy(store, String(task.repository_id)));
+  await pinLegacyTaskConfiguration(store, task.id);
+  const profile = workspaceProfile(task.kind, context, await taskPermissions(store, task), undefined, autoMergePolicy(store, String(task.repository_id)));
   const { effective_rules: _e, review_rules: _r, ...promptContext } = context ?? {};
   const promptText = JSON.stringify(promptContext);
   const token = async () => {
     if (!readTokens) return { error: 'github_read_token_unavailable' };
-    const scopes = readTokens.allowedScopes();
+    const scopes = await readTokens.allowedScopes();
     if (!scopes.length) return { error: 'github_read_token_not_allowed' };
     if (scopes.length < 7) return { structured_only: true };
     return readTokens.issueRepository();
@@ -54,11 +54,13 @@ import { resolveRules } from '../../../../dist/rules/service.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
-import { loadDevelopmentCandidate } from '../../../../dist/storage/payloads.js';
-import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { readDevelopmentCandidate } from '../../../../dist/storage/payloads.js';
+import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { server as githubFixture } from '../../../fixtures/agent-server.mjs';
 import { agentOperation, waitingAgent } from '../../../../runner/agent.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 const call = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
 
 function proxyWorkspace(logs=[]) {
@@ -81,6 +83,11 @@ function proxyWorkspace(logs=[]) {
     throw new Error('unexpected runner request');
   }};
 }
+
+// The kinds of the task's GitHub effects in the order they were written: a write's place is its first publication row.
+const effectKinds = store => copyAll(store, `SELECT kind FROM github_effects e
+  ORDER BY (SELECT min(h.id) FROM task_history h WHERE h.task_id=e.task_id AND h.type='publication' AND h.source_ref='github_effects:'||e.id), e.id`).map(row => row.kind);
+
 test('the control plane relays Pi model requests with the configured model and keeps its key out of the runner', async t => {
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const received=[],finish={summary:'Short summary.',requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:'',findings:[]};
@@ -88,11 +95,11 @@ test('the control plane relays Pi model requests with the configured model and k
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:'process-fixture-key',model_name:'fixture',pricing:{currency:'USD',input_per_million:2,output_per_million:10,cache_per_million:0.2}})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id,review_enabled:true});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('process','101','review.pr','running','pr',4,'claim')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('process','101','review.pr','running','pr',4,'claim')");
   const logs=[],workspace=proxyWorkspace(logs),requests=[],original=workspace.call;workspace.call=async(...args)=>{requests.push(args[1]);return original(...args);};
-  const result=await legacyAgentLoop(h.store,h.store.get("SELECT * FROM tasks WHERE id='process'"),workspace,new Redactor(),async()=>{},{mode:'review',materials:[{path:'a.js',content:'code'}]});
+  const result=await legacyAgentLoop(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='process'"),workspace,new Redactor(),async()=>{},{mode:'review',materials:[{path:'a.js',content:'code'}]});
   assert.equal(result.summary,'Short summary.');assert.equal(received[0].authorization,'Bearer process-fixture-key');assert.equal(received[0].body.model,'fixture');assert.ok(!JSON.stringify(requests).includes('process-fixture-key'));assert.equal(logs[0].tool_calls[0].name,'finish_review');
-  const usage=h.store.get('SELECT * FROM model_requests');assert.equal(usage.task_id,'process');assert.equal(usage.state,'received');assert.equal(usage.input_tokens,1000);assert.equal(usage.cached_input_tokens,750);assert.equal(usage.cost,0.00265);
+  const usage=copyGet(h.store, 'SELECT * FROM model_requests');assert.equal(usage.task_id,'process');assert.equal(usage.state,'received');assert.equal(usage.input_tokens,1000);assert.equal(usage.cached_input_tokens,750);assert.equal(usage.cost,0.00265);
 });
 
 test('a task may make any number of model requests, and a request still visible after its reply is not sent twice', async t => {
@@ -103,7 +110,7 @@ test('a task may make any number of model requests, and a request still visible 
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:'budget-fixture-key',model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('many','101','review.pr','running','pr',4,'claim')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('many','101','review.pr','running','pr',4,'claim')");
   // 40 model requests over the passthrough gateway, more than the former limit of 32, without mailbox polling overhead.
   let configBytes=[],config,gateway={},step=0,polls=0;const total=40;
   const workspace={log:()=>{},call:async(_key,input)=>{
@@ -120,9 +127,9 @@ test('a task may make any number of model requests, and a request still visible 
     }
     return {written:true,started:true};
   }};
-  const result=await legacyAgentLoop(h.store,h.store.get("SELECT * FROM tasks WHERE id='many'"),workspace,new Redactor(),async()=>{},{mode:'review'});
+  const result=await legacyAgentLoop(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='many'"),workspace,new Redactor(),async()=>{},{mode:'review'});
   assert.equal(result.summary,'Done after many steps.');assert.equal(received,total);
-  assert.equal(h.store.get('SELECT count(*) n FROM model_requests').n,total,'each gateway call creates one usage entry');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM model_requests').n,total,'each gateway call creates one usage entry');
   assert.equal(polls,1,'passthrough requests run directly without mailbox polling rounds');
 });
 
@@ -130,7 +137,7 @@ test('the control plane drains paged events before returning a completed or fail
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:'https://model.invalid/v1',api_key:'page-fixture-key',model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('pages','101','review.issue','running','pages',1)");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('pages','101','review.issue','running','pages',1)");
   const events=Array.from({length:45},(_,index)=>({type:'tool_start',name:'read_file',path:`src/${index}.js`}));
   const result={summary:'Reviewed.',requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:'',findings:[]};
   for(const state of ['completed','failed']){
@@ -140,7 +147,7 @@ test('the control plane drains paged events before returning a completed or fail
       polls++;const offset=input.offset+20;
       return {state,result,events:events.slice(input.offset,offset),offset:Math.min(offset,events.length),has_more:offset<events.length};
     }};
-    const running=legacyAgentLoop(h.store,h.store.get("SELECT * FROM tasks WHERE id='pages'"),workspace,new Redactor(),async()=>{},{mode:'review'});
+    const running=legacyAgentLoop(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='pages'"),workspace,new Redactor(),async()=>{},{mode:'review'});
     if(state==='completed')assert.equal((await running).summary,result.summary);
     else await assert.rejects(running,error=>error.code==='pi_execution_failed');
     // A failed agent adds the reason it gave (none here) after its events.
@@ -156,7 +163,7 @@ test('a relayed model request carries exactly one output limit, the field the ru
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:'limit-fixture-key',model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('limit','101','review.pr','running','pr',4,'claim')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('limit','101','review.pr','running','pr',4,'claim')");
   // Inbound limit fields and the single field expected on the wire.
   const shapes=[[{max_completion_tokens:65536,max_tokens:65536},'max_completion_tokens',32768],[{max_completion_tokens:1024},'max_completion_tokens',1024],[{max_tokens:1024},'max_tokens',1024],[{},'max_completion_tokens',32768]];
   let configBytes=[],config,gateway={};
@@ -172,7 +179,7 @@ test('a relayed model request carries exactly one output limit, the field the ru
     }
     return {written:true,started:true};
   }};
-  await legacyAgentLoop(h.store,h.store.get("SELECT * FROM tasks WHERE id='limit'"),workspace,new Redactor(),async()=>{},{mode:'review'});
+  await legacyAgentLoop(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='limit'"),workspace,new Redactor(),async()=>{},{mode:'review'});
   assert.equal(received.length,shapes.length);
   received.forEach((body,i)=>{
     const field=shapes[i][1],expected=shapes[i][2],other=field==='max_tokens'?'max_completion_tokens':'max_tokens';
@@ -184,8 +191,8 @@ test('a relayed model request carries exactly one output limit, the field the ru
 test('task lists split review and development work, and logs carry their time', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   for (const [id, kind] of [['r1', 'review.issue'], ['r2', 'review.pr'], ['d1', 'development.issue']])
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at) VALUES(?,?,?,?,?,?,?)", id, '101', kind, 'queued', id, 1, id);
-  h.store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('l1','r1','{\"type\":\"prepared\"}','2026-10-22T12:00:00.000Z')");
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at) VALUES(?,?,?,?,?,?,?)", id, '101', kind, 'queued', id, 1, id);
+  await seed(h.store, "INSERT INTO task_logs(id,task_id,content,created_at) VALUES('l1','r1','{\"type\":\"prepared\"}','2026-10-22T12:00:00.000Z')");
   const reviews = (await admin('/api/tasks?kind=review')).value.tasks, developments = (await admin('/api/tasks?kind=development')).value.tasks;
   assert.deepEqual(reviews.map(r => r.id).sort(), ['r1', 'r2']); assert.deepEqual(developments.map(r => r.id), ['d1']);
   assert.equal(reviews[0].full_name, 'fixture/project-101');
@@ -197,10 +204,10 @@ test('environment detail shows the project computer, the tasks running on it and
   const computer = { container: 'dbot-x-101-g1', volume: 'dbot-x-101-g1-work', network: 'dbot-x-101-g1-net', memory_mb: 512, cpus: 1, pids: 128 };
   const manager = { call: async (_method, path) => path === '/v1/projects/101' ? { repository_id: '101', generation: 1, state: 'busy', desired: 'ready', revision: 1, computer } : null };
   const h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,generation) VALUES('t1','101','review.pr','running','pr',4,1)");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,generation) VALUES('t2','101','review.issue','running','issue',5,1)");
-  h.store.run("INSERT INTO task_claims VALUES('t1','101','claim','2026-10-22T12:00:00.000Z'),('t2','101','other','2026-10-22T12:00:03.000Z')");
-  h.store.run(`INSERT INTO task_logs(id,task_id,content,created_at) VALUES('c1','t1',?,'2026-10-22T12:00:01.000Z'),('c2','t1',?,'2026-10-22T12:00:02.000Z')`,
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,generation) VALUES('t1','101','review.pr','running','pr',4,1)");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,generation) VALUES('t2','101','review.issue','running','issue',5,1)");
+  await seed(h.store, "INSERT INTO task_claims VALUES('t1','101','claim','2026-10-22T12:00:00.000Z'),('t2','101','other','2026-10-22T12:00:03.000Z')");
+  await seed(h.store, `INSERT INTO task_logs(id,task_id,content,created_at) VALUES('c1','t1',?,'2026-10-22T12:00:01.000Z'),('c2','t1',?,'2026-10-22T12:00:02.000Z')`,
     JSON.stringify({ type: 'tool', name: 'run_command', arguments: { command: 'node --test' }, result: { exit_code: 1, output: 'fail' } }), JSON.stringify({ type: 'model', step: 1 }));
   await h.projects.reconcile();
   const detail = (await admin('/api/environments/101')).value;
@@ -225,7 +232,7 @@ test('only super administrators change the computer spec, which is forwarded to 
   assert.equal((await admin('/api/environments/101/configure', 'POST', { operation_id: op(), generation: 1, spec })).status, 201);
   const sent = calls.find(c => c[1] === '/v1/projects/101/configure');
   assert.deepEqual([sent[2].generation, sent[2].request], [1, spec]);
-  assert.equal(h.store.get("SELECT enabled FROM policies WHERE repository_id='101'").enabled, 1);
+  assert.equal(copyGet(h.store, "SELECT enabled FROM policies WHERE repository_id='101'").enabled, 1);
 });
 
 test('a super administrator choosing a restricted shared model grants it to the repository; a project administrator cannot', async t => {
@@ -239,7 +246,7 @@ test('a super administrator choosing a restricted shared model grants it to the 
   assert.equal((await member('/api/repositories/101/policy', 'PATCH', { model_id: shared.id })).status, 400);
   assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id })).value.policy.model_id, shared.id);
   assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { test_command: 'npm test' })).status, 400);
-  assert.ok(h.store.get('SELECT 1 FROM model_projects WHERE model_id=? AND repository_id=?', shared.id, '101'));
+  assert.ok(copyGet(h.store, 'SELECT 1 FROM model_projects WHERE model_id=? AND repository_id=?', shared.id, '101'));
   assert.equal((await member('/api/repositories/101/policy', 'PATCH', { review_pr_updates: false })).value.policy.review_pr_updates, 0);
 });
 
@@ -260,17 +267,17 @@ test('review rules choose the triggers, and the comment language and only the ef
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: `http://127.0.0.1:${server.address().port}/v1`, api_key: 'rules-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
   let workspace = proxyWorkspace(); const rules = { language: 'zh', instructions: 'Focus on API compatibility.' };
-  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('r','101','review.pr','running','pr',7,'c'),('d','101','development.issue','running','dev',1,'c')");
-  await legacyAgentLoop(h.store, h.store.get("SELECT * FROM tasks WHERE id='r'"), workspace, new Redactor(), async () => {}, { mode: 'review', review_rules: rules, effective_rules:{files:[{path:'.bot/rules/pr-review.md',source:'console',effective:'Repository review content.'}]} });
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('r','101','review.pr','running','pr',7,'c'),('d','101','development.issue','running','dev',1,'c')");
+  await legacyAgentLoop(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='r'"), workspace, new Redactor(), async () => {}, { mode: 'review', review_rules: rules, effective_rules:{files:[{path:'.bot/rules/pr-review.md',source:'console',effective:'Repository review content.'}]} });
   assert.match(prompts[0], /Simplified Chinese/); assert.doesNotMatch(prompts[0], /Administrator review guidance|Focus on API compatibility/);assert.match(prompts[0],/Repository review content\./);assert.doesNotMatch(requestTexts[0],/Focus on API compatibility|Administrator review guidance/);
   reply.tool_calls = [call('g', 'create_pull_request', { summary: 'done', test_command: 'true' })]; workspace=proxyWorkspace();
-  await legacyAgentLoop(h.store, h.store.get("SELECT * FROM tasks WHERE id='d'"), workspace, new Redactor(), async () => {}, { mode: 'development', review_rules: rules }, undefined, async()=>({status:'no_changes'}));
+  await legacyAgentLoop(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='d'"), workspace, new Redactor(), async () => {}, { mode: 'development', review_rules: rules }, undefined, async()=>({status:'no_changes'}));
   assert.doesNotMatch(prompts[1], /Focus on API compatibility/);
   // With no console text, the system prompt carries each docs/prompts file in full under its Manager section, the labels
   // sections opened by the label the project setting names.
   workspace=proxyWorkspace();
-  await legacyAgentLoop(h.store, h.store.get("SELECT * FROM tasks WHERE id='d'"), workspace, new Redactor(), async () => {}, { mode: 'development', effective_rules: resolveRules({}, {}) }, undefined, async()=>({status:'no_changes'}));
+  await legacyAgentLoop(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='d'"), workspace, new Redactor(), async () => {}, { mode: 'development', effective_rules: resolveRules({}, {}) }, undefined, async()=>({status:'no_changes'}));
   for (const [name, heading] of [['labels.md', 'Labeling (Manager section `labels`, builtin)\nreview_label: bot-reviewed\n'], ['issue-review.md', 'Issue review (Manager section `review.issue`, builtin)'], ['pr-review.md', 'Pull request review (Manager section `review.pr`, builtin)'],
     ['issue-development.md', 'Development and bot pull request follow-up (Manager section `development`, builtin)\ndevelopment_label: bot-develop\n']])
     assert.ok(prompts[2].includes(`## ${heading}\n` + readFileSync(new URL('../../../../docs/prompts/' + name, import.meta.url), 'utf8')), name);
@@ -283,7 +290,7 @@ test('the agent exchanges a read-only GitHub token that is not stored, never rea
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:'token-fixture-key',model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,generation,workspace_id) VALUES('tok','101','review.pr','running','pr',4,'claim',1,?),('none','101','review.pr','running','pr',5,'claim',1,?)",'d'.repeat(48),'e'.repeat(48));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,generation,workspace_id) VALUES('tok','101','review.pr','running','pr',4,'claim',1,?),('none','101','review.pr','running','pr',5,'claim',1,?)",'d'.repeat(48),'e'.repeat(48));
   const token='ghs_'+randomBytes(18).toString('hex');
   // The manager plays the runner: the agent asks for a token, then a command echoes it into the next model request.
   const runner=()=>{const delivered=[];let configBytes=[],config,gateway={},phase='token';return {delivered,manager:{call:async(_method,_path,input)=>{const r=input.request;
@@ -303,19 +310,19 @@ test('the agent exchanges a read-only GitHub token that is not stored, never rea
   }}};};
   const redactor=new Redactor(),logs=[];let revoked=0;
   const tokens={allowedScopes:()=>['contents','issues','pull_requests','actions','checks','statuses','metadata'],issueRepository:async()=>{redactor.add(token);return {token,expiresAt:'2099-01-01T00:00:00Z',permissions:{contents:'read',actions:'read'},fullName:'fixture/project-101'};},revoke:async()=>{revoked++;}};
-  let task=h.store.get("SELECT * FROM tasks WHERE id='tok'"),fake=runner();
+  let task=copyGet(h.store, "SELECT * FROM tasks WHERE id='tok'"),fake=runner();
   const result=await legacyAgentLoop(h.store,task,new Workspace(h.store,fake.manager,task,redactor,async()=>{},value=>logs.push(value)),redactor,async()=>{},{mode:'review'},tokens);
   assert.equal(result.summary,'Read the checks.');assert.equal(fake.delivered[0].token,token);assert.equal(revoked,1);
-  assert.ok(!JSON.stringify(h.store.all('SELECT * FROM task_tools')).includes('workspace_agent_token'),'the delivery is not recorded');
+  assert.ok(!JSON.stringify(copyAll(h.store, 'SELECT * FROM task_tools')).includes('workspace_agent_token'),'the delivery is not recorded');
   assert.ok(!bodies[0].includes(token)&&bodies[0].includes('[REDACTED]'),'the provider never sees the token');
   assert.ok(!JSON.stringify(logs).includes(token));assert.deepEqual(logs.find(l=>l.type==='github_read_token').permissions,{contents:'read',actions:'read'});
   // Partial resource policies keep the raw token out of the runner; structured tools still have the permitted scopes.
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,generation,workspace_id) VALUES('partial','101','review.pr','running','pr',6,'claim',1,?)",'f'.repeat(48));
-  task=h.store.get("SELECT * FROM tasks WHERE id='partial'");tokens.allowedScopes=()=>['contents'];fake=runner();
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,generation,workspace_id) VALUES('partial','101','review.pr','running','pr',6,'claim',1,?)",'f'.repeat(48));
+  task=copyGet(h.store, "SELECT * FROM tasks WHERE id='partial'");tokens.allowedScopes=()=>['contents'];fake=runner();
   await legacyAgentLoop(h.store,task,new Workspace(h.store,fake.manager,task,redactor,async()=>{},()=>{}),redactor,async()=>{},{mode:'review'},tokens);
   assert.equal(fake.delivered[0].structured_only,true);assert.equal(fake.delivered[0].token,undefined);
   // Without a token issuer the agent gets the reason and the task carries on.
-  task=h.store.get("SELECT * FROM tasks WHERE id='none'");fake=runner();
+  task=copyGet(h.store, "SELECT * FROM tasks WHERE id='none'");fake=runner();
   await legacyAgentLoop(h.store,task,new Workspace(h.store,fake.manager,task,new Redactor(),async()=>{},()=>{}),new Redactor(),async()=>{},{mode:'review'});
   assert.deepEqual(fake.delivered,[{error:'github_read_token_unavailable'}]);
 });
@@ -404,59 +411,59 @@ async function developmentHarness(t, { policy = '', change = true, extraFiles = 
   } };
   const h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   repoDirectory = join(h.directory, 'repo'); mkdirSync(repoDirectory);
-  if (custom?.permissions) saveConfiguration(h.store, '101', { expected_revision: roleConfiguration(h.store, '101').revision, enabled: true, roles: [{ role_id: 'manager', permissions: custom.permissions }] }, 'fixture');
+  if (custom?.permissions) await saveConfiguration(h.store, '101', { expected_revision: (await liveRoleConfiguration(h.store, '101')).revision, enabled: true, roles: [{ role_id: 'manager', permissions: custom.permissions }] }, 'fixture');
   await fetch(endpoint + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: a.token }) });
   await fetch(endpoint + '/fixture/ref', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: '101', branch: 'bot/issue-1', delete: true }) });
   await fetch(endpoint + '/fixture/labels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: 101, labels: repositoryLabels ?? null }) });
   if (faults) await fetch(endpoint + '/fixture/faults', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(faults) });
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'publication-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, capability_ceiling: custom?.development === false ? 'comment' : 'develop' });
-  if (policy) h.store.run('UPDATE policies SET test_command=? WHERE repository_id=?', policy, '101');
+  if (policy) await seed(h.store, 'UPDATE policies SET test_command=? WHERE repository_id=?', policy, '101');
   const taskId = randomBytes(24).toString('hex');
   const mappedWrites = custom?.writes
     ? [...new Set(custom.writes.map(w => w === 'reply' ? 'github' : w).filter(w => ['pull_request', 'review', 'github', 'actions_rerun'].includes(w)))]
     : ['pull_request'];
   const input = { generic: true, intent: custom?.reportOnly ? 'report' : 'development', target: { type: 'issue', number: 1 }, request: 'Fix requested addition', ...(custom ? {} : { review: { implementation_goal: 'Fix requested addition' } }) };
   if (custom) assert.equal((await saveManager(admin, '101', { content: 'Fix what the Issue asks.\n' })).status, 200);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", taskId, JSON.stringify(input), new Date().toISOString());
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', taskId), mappedWrites, 'fixture', null);
-  h.store.run("INSERT INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", taskId, JSON.stringify(input), new Date().toISOString());
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), mappedWrites, 'fixture', null);
+  await seed(h.store, "INSERT INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
   const engine = new TaskEngine(h.store, manager, endpoint + '/github', undefined, acceptor);
   await engine.run(taskId, 'claim');
   // When acceptance returns the candidate in unified task.request, the task requeues in phase='model' with checkpoint;
   // callers with repair=true and no explicit phase assertion let the harness run the repair attempt automatically.
-  let task = h.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  let task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   if (repair && !custom?.reportOnly && task.status === 'queued' && task.phase === 'model' && !faults) {
     started = false; terminal = false; revision++; step++;
-    h.store.run("UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
-    h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
+    await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
+    await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
     await engine.run(taskId, 'claim');
-    task = h.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+    task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   }
-  const candidate = loadDevelopmentCandidate(h.store, taskId) ?? undefined;
+  const candidate = await readDevelopmentCandidate(h.store, taskId, true) ?? undefined;
   const continueIssue = async () => {
     revision++; repoDirectory = join(h.directory, 'revision-' + revision); mkdirSync(repoDirectory);
     started = false; terminal = false; step = 0; ids.length = 0;
     const nextId = randomBytes(24).toString('hex');
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", nextId, JSON.stringify(input), new Date().toISOString());
-    setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', nextId), mappedWrites, 'fixture', null);
-    h.store.run('DELETE FROM task_claims'); h.store.run("INSERT INTO task_claims VALUES(?,'101','claim',?)", nextId, new Date().toISOString());
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token,input,created_at) VALUES(?,'101','task.request','running','dev',1,'claim',?,?)", nextId, JSON.stringify(input), new Date().toISOString());
+    await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', nextId), mappedWrites, 'fixture', null);
+    await seed(h.store, 'DELETE FROM task_claims'); await seed(h.store, "INSERT INTO task_claims VALUES(?,'101','claim',?)", nextId, new Date().toISOString());
     await engine.run(nextId, 'claim');
-    return { task: h.store.get('SELECT * FROM tasks WHERE id=?', nextId), candidate: loadDevelopmentCandidate(h.store, nextId) };
+    return { task: copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', nextId), candidate: await readDevelopmentCandidate(h.store, nextId, true) };
   };
   const rerunTask = async () => {
     started = false; terminal = false; revision++; step++;
-    h.store.run("UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
-    h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
+    await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim',next_run_at=0 WHERE id=?", taskId);
+    await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim',?)", taskId, new Date().toISOString());
     await engine.run(taskId, 'claim');
-    return h.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+    return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   };
   return { h, task, candidate, replies, toolReplies, milestoneReplies, commands, requests, snapshots, manifests, repoDirectory, endpoint, engine, git, continueIssue, rerunTask, get lastConfig() { return lastConfig; } };
 }
 
 test('open_pull_request with empty policy never reruns agent evidence and returns the published call-time tree', async t => {
   const d = await developmentHarness(t);
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.deepEqual(d.commands, []); assert.ok(d.snapshots >= 1);
   const result = JSON.parse(d.task.result);
   assert.equal(d.candidate.test_command, 'agent-already-ran-tests');
@@ -474,13 +481,13 @@ test('an Issue development shows on the Issue: the developing label while it wor
   const plan = { milestone: 'plan', conclusion: 'add() subtracts instead of adding.', decisions: [{ decision: 'Fix add() in place', reason: 'No caller relies on the old result' }],
     changes: ['Return a + b from add()'], acceptance: ['A test for add(1, 2)'] };
   const d = await developmentHarness(t, { milestones: [{ milestone: 'plan' }, plan, { milestone: 'completed', changes: ['add() returns the sum'], tests: ['npm test: 3 passed'] }] });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   // The milestone tool is offered to an Issue development as a control tool; an incomplete plan is refused with what to add.
   const config = JSON.parse(Buffer.concat(d.requests.filter(r => r.type === 'workspace_agent_config').map(r => Buffer.from(r.base64, 'base64'))).toString());
   assert.ok(config.tools.some(tool => tool.function.name === 'report_development_milestone')); assert.ok(config.control_tools.includes('report_development_milestone'));
   assert.deepEqual(d.milestoneReplies.map(reply => reply.result.error ?? reply.result.milestone), ['milestone_invalid', 'plan', 'completed']);
   const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), result = JSON.parse(d.task.result);
-  const row = d.h.store.get('SELECT * FROM issue_development_progress WHERE task_id=?', d.task.id);
+  const [row] = await d.h.store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${d.task.id}`;
   assert.deepEqual([row.label, row.label_on, row.final, row.pending, row.error], ['bot-developing', 0, 1, 0, null]);
   // The repository had no developing label: the control plane created it with its color and meaning, then put it on and took it off.
   assert.ok(state.createdLabels.some(label => label.name === 'bot-developing' && label.color === 'fbca04' && /removed when its pull request is opened/.test(label.description)));
@@ -502,34 +509,34 @@ test('an Issue development shows on the Issue: the developing label while it wor
 
 test('a task whose role writes Issues files one with github_write and opens a bot PR', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], issue: true, permissions: { github_issues: 'write' } } });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), result = JSON.parse(d.task.result);
   // github_write POST /issues: one Issue, written as given, GitHub's useful answer returned to the agent and audited.
   const issue = state.issues.at(-1); assert.match(issue.body, /^Ask @someone to document add\./); assert.equal(issue.title, 'Follow-up: @someone document add');
   assert.equal(d.toolReplies.length, 1); assert.equal(d.toolReplies[0].number, issue.number); assert.equal(d.toolReplies[0].html_url, issue.html_url); assert.equal(d.toolReplies[0].status, 201);
-  const ledger = d.h.store.get('SELECT * FROM github_writes WHERE scope=?', 'task:' + d.task.id);
+  const ledger = copyGet(d.h.store, 'SELECT * FROM github_writes WHERE scope=?', 'task:' + d.task.id);
   assert.deepEqual([ledger.method, ledger.path, ledger.state, ledger.status, ledger.html_url, JSON.parse(ledger.actor).role], ['POST', '/issues', 'sent', 201, issue.html_url, 'manager']);
-  assert.ok(d.h.store.get("SELECT 1 FROM audit WHERE action='github.write.sent' AND repository_id='101' AND resource_id LIKE 'POST /issues 201%'"));
+  assert.ok((await auditGet(d.h.store, "SELECT 1 FROM audit WHERE action='github.write.sent' AND repository_id='101' AND resource_id LIKE 'POST /issues 201%'")));
   assert.equal(state.prs.at(-1).number, result.pr_number);
-  assert.equal(d.h.store.get('SELECT source_task_id FROM bot_pull_requests').source_task_id, d.task.id);
-  assert.deepEqual(d.h.store.all('SELECT kind FROM github_effects ORDER BY rowid').map(row => row.kind), ['branch', 'pull_request']);
-  assert.equal(d.h.store.get("SELECT count(*) n FROM tasks WHERE kind LIKE 'development.%'").n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT source_task_id FROM bot_pull_requests').source_task_id, d.task.id);
+  assert.deepEqual(effectKinds(d.h.store), ['branch', 'pull_request']);
+  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM tasks WHERE kind LIKE 'development.%'").n, 0);
 });
 
 test('a task whose role only reads is not offered github_write: a forced call is refused, and its PR is still delivered', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], issue: true, permissions: { github_issues: 'read', github_pull_requests: 'read', github_contents: 'read', github_actions: 'read' } } });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.ok(['tool_not_allowed', 'write_not_allowed', 'github_write_tier_insufficient'].includes(d.toolReplies[0]?.error), JSON.stringify(d.toolReplies));
-  assert.equal(d.h.store.get('SELECT count(*) n FROM github_writes').n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_writes').n, 0);
   // The framework deliveries need no role write (#381): the read-only executor's PR is published.
-  assert.deepEqual(d.h.store.all('SELECT kind FROM github_effects ORDER BY rowid').map(row => row.kind), ['branch', 'pull_request']);
+  assert.deepEqual(effectKinds(d.h.store), ['branch', 'pull_request']);
 });
 
 test('a task is not offered open_pull_request while the project capability ceiling is below develop (#850)', async t => {
   const d = await developmentHarness(t, { custom: { writes: ['github', 'pull_request'], development: false }, repair: false });
   // The saved PR write waits for the ceiling: the run is configured without open_pull_request, so nothing is published.
   assert.ok(!d.lastConfig.tools.some(tool => (tool.function?.name ?? tool.name) === 'open_pull_request'));
-  assert.equal(d.h.store.get('SELECT count(*) n FROM github_effects').n, 0); assert.equal(d.h.store.get('SELECT count(*) n FROM development_candidates').n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n, 0); assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM development_candidates').n, 0);
 });
 
 test('legacy actions.failures tasks settle cleanly as legacy_work_retired while unified task.request runs Actions investigation in the project computer', async t => {
@@ -560,50 +567,50 @@ test('legacy actions.failures tasks settle cleanly as legacy_work_retired while 
   await fetch(endpoint + '/fixture/ref', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repository_id: '101', branch: 'bot/issue-1', delete: true }) });
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'analysis-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, actions_failures_enabled: true, capability_ceiling: 'comment' });
-  h.store.run("INSERT INTO actions_failure_attempts(repository_id,run_id,attempt) VALUES('101',800,1)");
+  await seed(h.store, "INSERT INTO actions_failure_attempts(repository_id,run_id,attempt) VALUES('101',800,1)");
   const actionsFailure = { run: { id: 800, attempt: 1, workflow: 'CI', head_sha: head, url: 'https://github.com/fixture/project-101/actions/runs/800' },
     failed_jobs: [{ job_id: 91, name: 'install', failed_steps: [{ number: 2, name: 'Install' }], failed_step_output: 'HTTPError: HTTP 429 Too Many Requests' },
       { job_id: 92, name: 'test', failed_steps: [{ number: 3, name: 'Test' }], failed_step_output: 'AssertionError: 1 + 1 !== 2' }] };
   const engine = new TaskEngine(h.store, manager, endpoint + '/github', undefined, acceptanceFixture);
   // 1) Pre-upgrade legacy actions.failures task retires cleanly without touching GitHub or workspaces.
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('legacy-actions','101','actions.failures','running','analysis','101:actions.failures:800:0',?,?,'claim',?)", JSON.stringify(actionsFailure), head, new Date().toISOString());
-  h.store.run("INSERT INTO task_claims VALUES('legacy-actions','101','claim',?)", new Date().toISOString());
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('legacy-actions','101','actions.failures','running','analysis','101:actions.failures:800:0',?,?,'claim',?)", JSON.stringify(actionsFailure), head, new Date().toISOString());
+  await seed(h.store, "INSERT INTO task_claims VALUES('legacy-actions','101','claim',?)", new Date().toISOString());
   await engine.run('legacy-actions', 'claim');
-  const retired = h.store.get("SELECT status,error_code FROM tasks WHERE id='legacy-actions'");
+  const retired = copyGet(h.store, "SELECT status,error_code FROM tasks WHERE id='legacy-actions'");
   assert.deepEqual([retired.status, retired.error_code], ['cancelled', 'legacy_work_retired']);
   // 2) Unified task.request runs Actions failure investigation in the project computer.
   const unifiedInput = { generic: true, intent: 'report', target: { type: 'commit', ref: head }, request: 'Investigate failed Actions run 800.', actions_failure: actionsFailure };
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('analysis','101','task.request','running','analysis','101:actions.failures:800:1',?,?,'claim',?)", JSON.stringify(unifiedInput), head, new Date().toISOString());
-  setGrant(h.store, h.store.get("SELECT * FROM tasks WHERE id='analysis'"), [], 'fixture', null);
-  h.store.run("INSERT INTO task_claims VALUES('analysis','101','claim',?)", new Date().toISOString());
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('analysis','101','task.request','running','analysis','101:actions.failures:800:1',?,?,'claim',?)", JSON.stringify(unifiedInput), head, new Date().toISOString());
+  await setGrant(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='analysis'"), [], 'fixture', null);
+  await seed(h.store, "INSERT INTO task_claims VALUES('analysis','101','claim',?)", new Date().toISOString());
   await engine.run('analysis', 'claim');
-  const task = h.store.get("SELECT * FROM tasks WHERE id='analysis'");
-  assert.equal(task.status, 'completed', JSON.stringify(h.store.all("SELECT content FROM task_logs WHERE task_id='analysis'")));
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='analysis'");
+  assert.equal(task.status, 'completed', JSON.stringify(copyAll(h.store, "SELECT content FROM task_logs WHERE task_id='analysis'")));
   assert.equal(JSON.parse(task.input).snapshot_sha, head); assert.match(context['run.json'], /"head_sha"/);
   for (const name of ['submit_report', 'read_job_log', 'run_command']) assert.ok(config.tools.some(tool => tool.function.name === name), name);
   assert.equal(JSON.parse(task.result).summary, 'One external, one code failure.');
-  assert.equal(h.store.get('SELECT count(*) n FROM github_effects').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM github_effects').n, 0);
   // 3) The run.json written at dispatch is kept when the stored context files are a blob reference (#1403), instead of
   // being replaced by the shorter run summary in actions_failure.
   const runJson = JSON.stringify({ ...actionsFailure, log_tail: 'line\n'.repeat(1024) }, null, 2);
-  const storedInput = { ...unifiedInput, actions_failure: { attempt: 1, head_sha: head }, context_files: h.store.trajectories.putBlob({ 'run.json': runJson }, '101') };
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('stored','101','task.request','running','analysis','101:actions.failures:800:2',?,?,'claim',?)", JSON.stringify(storedInput), head, new Date().toISOString());
-  setGrant(h.store, h.store.get("SELECT * FROM tasks WHERE id='stored'"), [], 'fixture', null);
-  h.store.run("INSERT INTO task_claims VALUES('stored','101','claim',?)", new Date().toISOString());
+  const storedInput = { ...unifiedInput, actions_failure: { attempt: 1, head_sha: head }, context_files: await h.store.trajectories.putBlob({ 'run.json': runJson }, '101') };
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,head_sha,claim_token,created_at) VALUES('stored','101','task.request','running','analysis','101:actions.failures:800:2',?,?,'claim',?)", JSON.stringify(storedInput), head, new Date().toISOString());
+  await setGrant(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='stored'"), [], 'fixture', null);
+  await seed(h.store, "INSERT INTO task_claims VALUES('stored','101','claim',?)", new Date().toISOString());
   delete context['run.json'];
   await engine.run('stored', 'claim');
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='stored'").status, 'completed', JSON.stringify(h.store.all("SELECT content FROM task_logs WHERE task_id='stored'")));
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='stored'").status, 'completed', JSON.stringify(copyAll(h.store, "SELECT content FROM task_logs WHERE task_id='stored'")));
   assert.equal(context['run.json'], runJson);
 });
 
 test('a later call for the same Issue appends to the same bot branch and PR', async t => {
   const d = await developmentHarness(t), first = JSON.parse(d.task.result), next = await d.continueIssue();
-  assert.equal(next.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(next.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   const result = JSON.parse(next.task.result);
   assert.equal(result.pr_number, first.pr_number); assert.equal(result.branch, first.branch); assert.notEqual(result.sha, first.sha);
   assert.equal(next.candidate.base_sha, first.sha); assert.equal(next.candidate.expected_sha, first.sha);
-  assert.equal(d.h.store.get('SELECT count(*) n FROM bot_pull_requests').n, 1);
-  assert.equal(d.h.store.get('SELECT count(*) n FROM bot_branches').n, 1);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_pull_requests').n, 1);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM bot_branches').n, 1);
   const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), writes = state.refWrites.filter(w => w.branch === first.branch);
   assert.deepEqual(writes.map(w => w.method), ['POST', 'PATCH']); assert.equal(writes[1].force, false);
 });
@@ -611,18 +618,18 @@ test('a later call for the same Issue appends to the same bot branch and PR', as
 test('a PR that GitHub answered with 500 pauses for confirmation, and 重试 opens it once even after the base moved on', async t => {
   const d = await developmentHarness(t, { faults: { pull_request_server_errors: 1 } }), id = d.task.id, store = d.h.store;
   const post = (path, body) => fetch(d.endpoint + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json());
-  const faults = () => store.all('SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
+  const faults = () => copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
   assert.deepEqual([d.task.status, d.task.error_code, d.task.phase], ['retry_wait', 'github_response_unknown', 'publish']);
   assert.match(faults()[0].detail, /^GitHub 请求 POST \/repos\/fixture\/project-101\/pulls 返回 HTTP 500，写入结果尚未确认：Server Error/);
   // The base branch moves on while the task waits. Its branch is already pushed, so only the PR is left to open.
   const moved = await post('/fixture/ref', { repository_id: 101, branch: 'trunk' });
   try {
-    store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', id); d.engine.tick(); await Promise.all(d.engine.active.values());
-    let task = store.get('SELECT * FROM tasks WHERE id=?', id);
+    await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id); await d.engine.tick(); await Promise.all(d.engine.active.values());
+    let task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
     assert.deepEqual([task.status, task.error_code], ['waiting_publication', 'github_publication_unknown']);
     const admin = { id: 'admin', role: 'super_admin', repositories: [] };
     assert.deepEqual(await d.engine.api(admin, 'POST', new URL('http://bot/api/tasks/' + id + '/retry'), {}), { ok: true });
-    await Promise.all(d.engine.active.values()); task = store.get('SELECT * FROM tasks WHERE id=?', id);
+    await Promise.all(d.engine.active.values()); task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
     assert.equal(task.status, 'pr_opened', JSON.stringify(faults()));
     const branch = JSON.parse(task.result).branch, state = await fetch(d.endpoint + '/fixture/state').then(r => r.json());
     assert.equal(state.repositories.find(r => r.id === 101).createdPrs.filter(p => p.head.ref === branch).length, 1);
@@ -636,8 +643,8 @@ test('a PR that GitHub answered with 500 pauses for confirmation, and 重试 ope
 for (const [fault, writes] of [['ref_server_errors', ['POST', 'POST']], ['ref_lost_responses', ['POST']]]) test(`a branch push answered with 500 (${fault}) resumes on its own and opens one PR`, async t => {
   const d = await developmentHarness(t, { faults: { [fault]: 1 } }), id = d.task.id, store = d.h.store;
   assert.deepEqual([d.task.status, d.task.error_code, d.task.phase], ['retry_wait', 'github_response_unknown', 'publish']);
-  store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', id); d.engine.tick(); await Promise.all(d.engine.active.values());
-  const task = store.get('SELECT * FROM tasks WHERE id=?', id), faults = store.all('SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
+  await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id); await d.engine.tick(); await Promise.all(d.engine.active.values());
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', id), faults = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', id).map(r => JSON.parse(r.content)).filter(l => l.type === 'fault');
   assert.equal(task.status, 'pr_opened', JSON.stringify(faults));
   assert.deepEqual(faults.map(f => f.code), ['github_response_unknown'], 'never paused as github_publication_unknown');
   const branch = JSON.parse(task.result).branch, state = await fetch(d.endpoint + '/fixture/state').then(r => r.json());
@@ -648,8 +655,8 @@ for (const [fault, writes] of [['ref_server_errors', ['POST', 'POST']], ['ref_lo
 test('unified task with an externalized (>2KiB) candidate completes PR publication without inline base64', async t => {
   const extraFiles = Array.from({ length: 30 }, (_, i) => [`src/ext-${i}.mjs`, `export const v${i} = '${'a'.repeat(120)}';\n`]);
   const d = await developmentHarness(t, { custom: { writes: ['pull_request', 'github'] }, extraFiles });
-  assert.equal(d.task.status, 'pr_opened', JSON.stringify(d.h.store.all('SELECT content FROM task_logs WHERE task_id=?', d.task.id)));
-  const rawRow = JSON.parse(String(d.h.store.get('SELECT data FROM development_candidates WHERE task_id=?', d.task.id).data));
+  assert.equal(d.task.status, 'pr_opened', JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?', d.task.id)));
+  const rawRow = JSON.parse(String(copyGet(d.h.store, 'SELECT data FROM development_candidates WHERE task_id=?', d.task.id).data));
   assert.equal(typeof rawRow.files?.$blob, 'string', 'large published candidate stays externalized as a blob ref in SQLite');
   assert.ok(d.candidate.files.length >= 30 && d.candidate.files.every(f => f.base64 === undefined), 'loaded candidate keeps full manifest without base64');
 });
@@ -664,7 +671,7 @@ test('legacy policies.test_command in upgraded SQLite is silently ignored during
   const publishedCalc = d.candidate.files.find(f => f.path === 'calc.mjs');
   assert.equal(publishedCalc.base64, undefined, 'inline base64 body is stripped from development_candidates after publication');
   assert.match(d.git('cat-file', 'blob', publishedCalc.sha), /a \+ b/);
-  assert.equal(d.h.store.get("SELECT count(*) n FROM github_effects WHERE kind='branch'").n, 1);
+  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM github_effects WHERE kind='branch'").n, 1);
 });
 
 test('open_pull_request refuses labels the repository lacks or reserves, and the corrected labels go on the new PR', async t => {
@@ -680,7 +687,7 @@ test('open_pull_request refuses labels the repository lacks or reserves, and the
   assert.deepEqual(d.candidate.labels, ['release:fix']);
   const state = await fetch(d.endpoint + '/fixture/state').then(r => r.json()), pr = JSON.parse(d.task.result);
   assert.deepEqual(state.labels.filter(l => l.number === pr.pr_number), [{ repository_id: 101, number: pr.pr_number, labels: ['release:fix'] }]);
-  const logged = d.h.store.all('SELECT content FROM task_logs WHERE task_id=?', d.task.id).map(r => JSON.parse(r.content)).find(l => l.type === 'pr_labels');
+  const logged = copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?', d.task.id).map(r => JSON.parse(r.content)).find(l => l.type === 'pr_labels');
   assert.deepEqual([logged.pr_number, logged.added], [pr.pr_number, ['release:fix']]);
 });
 
@@ -688,14 +695,14 @@ test('an unchanged workspace ends development normally without tests, a candidat
   const d = await developmentHarness(t, { change: false, policy: 'exit 99' });
   assert.equal(d.task.status, 'completed'); assert.equal(d.task.error_code, null); assert.ok(d.snapshots >= 1);
   assert.equal(JSON.parse(d.task.result).status, 'no_changes'); assert.deepEqual(d.commands, []);
-  assert.equal(d.h.store.get('SELECT count(*) n FROM github_effects').n, 0);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n, 0);
 });
 
 test('publication still rejects a registered branch outside bot/issue-', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','development.issue','running','dev',1)");
-  h.store.run("INSERT INTO bot_branches VALUES('101','contributor','owner')");
-  const publisher = new Publisher(h.store, { defaultBranch: 'main' }, h.store.get("SELECT * FROM tasks WHERE id='owner'"), async () => assert.fail('must reject before network access'));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('owner','101','development.issue','running','dev',1)");
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','contributor','owner')");
+  const publisher = new Publisher(h.store, { defaultBranch: 'main' }, copyGet(h.store, "SELECT * FROM tasks WHERE id='owner'"), async () => assert.fail('must reject before network access'));
   await assert.rejects(publisher.branch({ branch: 'contributor', owner_task_id: 'owner' }), error => error.code === 'branch_not_owned');
 });
 
@@ -716,8 +723,8 @@ test('fresh start keys reuse a living runner PID without killing it or spawning 
       if(input.request.type==='workspace_agent_start'){starts.push(input.operation_id);return {ok:true,result:await agentOperation(input.request,root)};}
       return {ok:true,result:input.request.type==='workspace_agent_poll'?{state:'completed',result:{summary:'Reviewed.',findings:[],requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:''}}:{written:true}};
     }};
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,workspace_id,generation) VALUES('living','101','review.issue','running','living',1,'living-workspace',1)");
-    const task=h.store.get("SELECT * FROM tasks WHERE id='living'"),workspace=new Workspace(h.store,manager,task,new Redactor(),async()=>{},()=>{});
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,workspace_id,generation) VALUES('living','101','review.issue','running','living',1,'living-workspace',1)");
+    const task=copyGet(h.store, "SELECT * FROM tasks WHERE id='living'"),workspace=new Workspace(h.store,manager,task,new Redactor(),async()=>{},()=>{});
     for(let i=0;i<2;i++)await legacyAgentLoop(h.store,task,workspace,new Redactor(),async()=>{},{mode:'review'});
     assert.equal(new Set(starts).size,2);assert.equal(signals.mock.callCount(),2);assert.equal(spawned.mock.callCount(),0);
     assert.deepEqual(JSON.parse(readFileSync(join(dir,'state.json'),'utf8')),saved);
@@ -759,28 +766,28 @@ for(const outcome of ['return','insufficient_evidence'])test('independent accept
   return acceptanceFixture(store,task);
  }});
  assert.equal(d.task.status,'pr_opened');assert.equal(evaluations,2);
- const history=d.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='acceptance'",d.task.id).map(r=>JSON.parse(r.data));
+ const history=copyAll(d.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='acceptance'",d.task.id).map(r=>JSON.parse(r.data));
  assert.deepEqual(history.map(a=>a.outcome),[outcome,'pass']);
 });
 test('pre-publication pass with issues delivers the PR and retains observations without starting tasks',async t=>{
  let checked=false;
  const d=await developmentHarness(t,{acceptor:async(store,task)=>{
-  assert.equal(store.get('SELECT count(*) n FROM task_followups').n,0);checked=true;
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM task_followups').n,0);checked=true;
   return {...await acceptanceFixture(store,task),outcome:'pass_with_issues',residuals:[{key:'docs',description:'Document an independent edge case',evidence:'The requested arithmetic change is complete',impact:'Documentation clarity',nonblocking_reason:'Does not affect the requested addition behavior',goal:'Document numeric strings',criteria:['Explain numeric string behavior with an example']}]};
  }});
- assert.ok(checked);assert.equal(d.task.status,'pr_opened');assert.equal(d.h.store.get('SELECT count(*) n FROM task_followups').n,0);
- const acceptance=JSON.parse(d.h.store.get('SELECT acceptance FROM task_records WHERE task_id=?',d.task.id).acceptance);
+ assert.ok(checked);assert.equal(d.task.status,'pr_opened');assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM task_followups').n,0);
+ const acceptance=JSON.parse(copyGet(d.h.store, 'SELECT acceptance FROM task_records WHERE task_id=?',d.task.id).acceptance);
  assert.equal(acceptance.residuals[0].key,'docs');assert.deepEqual(acceptance.followups,[]);
- assert.equal(d.h.store.get("SELECT count(*) n FROM tasks WHERE kind='task.request' AND status='queued'").n,0);
+ assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM tasks WHERE kind='task.request' AND status='queued'").n,0);
 });
 
 test('uncertain external publication leaves staged acceptance and no residuals until the PR is reconciled',async t=>{
  const d=await developmentHarness(t,{faults:{pull_request_server_errors:1},acceptor:async(store,task)=>({...await acceptanceFixture(store,task),outcome:'pass_with_issues',residuals:[{key:'docs',description:'Independent documentation item',evidence:'Candidate verified',impact:'Documentation',nonblocking_reason:'Core code meets its goal',goal:'Document an example',criteria:['Provide a reproducible example']}]})});
  assert.equal(d.task.status,'retry_wait');
  await d.engine.run(d.task.id,'claim');
- assert.equal(d.h.store.get('SELECT status FROM tasks WHERE id=?',d.task.id).status,'waiting_publication');
- assert.equal(d.h.store.get('SELECT count(*) n FROM task_followups').n,0);
- const pending=JSON.parse(d.h.store.get('SELECT pending FROM task_records WHERE task_id=?',d.task.id).pending);assert.equal(pending.outcome,'pass_with_issues');
+ assert.equal(copyGet(d.h.store, 'SELECT status FROM tasks WHERE id=?',d.task.id).status,'waiting_publication');
+ assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM task_followups').n,0);
+ const pending=JSON.parse(copyGet(d.h.store, 'SELECT pending FROM task_records WHERE task_id=?',d.task.id).pending);assert.equal(pending.outcome,'pass_with_issues');
 });
 
 test('a restarted acceptance phase rejected by acceptance queues execution repair and preserves the exact candidate',async t=>{
@@ -793,23 +800,23 @@ test('a restarted acceptance phase rejected by acceptance queues execution repai
  }});
  assert.equal(d.task.phase,'acceptance');assert.equal(d.task.status,'retry_wait');
  await d.engine.run(d.task.id,'claim');
- let row=d.h.store.get('SELECT * FROM tasks WHERE id=?',d.task.id);assert.equal(row.status,'queued');assert.equal(row.phase,'model');
+ let row=copyGet(d.h.store, 'SELECT * FROM tasks WHERE id=?',d.task.id);assert.equal(row.status,'queued');assert.equal(row.phase,'model');
  row=await d.rerunTask();
- assert.equal(row.status,'pr_opened',JSON.stringify(d.h.store.all('SELECT content FROM task_logs WHERE task_id=?',row.id)));
- assert.equal(calls,3);assert.ok(d.h.store.get("SELECT 1 FROM task_history WHERE task_id=? AND type='artifact_checkpoint'",row.id));
+ assert.equal(row.status,'pr_opened',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',row.id)));
+ assert.equal(calls,3);assert.ok(copyGet(d.h.store, "SELECT 1 FROM task_history WHERE task_id=? AND type='artifact_checkpoint'",row.id));
 });
 test('mutating retired policies.test_command during evaluation does not invalidate the QA verdict',async t=>{
  const d=await developmentHarness(t,{acceptor:async(store,task)=>{
-  store.run("UPDATE policies SET test_command='new-required-command' WHERE repository_id=?",task.repository_id);
+  await seed(store, "UPDATE policies SET test_command='new-required-command' WHERE repository_id=?",task.repository_id);
   return acceptanceFixture(store,task);
  }});
- assert.equal(d.task.status,'pr_opened');assert.equal(d.task.error_code,null);assert.ok(d.h.store.get('SELECT count(*) n FROM github_effects').n>0);
+ assert.equal(d.task.status,'pr_opened');assert.equal(d.task.error_code,null);assert.ok(copyGet(d.h.store, 'SELECT count(*) n FROM github_effects').n>0);
 });
 
 for (const outcome of ['return','insufficient_evidence']) test('a rejected report task reaps the old workspace and requeues for repair: '+outcome, async t => {
   let oldWorkspace;
   const d = await developmentHarness(t, { custom: { writes: ['github'], reportOnly: true }, repair: false, acceptor: async (store,task) => {
-    const record = JSON.parse(store.get('SELECT candidate FROM task_records WHERE task_id=?',task.id).candidate);
+    const record = JSON.parse(copyGet(store, 'SELECT candidate FROM task_records WHERE task_id=?',task.id).candidate);
     if (record.artifacts.some(a => a.kind === 'report')) {
       oldWorkspace = task.workspace_id;
       return { outcome, reason: 'Report needs a concrete correction', gaps: ['Add the missing observation'], residuals: [], core_complete: false, required_evidence_complete: false, acceptable_risk: true };

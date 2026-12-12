@@ -1,5 +1,5 @@
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
+import type { Queryable } from '../db/database.js';
 import type { Decision } from './store.js';
 
 export interface ThreadTurn {
@@ -28,35 +28,46 @@ export interface DispatchThread {
   updated_at: string | null;
 }
 
+// The Issue a task develops: its object, or the number of its input's target (a value or numeric text, as SQLite's
+// json_extract compared it). `tasks.target_type` is the input's target type, kept by the repository.
+const developedIssue = (sql: Queryable) => sql`coalesce(t.object_number,
+  CASE WHEN t.input #>> '{target,number}' ~ '^[0-9]{1,15}$' THEN (t.input #>> '{target,number}')::bigint END)`;
+const developsIssue = (sql: Queryable) => sql`(t.kind='development.issue' OR t.target_type='issue')`;
+
 /** Resolves the root Issue number for a bot PR opened from an Issue development task, if any. */
-export function rootIssueOfBotPr(store: Store, repositoryId: string, prNumber: number): number | null {
-  if (!store.hasTable('bot_pull_requests') || !Number.isSafeInteger(prNumber) || prNumber < 1) return null;
-  const root = store.get(
-    `SELECT COALESCE(t.object_number, json_extract(t.input,'$.target.number')) AS issue_number
-     FROM bot_pull_requests p JOIN tasks t ON t.id=p.source_task_id
-     WHERE p.repository_id=? AND p.number=?
-       AND COALESCE(t.object_number, json_extract(t.input,'$.target.number')) IS NOT NULL
-       AND (t.kind='development.issue' OR json_extract(t.input,'$.target.type')='issue')
-     LIMIT 1`,
-    repositoryId,
-    prNumber,
-  );
+export async function rootIssueOfBotPr(store: Store, repositoryId: string, prNumber: number): Promise<number | null> {
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) return null;
+  const sql = store.pg.sql;
+  const [root] = await sql`SELECT ${developedIssue(sql)} AS issue_number
+    FROM bot_pull_requests p JOIN tasks t ON t.id=p.source_task_id
+    WHERE p.repository_id=${repositoryId} AND p.number=${prNumber} AND ${developedIssue(sql)} IS NOT NULL AND ${developsIssue(sql)}
+    LIMIT 1`;
   const num = root?.issue_number != null ? Number(root.issue_number) : NaN;
   return Number.isSafeInteger(num) && num >= 1 ? num : null;
 }
 
+/** The root Issue of each bot PR in `numbers` (null for one without), in one read. */
+export async function rootIssuesOfBotPrs(store: Store, repositoryId: string, numbers: number[]): Promise<Map<number, number | null>> {
+  const valid = [...new Set(numbers.filter(n => Number.isSafeInteger(n) && n >= 1))];
+  const out = new Map<number, number | null>(valid.map(n => [n, null]));
+  if (!valid.length) return out;
+  const sql = store.pg.sql;
+  for (const row of await sql`SELECT p.number, ${developedIssue(sql)} AS issue_number
+    FROM bot_pull_requests p JOIN tasks t ON t.id=p.source_task_id
+    WHERE p.repository_id=${repositoryId} AND p.number=ANY(${valid}::bigint[]) AND ${developedIssue(sql)} IS NOT NULL AND ${developsIssue(sql)}`) {
+    const num = Number(row.issue_number);
+    if (Number.isSafeInteger(num) && num >= 1) out.set(Number(row.number), num);
+  }
+  return out;
+}
+
 /** Resolves bot PR numbers opened from an Issue development task on `issueNumber`. */
-export function botPullRequestsOfIssue(store: Store, repositoryId: string, issueNumber: number): number[] {
-  if (!store.hasTable('bot_pull_requests') || !Number.isSafeInteger(issueNumber) || issueNumber < 1) return [];
-  return store.all(
-    `SELECT p.number FROM bot_pull_requests p JOIN tasks t ON t.id=p.source_task_id
-     WHERE p.repository_id=?
-       AND COALESCE(t.object_number, json_extract(t.input,'$.target.number'))=?
-       AND (t.kind='development.issue' OR json_extract(t.input,'$.target.type')='issue')
-     ORDER BY p.number DESC`,
-    repositoryId,
-    issueNumber,
-  ).map(r => Number(r.number));
+export async function botPullRequestsOfIssue(store: Store, repositoryId: string, issueNumber: number): Promise<number[]> {
+  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) return [];
+  const sql = store.pg.sql;
+  return (await sql`SELECT p.number FROM bot_pull_requests p JOIN tasks t ON t.id=p.source_task_id
+    WHERE p.repository_id=${repositoryId} AND ${developedIssue(sql)}=${issueNumber} AND ${developsIssue(sql)}
+    ORDER BY p.number DESC`).map(r => Number(r.number));
 }
 
 /**
@@ -69,14 +80,14 @@ export function botPullRequestsOfIssue(store: Store, repositoryId: string, issue
  * Every key starts with its repository id, so lookups of a thread's events filter by thread_key alone and reach the
  * dispatch_events_thread index (#1350).
  */
-export function threadKey(store: Store, event: Record<string, any>): string {
+export async function threadKey(store: Store, event: Record<string, any>): Promise<string> {
   if (typeof event.thread_key === 'string' && event.thread_key) return event.thread_key;
   const repo = String(event.repository_id);
   const objectType = event.object_type ? String(event.object_type) : null;
   const objectNumber = event.object_number != null ? Number(event.object_number) : null;
   if (objectType === 'issue' && objectNumber) return `${repo}:issue:${objectNumber}`;
   if (objectType === 'pr' && objectNumber) {
-    const rootIssue = rootIssueOfBotPr(store, repo, objectNumber);
+    const rootIssue = await rootIssueOfBotPr(store, repo, objectNumber);
     if (rootIssue) return `${repo}:issue:${rootIssue}`;
     return `${repo}:pr:${objectNumber}`;
   }
@@ -97,11 +108,12 @@ export function threadKey(store: Store, event: Record<string, any>): string {
   return `${repo}:event:${String(event.event_key ?? event.id)}`;
 }
 
-export function readDispatchThread(store: ReadStore, key: string, repositoryId = ''): DispatchThread {
-  if (!store.hasTable('dispatch_threads')) {
-    return { thread_key: key, repository_id: repositoryId, object_type: 'event', object_number: null, messages: [], summary: null, active_task_id: null, updated_at: null };
-  }
-  const row = store.get('SELECT * FROM dispatch_threads WHERE thread_key=?', key);
+export async function readDispatchThread(store: Store, key: string, repositoryId = ''): Promise<DispatchThread> {
+  const [row] = await store.pg.sql`SELECT * FROM dispatch_threads WHERE thread_key=${key}`;
+  return decodeThread(row, key, repositoryId);
+}
+
+function decodeThread(row: Row | undefined, key: string, repositoryId: string): DispatchThread {
   if (!row) {
     const parts = key.split(':');
     return {
@@ -129,7 +141,7 @@ export function readDispatchThread(store: ReadStore, key: string, repositoryId =
   };
 }
 
-export function appendDispatchThread(
+export async function appendDispatchThread(
   store: Store,
   event: Row,
   checked: Decision,
@@ -138,9 +150,8 @@ export function appendDispatchThread(
   now: string,
   trackContinuedAsActive = true,
 ) {
-  if (!store.hasTable('dispatch_threads')) return;
-  const key = threadKey(store, event);
-  const current = readDispatchThread(store, key, String(event.repository_id));
+  const key = await threadKey(store, event);
+  const current = await readDispatchThread(store, key, String(event.repository_id));
   const turn: ThreadTurn = {
     event_id: String(event.id),
     event_type: String(event.type),
@@ -165,17 +176,7 @@ export function appendDispatchThread(
     summary = [summary, ...lines].filter(Boolean).join('\n').slice(-4000);
   }
   const activeTaskId = created[0] ?? (trackContinuedAsActive ? continued[0] : null) ?? current.active_task_id;
-  store.run(
-    `INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
-     VALUES(?,?,?,?,?,?,?,?)
-     ON CONFLICT(thread_key) DO UPDATE SET messages=excluded.messages,summary=excluded.summary,active_task_id=excluded.active_task_id,updated_at=excluded.updated_at`,
-    key,
-    String(event.repository_id),
-    current.object_type,
-    current.object_number,
-    JSON.stringify(kept),
-    summary,
-    activeTaskId,
-    now,
-  );
+  await store.pg.sql`INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
+    VALUES (${key},${String(event.repository_id)},${current.object_type},${current.object_number},${JSON.stringify(kept)},${summary},${activeTaskId},${now})
+    ON CONFLICT(thread_key) DO UPDATE SET messages=excluded.messages,summary=excluded.summary,active_task_id=excluded.active_task_id,updated_at=excluded.updated_at`;
 }

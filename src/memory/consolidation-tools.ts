@@ -1,3 +1,4 @@
+import {findOwnTask,pageOwnTasks} from '../service-roles/own-tasks.js';
 import type { Row, Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
 import type { ManagementService } from '../management/service.js';
@@ -7,10 +8,12 @@ import { configuredRedactor } from '../core/redaction.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { readToolResult } from '../agent/tool-results.js';
-import { loadDevelopmentCandidateMeta, logContent, taskInput } from '../storage/payloads.js';
-import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { logContent, readDevelopmentCandidate, taskInput } from '../storage/payloads.js';
+import { dispatchUpdateDataPg, resolvedWakeEvents } from '../storage/dispatch-payloads.js';
 import { historyBodyCharactersSql, historyBodyNeedsSourceSql } from '../storage/history-bodies.js';
 import { traceClean, traceSource } from '../tasks/trace.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { oldSql } from '../db/old-sql.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import {
   knowledgePath,
@@ -39,6 +42,7 @@ import {
   type ConsolidationFileChange,
   type ConsolidationScopeKind,
 } from './consolidation-storage.js';
+import { channelAll, channelGet } from '../channels/repo.js';
 
 const fn = (name: string, description: string, properties: Json, required: string[] = []) => ({
   type: 'function',
@@ -317,35 +321,44 @@ function parseJsonSafe(raw: unknown, fallback: any = null): any {
   try { return JSON.parse(raw); } catch { return fallback; }
 }
 
-function readPagedTasks(
+async function readPagedTasks(
   store: Store,
   repositoryId: string,
   input: Json,
-): Json {
+): Promise<Json> {
   fields(input, ['repository', 'status', 'kind', 'since', 'until', 'query', 'offset', 'limit']);
   const offset = input.offset === undefined ? 0 : Number(input.offset);
   const limit = input.limit === undefined ? 20 : Number(input.limit);
   if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
     fail(400, 'invalid_pagination');
   }
+  // The bounds are timestamps; an unreadable one is the caller's error, not a database one.
+  const bound = (value: unknown, name: string): string | null => {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    const time = Date.parse(value.trim());
+    return Number.isNaN(time) ? fail(400, 'invalid_arguments', name) : new Date(time).toISOString();
+  };
+  const since = bound(input.since, 'since'), until = bound(input.until, 'until');
   const where = ['repository_id=?'];
   const args: (string | number | null)[] = [repositoryId];
   if (typeof input.status === 'string' && input.status.trim()) { where.push('status=?'); args.push(input.status.trim()); }
   if (typeof input.kind === 'string' && input.kind.trim()) { where.push('kind=?'); args.push(input.kind.trim()); }
-  if (typeof input.since === 'string' && input.since.trim()) { where.push('updated_at>=?'); args.push(input.since.trim()); }
-  if (typeof input.until === 'string' && input.until.trim()) { where.push('updated_at<=?'); args.push(input.until.trim()); }
+  if (since) { where.push('updated_at>=?::timestamptz'); args.push(since); }
+  if (until) { where.push('updated_at<=?::timestamptz'); args.push(until); }
   if (typeof input.query === 'string' && input.query.trim()) {
     const q = `%${input.query.trim().toLowerCase()}%`;
-    where.push("(lower(coalesce(summary,'')) LIKE ? OR lower(id) LIKE ? OR cast(coalesce(object_number,'') AS TEXT) LIKE ? OR lower(coalesce(error_code,'')) LIKE ?)");
+    where.push("(lower(summary) LIKE ? OR lower(id) LIKE ? OR coalesce(object_number::text,'') LIKE ? OR lower(coalesce(error_code,'')) LIKE ?)");
     args.push(q, q, q, q);
   }
   const clause = where.join(' AND ');
-  const total = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${clause}`, ...args)?.n ?? 0);
-  const rows = store.all(
-    `SELECT id,kind,status,phase,object_number,attempt,priority,summary,error_code,source_task_id,created_at,updated_at
-     FROM tasks WHERE ${clause} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+  // The page and its total in one statement; tasks_repo_created serves the order.
+  const rows = await oldSql(store.pg).all(
+    `SELECT id,kind,status,phase,object_number,attempt,priority,summary,error_code,source_task_id,created_at,updated_at,
+       count(*) OVER () AS total
+     FROM tasks WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
     ...args, limit, offset,
   );
+  const total = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get(`SELECT count(*)::int AS n FROM tasks WHERE ${clause}`, ...args))?.n ?? 0) : 0;
   const redactor = configuredRedactor(store);
   return {
     tasks: rows.map(r => redactor.clean(traceClean({
@@ -367,15 +380,17 @@ function readPagedTasks(
   };
 }
 
-function readOneTask(
+async function readOneTask(
   store: Store,
   repositoryId: string,
   input: Json,
-): Json {
+): Promise<Json> {
   fields(input, ['repository', 'task_id', 'section', 'offset', 'limit']);
   const taskId = text(input.task_id, 128);
-  const task = store.get('SELECT * FROM tasks WHERE id=? AND repository_id=?', taskId, repositoryId);
-  if (!task) return { error: 'task_not_found' };
+  const sql = store.pg.sql;
+  const [found] = await sql`SELECT * FROM tasks WHERE id=${taskId} AND repository_id=${repositoryId}`;
+  if (!found) return { error: 'task_not_found' };
+  const task: Row = oldRow(found);
   const section = typeof input.section === 'string' ? input.section : 'detail';
   const offset = input.offset === undefined ? 0 : Number(input.offset);
   const limit = input.limit === undefined ? 30 : Number(input.limit);
@@ -384,21 +399,24 @@ function readOneTask(
 
   const redactor = configuredRedactor(store);
   const clean = (value: unknown) => redactor.clean(traceClean(value));
-  const record = store.get('SELECT * FROM task_records WHERE task_id=?', taskId);
+  const [record] = oldRows(await sql`SELECT * FROM task_records WHERE task_id=${taskId}`) as Row[];
 
   if (section === 'contract') {
-    const candidate = loadDevelopmentCandidateMeta(store, taskId);
+    const candidate = await readDevelopmentCandidate(store, taskId);
     const inputValue = parseJsonSafe(task.input);
     return clean({
       task_id: taskId,
       revision: record?.revision ?? null,
       contract: parseJsonSafe(record?.contract),
       candidate,
-      input: inputValue === null ? null : taskInput(store, inputValue),
+      input: inputValue === null ? null : await resolvedWakeEvents(store, taskInput(store, inputValue)),
     });
   }
   if (section === 'result') {
-    const effects = store.all('SELECT id,kind,state,request,response,created_at FROM github_effects WHERE task_id=? ORDER BY rowid DESC LIMIT 20', taskId)
+    // A write's time is that of its first timeline row; github_effects keeps none of its own.
+    const effects = oldRows(await sql`SELECT e.id,e.kind,e.state,e.request,e.response,
+        (SELECT min(h.created_at) FROM task_history h WHERE h.task_id=e.task_id AND h.type='publication' AND h.source_ref='github_effects:' || e.id) AS created_at
+      FROM github_effects e WHERE e.task_id=${taskId} ORDER BY created_at DESC NULLS LAST, e.id DESC LIMIT 20`)
       .map(e => ({ id: e.id, ref: 'github_effects:' + e.id, kind: e.kind, state: e.state, request: parseJsonSafe(e.request, e.request), response: parseJsonSafe(e.response, e.response), created_at: e.created_at }));
     return clean({
       task_id: taskId,
@@ -412,11 +430,9 @@ function readOneTask(
     });
   }
   if (section === 'runs') {
-    const total = Number(store.get('SELECT count(*) AS n FROM task_runs WHERE task_id=?', taskId)?.n ?? 0);
-    const rows = store.all(
-      'SELECT id,kind,attempt,revision,candidate_id,parent_run_id,previous_run_id,role,harness,status,stop_reason,started_at,ended_at FROM task_runs WHERE task_id=? ORDER BY rowid ASC LIMIT ? OFFSET ?',
-      taskId, limit, offset,
-    );
+    const total = Number((await sql`SELECT count(*)::int AS n FROM task_runs WHERE task_id=${taskId}`)[0]?.n ?? 0);
+    const rows = oldRows(await sql`SELECT id,kind,attempt,revision,candidate_id,parent_run_id,previous_run_id,role,harness,status,stop_reason,started_at,ended_at
+      FROM task_runs WHERE task_id=${taskId} ORDER BY seq ASC LIMIT ${limit} OFFSET ${offset}`);
     return clean({
       task_id: taskId,
       runs: rows.map(r => ({
@@ -429,30 +445,26 @@ function readOneTask(
     });
   }
   if (section === 'logs') {
-    const total = Number(store.get('SELECT count(*) AS n FROM task_logs WHERE task_id=?', taskId)?.n ?? 0);
-    const rows = store.all(
-      'SELECT id,content,content_ref,run_id,role,created_at FROM task_logs WHERE task_id=? ORDER BY rowid ASC LIMIT ? OFFSET ?',
-      taskId, limit, offset,
-    );
+    const total = Number((await sql`SELECT count(*)::int AS n FROM task_logs WHERE task_id=${taskId}`)[0]?.n ?? 0);
+    const rows: Row[] = oldRows(await sql`SELECT id,content,content_ref,run_id,role,created_at FROM task_logs WHERE task_id=${taskId}
+      ORDER BY seq ASC LIMIT ${limit} OFFSET ${offset}`);
     return clean({
       task_id: taskId,
-      logs: rows.map(r => {
+      logs: await Promise.all(rows.map(async r => {
         let body: string;
-        try { body = logContent(store, r); } catch { body = String(r.content ?? ''); }
+        try { body = await logContent(store, r); } catch { body = String(r.content ?? ''); }
         return { id: r.id, ref: `task_logs:${r.id}`, run_id: r.run_id ?? null, role: r.role ?? null, created_at: r.created_at, content: body.slice(0, 4000), truncated: body.length > 4000 };
-      }),
+      })),
       total,
       next_offset: offset + rows.length < total ? offset + rows.length : null,
     });
   }
 
-  const updates = store.hasTable('review_updates')
-    ? store.all('SELECT id,event_key,data FROM review_updates WHERE task_id=? ORDER BY id ASC LIMIT 30', taskId)
-        .map(u => ({ id: u.id, event_key: u.event_key, data: dispatchUpdateData(store, u.data, raw => raw) }))
-    : [];
-  const runsCount = Number(store.get('SELECT count(*) AS n FROM task_runs WHERE task_id=?', taskId)?.n ?? 0);
-  const historyCount = Number(store.get('SELECT count(*) AS n FROM task_history WHERE task_id=?', taskId)?.n ?? 0);
-  const logsCount = Number(store.get('SELECT count(*) AS n FROM task_logs WHERE task_id=?', taskId)?.n ?? 0);
+  const updates = await Promise.all((await sql`SELECT id::int AS id,event_key,data FROM review_updates WHERE task_id=${taskId} ORDER BY id ASC LIMIT 30`)
+    .map(async u => ({ id: u.id, event_key: u.event_key, data: await dispatchUpdateDataPg(store, u.data, (raw: string) => raw) })));
+  const [counts] = await sql`SELECT (SELECT count(*)::int FROM task_runs WHERE task_id=${taskId}) AS runs,
+    (SELECT count(*)::int FROM task_history WHERE task_id=${taskId}) AS history, (SELECT count(*)::int FROM task_logs WHERE task_id=${taskId}) AS logs`;
+  const runsCount = Number(counts?.runs ?? 0), historyCount = Number(counts?.history ?? 0), logsCount = Number(counts?.logs ?? 0);
   return clean({
     task: {
       id: task.id,
@@ -493,15 +505,15 @@ function readHomeRelative(value: unknown, defaultPath = '~/memory'): string | nu
   return parts.length ? parts.join('/') : null;
 }
 
-function queryCleanLedger(
+async function queryCleanLedger(
   store: Store,
   channels: ChannelService,
   chatId: string,
   input: Json,
   projects?: string[],
   fence?: string,
-): Json {
-  const chat = store.get('SELECT id,retained_after FROM channel_chats WHERE id=?', chatId);
+): Promise<Json> {
+  const chat = await channelGet(store, 'SELECT id,retained_after FROM channel_chats WHERE id=?', chatId);
   if (!chat) return { error: 'channel_chat_not_found' };
   const retainedAfter = Number(chat.retained_after ?? 0);
   const queryInput: Record<string, any> = {};
@@ -511,7 +523,7 @@ function queryCleanLedger(
   if (retainedAfter > 0) {
     queryInput.from = Math.max(retainedAfter, Number(queryInput.from ?? 0));
   }
-  const result = channels.ledger.query(chatId, queryInput, projects, fence);
+  const result = await channels.ledger.query(chatId, queryInput, projects, fence);
   const redactor = configuredRedactor(store);
   const rawMessages = Array.isArray(result.messages) ? (result.messages as Json[]) : [];
   const filtered = rawMessages
@@ -529,15 +541,15 @@ function queryCleanLedger(
   return { ...result, messages: filtered };
 }
 
-function readCleanLedgerMessage(
+async function readCleanLedgerMessage(
   store: Store,
   channels: ChannelService,
   chatId: string,
   input: Json,
   projects?: string[],
   fence?: string,
-): Json {
-  const chat = store.get('SELECT id,retained_after FROM channel_chats WHERE id=?', chatId);
+): Promise<Json> {
+  const chat = await channelGet(store, 'SELECT id,retained_after FROM channel_chats WHERE id=?', chatId);
   if (!chat) return { error: 'channel_chat_not_found' };
   const part = text(input.part ?? 'content');
   const offset = input.offset === undefined ? 0 : Number(input.offset);
@@ -545,7 +557,7 @@ function readCleanLedgerMessage(
   if (!['content', 'resources'].includes(part) || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECORD_CHARS) {
     return { error: 'invalid_message_chunk' };
   }
-  const found = (channels.ledger.query(chatId, { message_id: text(input.message_id, 200), limit: 1 }, projects, fence).messages as Json[])[0];
+  const found = ((await channels.ledger.query(chatId, { message_id: text(input.message_id, 200), limit: 1 }, projects, fence)).messages as Json[])[0];
   if (!found || found.deleted || found.sensitive || Number(found.created_at ?? 0) < Number(chat.retained_after ?? 0)) {
     return { state: 'not_found_locally' };
   }
@@ -571,14 +583,14 @@ function readCleanLedgerMessage(
   };
 }
 
-function readChatSummary(
+async function readChatSummary(
   store: Store,
   chatId: string,
   args: Json,
   expectedFence?: string,
   namer?: (person: { id: string; tenant: string }) => string | undefined,
-): Json {
-  return queryTopicSummaries(
+): Promise<Json> {
+  return await queryTopicSummaries(
     store,
     chatId,
     {
@@ -748,44 +760,42 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         return { id: file?.id ?? id, path: file?.path ?? target, revision: file?.revision, deleted: true };
       }
       if (name === 'list_project_tasks') {
-        return readPagedTasks(store, repositoryId, args);
+        return await readPagedTasks(store, repositoryId, args);
       }
       if (name === 'read_project_task') {
-        return readOneTask(store, repositoryId, args);
+        return await readOneTask(store, repositoryId, args);
       }
       if (name === 'list_task_records') {
         fields(args, ['task_id', 'run_id', 'types', 'after', 'before', 'limit']);
         const taskId = text(args.task_id, 128);
-        if (!store.get('SELECT 1 FROM tasks WHERE id=? AND repository_id=?', taskId, repositoryId)) {
+        if (!(await store.pg.sql`SELECT 1 FROM tasks WHERE id=${taskId} AND repository_id=${repositoryId}`).length) {
           return { error: 'task_not_found' };
         }
         const limit = args.limit === undefined ? 50 : Number(args.limit);
         if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail(400, 'invalid_pagination');
-        const where = ['task_id=?'];
-        const params: (string | number | null)[] = [taskId];
-        if (typeof args.run_id === 'string' && args.run_id.trim()) { where.push('run_id=?'); params.push(args.run_id.trim()); }
+        const sql = store.pg.sql;
+        const where = [sql`task_id=${taskId}`];
+        if (typeof args.run_id === 'string' && args.run_id.trim()) where.push(sql`run_id=${args.run_id.trim()}`);
         if (Array.isArray(args.types) && args.types.length) {
           const types = args.types.filter((t): t is string => typeof t === 'string' && t.length > 0 && t.length <= 64).slice(0, 32);
-          if (types.length) { where.push(`type IN (${types.map(() => '?').join(',')})`); params.push(...types); }
+          if (types.length) where.push(sql`type=ANY(${types})`);
         }
         const descending = args.before !== undefined;
         if (args.after !== undefined) {
           const after = Number(args.after);
           if (!Number.isSafeInteger(after) || after < 0) fail(400, 'invalid_pagination');
-          where.push('id>?'); params.push(after);
+          where.push(sql`id>${after}`);
         }
         if (args.before !== undefined) {
           const before = Number(args.before);
           if (!Number.isSafeInteger(before) || before < 1) fail(400, 'invalid_pagination');
-          where.push('id<?'); params.push(before);
+          where.push(sql`id<${before}`);
         }
-        const total = Number(store.get(`SELECT count(*) AS n FROM task_history WHERE ${where.join(' AND ')}`, ...params)?.n ?? 0);
-        const rows = store.all(
-          `SELECT id,type,run_id,actor,source_ref,created_at,${historyBodyCharactersSql} AS body_chars,
-             CASE WHEN ${historyBodyNeedsSourceSql} THEN NULL ELSE substr(data,1,400) END AS preview
-           FROM task_history WHERE ${where.join(' AND ')} ORDER BY id ${descending ? 'DESC' : 'ASC'} LIMIT ?`,
-          ...params, limit + 1,
-        );
+        const filter = where.reduce((all, condition) => sql`${all} AND ${condition}`);
+        const total = Number((await sql`SELECT count(*)::int AS n FROM task_history WHERE ${filter}`)[0]?.n ?? 0);
+        const rows = oldRows(await sql`SELECT id,type,run_id,actor,source_ref,created_at,${sql.unsafe(historyBodyCharactersSql)} AS body_chars,
+             CASE WHEN ${sql.unsafe(historyBodyNeedsSourceSql)} THEN NULL ELSE substr(data,1,400) END AS preview
+           FROM task_history WHERE ${filter} ORDER BY id ${descending ? sql`DESC` : sql`ASC`} LIMIT ${limit + 1}`);
         const more = rows.length > limit;
         rows.splice(limit);
         const cleanRedactor = redactor();
@@ -817,10 +827,10 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECORD_CHARS) {
           fail(400, 'invalid_pagination');
         }
-        if (!store.get('SELECT 1 FROM tasks WHERE id=? AND repository_id=?', taskId, repositoryId)) {
+        if (!(await store.pg.sql`SELECT 1 FROM tasks WHERE id=${taskId} AND repository_id=${repositoryId}`).length) {
           return { error: 'task_not_found' };
         }
-        const raw = traceSource(store, taskId, ref);
+        const raw = await traceSource(store, taskId, ref);
         const cleaned = redactor().clean(traceClean(raw));
         const serialized = JSON.stringify(cleaned) ?? 'null';
         return {
@@ -839,18 +849,18 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
           fail(400, 'invalid_pagination');
         }
-        if (!store.hasTable('dispatch_threads')) return { threads: [], total: 0, next_offset: null };
         const where = ['repository_id=?'];
         const params: (string | number | null)[] = [repositoryId];
         if (typeof args.object_type === 'string' && args.object_type.trim()) { where.push('object_type=?'); params.push(args.object_type.trim()); }
         if (typeof args.updated_after === 'string' && args.updated_after.trim()) { where.push('updated_at>=?'); params.push(args.updated_after.trim()); }
         const clause = where.join(' AND ');
-        const total = Number(store.get(`SELECT count(*) AS n FROM dispatch_threads WHERE ${clause}`, ...params)?.n ?? 0);
-        const rows = store.all(
-          `SELECT thread_key,object_type,object_number,messages,summary,active_task_id,updated_at
-           FROM dispatch_threads WHERE ${clause} ORDER BY updated_at DESC LIMIT ? OFFSET ?`,
+        // The page and its total in one statement (updated_at is ISO text, so it compares as before).
+        const rows = await oldSql(store.pg).all(
+          `SELECT thread_key,object_type,object_number,messages,summary,active_task_id,updated_at,count(*) OVER () AS total
+           FROM dispatch_threads WHERE ${clause} ORDER BY updated_at DESC, thread_key LIMIT ? OFFSET ?`,
           ...params, limit, offset,
         );
+        const total = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get(`SELECT count(*)::int AS n FROM dispatch_threads WHERE ${clause}`, ...params))?.n ?? 0) : 0;
         const cleanRedactor = redactor();
         return {
           threads: rows.map(r => {
@@ -877,23 +887,23 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
           fail(400, 'invalid_pagination');
         }
-        const row = store.hasTable('dispatch_threads')
-          ? store.get('SELECT * FROM dispatch_threads WHERE thread_key=? AND repository_id=?', key, repositoryId)
-          : undefined;
-        if (!row) return { error: 'dispatch_thread_not_found' };
-        const thread = readDispatchThread(store, key, repositoryId);
+        const thread = await readDispatchThread(store, key, repositoryId);
+        // A stored thread always has updated_at; a missing one comes back synthesized without it.
+        if (thread.updated_at === null || thread.repository_id !== repositoryId) return { error: 'dispatch_thread_not_found' };
         let events: Json[] = [];
         let eventsTotal = 0;
-        if (args.include_events !== false && store.hasTable('dispatch_events')) {
+        if (args.include_events !== false) {
           // A dispatch thread key is scoped to its repository (verified above on dispatch_threads), so filtering
           // dispatch_events by thread_key alone uses the dispatch_events_thread index instead of scanning every event
           // of the repository.
-          eventsTotal = Number(store.get('SELECT count(*) AS n FROM dispatch_events WHERE thread_key=?', key)?.n ?? 0);
-          events = store.all(
-            `SELECT id,type,source,object_type,object_number,summary,facts,state,decision,reason,brief,result,rule,error,created_at,decided_at
-             FROM dispatch_events WHERE thread_key=? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+          const rows = await oldSql(store.pg).all(
+            `SELECT id,type,source,object_type,object_number,summary,facts,state,decision,reason,brief,result,rule,error,created_at,decided_at,
+               count(*) OVER () AS total
+             FROM dispatch_events WHERE thread_key=? ORDER BY created_at DESC, seq DESC LIMIT ? OFFSET ?`,
             key, limit, offset,
-          ).map(ev => ({
+          );
+          eventsTotal = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get('SELECT count(*)::int AS n FROM dispatch_events WHERE thread_key=?', key))?.n ?? 0) : 0;
+          events = rows.map(({ total: _total, ...ev }) => ({
             ...ev,
             facts: parseJsonSafe(ev.facts, ev.facts),
             result: parseJsonSafe(ev.result, ev.result),
@@ -909,7 +919,7 @@ export function createProjectConsolidationExecutor(deps: ProjectConsolidationToo
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return listConsolidationRuns(store, {
+        return await listConsolidationRuns(store, {
           scope_kind: 'project',
           scope_id: repositoryId,
           offset: args.offset === undefined ? 0 : Number(args.offset),
@@ -991,7 +1001,7 @@ async function executeAssistantMemoryTool(
     const wrote = useContainer()
       ? await home.computer!.writeHomeMemoryText(normalized, args.content)
       : await home.homes.writeMemoryText(home.directory, normalized, args.content);
-    home.homes.touch(home.ownerId);
+    await home.homes.touch(home.ownerId);
     await guard();
     mutations.recordChanged({ path: normalized.slice('memory/'.length), action: existed ? 'updated' : 'created' });
     return { path: wrote.path, written: true, bytes: wrote.bytes };
@@ -1003,7 +1013,7 @@ async function executeAssistantMemoryTool(
     const removed = useContainer()
       ? await home.computer!.deleteHomeFile(normalized)
       : await home.homes.remove(home.directory, normalized);
-    home.homes.touch(home.ownerId);
+    await home.homes.touch(home.ownerId);
     await guard();
     if (removed.deleted) {
       mutations.recordDeleted({ path: normalized.slice('memory/'.length), action: 'deleted' });
@@ -1040,8 +1050,8 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
 
       if (name === 'search_conversation_history') {
         fields(args, ['chat_id', 'message_id', 'sender_id', 'reply_to', 'thread_id', 'from', 'to', 'keyword', 'cursor', 'limit', 'direction']);
-        const res = queryCleanLedger(store, channels, chat.id, args, scope, fence);
-        const namer = channels.members?.namer(chat);
+        const res = await queryCleanLedger(store, channels, chat.id, args, scope, fence);
+        const namer = await channels.members?.namer(chat);
         if (namer && Array.isArray(res.messages)) {
           res.messages = (res.messages as Json[]).map(m => {
             const known = m.sender_type === 'user' ? namer({ id: String(m.sender_id), tenant: String(m.sender_tenant) }) : undefined;
@@ -1052,8 +1062,8 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
       }
       if (name === 'read_conversation_message') {
         fields(args, ['chat_id', 'message_id', 'part', 'offset', 'limit']);
-        const res = readCleanLedgerMessage(store, channels, chat.id, args, scope, fence);
-        const namer = channels.members?.namer(chat);
+        const res = await readCleanLedgerMessage(store, channels, chat.id, args, scope, fence);
+        const namer = await channels.members?.namer(chat);
         if (namer && res.sender_type === 'user') {
           const known = namer({ id: String(res.sender_id), tenant: String(res.sender_tenant) });
           if (known) res.sender_name = known;
@@ -1062,7 +1072,7 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
       }
       if (name === 'read_conversation_summary') {
         fields(args, ['chat_id', 'from', 'to', 'participant', 'keyword', 'cursor', 'limit']);
-        return readChatSummary(store, chat.id, args, fence, channels.members?.namer(chat));
+        return await readChatSummary(store, chat.id, args, fence, await channels.members?.namer(chat));
       }
       if (name === 'list_chat_members') {
         fields(args, ['query', 'offset', 'limit']);
@@ -1073,7 +1083,7 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
           return { error: 'invalid_arguments' };
         }
         // Cached local roster only: zero external Feishu network calls during nightly consolidation.
-        const roster = channels.members?.roster(chat);
+        const roster = await channels.members?.roster(chat);
         if (!roster) return { members: [], total: 0, next_offset: null, cached: false };
         const found = roster.members.filter(m => !query || m.id.toLowerCase().includes(query) || !!m.name?.toLowerCase().includes(query));
         const end = offset + limit;
@@ -1090,17 +1100,10 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
         const offset = args.offset === undefined ? 0 : Number(args.offset);
         const limit = args.limit === undefined ? 20 : Number(args.limit);
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) return { error: 'invalid_pagination' };
-        const total = Number(store.get(
-          "SELECT count(*) AS n FROM service_role_own_tasks WHERE owner_kind='channel' AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=?",
-          chat.id, binding.service_role_id, binding.principal_id, fence,
-        )?.n ?? 0);
-        const rows = store.all(
-          "SELECT * FROM service_role_own_tasks WHERE owner_kind='channel' AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=? ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?",
-          chat.id, binding.service_role_id, binding.principal_id, fence, limit, offset,
-        );
+        const {rows,total} = await pageOwnTasks(store,{kind:'channel',owner_id:String(chat.id),service_role_id:String(binding.service_role_id),principal_id:String(binding.principal_id),fence},limit,offset);
         return {
           own_tasks: rows.map(row => {
-            const rounds = (store.secrets.open(row.history, 'own-task:' + row.id) as Json).rounds as any[];
+            const rounds = (store.secrets.open(String(row.history), 'own-task:' + row.id) as Json).rounds as any[];
             return {
               task_id: row.id,
               title: row.title,
@@ -1117,12 +1120,9 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
       }
       if (name === 'read_own_task') {
         fields(args, ['task_id']);
-        const row = store.get(
-          "SELECT * FROM service_role_own_tasks WHERE owner_kind='channel' AND owner_id=? AND service_role_id=? AND principal_id=? AND fence=? AND id=?",
-          chat.id, binding.service_role_id, binding.principal_id, fence, text(args.task_id, 100),
-        );
+        const row = await findOwnTask(store,{kind:'channel',owner_id:String(chat.id),service_role_id:String(binding.service_role_id),principal_id:String(binding.principal_id),fence},text(args.task_id,100));
         if (!row) return { error: 'own_task_not_found' };
-        const rounds = (store.secrets.open(row.history, 'own-task:' + row.id) as Json).rounds;
+        const rounds = (store.secrets.open(String(row.history), 'own-task:' + row.id) as Json).rounds;
         return redactor().clean(traceClean({ task_id: row.id, title: row.title, state: row.control ?? row.state, history: rounds }));
       }
       if (name === 'list_projects') {
@@ -1137,17 +1137,17 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
         if (!permitsTool(permissions(), 'list_project_tasks')) return { error: 'tool_not_allowed' };
         const project = channels.serviceBindings.project(binding, args.repository, ['tasks.read']);
         if (!project) return { error: 'repository_out_of_scope' };
-        channels.serviceBindings.actor(binding, project.id, ['tasks.read']);
+        await channels.serviceBindings.actor(binding, project.id, ['tasks.read']);
         return name === 'list_project_tasks'
-          ? { repository: project.full_name, ...readPagedTasks(store, project.id, args) }
-          : { repository: project.full_name, ...readOneTask(store, project.id, args) };
+          ? { repository: project.full_name, ...await readPagedTasks(store, project.id, args) }
+          : { repository: project.full_name, ...(await readOneTask(store, project.id, args)) };
       }
       if (name === 'search_project_memory' || name === 'read_project_memory') {
         if (permissions().project_memory === 'none') return { error: 'tool_not_allowed' };
         if (!manager) return { error: 'notes_unavailable' };
         const project = channels.serviceBindings.project(binding, args.repository, ['knowledge.read']);
         if (!project) return { error: 'repository_out_of_scope' };
-        channels.serviceBindings.actor(binding, project.id, ['knowledge.read']);
+        await channels.serviceBindings.actor(binding, project.id, ['knowledge.read']);
         await migrateLegacyProjectMemories(store, manager, project.id);
         if (name === 'search_project_memory') {
           fields(args, ['repository', 'query', 'path', 'offset', 'limit']);
@@ -1183,7 +1183,7 @@ export function createGroupConsolidationExecutor(deps: GroupConsolidationToolDep
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return listConsolidationRuns(store, {
+        return await listConsolidationRuns(store, {
           scope_kind: 'group_assistant',
           scope_id: chat.id,
           offset: args.offset === undefined ? 0 : Number(args.offset),
@@ -1212,24 +1212,23 @@ export interface PersonalConsolidationToolDeps {
   mutations: ConsolidationMutationTracker;
 }
 
-export function listBoundPersonalPrivateChats(store: Store, principalId: string, tenant: string): Row[] {
-  if (!store.hasTable('channel_personal_owners') || !store.hasTable('channel_chats')) return [];
-  return store.all(
-    `SELECT h.*, c.app_name, c.tenant_name
+export async function listBoundPersonalPrivateChats(store: Store, principalId: string, tenant: string): Promise<Row[]> {
+  // A chat counts while its owner still has an active Feishu identity for that connector, tenant and actor.
+  const now = Date.now();
+  const bound = new Set(store.directory.identities(principalId)
+    .filter(e => e.provider === 'feishu' && e.status === 'active' && (e.expires_at === null || e.expires_at > now))
+    .map(e => JSON.stringify([e.connector, e.external_tenant, e.external_actor])));
+  return (await channelAll(store,
+    `SELECT h.*, c.app_name, c.tenant_name, c.id || ':' || c.app_id AS owner_connector, po.actor_tenant AS owner_tenant, po.actor_id AS owner_actor
      FROM channel_personal_owners po
      JOIN channel_chats h ON h.id = po.chat_id
      JOIN channel_connectors c ON c.id = h.connector_id
-     JOIN external_identities e ON e.principal_id = po.principal_id
-       AND e.provider = 'feishu' AND e.status = 'active'
-       AND (e.expires_at IS NULL OR e.expires_at > ?)
-       AND e.connector = c.id || ':' || c.app_id
-       AND e.external_actor = po.actor_id
-       AND e.external_tenant = po.actor_tenant
      WHERE po.principal_id = ? AND h.chat_type = 'p2p' AND h.state = 'active' AND c.enabled = 1
        AND (? = '' OR c.owner_tenant = '' OR c.owner_tenant = ?)
      ORDER BY h.last_received_at DESC, h.id`,
-    Date.now(), principalId, tenant, tenant,
-  );
+    principalId, tenant, tenant,
+  )).filter(row => bound.has(JSON.stringify([row.owner_connector, row.owner_tenant, row.owner_actor])))
+    .map(({ owner_connector: _connector, owner_tenant: _tenant, owner_actor: _actor, ...row }) => row);
 }
 
 export function createPersonalConsolidationExecutor(deps: PersonalConsolidationToolDeps) {
@@ -1237,16 +1236,16 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
   const authRev = actor.authorization_revision;
   const redactor = () => configuredRedactor(store);
 
-  const visibleConversation = (conversationId: string): Row | null => {
-    const row = store.get("SELECT * FROM management_conversations WHERE id=? AND principal_id=? AND scope NOT LIKE 'onboarding:%'", conversationId, actor.principal_id);
+  const visibleConversation = async (conversationId: string): Promise<Row | null> => {
+    const row = await oldSql(store.pg).get("SELECT * FROM management_conversations WHERE id=? AND principal_id=? AND scope NOT LIKE 'onboarding:%'", conversationId, actor.principal_id);
     if (!row) return null;
     if (tenant && row.tenant_id && String(row.tenant_id) !== tenant) return null;
     return row;
   };
 
-  const resolvePersonalChat = (requestedChatId?: unknown): Row | { error: string; chats?: Json[] } => {
+  const resolvePersonalChat = async (requestedChatId?: unknown): Promise<Row | { error: string; chats?: Json[] }> => {
     if (!channels) return { error: 'channels_unavailable' };
-    const chats = listBoundPersonalPrivateChats(store, actor.principal_id, tenant);
+    const chats = await listBoundPersonalPrivateChats(store, actor.principal_id, tenant);
     if (!chats.length) return { error: 'no_bound_private_chat' };
     if (typeof requestedChatId === 'string' && requestedChatId.trim()) {
       const found = chats.find(c => c.id === requestedChatId.trim());
@@ -1259,12 +1258,14 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
     };
   };
 
-  const resolveProject = (selected: unknown): Row | null => {
+  const resolveProject = async (selected: unknown): Promise<Row | null> => {
     if (typeof selected !== 'string' || !selected.trim()) return null;
-    const wanted = selected.trim().toLowerCase();
-    const accessibleIds = new Set(management.projects(actor));
-    const found = store.all('SELECT * FROM repositories').find(r => accessibleIds.has(String(r.id)) && (String(r.id) === selected.trim() || String(r.full_name).toLowerCase() === wanted));
-    return found ?? null;
+    const accessible = management.projects(actor);
+    if (!accessible.length) return null;
+    // By id or by full name (case-insensitive), among the projects this person may reach; an id match wins.
+    const found = await oldSql(store.pg).get(`SELECT * FROM repositories WHERE id=ANY(?::text[]) AND (id=? OR lower(full_name)=?)
+      ORDER BY id=? DESC, id LIMIT 1`, accessible as never, selected.trim(), selected.trim().toLowerCase(), selected.trim());
+    return (found as Row | undefined) ?? null;
   };
 
   return async (name: string, rawArgs: unknown): Promise<Json> => {
@@ -1281,20 +1282,21 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) fail(400, 'invalid_pagination');
         const tenantClause = tenant ? " AND (c.tenant_id='' OR c.tenant_id=?)" : '';
         const tenantArgs = tenant ? [tenant] : [];
-        const total = Number(store.get(
-          `SELECT count(*) AS n FROM management_conversations c WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%'${tenantClause}`,
-          actor.principal_id, ...tenantArgs,
-        )?.n ?? 0);
-        const rows = store.all(
+        // The page and its total in one statement.
+        const rows = await oldSql(store.pg).all(
           `SELECT c.id,c.scope,c.tenant_id,c.created_at,
                   CASE WHEN c.title_revision=? THEN c.title END AS title,
-                  (SELECT count(*) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?) AS message_count,
-                  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at
+                  (SELECT count(*)::int FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?) AS message_count,
+                  coalesce((SELECT max(m.updated_at) FROM management_messages m WHERE m.conversation_id=c.id AND m.authorization_revision=?),c.created_at) AS last_activity_at,
+                  count(*) OVER () AS total
            FROM management_conversations c
            WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%'${tenantClause}
-           ORDER BY last_activity_at DESC, c.created_at DESC, c.rowid DESC LIMIT ? OFFSET ?`,
+           ORDER BY last_activity_at DESC, c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
           authRev, authRev, authRev, actor.principal_id, ...tenantArgs, limit, offset,
         );
+        const total = rows.length ? Number(rows[0]!.total) : offset ? Number((await oldSql(store.pg).get(
+          `SELECT count(*)::int AS n FROM management_conversations c WHERE c.principal_id=? AND c.scope NOT LIKE 'onboarding:%'${tenantClause}`,
+          actor.principal_id, ...tenantArgs))?.n ?? 0) : 0;
         return {
           conversations: rows.map(r => ({
             conversation_id: r.id,
@@ -1314,17 +1316,22 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         const offset = args.offset === undefined ? 0 : Number(args.offset);
         const limit = args.limit === undefined ? 20 : Number(args.limit);
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) fail(400, 'invalid_pagination');
-        const conv = visibleConversation(conversationId);
+        const conv = await visibleConversation(conversationId);
         if (!conv) return { error: 'conversation_not_found' };
-        const total = Number(store.get(
-          'SELECT count(*) AS n FROM management_messages WHERE conversation_id=? AND authorization_revision=?',
-          conversationId, authRev,
-        )?.n ?? 0);
-        const msgs = store.all(
-          'SELECT id,source_message,input,state,created_at,updated_at FROM management_messages WHERE conversation_id=? AND authorization_revision=? ORDER BY rowid ASC LIMIT ? OFFSET ?',
+        // seq keeps the order rowid gave; management_messages_order serves the page.
+        const msgs = await oldSql(store.pg).all(
+          `SELECT id,source_message,input,state,created_at,updated_at,count(*) OVER () AS total FROM management_messages
+           WHERE conversation_id=? AND authorization_revision=? ORDER BY seq ASC LIMIT ? OFFSET ?`,
           conversationId, authRev, limit, offset,
         );
+        const total = msgs.length ? Number(msgs[0]!.total) : offset ? Number((await oldSql(store.pg).get(
+          'SELECT count(*)::int AS n FROM management_messages WHERE conversation_id=? AND authorization_revision=?',
+          conversationId, authRev))?.n ?? 0) : 0;
         const includeEvents = args.include_events !== false;
+        // A message's events are in PostgreSQL (W4c); the first 200 of each returned message.
+        const events = includeEvents && msgs.length ? oldRows(await store.pg.sql`SELECT sequence,message_id,type,data,created_at FROM (
+            SELECT e.*, row_number() OVER (PARTITION BY message_id ORDER BY sequence) AS n FROM management_events e
+            WHERE message_id=ANY(${msgs.map(m => String(m.id))})) x WHERE n<=200 ORDER BY sequence`) : [];
         const cleanRedactor = redactor();
         return cleanRedactor.clean(traceClean({
           conversation_id: conversationId,
@@ -1338,7 +1345,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
             created_at: m.created_at,
             updated_at: m.updated_at,
             ...(includeEvents ? {
-              events: store.all('SELECT sequence,type,data,created_at FROM management_events WHERE message_id=? ORDER BY sequence ASC LIMIT 200', m.id)
+              events: events.filter(e => e.message_id === m.id)
                 .map(e => ({ sequence: e.sequence, type: e.type, data: parseJsonSafe(e.data, e.data), created_at: e.created_at })),
             } : {}),
           })),
@@ -1348,28 +1355,28 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
       }
       if (name === 'list_feishu_private_chats') {
         fields(args, []);
-        const chats = listBoundPersonalPrivateChats(store, actor.principal_id, tenant);
+        const chats = await listBoundPersonalPrivateChats(store, actor.principal_id, tenant);
         return {
           chats: chats.map(c => ({ chat_id: c.id, app_name: c.app_name || '', tenant_name: c.tenant_name || '', last_received_at: c.last_received_at })),
         };
       }
       if (name === 'search_conversation_history') {
         fields(args, ['chat_id', 'message_id', 'sender_id', 'reply_to', 'thread_id', 'from', 'to', 'keyword', 'cursor', 'limit', 'direction']);
-        const target = resolvePersonalChat(args.chat_id);
+        const target = await resolvePersonalChat(args.chat_id);
         if ('error' in target) return target as Json;
-        return queryCleanLedger(store, channels!, String(target.id), args);
+        return await queryCleanLedger(store, channels!, String(target.id), args);
       }
       if (name === 'read_conversation_message') {
         fields(args, ['chat_id', 'message_id', 'part', 'offset', 'limit']);
-        const target = resolvePersonalChat(args.chat_id);
+        const target = await resolvePersonalChat(args.chat_id);
         if ('error' in target) return target as Json;
-        return readCleanLedgerMessage(store, channels!, String(target.id), args);
+        return await readCleanLedgerMessage(store, channels!, String(target.id), args);
       }
       if (name === 'read_conversation_summary') {
         fields(args, ['chat_id', 'from', 'to', 'participant', 'keyword', 'cursor', 'limit']);
-        const target = resolvePersonalChat(args.chat_id);
+        const target = await resolvePersonalChat(args.chat_id);
         if ('error' in target) return target as Json;
-        return readChatSummary(store, String(target.id), args);
+        return await readChatSummary(store, String(target.id), args);
       }
       if (name === 'list_own_tasks') {
         fields(args, ['offset', 'limit']);
@@ -1378,22 +1385,12 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) fail(400, 'invalid_pagination');
         const tenantClause = tenant ? " AND (c.tenant_id='' OR c.tenant_id=?)" : '';
         const tenantArgs = tenant ? [tenant] : [];
-        const total = Number(store.get(
-          `SELECT count(*) AS n FROM service_role_own_tasks t
-           JOIN management_conversations c ON c.id=t.owner_id
-           WHERE t.owner_kind='management' AND t.service_role_id=? AND t.principal_id=? AND t.fence=? AND c.principal_id=?${tenantClause}`,
-          managementAssistant, actor.principal_id, String(authRev), actor.principal_id, ...tenantArgs,
-        )?.n ?? 0);
-        const rows = store.all(
-          `SELECT t.* FROM service_role_own_tasks t
-           JOIN management_conversations c ON c.id=t.owner_id
-           WHERE t.owner_kind='management' AND t.service_role_id=? AND t.principal_id=? AND t.fence=? AND c.principal_id=?${tenantClause}
-           ORDER BY t.updated_at DESC, t.rowid DESC LIMIT ? OFFSET ?`,
-          managementAssistant, actor.principal_id, String(authRev), actor.principal_id, ...tenantArgs, limit, offset,
-        );
+        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=?${tenantClause}`,
+          actor.principal_id,...tenantArgs)).map(row=>String(row.id));
+        const {rows,total} = await pageOwnTasks(store,{kind:'management',owner_id:'',service_role_id:managementAssistant,principal_id:actor.principal_id,fence:String(authRev)},limit,offset,ownerIds);
         return {
           own_tasks: rows.map(row => {
-            const rounds = (store.secrets.open(row.history, 'own-task:' + row.id) as Json).rounds as any[];
+            const rounds = (store.secrets.open(String(row.history), 'own-task:' + row.id) as Json).rounds as any[];
             return {
               task_id: row.id,
               conversation_id: row.owner_id,
@@ -1413,34 +1410,33 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
         fields(args, ['task_id']);
         const tenantClause = tenant ? " AND (c.tenant_id='' OR c.tenant_id=?)" : '';
         const tenantArgs = tenant ? [tenant] : [];
-        const row = store.get(
-          `SELECT t.* FROM service_role_own_tasks t
-           JOIN management_conversations c ON c.id=t.owner_id
-           WHERE t.owner_kind='management' AND t.service_role_id=? AND t.principal_id=? AND t.fence=? AND c.principal_id=?${tenantClause} AND t.id=?`,
-          managementAssistant, actor.principal_id, String(authRev), actor.principal_id, ...tenantArgs, text(args.task_id, 100),
-        );
+        const ownerIds=(await oldSql(store.pg).all(`SELECT id FROM management_conversations c WHERE c.principal_id=?${tenantClause}`,
+          actor.principal_id,...tenantArgs)).map(row=>String(row.id));
+        const row = await findOwnTask(store,{kind:'management',owner_id:'',service_role_id:managementAssistant,principal_id:actor.principal_id,fence:String(authRev)},text(args.task_id,100),ownerIds);
         if (!row) return { error: 'own_task_not_found' };
-        const rounds = (store.secrets.open(row.history, 'own-task:' + row.id) as Json).rounds;
+        const rounds = (store.secrets.open(String(row.history), 'own-task:' + row.id) as Json).rounds;
         return redactor().clean(traceClean({ task_id: row.id, conversation_id: row.owner_id, title: row.title, state: row.control ?? row.state, history: rounds }));
       }
       if (name === 'list_projects') {
         fields(args, []);
         const ids = management.projects(actor);
-        const projects = ids.map(id => store.get('SELECT id,full_name FROM repositories WHERE id=?', id)).filter(Boolean)
-          .map(r => ({ id: r!.id, repository: r!.full_name }));
+        // One read, in the order management.projects gave.
+        const names = new Map((ids.length ? await store.pg.sql`SELECT id,full_name FROM repositories WHERE id=ANY(${ids}::text[])` : [])
+          .map(r => [String(r.id), r.full_name]));
+        const projects = ids.filter(id => names.has(id)).map(id => ({ id, repository: names.get(id) }));
         return { projects };
       }
       if (name === 'list_project_tasks' || name === 'read_project_task') {
-        const project = resolveProject(args.repository);
+        const project = await resolveProject(args.repository);
         if (!project) return { error: 'repository_not_found' };
-        management.scope(actor, String(project.id), 'tasks.read');
+        await management.scope(actor, String(project.id), 'tasks.read');
         return name === 'list_project_tasks'
-          ? { repository: project.full_name, ...readPagedTasks(store, String(project.id), args) }
-          : { repository: project.full_name, ...readOneTask(store, String(project.id), args) };
+          ? { repository: project.full_name, ...await readPagedTasks(store, String(project.id), args) }
+          : { repository: project.full_name, ...(await readOneTask(store, String(project.id), args)) };
       }
       if (name === 'search_project_memory' || name === 'read_project_memory') {
         if (!manager) return { error: 'notes_unavailable' };
-        const project = resolveProject(args.repository);
+        const project = await resolveProject(args.repository);
         if (!project) return { error: 'repository_not_found' };
         memoryAuthorize({ actor }, String(project.id), false);
         await migrateLegacyProjectMemories(store, manager, String(project.id));
@@ -1478,7 +1474,7 @@ export function createPersonalConsolidationExecutor(deps: PersonalConsolidationT
       }
       if (name === 'list_consolidation_runs') {
         fields(args, ['offset', 'limit']);
-        return listConsolidationRuns(store, {
+        return await listConsolidationRuns(store, {
           scope_kind: 'personal_assistant',
           scope_id: scopeId,
           offset: args.offset === undefined ? 0 : Number(args.offset),

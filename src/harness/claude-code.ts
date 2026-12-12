@@ -308,7 +308,7 @@ export async function prepareClaudeCode<T>(spec: AgentSpec<T>): Promise<ClaudePr
   const fileProvider = spec.containerOptions?.fileProvider;
   const primaryModel = fileProvider
     ? undefined
-    : ((spec.model as RuntimeModel | undefined) ?? (executionModel(spec.store, spec.task) as RuntimeModel));
+    : ((spec.model as RuntimeModel | undefined) ?? (await executionModel(spec.store, spec.task) as RuntimeModel));
   const effectiveIface = fileProvider ? (fileProvider.interfaceType ?? 'anthropic-messages') : primaryModel?.protocol?.interface_type;
   if (effectiveIface && effectiveIface !== 'anthropic-messages') {
     return fail(
@@ -503,13 +503,15 @@ export async function runClaudeCode<T>(
     emit({ type: 'configuration', stage: 'protocol_anomaly', anomaly: kind, ...detail });
   };
 
-  const gatewayRequestCount = () =>
-    Number(
-      spec.store.get(
-        "SELECT count(*) n FROM model_requests WHERE run_id=? AND accounting_source NOT IN ('provider_requests','codex_events')",
-        ctx.run_id,
-      )?.n ?? 0,
-    );
+  // What the model gateway recorded for this run, read from PostgreSQL: its request count and output tokens.
+  const gatewayUsage = async () => {
+    const [row] = await spec.store.pg.sql`SELECT count(*)::int AS n, coalesce(sum(output_tokens),0)::bigint AS output FROM model_requests
+      WHERE run_id=${String(ctx.run_id)} AND accounting_source NOT IN ('provider_requests','codex_events')`;
+    return { count: Number(row?.n ?? 0), output: Number(row?.output ?? 0) };
+  };
+  // Usage reports read PostgreSQL, so they run one after another off the stream callback; the run waits for them
+  // (usageReported) before it ends, and each report keeps the cursor of the message it is about.
+  let usageReported: Promise<void> = Promise.resolve();
 
   const reportProvisionalUsage = (messageId: string, final?: ClaudeUsage | null) => {
     const snapshot: ExternalUsage = {
@@ -526,26 +528,23 @@ export async function runClaudeCode<T>(
       cost: 'unknown',
       accounting_source: final ? 'cli_result' : 'cli_provisional',
     };
-    // Only record external_model_usage when no gateway model_requests rows exist for this run (prevents double-counting).
-    const gwCount = gatewayRequestCount();
-    if (gwCount === 0) {
-      spec.onExternalUsage?.(snapshot);
-    } else if (final) {
-      const gwOut = Number(
-        spec.store.get(
-          "SELECT coalesce(sum(output_tokens),0) n FROM model_requests WHERE run_id=? AND accounting_source NOT IN ('provider_requests','codex_events')",
-          ctx.run_id,
-        )?.n ?? 0,
-      );
-      emit({
-        type: 'configuration',
-        stage: 'usage_reconciliation',
-        cli_result_usage: final,
-        gateway_output_tokens: gwOut,
-        matches: gwOut === final.output_tokens,
-      });
-    }
-    emit({ type: 'configuration', stage: 'usage', messageId, usage: snapshot, raw_cursor: cursor });
+    const at = cursor;
+    usageReported = usageReported.then(async () => {
+      // Only record external_model_usage when no gateway model_requests rows exist for this run (prevents double-counting).
+      const gateway = await gatewayUsage();
+      if (gateway.count === 0) {
+        spec.onExternalUsage?.(snapshot);
+      } else if (final) {
+        emit({
+          type: 'configuration',
+          stage: 'usage_reconciliation',
+          cli_result_usage: final,
+          gateway_output_tokens: gateway.output,
+          matches: gateway.output === final.output_tokens,
+        });
+      }
+      emit({ type: 'configuration', stage: 'usage', messageId, usage: snapshot, raw_cursor: at });
+    }).catch(error => console.error('[claude-code] usage report failed:', error));
   };
 
   let observedModel: string | null = prepared.model ?? null;
@@ -769,6 +768,7 @@ export async function runClaudeCode<T>(
         } catch (err) {
           throw err;
         }
+        await usageReported;
         await spec.guard();
         if (signal.aborted) throw signal.reason;
 
@@ -798,6 +798,7 @@ export async function runClaudeCode<T>(
       },
     );
   } finally {
+    await usageReported;
     if (!finished) emit({ type: 'configuration', ended_without_validated_result: true, raw_cursor: cursor });
   }
 }

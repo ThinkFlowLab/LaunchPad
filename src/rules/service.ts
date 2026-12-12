@@ -1,7 +1,10 @@
+import { lockProjectConfiguration, readPolicy, writePolicy } from '../projects/repo/configuration.js';
+import { readRepository } from '../tasks/repo/reads.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse } from 'yaml';
 import type { Store, Row } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { fail, fields, HttpError, type Json } from '../core/security.js';
 import { GitHub, repositoryTree } from '../github/client.js';
@@ -9,6 +12,7 @@ import { type Mirror } from '../agent/git-cache.js';
 import { Redactor } from '../agent/common.js';
 import type { Manager } from '../projects/service.js';
 import { importBotRules, importPending, importRepository, importedComputer } from './imported.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 // The scenario rules are the Markdown files in docs/prompts, read once at startup so the documented text and the
 // text the model receives cannot drift apart. The runtime image copies that directory next to dist.
@@ -61,18 +65,17 @@ export function ownComputer(live: any): Record<string, unknown> {
   }
   return Object.fromEntries(computerKeys.filter(key => live?.[key] !== undefined && !live.inherited?.includes(key)).map(key => [key, live[key]]));
 }
-function ensureConsoleSpecTable(store: Store): void {
-  store.db.exec('CREATE TABLE IF NOT EXISTS computer_console_specs(repository_id TEXT PRIMARY KEY,spec TEXT NOT NULL,spec_revision INTEGER NOT NULL DEFAULT 0)');
-  const cols = store.all('PRAGMA table_info(computer_console_specs)') as { name: string }[];
-  if (!cols.some(col => col.name === 'spec_revision')) store.db.exec('ALTER TABLE computer_console_specs ADD COLUMN spec_revision INTEGER NOT NULL DEFAULT 0');
+/** The project's saved console spec (computer_console_specs, PostgreSQL), locked for the caller's transaction when asked. */
+async function savedConsoleSpec(sql: Queryable, id: string, lock = false): Promise<{ spec: string; spec_revision: number } | undefined> {
+  const [row] = await sql`SELECT spec,spec_revision FROM computer_console_specs WHERE repository_id=${id} ${lock ? sql`FOR UPDATE` : sql``}`;
+  return row ? { spec: String(row.spec), spec_revision: Number(row.spec_revision) } : undefined;
 }
-/** Commits a project's own console spec layer together with the manager's monotonic spec_revision. */
-export function saveConsoleComputer(store: Store, id: string, spec: Record<string, unknown>, specRevision?: number): void {
-  ensureConsoleSpecTable(store);
-  const currentRev = Number(store.get('SELECT spec_revision FROM computer_console_specs WHERE repository_id=?', id)?.spec_revision ?? 0);
-  const nextRev = typeof specRevision === 'number' && Number.isFinite(specRevision) ? Math.max(currentRev, specRevision) : currentRev;
-  store.run('INSERT INTO computer_console_specs(repository_id,spec,spec_revision) VALUES(?,?,?) ON CONFLICT(repository_id) DO UPDATE SET spec=excluded.spec,spec_revision=excluded.spec_revision',
-    id, JSON.stringify(spec), nextRev);
+/** Commits a project's own console spec layer together with the manager's monotonic spec_revision (never moved back). */
+export async function saveConsoleComputer(store: Store, id: string, spec: Record<string, unknown>, specRevision?: number): Promise<void> {
+  const revision = typeof specRevision === 'number' && Number.isFinite(specRevision) ? Math.trunc(specRevision) : null;
+  await store.pg.sql`INSERT INTO computer_console_specs AS c (repository_id,spec,spec_revision) VALUES(${id},${JSON.stringify(spec)},${revision ?? 0})
+    ON CONFLICT(repository_id) DO UPDATE SET spec=excluded.spec,
+      spec_revision=CASE WHEN ${revision}::integer IS NULL THEN c.spec_revision ELSE greatest(c.spec_revision,${revision}::integer) END`;
 }
 function mergeImportedIntoOwn(liveOwn: Record<string, unknown>, imported: Record<string, unknown>): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...liveOwn };
@@ -116,12 +119,11 @@ function remainingImportedComputer(liveOwn: Record<string, unknown>, imported: R
   }
   return remaining;
 }
-function clearSatisfiedImportedComputer(store: Store, id: string, liveOwn: Record<string, unknown>, explicitKeys?: Set<string>): void {
-  if (!store.hasTable('rule_imports')) return;
-  const imported = importedComputer(store, id) ?? {};
+async function clearSatisfiedImportedComputer(store: Store, id: string, liveOwn: Record<string, unknown>, explicitKeys?: Set<string>): Promise<void> {
+  const imported = await importedComputer(store, id) ?? {};
   if (!Object.keys(imported).length) return;
   const remaining = remainingImportedComputer(liveOwn, imported, explicitKeys);
-  store.run('UPDATE rule_imports SET computer=? WHERE repository_id=?', Object.keys(remaining).length ? JSON.stringify(remaining) : null, id);
+  await store.pg.sql`UPDATE rule_imports SET computer=${Object.keys(remaining).length ? JSON.stringify(remaining) : null} WHERE repository_id=${id}`;
 }
 /**
  * Reconciles computer_console_specs when an asynchronous configure (from console or management assistant) finishes on
@@ -129,15 +131,18 @@ function clearSatisfiedImportedComputer(store: Store, id: string, liveOwn: Recor
  * packages/env keys/absent scalars are preserved) so neither unapplied `.bot/computer.yaml` imports nor already-applied
  * project extras are ever silently dropped, and clears `rule_imports.computer` per satisfied package/key.
  */
-export function syncConsoleComputer(store: Store, id: string, live: any): void {
+export async function syncConsoleComputer(store: Store, id: string, live: any): Promise<void> {
   if (!live || typeof live !== 'object' || !live.own || typeof live.spec_revision !== 'number') return;
   if (['queued', 'building', 'cancelling'].includes(String(live.build?.state || ''))) return;
-  ensureConsoleSpecTable(store);
-  const row = store.get('SELECT spec, spec_revision FROM computer_console_specs WHERE repository_id=?', id);
+  // A cheap read first: most reads find the spec up to date and take no lock.
+  if (live.spec_revision <= Number((await savedConsoleSpec(store.pg.sql, id))?.spec_revision ?? 0)) return;
+  // The spec row is locked while the manager's revision is merged, so two reconciles of one project run one after the other.
+  await store.pg.transaction(async sql => {
+  const row = await savedConsoleSpec(sql, id, true);
   const savedRev = Number(row?.spec_revision ?? 0);
   if (live.spec_revision > savedRev) {
     const liveOwn = ownComputer(live);
-    const imported = importedComputer(store, id) ?? {};
+    const imported = await importedComputer(store, id) ?? {};
     const base: Record<string, unknown> = row ? JSON.parse(row.spec) : mergeImportedIntoOwn(liveOwn, imported);
     const configuredKeys = Array.isArray(live.configured_keys)
       ? (live.configured_keys as unknown[]).filter((k): k is string => typeof k === 'string' && computerKeys.includes(k as any))
@@ -147,33 +152,34 @@ export function syncConsoleComputer(store: Store, id: string, live: any): void {
         if (liveOwn[key] === undefined) delete base[key];
         else base[key] = liveOwn[key];
       }
-      saveConsoleComputer(store, id, base, live.spec_revision);
-      clearSatisfiedImportedComputer(store, id, liveOwn, new Set(configuredKeys));
+      await saveConsoleComputer(store, id, base, live.spec_revision);
+      await clearSatisfiedImportedComputer(store, id, liveOwn, new Set(configuredKeys));
     } else {
       const merged = mergeImportedIntoOwn({ ...base, ...liveOwn }, remainingImportedComputer(liveOwn, imported));
-      saveConsoleComputer(store, id, merged, live.spec_revision);
-      clearSatisfiedImportedComputer(store, id, liveOwn);
+      await saveConsoleComputer(store, id, merged, live.spec_revision);
+      await clearSatisfiedImportedComputer(store, id, liveOwn);
     }
   }
+  });
 }
 // The project's console computer spec: the saved one, else the computer as the manager has it, with absent
 // .bot/computer.yaml fields merged element-wise until that spec is first saved (#935).
-export function consoleComputer(store: Store, id: string, live: any): Record<string, unknown> {
-  syncConsoleComputer(store, id, live);
-  const row = store.hasTable('computer_console_specs') ? store.get('SELECT spec FROM computer_console_specs WHERE repository_id=?', id) : undefined;
-  return row ? JSON.parse(row.spec) : mergeImportedIntoOwn(ownComputer(live), importedComputer(store, id) ?? {});
+export async function consoleComputer(store: Store, id: string, live: any): Promise<Record<string, unknown>> {
+  await syncConsoleComputer(store, id, live);
+  const row = await savedConsoleSpec(store.pg.sql, id);
+  return row ? JSON.parse(row.spec) : mergeImportedIntoOwn(ownComputer(live), await importedComputer(store, id) ?? {});
 }
 // Saves the console spec the first time a task or the machine page changes the computer; the imported fields join it.
-export function rememberConsoleComputer(store: Store, id: string, live: any): void {
-  ensureConsoleSpecTable(store);
-  store.transaction(() => {
-    if (store.get('SELECT 1 FROM computer_console_specs WHERE repository_id=?', id)) return;
-    const spec = consoleComputer(store, id, live);
-    // consoleComputer() may have already inserted the row via syncConsoleComputer() when live.spec_revision > 0;
-    // either way, `computer_console_specs` now durably owns the merged imported fields so `rule_imports.computer` can clear.
-    const rev = typeof live?.spec_revision === 'number' ? live.spec_revision : 0;
-    store.run('INSERT INTO computer_console_specs(repository_id,spec,spec_revision) VALUES(?,?,?) ON CONFLICT(repository_id) DO NOTHING', id, JSON.stringify(spec), rev);
-    if (store.hasTable('rule_imports')) store.run('UPDATE rule_imports SET computer=NULL WHERE repository_id=?', id);
+export async function rememberConsoleComputer(store: Store, id: string, live: any): Promise<void> {
+  if (await savedConsoleSpec(store.pg.sql, id)) return;
+  const spec = await consoleComputer(store, id, live);
+  await store.pg.transaction(async sql => {
+    // consoleComputer() may have already inserted the row via syncConsoleComputer() when live.spec_revision > 0, and a
+    // concurrent save may have too: the first spec stays. Either way `computer_console_specs` now durably owns the merged
+    // imported fields, so `rule_imports.computer` can clear.
+    const rev = typeof live?.spec_revision === 'number' ? Math.trunc(live.spec_revision) : 0;
+    await sql`INSERT INTO computer_console_specs(repository_id,spec,spec_revision) VALUES(${id},${JSON.stringify(spec)},${rev}) ON CONFLICT(repository_id) DO NOTHING`;
+    await sql`UPDATE rule_imports SET computer=NULL WHERE repository_id=${id}`;
   });
 }
 function canonicalComputerValue(key: string, value: unknown): unknown {
@@ -273,20 +279,20 @@ export interface Labels { review_label: string; development_label: string; devel
 export const defaultDevelopmentLabel = 'bot-develop', defaultDevelopingLabel = 'bot-developing', defaultNeedsHumanLabel = 'bot-needs-human';
 export const defaultLabels: Labels = { review_label: 'bot-reviewed', development_label: defaultDevelopmentLabel, developing_label: defaultDevelopingLabel, needs_human_label: defaultNeedsHumanLabel };
 const labelKeys = ['review_label', 'development_label', 'developing_label', 'needs_human_label'] as const;
-export function projectLabels(store: Store, repositoryId: string): Labels {
-  if (!store.hasTable('project_labels')) return { ...defaultLabels };
-  const row = store.get('SELECT review_label,development_label,developing_label,needs_human_label FROM project_labels WHERE repository_id=?', repositoryId);
-  return row ? { review_label: String(row.review_label), development_label: String(row.development_label) || defaultDevelopmentLabel,
-    developing_label: row.developing_label == null ? defaultDevelopingLabel : String(row.developing_label),
-    needs_human_label: row.needs_human_label == null ? defaultNeedsHumanLabel : String(row.needs_human_label) } : { ...defaultLabels };
+const labelsOf = (row: Row | undefined): Labels => row ? { review_label: String(row.review_label), development_label: String(row.development_label) || defaultDevelopmentLabel,
+  developing_label: row.developing_label == null ? defaultDevelopingLabel : String(row.developing_label),
+  needs_human_label: row.needs_human_label == null ? defaultNeedsHumanLabel : String(row.needs_human_label) } : { ...defaultLabels };
+export async function projectLabels(store: Store, repositoryId: string): Promise<Labels> {
+  const [row] = await store.pg.sql`SELECT review_label,development_label,developing_label,needs_human_label FROM project_labels WHERE repository_id=${repositoryId}`;
+  return labelsOf(row);
 }
 /** A label as GitHub takes it: at most 50 characters, no surrounding space or control characters. Only the development label must be set. */
 export function validLabel(value: unknown, key: keyof Labels): string {
   if (typeof value !== 'string' || value.length > 50 || value !== value.trim() || /\p{Cc}/u.test(value) || (key === 'development_label' && !value)) fail(400, 'invalid_label', key);
   return value as string;
 }
-export function saveLabels(store: Store, repositoryId: string, change: Partial<Labels>): Labels {
-  const next = { ...projectLabels(store, repositoryId), ...Object.fromEntries(Object.entries(change).filter(([, v]) => v !== undefined)) } as Labels;
+export async function checkedLabels(store: Store, repositoryId: string, change: Partial<Labels>): Promise<Labels> {
+  const next = { ...await projectLabels(store, repositoryId), ...Object.fromEntries(Object.entries(change).filter(([, v]) => v !== undefined)) } as Labels;
   for (const key of labelKeys) validLabel(next[key], key);
   if (next.needs_human_label) {
     const nh = next.needs_human_label.toLowerCase();
@@ -295,9 +301,14 @@ export function saveLabels(store: Store, repositoryId: string, change: Partial<L
       .map(name => name.toLowerCase());
     if (others.includes(nh)) fail(400, 'invalid_label', 'needs_human_label');
   }
-  store.run(`INSERT INTO project_labels(repository_id,review_label,development_label,developing_label,needs_human_label) VALUES(?,?,?,?,?) ON CONFLICT(repository_id)
-    DO UPDATE SET review_label=excluded.review_label,development_label=excluded.development_label,developing_label=excluded.developing_label,needs_human_label=excluded.needs_human_label`,
-    repositoryId, next.review_label, next.development_label, next.developing_label, next.needs_human_label);
+  return next;
+}
+/** Saves the change over the project's labels; run it under the project configuration lock, as every settings save is. */
+export async function saveLabels(store: Store, repositoryId: string, change: Partial<Labels>): Promise<Labels> {
+  const next = await checkedLabels(store, repositoryId, change);
+  await store.pg.sql`INSERT INTO project_labels(repository_id,review_label,development_label,developing_label,needs_human_label)
+    VALUES(${repositoryId},${next.review_label},${next.development_label},${next.developing_label},${next.needs_human_label}) ON CONFLICT(repository_id)
+    DO UPDATE SET review_label=excluded.review_label,development_label=excluded.development_label,developing_label=excluded.developing_label,needs_human_label=excluded.needs_human_label`;
   return next;
 }
 // The first `key: value` line of a rule text; a JSON string keeps the exact characters. The value ends with its line:
@@ -310,20 +321,20 @@ export function declaredLabel(text: string, key: string, path: string) {
   if (label.length > 50 || label !== label.trim() || /\p{Cc}/u.test(label)) ruleError('invalid_bot_label', `${path} 的 ${key} 不合法（最长 50 个字符，首尾不能有空白，不能含控制字符）`);
   return label;
 }
-export function developmentLabel(store: Store, repositoryId: string) {
-  return projectLabels(store, repositoryId).development_label;
+export async function developmentLabel(store: Store, repositoryId: string) {
+  return (await projectLabels(store, repositoryId)).development_label;
 }
 /** The label an Issue carries while the bot develops it (#1047); empty when the project keeps none. */
-export function developingLabel(store: Store, repositoryId: string) {
-  return projectLabels(store, repositoryId).developing_label;
+export async function developingLabel(store: Store, repositoryId: string) {
+  return (await projectLabels(store, repositoryId)).developing_label;
 }
 /** The label an Issue carries when the bot cannot develop it automatically and needs human input or decision (#1215); empty when disabled. */
-export function needsHumanLabel(store: Store, repositoryId: string) {
-  return projectLabels(store, repositoryId).needs_human_label;
+export async function needsHumanLabel(store: Store, repositoryId: string) {
+  return (await projectLabels(store, repositoryId)).needs_human_label;
 }
 /** The bot's own review, development, developing and needs-human labels: no agent chooses them for a pull request (#845) or an Issue. */
-export function ownLabels(store: Store, repositoryId: string): string[] {
-  const labels = projectLabels(store, repositoryId);
+export async function ownLabels(store: Store, repositoryId: string): Promise<string[]> {
+  const labels = await projectLabels(store, repositoryId);
   return [labels.review_label, labels.development_label, labels.developing_label, labels.needs_human_label].filter(Boolean);
 }
 export const rulesUpdateRemoved = '规则文件和它们的控制台覆盖已不再使用：检视、开发和标签的规则改在 Manager 提示词对应的章节（PUT /api/repositories/:id/manager，管理命令 manager.update）和角色配置（管理命令 roles.update）里修改，标签名在项目设置里修改。';
@@ -332,57 +343,50 @@ export const rulesUpdateRemoved = '规则文件和它们的控制台覆盖已不
  * it has read none, or when the stored value cannot be read: that is derived data, and the next task or refresh reads
  * the branch again, so a damaged row must not make the project's rules unreadable.
  */
-export function cachedRuleFiles(store: Store, repositoryId: string): { sha: string; files: Record<string, string>; updated_at: string } | null {
-  const row = store.hasTable('repository_rule_sources') ? store.get('SELECT sha,files,updated_at FROM repository_rule_sources WHERE repository_id=?', repositoryId) : undefined;
-  if (!row) return null;
-  try { const files = JSON.parse(String(row.files)); return files && typeof files === 'object' && !Array.isArray(files) ? { sha: String(row.sha), files, updated_at: String(row.updated_at) } : null; }
+export type CachedRuleFiles = { sha: string; files: Record<string, string>; updated_at: string };
+async function readCachedRuleFiles(store: Store, repositoryId: string, trustedOnly: boolean): Promise<CachedRuleFiles | null> {
+  const [row] = await store.pg.sql`SELECT sha,files,updated_at,trusted_sha FROM repository_rule_sources WHERE repository_id=${repositoryId}`;
+  if (!row || trustedOnly && row.trusted_sha !== row.sha) return null;
+  try { const files = JSON.parse(String(row.files)); return files && typeof files === 'object' && !Array.isArray(files) ? { sha: String(row.sha), files, updated_at: (row.updated_at as Date).toISOString() } : null; }
   catch { return null; }
 }
+export function cachedRuleFiles(store: Store, repositoryId: string): Promise<CachedRuleFiles | null> {
+  return readCachedRuleFiles(store, repositoryId, false);
+}
 /** Returns cached repository rule files only when `RuleService.cache` explicitly recorded `sha` as a verified trusted base-branch snapshot. */
-export function trustedCachedRuleFiles(store: Store, repositoryId: string): { sha: string; files: Record<string, string>; updated_at: string } | null {
-  const cached = cachedRuleFiles(store, repositoryId);
-  if (!cached || !store.hasTable('settings')) return null;
-  const trusted = store.get("SELECT value FROM settings WHERE key='rules:trusted_sha:'||?", repositoryId);
-  return trusted && String(trusted.value) === cached.sha ? cached : null;
+export function trustedCachedRuleFiles(store: Store, repositoryId: string): Promise<CachedRuleFiles | null> {
+  return readCachedRuleFiles(store, repositoryId, true);
 }
 const importReport = (text: unknown) => { try { const value = JSON.parse(String(text)); return value && typeof value === 'object' ? value : {}; } catch { return {}; } };
+/** Old review guidance becomes the console rule layer before .bot files are imported. */
+async function migrateLegacyReviewGuidance(store: Store): Promise<void> {
+  const rows = await store.pg.sql`SELECT repository_id FROM policies WHERE review_instructions<>'' OR review_label<>'' ORDER BY repository_id`;
+  for (const { repository_id } of rows) await store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repository_id);
+    const row = await readPolicy(store, repository_id);
+    if (!row?.review_instructions && !row?.review_label) return;
+    const overrides = JSON.parse(row.rule_overrides || '{}');
+    if (row.review_instructions) for (const path of ['.bot/rules/issue-review.md', '.bot/rules/pr-review.md'])
+      if (!Object.hasOwn(overrides, path)) overrides[path] = (defaults[path]!.trimEnd() + '\n\n' + String(row.review_instructions).trim()).replace(/\n{3,}/g, '\n\n');
+    if (row.review_label && !Object.hasOwn(overrides, '.bot/rules/labels.md')) overrides['.bot/rules/labels.md'] = 'review_label: ' + JSON.stringify(row.review_label);
+    await writePolicy(store, sql, repository_id, { rule_overrides: JSON.stringify(overrides), review_instructions: '', review_label: '' });
+  });
+}
+
 export class RuleService {
   constructor(readonly store: Store, readonly manager?: Manager, readonly githubUrl?: string) {
-    if (!store.all('PRAGMA table_info(policies)').some(r => r.name === 'rule_overrides')) store.db.exec("ALTER TABLE policies ADD COLUMN rule_overrides TEXT NOT NULL DEFAULT '{}'");
-    store.db.exec('CREATE TABLE IF NOT EXISTS repository_rule_sources(repository_id TEXT PRIMARY KEY,sha TEXT NOT NULL,files TEXT NOT NULL,updated_at TEXT NOT NULL)');
-    store.db.exec('CREATE TABLE IF NOT EXISTS computer_console_specs(repository_id TEXT PRIMARY KEY,spec TEXT NOT NULL)');
-    store.db.exec('CREATE TABLE IF NOT EXISTS project_labels(repository_id TEXT PRIMARY KEY,review_label TEXT NOT NULL,development_label TEXT NOT NULL,developing_label TEXT,needs_human_label TEXT)');
-    const labelCols = new Set(store.all('PRAGMA table_info(project_labels)').map(r => String(r.name)));
-    if (!labelCols.has('developing_label')) store.db.exec('ALTER TABLE project_labels ADD COLUMN developing_label TEXT');
-    if (!labelCols.has('needs_human_label')) store.db.exec('ALTER TABLE project_labels ADD COLUMN needs_human_label TEXT');
-    // Review guidance and the review label used to be policy fields that fed the console layer of the rule files. Move
-    // them into that layer once, before the .bot/ import below takes the label from it; existing overrides win as before.
-    store.transaction(() => {
-      for (const row of store.all("SELECT repository_id,rule_overrides,review_instructions,review_label FROM policies WHERE review_instructions<>'' OR review_label<>''")) {
-        const overrides = JSON.parse(row.rule_overrides || '{}');
-        if (row.review_instructions) for (const path of ['.bot/rules/issue-review.md', '.bot/rules/pr-review.md']) if (!Object.hasOwn(overrides, path)) overrides[path] = (defaults[path]!.trimEnd() + '\n\n' + String(row.review_instructions).trim()).replace(/\n{3,}/g, '\n\n');
-        if (row.review_label && !Object.hasOwn(overrides, '.bot/rules/labels.md')) overrides['.bot/rules/labels.md'] = 'review_label: ' + JSON.stringify(row.review_label);
-        store.run("UPDATE policies SET rule_overrides=?,review_instructions='',review_label='' WHERE repository_id=?", JSON.stringify(overrides), row.repository_id);
-      }
-    });
-    // The console layer used to copy all four resources from the manager. Values equal to the built-in defaults are dropped
-    // once, as the manager does with its saved specs, so those projects follow the global default from then on.
-    if (!store.get("SELECT 1 FROM settings WHERE key='computer.own_resources'")) store.transaction(() => {
-      for (const row of store.all('SELECT repository_id,spec FROM computer_console_specs')) {
-        const spec = JSON.parse(row.spec); for (const [key, value] of Object.entries(builtinResources)) if (spec[key] === value) delete spec[key];
-        store.run('UPDATE computer_console_specs SET spec=? WHERE repository_id=?', JSON.stringify(spec), row.repository_id);
-      }
-      store.run("INSERT INTO settings VALUES('computer.own_resources','1')");
-    });
-    // The repositories' .bot/ files become role configuration once (#935).
-    importBotRules(store);
+    // The labels, cached rule files and console specs live in PostgreSQL (W9a). The one-time drop of console resources
+    // equal to the built-in defaults (`computer.own_resources`) ran on the SQLite file before its import.
+    // Historical policies are moved before importing .bot rules. The engine awaits the import before claiming work.
+    this.imported = migrateLegacyReviewGuidance(store).then(() => importBotRules(store)).catch(error => console.error('[rules] keeping started tasks on their rules failed:', error));
   }
+  readonly imported: Promise<void>;
   consoleComputer(id:string,live:any){return consoleComputer(this.store,id,live);}
-  rememberComputer(id:string,live:any){rememberConsoleComputer(this.store,id,live);}
-  cache(id: string, sha: string, files: Record<string, string>) {
-    const now = new Date().toISOString();
-    this.store.run('INSERT INTO repository_rule_sources VALUES(?,?,?,?) ON CONFLICT(repository_id) DO UPDATE SET sha=excluded.sha,files=excluded.files,updated_at=excluded.updated_at', id, sha, JSON.stringify(files), now);
-    this.store.run("INSERT INTO settings VALUES('rules:trusted_sha:'||?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", id, sha);
+  rememberComputer(id:string,live:any){return rememberConsoleComputer(this.store,id,live);}
+  /** Records the files read from the trusted base branch at `sha`; only such a row is trusted (trustedCachedRuleFiles). */
+  async cache(id: string, sha: string, files: Record<string, string>) {
+    await this.store.pg.sql`INSERT INTO repository_rule_sources(repository_id,sha,files,updated_at,trusted_sha) VALUES(${id},${sha},${JSON.stringify(files)},now(),${sha})
+      ON CONFLICT(repository_id) DO UPDATE SET sha=excluded.sha,files=excluded.files,updated_at=excluded.updated_at,trusted_sha=excluded.trusted_sha`;
   }
   // The repository's skills at a commit, and the names (never the contents) of retired .bot/ files. A mirror that holds
   // the commit supplies the listing and contents; the files and their checks are the same either way. `repositoryId`
@@ -393,10 +397,10 @@ export class RuleService {
     const tree = listing ?? await repositoryTree(github, (await github.request('GET', github.path('/git/commits/' + sha))).tree.sha);
     const read = async (file: any) => (cached ? await mirror!.blob(file.sha) : null) ?? Buffer.from((await github.request('GET', github.path('/git/blobs/' + file.sha))).content, 'base64');
     const retired = tree.tree.filter((f: any) => f.type === 'blob' && retiredPath(f.path));
-    if (repositoryId !== undefined && importPending(this.store, repositoryId)) {
+    if (repositoryId !== undefined && await importPending(this.store, repositoryId)) {
       const contents: Record<string, string> = {};
       for (const file of retired.filter((f: any) => Object.hasOwn(defaults, f.path) && ['100644', '100755'].includes(f.mode))) contents[file.path] = (await read(file)).toString('utf8');
-      importRepository(this.store, repositoryId, sha, contents);
+      await importRepository(this.store, repositoryId, sha, contents);
     }
     const files: Record<string, string> = Object.fromEntries(retired.slice(0, 50).map((f: any) => [f.path, '']));
     for (const docName of ['AGENTS.md', 'CLAUDE.md']) {
@@ -429,10 +433,11 @@ export class RuleService {
     return files;
   }
   async view(id: string) {
-    const saved = cachedRuleFiles(this.store, id), policy = this.store.get('SELECT * FROM policies WHERE repository_id=?', id)!;
+    await this.imported;
+    const saved = await cachedRuleFiles(this.store, id), policy = (await readPolicy(this.store, id))!;
     const env = await this.manager?.call('GET', '/v1/projects/' + id).catch(() => null);
-    const imported = this.store.get('SELECT sha,imported_at,report FROM rule_imports WHERE repository_id=?', id);
-    return { ...resolveRules(policy, saved ? saved.files : {}, this.consoleComputer(id,env?.computer), projectLabels(this.store, id)), sha: saved?.sha || null, updated_at: saved?.updated_at || null, needs_refresh: !saved,
+    const [imported] = oldRows(await this.store.pg.sql`SELECT sha,imported_at,report FROM rule_imports WHERE repository_id=${id}`);
+    return { ...resolveRules(policy, saved ? saved.files : {}, await this.consoleComputer(id,env?.computer), await projectLabels(this.store, id)), sha: saved?.sha || null, updated_at: saved?.updated_at || null, needs_refresh: !saved,
       imported: imported ? { sha: imported.sha, imported_at: imported.imported_at, ...importReport(imported.report) } : null };
   }
   async api(user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
@@ -442,8 +447,8 @@ export class RuleService {
     // The console override editor of the rule files is gone (#935): rules are the Manager prompt's sections and the roles.
     if (method === 'PUT' && !match[2]) throw Object.assign(new HttpError(410, 'rules_update_removed'), { detail: rulesUpdateRemoved });
     if (method === 'POST' && match[2] === 'refresh') {
-      fields(input, []); const repo = this.store.get('SELECT * FROM repositories WHERE id=?', id)!;
-      const policy = this.store.get('SELECT base_branch FROM policies WHERE repository_id=?', id);
+      fields(input, []); const repo = (await readRepository(this.store, id))!;
+      const policy = await readPolicy(this.store, id);
       const github = new GitHub(this.store, repo, new Redactor(), async () => {}, this.githubUrl); await github.connect(false);
       const configuredBranch = String(policy?.base_branch || '').trim();
       let branch = configuredBranch || github.defaultBranch;
@@ -453,7 +458,7 @@ export class RuleService {
         ref = await github.ref(branch);
       }
       if (!ref) fail(409, 'repository_has_no_commit');
-      this.cache(id, ref.object.sha, await this.fetch(github, ref.object.sha, undefined, id)); return { rules: await this.view(id) };
+      await this.cache(id, ref.object.sha, await this.fetch(github, ref.object.sha, undefined, id)); return { rules: await this.view(id) };
     }
     // Applying .bot/computer.yaml at once went with the file (#935): the machine page saves the project computer directly.
     if (method === 'POST' && match[2] === 'apply-computer') throw Object.assign(new HttpError(410, 'rules_update_removed'), { detail: '仓库 .bot/computer.yaml 已不再读取；机器配置在项目「机器」页修改，保存后立即重建虚拟电脑。' });

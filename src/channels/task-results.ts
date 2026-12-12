@@ -2,8 +2,9 @@ import { configuredRedactor, publicText } from '../core/redaction.js';
 import { HttpError, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import type { Row, Store } from '../storage/database.js';
-import { attachExternalLinks } from '../tasks/external-links.js';
+import { attachExternalLinks, externalLinkFacts } from '../tasks/external-links.js';
 import { formatTaskTitle, summarizeTaskTitle } from '../tasks/summary.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export interface DeliveryLink {
   kind: 'pr' | 'issue';
@@ -124,9 +125,9 @@ function parseJsonObject(raw: unknown): Record<string, unknown> | null {
  * - `attachExternalLinks` (`bot_pull_requests`, `development_candidates`, `github_effects`, `input.bot_pr`, `input.target`, `tasks.object_number`, `board_objects`)
  * - `bot_pr_states` and non-PR `github_effects`
  */
-export function extractTaskDeliveryLinks(store: Store, task: Row, repoFullName?: string): TaskDeliveryLinks {
+export async function extractTaskDeliveryLinks(store: Store, task: Row, repoFullName?: string): Promise<TaskDeliveryLinks> {
   const fullName = repoFullName
-    ?? (store.get('SELECT full_name FROM repositories WHERE id=?', task.repository_id)?.full_name as string | undefined)
+    ?? (store.directory.project(String(task.repository_id))?.full_name as string | undefined)
     ?? '';
   const ghBase = REPO_PATH.test(fullName) ? `https://github.com/${fullName}` : null;
 
@@ -247,14 +248,13 @@ export function extractTaskDeliveryLinks(store: Store, task: Row, repoFullName?:
   }
 
   // 2. Sent github_writes recorded under this task's publication scopes (indexed exact + range scan on github_writes_key).
-  if (store.hasTable('github_writes')) {
+  {
     const taskScope = 'task:' + String(task.id);
     const roundPrefix = taskScope + ':round:';
     const roundUpper = taskScope + ':round;';
-    const writes = [
-      ...store.all("SELECT method,path,html_url,response FROM github_writes WHERE scope=? AND state='sent' ORDER BY rowid ASC", taskScope),
-      ...store.all("SELECT method,path,html_url,response FROM github_writes WHERE scope>=? AND scope<? AND state='sent' ORDER BY rowid ASC", roundPrefix, roundUpper),
-    ];
+    const writes = oldRows(await store.pg.sql`SELECT method,path,html_url,response FROM github_writes
+      WHERE state='sent' AND (scope=${taskScope} OR (scope>=${roundPrefix} AND scope<${roundUpper}))
+      ORDER BY scope<>${taskScope},seq`);
     const isPrimaryWrite = (row: Row): boolean => {
       const method = String(row.method ?? '').toUpperCase();
       const path = String(row.path ?? '').trim();
@@ -281,7 +281,7 @@ export function extractTaskDeliveryLinks(store: Store, task: Row, repoFullName?:
 
   // 3. Authoritative task external links (bot_pull_requests, development_candidates, github_effects pull_request, input.bot_pr/target, board_objects).
   try {
-    const enriched = attachExternalLinks(store, [{ ...task, full_name: fullName, result: parsedResult }])[0];
+    const enriched = (await attachExternalLinks(store, [{ ...task, full_name: fullName, result: parsedResult }], await externalLinkFacts(store, [String(task.id)])))[0];
     const ext = enriched?.external as Record<string, any> | undefined;
     const extPr = ext?.pull_request;
     if (extPr?.url) {
@@ -304,34 +304,29 @@ export function extractTaskDeliveryLinks(store: Store, task: Row, repoFullName?:
   } catch { /* Non-fatal if a partial test fixture lacks optional board/external tables. */ }
 
   // 4. bot_pr_states real html_url (for custom GitHub Enterprise / test hosts).
-  if (store.hasTable('bot_pull_requests') && store.hasTable('bot_pr_states')) {
-    for (const row of store.all(
-      `SELECT b.number, s.html_url, s.title, s.state
-       FROM bot_pull_requests b
-       LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-       WHERE b.source_task_id=? ORDER BY b.number ASC`,
-      task.id,
-    )) {
-      const num = positiveInt(row.number);
-      if (row.html_url) {
-        inspectUrl(row.html_url, 'pr', 'bot_pr_states', { number: num, title: cleanText(row.title), state: cleanText(row.state, 32) });
-      } else if (num && ghBase) {
-        upsert('pr', `${ghBase}/pull/${num}`, num, 'bot_pull_requests', { title: cleanText(row.title), state: cleanText(row.state, 32), synthetic: true });
-      }
+  for (const row of await store.pg.sql`SELECT b.number, s.html_url, s.title, s.state
+     FROM bot_pull_requests b
+     LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+     WHERE b.source_task_id=${String(task.id)} ORDER BY b.number ASC`) {
+    const num = positiveInt(row.number);
+    if (row.html_url) {
+      inspectUrl(row.html_url, 'pr', 'bot_pr_states', { number: num, title: cleanText(row.title), state: cleanText(row.state, 32) });
+    } else if (num && ghBase) {
+      upsert('pr', `${ghBase}/pull/${num}`, num, 'bot_pull_requests', { title: cleanText(row.title), state: cleanText(row.state, 32), synthetic: true });
     }
   }
 
-  // 5. Additional github_effects rows (e.g. issues / reviews / discussions).
-  if (store.hasTable('github_effects')) {
-    for (const row of store.all('SELECT kind,response FROM github_effects WHERE task_id=? AND response IS NOT NULL ORDER BY rowid ASC', task.id)) {
-      const resp = parseJsonObject(row.response);
-      if (!resp) continue;
-      const fallbackKind = row.kind === 'pull_request' ? 'pr' : row.kind === 'issue' ? 'issue' : null;
-      const meta = { number: positiveInt(resp.number), title: cleanText(resp.title), state: cleanText(resp.state, 32) };
-      inspectUrl(resp.html_url, fallbackKind, 'github_effects', meta);
-      inspectUrl(resp.pull_request_url, 'pr', 'github_effects', meta);
-      inspectUrl(resp.issue_url, 'issue', 'github_effects', meta);
-    }
+  // 5. Additional github_effects rows (e.g. issues / reviews / discussions), in the order they were recorded: the order of
+  // the first timeline row each one got.
+  for (const row of await store.pg.sql`SELECT e.kind,e.response FROM github_effects e WHERE e.task_id=${String(task.id)} AND e.response IS NOT NULL
+    ORDER BY (SELECT min(h.id) FROM task_history h WHERE h.task_id=e.task_id AND h.type='publication' AND h.source_ref='github_effects:'||e.id) NULLS LAST,e.id`) {
+    const resp = parseJsonObject(row.response);
+    if (!resp) continue;
+    const fallbackKind = row.kind === 'pull_request' ? 'pr' : row.kind === 'issue' ? 'issue' : null;
+    const meta = { number: positiveInt(resp.number), title: cleanText(resp.title), state: cleanText(resp.state, 32) };
+    inspectUrl(resp.html_url, fallbackKind, 'github_effects', meta);
+    inspectUrl(resp.pull_request_url, 'pr', 'github_effects', meta);
+    inspectUrl(resp.issue_url, 'issue', 'github_effects', meta);
   }
 
   // 6. Synthesize URLs from bare result pr_number / issue_number when no explicit URL was recorded.
@@ -373,16 +368,16 @@ export function extractTaskSummaryText(task: Row): string {
  * Formats a concise, structured Chinese task-result card for private-chat notifications
  * and for graceful degradation when a group assistant callback cannot run.
  */
-export function formatTaskResultCardText(
+export async function formatTaskResultCardText(
   store: Store,
   task: Row,
   options?: { concise?: boolean },
-): { text: string; links: TaskDeliveryLinks; title: string; repoName: string; stateLabel: string } {
+): Promise<{ text: string; links: TaskDeliveryLinks; title: string; repoName: string; stateLabel: string }> {
   const redactor = configuredRedactor(store);
-  const repoName = String(store.get('SELECT full_name FROM repositories WHERE id=?', task.repository_id)?.full_name ?? task.repository_id);
+  const repoName = String(store.directory.project(String(task.repository_id))?.full_name ?? task.repository_id);
   const stateLabel = taskStatusLabel(task.status);
   const title = publicText(formatTaskTitle(task.summary, 120), redactor);
-  const links = extractTaskDeliveryLinks(store, task, repoName);
+  const links = await extractTaskDeliveryLinks(store, task, repoName);
   const rawSummary = extractTaskSummaryText(task);
   const safeSummary = rawSummary ? publicText(rawSummary, redactor) : '';
   const summary = options?.concise && safeSummary.length > 600
@@ -404,28 +399,28 @@ export function formatTaskResultCardText(
 /**
  * Builds the structured JSON payload and English system-callback request passed to a group assistant turn.
  */
-export function buildServiceTaskCallbackRequest(input: ServiceTaskCallbackInput): {
+export async function buildServiceTaskCallbackRequest(input: ServiceTaskCallbackInput): Promise<{
   request: string;
   payload: Json;
   repoName: string;
   links: TaskDeliveryLinks;
-} {
+}> {
   const { store, task, origin, previousReports, previousPostedReports, sourceRef } = input;
   const redactor = configuredRedactor(store);
-  const repoName = String(store.get('SELECT full_name FROM repositories WHERE id=?', task.repository_id)?.full_name ?? task.repository_id);
+  const repoName = String(store.directory.project(String(task.repository_id))?.full_name ?? task.repository_id);
   const status = String(task.status ?? '');
   const title = publicText(formatTaskTitle(task.summary, 120), redactor);
 
   let contractGoal = '';
   try {
-    const rec = store.get('SELECT contract FROM task_records WHERE task_id=?', task.id);
+    const [rec] = await store.pg.sql`SELECT contract FROM task_records WHERE task_id=${String(task.id)}`;
     const parsedContract = parseJsonObject(rec?.contract);
     if (typeof parsedContract?.goal === 'string') {
       contractGoal = publicText(formatTaskTitle(parsedContract.goal, 400), redactor);
     }
   } catch { /* ignore */ }
 
-  const links = extractTaskDeliveryLinks(store, task, repoName);
+  const links = await extractTaskDeliveryLinks(store, task, repoName);
   const parsedResult = parseJsonObject(task.result);
   const rawSummary = extractTaskSummaryText(task);
   const safeSummary = rawSummary ? publicText(rawSummary, redactor) : '';

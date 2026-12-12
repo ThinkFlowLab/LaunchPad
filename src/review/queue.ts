@@ -1,16 +1,21 @@
+import { cancelClosedReviewWork, lockReviewDispatch, ownedBotPr, reviewObject, revisionFacts } from './repo.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
-import { storedInput } from '../storage/payloads.js';
+import { insertTaskLog, storedInput } from '../storage/payloads.js';
 import { type Store } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { sha as digest } from '../agent/common.js';
 import { reviewObjectState } from './sessions.js';
 import { developmentLabel } from '../rules/service.js';
-import { actionsDevelopmentAllowed } from '../actions/safety.js';
+import { actionsDevelopmentAllowed, actionsReport } from '../actions/safety.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { repositoryActor } from '../tasks/repo/reads.js';
 import { findActiveObjectDevelopment, recordEvent, recordFiltered, type CreateOption, type EventInput } from '../dispatch/store.js';
 import { eventFilters, labelDispatched, type EventFilters } from '../dispatch/settings.js';
 import { botPrWakeEvents, syncBotPullRequestState, type BotWakePreflight } from './bot-pr-wake.js';
 import { hasRepositoryActiveWork, linkedIssuePullRequestEvents, queryRepositoryActiveWork } from './pr-overlap.js';
-import { bodyMentionsBot, resolveMentionSpec } from '../github/mentions.js';
+import { bodyMentionsBot, resolveMentionSpec, type ResolvedMentionSpec } from '../github/mentions.js';
+import { insertTask } from '../tasks/repo/tasks.js';
 
 export const sameLabel = (name: unknown, label: string) => String(name ?? '').toLowerCase() === label.toLowerCase();
 // A person's go-ahead for development: the development label is on the Issue. Whether the Issue should be developed
@@ -33,12 +38,15 @@ function editedBodyFrom(payload: any, currentBody: unknown): string | null {
 }
 // Mentions match configured global names plus the repository's bound GitHub App slug (or bot login), case-insensitively
 // with literal boundaries. A new comment (or an edit that newly adds a mention not present in previous.body) on an open Issue or PR.
-export function mentionsBot(event: string, payload: Json, store?: Store, repositoryId?: string): boolean {
+export async function mentionsBot(event: string, payload: Json, store?: Store, repositoryId?: string): Promise<boolean> {
+  return mentionsSpec(event, payload, event === 'issue_comment' ? await resolveMentionSpec(store, repositoryId) : undefined);
+}
+/** mentionsBot with the repository's mention spec already read (undefined for an event that is not issue_comment). */
+function mentionsSpec(event: string, payload: Json, spec: ResolvedMentionSpec | undefined): boolean {
   const issue = payload.issue as any, comment = payload.comment as any;
-  if (event !== 'issue_comment' || (payload.action !== 'created' && payload.action !== 'edited') || botWrote(payload, comment?.body) || issue?.state !== 'open'
+  if (event !== 'issue_comment' || !spec || (payload.action !== 'created' && payload.action !== 'edited') || botWrote(payload, comment?.body) || issue?.state !== 'open'
     || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof comment?.body !== 'string'
     || !/^[1-9]\d*$/.test(String(comment.id ?? '')) || typeof comment.id === 'number' && !Number.isSafeInteger(comment.id)) return false;
-  const spec = resolveMentionSpec(store, repositoryId);
   if (!spec.names.length) return false;
   if (payload.action === 'edited') {
     const previous = editedBodyFrom(payload, comment.body);
@@ -50,15 +58,15 @@ export function mentionsBot(event: string, payload: Json, store?: Store, reposit
 const botMarker = /<!-- dept-bot[:-]/;
 // An employee's publication must not re-enter as a fresh high-authority Manager
 // event. The marker is committed before sending, including uncertain responses.
-function rolePublicationEcho(store: Store, repository: string, body: unknown): boolean {
+async function rolePublicationEcho(store: Store, repository: string, body: unknown): Promise<boolean> {
   for (const match of String(body ?? '').matchAll(/<!-- dept-bot:([a-f0-9]{48}) -->/g)) {
-    if (store.get(`SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id JOIN task_origins o ON o.task_id=t.id
-      WHERE e.id=? AND t.repository_id=? AND o.source_kind='role' AND e.kind IN ('issue','pull_request')`, match[1]!, repository)) return true;
+    if ((await store.pg.sql`SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id JOIN task_origins o ON o.task_id=t.id
+      WHERE e.id=${match[1]!} AND t.repository_id=${repository} AND o.source_kind='role' AND e.kind IN ('issue','pull_request')`).length) return true;
   }
   // github_write (#381): an Issue or PR a role task or the Manager itself opened is not a new event for the Manager either.
   for (const match of String(body ?? '').matchAll(/<!-- dept-bot-write:([a-f0-9]{24}) -->/g)) {
-    if (store.get(`SELECT 1 FROM github_writes w LEFT JOIN task_origins o ON w.scope='task:'||o.task_id
-      WHERE w.marker=? AND w.repository_id=? AND (o.source_kind='role' OR w.scope LIKE 'dispatch:%')`, match[1]!, repository)) return true;
+    if ((await store.pg.sql`SELECT 1 FROM github_writes w LEFT JOIN task_origins o ON w.scope='task:'||o.task_id
+      WHERE w.marker=${match[1]!} AND w.repository_id=${repository} AND (o.source_kind='role' OR w.scope LIKE 'dispatch:%')`).length) return true;
   }
   return false;
 }
@@ -70,61 +78,22 @@ const botWrote = (payload: any, body: unknown) => payload?.sender?.type === 'Bot
  * repository's GitHub account acts as (github_actors, written when the client identified itself before publishing) as the
  * author. Anyone can copy a marker into a description, but not the bot's branch and account. Null otherwise.
  */
-function botPullRequest(store: Store, repositoryId: string, pr: any, opening = false): { author_id: string; source_task_id: string | null } | null {
-  const owned = store.get('SELECT author_id,source_task_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, Number(pr?.number));
+async function botPullRequest(store: Store, repositoryId: string, pr: any, opening = false): Promise<{ author_id: string; source_task_id: string | null } | null> {
+  const number = Number(pr?.number);
+  const owned = Number.isSafeInteger(number) && number > 0 ? await ownedBotPr(store, repositoryId, number) : undefined;
   if (owned) return String(owned.author_id) === String(pr?.user?.id ?? '') ? { author_id: String(owned.author_id), source_task_id: owned.source_task_id ?? null } : null;
-  const actor = opening ? store.get('SELECT a.actor_id FROM repositories r JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=?', repositoryId)?.actor_id : null;
+  const actor = opening ? (await repositoryActor(store, repositoryId))?.actor_id : null;
   if (!actor || String(pr?.user?.id ?? '') !== String(actor) || String(pr?.head?.repo?.id ?? '') !== String(repositoryId) || typeof pr?.head?.ref !== 'string') return null;
   for (const match of String(pr?.body ?? '').matchAll(/<!-- dept-bot:([a-f0-9]{48}) -->/g)) {
-    const effect = store.get(`SELECT e.task_id,e.request FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE e.id=? AND t.repository_id=? AND e.kind='pull_request'
-      AND (t.kind LIKE 'development.%' OR t.kind='task.request')`, match[1]!, repositoryId);
+    const [effect] = await store.pg.sql`SELECT e.task_id,e.request FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE e.id=${match[1]!} AND t.repository_id=${repositoryId}
+      AND e.kind='pull_request' AND (t.kind LIKE 'development.%' OR t.kind='task.request')`;
     let request: any = null; try { request = JSON.parse(String(effect?.request ?? 'null')); } catch { request = null; }
     if (effect && request?.head === pr.head.ref) return { author_id: String(pr.user.id ?? ''), source_task_id: String(effect.task_id) };
   }
   return null;
 }
-// How often the bot's pull request was revised for requests so far, and how often for this author's (#1104, #1331):
-// counts distinct (task_id, round) pairs so continuous multi-round PR tasks count each revision round accurately
-// without double-counting comments merged into the same round.
-export function revisionFacts(store: Store, repositoryId: string, number: number, author: unknown) {
-  const count = (extra: string, ...args: string[]) => {
-    const rows = store.all(
-      `SELECT task_id, created_at FROM bot_pr_requests WHERE repository_id=? AND number=? AND state='done'${extra}`,
-      repositoryId,
-      number,
-      ...args,
-    );
-    if (!rows.length) return 0;
-    const roundsByTask = new Map<string, { round: number; at: string }[]>();
-    if (store.hasTable('task_history')) {
-      for (const taskId of new Set(rows.map(r => String(r.task_id || '')))) {
-        if (!taskId) continue;
-        const conts = store.all(
-          "SELECT json_extract(data,'$.round') AS round, created_at FROM task_history WHERE task_id=? AND run_id IS NULL AND type='task_continued' ORDER BY id ASC",
-          taskId,
-        );
-        if (conts.length) {
-          roundsByTask.set(
-            taskId,
-            conts.map(c => ({ round: Number(c.round) || 2, at: String(c.created_at || '') })),
-          );
-        }
-      }
-    }
-    const distinct = new Set<string>();
-    for (const r of rows) {
-      const taskId = String(r.task_id || '');
-      const at = String(r.created_at || '');
-      let round = 1;
-      for (const c of roundsByTask.get(taskId) ?? []) {
-        if (c.at <= at) round = c.round;
-      }
-      distinct.add(`${taskId}:${round}`);
-    }
-    return distinct.size;
-  };
-  return { for_requests: count(''), for_this_author: author ? count(' AND author_id=?', String(author)) : 0 };
-}
+export { revisionFacts } from './repo.js';
+
 // A person's or another review bot's comment, review or inline comment on a pull request this bot opened, quoted as a request
 // a revision carries out (#1104). The webhook already limited who counts (members, the author, other review bots).
 function revisionRequest(payload: any, trigger: any) {
@@ -230,20 +199,20 @@ function updateCheck(event: string, payload: Json, otherBot: boolean): UpdateTri
 // author is this bot's account, so a different bot account is someone else; the bot's own writing never counts. The Manager
 // judges it like a member's request, with no limit of the control plane's own (#1104): the event tells it how often the pull
 // request was already revised, and by whose request.
-export function otherBotOnBotPullRequest(store: Store, repositoryId: string, event: string, payload: Json): boolean {
+export async function otherBotOnBotPullRequest(store: Store, repositoryId: string, event: string, payload: Json): Promise<boolean> {
   const p = payload as any, object = event === 'issue_comment' ? (p.issue?.pull_request ? p.issue : null) : p.pull_request;
   if (!['issue_comment', 'pull_request_review_comment', 'pull_request_review'].includes(event) || !object || p.sender?.type !== 'Bot') return false;
-  const owned = store.get('SELECT author_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, Number(object.number));
+  const number = Number(object.number), owned = Number.isSafeInteger(number) ? await ownedBotPr(store, repositoryId, number) : undefined;
   return !!owned && String(object.user?.id ?? '') === String(owned.author_id) && String(p.sender?.id ?? '') !== String(owned.author_id);
 }
 // An issue_comment on a PR names only the PR number; the webhook reads the current head before archiving when the comment
 // would reach the Manager as a pull request event.
-export function pullRequestNeeded(store: Store, repositoryId: string, event: string, payload: Json) {
+export async function pullRequestNeeded(store: Store, repositoryId: string, event: string, payload: Json): Promise<boolean> {
   if (event !== 'issue_comment' || !(payload.issue as any)?.pull_request) return false;
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId); if (!policy?.enabled) return false;
+  const policy = await readPolicy(store, repositoryId); if (!policy?.enabled) return false;
   const filters = eventFilters(store, repositoryId, policy);
-  if (mentionsBot(event, payload, store, repositoryId) && filters['pull_request.mention']) return true;
-  return filters['pull_request.updated'] && updateTrigger(event, payload, otherBotOnBotPullRequest(store, repositoryId, event, payload))?.kind === 'review.pr';
+  if (await mentionsBot(event, payload, store, repositoryId) && filters['pull_request.mention']) return true;
+  return filters['pull_request.updated'] && updateTrigger(event, payload, await otherBotOnBotPullRequest(store, repositoryId, event, payload))?.kind === 'review.pr';
 }
 
 const activeDevelopment = (store: Store, repositoryId: string, kind: string, number: number) =>
@@ -258,35 +227,37 @@ const enqueueKey = (repositoryId: string, kind: string, number: number, head: st
  * Why enqueue would not create this task now (#815), null when it would: the reason a refused create_task returns to the
  * Manager. The same conditions decide enqueue itself, so the refusal never disagrees with what happens.
  */
-export function enqueueRefusal(store: Store, repositoryId: string, kind: string, number: number, head: string | null, input: Json,
-  commentId: string | null = null, updateId: string | null = null): { code: string; reason: string; task_id?: string } | null {
+export async function enqueueRefusal(store: Store, repositoryId: string, kind: string, number: number, head: string | null, input: Json,
+  commentId: string | null = null, updateId: string | null = null): Promise<{ code: string; reason: string; task_id?: string } | null> {
   if (!Number.isSafeInteger(number) || number < 1 || kind.endsWith('.pr') && !/^[a-f0-9]{40}$/.test(head || '')) return { code: 'invalid_object', reason: '事件对象的编号或提交无效。' };
-  if (kind === 'development.issue' && !actionsDevelopmentAllowed(store, repositoryId, number))
+  if (kind === 'development.issue' && !await actionsDevelopmentAllowed(store, repositoryId, number))
     return { code: 'actions_development_not_allowed', reason: '这是 Actions 失败提报的 Issue，项目已关闭 Actions 失败处理或能力上限不到「可开 PR」（develop）。' };
   if (commentId !== null && (!['review.issue','review.pr'].includes(kind) || !/^[1-9]\d*$/.test(commentId))) return { code: 'invalid_object', reason: '评论编号无效。' };
   // A development is keyed by the labeling that asked for it, so a person can ask again after an earlier one ended.
   if (updateId !== null && (!['review.issue','review.pr','development.issue'].includes(kind) || !/^[\w-]{1,200}$/.test(updateId))) return { code: 'invalid_object', reason: '更新编号无效。' };
-  const active = kind === 'development.issue' || kind === 'development.pr' ? activeDevelopment(store, repositoryId, kind, number) : null;
+  const active = kind === 'development.issue' || kind === 'development.pr' ? await activeDevelopment(store, repositoryId, kind, number) : null;
   // One development of an Issue at a time; one revision of a bot pull request at a time: both would push to the same branch.
   // The Manager hears this and can continue the running one with the event instead (#1104).
   if (active) return { code: kind === 'development.issue' ? 'development_active' : 'revision_active', task_id: String(active.id),
     reason: `${kind === 'development.issue' ? '这个 Issue 已有' : '这个 PR 已有'}未结束的${kind === 'development.issue' ? '开发' : '修订'}任务（${active.status}），可以把这次的事件续接给它。` };
-  const existing = store.get('SELECT id FROM tasks WHERE unique_key=?', enqueueKey(repositoryId, kind, number, head, input, commentId, updateId));
+  const [existing] = await store.pg.sql`SELECT id FROM tasks WHERE unique_key=${enqueueKey(repositoryId, kind, number, head, input, commentId, updateId)}`;
   if (existing) return { code: 'task_already_created', task_id: String(existing.id), reason: '这个事件要建的任务已经建过了。' };
   return null;
 }
 // `commentId` keys a mention review to its comment; `updateId` keys an update review to its delivery record.
-export function enqueue(store: Store, repositoryId: string, kind: string, number: number, head: string | null, input: Json,
-  delivery: string | null = null, sourceTask: string | null = null, commentId: string | null = null, updateId: string | null = null): string | null {
-  if (enqueueRefusal(store, repositoryId, kind, number, head, input, commentId, updateId)) return null;
+export async function enqueue(store: Store, repositoryId: string, kind: string, number: number, head: string | null, input: Json,
+  delivery: string | null = null, sourceTask: string | null = null, commentId: string | null = null, updateId: string | null = null): Promise<string | null> {
+  if (await enqueueRefusal(store, repositoryId, kind, number, head, input, commentId, updateId)) return null;
   const key = enqueueKey(repositoryId, kind, number, head, input, commentId, updateId);
   const id = randomId(), now = new Date().toISOString();
-  store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,source_task_id,source_delivery_id,created_at,updated_at)
-    VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?,?)`, id, repositoryId, kind, `${kind} #${number}`, key, storedInput(store,input,repositoryId), number, head, sourceTask, delivery, now, now);
-  captureTaskConfiguration(store,id);
-  store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',randomId(),id,
-    JSON.stringify({type:'queued',repository_id:repositoryId,detail:`排队中，等待仓库 ${repositoryId} 的虚拟电脑空闲…`}),now);
-  return id;
+  return store.pg.transaction(async () => {
+    // A task the same key created since the check above wins; this one is not created.
+    if (!await insertTask(store, { id, repository_id: repositoryId, kind, status: 'queued', summary: `${kind} #${number}`, unique_key: key, input: await storedInput(store, input, repositoryId),
+      object_number: number, head_sha: head, source_task_id: sourceTask, source_delivery_id: delivery, created_at: now, updated_at: now }, { ignoreConflict: true })) return null;
+    await captureTaskConfiguration(store, id);
+    await insertTaskLog(store, { id, repository_id: repositoryId }, JSON.stringify({ type: 'queued', repository_id: repositoryId, detail: `排队中，等待仓库 ${repositoryId} 的虚拟电脑空闲…` }), now);
+    return id;
+  });
 }
 
 // ---- GitHub events → Manager dispatch ----
@@ -311,7 +282,8 @@ function replyOption(_object: 'issue' | 'pr', number: number, head: string | nul
  * A delivery a filter stops returns that filter's reason (#815), decided here so it always names what stopped the event;
  * null for deliveries that are no event at all.
  */
-function webhookEvent(store: Store, repositoryId: string, event: string, payload: Json, delivery: string, currentPullRequest: Json | undefined, filters: EventFilters): EventInput | Stopped | null {
+async function webhookEvent(store: Store, repositoryId: string, event: string, payload: Json, delivery: string, currentPullRequest: Json | undefined, filters: EventFilters,
+  mentions: ResolvedMentionSpec | undefined): Promise<EventInput | Stopped | null> {
   const p = payload as any, action = String(p.action || ''), actor = String(p.sender?.login || '');
   const base = (type: string, key: string, object: 'issue' | 'pr', number: number, summary: string, facts: Json): Omit<EventInput, 'options'> =>
     ({ repositoryId, key: `${repositoryId}:${key}`, type, source: 'github', summary, facts: { event, action, actor, ...facts }, object: { type: object, number }, delivery });
@@ -320,24 +292,25 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
   // of stopping.
   const updateKinds = (object: 'issue' | 'pr', kind: string, _trigger: Json) => object === 'issue' ? ['development.issue', kind] : [kind];
   // An update or mention: a review that answers it, joining a running review of the same object instead.
-  const update = (type: string, object: 'issue' | 'pr', number: number, target: any, trigger: Json, merge: string, review: { commentId?: string; updateId?: string }, extra: Json = {}): EventInput => {
+  const update = async (type: string, object: 'issue' | 'pr', number: number, target: any, trigger: Json, merge: string, review: { commentId?: string; updateId?: string }, extra: Json = {}): Promise<EventInput> => {
     const kind = object === 'pr' ? 'review.pr' : 'review.issue', head = object === 'pr' ? sha(target?.head?.sha) : null;
     const input = { ...payload, trigger, ...(object === 'pr' ? { pull_request: target } : {}) };
     const discriminator = review.commentId ? `comment:${review.commentId}` : `update:${delivery}`;
     // An Issue's mention, comment or edit may also start its development, on a basis the Manager states (#815); the Manager
     // judges it from who is assigned and the latest review, as on a label event (whose own facts replace these).
-    const development = object === 'issue' ? developmentOffer(store, repositoryId, target, number, delivery) : null;
+    const development = object === 'issue' ? await developmentOffer(store, repositoryId, target, number, delivery) : null;
     // On a pull request this bot opened, the comment itself may be what a revision carries out (#1104): the Manager can revise
     // the pull request directly, or continue the revision already working on it. No review stands in between.
     // A mention has no role check of its own: a stranger's still reaches the Manager, but only a member's, an owner's, a
     // collaborator's or another review bot's comment is offered as a revision.
     const association = String(p.comment?.author_association ?? p.review?.author_association ?? '');
     const asks = (trigger as any)?.actor_type === 'Bot' || ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(association);
-    const own = object === 'pr' ? botPullRequest(store, repositoryId, target) : null, request = own && asks ? revisionRequest(p, trigger) : null;
+    const own = object === 'pr' ? await botPullRequest(store, repositoryId, target) : null, request = own && asks ? revisionRequest(p, trigger) : null;
+    const revisions = own ? await revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) : null;
     const revision: CreateOption | null = request ? { id: 'development', work: 'development.pr', title: `修订 bot PR #${number}`, default: false,
       spec: { type: 'generic', number, head, input: { revision: { source: 'request', requests: [request] } }, delivery, requests: [request] } } : null;
     return { ...base(type, `${type}:${number}:${discriminator}`, object, number, `${type === `${object === 'pr' ? 'pull_request' : 'issue'}.mention` ? '提到 bot' : '更新'}：${clip(target?.title, 120)} #${number}`,
-      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions: revisionFacts(store, repositoryId, number, (trigger as any)?.actor_id) } : {}) } : {}), ...extra }),
+      { object: objectFacts(target), trigger, ...(development ? { development: developmentFacts(development) } : {}), ...(object === 'pr' ? { bot_pull_request: Boolean(own), ...(own ? { revisions } : {}) } : {}), ...extra }),
       options: [{ id: 'review', work: kind, title: `${object === 'pr' ? '检视 PR' : '检视 Issue'} #${number}`, default: true,
         spec: { type: 'generic', number, head, input, delivery, comment_id: review.commentId ?? null, update_id: review.commentId ? null : delivery } },
         replyOption(object, number, head, input, discriminator, delivery), ...(development ? [development.option] : []), ...(revision ? [revision] : [])],
@@ -354,8 +327,8 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
     if (!notClosed(issue)) return closedOrDraft(issue, false);
     if (action === 'opened') {
       if (!filters['issue.opened']) return filterOff('Issue 打开');
-      if (rolePublicationEcho(store, repositoryId, issue.body)) return botContent();
-      const development = developmentOffer(store, repositoryId, issue, number, delivery);
+      if (await rolePublicationEcho(store, repositoryId, issue.body)) return botContent();
+      const development = await developmentOffer(store, repositoryId, issue, number, delivery);
       return { ...base('issue.opened', `issue.opened:${number}`, 'issue', number, `Issue 打开：${clip(issue.title, 120)} #${number}`,
         { object: objectFacts(issue), ...(development ? { development: developmentFacts(development) } : {}) }),
         options: [{ id: 'review', work: 'review.issue', title: `检视 Issue #${number}`, default: true, spec: { type: 'generic', number, head: null, input: payload, delivery } },
@@ -367,14 +340,14 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
       const label = String(p.label.name), options: CreateOption[] = [];
       // A person's development label always reaches the Manager (#815): when the project does not develop now, development is
       // listed as work it does not allow, with the reason, so the Manager can answer the person instead of staying silent.
-      const development = filters['issue.development_label'] ? labeledDevelopment(store, repositoryId, p, number, delivery) : null;
+      const development = filters['issue.development_label'] ? await labeledDevelopment(store, repositoryId, p, number, delivery) : null;
       if (development) options.push(development.option);
       const dispatched = labelDispatched(filters, 'issue', label);
       // The development label also offers a review that answers it, so that when the Manager does not start development
       // the bot replies on the Issue with what is missing instead of staying silent.
       if (dispatched || development) {
         const trigger = { event, action, reason: 'labeled', actor, label };
-        const relabel = update('issue.labeled', 'issue', number, issue, trigger, 'delivery:' + delivery, { updateId: delivery },
+        const relabel = await update('issue.labeled', 'issue', number, issue, trigger, 'delivery:' + delivery, { updateId: delivery },
           { label, ...(development ? { development: development.facts } : {}) });
         // A development that waits because the label had been removed is continued with this labeling, which resumes it (#815).
         if (development && relabel.merge) relabel.merge.kinds = ['development.issue', ...relabel.merge.kinds];
@@ -382,7 +355,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
         const answers = relabel.options.filter(option => !(development && option.id === 'development')).map(option => option.id === 'review' && !dispatched ? { ...option, default: false } : option);
         return { ...relabel, options: [...options, ...answers] };
       }
-      let developmentLabelName: string | null = null; try { developmentLabelName = developmentLabel(store, repositoryId); } catch { /* no label configured */ }
+      let developmentLabelName: string | null = null; try { developmentLabelName = await developmentLabel(store, repositoryId); } catch { /* no label configured */ }
       if (developmentLabelName === null || !sameLabel(label, developmentLabelName)) return stopped('label_not_dispatched', `标签「${label}」不在交给 Manager 的标签里（监听与触发）。`);
       return filters['issue.development_label'] ? null : filterOff('开发标签');
     }
@@ -395,16 +368,16 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
     if (opened || pushed) {
       const type = opened ? 'pull_request.opened' : 'pull_request.synchronize';
       if (!filters[type]) return filterOff(opened ? 'PR 打开' : 'PR 推送新提交');
-      if (opened && rolePublicationEcho(store, repositoryId, pr.body)) return botContent();
+      if (opened && await rolePublicationEcho(store, repositoryId, pr.body)) return botContent();
       // The bot's own pull request was reviewed, tested and accepted inside its development (#1104): its opening and the
       // bot's own pushes are not reviewed again. A push by someone else to the bot's branch still is.
-      const own = botPullRequest(store, repositoryId, pr, opened);
+      const own = await botPullRequest(store, repositoryId, pr, opened);
       if (own && (opened || String(p.sender?.id ?? '') === own.author_id))
         return stopped('bot_own_pull_request', opened ? 'bot 自己开的 PR：开发时已经过独立检视、测试和 QA，不再单独检视。' : 'bot 自己推送的提交：修订时已经过独立检视、测试和 QA，不再单独检视。');
       // A push joins the review already working on the pull request, which moves to the new head (#770). A new review of
       // the head is offered only when no review can take it, so two reviews never cover the same push.
       const trigger = { event, action, reason: 'pushed', actor, before: sha(p.before), after: head };
-      const activeWork = opened ? queryRepositoryActiveWork(store, repositoryId, number) : null;
+      const activeWork = opened ? await queryRepositoryActiveWork(store, repositoryId, number) : null;
       return { ...base(type, `${type}:${number}:${head}`, 'pr', number, `${opened ? 'PR 打开' : 'PR 推送新提交'}：${clip(pr.title, 120)} #${number}`, {
         object: objectFacts(pr),
         bot_pull_request: Boolean(own),
@@ -429,7 +402,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
   // A mention the project does not take, or one on a closed or draft pull request, may still count as an update; when it
   // does not, the mention's reason is the one kept.
   let mention: Stopped | null = null;
-  if (event === 'issue_comment' && mentionsBot(event, payload, store, repositoryId)) {
+  if (event === 'issue_comment' && mentionsSpec(event, payload, mentions)) {
     const object = p.issue.pull_request ? 'pr' : 'issue', number = Number(p.issue.number), type = object === 'pr' ? 'pull_request.mention' : 'issue.mention';
     if (!filters[type]) mention = filterOff(object === 'pr' ? 'PR 里提到 bot' : 'Issue 里提到 bot');
     else if (object === 'issue' || pullRequestOk(commented, number)) {
@@ -444,7 +417,7 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
       return update(type, object, number, object === 'pr' ? commented : p.issue, trigger, mergeKey, reviewRef, { comment: commentFacts(p.comment) });
     } else mention = closedOrDraft(commented, true);
   }
-  const changed = updateCheck(event, payload, otherBotOnBotPullRequest(store, repositoryId, event, payload));
+  const changed = updateCheck(event, payload, await otherBotOnBotPullRequest(store, repositoryId, event, payload));
   if (!changed || isStopped(changed)) return mention ?? changed;
   const object = changed.kind === 'review.pr' ? 'pr' : 'issue', type = object === 'pr' ? 'pull_request.updated' : 'issue.updated';
   // A PR conversation comment is checked against the pull request the webhook read: a draft or closed one stops it whatever
@@ -461,19 +434,21 @@ function webhookEvent(store: Store, repositoryId: string, event: string, payload
 // Issue can be developed now. Only the go-ahead itself is a control-plane condition: an open Issue, the label added by a
 // person and still on it, and the clearance of an Issue filed from an Actions failure. Each labeling is its own go-ahead,
 // keyed by its delivery; an active development of the same Issue still refuses a second one.
-function labeledDevelopment(store: Store, repositoryId: string, payload: any, number: number, delivery: string): { option: CreateOption; facts: Json } | null {
+async function labeledDevelopment(store: Store, repositoryId: string, payload: any, number: number, delivery: string): Promise<{ option: CreateOption; facts: Json } | null> {
   const issue = payload.issue;
   if (issue?.state !== 'open' || payload.sender?.type !== 'User') return null;
-  let label: string; try { label = developmentLabel(store, repositoryId); } catch { return null; }
+  let label: string; try { label = await developmentLabel(store, repositoryId); } catch { return null; }
   if (!sameLabel(payload.label?.name, label) || !developmentReady(issue, label)) return null;
-  const offer = developmentOffer(store, repositoryId, issue, number, delivery);
+  const offer = await developmentOffer(store, repositoryId, issue, number, delivery);
   if (!offer) return null;
   const facts = { label, labeled_by: String(payload.sender?.login || ''), assignees: offer.assignees, review: offer.review };
   // What the control plane did before #207 (for the rule decider in tests): the first development of an unassigned, reviewed Issue.
   // A webhook does not say who assigned anyone, so here every assignee counts as a person's (#1446); the Manager reads the
   // Issue's events when it matters.
   return { facts, option: { ...offer.option, default: !!offer.review && !offer.assignees.length
-    && !store.get("SELECT 1 FROM tasks t WHERE t.repository_id=? AND t.object_number=? AND t.unique_key IS NOT NULL AND (t.kind='development.issue' OR (t.kind='task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request')))) LIMIT 1", repositoryId, number) } };
+    && !(await store.pg.sql`SELECT 1 FROM tasks t WHERE t.repository_id=${repositoryId} AND t.object_number=${number} AND t.unique_key IS NOT NULL
+      AND (t.kind='development.issue' OR (t.kind='task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id
+        AND jsonb_typeof(g.writes)='array' AND g.writes ? 'pull_request'))) LIMIT 1`).length } };
 }
 /**
  * Development of an open Issue, offered on its events (#815). Whether to start it is the Manager's decision, made on a basis
@@ -481,14 +456,14 @@ function labeledDevelopment(store: Store, repositoryId: string, payload: any, nu
  * prompt); nothing in the review or the Issue's text is a condition. An Issue filed from an Actions failure still needs
  * the review that cleared it as a product defect, and nobody assigned.
  */
-function developmentOffer(store: Store, repositoryId: string, issue: any, number: number, delivery: string) {
+async function developmentOffer(store: Store, repositoryId: string, issue: any, number: number, delivery: string) {
   if (issue?.state !== 'open' || issue.pull_request) return null;
-  // `+created_at`: board_task_object for the Issue's tasks, not the repository's tasks in created order (#1457).
-  const review = store.get("SELECT id,result FROM tasks WHERE repository_id=? AND object_number=? AND status='succeeded' AND (kind='review.issue' OR (kind='task.request' AND json_extract(input,'$.delivery')='review')) ORDER BY +created_at DESC LIMIT 1", repositoryId, number);
-  const result = review?.result ? JSON.parse(review.result) : null, assignees = assigneesOf(issue);
-  if (!actionsDevelopmentAllowed(store, repositoryId, number)) return null;
+  const [review] = oldRows(await store.pg.sql`SELECT id,result FROM tasks WHERE repository_id=${repositoryId} AND object_number=${number} AND status='succeeded'
+    AND (kind='review.issue' OR (kind='task.request' AND input->>'delivery'='review')) ORDER BY created_at DESC,id DESC LIMIT 1`);
+  const result = review?.result ? JSON.parse(String(review.result)) : null, assignees = assigneesOf(issue);
+  if (!await actionsDevelopmentAllowed(store, repositoryId, number)) return null;
   const option: CreateOption = { id: 'development', work: 'development.issue', title: `开发 Issue #${number}`,
-    spec: { type: 'generic', number, head: null, delivery, source_task: review?.id ?? null, update_id: delivery,
+    spec: { type: 'generic', number, head: null, delivery, source_task: review?.id == null ? null : String(review.id), update_id: delivery,
       input: { review: result, object_hash: digest(JSON.stringify([issue.title, issue.body])) } } };
   return { option, assignees, review: result ? { task_id: String(review!.id), summary: clip(result.summary, 1500), ...(result.recommendation ? { recommendation: clip(result.recommendation, 1500) } : {}), ...(result.conclusion ? { conclusion: result.conclusion } : {}) } : null };
 }
@@ -497,67 +472,69 @@ function developmentOffer(store: Store, repositoryId: string, issue: any, number
 const developmentFacts = (offer: { assignees: string[]; review: Json | null }) => ({ assignees: offer.assignees, review: offer.review });
 
 /** Writes the Manager event of a webhook delivery. Closing and drafting still cancel work at once, without the Manager. */
-export function queueWebhook(
+export async function queueWebhook(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   delivery: string,
   currentPullRequest?: Json,
-  processing?: { botWakePreflight?: BotWakePreflight; archived: boolean },
-): number {
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  processing?: { botWakePreflight?: BotWakePreflight },
+): Promise<number> {
+  const policy = await readPolicy(store, repositoryId);
   const object = (event === 'issues' ? payload.issue : payload.pull_request) as Json | undefined;
   const number = Number(object?.number || payload.number), action = payload.action;
-  if (event === 'pull_request' && payload.pull_request) syncBotPullRequestState(store, repositoryId, payload.pull_request);
-  if (currentPullRequest) syncBotPullRequestState(store, repositoryId, currentPullRequest);
-  if (object && Number.isSafeInteger(number) && number>0 && ['opened','reopened','closed'].includes(String(action))) reviewObjectState(store, repositoryId, event === 'issues' ? 'review.issue' : 'review.pr', number, action === 'closed');
-  if (object && (action === 'closed' || action === 'converted_to_draft')) {
-    const objType = event === 'issues' ? 'issue' : 'pr';
-    store.run("UPDATE tasks SET status='cancelled',error_code='object_closed_or_draft',retry_cycle_started_at=NULL,retry_error_code=NULL,retry_count=0 WHERE repository_id=? AND object_number=? AND (kind LIKE ? OR (kind='task.request' AND json_extract(input,'$.target.type')=?)) AND status NOT IN ('succeeded','pr_opened','completed')",
-      repositoryId, number, event === 'issues' ? '%.issue' : '%.pr', objType);
-    if (objType === 'pr' && store.hasTable('bot_pull_requests')) {
-      const owned = store.get('SELECT source_task_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, number);
-      if (owned?.source_task_id) {
-        store.run("UPDATE tasks SET status='cancelled',error_code='object_closed_or_draft',retry_cycle_started_at=NULL,retry_error_code=NULL,retry_count=0 WHERE id=? AND repository_id=? AND status NOT IN ('succeeded','pr_opened','completed')",
-          owned.source_task_id, repositoryId);
+  if (object && Number.isSafeInteger(number) && number > 0 && ['issues','pull_request'].includes(event)) {
+    const type = event === 'issues' ? 'issue' : 'pr';
+    const kind = type === 'issue' ? 'review.issue' : 'review.pr';
+    const remoteAt = Date.parse(String(object.updated_at ?? ''));
+    const observedAt = Number.isFinite(remoteAt) ? remoteAt : Date.now();
+    await store.pg.transaction(async sql => {
+      await lockReviewDispatch(sql, repositoryId, type, number);
+      const known = await reviewObject(store, repositoryId, kind, number);
+      if (known && Number(known.observed_at) > observedAt) return;
+      const owned = type === 'pr' ? await ownedBotPr(store, repositoryId, number) : undefined;
+      if (owned && !await syncBotPullRequestState(store, repositoryId, currentPullRequest ?? object)) return;
+      if (['opened','reopened','closed'].includes(String(action))) {
+        await reviewObjectState(store, repositoryId, kind, number, action === 'closed', observedAt);
       }
-    }
-    // Events of the object that the Manager has not decided yet would only start work on a closed object.
-    store.run("UPDATE dispatch_events SET state='decided',decision='ignore',reason=?,lease=NULL,lease_until=NULL,decided_at=? WHERE repository_id=? AND object_type=? AND object_number=? AND state IN ('pending','failed')",
-      '对象已关闭或转为草稿，事件不再分派。', new Date().toISOString(), repositoryId, objType, number);
-  }
+      if (action === 'closed' || action === 'converted_to_draft') {
+        await cancelClosedReviewWork(store, { repository: repositoryId, type, number, sourceTaskId: owned?.source_task_id,
+          errorCode: 'object_closed_or_draft', reason: '对象已关闭或转为草稿，事件不再分派。' });
+      }
+    });
+  } else if (currentPullRequest) await syncBotPullRequestState(store, repositoryId, currentPullRequest);
   // An event a person caused that the filters stop is kept with the reason (#815), so the console can say why nothing happened.
-  const filtered = (code: string, reason: string) => { const record = filteredEvent(store, repositoryId, event, payload, delivery); if (record) recordFiltered(store, { ...record, code, reason }); return 0; };
+  // A comment's mention names are read once, for the event and for its filtered record.
+  const mentions = event === 'issue_comment' ? await resolveMentionSpec(store, repositoryId) : undefined;
+  const filtered = async (code: string, reason: string) => { const record = filteredEvent(event, payload, delivery, repositoryId, mentions); if (record) await recordFiltered(store, { ...record, code, reason }); return 0; };
   if (!policy?.enabled) return filtered('project_disabled', '项目已停用，事件不交给 Manager。');
-  if (event === 'issues' && !policy.actions_failures_enabled && store.get('SELECT 1 FROM actions_failure_issues WHERE repository_id=? AND number=?', repositoryId, number))
+  if (event === 'issues' && !policy.actions_failures_enabled && await actionsReport(store, repositoryId, number))
     return filtered('actions_failures_disabled', '这是 Actions 失败提报的 Issue，项目关闭了 Actions 失败处理。');
-  // The inbox processor has already verified and decoded this delivery's archive.
-  const record = (input: EventInput) =>
-    recordEvent(store, input, processing?.archived && input.delivery === delivery && input.repositoryId === repositoryId ? payload : undefined);
-  const wakeInputs = botPrWakeEvents(store, repositoryId, event, payload, delivery, processing?.botWakePreflight);
+  const record = (input: EventInput) => recordEvent(store, input);
+  const wakeInputs = await botPrWakeEvents(store, repositoryId, event, payload, delivery, processing?.botWakePreflight);
   let wakeCreated = 0;
-  for (const w of wakeInputs) wakeCreated += record(w);
-  const linkedInputs = linkedIssuePullRequestEvents(
+  for (const w of wakeInputs) wakeCreated += await record(w);
+  const linkedInputs = await linkedIssuePullRequestEvents(
     store,
     repositoryId,
     event,
     payload,
     delivery,
-    pr => Boolean(botPullRequest(store, repositoryId, pr, ['opened', 'ready_for_review'].includes(String(action))) || rolePublicationEcho(store, repositoryId, pr?.body)),
+    async pr => Boolean(await botPullRequest(store, repositoryId, pr, ['opened', 'ready_for_review'].includes(String(action))) || await rolePublicationEcho(store, repositoryId, pr?.body)),
   );
   let linkedCreated = 0;
-  for (const l of linkedInputs) linkedCreated += record(l);
-  const input = webhookEvent(store, repositoryId, event, payload, delivery, currentPullRequest, eventFilters(store, repositoryId, policy));
+  for (const l of linkedInputs) linkedCreated += await record(l);
+  const input = await webhookEvent(store, repositoryId, event, payload, delivery, currentPullRequest, eventFilters(store, repositoryId, policy), mentions);
   if (isStopped(input)) {
-    if (!wakeCreated && !linkedCreated) filtered(input.stopped.code, input.stopped.reason);
+    if (!wakeCreated && !linkedCreated) await filtered(input.stopped.code, input.stopped.reason);
     return wakeCreated + linkedCreated;
   }
-  return wakeCreated + linkedCreated + (input ? record(input) : 0);
+  return wakeCreated + linkedCreated + (input ? await record(input) : 0);
 }
 
 /** The record of a filtered event: only what a person did on an Issue or pull request (#815). */
-function filteredEvent(store: Store, repositoryId: string, event: string, payload: Json, delivery: string) {
+function filteredEvent(event: string, payload: Json, delivery: string, repositoryId: string, mentions: ResolvedMentionSpec | undefined) {
   const p = payload as any, action = String(p.action || ''), object = p.pull_request ?? p.issue;
   const pr = !!p.pull_request || !!p.issue?.pull_request, number = Number(object?.number);
   if (!object || !Number.isSafeInteger(number) || number < 1) return null;
@@ -566,8 +543,8 @@ function filteredEvent(store: Store, repositoryId: string, event: string, payloa
     if (editedBodyFrom(p, currentBody) === null) return null;
   }
   const types: Record<string, string> = { 'issues:opened': 'issue.opened', 'issues:edited': 'issue.updated', 'issues:labeled': 'issue.labeled',
-    'issue_comment:created': mentionsBot(event, payload, store, repositoryId) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
-    'issue_comment:edited': mentionsBot(event, payload, store, repositoryId) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
+    'issue_comment:created': mentionsSpec(event, payload, mentions) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
+    'issue_comment:edited': mentionsSpec(event, payload, mentions) ? (pr ? 'pull_request.mention' : 'issue.mention') : pr ? 'pull_request.updated' : 'issue.updated',
     'pull_request:opened': 'pull_request.opened', 'pull_request:ready_for_review': 'pull_request.opened', 'pull_request:synchronize': 'pull_request.synchronize',
     'pull_request:labeled': 'pull_request.labeled', 'pull_request:edited': 'pull_request.updated',
     'pull_request_review:submitted': 'pull_request.updated', 'pull_request_review:edited': 'pull_request.updated',

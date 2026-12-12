@@ -9,6 +9,8 @@ import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { piRuntime } from '../../../../dist/agent/pi.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const head = 'a'.repeat(40), base = 'b'.repeat(40), tree = 'c'.repeat(40);
 // One PR review with a GitHub App account, run to the end against a GitHub that records every request, and the credential
 // it carried: the App's JWT or the installation token. The project computer is a stand-in whose agent returns a review.
@@ -63,11 +65,11 @@ async function reviewFixture(t) {
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   return { h, engine, requests, reviews, comments, computer: value => { state = value; }, run: async (number = 7) => {
     const id = 'review-pr-' + number;
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued',?,?,?,?)",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued',?,?,?,?)",
       id, 'Review PR #' + number, number, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number, ref: head }, request: 'Review PR #' + number }));
-    setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
-    requests.length = 0; engine.tick(); await engine.active.get(id);
-    return h.store.get('SELECT * FROM tasks WHERE id=?', id);
+    await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+    requests.length = 0; await engine.tick(); await engine.active.get(id);
+    return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id);
   } };
 }
 const tally = requests => requests.reduce((counts, { request }) => ({ ...counts, [request]: (counts[request] || 0) + 1 }), {});

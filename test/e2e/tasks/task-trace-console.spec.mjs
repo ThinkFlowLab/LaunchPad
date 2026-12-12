@@ -6,13 +6,15 @@ import { TaskEngine } from '../../../dist/agent/engine.js';
 import { TaskCommands } from '../../../dist/tasks/commands.js';
 import { executeTaskSubscriptionTool } from '../../../dist/tasks/event-subscriptions.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function fixture() {
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  for (const id of ['trace-page', 'other-trace']) h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase) VALUES(?,'101','review.pr','failed',?,7,'model')", id, id);
-  for (let i = 0; i < 215; i++) h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'line-' + i, 'trace-page',
+  for (const id of ['trace-page', 'other-trace']) await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase) VALUES(?,'101','review.pr','failed',?,7,'model')", id, id);
+  for (let i = 0; i < 215; i++) await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'line-' + i, 'trace-page',
     JSON.stringify({ type: 'model', step: i + 1, content: 'Public output ' + i, reasoning: 'PRIVATE_REASONING_SENTINEL' }), '2026-11-11T00:00:00Z');
-  h.store.run("INSERT INTO task_logs(id,task_id,content) VALUES('other-line','other-trace',?)", JSON.stringify({ type: 'model', content: 'Other task public output' }));
+  await seed(h.store, "INSERT INTO task_logs(id,task_id,content) VALUES('other-line','other-trace',?)", JSON.stringify({ type: 'model', content: 'Other task public output' }));
   return { h, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
 }
 async function login(page, f) {
@@ -37,7 +39,7 @@ test('task logs load a bounded recent page, load earlier evidence on demand and 
     await page.getByRole('button', { name: '加载更早日志', exact: true }).click();
     await expect(page.locator('#timeline .step')).toHaveCount(215);
     await expect(page.getByRole('button', { name: '加载更早日志', exact: true })).toBeHidden();
-    f.h.store.run("INSERT INTO task_logs(id,task_id,content) VALUES('increment','trace-page',?)", JSON.stringify({ type: 'command', command: 'npm test', output: 'Incremental public result', exit_code: 0 }));
+    await seed(f.h.store, "INSERT INTO task_logs(id,task_id,content) VALUES('increment','trace-page',?)", JSON.stringify({ type: 'command', command: 'npm test', output: 'Incremental public result', exit_code: 0 }));
     await page.getByRole('button', { name: '刷新任务', exact: true }).click();
     const output = page.locator('#timeline details').filter({ hasText: 'Incremental public result' });
     await expect(output).toHaveAttribute('open', '');
@@ -107,47 +109,46 @@ test.describe('task-step-io', () => {
   async function fixture() {
     const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,created_at,updated_at) VALUES('t-io','101','development.issue','failed','#1207 每一步的输入与输出',1207,'model','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,created_at,updated_at) VALUES('t-io','101','development.issue','failed','#1207 每一步的输入与输出',1207,'model','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
     );
-    h.store.run(
-      "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
+    await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
     );
-    h.store.run(
+    await seed(h.store,
       `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
        VALUES('mr-1','t-io','101','req-1','model-1','gpt-5.4','2026-11-24T08:01:00Z','2026-11-24T08:01:05Z',200,'received',?,?)`,
       JSON.stringify({ model: 'gpt-5.4', messages: [{ role: 'system', content: '你是开发。' }, { role: 'user', content: '请修复登录按钮。' }] }),
       JSON.stringify({ choices: [{ message: { content: '已完成修复。' } }] }),
     );
-    const insHist = h.store.db.prepare('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES(?,?,?,?,?,?)');
-    insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:30Z', 'run-io', 'agent');
-    insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c1', observation: { data: { content: 'first file body' } } }), '2026-11-24T08:00:31Z', 'run-io', 'agent');
-    insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c2', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:40Z', 'run-io', 'agent');
-    insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c2', observation: { data: { content: 'second file body' } } }), '2026-11-24T08:00:41Z', 'run-io', 'agent');
-    insHist.run('t-io', 'model_request', JSON.stringify({
+    const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+      VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+    await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:30Z', 'run-io', 'agent');
+    await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c1', observation: { data: { content: 'first file body' } } }), '2026-11-24T08:00:31Z', 'run-io', 'agent');
+    await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c2', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:40Z', 'run-io', 'agent');
+    await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c2', observation: { data: { content: 'second file body' } } }), '2026-11-24T08:00:41Z', 'run-io', 'agent');
+    await insHist.run('t-io', 'model_request', JSON.stringify({
       request_id: 'mr-1', state: 'received', http_status: 200,
       request_source: 'model_requests:mr-1:request', response_source: 'model_requests:mr-1:response',
     }), '2026-11-24T08:01:05Z', 'run-io', 'framework');
     // A request whose body was never captured: the expanded step must say why instead of calling JSON the full text.
-    h.store.run(
+    await seed(h.store,
       `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
        VALUES('mr-none','t-io','101','req-none','model-1','gpt-5.4','2026-11-24T08:02:30Z','2026-11-24T08:02:35Z',200,'external_received',NULL,NULL)`,
     );
-    insHist.run('t-io', 'model_request', JSON.stringify({
+    await insHist.run('t-io', 'model_request', JSON.stringify({
       request_id: 'mr-none', state: 'external_received', http_status: 200,
       request_source: 'model_requests:mr-none:request', response_source: 'model_requests:mr-none:response',
     }), '2026-11-24T08:02:35Z', 'run-io', 'framework');
     // A body kept only up to the capture limit: the preview it still holds must stay readable under the note.
-    h.store.run(
+    await seed(h.store,
       `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
        VALUES('mr-prev','t-io','101','req-prev','model-1','gpt-5.4','2026-11-24T08:02:40Z','2026-11-24T08:02:45Z',200,'received',?,NULL)`,
       JSON.stringify({ schema_version: 1, sha256: 'x', original_bytes: 3000000, complete: false, missing_reason: 'capture_limit_exceeded', data: { content_preview: 'PREVIEW-ONLY-BODY 这段预览仍可读。' } }),
     );
-    insHist.run('t-io', 'model_request', JSON.stringify({
+    await insHist.run('t-io', 'model_request', JSON.stringify({
       request_id: 'mr-prev', state: 'received', http_status: 200,
       request_source: 'model_requests:mr-prev:request', response_source: 'model_requests:mr-prev:response',
     }), '2026-11-24T08:02:45Z', 'run-io', 'framework');
-    insHist.run('t-io', 'role_run_event', JSON.stringify({ type: 'message', data: { text: longOutput } }), '2026-11-24T08:03:00Z', 'run-io', 'agent');
+    await insHist.run('t-io', 'role_run_event', JSON.stringify({ type: 'message', data: { text: longOutput } }), '2026-11-24T08:03:00Z', 'run-io', 'agent');
     return { h, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
   }
 
@@ -246,11 +247,11 @@ test.describe('event-subscriptions', () => {
       const { admin, password } = await setup(h);
       const a = await account(admin);
       await repository(admin, a.id, '101');
-      h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+      await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
 
       const operator = { id: 'administrator', role: 'super_admin', repositories: [] };
       const commands = new TaskCommands(h.store);
-      const { id } = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+      const { id } = await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
         repository_id: '101',
         request: '触发 nightly.yml 工作流并等待运行完成后汇总产物报告',
         contract: {
@@ -260,10 +261,10 @@ test.describe('event-subscriptions', () => {
           endpoint: 'report',
         },
       });
-      authorizeKnowledgeTask(h.store, id);
+      await authorizeKnowledgeTask(h.store, id);
 
-      const task = h.store.get('SELECT * FROM tasks WHERE id=?', id);
-      const subRes = executeTaskSubscriptionTool(h.store, task, 'subscribe_event', {
+      const task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id);
+      const subRes = await executeTaskSubscriptionTool(h.store, task, 'subscribe_event', {
         events: ['workflow_run', 'check_suite'],
         run_id: 94021,
         workflow: 'nightly.yml',
@@ -273,8 +274,7 @@ test.describe('event-subscriptions', () => {
         timeout_seconds: 1800,
         release_slot: false,
       });
-      h.store.run(
-        "UPDATE tasks SET status='waiting_event', phase='model', error_code='event_subscription_pending' WHERE id=?",
+      await seed(h.store, "UPDATE tasks SET status='waiting_event', phase='model', error_code='event_subscription_pending' WHERE id=?",
         id,
       );
 

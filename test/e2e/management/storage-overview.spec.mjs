@@ -9,6 +9,7 @@ import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 test('the administrator can inspect shares and reclaim expired files from storage settings', async ({ page }) => {
   const teardown = [], hooks = { after: cb => teardown.unshift(cb) }, manager = await managerFixture(hooks);
   const service = { async call(method, path, input) {
@@ -23,13 +24,13 @@ test('the administrator can inspect shares and reclaim expired files from storag
   mkdirSync(knowledge, { recursive: true }); writeFileSync(join(knowledge, 'guide.md'), Buffer.alloc(1536 * 1024, 1));
   mkdirSync(work); writeFileSync(join(work, 'artifact'), Buffer.alloc(3 * 1024 ** 2, 1));
   await manager.projects.refreshFootprint();
-  manager.projects.db.prepare("INSERT OR IGNORE INTO resources VALUES('101',1,'fixture')").run();
-  manager.projects.db.prepare("INSERT INTO computer_storage VALUES('101',1,?,?)").run(new Date().toISOString(), JSON.stringify(await storageScan(work)));
+  await manager.db.sql`INSERT INTO resources VALUES ('101', 1, 'fixture') ON CONFLICT DO NOTHING`;
+  await manager.db.sql`INSERT INTO computer_storage VALUES ('101', 1, now(), ${JSON.stringify(await storageScan(work))}::text::jsonb)`;
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
   const root = browserEvidenceRoot(h.store), eligible = join(root, 'orphan-capture'), protectedDir = join(root, 'active-task');
   for (const dir of [eligible, protectedDir]) { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'capture.png'), Buffer.alloc(16384, 1)); }
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('active-task','101','review.issue','running','Active work',1)");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('active-task','101','review.issue','running','Active work',1)");
   for (const [id, length] of [['101', 262144], ['201', 131072]]) {
     const directory = join(h.store.trajectories.root, id);
     mkdirSync(directory, { recursive: true }); writeFileSync(join(directory, 'run.jsonl'), Buffer.alloc(length, 1));

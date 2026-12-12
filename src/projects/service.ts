@@ -1,9 +1,11 @@
+import { applyEnvironmentPolicy } from './repo/configuration.js';
 import { projectResultOwner } from '../agent/tool-results.js';
 import { request as httpRequest } from 'node:http';
 import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import { request as httpsRequest } from 'node:https';
 import { type Store, type Row } from '../storage/database.js';
-import { type Actor, repository, scope, superAdmin } from '../app/auth.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { type Actor, pgScope, repository, superAdmin } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, fields, randomId, HttpError, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -16,6 +18,10 @@ import { recentProjectLogs } from './recent-logs.js';
 import { ensureProjectSkillScope, resolveSkillStoreRoot } from '../roles/skill-store.js';
 import { MAX_CLI_CONFIG_BYTES } from '../../runner/cli-config.mjs';
 import { isRepositoryNodeClaimable, LOCAL_NODE_ID, recordOperationNodeBinding } from '../cluster/storage.js';
+import { clusterSql } from '../cluster/repo.js';
+import { clusterView } from '../cluster/view.js';
+import { oldShape } from '../db/old-sql.js';
+import { clearAbandonedRemovals, removalMark } from './registry.js';
 
 // Resource and network policy fields remain super-administrator-only; project administrators may configure software overlays.
 export const superAdminComputerFields = new Set(['cpus', 'memory_mb', 'pids', 'tmp_mb', 'egress']);
@@ -102,8 +108,9 @@ export class ManagerClient implements Manager {
 export class ProjectService {
   private syncing: Promise<void> | null = null;
   private stateSyncing: Promise<void> | null = null;
-  // Projects being deleted, and the reconciliation step running for a project right now. Reconciliation leaves a project
-  // that is being deleted alone, so it cannot start or recreate its computer while the deletion runs.
+  // Projects this process is deleting, and the reconciliation step running for a project right now. Reconciliation
+  // leaves a project being deleted (here, or by another process: the removal fence in src/projects/registry.ts) alone,
+  // so it cannot start or recreate its computer while the deletion runs.
   private readonly removing = new Set<string>();
   private readonly working = new Map<string, Promise<void>>();
   private readonly failures = new FailureLog('projects');
@@ -113,22 +120,22 @@ export class ProjectService {
   // so the deletion itself is not retried on every pass. Same 30 s → 1, 2 … minutes (at most 30) spacing as a failed
   // computer; one answered start clears it.
   private readonly notesRetries = new Map<string, { attempts: number, at: number }>();
-  constructor(readonly store: Store, readonly manager: Manager) {store.db.exec('CREATE TABLE IF NOT EXISTS computer_console_specs(repository_id TEXT PRIMARY KEY,spec TEXT NOT NULL)');}
+  constructor(readonly store: Store, readonly manager: Manager) {}
   /**
    * Fail closed at control-plane startup before TaskEngine starts: mark every saved project_environments row
    * toolchain_pending=1 so queued tasks cannot claim against stale rows persisted before a restart/upgrade.
    * Each repository's flag is updated only once GET /v1/projects/:id succeeds and save() writes live state.
    */
-  markStartupPending(): void {
-    this.store.run('UPDATE project_environments SET toolchain_pending=1');
+  async markStartupPending(): Promise<void> {
+    await clusterSql.run(this.store, 'UPDATE project_environments SET toolchain_pending=1');
   }
-  save(row: Row): void {
+  async save(row: Row): Promise<void> {
     if (!row) return;
     const error = row.error || null;
     const startedAt = row.started_at || null;
     const revision = row.revision || 0;
     const toolchainPending = (row as any).computer?.toolchain_pending ? 1 : 0;
-    const existing = this.store.get(
+    const existing = await clusterSql.get(this.store,
       'SELECT generation,state,desired,error,started_at,revision,toolchain_pending FROM project_environments WHERE repository_id=?',
       row.repository_id,
     );
@@ -148,7 +155,7 @@ export class ProjectService {
         return;
       }
     }
-    this.store.run(`INSERT INTO project_environments(repository_id,generation,state,desired,error,started_at,revision,toolchain_pending) VALUES(?,?,?,?,?,?,?,?)
+    await clusterSql.run(this.store, `INSERT INTO project_environments(repository_id,generation,state,desired,error,started_at,revision,toolchain_pending) VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(repository_id) DO UPDATE SET generation=excluded.generation,state=excluded.state,desired=excluded.desired,error=excluded.error,
       started_at=excluded.started_at,revision=excluded.revision,toolchain_pending=excluded.toolchain_pending WHERE excluded.generation>project_environments.generation
       OR (excluded.generation=project_environments.generation AND excluded.revision>=project_environments.revision)`,
@@ -161,11 +168,11 @@ export class ProjectService {
   async syncStates(): Promise<void> {
     if (this.stateSyncing) return this.stateSyncing;
     this.stateSyncing = (async () => {
-      for (const repo of this.store.all('SELECT r.id FROM repositories r JOIN policies p ON p.repository_id=r.id')) {
-        if (this.removing.has(repo.id)) continue;
+      for (const repo of await this.configured()) {
+        if (this.isRemoving(repo.id)) continue;
         try {
           const state = await this.manager.call('GET', '/v1/projects/' + repo.id, undefined, 10_000);
-          if (state && !this.removing.has(repo.id)) this.save(state);
+          if (state && !this.isRemoving(repo.id)) await this.save(state);
         } catch {
           // Fail closed: keep existing toolchain_pending (1 after markStartupPending) while manager is not ready or unavailable.
         }
@@ -180,20 +187,21 @@ export class ProjectService {
   }
   private async sync(): Promise<void> {
     // Retry persisted intentions with their original id, never create another reset after a lost response.
-    for (const op of this.store.all("SELECT * FROM environment_operations WHERE state='pending'")) {
-      if (this.removing.has(op.repository_id)) continue;
+    for (const op of await clusterSql.all(this.store, "SELECT * FROM environment_operations WHERE state='pending' ORDER BY id")) {
+      if (this.isRemoving(op.repository_id)) continue;
       // Keep the last durable manager state; the operation API exposes failure and the log says why.
       const key = `operation ${op.action} ${op.id} of ${op.repository_id}`;
       try { await this.send(op); this.failures.clear(key); }
       catch (error) {
         // send() marks an operation the manager refused for certain as failed; it is not sent again, so the log says so once.
-        const abandoned = this.store.get('SELECT state FROM environment_operations WHERE id=?', op.id)?.state === 'failed';
+        const abandoned = (await clusterSql.get(this.store, 'SELECT state FROM environment_operations WHERE id=?', op.id))?.state === 'failed';
         this.failures.report(key, abandoned ? `${(error as Error)?.message || error} (given up, not retried)` : error);
         if (abandoned) this.failures.forget(key);
       }
     }
-    for (const repo of this.store.all('SELECT r.id,p.enabled FROM repositories r JOIN policies p ON p.repository_id=r.id')) {
-      if (this.removing.has(repo.id)) continue;
+    await clearAbandonedRemovals(this.store);
+    for (const repo of await this.configured()) {
+      if (this.isRemoving(repo.id)) continue;
       const step = this.reconcileProject(repo); this.working.set(repo.id, step);
       try { await step; }
       catch (error) { this.failures.report('project ' + repo.id, error); }
@@ -205,10 +213,11 @@ export class ProjectService {
    * The reclaim audit only answers failures it is newer than: a repository connected, deleted and failed again has a
    * new intent even though an earlier reclaim answered the earlier one.
    */
-  private notesUnreclaimedAt(id: string): string | null {
-    const row = this.store.get(`SELECT max(f.created_at) t FROM audit f WHERE f.repository_id=? AND f.action='repository.notes_removal_failed'
-      AND NOT EXISTS (SELECT 1 FROM audit r WHERE r.repository_id=f.repository_id AND r.action='repository.notes_volume_reclaimed' AND r.created_at >= f.created_at)`, id);
-    return row?.t ? String(row.t) : null;
+  private async notesUnreclaimedAt(id: string): Promise<string | null> {
+    await this.store.auditWritten();
+    const [row] = await this.store.pg.sql`SELECT max(f.created_at) AS t FROM audit f WHERE f.repository_id=${id} AND f.action='repository.notes_removal_failed'
+      AND NOT EXISTS (SELECT 1 FROM audit r WHERE r.repository_id=f.repository_id AND r.action='repository.notes_volume_reclaimed' AND r.created_at >= f.created_at)`;
+    return row?.t ? (row.t as Date).toISOString() : null;
   }
   private async reconcileProject(repo: Row): Promise<void> {
     this.store.trajectories.results.directory(projectResultOwner(repo.id));
@@ -220,7 +229,7 @@ export class ProjectService {
     try {
       // The repository is connected again while the notes volume of the project it used to be is still there: the old
       // notes must never be readable by the new project, so the volume goes before anything can start against it (#771).
-      const failedAt = this.notesUnreclaimedAt(repo.id);
+      const failedAt = await this.notesUnreclaimedAt(repo.id);
       if (failedAt) {
         const listed = await this.manager.call('GET', '/v1/notes-volumes').catch(() => null);
         const volumes = (Array.isArray(listed) ? listed : Array.isArray((listed as any)?.volumes) ? (listed as any).volumes : null) as
@@ -242,22 +251,23 @@ export class ProjectService {
           this.store.audit('system', 'repository.notes_volume_reclaimed', repo.id, repo.id);
         }
       }
-      const nodeClaimable = isRepositoryNodeClaimable(this.store, repo.id);
+      const nodeClaimable = await isRepositoryNodeClaimable(this.store, repo.id);
       let state = await this.manager.call('GET', '/v1/projects/' + repo.id);
-      if (this.removing.has(repo.id)) return;
+      if (this.isRemoving(repo.id)) return;
       if (!state && repo.enabled && nodeClaimable) state = await this.manager.call('PUT', '/v1/projects/' + repo.id);
-      if (!state || this.removing.has(repo.id)) return;
-      this.save(state);
-      syncConsoleComputer(this.store, repo.id, (state as any)?.computer);
+      if (!state || this.isRemoving(repo.id)) return;
+      await this.save(state);
+      await syncConsoleComputer(this.store, repo.id, (state as any)?.computer);
       // The manager admits as many runner calls at once as tasks may run, never fewer than hold a claim right now.
-      const parallel = Math.max(repositoryConcurrency(this.store, repo.id), Number(this.store.get('SELECT count(*) AS n FROM task_claims WHERE repository_id=?', repo.id)!.n));
+      const [claims] = await this.store.pg.sql`SELECT count(*)::int AS n FROM task_claims WHERE repository_id=${repo.id}`;
+      const parallel = Math.max(await repositoryConcurrency(this.store, repo.id), Number(claims!.n));
       if (Number.isSafeInteger(state.parallel) && state.parallel !== parallel) await this.manager.call('PUT', `/v1/projects/${repo.id}/parallel`, { tasks: parallel }).catch(() => {});
       // Sync desired read-only project tools revision (#1322) so manager restarts self-heal before idle rotation.
-      const desiredToolsRev = activeProjectToolRevision(this.store, repo.id);
+      const desiredToolsRev = await activeProjectToolRevision(this.store, repo.id);
       const currentToolsRev = Number.isSafeInteger(state.computer?.tools_revision) ? Number(state.computer.tools_revision) : null;
       if (state.computer && currentToolsRev !== desiredToolsRev) {
         const synced = await this.manager.call('PUT', `/v1/projects/${repo.id}/tools`, { revision: desiredToolsRev }).catch(() => null);
-        if (synced) { state = synced; this.save(state); }
+        if (synced) { state = synced; await this.save(state); }
       }
       // An enabled project's computer that failed (a lost container, a failed recovery or restart) is started again, after
       // 30 s, 1, 2, 4 … minutes (at most 30) between attempts, so it never stays down with its tasks waiting for it.
@@ -272,11 +282,7 @@ export class ProjectService {
         : repo.enabled && nodeClaimable && !notesWaiting && (['stopped','deleted'].includes(state.state) || retry) ? 'start' : null;
       if (action) {
         const input = { operation_id: randomId(), generation: state.generation };
-        this.store.transaction(() => {
-          this.store.run("INSERT INTO environment_operations VALUES(?,?,?,?,'pending',NULL)", input.operation_id, repo.id, action, JSON.stringify(input));
-          recordOperationNodeBinding(this.store, input.operation_id, repo.id);
-        });
-        const result = await this.send(this.store.get('SELECT * FROM environment_operations WHERE id=?', input.operation_id)!);
+        const result = await this.send(await this.queueOperation(input.operation_id, repo.id, action, JSON.stringify(input)));
         // A start that brought the computer up ends the backoff, so a later failure is retried at once.
         if (result?.state !== 'failed') this.restarts.delete(repo.id);
         // An answered start also clears the notes-retry slot: the residue it owed is gone, or the manager no longer refuses it.
@@ -285,16 +291,8 @@ export class ProjectService {
       } else if (repo.enabled && nodeClaimable && state.state === 'ready' && (state.computer?.resources_pending || state.computer?.image_pending || state.computer?.tools_pending || state.computer?.skills_pending)) {
         // Resource defaults changed, a deferred precompiled image finished building, a new project tools revision was
         // published, or the project skill-store subpath became available: rebuild once no task runs on the computer.
-        // claimQueuedTask excludes repositories with a pending environment_operations row, so checking claims and
-        // recording `refresh` in one transaction leaves no race window.
-        const input = { operation_id: randomId(), generation: state.generation };
-        const queued = this.store.transaction(() => {
-          if (this.store.get("SELECT 1 FROM task_claims WHERE repository_id=? UNION ALL SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", repo.id, repo.id)) return false;
-          this.store.run("INSERT INTO environment_operations VALUES(?,?,?,?,'pending',NULL)", input.operation_id, repo.id, 'refresh', JSON.stringify(input));
-          recordOperationNodeBinding(this.store, input.operation_id, repo.id);
-          return true;
-        });
-        if (queued) await this.send(this.store.get('SELECT * FROM environment_operations WHERE id=?', input.operation_id)!);
+        const queued = await this.queueRefresh(repo.id, state.generation);
+        if (queued) await this.send(queued);
       }
       // A pass that did not throw has not fixed a computer the manager still reports as failed.
       if (!['failed', 'reset_failed'].includes(state.state)) this.failures.clear('project ' + repo.id);
@@ -308,18 +306,18 @@ export class ProjectService {
       }
       // Recovery is a temporary fence, not a new durable fault of this project's computer.
       if (error instanceof HttpError && error.code === 'manager_not_ready') return;
-      if (this.removing.has(repo.id) || !this.store.get('SELECT 1 FROM repositories WHERE id=?', repo.id)) return;
+      if (this.isRemoving(repo.id) || !this.store.directory.project(repo.id)) return;
       // A manager that answered with its own code has saved what failed (a stopped or failed computer and its code);
       // that state is shown as it is. Only a manager or bound remote node that could not be reached marks the environment unavailable.
       const unreachableCodes = new Set(['manager_unavailable', 'node_offline', 'node_revoked', 'node_disconnected', 'node_not_found']);
       const unreachable = error instanceof HttpError && unreachableCodes.has(error.code);
       const answered = error instanceof HttpError && !unreachable;
       const state = answered ? await this.manager.call('GET', '/v1/projects/' + repo.id).catch(() => null) : null;
-      if (state) { this.save(state); return; }
+      if (state) { await this.save(state); return; }
       const unavailableError = error instanceof HttpError ? error.code : 'manager_unavailable';
-      const currentEnv = this.store.get('SELECT state,error FROM project_environments WHERE repository_id=?', repo.id);
+      const currentEnv = await clusterSql.get(this.store, 'SELECT state,error FROM project_environments WHERE repository_id=?', repo.id);
       if (!currentEnv || currentEnv.state !== 'unavailable' || (currentEnv.error ?? null) !== unavailableError) {
-        this.store.run(`INSERT INTO project_environments(repository_id,state,error) VALUES(?,'unavailable',?)
+        await clusterSql.run(this.store, `INSERT INTO project_environments(repository_id,state,error) VALUES(?,'unavailable',?)
           ON CONFLICT(repository_id) DO UPDATE SET state='unavailable',error=excluded.error`, repo.id, unavailableError);
       }
     }
@@ -344,11 +342,36 @@ export class ProjectService {
     }
     if (!state) return;
     const input = { operation_id: randomId(), generation: state.generation, ...(deleteNotes ? { request: { delete_notes: true } } : {}) };
-    this.store.transaction(() => {
-      this.store.run("INSERT INTO environment_operations VALUES(?,?,?,?,'pending',NULL)", input.operation_id, id, 'delete', JSON.stringify(input));
-      recordOperationNodeBinding(this.store, input.operation_id, id);
+    await this.send(await this.queueOperation(input.operation_id, id, 'delete', JSON.stringify(input)));
+  }
+  /**
+   * Records a refresh of an idle project computer, or null while a task holds a claim or another operation is pending.
+   * claimQueuedTask takes the project's lock and excludes repositories with a pending environment_operations row. The
+   * claims are checked and `refresh` recorded in one PostgreSQL transaction holding the same lock, so a claim either
+   * committed before and is seen here, or waits and then sees the pending refresh: no race window.
+   */
+  async queueRefresh(repositoryId: string, generation: number): Promise<Row | null> {
+    const input = { operation_id: randomId(), generation };
+    return this.store.pg.transaction(async sql => {
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'project:' + repositoryId},0))`;
+      if ((await sql`SELECT 1 FROM task_claims WHERE repository_id=${repositoryId} LIMIT 1`).length) return null;
+      if (await clusterSql.get(this.store, "SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", repositoryId)) return null;
+      return this.queueOperation(input.operation_id, repositoryId, 'refresh', JSON.stringify(input));
     });
-    await this.send(this.store.get('SELECT * FROM environment_operations WHERE id=?', input.operation_id)!);
+  }
+  /**
+   * Records a pending environment operation with the node and binding epoch it is meant for; returns the row to send.
+   * A project being removed gets none but the removal's own deletion of its computer (the removal fence).
+   */
+  private async queueOperation(operationId: string, repositoryId: string, action: string, input: string): Promise<Row> {
+    return this.store.pg.transaction(async sql => {
+      if (action !== 'delete' && await removalMark(sql, repositoryId)) fail(409, 'repository_deleting');
+      const { rows } = await clusterSql.run(this.store,
+        "INSERT INTO environment_operations(id,repository_id,action,input,state,result) VALUES(?,?,?,?,'pending',NULL) RETURNING *",
+        operationId, repositoryId, action, input);
+      await recordOperationNodeBinding(this.store, operationId, repositoryId);
+      return rows[0]!;
+    });
   }
   /**
    * Deletes only the project's notes volume, best effort, after the row-deleting transaction has committed. The manager
@@ -377,15 +400,22 @@ export class ProjectService {
     const input = { operation_id: randomId(), generation: state.generation, request: { delete_notes: true } };
     await this.manager.call('POST', `/v1/projects/${id}/delete`, input, waitMs);
   }
+  /** This process removes the project: background work here leaves it alone at once, before the mark is read back. */
+  beginRemoval(id: string): void { this.removing.add(id); }
   endRemoval(id: string): void { this.removing.delete(id); }
-  /** True while the project is being deleted; background work leaves its computer alone. */
-  isRemoving(id: string): boolean { return this.removing.has(id); }
+  /** True while the project is being deleted, here or by another process; background work leaves its computer alone. */
+  isRemoving(id: string): boolean { return this.removing.has(id) || !!this.store.directory.project(id)?.removing_by; }
+  /** The projects with a policy (the ones reconciliation looks after), with whether each is enabled, by name. */
+  private async configured(): Promise<{ id: string; enabled: number }[]> {
+    return (await this.store.pg.sql`SELECT r.id, p.enabled FROM repositories r JOIN policies p ON p.repository_id = r.id
+      ORDER BY r.full_name, r.id`).map(row => ({ id: String(row.id), enabled: Number(row.enabled) }));
+  }
   private async notesApi(user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
     const match = /^\/api\/repositories\/([^/]+)\/notes(?:\/([^/]+))?$/.exec(url.pathname);
     if (!match) return undefined;
     const id = match[1]!; let name = match[2]; repository(this.store, user, id);
     try { if (name !== undefined) name = decodeURIComponent(name); } catch { return fail(400, 'invalid_note_name'); }
-    if (this.removing.has(id)) fail(409, 'repository_deleting');
+    if (this.isRemoving(id)) fail(409, 'repository_deleting');
     if (!['GET','PUT','DELETE'].includes(method) || method !== 'GET' && !name) fail(404, 'not_found');
     fields(input, method === 'PUT' ? ['content'] : []);
     if (method === 'PUT') {
@@ -398,41 +428,48 @@ export class ProjectService {
   }
   private async send(op: Row): Promise<Json> {
     this.store.trajectories.results.directory(projectResultOwner(op.repository_id));
+    const { policy_enabled, ...request } = JSON.parse(op.input);
+    if (op.state === 'pending' && typeof policy_enabled === 'boolean')
+      await applyEnvironmentPolicy(this.store, String(op.repository_id), String(op.id), policy_enabled);
     try {
       // Starting, resetting, reconfiguring or refreshing may build a package image and run the setup script: allow up to 35 minutes.
-      const result = await this.manager.call('POST', `/v1/projects/${op.repository_id}/${op.action}`, JSON.parse(op.input), ['start', 'reset', 'configure', 'refresh'].includes(op.action) ? 35 * 60000 : 90000);
-      this.store.transaction(() => {
-        this.save(result); this.store.run("UPDATE environment_operations SET state='completed',result=? WHERE id=?", JSON.stringify(result), op.id);
-        if(op.action==='configure'){
-          const computer = (result as any)?.computer;
-          const buildState = String(computer?.build?.state || '');
-          // Only commit the console spec layer when the change applied synchronously; async builds sync via spec_revision once ready.
-          if (!['queued', 'building', 'cancelling'].includes(buildState)) {
-            const base = consoleComputer(this.store, op.repository_id, computer);
-            const { rerun_setup: _rerun, rebuild: _rebuild, ...values } = JSON.parse(op.input).request;
-            // Merge requested keys into the existing console layer (preserving any unapplied imported fields);
-            // a null resource follows the default again, so it leaves the console layer.
-            const spec: Record<string, unknown> = { ...base, ...values };
-            for (const key of Object.keys(spec)) if (spec[key] === null) delete spec[key];
-            const rev = typeof computer?.spec_revision === 'number' ? Number(computer.spec_revision) : undefined;
-            saveConsoleComputer(this.store, op.repository_id, spec, rev);
-          }
+      const result = await this.manager.call('POST', `/v1/projects/${op.repository_id}/${op.action}`, request, ['start', 'reset', 'configure', 'refresh'].includes(op.action) ? 35 * 60000 : 90000);
+      if(op.action==='configure'){
+        const computer = (result as any)?.computer;
+        const buildState = String(computer?.build?.state || '');
+        // Only commit the console spec layer when the change applied synchronously; async builds sync via spec_revision once ready.
+        // The layer lives in PostgreSQL and is saved before the operation completes: should completing fail, the retry of the
+        // same operation merges the same keys again.
+        if (!['queued', 'building', 'cancelling'].includes(buildState)) {
+          const base = await consoleComputer(this.store, op.repository_id, computer);
+          const { rerun_setup: _rerun, rebuild: _rebuild, ...values } = JSON.parse(op.input).request;
+          // Merge requested keys into the existing console layer (preserving any unapplied imported fields);
+          // a null resource follows the default again, so it leaves the console layer.
+          const spec: Record<string, unknown> = { ...base, ...values };
+          for (const key of Object.keys(spec)) if (spec[key] === null) delete spec[key];
+          const rev = typeof computer?.spec_revision === 'number' ? Number(computer.spec_revision) : undefined;
+          await saveConsoleComputer(this.store, op.repository_id, spec, rev);
         }
+      }
+      await this.store.pg.transaction(async () => {
+        await this.save(result); await clusterSql.run(this.store, "UPDATE environment_operations SET state='completed',result=? WHERE id=?", JSON.stringify(result), op.id);
       }); return result;
     } catch (error) {
       // No project operation ran during recovery. Keep the intention pending with its original id for the next pass.
       if (error instanceof HttpError && error.code === 'manager_not_ready') throw error;
       // A timeout may mean the operation completed. Leave it pending and reconcile the same id.
       const state = await this.manager.call('GET', `/v1/projects/${op.repository_id}`).catch(() => null);
-      if (state) this.save(state);
-      if (error instanceof Error && !['manager_unavailable','service_unavailable'].includes(error.message)) this.store.run("UPDATE environment_operations SET state='failed',result=? WHERE id=?", JSON.stringify({ error: error.message }), op.id);
+      if (state) await this.save(state);
+      if (error instanceof Error && !['manager_unavailable','service_unavailable'].includes(error.message)) await clusterSql.run(this.store, "UPDATE environment_operations SET state='failed',result=? WHERE id=?", JSON.stringify({ error: error.message }), op.id);
       throw error;
     }
   }
   // One project computer: its fixed spec, current queue and recent execution history.
   async detail(id: string, user?: Actor): Promise<Json> {
-    const saved = this.store.get(`SELECT r.full_name,p.enabled,e.* FROM repositories r JOIN policies p ON p.repository_id=r.id
-      LEFT JOIN project_environments e ON e.repository_id=r.id WHERE r.id=?`, id)!;
+    const { operation_pending: pending, ...saved } = (await clusterSql.get(this.store, `SELECT r.full_name,p.enabled,e.repository_id,e.generation,e.state,
+        e.desired,e.error,e.started_at,e.revision,e.toolchain_pending,
+        EXISTS(SELECT 1 FROM environment_operations o WHERE o.repository_id=r.id AND o.state='pending') AS operation_pending
+      FROM repositories r JOIN policies p ON p.repository_id=r.id LEFT JOIN project_environments e ON e.repository_id=r.id WHERE r.id=?`, id))!;
     let observed = 'available';
     const live = await this.manager.call('GET', '/v1/projects/' + id).catch(error => {
       observed = error instanceof HttpError && error.code === 'manager_not_ready' ? 'recovering'
@@ -440,17 +477,22 @@ export class ProjectService {
       return null;
     });
     if (!live && observed === 'available') observed = 'absent';
-    if (live?.computer) syncConsoleComputer(this.store, id, live.computer);
-    const tasks = this.store.all(`SELECT id,kind,status,phase,object_number,generation,error_code,updated_at FROM tasks WHERE repository_id=?
-      ORDER BY created_at DESC,id DESC LIMIT 20`, id);
+    if (live?.computer) await syncConsoleComputer(this.store, id, live.computer);
+    // The recent tasks (tasks_repo_created), the running ones (by their claims) and the whole queue, read together.
+    const sql = this.store.pg.sql;
+    const [tasks, running, queued] = (await Promise.all([
+      sql`SELECT id,kind,status,phase,object_number,generation,error_code,updated_at FROM tasks WHERE repository_id=${id}
+        ORDER BY created_at DESC,id DESC LIMIT 20`,
+      sql`SELECT t.id,t.kind,t.status,t.phase,t.object_number,c.claimed_at FROM task_claims c JOIN tasks t ON t.id=c.task_id
+        WHERE c.repository_id=${id} ORDER BY c.claimed_at,t.id`,
+      sql`SELECT id,kind,status,phase,object_number,created_at FROM tasks WHERE repository_id=${id} AND status='queued' ORDER BY created_at,id`,
+    ])).map(rows => oldRows(rows) as Row[]) as [Row[], Row[], Row[]];
     const commands: Json[] = [];
-    const logs = this.store.canUseReadPool()
-      ? await this.store.readPool!.run('projects.recent_logs', { repository_id: id }, { priority: 'interactive' })
-      : recentProjectLogs(this.store, { repository_id: id });
+    const logs = await recentProjectLogs(this.store, { repository_id: id });
     for (const row of logs) {
       let entry: Json; try { entry = JSON.parse(row.content); } catch { continue; }
       // Only command logs are read whole: the header of a large one keeps its type and name, not its arguments.
-      if (row.content_ref && (entry.type === 'command' || entry.type === 'tool' && entry.name === 'run_command')) try { entry = JSON.parse(logContent(this.store, row)); } catch { continue; }
+      if (row.content_ref && (entry.type === 'command' || entry.type === 'tool' && entry.name === 'run_command')) try { entry = JSON.parse(await logContent(this.store, row)); } catch { continue; }
       const command = entry.type === 'command' ? entry : entry.type === 'tool' && entry.name === 'run_command' ? { command: (entry.arguments as Json)?.command, ...(entry.result as Json) } : null;
       if (!command) continue;
       commands.push({ task_id: row.task_id, kind: row.kind, object_number: row.object_number, created_at: row.created_at, command: command.command,
@@ -458,22 +500,15 @@ export class ProjectService {
       if (commands.length >= 30) break;
     }
     const computer = live?.computer ? (user ? sanitizeComputerForActor(user, live.computer) : live.computer) : null;
-    const bindingRow = this.store.hasTable('repository_node_bindings')
-      ? this.store.get(
-          'SELECT b.node_id, b.state AS binding_state, b.binding_epoch, n.name AS node_name, n.status AS node_status, n.arch AS node_arch, n.labels AS node_labels FROM repository_node_bindings b LEFT JOIN compute_nodes n ON n.id=b.node_id WHERE b.repository_id=?',
-          id,
-        )
-      : undefined;
-    const localNodeRow = !bindingRow && this.store.hasTable('compute_nodes')
-      ? this.store.get('SELECT id, name, status, arch, labels FROM compute_nodes WHERE id=?', LOCAL_NODE_ID)
-      : undefined;
+    const nodes = clusterView(this.store), bindingRow = nodes.binding(id), boundNode = bindingRow ? nodes.node(String(bindingRow.node_id)) : undefined;
+    const localNodeRow = bindingRow ? undefined : nodes.node(LOCAL_NODE_ID);
     const node_binding = bindingRow
       ? {
           node_id: String(bindingRow.node_id),
-          node_name: bindingRow.node_name ? String(bindingRow.node_name) : String(bindingRow.node_id),
-          node_status: bindingRow.node_status ? String(bindingRow.node_status) : 'unknown',
-          node_arch: bindingRow.node_arch ? String(bindingRow.node_arch) : null,
-          state: String(bindingRow.binding_state),
+          node_name: boundNode?.name ? String(boundNode.name) : String(bindingRow.node_id),
+          node_status: boundNode?.status ? String(boundNode.status) : 'unknown',
+          node_arch: boundNode?.arch ? String(boundNode.arch) : null,
+          state: String(bindingRow.state),
           binding_epoch: Number(bindingRow.binding_epoch || 1),
         }
       : {
@@ -488,35 +523,38 @@ export class ProjectService {
       can_configure: user ? canConfigureProject(user, id) : undefined,
       node_binding,
       environment: { ...saved, repository_id: id, state: saved.state || (saved.enabled ? 'provisioning' : 'stopped'), computer,
-        operation_pending: !!this.store.get("SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", id) },
-      running_tasks: this.store.all(`SELECT t.id,t.kind,t.status,t.phase,t.object_number,c.claimed_at FROM task_claims c JOIN tasks t ON t.id=c.task_id
-        WHERE c.repository_id=? ORDER BY c.claimed_at,t.id`, id),
+        operation_pending: !!pending },
+      running_tasks: running,
       // The queue is independent of the recent-history window, so older waiting tasks stay visible.
-      queued_tasks: this.store.all(`SELECT id,kind,status,phase,object_number,created_at FROM tasks
-        WHERE repository_id=? AND status='queued' ORDER BY created_at,id`, id),
-      task_concurrency: repositoryConcurrency(this.store, id), tasks:withTaskMetrics(this.store,tasks), commands };
+      queued_tasks: queued,
+      task_concurrency: await repositoryConcurrency(this.store, id), tasks:await withTaskMetrics(this.store,tasks), commands };
   }
   async api(user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
     const notes = await this.notesApi(user, method, url, input); if (notes) return notes;
     if (!url.pathname.startsWith('/api/environments')) return undefined;
     if (url.pathname === '/api/environments' && method === 'GET') {
-      const clauses = [scope(user, 'r.id').sql], args = [...scope(user, 'r.id').args];
+      const sql = this.store.pg.sql, filters = [pgScope(sql, user, 'r.id')];
       for (const [key, column] of [['repository_id','r.id'],['account_id','r.account_id'],['owner_id','r.owner_id']]) {
-        const value = url.searchParams.get(key!); if (value) { if (key === 'repository_id') repository(this.store, user, value); clauses.push(`${column}=?`); args.push(value); }
+        const value = url.searchParams.get(key!); if (value) { if (key === 'repository_id') repository(this.store, user, value); filters.push(sql`${sql(column!)} = ${value}`); }
       }
-      return { environments: this.store.all(`SELECT r.id AS repository_id,r.full_name,r.account_id,r.owner_id,p.enabled,
-        e.generation,COALESCE(e.state,CASE WHEN p.enabled=1 THEN 'provisioning' ELSE 'stopped' END) AS state,e.desired,e.error,e.started_at,
+      // By name without (ASCII) case, as the SQLite column's NOCASE ordered it; flags as 0/1. The claims (one per running
+      // task, so few) are grouped once: a correlated aggregate per project cost about 0.3 ms a project.
+      const rows = oldShape(await sql`SELECT r.id AS repository_id,r.full_name,r.account_id,r.owner_id,p.enabled,
+        e.generation,coalesce(e.state,CASE WHEN p.enabled=1 THEN 'provisioning' ELSE 'stopped' END) AS state,e.desired,e.error,e.started_at,
         EXISTS(SELECT 1 FROM environment_operations o WHERE o.repository_id=r.id AND o.state='pending') AS operation_pending,
-        (SELECT json_group_array(json_object('id',t.id,'kind',t.kind,'status',t.status,'object_number',t.object_number)) FROM task_claims c
-          JOIN tasks t ON t.id=c.task_id WHERE c.repository_id=r.id) AS running_tasks
+        coalesce(running.tasks, '[]') AS running_tasks
         FROM repositories r JOIN policies p ON p.repository_id=r.id LEFT JOIN project_environments e ON e.repository_id=r.id
-        WHERE ${clauses.join(' AND ')} ORDER BY r.full_name`, ...args).map(row => ({ ...row, running_tasks: JSON.parse(row.running_tasks) })) };
+        LEFT JOIN (SELECT c.repository_id, json_agg(json_build_object('id',t.id,'kind',t.kind,'status',t.status,'object_number',t.object_number)
+            ORDER BY c.claimed_at,t.id) AS tasks
+          FROM task_claims c JOIN tasks t ON t.id=c.task_id GROUP BY c.repository_id) running ON running.repository_id=r.id
+        WHERE ${filters.reduce((all, part) => sql`${all} AND ${part}`)} ORDER BY lower(r.full_name) COLLATE "C", r.id`);
+      return { environments: rows.map(row => ({ ...row, running_tasks: JSON.parse(String(row.running_tasks)) })) };
     }
     const cliConfigMatch = /^\/api\/environments\/([^/]+)\/cli-config$/.exec(url.pathname);
     if (cliConfigMatch) {
       const id = cliConfigMatch[1]!;
       repository(this.store, user, id);
-      if (this.removing.has(id) && method !== 'GET') fail(409, 'repository_deleting');
+      if (this.isRemoving(id) && method !== 'GET') fail(409, 'repository_deleting');
       if (method === 'GET') {
         return await this.manager.call('GET', `/v1/projects/${id}/cli-config`, undefined, 15_000);
       }
@@ -551,9 +589,9 @@ export class ProjectService {
       if (method !== 'POST') return fail(405, 'method_not_allowed');
       const id = cancelBuild[1]!; repository(this.store, user, id);
       requireProjectConfigWrite(user, id);
-      if (this.removing.has(id)) fail(409, 'repository_deleting');
+      if (this.isRemoving(id)) fail(409, 'repository_deleting');
       const result = await this.manager.call('POST', `/v1/projects/${id}/build/cancel`, {});
-      if (result?.environment) this.save(result.environment);
+      if (result?.environment) await this.save(result.environment);
       this.store.audit(user.id, 'environment.build_cancelled', id, id);
       return result?.environment?.computer ? { ...result, environment: { ...result.environment, computer: sanitizeComputerForActor(user, result.environment.computer) } } : result;
     }
@@ -561,7 +599,7 @@ export class ProjectService {
     if (!match) return fail(404, 'not_found');
     const id = match[1]!; repository(this.store, user, id);
     if (!match[2] && method === 'GET') return this.detail(id, user);
-    if (this.removing.has(id) && method !== 'GET') fail(409, 'repository_deleting');
+    if (this.isRemoving(id) && method !== 'GET') fail(409, 'repository_deleting');
     if (match[2] === 'stats' && method === 'GET') return { stats: await this.manager.call('GET', `/v1/projects/${id}/stats`) };
     if (method !== 'POST' || !match[2]) return fail(404, 'not_found');
     fields(input, ['operation_id','generation','confirm','spec']);
@@ -574,25 +612,18 @@ export class ProjectService {
       authorizeComputerSpec(user, input.spec as Json);
     }
     else if (input.spec !== undefined) fail(400, 'invalid_operation');
-    const previous = this.store.get('SELECT * FROM environment_operations WHERE id=?', String(input.operation_id));
-    const payload = JSON.stringify({ operation_id: input.operation_id, generation: input.generation, ...(match[2] === 'configure' ? { request: input.spec } : {}) });
-    if (previous && (previous.repository_id !== id || previous.action !== match[2] || previous.input !== payload)) fail(409, 'operation_id_conflict');
-    if (!previous && this.store.get("SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", id)) fail(409, 'environment_operation_pending');
+    const previous = await clusterSql.get(this.store, 'SELECT * FROM environment_operations WHERE id=?', String(input.operation_id));
+    const payload = JSON.stringify({ operation_id: input.operation_id, generation: input.generation, ...(match[2] === 'configure' ? { request: input.spec } : { policy_enabled: match[2] === 'start' || match[2] === 'reset' }) });
+    if (previous && (previous.repository_id !== id || previous.action !== match[2] || previous.input !== payload && previous.input !== JSON.stringify({ operation_id: input.operation_id, generation: input.generation }))) fail(409, 'operation_id_conflict');
+    if (!previous && await clusterSql.get(this.store, "SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", id)) fail(409, 'environment_operation_pending');
     this.store.trajectories.results.directory(projectResultOwner(id));
     const state = await this.manager.call('GET', '/v1/projects/' + id) || await this.manager.call('PUT', '/v1/projects/' + id);
-    this.save(state);
-    if(match[2]==='configure'&&!previous)rememberConsoleComputer(this.store,id,state.computer);
+    await this.save(state);
+    if(match[2]==='configure'&&!previous)await rememberConsoleComputer(this.store,id,state.computer);
     if (!previous && input.generation !== state.generation) fail(409, 'stale_generation');
-    this.store.transaction(() => {
-      if (!previous) {
-        this.store.run("INSERT INTO environment_operations VALUES(?,?,?,?,'pending',NULL)", String(input.operation_id), id, match[2]!, payload);
-        recordOperationNodeBinding(this.store, String(input.operation_id), id);
-        this.store.audit(user.id, 'environment.' + match[2], String(input.operation_id), id);
-        if (match[2] === 'start' || match[2] === 'reset') this.store.run('UPDATE policies SET enabled=1 WHERE repository_id=?', id);
-        else if (match[2] !== 'configure') this.store.run('UPDATE policies SET enabled=0 WHERE repository_id=?', id);
-      }
-    });
-    return { environment: await this.send(this.store.get('SELECT * FROM environment_operations WHERE id=?', String(input.operation_id))!) };
+    const operation = previous ?? await this.queueOperation(String(input.operation_id), id, match[2]!, payload);
+    if (!previous) this.store.audit(user.id, 'environment.' + match[2], String(input.operation_id), id);
+    return { environment: await this.send(operation) };
   }
 }
 
@@ -601,12 +632,12 @@ export class ProjectService {
  * start TaskEngine immediately without blocking on long-running pending environment_operations, and launch
  * background reconciliation so each repository's live toolchain_pending clears once the manager answers.
  */
-export function startProjectRuntime(
+export async function startProjectRuntime(
   projects: Pick<ProjectService, 'markStartupPending' | 'reconcile'>,
   engine: { start(): void },
   onError: (error: unknown) => void = error => console.error('[projects] reconciliation failed:', error),
 ): Promise<void> {
-  projects.markStartupPending();
+  await projects.markStartupPending();
   engine.start();
   return projects.reconcile().catch(onError);
 }

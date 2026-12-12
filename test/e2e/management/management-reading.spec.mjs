@@ -2,6 +2,8 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 const chunk = (res, text) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] }) + '\n\n');
 
@@ -77,7 +79,7 @@ test('drafting a follow-up pauses automatic scrolling and only new output shows 
     await expect(last).toBeInViewport();
     await expect(latest).toBeHidden();
     await expect(message).toHaveValue(draft);
-    expect(fixture.h.store.get('select count(*) n from management_messages').n).toBe(1);
+    expect(copyGet(fixture.h.store, 'select count(*) n from management_messages').n).toBe(1);
   } finally {
     output.resolve();
     history.resolve();
@@ -125,7 +127,7 @@ test('streaming keeps selected answer text intact until the reader releases it a
     await expect(send).toBeEnabled();
     await expect(last).toBeInViewport();
     await expect(latest).toBeHidden();
-    expect(fixture.h.store.get('select count(*) n from management_messages').n).toBe(1);
+    expect(copyGet(fixture.h.store, 'select count(*) n from management_messages').n).toBe(1);
   } finally {
     output.resolve();
     history.resolve();
@@ -143,32 +145,32 @@ test('long management conversation loads latest page first, prepends older pages
   try {
     const convA = (await fixture.admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
     const convB = (await fixture.admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
-    const adminUser = fixture.h.store.get("SELECT id FROM users WHERE username='administrator'");
-    const principal = fixture.h.store.get('SELECT id,authorization_revision FROM principals WHERE user_id=?', adminUser.id);
+    const adminUser = copyGet(fixture.h.store, "SELECT id FROM users WHERE username='administrator'");
+    const principal = copyGet(fixture.h.store, 'SELECT id,authorization_revision FROM principals WHERE user_id=?', adminUser.id);
     const baseTime = Date.parse('2026-11-22T00:00:00.000Z');
-    fixture.h.store.transaction(() => {
-      fixture.h.store.run('UPDATE management_conversations SET title=?,title_revision=? WHERE id=?', '长历史会话', principal.authorization_revision, convA);
-      fixture.h.store.run('UPDATE management_conversations SET title=?,title_revision=? WHERE id=?', '对照短会话', principal.authorization_revision, convB);
+    {
+      await seed(fixture.h.store, 'UPDATE management_conversations SET title=?,title_revision=? WHERE id=?', '长历史会话', principal.authorization_revision, convA);
+      await seed(fixture.h.store, 'UPDATE management_conversations SET title=?,title_revision=? WHERE id=?', '对照短会话', principal.authorization_revision, convB);
       for (let i = 1; i <= 35; i++) {
         const id = `hist-${String(i).padStart(3, '0')}`;
         const at = new Date(baseTime + i * 1000).toISOString();
-        fixture.h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+        await seed(fixture.h.store, 'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
           id, convA, `src-${i}`, JSON.stringify({ content: `历史问题 #${i}` }), 'completed', principal.authorization_revision, at, at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'running', '{}', at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'model_start', JSON.stringify({ turn: 0 }), at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'text', JSON.stringify({ delta: `增量-${i}`, provisional: true }), at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'reply', JSON.stringify({ text: `**历史回答 #${i}**\n\n第 ${i} 轮详细核对记录，包含段落与要点：\n- 条目 ${i}-A\n- 条目 ${i}-B` }), at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'done', JSON.stringify({ state: 'completed' }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'running', '{}', at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'model_start', JSON.stringify({ turn: 0 }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'text', JSON.stringify({ delta: `增量-${i}`, provisional: true }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'reply', JSON.stringify({ text: `**历史回答 #${i}**\n\n第 ${i} 轮详细核对记录，包含段落与要点：\n- 条目 ${i}-A\n- 条目 ${i}-B` }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'done', JSON.stringify({ state: 'completed' }), at);
       }
       for (let j = 1; j <= 2; j++) {
         const id = `short-${j}`;
         const at = new Date(baseTime + j * 1000).toISOString();
-        fixture.h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+        await seed(fixture.h.store, 'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
           id, convB, `short-src-${j}`, JSON.stringify({ content: `短会话问题 #${j}` }), 'completed', principal.authorization_revision, at, at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'reply', JSON.stringify({ text: `短会话回答 #${j}` }), at);
-        fixture.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'done', JSON.stringify({ state: 'completed' }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'reply', JSON.stringify({ text: `短会话回答 #${j}` }), at);
+        await seed(fixture.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', id, 'done', JSON.stringify({ state: 'completed' }), at);
       }
-    });
+    }
 
     const eventRequests = [];
     page.on('request', req => {

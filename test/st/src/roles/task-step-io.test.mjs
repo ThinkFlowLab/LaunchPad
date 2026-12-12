@@ -2,55 +2,54 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
 const longOutput = 'A'.repeat(6990) + 'LONG-END';
 
 async function fixture(t) {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-io','101','development.issue','running','#1207 step input and output','model','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-io','101','development.issue','running','#1207 step input and output','model','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
   );
-  h.store.run(
-    "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,harness) VALUES('run-io','t-io','execution',1,1,'2026-11-24T08:00:05Z','2026-11-24T08:09:00Z','succeeded','{}','{}','dev','pi')",
   );
-  h.store.run(
+  await seed(h.store,
     `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
      VALUES('mr-1','t-io','101','req-1','model-1','gpt-5.4','2026-11-24T08:01:00Z','2026-11-24T08:01:05Z',200,'received',?,?)`,
     JSON.stringify({ model: 'gpt-5.4', messages: [{ role: 'system', content: '你是开发。' }, { role: 'user', content: '请修复登录按钮。' }] }),
     JSON.stringify({ choices: [{ message: { content: '已完成修复。' } }] }),
   );
-  const insHist = h.store.db.prepare('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES(?,?,?,?,?,?)');
-  insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:30Z', 'run-io', 'agent');
-  insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c1', observation: { data: { content: 'first file body' } } }), '2026-11-24T08:00:31Z', 'run-io', 'agent');
-  insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c2', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:40Z', 'run-io', 'agent');
-  insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c2', observation: { data: { content: 'second file body' } } }), '2026-11-24T08:00:41Z', 'run-io', 'agent');
-  insHist.run('t-io', 'model_request', JSON.stringify({
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:30Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c1', observation: { data: { content: 'first file body' } } }), '2026-11-24T08:00:31Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c2', name: 'read_file', arguments: { path: 'src/login.ts' } }), '2026-11-24T08:00:40Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c2', observation: { data: { content: 'second file body' } } }), '2026-11-24T08:00:41Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'model_request', JSON.stringify({
     request_id: 'mr-1', state: 'received', http_status: 200,
     request_source: 'model_requests:mr-1:request', response_source: 'model_requests:mr-1:response',
   }), '2026-11-24T08:01:05Z', 'run-io', 'framework');
-  insHist.run('t-io', 'role_run_event', JSON.stringify({ type: 'message', data: { text: longOutput } }), '2026-11-24T08:02:00Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'role_run_event', JSON.stringify({ type: 'message', data: { text: longOutput } }), '2026-11-24T08:02:00Z', 'run-io', 'agent');
   // A receipt written the way recordExternalModelRequest writes it, plus one failure state and one unknown state.
-  const insModel = h.store.db.prepare(
+  const insModel = { run: (...values) => seed(h.store,
     `INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state,request_snapshot,response_snapshot)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-  );
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, ...values) };
   for (const [id, state] of [['mr-ex', 'external_received'], ['mr-exu', 'external_usage_unknown'], ['mr-http', 'http_error'], ['mr-odd', 'queued']]) {
-    insModel.run(id, 't-io', '101', 'req-' + id, 'model-1', 'gpt-5.4', '2026-11-24T08:03:00Z', '2026-11-24T08:03:05Z', 200, state,
+    await insModel.run(id, 't-io', '101', 'req-' + id, 'model-1', 'gpt-5.4', '2026-11-24T08:03:00Z', '2026-11-24T08:03:05Z', 200, state,
       JSON.stringify({ messages: [{ role: 'user', content: 'external ' + id }] }),
       JSON.stringify({ choices: [{ message: { content: 'done ' + id } }] }));
-    insHist.run('t-io', 'model_request', JSON.stringify({
+    await insHist.run('t-io', 'model_request', JSON.stringify({
       request_id: id, state, http_status: 200,
       request_source: `model_requests:${id}:request`, response_source: `model_requests:${id}:response`,
     }), '2026-11-24T08:03:05Z', 'run-io', 'framework');
   }
   // Two tool calls whose own body is over the 64 KiB detail limit, one on the call, one on its observation.
-  const bigArgsId = Number(insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-args', name: 'write_big', arguments: { blob: 'G'.repeat(70000) } }), '2026-11-24T08:04:00Z', 'run-io', 'agent').lastInsertRowid);
-  insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-args', observation: { data: { content: 'small acknowledgement' } } }), '2026-11-24T08:04:01Z', 'run-io', 'agent');
-  insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-out', name: 'read_big', arguments: { path: 'big.txt' } }), '2026-11-24T08:04:10Z', 'run-io', 'agent');
-  const bigOutId = Number(insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-out', observation: { data: { content: 'H'.repeat(70000) } } }), '2026-11-24T08:04:11Z', 'run-io', 'agent').lastInsertRowid);
+  const bigArgsId = Number((await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-args', name: 'write_big', arguments: { blob: 'G'.repeat(70000) } }), '2026-11-24T08:04:00Z', 'run-io', 'agent')).lastInsertRowid);
+  await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-args', observation: { data: { content: 'small acknowledgement' } } }), '2026-11-24T08:04:01Z', 'run-io', 'agent');
+  await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-out', name: 'read_big', arguments: { path: 'big.txt' } }), '2026-11-24T08:04:10Z', 'run-io', 'agent');
+  const bigOutId = Number((await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-out', observation: { data: { content: 'H'.repeat(70000) } } }), '2026-11-24T08:04:11Z', 'run-io', 'agent')).lastInsertRowid);
   // A masked call whose observation is small and reports an error: the failure must not hide behind the over-limit row.
-  const bigErrId = Number(insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-err', name: 'write_failed', arguments: { blob: 'F'.repeat(70000) } }), '2026-11-24T08:04:20Z', 'run-io', 'agent').lastInsertRowid);
-  insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-err', observation: { data: { error: { message: 'disk full' } } } }), '2026-11-24T08:04:21Z', 'run-io', 'agent');
+  const bigErrId = Number((await insHist.run('t-io', 'tool_started', JSON.stringify({ call_id: 'c-big-err', name: 'write_failed', arguments: { blob: 'F'.repeat(70000) } }), '2026-11-24T08:04:20Z', 'run-io', 'agent')).lastInsertRowid);
+  await insHist.run('t-io', 'tool_observation', JSON.stringify({ call_id: 'c-big-err', observation: { data: { error: { message: 'disk full' } } } }), '2026-11-24T08:04:21Z', 'run-io', 'agent');
   return { admin, h, ids: { bigArgsId, bigOutId, bigErrId } };
 }
 

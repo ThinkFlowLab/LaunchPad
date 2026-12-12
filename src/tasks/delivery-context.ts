@@ -148,16 +148,16 @@ export function checkWorkspaceHeadDrift(
   return { drifted: true, head_matches_baseline: false, expected_head_sha: expected, workspace_head_sha: actual };
 }
 
-function resolveTaskWrites(store: Store, task: Row): string[] {
+async function resolveTaskWrites(store: Store, task: Row): Promise<string[]> {
   try {
-    if (genericTask(task)) return effectiveWrites(store, task);
+    if (genericTask(task)) return await effectiveWrites(store, task);
   } catch { /* fall back below */ }
   try {
-    const granted = grantedWrites(store, String(task.id));
+    const granted = await grantedWrites(store, String(task.id));
     if (granted) return granted;
   } catch { /* ignore */ }
   try {
-    return taskPermissions(store, task).writes;
+    return (await taskPermissions(store, task)).writes;
   } catch {
     return [];
   }
@@ -183,13 +183,13 @@ function resolveTarget(task: Row, input: any): Record<string, unknown> | null {
 }
 
 /** Deterministically builds structured delivery context shared across Task Manager, Dev, and Observer roles. */
-export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
+export async function buildDeliveryContext(store: Store, task: Row): Promise<DeliveryContext> {
   const input = taskInput(store, safeParseJson(task?.input));
   let contract: any = input?.contract ?? null;
   try {
-    contract = new TaskRecords(store).get(String(task.id)).contract ?? contract;
+    contract = (await new TaskRecords(store).get(String(task.id))).contract ?? contract;
   } catch { /* task_records row may not exist in minimal fixtures */ }
-  const writes = resolveTaskWrites(store, task);
+  const writes = await resolveTaskWrites(store, task);
   const intended = resolveIntendedDelivery(task, contract, writes);
   const target = resolveTarget(task, input);
   const baseBranch: string | null =
@@ -202,7 +202,7 @@ export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
   const baseRefSha = isSha40(input?.base_ref_sha) ? input.base_ref_sha.toLowerCase() : undefined;
   const botPr = input?.bot_pr && typeof input.bot_pr === 'object' ? input.bot_pr : null;
   const repoId = String(task?.repository_id ?? '');
-  const botIdentity = resolveBotIdentity(store, repoId, {
+  const botIdentity = await resolveBotIdentity(store, repoId, {
     login: typeof input?.target_meta?.bot_login === 'string' ? input.target_meta.bot_login : null,
     actorId: input?.target_meta?.bot_actor_id ?? null,
   });
@@ -211,7 +211,7 @@ export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
   const botPullRequest = isPrTarget
     ? (typeof input?.target_meta?.bot_pull_request === 'boolean'
         ? input.target_meta.bot_pull_request
-        : Boolean(botPr?.number) || isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
+        : Boolean(botPr?.number) || await isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
     : undefined;
   const shaLabel = baseSha ? baseSha.slice(0, 12) : 'unknown';
   const branchLabel = baseBranch ? `'${baseBranch}'` : 'the repository default branch';
@@ -246,18 +246,18 @@ export function buildDeliveryContext(store: Store, task: Row): DeliveryContext {
 }
 
 /** Deterministically builds top-level QA delivery handoff (never folded by boundedCandidate). */
-export function buildDeliveryHandoff(
+export async function buildDeliveryHandoff(
   store: Store,
   task: Row,
   candidate: Candidate,
   liveHeadSha?: string | null,
-): DeliveryHandoff {
+): Promise<DeliveryHandoff> {
   const input = taskInput(store, safeParseJson(task?.input));
   let contract: any = input?.contract ?? null;
   try {
-    contract = new TaskRecords(store).get(String(task.id)).contract ?? contract;
+    contract = (await new TaskRecords(store).get(String(task.id))).contract ?? contract;
   } catch { /* ignore */ }
-  const writes = resolveTaskWrites(store, task);
+  const writes = await resolveTaskWrites(store, task);
   const intended = resolveIntendedDelivery(task, contract, writes);
   const target = resolveTarget(task, input);
 
@@ -320,14 +320,10 @@ export function buildDeliveryHandoff(
   const changes: ChangeSummary | null = currentFiles && snapshotFiles ? summarizeFileChanges(currentFiles, snapshotFiles) : null;
 
   // Read latest delivery_nominated or manager_direct_delivery event if it corresponds to this candidate.
-  const nomRow = store.get(
-    "SELECT id,type,data FROM task_history WHERE task_id=? AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1",
-    task.id,
-  );
-  const latestWorkerId = store.get(
-    "SELECT max(id) id FROM task_history WHERE task_id=? AND type='role_result' AND json_extract(data,'$.role') NOT IN ('manager','qa')",
-    task.id,
-  )?.id;
+  const [nomRow] = await store.pg.sql`SELECT id,type,data FROM task_history WHERE task_id=${String(task.id)}
+    AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1`;
+  const latestWorkerId = (await store.pg.sql`SELECT max(id) AS id FROM task_history WHERE task_id=${String(task.id)}
+    AND type='role_result' AND task_history_field(data,'role') NOT IN ('manager','qa')`)[0]?.id;
   const nomData = nomRow && (latestWorkerId == null || Number(nomRow.id) >= Number(latestWorkerId))
     ? safeParseJson(nomRow.data)
     : null;
@@ -350,7 +346,7 @@ export function buildDeliveryHandoff(
     null;
 
   const repoId = String(task?.repository_id ?? '');
-  const botIdentity = resolveBotIdentity(store, repoId, {
+  const botIdentity = await resolveBotIdentity(store, repoId, {
     login: typeof input?.target_meta?.bot_login === 'string' ? input.target_meta.bot_login : null,
     actorId: input?.target_meta?.bot_actor_id ?? null,
   });
@@ -360,7 +356,7 @@ export function buildDeliveryHandoff(
   const botPullRequest = isPrTarget
     ? (typeof input?.target_meta?.bot_pull_request === 'boolean'
         ? input.target_meta.bot_pull_request
-        : Boolean(botPr?.number) || isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
+        : Boolean(botPr?.number) || await isBotPullRequest(store, repoId, prTargetNumber, { prAuthorId: input?.object?.user?.id, botActorId: botIdentity.bot_actor_id }))
     : undefined;
 
   return {

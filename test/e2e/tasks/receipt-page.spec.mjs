@@ -2,6 +2,8 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { managementFixture, command } from '../../fixtures/management-fixture.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #235: a command receipt used to live only inside the transcript card. Opening it as its own address renders the same
 // command structurally — who ran it, on which project, what changed, the recorded diff and the result — from the one
 // GET /api/management/commands/<id> the console already exposes. The page is read-only: it never re-runs or reconciles a
@@ -77,7 +79,7 @@ test('a receipt from another member uses a neutral name instead of an opaque pri
   try {
     const receipt = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Inspect the original records.' })).value;
     const otherPrincipal = 'f'.repeat(48);
-    f.h.store.run('UPDATE management_commands SET principal_id=? WHERE id=?', otherPrincipal, receipt.id);
+    await seed(f.h.store, 'UPDATE management_commands SET principal_id=? WHERE id=?', otherPrincipal, receipt.id);
     await login(page, f);
     const panel = await open(page, f, receipt.id);
     const initiator = panel.locator('[data-receipt-initiator]');
@@ -91,7 +93,7 @@ test('a failed command says why it did not run instead of showing the bare serve
   const f = await managementFixture();
   try {
     // A delivered task cannot be paused again: the server records the refusal on the receipt.
-    f.h.store.run("UPDATE tasks SET status='completed' WHERE id='blocked'");
+    await seed(f.h.store, "UPDATE tasks SET status='completed' WHERE id='blocked'");
     const receipt = (await command(f.admin, 'task.pause', { project_id: '101', task_id: 'blocked' }, {})).value;
     expect(receipt.state).toBe('failed');
     expect(receipt.result.error).toBe('task_already_delivered');
@@ -115,9 +117,9 @@ test('a receipt recorded as unknown and one recorded as rejected are told apart'
     const unknown = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Later prompt.' })).value;
     // The server writes these two states itself: `unknown` when an external call may have landed, `rejected` only on
     // receipts recorded before the approval flow was retired (#312). The fixture records both as the server would.
-    f.h.store.run("UPDATE management_commands SET state='unknown', result=? WHERE id=?", JSON.stringify({ error: 'external_result_unknown', reconcile_required: true }), unknown.id);
+    await seed(f.h.store, "UPDATE management_commands SET state='unknown', result=? WHERE id=?", JSON.stringify({ error: 'external_result_unknown', reconcile_required: true }), unknown.id);
     const rejected = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Refused prompt.' })).value;
-    f.h.store.run("UPDATE management_commands SET state='rejected' WHERE id=?", rejected.id);
+    await seed(f.h.store, "UPDATE management_commands SET state='rejected' WHERE id=?", rejected.id);
     await login(page, f);
     const unknownPanel = await open(page, f, unknown.id);
     await expect(unknownPanel.locator('[data-receipt-state]')).toHaveText('结果待确认');
@@ -156,9 +158,9 @@ test('the receipt card in the transcript links to that same receipt page', async
     await expect(panel.locator('[data-receipt-state]')).toHaveText('已执行');
     await expect(panel).toContainText('agent-test-zone/admin-fixture-101');
     // Opening the record is a read: the transcript that produced it is left behind, not re-run.
-    const written = f.h.store.get('SELECT count(*) AS n FROM management_commands WHERE id=?', commandId).n;
+    const written = copyGet(f.h.store, 'SELECT count(*) AS n FROM management_commands WHERE id=?', commandId).n;
     expect(written).toBe(1);
-    expect(f.h.store.get('SELECT state FROM management_commands WHERE id=?', commandId).state).toBe('succeeded');
+    expect(copyGet(f.h.store, 'SELECT state FROM management_commands WHERE id=?', commandId).state).toBe('succeeded');
   } finally { await f.close(); }
 });
 

@@ -3,6 +3,7 @@ import { historyData, logContent, unreadable } from '../storage/payloads.js';
 import type { Store } from '../storage/database.js';
 import { sha } from '../agent/common.js';
 import type { Candidate, Evidence } from './service.js';
+import { oldRows } from './repo/shape.js';
 
 /** Keep prompts bounded while the original observation remains addressable and hash-bound. */
 export function observation(source:string,version:string,raw:string):Evidence {
@@ -26,18 +27,22 @@ export function boundedCandidate(candidate:Candidate|null){
   }).reverse();
   return {...candidate,artifacts:candidate.artifacts.map(artifact=>({...artifact,...(artifact.content===undefined?{}:{content:content(artifact.content)})})),evidence};
 }
-export function readEvidence(store:Store,taskId:string,candidate:Candidate,args:any,access?:MemoryAccess){
+export async function readEvidence(store:Store,taskId:string,candidate:Candidate,args:any,access?:MemoryAccess){
   const error=(code:string)=>({error:code,requested_source:args?.source,candidate_id:candidate.id,revision:candidate.revision,offered_sources:candidate.evidence.slice(-20).map(({source,version,verified})=>({source,version,verified})),discovery:{tool:'read_evidence',task_ref:'task:'+taskId},instruction:'Only offered, authorized observations are readable here. Choose among offered_sources; task-reading tools, when available, expose shared publication/version facts. You decide whether to query another source or obtain new evidence.'});
   const evidence=candidate.evidence.find(e=>e.source===args?.source);
   const source=String(args?.source||''),[kind,id]=source.split(':');
   if(!id||id.length>128)return error('invalid_evidence_source');
   if(!evidence&&kind!=='task_history')return error('evidence_not_offered');
-  const row=kind==='task_history'?store.get('SELECT data AS raw,data,type FROM task_history WHERE task_id=? AND id=?',taskId,id!):kind==='task_log'?store.get('SELECT content AS raw,content,content_ref FROM task_logs WHERE task_id=? AND id=?',taskId,id!):null;
+  const sql=store.pg.sql;
+  // A timeline id is a bigint: any other text names no row.
+  const row:any=kind==='task_history'?(/^\d{1,18}$/.test(id)?oldRows(await sql`SELECT data AS raw,data,type FROM task_history WHERE task_id=${taskId} AND id=${id}`)[0]:undefined)
+    :kind==='task_log'?oldRows(await sql`SELECT content AS raw,content,content_ref FROM task_logs WHERE task_id=${taskId} AND id=${id}`)[0]:null;
   if(!row)return error('raw_evidence_unavailable');
   // A body in a trajectory file reads as the text it was recorded with, so digests taken before still match.
-  try{row.raw=kind==='task_log'?logContent(store,row):historyData(store,row);}catch{return error('raw_evidence_unavailable');}
+  try{row.raw=kind==='task_log'?await logContent(store,row):await historyData(store,row);}catch{return error('raw_evidence_unavailable');}
   let data:any;try{data=JSON.parse(row.raw);}catch{data={};}
-  const verification=!evidence&&row.type==='acceptance_evidence'&&data&&typeof data.evaluation_id==='string'?store.get("SELECT data FROM task_history WHERE task_id=? AND type='acceptance_started' AND json_extract(data,'$.evaluation_id')=? AND json_extract(data,'$.candidate_id')=? AND json_extract(data,'$.revision')=?",taskId,data.evaluation_id,candidate.id,candidate.revision):null;
+  const verification=!evidence&&row.type==='acceptance_evidence'&&data&&typeof data.evaluation_id==='string'?(await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='acceptance_started'
+    AND task_history_field(data,'evaluation_id')=${data.evaluation_id} AND task_history_field(data,'candidate_id')=${candidate.id} AND task_history_field(data,'revision')=${String(candidate.revision)} LIMIT 1`)[0]:null;
   if(!evidence&&row.type!=='execution_evidence'&&!verification)return error('evidence_not_offered');
   if(evidence&&(evidence.result as any)?.digest!==sha(row.raw))return error('evidence_digest_changed');
   void access;
@@ -49,16 +54,20 @@ export function readEvidence(store:Store,taskId:string,candidate:Candidate,args:
 }
 
 /** Compact facts from previous attempts at this exact candidate; never model messages or prior opinions. */
-export function previousVerificationEvidence(store:Store,taskId:string,candidate:Candidate){
-  return store.all(`SELECT h.id,h.data,h.created_at,s.data binding FROM task_history h JOIN task_history s
-    ON s.task_id=h.task_id AND s.type='acceptance_started' AND json_extract(s.data,'$.evaluation_id')=task_history_field(h.data,'evaluation_id')
-    WHERE h.task_id=? AND h.type='acceptance_evidence' AND task_history_field(h.data,'name') IN ('read_file','run_command','policy_validation','read_related_artifact') AND json_extract(s.data,'$.candidate_id')=? AND json_extract(s.data,'$.revision')=?
-    ORDER BY h.id DESC LIMIT 60`,taskId,candidate.id,candidate.revision).reverse().map(row=>{
-      const raw=historyData(store,row),data=JSON.parse(raw),binding=JSON.parse(row.binding),result=data.result||{};
-      return {source:'task_history:'+row.id,digest:sha(raw),observed_at:row.created_at,name:data.name,
+export async function previousVerificationEvidence(store:Store,taskId:string,candidate:Candidate){
+  const rows=oldRows(await store.pg.sql`SELECT h.id,h.data,h.created_at,s.data binding FROM task_history h JOIN task_history s
+    ON s.task_id=h.task_id AND s.type='acceptance_started' AND task_history_field(s.data,'evaluation_id')=task_history_field(h.data,'evaluation_id')
+    WHERE h.task_id=${taskId} AND h.type='acceptance_evidence' AND task_history_field(h.data,'name') IN ('read_file','run_command','policy_validation','read_related_artifact')
+      AND task_history_field(s.data,'candidate_id')=${candidate.id} AND task_history_field(s.data,'revision')=${String(candidate.revision)}
+    ORDER BY h.id DESC LIMIT 60`).reverse();
+  const out=[];
+  for(const row of rows){
+      const raw=await historyData(store,row),data=JSON.parse(raw),binding=JSON.parse(String(row.binding)),result=data.result||{};
+      out.push({source:'task_history:'+row.id,digest:sha(raw),observed_at:row.created_at,name:data.name,
         candidate_id:binding.candidate_id,revision:binding.revision,version:result.version||binding.source_tree||'unknown',
         arguments:{path:data.arguments?.path,command:String(data.arguments?.command||data.command||'').slice(0,200)},
         exit_code:result.exit_code,error:result.error,timed_out:result.timed_out,truncated:result.truncated,
-        preview:typeof result.output==='string'?result.output.slice(-1000):typeof result.content==='string'?result.content.slice(0,500):JSON.stringify(result).slice(0,500)};
-    });
+        preview:typeof result.output==='string'?result.output.slice(-1000):typeof result.content==='string'?result.content.slice(0,500):JSON.stringify(result).slice(0,500)});
+  }
+  return out;
 }

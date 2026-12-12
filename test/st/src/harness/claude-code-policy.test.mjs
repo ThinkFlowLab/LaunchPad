@@ -16,6 +16,8 @@ import { claudeCodeRuntime, ClaudeJsonStream } from '../../../../dist/harness/cl
 import { claudeBinary } from '../../../../dist/harness/claude-code.js';
 import { contentHash } from '../../../../dist/roles/protocol.js';
 import { claudeFixture, tool, model } from '../../../fixtures/claude-code-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 test('platform Claude Code uniformly uses the passthrough gateway and rejects non-Anthropic provider protocols upfront', async t => {
   const f = await claudeFixture(t, {
@@ -29,8 +31,8 @@ test('platform Claude Code uniformly uses the passthrough gateway and rejects no
   assert.equal(out.result.summary, 'native container tools verified');
   assert.equal(out.result.shellOut, 'written natively by claude_code');
   assert.equal(f.modelCalls, 1);
-  assert.equal(f.s.get("SELECT count(*) n FROM model_requests WHERE accounting_source NOT IN ('codex_events','provider_requests') AND state='received'").n, 1);
-  assert.ok(f.s.get("SELECT count(*) n FROM task_history WHERE type='harness_event' AND json_extract(data,'$.usage')='gateway'").n > 0);
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM model_requests WHERE accounting_source NOT IN ('codex_events','provider_requests') AND state='received'").n, 1);
+  assert.ok(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='harness_event' AND json_extract(data,'$.usage')='gateway'").n > 0);
   // Incompatible non-Anthropic provider protocol fails upfront before launch.
   writeFileSync(f.file, JSON.stringify({ ...f.config, provider: { ...f.config.provider, interfaceType: 'openai-chat-completions' } }));
   await assert.rejects(runRole(f.spec, 'dev', undefined, 'claude_code'), e => e.code === 'harness_model_api_unsupported' && e.state === 'waiting_configuration');
@@ -62,8 +64,8 @@ test('#1171 Claude Code explicitly strips inherited CLAUDE_CODE_ADDITIONAL_DIREC
   const trustedLaunch = JSON.parse(readFileSync(join(f.cliHome(f.state('dev')), 'launch.json'), 'utf8'));
   assert.ok(trustedLaunch.env_names.includes('CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD'));
 
-  f.s.run("UPDATE tasks SET kind='review.pr', input=? WHERE id='t'", JSON.stringify({ checkout_trusted: false }));
-  f.spec.task = f.s.get("SELECT * FROM tasks WHERE id='t'");
+  await seed(f.s, "UPDATE tasks SET kind='review.pr', input=? WHERE id='t'", JSON.stringify({ checkout_trusted: false }));
+  f.spec.task = copyGet(f.s, "SELECT * FROM tasks WHERE id='t'");
   await runRole(f.spec, 'reviewer', undefined, 'claude_code');
   const untrustedLaunch = JSON.parse(readFileSync(join(f.cliHome(f.state('reviewer')), 'launch.json'), 'utf8'));
   assert.ok(
@@ -76,13 +78,13 @@ test('#1260 Claude Code local_config mode injects zero platform model config, st
   const f = await claudeFixture(t);
   const admin = { id: 'admin', role: 'project_admin', repositories: ['r'] };
   const url = new URL('http://local/api/repositories/r/roles');
-  roleApi(f.s, admin, 'PUT', url, {
-    expected_revision: roleApi(f.s, admin, 'GET', url, {}).revision,
+  await roleApi(f.s, admin, 'PUT', url, {
+    expected_revision: (await roleApi(f.s, admin, 'GET', url, {})).revision,
     enabled: true,
     roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code', model_source: 'local_config' } }],
   });
   // Even with no platform model configured on the project, local_config resolves without error.
-  f.s.run("UPDATE policies SET model_id=NULL WHERE repository_id='r'");
+  await seed(f.s, "UPDATE policies SET model_id=NULL WHERE repository_id='r'");
 
   // 1. Without /workspace/home/.claude config files -> fails closed with claude_local_config_missing, never falls back to platform model!
   await assert.rejects(runRole(f.spec, 'dev'), e => e.code === 'claude_local_config_missing' && e.state === 'waiting_configuration');
@@ -105,7 +107,7 @@ test('#1260 Claude Code local_config mode injects zero platform model config, st
     assert.equal(launch.env_names.includes(forbidden), false, `must not inject ${forbidden}`);
   }
   assert.equal(launch.args.includes('--model'), false, 'must not inject --model');
-  const tokenRow = f.s.get('SELECT capabilities FROM role_run_tokens ORDER BY rowid DESC LIMIT 1');
+  const tokenRow = copyGet(f.s, 'SELECT capabilities FROM role_run_tokens ORDER BY rowid DESC LIMIT 1');
   assert.ok(tokenRow && !JSON.parse(tokenRow.capabilities).includes('model:invoke'), 'local_config must omit model:invoke capability from run token');
   assert.equal(launch.args[launch.args.indexOf('--setting-sources') + 1], 'user', 'passes --setting-sources user in local_config mode');
   // Staged copies were present with 0600 permissions during launch.
@@ -121,15 +123,15 @@ test('#1260 Claude Code local_config mode injects zero platform model config, st
   assert.equal(existsSync(join(sessionClaudeDir, 'projects', 'fixture')), true, 'session transcript preserved');
   assert.equal(existsSync(join(homeClaudeDir, 'settings.json')), true, 'source file in /workspace/home preserved');
   assert.equal(st.model, 'claude-custom-local-4-5');
-  assert.equal(JSON.stringify(f.s.all('SELECT data FROM task_history')).includes('local-only-secret-token'), false);
+  assert.equal(JSON.stringify(copyAll(f.s, 'SELECT data FROM task_history')).includes('local-only-secret-token'), false);
 });
 
 test('#1359 Claude Code loads pinned skills via --plugin-dir from skill-store and reports skills in session_bound', async t => {
   const f = await claudeFixture(t);
   const admin = { id: 'admin', role: 'project_admin', repositories: ['r'] };
   const url = new URL('http://local/api/repositories/r/roles');
-  roleApi(f.s, admin, 'PUT', url, {
-    expected_revision: roleApi(f.s, admin, 'GET', url, {}).revision,
+  await roleApi(f.s, admin, 'PUT', url, {
+    expected_revision: (await roleApi(f.s, admin, 'GET', url, {})).revision,
     enabled: true,
     skills: [{ id: 'team-kit', source: { type: 'inline', files: [{ path: 'SKILL.md', content: '---\nname: team-kit\ndescription: Team conventions.\n---\nFollow conventions.' }] } }],
     roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code' }, skill_bundle_ref: { id: 'team-kit' } }],
@@ -144,7 +146,7 @@ test('#1359 Claude Code loads pinned skills via --plugin-dir from skill-store an
   const pluginDir = launch.args[pluginIdx + 1];
   assert.ok(existsSync(join(pluginDir, '.claude-plugin', 'plugin.json')), 'plugin manifest must exist');
   assert.ok(existsSync(join(pluginDir, 'skills', 'team-kit', 'SKILL.md')), '1-level skill directory must exist');
-  const bound = f.s.all("SELECT data FROM task_history WHERE type='harness_event'").map(r => JSON.parse(r.data)).find(e => e.type === 'session_bound');
+  const bound = copyAll(f.s, "SELECT data FROM task_history WHERE type='harness_event'").map(r => JSON.parse(r.data)).find(e => e.type === 'session_bound');
   assert.deepEqual(bound.skills, ['bot:team-kit']);
 });
 
@@ -154,10 +156,10 @@ test('a Claude Code run paused at its next model request resumes its native sess
   const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
   t.after(() => safeShutdown.reset());
   const f = await claudeFixture(t, { mode: 'pause', respond: async (_req, res) => { res.writeHead(500); res.end('{}'); } });
-  const reads = () => f.s.get("SELECT count(*) n FROM task_history WHERE type='tool_started' AND json_extract(data,'$.name')='read_task_record'").n;
+  const reads = () => copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='tool_started' AND json_extract(data,'$.name')='read_task_record'").n;
   safeShutdown.begin({ waitMs: 60_000, by: 'test' });
   await assert.rejects(runRole(f.spec, 'dev', undefined, 'claude_code'), error => error.code === 'maintenance_paused');
-  const state = f.state(), run = f.s.get("SELECT status,stop_reason FROM task_runs WHERE role='dev'");
+  const state = f.state(), run = copyGet(f.s, "SELECT status,stop_reason FROM task_runs WHERE role='dev'");
   assert.deepEqual([run.status, run.stop_reason], ['stopped', 'maintenance_paused']);
   assert.equal(f.modelCalls, 0, 'the held request was never forwarded');
   assert.equal(reads(), 1);
@@ -171,5 +173,5 @@ test('a Claude Code run paused at its next model request resumes its native sess
   assert.equal(JSON.parse(readFileSync(join(f.cliHome(f.state()), 'launch.json'), 'utf8')).resumed, true);
   assert.equal(readFileSync(join(f.cliHome(f.state()), 'resume-message.txt'), 'utf8'), maintenanceResumeMessage);
   assert.equal(reads(), 1, 'no tool ran twice');
-  assert.equal(f.s.get("SELECT recovery_mode FROM task_runs WHERE role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'native_resume');
+  assert.equal(copyGet(f.s, "SELECT recovery_mode FROM task_runs WHERE role='dev' ORDER BY rowid DESC LIMIT 1").recovery_mode, 'native_resume');
 });

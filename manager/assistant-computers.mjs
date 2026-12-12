@@ -3,6 +3,7 @@ import { lstat } from 'node:fs/promises';
 import { ManagerError } from './docker.mjs';
 import { CONSERVATIVE_FALLBACK_CPUS, CONSERVATIVE_FALLBACK_MEMORY_MB, clampMemoryToHost, hostMemoryCap, resourceBounds, validResource } from './computer-resources.mjs';
 import { logFailure, validateCall as validateProjectCall } from './projects.mjs';
+import { readSetting, updateSetting } from './settings.mjs';
 import { SSH_AGENT_TYPES, SSH_COMMAND_TYPES, validSshGrant } from '../runner/ssh-config.mjs';
 import { SECRET_AGENT_TYPES, SECRET_COMMAND_TYPES, validSecretGrant } from '../runner/secret-config.mjs';
 
@@ -149,59 +150,9 @@ export class AssistantComputers {
     this.maxHoldersPerOwner = Number.isSafeInteger(holderLimit) && holderLimit >= 1 ? holderLimit : maxHoldersPerOwner;
     // owner -> lease; owner -> pending removal; owner -> serialized operations; owner -> serialized SSH config sync; waiting: owners queued for capacity.
     this.leases = new Map(); this.removing = new Map(); this.locks = new Map(); this.sshLocks = new Map(); this.waiting = [];
-    this.db.exec('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
-    // Saving used to store every key, defaults included, so a saved idle time of 5 minutes is the old default rather than a
-    // choice: once, it follows the new default (#1254). A value saved from now on is kept as given.
-    // The marker keeps what was replaced, and the log says so.
-    if (!this.db.prepare("SELECT 1 FROM settings WHERE key='assistant_idle_default'").get()) {
-      const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : null;
-      const replaced = values?.idle_minutes === 5;
-      if (replaced) { delete values.idle_minutes; this.db.prepare("UPDATE settings SET value=? WHERE key='assistant_computers'").run(JSON.stringify(values)); }
-      this.db.prepare("INSERT INTO settings VALUES('assistant_idle_default',?)").run(JSON.stringify({ default: assistantDefaults.idle_minutes, replaced: replaced ? 5 : null, at: new Date().toISOString() }));
-      if (replaced) console.log(`[manager] assistant computers: the stored idle time of 5 minutes (the old default) now follows the default of ${assistantDefaults.idle_minutes} minutes`);
-    }
-    // Older saves stored every resource key including the old defaults (2048 MiB RAM, 512 MiB /tmp & /workspace).
-    // Drop those legacy default values once so upgraded deployments follow the new 16 GiB / 20 GiB defaults (#1279).
-    if (!this.db.prepare("SELECT 1 FROM settings WHERE key='assistant_resource_defaults_20g_16g'").get()) {
-      const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : null;
-      const legacy = { memory_mb: 2048, tmp_mb: 512, workspace_mb: 512 };
-      const replaced = {};
-      if (values) {
-        for (const [k, oldVal] of Object.entries(legacy)) {
-          if (values[k] === oldVal) { delete values[k]; replaced[k] = oldVal; }
-        }
-        if (Object.keys(replaced).length) {
-          this.db.prepare("UPDATE settings SET value=? WHERE key='assistant_computers'").run(JSON.stringify(values));
-        }
-      }
-      this.db.prepare("INSERT INTO settings VALUES('assistant_resource_defaults_20g_16g',?)").run(JSON.stringify({ replaced, at: new Date().toISOString() }));
-    }
-    // #1555: Unify baseline CPU, memory, PIDs and egress under global `computer_defaults`.
-    // Drop any legacy per-assistant baseline overrides once so upgraded deployments inherit the single global source of truth,
-    // while preserving assistant-unique timers, capacity, and ephemeral /workspace & /tmp soft limits.
-    if (!this.db.prepare("SELECT 1 FROM settings WHERE key='assistant_unified_computer_defaults'").get()) {
-      const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : null;
-      const migrated = {};
-      if (values && typeof values === 'object') {
-        for (const key of assistantSharedKeys) {
-          if (Object.hasOwn(values, key)) {
-            migrated[key] = values[key];
-            delete values[key];
-          }
-        }
-        if (Object.keys(migrated).length) {
-          this.db.prepare("UPDATE settings SET value=? WHERE key='assistant_computers'").run(JSON.stringify(values));
-        }
-      }
-      this.db.prepare("INSERT INTO settings VALUES('assistant_unified_computer_defaults',?)").run(JSON.stringify({ migrated_overrides: migrated, at: new Date().toISOString() }));
-      if (Object.keys(migrated).length) {
-        const summary = Object.entries(migrated).map(([k, v]) => `${k}=${v}`).join(', ');
-        console.log(`[manager] assistant computers: migrated legacy per-assistant overrides (${summary}) to inherit unified global computer_defaults`);
-      }
-    }
   }
-  effectiveGlobal() {
-    const g = this.globalEnvironment?.();
+  async effectiveGlobal() {
+    const g = await this.globalEnvironment?.();
     return {
       image: g?.image || this.image,
       tag: g?.tag || null,
@@ -218,9 +169,9 @@ export class AssistantComputers {
   }
   // Assistant-unique settings (timers, capacity, ephemeral /workspace & /tmp soft limits) live in `assistant_computers`;
   // baseline CPU, memory, PIDs and egress are always inherited from unified global `computer_defaults` (#1555).
-  settings() {
-    const saved = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), values = saved ? JSON.parse(saved.value) : {};
-    const shared = this.effectiveGlobal().defaults;
+  async settings() {
+    const values = await readSetting(this.db, 'assistant_computers') ?? {};
+    const shared = (await this.effectiveGlobal()).defaults;
     const baseline = { ...assistantBaselineDefaults, ...(shared ? Object.fromEntries(assistantSharedKeys.filter(k => shared[k] !== undefined).map(k => [k, shared[k]])) : {}) };
     const own = Object.fromEntries(assistantOwnKeys.map(key => [key, values[key] ?? assistantOwnDefaults[key]]));
     return { ...own, ...baseline };
@@ -246,8 +197,8 @@ export class AssistantComputers {
     const host = await this.host();
     const publicHost = host?.cpus ? { cpus: host.cpus, memory_mb: host.memory_mb } : null;
     const hostCapMb = host?.memory_mb ? hostMemoryCap(host.memory_mb) : (host?.fallback_cap_mb ?? null);
-    const globalEnv = this.effectiveGlobal();
-    const configured = this.settings();
+    const globalEnv = await this.effectiveGlobal();
+    const configured = await this.settings();
     const effectiveMemoryMb = clampMemoryToHost(configured.memory_mb, host);
     const effective = { ...configured, memory_mb: effectiveMemoryMb };
     const hostClamped = effectiveMemoryMb !== configured.memory_mb ? { memory_mb: effectiveMemoryMb, host_cap_mb: hostCapMb } : null;
@@ -273,7 +224,7 @@ export class AssistantComputers {
     };
   }
   async cleanupEgressNetworkIfUnused() {
-    if (!this.settings().egress && !this.removing.size && ![...this.leases.values()].some(l => l.egress)) {
+    if (!(await this.settings()).egress && !this.removing.size && ![...this.leases.values()].some(l => l.egress)) {
       await this.removeNetwork();
     }
   }
@@ -284,9 +235,7 @@ export class AssistantComputers {
   async setSettings(input) {
     validateAssistantSettings(input);
     // Persist only assistant-unique keys; baseline CPU/memory/PIDs/egress are owned by global `computer_defaults`.
-    const row = this.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get(), saved = row ? JSON.parse(row.value) : {};
-    const kept = Object.fromEntries(Object.entries(saved).filter(([key]) => key in assistantOwnDefaults));
-    this.db.prepare("INSERT INTO settings VALUES('assistant_computers',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify({ ...kept, ...input }));
+    await updateSetting(this.db, 'assistant_computers', saved => ({ ...Object.fromEntries(Object.entries(saved ?? {}).filter(([key]) => key in assistantOwnDefaults)), ...input }));
     return this.settingsView();
   }
   validate(owner) { if (!ownerPattern.test(owner || '')) throw new ManagerError('invalid_assistant_owner', 400); }
@@ -460,7 +409,7 @@ export class AssistantComputers {
       running_operations: runningOperations,
     };
   }
-  list() { return { computers: [...this.leases.values()].filter(l => l.state !== 'creating').map(l => this.view(l)), waiting: this.waiting.length, settings: this.settings() }; }
+  async list() { return { computers: [...this.leases.values()].filter(l => l.state !== 'creating').map(l => this.view(l)), waiting: this.waiting.length, settings: await this.settings() }; }
   /** Inspected facts of the owner's container, for the control plane's own policy check and for tests. */
   async inspect(owner) {
     const container = await this.docker.request('GET', `/containers/${this.name(owner)}/json`);
@@ -487,7 +436,7 @@ export class AssistantComputers {
     const done = previous.then(() => this.docker.request('DELETE', `/containers/${containerName}?force=true`))
       .then(() => this.runnerSocket?.cleanup(containerName))
       .then(() => this.removeScratchVolumes(lease.owner))
-      .then(() => { if (this.db.isOpen && !this.settings().egress && ![...this.leases.values()].some(l => l.egress)) return this.removeNetwork(); })
+      .then(async () => { if (!(await this.settings()).egress && ![...this.leases.values()].some(l => l.egress)) return this.removeNetwork(); })
       .catch(error => logFailure(`assistant computer ${lease.owner} removal (${reason}) failed`, error))
       .finally(() => { if (this.removing.get(lease.owner) === done) this.removing.delete(lease.owner); });
     this.removing.set(lease.owner, done);
@@ -517,7 +466,7 @@ export class AssistantComputers {
     const projectToolsSignature = JSON.stringify(projectTools);
     if (!turnPattern.test(turn || '') || !/^[a-f0-9]{16,128}$/.test(fence || '') || !Number.isSafeInteger(generation) || generation < 1 || !['rw', 'ro'].includes(mode)) throw new ManagerError('invalid_assistant_request', 400);
     return this.lock(owner, async () => {
-      const now = Date.now(), settings = this.settings(), globalEnv = this.effectiveGlobal();
+      const now = Date.now(), settings = await this.settings(), globalEnv = await this.effectiveGlobal();
       const host = await this.host();
       const effectiveResources = { ...resourcesOf(settings), memory_mb: clampMemoryToHost(settings.memory_mb, host) };
       let targetImage = globalEnv.image;
@@ -636,7 +585,7 @@ export class AssistantComputers {
         this.discard(lease, 'replaced');
       }
       // Disk free-space admission (#1279): ephemeral /workspace and /tmp volumes share the host Docker data disk with
-      // manager.sqlite and the control plane. Reclaim idle scratch volumes first, then fail closed if still below reserve.
+      // the manager's data and the control plane. Reclaim idle scratch volumes first, then fail closed if still below reserve.
       if (this.disk?.check()?.low) {
         const idles = [...this.leases.values()].filter(l => l.state === 'idle' && l.owner !== owner);
         if (idles.length) {
@@ -662,7 +611,7 @@ export class AssistantComputers {
       if (hostCapMb !== null) {
         const busyLeases = [...this.leases.values()].filter(l => l.owner !== owner && (l.state === 'busy' || l.state === 'creating'));
         const busyMemoryMb = busyLeases.reduce((sum, l) => sum + (l.resources?.memory_mb || 0), 0);
-        const projectAllocatedMb = Math.max(0, Number(this.allocatedMemoryMb?.()) || 0);
+        const projectAllocatedMb = Math.max(0, Number(await this.allocatedMemoryMb?.()) || 0);
         const aggregateBudgetMb = Math.max(0, hostCapMb * AGGREGATE_MEMORY_OVERCOMMIT - projectAllocatedMb);
         if (busyMemoryMb + effectiveResources.memory_mb > aggregateBudgetMb) {
           const position = this.ticket(owner, turn);
@@ -945,7 +894,7 @@ export class AssistantComputers {
   }
   /** Every few seconds: idle timers, abandoned holders/turns and containers idle past their lifetime. */
   async check() {
-    const now = Date.now(), { idle_minutes: idle, max_lifetime_minutes: lifetime } = this.settings();
+    const { idle_minutes: idle, max_lifetime_minutes: lifetime } = await this.settings(), now = Date.now();
     this.waiting = this.waiting.filter(t => now - t.seen < ticketMs);
     const expired = [];
     const toPrune = [];

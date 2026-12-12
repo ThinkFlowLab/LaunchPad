@@ -37,13 +37,13 @@ function parseNonNegativeInt(raw: string | null, fallback: number, max: number):
  * Super-admin-only HTTP API for the platform Feedback Box.
  * Every endpoint enforces `superAdmin(user)` before touching SQLite or payload files.
  */
-export function feedbackApi(
+export async function feedbackApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
-): Json | undefined {
+): Promise<Json | undefined> {
   const path = url.pathname;
   if (path !== '/api/feedback' && !path.startsWith('/api/feedback/')) return undefined;
   superAdmin(user);
@@ -57,7 +57,7 @@ export function feedbackApi(
       } as unknown as Json;
     }
     if (method === 'PUT') {
-      const saved = saveFeedbackSettings(store, user.id, input);
+      const saved = await saveFeedbackSettings(store, user.id, input);
       return {
         settings: saved,
         defaults: feedbackDefaults,
@@ -110,7 +110,7 @@ export function feedbackApi(
     const offset = parseNonNegativeInt(q.get('offset'), 0, 1_000_000);
     const limit = Math.max(1, parseNonNegativeInt(q.get('limit'), 20, 100));
 
-    const page = listFeedbackEntries(store, {
+    const page = await listFeedbackEntries(store, {
       status,
       category,
       severity,
@@ -123,8 +123,8 @@ export function feedbackApi(
     });
     return {
       ...page,
-      counts: feedbackStatusCounts(store),
-      repositories: listFeedbackRepositories(store),
+      counts: await feedbackStatusCounts(store),
+      repositories: await listFeedbackRepositories(store),
       settings: feedbackSettings(store),
     } as unknown as Json;
   }
@@ -134,11 +134,11 @@ export function feedbackApi(
   const id = match[1]!;
 
   if (method === 'GET') {
-    const entry = getFeedbackEntry(store, id);
+    const entry = await getFeedbackEntry(store, id);
     if (!entry) return fail(404, 'feedback_not_found');
     const payload = readFeedbackPayload(store, entry.id, entry.payload_sha256);
-    const repositoryDeleted = Boolean(entry.repository_id && !store.get('SELECT 1 FROM repositories WHERE id=?', entry.repository_id));
-    const taskExists = Boolean(entry.task_id && store.get('SELECT 1 FROM tasks WHERE id=?', entry.task_id));
+    const repositoryDeleted = Boolean(entry.repository_id && !(await store.pg.sql`SELECT 1 FROM repositories WHERE id=${entry.repository_id}`).length);
+    const taskExists = Boolean(entry.task_id && (await store.pg.sql`SELECT 1 FROM tasks WHERE id=${entry.task_id}`).length);
     return {
       entry: {
         ...entry,
@@ -168,12 +168,12 @@ export function feedbackApi(
         fail(400, 'feedback_invalid_field', 'triage_note');
       }
     }
-    const updated = updateFeedbackTriage(store, id, user.id, user.username || user.id, patch);
+    const updated = await updateFeedbackTriage(store, id, user.id, user.username || user.id, patch);
     return { entry: updated } as unknown as Json;
   }
 
   if (method === 'DELETE') {
-    return deleteFeedbackEntry(store, id, user.id) as unknown as Json;
+    return await deleteFeedbackEntry(store, id, user.id) as unknown as Json;
   }
 
   return fail(405, 'method_not_allowed');

@@ -1,3 +1,4 @@
+import { copyGet, copyAll } from '../../fixtures/identity-copies.mjs';
 import { test, expect } from '@playwright/test';
 import { releaseFixture, run, target, previous, other, writes } from '../../fixtures/release-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
@@ -23,8 +24,8 @@ test('项目页完整 beta 发版：确认 SHA、Release lane、草稿编辑和�
     await confirm.click(); const dialog = page.getByRole('dialog'); await expect(dialog).toContainText(target);
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); expect(writes(f.state)).toHaveLength(0);
     await confirm.click(); await dialog.getByRole('button', { name: '确认打标签', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT COUNT(*) n FROM project_releases').n).toBe(1);
-    const record = f.h.store.get('SELECT id FROM project_releases');
+    await expect.poll(() => copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n).toBe(1);
+    const record = copyGet(f.h.store, 'SELECT id FROM project_releases');
     await f.service.worker.process(record.id);
     f.state.runs = [run({ head_branch: 'v1.2.3-beta.1' })];
     f.state.jobs = [{ id: 1, run_id: 800, run_attempt: 1, name: 'release', status: 'completed', conclusion: 'success', html_url: 'https://github.com/fixture/project-101/actions/runs/800/job/1' }];
@@ -70,7 +71,7 @@ test('候选提交已被上一版本包含时说明跳过并禁用确认，已�
     await expect(page.locator('#project-page')).toContainText('没有新变更，跳过本次发布');
     await expect(page.getByRole('button', { name: '确认打标签', exact: true })).toBeDisabled();
     await expect(page.locator('#project-page')).toContainText(existing.value.release.version);
-    expect(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n).toBe(1); expect(writes(f.state)).toHaveLength(0);
+    expect(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n).toBe(1); expect(writes(f.state)).toHaveLength(0);
   } finally { for (const close of cleanup.reverse()) await close(); }
 });
 test('填写的版本不高于上一枚版本标签时提示更高版本并禁用确认', async ({ page }) => {
@@ -87,7 +88,7 @@ test('填写的版本不高于上一枚版本标签时提示更高版本并禁�
     await expect(refused).toHaveClass(/release-check-failed/); await expect(confirm).toBeDisabled();
     await version.fill('v1.2.3'); await page.getByRole('button', { name: '检查候选提交' }).click();
     await expect(panel).toContainText('版本 v1.2.3 高于上一枚版本标签 v1.2.2'); await expect(confirm).toBeEnabled();
-    expect(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n).toBe(0); expect(writes(f.state)).toHaveLength(0);
+    expect(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n).toBe(0); expect(writes(f.state)).toHaveLength(0);
   } finally { for (const close of cleanup.reverse()) await close(); }
 });
 test('已有草稿后跳过同提交的新版本，有新提交时确认并展示第二份草稿', async ({ page }) => {
@@ -120,7 +121,7 @@ test('已有草稿后跳过同提交的新版本，有新提交时确认并展�
       await expect(record).toContainText('草稿待发布'); await expect(record.getByLabel('发行说明草稿')).toBeVisible();
     }
     expect(f.state.releases).toHaveLength(2); expect(f.state.releases.every(release => release.draft === true)).toBe(true);
-    expect(f.state.releases[0]).toEqual(firstDraft); expect(f.h.store.all('SELECT active FROM project_releases').every(row => row.active === 0)).toBe(true);
+    expect(f.state.releases[0]).toEqual(firstDraft); expect(copyAll(f.h.store, 'SELECT active FROM project_releases').every(row => row.active === 0)).toBe(true);
     expect(writes(f.state).some(request => request.body?.draft === false || request.method === 'DELETE')).toBe(false);
   } finally { for (const close of cleanup.reverse()) await close(); }
 });

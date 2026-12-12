@@ -5,9 +5,11 @@ import { rmSync } from 'node:fs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { recordBasis } from '../../../dist/dispatch/basis.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #699: the origin line on a board card (and in the task detail) is one plain sentence: where the work came from and which
 // role took it, with the role page's names. Stored kinds (event / operator / role), role ids and conversation ids stay out.
-const origin = (store, task, kind, from, to, conversation = null, project = '101') => store.run(`INSERT INTO task_origins(task_id,source_kind,project_id,source_role,conversation_id,owner_key,executor_role,config_revision,created_at)
+const origin = async (store, task, kind, from, to, conversation = null, project = '101') => await seed(store, `INSERT INTO task_origins(task_id,source_kind,project_id,source_role,conversation_id,owner_key,executor_role,config_revision,created_at)
   VALUES(?,?,?,?,?,?,?,1,?)`, task, kind, project, from, conversation, 'fixture', to, '2026-10-01T12:00:00.000Z');
 
 test('任务详情和待处理列表的来源用白话写明从哪来、交给了谁', async ({ page }) => {
@@ -16,20 +18,20 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
   page.on('pageerror', error => errors.push(error.message));
   try {
     const { admin, password } = await setup(h), a = await account(admin);
-    await repository(admin, a.id, '101'); await repository(admin, a.id, '202'); boardFixtures(h.store);
+    await repository(admin, a.id, '101'); await repository(admin, a.id, '202'); await boardFixtures(h.store);
     const saved = await admin('/api/repositories/101/roles', 'PUT', { expected_revision: 0, roles: [
       { role_id: 'manager', name: '调度组' }, { role_id: 'dev', name: 'Dev' },
       { role_id: 'custom-checker', name: '复核小组' },
     ] });
     expect(saved.status).toBe(200);
-    origin(h.store, 'foreign-review', 'role', 'manager', 'dev', null, '202');
-    origin(h.store, 'developing', 'event', 'manager', 'dev');
-    origin(h.store, 'source-review', 'role', 'manager', 'retired-role');
-    origin(h.store, 'reviewing', 'operator', null, 'reviewer');
-    origin(h.store, 'developed', 'role', 'dev', 'dev', 'chat-7f3c0000000000000000');
-    origin(h.store, 'failed-review', 'role', 'manager', null);
-    origin(h.store, 'reviewed', 'mystery', 'manager', 'qa');
-    origin(h.store, 'developed-review', 'role', 'manager', 'custom-checker');
+    await origin(h.store, 'foreign-review', 'role', 'manager', 'dev', null, '202');
+    await origin(h.store, 'developing', 'event', 'manager', 'dev');
+    await origin(h.store, 'source-review', 'role', 'manager', 'retired-role');
+    await origin(h.store, 'reviewing', 'operator', null, 'reviewer');
+    await origin(h.store, 'developed', 'role', 'dev', 'dev', 'chat-7f3c0000000000000000');
+    await origin(h.store, 'failed-review', 'role', 'manager', null);
+    await origin(h.store, 'reviewed', 'mystery', 'manager', 'qa');
+    await origin(h.store, 'developed-review', 'role', 'manager', 'custom-checker');
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(h.admin + '/#/tasks/developing');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -53,7 +55,7 @@ test('任务详情和待处理列表的来源用白话写明从哪来、交给�
       }
     }
     // The inbox receives task origin data and shows the same plain-language caption.
-    h.store.run("UPDATE tasks SET status='needs_help' WHERE id='developing'");
+    await seed(h.store, "UPDATE tasks SET status='needs_help' WHERE id='developing'");
     await page.goto(h.admin + '/#/inbox/all');
     await expect(page.locator('[data-task-id="developing"]')).toContainText('来源：GitHub 事件 · 调度组交给Dev');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -70,8 +72,8 @@ test.describe('task-development-basis', () => {
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
       const now = new Date().toISOString();
-      h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,created_at,updated_at) VALUES('dev-basis','101','development.issue','paused','development.issue #5','101:development.issue:5:update:d','{}',5,?,?)", now, now);
-      recordBasis(h.store, 'dev-basis', { kind: 'maintainer_request', comment_id: '77', author: 'maria', permission: 'triage', url: 'https://github.example/fixture/project-101/issues/5#issuecomment-77', excerpt: 'Please implement the CRLF fix now; the last line of a CRLF file is lost.' });
+      await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,created_at,updated_at) VALUES('dev-basis','101','development.issue','paused','development.issue #5','101:development.issue:5:update:d','{}',5,?,?)", now, now);
+      await recordBasis(h.store, 'dev-basis', { kind: 'maintainer_request', comment_id: '77', author: 'maria', permission: 'triage', url: 'https://github.example/fixture/project-101/issues/5#issuecomment-77', excerpt: 'Please implement the CRLF fix now; the last line of a CRLF file is lost.' });
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/inbox');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
@@ -98,8 +100,8 @@ test.describe('task-priority', () => {
    const h=await harness(undefined,undefined,store=>({engine:new TaskEngine(store,{call:async()=>null})}));
    try{
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('priority-ui','101','task.request','queued','检查文档与交付优先级','{}')");
-    const before=h.store.get("SELECT queue_seq FROM tasks WHERE id='priority-ui'").queue_seq;
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('priority-ui','101','task.request','queued','检查文档与交付优先级','{}')");
+    const before=copyGet(h.store, "SELECT queue_seq FROM tasks WHERE id='priority-ui'").queue_seq;
     await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('button',{name:'退出登录',exact:true})).toBeVisible();await page.goto(h.admin+'/#/projects/101/activity');await expect(page.getByRole('heading',{name:'运行状态',level:1,exact:true})).toBeVisible();
     await page.evaluate(()=>openTask('priority-ui'));
     await expect(page).toHaveURL(/#\/tasks\/priority-ui$/);
@@ -108,8 +110,8 @@ test.describe('task-priority', () => {
     await page.getByLabel('任务优先级',{exact:true}).selectOption('P3');await page.getByLabel('优先级调整理由',{exact:true}).fill('仅文档措辞；功能和必需测试已经通过，不阻塞交付');await page.getByRole('button',{name:'调整优先级',exact:true}).click();
     await expect(page.getByLabel('任务优先级',{exact:true})).toHaveValue('P3');
     await expect(page.locator('#task-badges')).toContainText('P3');
-    const row=h.store.get("SELECT priority,queue_seq FROM tasks WHERE id='priority-ui'");expect(row.priority).toBe('P3');expect(row.queue_seq).toBeGreaterThan(before);
-    expect(h.store.get("SELECT data FROM task_history WHERE task_id='priority-ui' AND type='priority_changed'").data).toContain('不阻塞交付');
+    const row=copyGet(h.store, "SELECT priority,queue_seq FROM tasks WHERE id='priority-ui'");expect(row.priority).toBe('P3');expect(row.queue_seq).toBeGreaterThan(before);
+    expect(copyGet(h.store, "SELECT data FROM task_history WHERE task_id='priority-ui' AND type='priority_changed'").data).toContain('不阻塞交付');
     await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(errors).toEqual([]);
    }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
   });
@@ -123,8 +125,8 @@ test.describe('task-source-delivery', () => {
     await repository(admin, a.id, '101');
     await h.hook(a.path, a.secret, 'delivery-source', { repository: { id: 101, full_name: 'fixture/project-101' }, action: 'opened', issue: { number: 1, title: 'Review' } });
     // Tasks keep the archived delivery row's id, not the GitHub delivery string, so read it back from the store.
-    const event = h.store.get("SELECT id FROM deliveries WHERE delivery_id='delivery-source'");
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('source-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
+    const event = copyGet(h.store, "SELECT id FROM deliveries WHERE delivery_id='delivery-source'");
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('source-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     try {

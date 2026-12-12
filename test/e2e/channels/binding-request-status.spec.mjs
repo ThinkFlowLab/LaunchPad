@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { channelFixture, connector, envelope, post, finished } from '../../fixtures/channel-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 async function login(page, f, user) {
   await page.goto(f.h.admin + '/#/identity/feishu');
   await page.getByLabel('用户名', { exact: true }).fill(user.name);
@@ -31,7 +33,7 @@ for (const width of [1440, 390]) {
     page.on('pageerror', error => errors.push(error.message));
     try {
       const name = 'binding-user-with-a-long-account-name-for-rebind-' + width, user = { ...await f.member(name, { repository_ids: ['101'] }), name };
-      const actor = 'ou_browser_' + width, grants = f.h.store.get('SELECT count(*) n FROM scoped_grants').n;
+      const actor = 'ou_browser_' + width, grants = copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n;
       await page.setViewportSize({ width, height: 844 }); await login(page, f, user);
       await expect(page.locator('#count')).toHaveText('');
       await expect(page.getByRole('link', { name: '管理员：连接或管理飞书应用', exact: true })).toHaveCount(0);
@@ -44,8 +46,8 @@ for (const width of [1440, 390]) {
       await redeem(f, first, actor);
       const binding = page.getByLabel('我的飞书账号', { exact: true });
       await expect(binding).toContainText('已绑定', { timeout: 15000 });
-      const identity = f.h.store.get('SELECT id FROM external_identities WHERE external_actor=?', actor);
-      const count = f.h.store.get('SELECT count(*) n FROM external_identities').n;
+      const identity = copyGet(f.h.store, 'SELECT id FROM external_identities WHERE external_actor=?', actor);
+      const count = copyGet(f.h.store, 'SELECT count(*) n FROM external_identities').n;
       // Once bound, the creator collapses so existing bindings lead; clicking 创建个人绑定 opens it with 重新绑定.
       await expect(page.locator('#feishu-personal-creator')).toBeHidden();
       await page.getByRole('button', { name: '创建个人绑定', exact: true }).click();
@@ -56,9 +58,9 @@ for (const width of [1440, 390]) {
       await expect(binding).toContainText('已解绑');
       const next = await issue(page, f.id, width === 390); await redeem(f, next, actor);
       await expect(binding).toContainText('已绑定', { timeout: 15000 });
-      expect(f.h.store.get('SELECT id FROM external_identities WHERE external_actor=?', actor).id).toBe(identity.id);
-      expect(f.h.store.get('SELECT count(*) n FROM external_identities').n).toBe(count);
-      expect(f.h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grants);
+      expect(copyGet(f.h.store, 'SELECT id FROM external_identities WHERE external_actor=?', actor).id).toBe(identity.id);
+      expect(copyGet(f.h.store, 'SELECT count(*) n FROM external_identities').n).toBe(count);
+      expect(copyGet(f.h.store, 'SELECT count(*) n FROM scoped_grants').n).toBe(grants);
       await expect(app(page, f.id).locator('.channel-binding-console code')).toHaveCount(0);
       await page.goto(f.h.admin + '/#/projects'); await page.goto(f.h.admin + '/#/identity/feishu');
       await expect(binding).toContainText('已绑定');
@@ -116,7 +118,7 @@ test('expired and inaccessible requests clear the string; weak reads and late re
     const name = 'binding-recovery-user', user = { ...await f.member(name, { repository_ids: ['101'] }), name };
     await page.setViewportSize({ width: 390, height: 844 }); await login(page, f, user);
     const first = await issue(page, f.id);
-    f.h.store.run('UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', first.request_id);
+    await seed(f.h.store, 'UPDATE channel_bind_requests SET expires_at=0 WHERE challenge_hash=?', first.request_id);
     const slot = () => app(page, f.id).locator('.channel-binding-console');
     await expect(slot()).toContainText('绑定串已过期', { timeout: 10000 }); await expect(slot().locator('code')).toHaveCount(0);
     const second = await issue(page, f.id, true); let mode = 'down', entered;

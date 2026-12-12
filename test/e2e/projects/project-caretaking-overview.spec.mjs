@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 import {
   CARETAKING_DIMENSIONS,
   CARETAKING_RUN_SCHEMA,
@@ -8,9 +9,10 @@ import {
   ensureRunForTask,
   saveCaretakingSettings,
 } from '../../../dist/caretaking/index.js';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
-function seedOverviewFixture(store, repoId) {
-  const { goal: milestone } = createCaretakingGoal(store, repoId, 'user:1', {
+async function seedOverviewFixture(store, repoId) {
+  const { goal: milestone } = await createCaretakingGoal(store, repoId, 'user:1', {
     kind: 'milestone',
     title: '完成公开看板与仓库概览一期落地',
     description: '建设默认仓库概览首页、六维健康雷达与统一目标追踪。',
@@ -18,21 +20,20 @@ function seedOverviewFixture(store, repoId) {
     target_date: '2026-12-31',
     pinned_links: [{ object_type: 'issue', object_ref: '1541', relation_note: '主追踪 Issue' }],
   });
-  store.run(
+  await seed(store,
     `UPDATE project_caretaking_goal_links SET object_state='open',object_title='公开看板主追踪' WHERE goal_id=? AND object_ref='1541'`,
     milestone.id,
   );
 
-  const seedRun = (taskId, evaluatedAt, overallScore, docsScore) => {
-    store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  const seedRun = async (taskId, evaluatedAt, overallScore, docsScore) => {
+    await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
        VALUES(?,?,'task.request','succeeded','仓库概览评估','{}',1,?,?)`,
       taskId,
       repoId,
       evaluatedAt,
       evaluatedAt,
     );
-    const run = ensureRunForTask(store, repoId, taskId, {
+    const run = await ensureRunForTask(store, repoId, taskId, {
       triggerSource: 'schedule',
       status: 'running',
       baseBranch: 'main',
@@ -129,8 +130,8 @@ function seedOverviewFixture(store, repoId) {
     });
   };
 
-  seedRun('t_care_1', '2026-12-03T02:00:00.000Z', 78, 80);
-  seedRun('t_care_2', '2026-12-04T02:00:00.000Z', 81, 84);
+  await seedRun('t_care_1', '2026-12-03T02:00:00.000Z', 78, 80);
+  await seedRun('t_care_2', '2026-12-04T02:00:00.000Z', 81, 84);
   return { milestone };
 }
 
@@ -155,7 +156,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     const acc = await account(admin);
     await repository(admin, acc.id, '101');
     await repository(admin, acc.id, '102');
-    const { milestone } = seedOverviewFixture(h.store, '101');
+    const { milestone } = await seedOverviewFixture(h.store, '101');
 
     // Seed one pre-existing general management conversation in project:101 to verify that
     // clicking "与助手聊一聊" defaults to a dedicated new conversation rather than reusing an unrelated one.
@@ -164,8 +165,8 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     // Read-only viewer (`tasks.read` only)
     const viewerPw = testPassword();
     const viewerUser = (await admin('/api/users', 'POST', { username: 'ov-ro-viewer', password: viewerPw, repository_ids: ['101'] })).value.user;
-    const viewerPrincipal = h.store.get('SELECT id FROM principals WHERE user_id=?', viewerUser.id);
-    h.store.run("UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
+    const viewerPrincipal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', viewerUser.id);
+    await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
 
     await page.setViewportSize({ width: 1440, height: 920 });
     await loginPage(page, h, 'administrator', password);
@@ -252,36 +253,34 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(findingComposer).toHaveValue(/文档索引缺少仓库概览入口说明/);
     await expect(findingComposer).toHaveValue(/docs:stale-example:docs\/README\.md/);
 
-    // Seed a completed previous discussion turn in testingConvId (single transaction) to verify resume behavior
-    const adminPrincipal = h.store.get("SELECT p.id,p.authorization_revision FROM principals p JOIN users u ON u.id=p.user_id WHERE u.username='administrator'");
+    // Seed a completed previous discussion turn in testingConvId to verify resume behavior; the page is reloaded below.
+    const adminPrincipal = copyGet(h.store, "SELECT p.id,p.authorization_revision FROM principals p JOIN users u ON u.id=p.user_id WHERE u.username='administrator'");
     const chattedAt = '2026-12-06T08:00:00.000Z';
-    h.store.transaction(() => {
-      h.store.run(
-        'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
-        'msg-finding-chat-1',
-        testingConvId,
-        'src-finding-chat-1',
-        JSON.stringify({ content: '之前针对热点调度文件单测发起的讨论' }),
-        'completed',
-        adminPrincipal.authorization_revision,
-        chattedAt,
-        chattedAt,
-      );
-      h.store.run(
-        'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
-        'msg-finding-chat-1',
-        'reply',
-        JSON.stringify({ text: '已核对 src/tasks/request.ts，建议先补续接回退分支单测再决定是否建 Issue。' }),
-        chattedAt,
-      );
-      h.store.run(
-        'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
-        'msg-finding-chat-1',
-        'done',
-        JSON.stringify({ state: 'completed' }),
-        chattedAt,
-      );
-    });
+    await seed(h.store,
+      'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+      'msg-finding-chat-1',
+      testingConvId,
+      'src-finding-chat-1',
+      JSON.stringify({ content: '之前针对热点调度文件单测发起的讨论' }),
+      'completed',
+      adminPrincipal.authorization_revision,
+      chattedAt,
+      chattedAt,
+    );
+    await seed(h.store,
+      'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+      'msg-finding-chat-1',
+      'reply',
+      JSON.stringify({ text: '已核对 src/tasks/request.ts，建议先补续接回退分支单测再决定是否建 Issue。' }),
+      chattedAt,
+    );
+    await seed(h.store,
+      'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+      'msg-finding-chat-1',
+      'done',
+      JSON.stringify({ state: 'completed' }),
+      chattedAt,
+    );
 
     // Clicking "与助手聊一聊" on the previously discussed finding resumes THAT session without duplicating or overwriting composer
     await page.goto(h.admin + '/#/projects/101/overview/health');
@@ -374,24 +373,16 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
       if (path.startsWith('/api/')) pollUrls.push(path);
     };
     page.on('request', onReq);
-    // Advance two 5-second poll cycles, waiting for each status response and re-armed timer before the next tick.
-    const poll1 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
-    await page.clock.runFor(5200);
-    await poll1;
-    await expect(refreshBtn).toBeEnabled();
-    const poll2 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
-    await page.clock.runFor(5200);
-    await poll2;
-    await expect(refreshBtn).toBeEnabled();
-    expect(pollUrls.length).toBeGreaterThanOrEqual(2);
+    // Each poll sets its 5-second timer once its answer arrived, in real time: the clock goes on a second at a time until
+    // the next request has gone out, rather than by a fixed step the timer may not have been set within.
+    const advanceUntil = done => expect.poll(async () => { if (!done()) await page.clock.runFor(1000); return done(); }, { intervals: [100] }).toBe(true);
+    await advanceUntil(() => pollUrls.length >= 1);
+    await advanceUntil(() => pollUrls.length >= 2);
     expect(pollUrls.every(p => p === '/api/repositories/101/overview/status')).toBe(true);
 
-    // Bump settings revision in SQLite -> next 5s poll detects change and reloads /overview once!
-    saveCaretakingSettings(h.store, '101', 'user:1', { target_scores: { docs: 90 } });
-    const reloadResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview');
-    await page.clock.runFor(5200);
-    await reloadResp;
-    await expect(refreshBtn).toBeEnabled();
+    // Bump the settings revision -> next 5s poll detects change and reloads /overview once!
+    await saveCaretakingSettings(h.store, '101', 'user:1', { target_scores: { docs: 90 } });
+    await advanceUntil(() => pollUrls.includes('/api/repositories/101/overview'));
     page.off('request', onReq);
     await page.clock.resume();
 

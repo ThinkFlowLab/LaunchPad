@@ -16,24 +16,26 @@ import { claudeCodeRuntime, ClaudeJsonStream } from '../../../../dist/harness/cl
 import { claudeBinary } from '../../../../dist/harness/claude-code.js';
 import { contentHash } from '../../../../dist/roles/protocol.js';
 import { claudeFixture, tool, model } from '../../../fixtures/claude-code-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 export { claudeFixture };
 
 test('Claude Code protocol fixture: seven RoleRun operations, container stdio MCP + relay, exact resume and cumulative usage', async t => {
   const f = await claudeFixture(t);
   const prepared = await roleRuns.prepare(f.spec, 'dev', undefined, 'claude_code');
-  assert.equal(f.s.get('SELECT count(*) n FROM task_runs').n, 0, 'prepare never starts the agent');
+  assert.equal(copyGet(f.s, 'SELECT count(*) n FROM task_runs').n, 0, 'prepare never starts the agent');
   const handle = await roleRuns.start(prepared);
   assert.equal(await roleRuns.start(prepared), handle);
   const result = await roleRuns.collect(handle);
   const state = f.state();
   assert.equal(result.result.summary, 'read through gateway');
-  const page = roleRuns.events(f.s, handle.run_id);
+  const page = await roleRuns.events(f.s, handle.run_id);
   assert.ok(page.ended);
   assert.ok(page.events.some(e => e.type === 'session_bound'));
   assert.equal(page.events.at(-1).data.candidate_ref.kind, 'artifact');
 
-  const first = f.s.get('SELECT * FROM task_runs ORDER BY rowid DESC LIMIT 1');
+  const first = copyGet(f.s, 'SELECT * FROM task_runs ORDER BY rowid DESC LIMIT 1');
   assert.equal(first.cli_version, claudeCodeRuntime.version);
   const legacyHash = value => createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex');
   const ctx = JSON.parse(first.run_context);
@@ -47,16 +49,16 @@ test('Claude Code protocol fixture: seven RoleRun operations, container stdio MC
   assert.equal(f.state().recoveryMode, 'native_resume');
   assert.notEqual(recovered.handle.run_id, first.id);
   assert.ok(recovered.handle.lease_epoch > first.lease_epoch);
-  assert.equal(f.s.get('SELECT protocol_recovery FROM task_runs WHERE id=?', recovered.handle.run_id).protocol_recovery, 'native_resume');
+  assert.equal(copyGet(f.s, 'SELECT protocol_recovery FROM task_runs WHERE id=?', recovered.handle.run_id).protocol_recovery, 'native_resume');
 
-  const usage = instanceUsage(f.s, result.instance_id);
+  const usage = await instanceUsage(f.s, result.instance_id);
   assert.equal(usage.model_requests, 4);
   assert.equal(usage.output_tokens, 28);
   assert.equal(usage.unpriced_requests, 4);
-  assert.equal(f.s.get('SELECT count(*) n FROM model_requests').n, 0);
-  assert.equal(f.s.get("SELECT status FROM tasks WHERE id='t'").status, 'running');
+  assert.equal(copyGet(f.s, 'SELECT count(*) n FROM model_requests').n, 0);
+  assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='t'").status, 'running');
 
-  const trace = JSON.stringify(f.s.all('SELECT * FROM task_history'));
+  const trace = JSON.stringify(copyAll(f.s, 'SELECT * FROM task_history'));
   assert.ok(!trace.includes('PRIVATE_FIXTURE_REASONING'));
   assert.ok(!trace.includes('PRIVATE_RAW_OBSERVATION'));
   assert.ok(!trace.includes('rrt_'));
@@ -89,7 +91,7 @@ test('Claude Code protocol fixture: each worker role keeps its own session; QA c
   await runRole(f.spec, 'reviewer', undefined, 'claude_code');
   // QA runs only on Pi (#1337), even when an entry names another backend.
   await assert.rejects(runRole(f.spec, 'qa', undefined, 'claude_code'), { code: 'harness_role_unsupported' });
-  const sessions = f.s.all('SELECT role,harness_state FROM role_instances').map(r => ({ role: r.role, state: JSON.parse(r.harness_state) }));
+  const sessions = copyAll(f.s, 'SELECT role,harness_state FROM role_instances').map(r => ({ role: r.role, state: JSON.parse(r.harness_state) }));
   assert.deepEqual(sessions.map(r => r.role).sort(), ['dev', 'reviewer']);
   assert.equal(new Set(sessions.map(r => r.state.sessionId)).size, 2);
   rmSync(join(f.cliHome(dev), '.claude', 'projects'), { recursive: true, force: true });
@@ -102,14 +104,14 @@ test('Claude Code protocol fixture: cross-task session binding is refused before
   const f = await claudeFixture(t);
   await runRole(f.spec, 'dev', undefined, 'claude_code');
   const state = f.state();
-  f.s.run("UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify({ ...state, scope: { ...state.scope, task_id: 'o' } }));
+  await seed(f.s, "UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify({ ...state, scope: { ...state.scope, task_id: 'o' } }));
   await assert.rejects(runRole(f.spec, 'dev'), { code: 'claude_session_scope_mismatch' });
-  f.s.run("UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify(state));
-  f.s.run("UPDATE task_records SET revision=revision+1 WHERE task_id='t'");
+  await seed(f.s, "UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify(state));
+  await seed(f.s, "UPDATE task_records SET revision=revision+1 WHERE task_id='t'");
   await runRole(f.spec, 'dev');
   assert.equal(f.state().recoveryMode, 'rebuilt_from_task_records');
   const prior = f.state().sessionId;
-  f.s.run("UPDATE tasks SET head_sha=? WHERE id='t'", 'a'.repeat(40));
+  await seed(f.s, "UPDATE tasks SET head_sha=? WHERE id='t'", 'a'.repeat(40));
   f.spec.task.head_sha = 'a'.repeat(40);
   await runRole(f.spec, 'dev');
   assert.equal(f.state().recoveryMode, 'rebuilt_from_task_records');
@@ -117,7 +119,7 @@ test('Claude Code protocol fixture: cross-task session binding is refused before
   const legacy = f.state();
   delete legacy.scope;
   legacy.version = 'other-backend';
-  f.s.run("UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify(legacy));
+  await seed(f.s, "UPDATE role_instances SET harness_state=? WHERE role='dev'", JSON.stringify(legacy));
   await runRole(f.spec, 'dev');
   assert.equal(f.state().recoveryMode, 'rebuilt_from_task_records');
   assert.notEqual(f.state().sessionId, legacy.sessionId);
@@ -142,8 +144,8 @@ for (const [mode, code] of Object.entries({
   test('Claude Code protocol fixture refuses ' + mode, async t => {
     const f = await claudeFixture(t, { mode });
     await assert.rejects(runRole(f.spec, 'dev', undefined, 'claude_code'), { code });
-    assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
-    assert.equal(f.s.get("SELECT status FROM tasks WHERE id='t'").status, 'running');
+    assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
+    assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='t'").status, 'running');
   });
 }
 
@@ -155,7 +157,7 @@ for (const [options, code] of [
   test('Claude Code pre-start gateway validation: ' + code, async t => {
     const f = await claudeFixture(t, options);
     await assert.rejects(runRole(f.spec, 'dev', undefined, 'claude_code'), { code });
-    assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='harness_event' AND json_extract(data,'$.type')='session_bound'").n, 0);
+    assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='harness_event' AND json_extract(data,'$.type')='session_bound'").n, 0);
   });
 }
 
@@ -164,11 +166,11 @@ test('Claude Code protocol fixture: bounded text, fragmented UTF-8, denied promp
     await t.test(mode, async t => {
       const f = await claudeFixture(t, { mode });
       await runRole(f.spec, 'dev', undefined, 'claude_code');
-      const trace = JSON.stringify(f.s.all('SELECT data FROM task_history'));
+      const trace = JSON.stringify(copyAll(f.s, 'SELECT data FROM task_history'));
       assert.ok(!trace.includes('Secret other task'));
       if (mode === 'fragmented') assert.ok(trace.includes('核对通过'));
       if (mode === 'long_text') assert.ok(trace.includes('output_truncated'));
-      if (mode === 'permission') assert.ok(f.s.all("SELECT data FROM task_history WHERE type='harness_event'").map(r => JSON.parse(r.data)).some(e => e.type === 'permission' && e.decision === 'deny'));
+      if (mode === 'permission') assert.ok(copyAll(f.s, "SELECT data FROM task_history WHERE type='harness_event'").map(r => JSON.parse(r.data)).some(e => e.type === 'permission' && e.decision === 'deny'));
       if (mode === 'wrong_ref') assert.ok(trace.includes('task_record_not_found'));
     });
   }
@@ -245,7 +247,7 @@ test('Claude Code protocol fixture: native container tools, loopback relay, gh w
   });
 
   // Configure GitHub App credentials + fake gh binary to verify short-lived read-only token injection and masking end-to-end.
-  f.s.run("UPDATE accounts SET credentials=? WHERE id='a'", f.s.secrets.seal({ private_key: pem }, 'account:a'));
+  await seed(f.s, "UPDATE accounts SET credentials=? WHERE id='a'", f.s.secrets.seal({ private_key: pem }, 'account:a'));
   const fakeGh = join(f.root, 'fake-gh');
   writeFileSync(
     fakeGh,
@@ -270,11 +272,11 @@ test('Claude Code protocol fixture: native container tools, loopback relay, gh w
   assert.ok(launchInfo.env_names.includes('CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT'));
 
   // Native Bash execution is NOT logged one-by-one as tool_started/tool_observation; only MCP tools and gateway model_requests are recorded.
-  const toolEvents = f.s.all("SELECT data FROM task_history WHERE type='harness_event' AND json_extract(data,'$.type')='tool'").map(r => JSON.parse(r.data));
+  const toolEvents = copyAll(f.s, "SELECT data FROM task_history WHERE type='harness_event' AND json_extract(data,'$.type')='tool'").map(r => JSON.parse(r.data));
   assert.ok(toolEvents.some(e => e.name === 'Bash'));
   assert.ok(toolEvents.some(e => e.name.startsWith('mcp__bot__')));
-  assert.equal(f.s.get('SELECT count(*) n FROM model_requests').n, 1);
-  const allTrace = JSON.stringify(f.s.all('SELECT data FROM task_history'));
+  assert.equal(copyGet(f.s, 'SELECT count(*) n FROM model_requests').n, 1);
+  const allTrace = JSON.stringify(copyAll(f.s, 'SELECT data FROM task_history'));
   assert.equal(allTrace.includes('ghs_short_lived_claude_ro_token_705'), false);
 });
 
@@ -305,7 +307,7 @@ test('Claude Code protocol fixture: checkpoint, cancellation reaps descendants a
       await new Promise(r => setTimeout(r, 20));
     }
     assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
-    assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
+    assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE type='role_result'").n, 0);
   } finally {
     if (!cancelled) await roleRuns.cancel(h, 'test_cleanup');
   }
@@ -315,7 +317,7 @@ test('Claude Code protocol fixture: revoke a live lease and the driver stops wit
   const f = await claudeFixture(t, { mode: 'late' });
   const p = await roleRuns.prepare(f.spec, 'dev', undefined, 'claude_code');
   const h = await roleRuns.start(p);
-  revokeRunTokens(f.s, h.run_id, 'test');
+  await revokeRunTokens(f.s, h.run_id, 'test');
   await assert.rejects(roleRuns.collect(h), e => ['run_token_revoked', 'claude_authentication_failed'].includes(e.code));
 });
 
@@ -329,21 +331,21 @@ test('Claude Code rejects invalid config, downgrades legacy isolated-workspace p
 
   const admin = { id: 'admin', role: 'project_admin', repositories: ['r'] };
   const url = new URL('http://local/api/repositories/r/roles');
-  const savedIsolated = roleApi(f.s, admin, 'PUT', url, {
-    expected_revision: roleApi(f.s, admin, 'GET', url, {}).revision,
+  const savedIsolated = await roleApi(f.s, admin, 'PUT', url, {
+    expected_revision: (await roleApi(f.s, admin, 'GET', url, {})).revision,
     enabled: true,
     roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code' }, environment_profile_ref: { id: 'isolated-workspace' } }],
   });
   assert.equal(savedIsolated.configuration.roles.find(r => r.role_id === 'dev').environment_profile_ref.id, 'task-workspace');
 
   // Local config mode (#1260): saving legacy 'subscription' normalizes to 'local_config' and resolves without platform model.
-  const savedSub = roleApi(f.s, admin, 'PUT', url, {
+  const savedSub = await roleApi(f.s, admin, 'PUT', url, {
     expected_revision: savedIsolated.configuration.revision,
     enabled: true,
     roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code', model_source: 'subscription' } }],
   });
   assert.equal(savedSub.configuration.roles.find(r => r.role_id === 'dev').harness_ref.model_source, 'local_config');
-  const viewSub = roleApi(f.s, admin, 'GET', url, {});
+  const viewSub = await roleApi(f.s, admin, 'GET', url, {});
   assert.equal(viewSub.preview.find(p => p.role === 'dev').model.source, 'local_config');
   // With no config files in /workspace/home, running in local_config mode fails closed with claude_local_config_missing!
   await assert.rejects(runRole(f.spec, 'dev'), { code: 'claude_local_config_missing' });

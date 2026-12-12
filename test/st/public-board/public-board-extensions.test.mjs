@@ -17,6 +17,8 @@ import { sshAccess } from '../../../dist/projects/ssh-access.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
 import { validateCall } from '../../../manager/project-runner-calls.mjs';
+import { openStore, seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 const botSecretBin = fileURLToPath(new URL('../../../runner/bot-secret.mjs', import.meta.url));
 const daemonModulePath = fileURLToPath(new URL('../../../runner/daemon.mjs', import.meta.url));
@@ -201,20 +203,20 @@ test('board scripts + custom static-site tabs full lifecycle: default-branch cwd
 
   const obsSecretVal = 'obs_secret_key_alpha_991122';
   const prodSecretVal = 'prod_deploy_secret_forbidden_887766';
-  createProjectSecretEnvironment(h.store, '101', {
+  await createProjectSecretEnvironment(h.store, '101', {
     name: 'board-obs',
     variables: [
       { name: 'OBS_BUCKET', is_secret: false, value: 'dm-e2e-reports' },
       { name: 'OBS_SK', is_secret: true, value: obsSecretVal },
     ],
   }, 'admin');
-  createProjectSecretEnvironment(h.store, '101', {
+  await createProjectSecretEnvironment(h.store, '101', {
     name: 'prod-deploy',
     variables: [{ name: 'DEPLOY_KEY', is_secret: true, value: prodSecretVal }],
   }, 'admin');
 
   // 1. Enabling a custom static-site tab without an independent board origin returns 409 board_origin_required.
-  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+  await h.store.settings.remove('public_board.origin');
   const noOrigin = await admin('/api/repositories/101/board/extensions', 'POST', {
     slug: 'e2e',
     title: 'E2E 报告',
@@ -227,10 +229,7 @@ test('board scripts + custom static-site tabs full lifecycle: default-branch cwd
   // Configure independent public-board origin.
   const boardHost = 'boards.lifecycle.test';
   const boardOrigin = `https://${boardHost}`;
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
-  );
+  await h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: new Date().toISOString() });
   const fetchBoard = makeBoardHostFetcher(h.webhook, boardHost);
 
   // 2. Save independent board scripts via REST API; verify write-time secret blocking.
@@ -617,10 +616,7 @@ writeFileSync('site/dist/assets/icon.avif', Buffer.from([0x00, 0x00, 0x00, 0x1c,
 
   const boardHost = 'boards.static-host.test';
   const boardOrigin = `https://${boardHost}`;
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
-  );
+  await h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: new Date().toISOString() });
   const fetchBoard = makeBoardHostFetcher(h.webhook, boardHost);
 
   const created = await admin('/api/repositories/101/board/extensions', 'POST', {
@@ -716,7 +712,7 @@ writeFileSync('site/dist/assets/icon.avif', Buffer.from([0x00, 0x00, 0x00, 0x1c,
   assert.equal(consoleRedir.status, 307);
   assert.equal(consoleRedir.headers.get('location'), `${boardOrigin}/boards/octo/hello/apps/site/`);
 
-  h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+  await h.store.settings.remove('public_board.origin');
   assert.equal((await fetch(h.webhook + '/boards/octo/hello/apps/site/')).status, 404);
   assert.equal((await fetch(h.webhook + '/boards/octo/hello/data/manifest.json')).status, 404);
   assert.equal((await fetchBoard('/boards/octo/hello/apps/site/')).status, 404);
@@ -726,16 +722,16 @@ test('narrow SshAccess allowedAliases only grants explicitly checked verified ta
   const dir = mkdtempSync(join(tmpdir(), 'ssh-narrow-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { Store } = await import('../../../dist/storage/database.js');
-  const store = new Store(join(dir, 'test.sqlite'), Buffer.alloc(32, 9));
+  const store = await openStore(join(dir, 'test.sqlite'), Buffer.alloc(32, 9));
   t.after(() => store.close());
   const now = new Date().toISOString();
-  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('a1','App','github_app','{}',?)`, now);
-  store.run(`INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','a1')`);
+  await seed(store, `INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a1','App','github_app','1','{}',?)`, now);
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','a1')`);
   for (const [id, alias, pubKey] of [
     ['1'.repeat(48), 'obs-jump', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIObsJumpKey111111111111111111111111'],
     ['2'.repeat(48), 'prod-db', 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIProdDbKey2222222222222222222222222'],
   ]) {
-    store.run(
+    await seed(store,
       `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,auth,sealed,host_key_sha256,public_key,verified,verified_at,allow_untrusted_pr)
        VALUES(?,'101',?,'10.0.0.1',22,'bot','key','{}','SHA256:abc',?,1,?,0)`,
       id, alias, pubKey, now,
@@ -778,10 +774,7 @@ test('in-flight publish aborts cleanly when disabled or deleted and bot_account 
   await boards.drain();
 
   const boardHost = 'boards.race.test';
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: `https://${boardHost}`, checked_at: new Date().toISOString() }),
-  );
+  await h.store.settings.set('public_board.origin', { origin: `https://${boardHost}`, checked_at: new Date().toISOString() });
   const fetchBoard = makeBoardHostFetcher(h.webhook, boardHost);
 
   const ext = await admin('/api/repositories/101/board/extensions', 'POST', {
@@ -861,7 +854,7 @@ test('in-flight publish aborts cleanly when disabled or deleted and bot_account 
     runtime: { github_read: false },
   });
   assert.equal(patSafe.status, 201);
-  h.store.run('UPDATE public_board_extensions SET runtime_json=? WHERE id=?', JSON.stringify({ ...patSafe.value.extension.runtime, github_read: true }), patSafe.value.extension.id);
+  await seed(h.store, 'UPDATE public_board_extensions SET runtime_json=? WHERE id=?', JSON.stringify({ ...patSafe.value.extension.runtime, github_read: true }), patSafe.value.extension.id);
   const patRun = await admin('/api/repositories/202/board/extensions/pat-safe/runs', 'POST', { mode: 'dry_run' });
   assert.equal(patRun.value.run.status, 'rejected');
   assert.equal(patRun.value.run.error_code, 'board_github_read_requires_github_app');
@@ -879,14 +872,11 @@ test('late-registered secrets & redactionFingerprintVersion mismatch: serve reda
   await boards.drain();
 
   const boardHost = 'boards.redact.test';
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: `https://${boardHost}`, checked_at: new Date().toISOString() }),
-  );
+  await h.store.settings.set('public_board.origin', { origin: `https://${boardHost}`, checked_at: new Date().toISOString() });
   const fetchBoard = makeBoardHostFetcher(h.webhook, boardHost);
 
   const preEncodedSecret = 'abcd%2FefghTAIL';
-  createProjectSecretEnvironment(h.store, '101', {
+  await createProjectSecretEnvironment(h.store, '101', {
     name: 'v1-upgrade-env',
     variables: [{ name: 'LEGACY_PCT_SECRET', is_secret: true, value: preEncodedSecret }],
   }, 'admin');
@@ -907,7 +897,7 @@ test('late-registered secrets & redactionFingerprintVersion mismatch: serve reda
   assert.notEqual(v2Fingerprint, v1Fingerprint);
 
   // Plant a v1-era snapshot with a tainted static-site slug and a healthy sibling slug.
-  const job = h.store.get('SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?', owner.id, '101');
+  const job = copyGet(h.store, 'SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id=?', owner.id, '101');
   mkdirSync(join(job.active_path, 'board/apps/tainted'), { recursive: true });
   writeFileSync(join(job.active_path, 'board/apps/tainted/index.html'), '<h1>tainted</h1><script src="./app.js"></script>');
   writeFileSync(join(job.active_path, 'board/apps/tainted/app.js'), 'window.k = "abcd%2fefghTAIL";\n');
@@ -918,7 +908,7 @@ test('late-registered secrets & redactionFingerprintVersion mismatch: serve reda
   mkdirSync(join(job.active_path, 'board/apps/healthy'), { recursive: true });
   writeFileSync(join(job.active_path, 'board/apps/healthy/index.html'), '<h1>healthy-ok</h1>');
   writeFileSync(join(job.active_path, 'board/apps/healthy/app.js'), 'window.note = "late/added+secret=778899 late%2fadded%2bsecret%3d778899";\n');
-  h.store.run('UPDATE public_board_jobs SET redaction_fingerprint=? WHERE account_id=? AND repository_id=?', v1Fingerprint, owner.id, '101');
+  await seed(h.store, 'UPDATE public_board_jobs SET redaction_fingerprint=? WHERE account_id=? AND repository_id=?', v1Fingerprint, owner.id, '101');
 
   // 1. Before rebuild: serve redacts text (even via %61pps) and fails closed 404 on tainted binary.
   for (const p of ['/boards/octo/hello/apps/tainted/app.js', '/boards/octo/hello/%61pps/tainted/app.js']) {
@@ -939,7 +929,7 @@ test('late-registered secrets & redactionFingerprintVersion mismatch: serve reda
   assert.equal(manifestAfter.extensions.find(e => e.slug === 'healthy')?.published, true);
 
   // 3. Registering a secret AFTER publish still redacts live text responses on /apps/*.
-  createProjectSecretEnvironment(h.store, '101', {
+  await createProjectSecretEnvironment(h.store, '101', {
     name: 'late-secret-env',
     variables: [{ name: 'LATE_SECRET', is_secret: true, value: 'late/added+secret=778899' }],
   }, 'admin');

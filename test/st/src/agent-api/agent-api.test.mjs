@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { PublicBoards } from '../../../../dist/public-board/service.js';
+import { seed } from '../../../fixtures/store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -332,7 +333,7 @@ test('Agent API supports Personal Token CRUD, Standard Web API, MCP Streamable H
   assert.equal(secretAfterRevoke.value.error, 'agent_token_not_found');
 
   // Legacy token without token_encrypted reports viewable=false and 404 on secret read
-  h.store.run('UPDATE agent_api_tokens SET token_encrypted=NULL WHERE id=?', createdRead.value.record.id);
+  await seed(h.store, 'UPDATE agent_api_tokens SET token_encrypted=NULL WHERE id=?', createdRead.value.record.id);
   const legacySecret = await admin(`/api/identity/tokens/${createdRead.value.record.id}/secret`);
   assert.equal(legacySecret.status, 404);
   assert.equal(legacySecret.value.error, 'agent_token_secret_unavailable');

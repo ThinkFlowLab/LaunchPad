@@ -38,6 +38,7 @@
   - 登录/初始化签发 `HttpOnly; SameSite=Strict` 会话 Cookie 并返回 `csrf_token`；所有写接口强制校验 `X-CSRF-Token`、`Content-Type: application/json` 与合法 `Origin`。
   - 所有接口严格拒绝未知字段，失败仅返回稳定错误码不泄漏内部异常；敏感字段在 API 输出层统一按键名闭集递归脱敏。
 - **乐观锁与幂等**：配置与资源更新普遍要求 `expected_revision` / `version`（冲突返回 `409`）；管理命令与环境生命周期操作要求 `idempotency_key` / 48 位十六进制 `operation_id`。
+- **读取路径**：管理 API 的列表与详情读 PostgreSQL，项目登记、归属与名称读进程内 `IdentityDirectory`（鉴权和范围收窄不查库）。列表按批读取，查询次数不随行数增长：`/api/tasks` 一页一次查询，同时要分组计数、完成数或定时计数时在一个 `REPEATABLE READ READ ONLY` 快照里流水线执行；`/api/repositories` 两次（项目与策略、运行与排队计数 `projectActivity`）；账号视图三次（端点、安装列表、所有者名称）。文本排序用 `COLLATE "C"`，与原 SQLite 的码位顺序一致。这些查询不再经过 SQLite 读池。
 
 ## 3. 主要 API 端点分组总览
 
@@ -60,7 +61,7 @@ GitHub App 缺项展示由 `static/views/github-gap-guidance.js` 统一生成影
 
 `GET /api/installations` 在超管可见的安装与注册记录中应用可选参数 `q`，去除关键词首尾空白后，与所有者登录名和仓库全名做不区分大小写的子串匹配，再按 `offset` 和 `limit` 分页。全局项目管理将当前页的已注册项目和待启动仓库一起按 `owner_id` 分组，并在分页地址中保留 `q`。
 
-`GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。定时筛选关闭时，任务视图通过 `summary=1&scheduled_count=1` 在同一读取快照中获取当前状态分组和搜索条件下的 `scheduled_count`，此计数独立于 `limit` 和 `offset`。开启后，徽标复用筛选后的分组计数。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
+`GET /api/tasks?trigger=scheduled` 在现有授权范围内，沿 `task_events` 的 `created` 关系匹配 `schedule.due` 事件及其 `source='timer'` 的项目调度实例（`schedule_occurrences`）。查询先按项目索引定位调度事件，再按实例和事件关联查找任务，筛选先于计数和分页，无需回填历史记录。定时筛选关闭时，任务视图通过 `summary=1&scheduled_count=1` 在同一读取快照中获取当前状态分组和搜索条件下的 `scheduled_count`，此计数独立于 `limit` 和 `offset`。开启后，徽标复用筛选后的分组计数。指定 `repository_id` 和 `summary=1` 时，触发或搜索筛选下的 `project_total` 提供任务视图标签使用的项目总数。
 
 PR 进展（`/api/board/prs*`）与协作看板（`src/board/workbench.ts`、`src/board/decision.ts`）在聚合 `board_pr_tasks` / `board_issue_tasks` 的同时，将开放非草稿且无活跃任务、无阻塞/失败 CI 的 Bot 已交付 PR 准确投影为 `ready_for_human_review`（`待人工检视`），并随任务结果投影 `human_decision_json`、`diff_files_count`、`workflows_touched`、`delivered_at`、`findings_count`、`actionable_findings_count`（对缺少结构化 `human_decision` 的历史记录由 `synthesizeHumanDecision` 确定性回退提取）；`board_tasks_open_repo_status`、`board_tasks_open_status_updated`、`board_tasks_done_repo_updated`、`commit_checks_repo_updated` 与 `dispatch_events_repo_ignore` 部分/复合索引保障协作看板与状态轮询在只读 SQLite Worker Pool 中全走索引查询、无全表扫描，主线程再叠加 `currentOperation(taskId)` 的内存实时动作与 5 段式步骤条。通过 `bot_pull_requests.source_task_id` 关联 Bot PR 的来源开发任务时，列表优先复用已连接的 `board_issue_tasks` 主键投影，仅对非 Issue 来源任务按主键分批回退读取 `tasks`；详情页单独按主键补入来源开发任务并回退读取根 Issue 分派线程摘要，保持 `board_task_object` 索引查询计划不变；同时在 `checks.failed_names` 与失败原因中透出具体失败检查项名称。
 

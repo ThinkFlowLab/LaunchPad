@@ -3,13 +3,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   beginConsolidationRun,
   consolidationDefaults,
   consolidationSettings,
   consolidationStaggerKey,
-  consolidationStorage,
   evaluateConsolidationWindow,
   finishConsolidationRun,
   getConsolidationState,
@@ -27,10 +26,9 @@ import {
 } from '../../../../dist/service-roles/assistant-computers.js';
 import { Notes } from '../../../../runner/notes.mjs';
 
-test('consolidation defaults are enabled and window evaluator handles same-day and overnight windows', () => {
-  const store = new Store(':memory:', Buffer.alloc(32, 1));
+test('consolidation defaults are enabled and window evaluator handles same-day and overnight windows', async () => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 1));
   try {
-    consolidationStorage(store);
     const defaults = consolidationSettings(store);
     assert.deepEqual(defaults, consolidationDefaults);
     assert.equal(defaults.enabled, true);
@@ -82,67 +80,66 @@ test('consolidation defaults are enabled and window evaluator handles same-day a
   }
 });
 
-test('consolidation storage validates settings, deduplicates nightly runs per logical day, interrupts stale runs and prunes history', () => {
-  const store = new Store(':memory:', Buffer.alloc(32, 2));
+test('consolidation storage validates settings, deduplicates nightly runs per logical day, interrupts stale runs and prunes history', async () => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 2));
   try {
-    consolidationStorage(store);
-    assert.throws(() => saveConsolidationSettings(store, 'u1', { window_start: '03:00', window_end: '03:00' }), { code: 'invalid_consolidation_window' });
-    assert.throws(() => saveConsolidationSettings(store, 'u1', { timezone: 'Invalid/Timezone' }), { code: 'invalid_consolidation_timezone' });
-    assert.throws(() => saveConsolidationSettings(store, 'u1', { max_concurrency: 99 }), { code: 'invalid_consolidation_concurrency' });
+    await assert.rejects(saveConsolidationSettings(store, 'u1', { window_start: '03:00', window_end: '03:00' }), { code: 'invalid_consolidation_window' });
+    await assert.rejects(saveConsolidationSettings(store, 'u1', { timezone: 'Invalid/Timezone' }), { code: 'invalid_consolidation_timezone' });
+    await assert.rejects(saveConsolidationSettings(store, 'u1', { max_concurrency: 99 }), { code: 'invalid_consolidation_concurrency' });
 
     // Project-owned model cannot be used as global consolidation model
-    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
-    store.run("INSERT INTO repositories VALUES('101','fixture/p1','10','a')");
-    store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('pm1','101','https://m.test/v1','proj-m',?,'now')",
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+    await seed(store, "INSERT INTO repositories VALUES('101','fixture/p1','10','a')");
+    await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('pm1','101','https://m.test/v1','proj-m',?,'now')",
       store.secrets.seal({ value: 'sk-proj' }, 'model:pm1'));
-    store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('sm1',NULL,'https://m.test/v1','shared-m',?,'now')",
+    await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('sm1',NULL,'https://m.test/v1','shared-m',?,'now')",
       store.secrets.seal({ value: 'sk-shared' }, 'model:sm1'));
 
-    assert.throws(() => saveConsolidationSettings(store, 'u1', { model_id: 'pm1' }), { code: 'shared_model_required' });
-    const saved = saveConsolidationSettings(store, 'u1', { enabled: false, window_start: '01:00', window_end: '04:00', timezone: 'UTC', max_concurrency: 4, model_id: 'sm1' });
+    await assert.rejects(saveConsolidationSettings(store, 'u1', { model_id: 'pm1' }), { code: 'shared_model_required' });
+    const saved = await saveConsolidationSettings(store, 'u1', { enabled: false, window_start: '01:00', window_end: '04:00', timezone: 'UTC', max_concurrency: 4, model_id: 'sm1' });
     assert.equal(saved.enabled, false);
     assert.equal(saved.model_id, 'sm1');
 
     // Scope override beats global enabled flag
-    assert.equal(isConsolidationEnabledForScope(store, 'project', '101'), false);
-    saveConsolidationScopeConfig(store, 'project', '101', { enabled_override: true }, 'u1', '101');
-    assert.equal(isConsolidationEnabledForScope(store, 'project', '101'), true);
+    assert.equal((await isConsolidationEnabledForScope(store, 'project', '101')), false);
+    (await saveConsolidationScopeConfig(store, 'project', '101', { enabled_override: true }, 'u1', '101'));
+    assert.equal((await isConsolidationEnabledForScope(store, 'project', '101')), true);
 
     // Nightly run deduplication per logical day
-    const r1 = beginConsolidationRun(store, {
+    const r1 = (await beginConsolidationRun(store, {
       scope_kind: 'project', scope_id: '101', logical_day: '2026-06-15', trigger: 'nightly', model_id: 'sm1',
       started_at: '2026-06-15T02:00:00Z',
-    });
+    }));
     assert.ok(r1);
-    assert.equal(hasNightlyRunForDay(store, 'project', '101', '2026-06-15'), true);
+    assert.equal((await hasNightlyRunForDay(store, 'project', '101', '2026-06-15')), true);
 
     // Startup interruption recovery closes stale running rows
-    assert.equal(interruptConsolidationRuns(store, '2026-06-15T02:05:00Z'), 1);
-    assert.equal(getConsolidationState(store, 'project', '101').last_status, 'failed');
+    assert.equal((await interruptConsolidationRuns(store, '2026-06-15T02:05:00Z')), 1);
+    assert.equal((await getConsolidationState(store, 'project', '101')).last_status, 'failed');
 
     // Second nightly attempt on same logical day is rejected (returns null) so failed run does not spam retries
-    const dup = beginConsolidationRun(store, {
+    const dup = (await beginConsolidationRun(store, {
       scope_kind: 'project', scope_id: '101', logical_day: '2026-06-15', trigger: 'nightly', model_id: 'sm1',
       started_at: '2026-06-15T02:10:00Z',
-    });
+    }));
     assert.equal(dup, null);
 
     // Manual run on the same day IS allowed once previous run is finished
-    const manual = beginConsolidationRun(store, {
+    const manual = (await beginConsolidationRun(store, {
       scope_kind: 'project', scope_id: '101', logical_day: '2026-06-15', trigger: 'manual', model_id: 'sm1',
       started_at: '2026-06-15T03:00:00Z',
-    });
+    }));
     assert.ok(manual);
-    finishConsolidationRun(store, manual.id, {
+    (await finishConsolidationRun(store, manual.id, {
       status: 'completed',
       summary: 'Consolidated notes',
       changed_files: [{ path: 'INDEX.md', id: 'f:1', revision: 2, action: 'updated' }],
       finished_at: '2026-06-15T03:01:00Z',
-    });
+    }));
 
     // Retention pruning deletes finished runs older than cutoff
-    assert.equal(pruneConsolidationRuns(store, '2026-06-15T02:30:00Z'), 1);
-    assert.equal(pruneConsolidationRuns(store, '2026-06-16T00:00:00Z'), 1);
+    assert.equal((await pruneConsolidationRuns(store, '2026-06-15T02:30:00Z')), 1);
+    assert.equal((await pruneConsolidationRuns(store, '2026-06-16T00:00:00Z')), 1);
   } finally {
     store.close();
   }
@@ -163,11 +160,11 @@ test('assistant ~/memory/ path validator, fd-anchored symlink defense, and autom
 
   const root = mkdtempSync(join(tmpdir(), 'assistant-mem-ut-'));
   const outside = mkdtempSync(join(tmpdir(), 'assistant-mem-outside-'));
-  const store = new Store(':memory:', Buffer.alloc(32, 3));
+  const store = await openStore(':memory:', Buffer.alloc(32, 3));
   try {
     // Register a known secret in store so configuredRedactor scrubs it on ~/memory/ writes
     const secretValue = 'ghp_unitTestSecretTokenValue1234567890';
-    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Test','bot_account',NULL,?,'now')",
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','Test','bot_account',NULL,?,'now')",
       store.secrets.seal({ token: secretValue }, 'account:acc1'));
 
     const homes = new AssistantHomes(store, root);

@@ -11,6 +11,8 @@ import { dueProgress, renderProgress, reportMilestone, settleProgress, startProg
 import { publishReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // #1047: what an Issue development shows on its Issue. A fake GitHub for Issue #5: labels by name, the Issue's labels and
 // comments, comment edits. `lose` drops the answer of the next comment POST after GitHub stored it; `fail` answers 500.
 async function fixture(t) {
@@ -45,20 +47,20 @@ async function fixture(t) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   const url = 'http://127.0.0.1:' + server.address().port;
-  const github = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
+  const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
   Object.assign(github, { token: 'ghs_fixture', fullName: 'fixture/project-101', actorId: '999' });
   let n = 0;
   // A development of Issue #5 the Manager started on its rule, with its brief.
-  const task = (status = 'running', extra = {}) => {
+  const task = async (status = 'running', extra = {}) => {
     const id = String(++n).padStart(48, 'd'), now = new Date().toISOString();
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','development.issue',?,'dev',?,5,?,?)", id, status,
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','development.issue',?,'dev',?,5,?,?)", id, status,
       JSON.stringify({ manager: { reason: '检视结论为可开发，无人认领', brief: { goal: 'Keep "=" inside values.', criteria: ['A save/load test with "abc=="'] } } }), now, now);
-    recordBasis(h.store, id, { kind: 'project_rule', passage: 'The bot may develop an Issue on its own when …', prompt_revision: 'builtin:x' });
-    if (Object.keys(extra).length) h.store.run(`UPDATE tasks SET ${Object.keys(extra).map(key => key + '=?').join(',')} WHERE id=?`, ...Object.values(extra), id);
-    return h.store.get('SELECT * FROM tasks WHERE id=?', id);
+    await recordBasis(h.store, id, { kind: 'project_rule', passage: 'The bot may develop an Issue on its own when …', prompt_revision: 'builtin:x' });
+    if (Object.keys(extra).length) await seed(h.store, `UPDATE tasks SET ${Object.keys(extra).map(key => key + '=?').join(',')} WHERE id=?`, ...Object.values(extra), id);
+    return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id);
   };
-  const set = (id, fields) => h.store.run(`UPDATE tasks SET ${Object.keys(fields).map(key => key + '=?').join(',')} WHERE id=?`, ...Object.values(fields), id);
-  const row = id => h.store.get('SELECT * FROM issue_development_progress WHERE task_id=?', id);
+  const set = async (id, fields) => await seed(h.store, `UPDATE tasks SET ${Object.keys(fields).map(key => key + '=?').join(',')} WHERE id=?`, ...Object.values(fields), id);
+  const row = async id => (await h.store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${id}`)[0];
   const issue = { number: 5, title: 'parsePairs cuts values that contain "="', body: 'token=abc== loads as abc.' };
   return { h, admin, state, github, url, task, set, row, issue };
 }
@@ -67,26 +69,26 @@ const patches = state => state.requests.filter(r => r.startsWith('PATCH /repos/f
 
 test('the development status comment masks credentials before clipping, sending and hashing the body', async t => {
   const f = await fixture(t), store = f.h.store;
-  const task = f.task('running', {input:JSON.stringify({manager:{brief:{goal:'Investigate '+credentialExamples+'.'}}})});
-  startProgress(store, task, f.issue);
+  const task = await f.task('running', {input:JSON.stringify({manager:{brief:{goal:'Investigate '+credentialExamples+'.'}}})});
+  await startProgress(store, task, f.issue);
   assert.equal(await settleProgress(store, task.id, f.github), true);
   assert.ok(f.state.comments[0].body.includes('Investigate '+maskedExamples+'.'));
   const longKey = pgpBlock.replace('example material','sensitive example '.repeat(100));
   const plan = {milestone:'plan', conclusion:'Keep public context '+longKey+' intact.', changes:['Document body and opaque-installation-example.']};
-  assert.equal(reportMilestone(store, task.id, plan).recorded, true);
+  assert.equal((await reportMilestone(store, task.id, plan)).recorded, true);
   f.github.redactor.add('opaque-installation-example');
   assert.equal(await settleProgress(store, task.id, async () => f.github), true);
   const body = f.state.comments[0].body;
   assert.ok(body.includes('Keep public context [REDACTED] intact.'));
   assert.ok(body.includes('Document body and [REDACTED].'));
-  assert.equal(f.row(task.id).body_sha, sha(body));
+  assert.equal((await f.row(task.id)).body_sha, sha(body));
   assert.equal(await settleProgress(store, task.id, f.github), true);
   assert.equal(posts(f.state), 1); assert.equal(patches(f.state), 1);
 });
 
 test('a development puts the developing label on, creating it first, and keeps one comment it only edits until its pull request', async t => {
-  const f = await fixture(t), task = f.task();
-  startProgress(f.h.store, task, f.issue);
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, f.issue);
   assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
   // The repository had no such label: it is created with its color and meaning, then put on the Issue.
   assert.deepEqual(f.state.created, [{ name: 'bot-developing', color: 'fbca04', description: 'The bot is developing this Issue; removed when its pull request is opened or it stops' }]);
@@ -98,14 +100,14 @@ test('a development puts the developing label on, creating it first, and keeps o
   assert.ok(start.endsWith(`<!-- dept-bot:development-status:${task.id} -->`));
   // Nothing changed: no request at all, and a client that would have to connect first is not even made.
   const before = f.state.requests.length; assert.equal(await settleProgress(f.h.store, task.id, f.github), true); assert.equal(f.state.requests.length, before);
-  f.set(task.id, { status: 'retry_wait' });
-  assert.equal(await settleProgress(f.h.store, task.id, () => assert.fail('nothing to write')), true); f.set(task.id, { status: 'running' });
+  await f.set(task.id, { status: 'retry_wait' });
+  assert.equal(await settleProgress(f.h.store, task.id, () => assert.fail('nothing to write')), true); await f.set(task.id, { status: 'running' });
   // The plan is an edit of the same comment. A routine "developing" report or an incomplete plan is refused.
-  assert.equal(reportMilestone(f.h.store, task.id, { milestone: 'developing' }).error, 'milestone_invalid');
-  assert.equal(reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'cut at every "="' }).error, 'milestone_invalid');
+  assert.equal((await reportMilestone(f.h.store, task.id, { milestone: 'developing' })).error, 'milestone_invalid');
+  assert.equal((await reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'cut at every "="' })).error, 'milestone_invalid');
   // The comment is in the Issue's language: a milestone in another one is sent back to be written again.
-  assert.equal(reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'parsePairs 在每个 "=" 处切分。', changes: ['改用 splitOnce'] }).error, 'milestone_language');
-  assert.deepEqual(reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'parsePairs splits at every "=". <!-- dept-bot:fake -->', decisions: [{ decision: 'Reuse splitOnce', reason: 'It already splits once' }],
+  assert.equal((await reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'parsePairs 在每个 "=" 处切分。', changes: ['改用 splitOnce'] })).error, 'milestone_language');
+  assert.deepEqual(await reportMilestone(f.h.store, task.id, { milestone: 'plan', conclusion: 'parsePairs splits at every "=". <!-- dept-bot:fake -->', decisions: [{ decision: 'Reuse splitOnce', reason: 'It already splits once' }],
     changes: ['parsePairs uses splitOnce'], acceptance: ['save/load test'] }), { recorded: true, milestone: 'plan' });
   await settleProgress(f.h.store, task.id, f.github);
   assert.equal(posts(f.state), 1); assert.equal(patches(f.state), 1);
@@ -113,24 +115,24 @@ test('a development puts the developing label on, creating it first, and keeps o
   // Agent text cannot start an HTML comment and fake the bot's marker.
   assert.match(f.state.comments[0].body, /&lt;!-- dept-bot:fake -->/);
   // The completed milestone waits for the pull request; once it exists the label comes off and the comment shows it.
-  reportMilestone(f.h.store, task.id, { milestone: 'completed', changes: ['Values keep every "="'], tests: ['npm test: 9 passed'] });
+  await reportMilestone(f.h.store, task.id, { milestone: 'completed', changes: ['Values keep every "="'], tests: ['npm test: 9 passed'] });
   await settleProgress(f.h.store, task.id, f.github); assert.equal(patches(f.state), 1);
   assert.deepEqual(f.state.labels, ['bot-developing']);
   f.state.labels.push('bug');
-  f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ summary: 'Keep "=".', pr_number: 12, pr_url: 'https://github.invalid/pull/12', validation: { source: 'agent', command: 'npm test' }, test_command: 'npm test' }) });
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ summary: 'Keep "=".', pr_number: 12, pr_url: 'https://github.invalid/pull/12', validation: { source: 'agent', command: 'npm test' }, test_command: 'npm test' }) });
   assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
   assert.deepEqual(f.state.labels, ['bug', 'bot-developed']); assert.equal(posts(f.state), 1);
   assert.equal(await settleProgress(f.h.store, task.id, () => assert.fail('already settled')), true);
   const done = f.state.comments[0].body;
   assert.match(done, /\*\*Status\*\*: Pull request #12 opened/); assert.match(done, /\[#12\]\(https:\/\/github\.invalid\/pull\/12\)/);
   assert.match(done, /- Values keep every "="/); assert.match(done, /- npm test: 9 passed/);
-  assert.deepEqual([f.row(task.id).final, f.row(task.id).label_on], [1, 0]);
-  assert.equal(dueProgress(f.h.store).length, 0);
+  assert.deepEqual([(await f.row(task.id)).final, (await f.row(task.id)).label_on], [1, 0]);
+  assert.equal((await dueProgress(f.h.store)).length, 0);
   // A label the repository already has is not created again.
-  const second = f.task(); startProgress(f.h.store, second, f.issue); await settleProgress(f.h.store, second.id, f.github);
+  const second = await f.task(); await startProgress(f.h.store, second, f.issue); await settleProgress(f.h.store, second.id, f.github);
   assert.deepEqual(f.state.created.map(label => label.name), ['bot-developing', 'bot-developed']);
   assert.deepEqual(f.state.labels, ['bug', 'bot-developed', 'bot-developing']);
-  f.set(second.id, { status: 'cancelled', error_code: 'user_cancel' });
+  await f.set(second.id, { status: 'cancelled', error_code: 'user_cancel' });
   await settleProgress(f.h.store, second.id, f.github);
   assert.deepEqual(f.state.labels, ['bug', 'bot-developed']);
 });
@@ -139,10 +141,10 @@ test('an existing bot PR marks its source Issue even with no in-progress label; 
   const f = await fixture(t);
   await f.admin('/api/repositories/101/policy', 'PATCH', { developing_label: '' });
   f.state.repositoryLabels.push('bot-developed');
-  const task = f.task();
-  startProgress(f.h.store, task, f.issue);
+  const task = await f.task();
+  await startProgress(f.h.store, task, f.issue);
   await settleProgress(f.h.store, task.id, f.github);
-  f.set(task.id, { status: 'completed', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+  await f.set(task.id, { status: 'completed', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
 
   const request = f.github.request.bind(f.github);
   f.github.request = async (method, path, body, ...rest) => {
@@ -151,8 +153,8 @@ test('an existing bot PR marks its source Issue even with no in-progress label; 
     return result;
   };
   assert.equal(await settleProgress(f.h.store, task.id, f.github), false);
-  const row = f.row(task.id);
-  assert.deepEqual(dueProgress(f.h.store, row.next_at).map(r => r.task_id), [task.id]);
+  const row = (await f.row(task.id));
+  assert.deepEqual((await dueProgress(f.h.store, row.next_at)).map(r => r.task_id), [task.id]);
   assert.deepEqual(f.state.labels, ['bot-developed']);
   assert.match(f.state.comments[0].body, /Pull request #12 updated/);
   f.github.request = request;
@@ -160,14 +162,14 @@ test('an existing bot PR marks its source Issue even with no in-progress label; 
   assert.deepEqual(f.state.labels, ['bot-developed']);
   assert.deepEqual(f.state.created, []);
   assert.equal(posts(f.state), 1); assert.equal(patches(f.state), 1);
-  assert.equal(f.row(task.id).final, 1);
+  assert.equal((await f.row(task.id)).final, 1);
 });
 
 test('a failing comment edit does not delay the completion label or make retries add it again', async t => {
-  const f = await fixture(t), task = f.task();
-  startProgress(f.h.store, task, f.issue);
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, f.issue);
   await settleProgress(f.h.store, task.id, f.github);
-  f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
+  await f.set(task.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 12, pr_url: 'https://github.invalid/pull/12' }) });
   const request = f.github.request.bind(f.github);
   f.github.request = async (method, ...args) => {
     if (method === 'PATCH') throw new TaskError('github_http_403');
@@ -178,30 +180,30 @@ test('a failing comment edit does not delay the completion label or make retries
   const at = f.state.requests.length;
   f.github.request = request;
   assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
-  assert.deepEqual(f.state.requests.slice(at), [`PATCH /repos/fixture/project-101/issues/comments/${f.row(task.id).comment_id}`]);
+  assert.deepEqual(f.state.requests.slice(at), [`PATCH /repos/fixture/project-101/issues/comments/${(await f.row(task.id)).comment_id}`]);
 });
 
 test('a retry after a lost answer finds the comment it made instead of creating a second one, and failures wait longer each time', async t => {
-  const f = await fixture(t), task = f.task();
-  startProgress(f.h.store, task, f.issue); f.state.repositoryLabels.push('bot-developing');
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, f.issue); f.state.repositoryLabels.push('bot-developing');
   f.state.lose = true;
   assert.equal(await settleProgress(f.h.store, task.id, f.github), false);
-  let row = f.row(task.id);
+  let row = (await f.row(task.id));
   assert.deepEqual([row.posting, row.comment_id, row.failures, row.pending, row.error], [1, null, 1, 1, 'github_response_unknown']);
   assert.ok(row.next_at > Date.now() + 20_000);
   // Not due before its wait; then the retry finds the comment by its marker.
-  assert.equal(dueProgress(f.h.store).length, 0);
-  assert.equal(dueProgress(f.h.store, row.next_at).length, 1);
+  assert.equal((await dueProgress(f.h.store)).length, 0);
+  assert.equal((await dueProgress(f.h.store, row.next_at)).length, 1);
   assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
   assert.equal(posts(f.state), 1); assert.equal(f.state.comments.length, 1);
-  row = f.row(task.id); assert.deepEqual([row.posting, row.comment_id, row.failures, row.error], [0, String(f.state.comments[0].id), 0, null]);
+  row = (await f.row(task.id)); assert.deepEqual([row.posting, row.comment_id, row.failures, row.error], [0, String(f.state.comments[0].id), 0, null]);
   // GitHub refusing every write: each failure doubles the wait, and after twelve the Issue is given up; the task is not touched.
-  f.state.fail = true; reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: 'x' }); f.set(task.id, { status: 'failed', error_code: 'create_pull_request_required' });
+  f.state.fail = true; await reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: 'x' }); await f.set(task.id, { status: 'failed', error_code: 'create_pull_request_required' });
   const waits = [];
-  for (let i = 0; i < 12; i++) { const at = Date.now(); assert.equal(await settleProgress(f.h.store, task.id, f.github), false); waits.push(f.row(task.id).next_at - at); }
+  for (let i = 0; i < 12; i++) { const at = Date.now(); assert.equal(await settleProgress(f.h.store, task.id, f.github), false); waits.push((await f.row(task.id)).next_at - at); }
   assert.ok(waits[1] > waits[0] * 1.5 && waits.at(-1) <= 3600_000 + 1000, JSON.stringify(waits));
-  assert.equal(f.row(task.id).final, 1); assert.equal(f.h.store.get('SELECT status FROM tasks WHERE id=?', task.id).status, 'failed');
-  assert.equal(dueProgress(f.h.store, Date.now() + 7200_000).length, 0, 'a development given up is not swept again');
+  assert.equal((await f.row(task.id)).final, 1); assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', task.id).status, 'failed');
+  assert.equal((await dueProgress(f.h.store, Date.now() + 7200_000)).length, 0, 'a development given up is not swept again');
 });
 
 test('a development that stops without a pull request takes the developing label off, marks needs-human when actionable and says why', async t => {
@@ -217,80 +219,79 @@ test('a development that stops without a pull request takes the developing label
     [{ status: 'failed', error_code: 'model_http_400' }, null, /The development failed \(model_http_400\)\.[\s\S]*press Retry/, true],
   ];
   for (const [state, milestone, expected, expectNeedsHuman] of cases) {
-    const task = f.task();
+    const task = await f.task();
     // Pass live Issue labels as real GitHub fetches do: starting development clears any prior bot-needs-human label.
-    startProgress(f.h.store, task, { ...f.issue, labels: f.state.labels.map(name => ({ name })) });
+    await startProgress(f.h.store, task, { ...f.issue, labels: f.state.labels.map(name => ({ name })) });
     await settleProgress(f.h.store, task.id, f.github);
     assert.deepEqual(f.state.labels, ['bot-developing']);
-    if (milestone) assert.equal(reportMilestone(f.h.store, task.id, milestone).recorded, true);
+    if (milestone) assert.equal((await reportMilestone(f.h.store, task.id, milestone)).recorded, true);
     // The development ended outside a run (or the run left it): the sweep finds it by its status.
-    f.set(task.id, state);
-    assert.deepEqual(dueProgress(f.h.store).map(row => row.task_id), [task.id]);
+    await f.set(task.id, state);
+    assert.deepEqual((await dueProgress(f.h.store)).map(row => row.task_id), [task.id]);
     assert.equal(await settleProgress(f.h.store, task.id, f.github), true);
     assert.deepEqual(f.state.labels, expectNeedsHuman ? ['bot-needs-human'] : [], JSON.stringify(state));
     assert.match(f.state.comments.at(-1).body, expected);
     assert.equal(f.state.comments.filter(c => c.body.includes(task.id)).length, 1);
   }
   // A paused development waits for a person: the developing label comes off and needs-human goes on; retried, it flips back.
-  const paused = f.task(); startProgress(f.h.store, paused, { ...f.issue, labels: f.state.labels.map(name => ({ name })) }); await settleProgress(f.h.store, paused.id, f.github);
+  const paused = await f.task(); await startProgress(f.h.store, paused, { ...f.issue, labels: f.state.labels.map(name => ({ name })) }); await settleProgress(f.h.store, paused.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
-  f.set(paused.id, { status: 'paused', error_code: 'user_pause' }); await settleProgress(f.h.store, paused.id, f.github);
+  await f.set(paused.id, { status: 'paused', error_code: 'user_pause' }); await settleProgress(f.h.store, paused.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-needs-human']); assert.match(f.state.comments.at(-1).body, /\*\*Status\*\*: Paused[\s\S]*Press Retry/);
-  assert.equal(f.row(paused.id).final, 0, 'a pause is not the end');
-  f.set(paused.id, { status: 'running', error_code: null });
-  startProgress(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', paused.id), f.issue); await settleProgress(f.h.store, paused.id, f.github);
+  assert.equal((await f.row(paused.id)).final, 0, 'a pause is not the end');
+  await f.set(paused.id, { status: 'running', error_code: null });
+  await startProgress(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', paused.id), f.issue); await settleProgress(f.h.store, paused.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']); assert.match(f.state.comments.at(-1).body, /\*\*Status\*\*: In development/);
   assert.doesNotMatch(f.state.comments.at(-1).body, /#### Stopped/);
 
   // Disabling needs_human_label leaves no label even when development fails.
   assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { needs_human_label: '' })).status, 200);
   f.state.labels = [];
-  const disabledTask = f.task(); startProgress(f.h.store, disabledTask, f.issue); await settleProgress(f.h.store, disabledTask.id, f.github);
-  f.set(disabledTask.id, { status: 'failed', error_code: 'model_http_400' });
+  const disabledTask = await f.task(); await startProgress(f.h.store, disabledTask, f.issue); await settleProgress(f.h.store, disabledTask.id, f.github);
+  await f.set(disabledTask.id, { status: 'failed', error_code: 'model_http_400' });
   await settleProgress(f.h.store, disabledTask.id, f.github);
   assert.deepEqual(f.state.labels, []);
 });
 
 test('the comment speaks the Issue\'s language, and a project without a developing label gets the comment only', async t => {
-  const f = await fixture(t), task = f.task();
-  startProgress(f.h.store, task, { number: 5, title: 'parsePairs 截断带等号的值', body: '保存后读回来值少了一截。' });
-  const body = renderProgress(f.row(task.id), f.h.store.get('SELECT * FROM tasks WHERE id=?', task.id));
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, { number: 5, title: 'parsePairs 截断带等号的值', body: '保存后读回来值少了一截。' });
+  const body = renderProgress((await f.row(task.id)), copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', task.id));
   assert.match(body, /### bot 开发进展/); assert.match(body, /\*\*状态\*\*：开发中/); assert.match(body, /\*\*开始依据\*\*：项目 Manager 提示词里的规则允许 bot 自行开发。检视结论为可开发，无人认领/);
-  assert.equal(reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: 'The format needs a decision.' }).error, 'milestone_language');
-  assert.equal(reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: '文件格式要由人决定（`parsePairs`）。' }).recorded, true);
+  assert.equal((await reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: 'The format needs a decision.' })).error, 'milestone_language');
+  assert.equal((await reportMilestone(f.h.store, task.id, { milestone: 'stopped', reason: '文件格式要由人决定（`parsePairs`）。' })).recorded, true);
   assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { developing_label: '' })).status, 200);
-  const unlabeled = f.task(); startProgress(f.h.store, unlabeled, f.issue); await settleProgress(f.h.store, unlabeled.id, f.github);
-  assert.equal(f.row(unlabeled.id).label, null); assert.deepEqual(f.state.labels, []); assert.equal(f.state.comments.length, 1);
+  const unlabeled = await f.task(); await startProgress(f.h.store, unlabeled, f.issue); await settleProgress(f.h.store, unlabeled.id, f.github);
+  assert.equal((await f.row(unlabeled.id)).label, null); assert.deepEqual(f.state.labels, []); assert.equal(f.state.comments.length, 1);
 });
 
 test('the engine sweep settles a development that ended outside its run', async t => {
-  const f = await fixture(t), task = f.task();
-  startProgress(f.h.store, task, f.issue); await settleProgress(f.h.store, task.id, f.github);
+  const f = await fixture(t), task = await f.task();
+  await startProgress(f.h.store, task, f.issue); await settleProgress(f.h.store, task.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
   // A person cancelled it in the console: no run of it will settle the Issue; the engine's tick does.
-  f.set(task.id, { status: 'cancelled', error_code: 'user_cancel' });
+  await f.set(task.id, { status: 'cancelled', error_code: 'user_cancel' });
   const engine = new TaskEngine(f.h.store, { call: async () => ({ state: 'ready', generation: 1 }) }, f.url);
   t.after(() => engine.close());
-  engine.tick(); await engine.progressSweep;
+  await engine.tick(); await engine.progressSweep;
   assert.deepEqual(f.state.labels, []); assert.match(f.state.comments[0].body, /Someone cancelled this development/);
-  assert.equal(f.row(task.id).final, 1);
+  assert.equal((await f.row(task.id)).final, 1);
 });
 
 test('Issue post_review adds needs_human_label on needs_information/human_decision_required and removes it when ready (#1215)', async t => {
   const f = await fixture(t);
   // Seed token/account/installation details so publishReviewDelivery connects to the fake GitHub server.
-  const reviewTask = (id) => {
+  const reviewTask = async (id) => {
     const now = new Date().toISOString();
-    f.h.store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','running','review',?,5,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?,?)`,
+    await seed(f.h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','running','review',?,5,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?,?)`,
       id, JSON.stringify({ target: { type: 'issue', number: 5 } }), now, now,
     );
-    f.h.store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', id, JSON.stringify(['review']), now);
-    return f.h.store.get('SELECT * FROM tasks WHERE id=?', id);
+    await seed(f.h.store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', id, JSON.stringify(['review']), now);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
   // Round 1: needs_information -> creates & adds bot-needs-human + bot-reviewed, and renders status header
-  const t1 = reviewTask('rev-nh-1');
+  const t1 = await reviewTask('rev-nh-1');
   const out1 = await publishReviewDelivery(f.h.store, t1, {
     target: { type: 'issue', number: 5 },
     key: null,
@@ -308,7 +309,7 @@ test('Issue post_review adds needs_human_label on needs_information/human_decisi
   assert.match(f.state.comments[0].body, /\*\*自动开发状态\*\*：暂不可开发（需补充信息）/);
 
   // Round 2: ready_for_development -> removes bot-needs-human and updates status header
-  const t2 = reviewTask('rev-nh-2');
+  const t2 = await reviewTask('rev-nh-2');
   const out2 = await publishReviewDelivery(f.h.store, t2, {
     target: { type: 'issue', number: 5 },
     key: null,
@@ -327,40 +328,39 @@ test('Issue post_review adds needs_human_label on needs_information/human_decisi
 
 test('#1122 generic Issue task.request reconciles needs_human_label and newer development prevents stale older task from re-adding it (#1215)', async t => {
   const f = await fixture(t);
-  const genericDev = (id, createdAt) => {
-    f.h.store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','running','dev',?,5,?,?)`,
+  const genericDev = async (id, createdAt) => {
+    await seed(f.h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','task.request','running','dev',?,5,?,?)`,
       id, JSON.stringify({ target: { type: 'issue', number: 5 }, executor_role: 'dev', intent: 'development' }), createdAt, createdAt,
     );
-    f.h.store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', id, JSON.stringify(['pull_request']), createdAt);
-    return f.h.store.get('SELECT * FROM tasks WHERE id=?', id);
+    await seed(f.h.store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', id, JSON.stringify(['pull_request']), createdAt);
+    return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
   // Issue starts with bot-needs-human from an earlier review; generic task.request removes it when starting
   f.state.labels = ['bot-needs-human'];
-  const dev1 = genericDev('req-dev-1', '2026-11-20T10:00:00.000Z');
-  startProgress(f.h.store, dev1, { ...f.issue, labels: [{ name: 'bot-needs-human' }] });
+  const dev1 = await genericDev('req-dev-1', '2026-11-20T10:00:00.000Z');
+  await startProgress(f.h.store, dev1, { ...f.issue, labels: [{ name: 'bot-needs-human' }] });
   await settleProgress(f.h.store, dev1.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
 
   // Generic development fails -> adds bot-needs-human and drops bot-developing
-  f.set(dev1.id, { status: 'failed', error_code: 'model_http_400' });
+  await f.set(dev1.id, { status: 'failed', error_code: 'model_http_400' });
   await settleProgress(f.h.store, dev1.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-needs-human']);
 
   // A newer generic development starts on the same Issue -> removes bot-needs-human and adds bot-developing
-  const dev2 = genericDev('req-dev-2', '2026-11-20T10:10:00.000Z');
-  startProgress(f.h.store, dev2, { ...f.issue, labels: [] }); // even if issue.labels snapshot was stale, prior progress row had needs_human_on=1
+  const dev2 = await genericDev('req-dev-2', '2026-11-20T10:10:00.000Z');
+  await startProgress(f.h.store, dev2, { ...f.issue, labels: [] }); // even if issue.labels snapshot was stale, prior progress row had needs_human_on=1
   await settleProgress(f.h.store, dev2.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
 
   // If the older failed development is settled again now, it MUST NOT re-add bot-needs-human or remove bot-developing
-  f.h.store.run('UPDATE issue_development_progress SET final=0,pending=1,needs_human_on=0 WHERE task_id=?', dev1.id);
+  await f.h.store.pg.sql`UPDATE issue_development_progress SET final=0,pending=1,needs_human_on=0 WHERE task_id=${dev1.id}`;
   await settleProgress(f.h.store, dev1.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
 
   // When the newer generic development opens a PR -> removes bot-developing, keeps bot-needs-human off, adds bot-developed
-  f.set(dev2.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 18, pr_url: 'https://github.invalid/fixture/project-101/pull/18', summary: 'Fixed.' }) });
+  await f.set(dev2.id, { status: 'pr_opened', result: JSON.stringify({ pr_number: 18, pr_url: 'https://github.invalid/fixture/project-101/pull/18', summary: 'Fixed.' }) });
   await settleProgress(f.h.store, dev2.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developed']);
 });
@@ -369,11 +369,11 @@ test('stopped milestone renders structured candidate options with pros/cons and 
   const f = await fixture(t);
 
   // Chinese Issue with structured options and a long human_action (>1500 chars, exceeding the previous maxText=1500 limit).
-  const zhTask = f.task();
-  startProgress(f.h.store, zhTask, { number: 5, title: '支持导出月度报表 PDF', body: '需要一个导出 PDF 按钮。' });
+  const zhTask = await f.task();
+  await startProgress(f.h.store, zhTask, { number: 5, title: '支持导出月度报表 PDF', body: '需要一个导出 PDF 按钮。' });
   const longAction = '请维护者在下方方案中拍板，并补充验收口径：' + '详细权衡说明与兼容边界核对。'.repeat(130) + 'TAIL_MARKER_ZH';
   assert.ok(longAction.length > 1800, 'fixture must exceed old 1500-char truncation cap');
-  const zhRec = reportMilestone(f.h.store, zhTask.id, {
+  const zhRec = await reportMilestone(f.h.store, zhTask.id, {
     milestone: 'stopped',
     reason: '已核对 package.json，仓库没有 PDF 库，新增依赖未在 Issue 授权。',
     options: [
@@ -383,17 +383,17 @@ test('stopped milestone renders structured candidate options with pros/cons and 
     human_action: longAction,
   });
   assert.deepEqual(zhRec, { recorded: true, milestone: 'stopped' });
-  f.set(zhTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
-  const zhBody = renderProgress(f.row(zhTask.id), f.h.store.get('SELECT * FROM tasks WHERE id=?', zhTask.id));
+  await f.set(zhTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
+  const zhBody = renderProgress((await f.row(zhTask.id)), copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', zhTask.id));
   assert.match(zhBody, /\*\*备选方案\*\*/);
   assert.match(zhBody, /- \*\*方案 A：浏览器 window\.print\(\) 配合打印样式\*\*（推荐）：优点：零新依赖，改动小，可立即交付；缺点：文件名和分页依赖浏览器打印对话框/);
   assert.match(zhBody, /- \*\*方案 B：引入 pdfkit 服务端生成 PDF\*\*：优点：直接下载标准 PDF 文件且排版可控；缺点：需维护者批准新增依赖并配置字体/);
   assert.ok(zhBody.includes('TAIL_MARKER_ZH'), 'stopped human_action beyond 1500 chars must not be silently truncated');
 
   // English Issue with structured options.
-  const enTask = f.task();
-  startProgress(f.h.store, enTask, f.issue);
-  const enRec = reportMilestone(f.h.store, enTask.id, {
+  const enTask = await f.task();
+  await startProgress(f.h.store, enTask, f.issue);
+  const enRec = await reportMilestone(f.h.store, enTask.id, {
     milestone: 'stopped',
     reason: 'Two public-API compatibility paths exist for "=" inside values.',
     options: [
@@ -403,47 +403,37 @@ test('stopped milestone renders structured candidate options with pros/cons and 
     human_action: 'Pick Option A (recommended) or Option B.',
   });
   assert.deepEqual(enRec, { recorded: true, milestone: 'stopped' });
-  f.set(enTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
-  const enBody = renderProgress(f.row(enTask.id), f.h.store.get('SELECT * FROM tasks WHERE id=?', enTask.id));
+  await f.set(enTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
+  const enBody = renderProgress((await f.row(enTask.id)), copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', enTask.id));
   assert.match(enBody, /\*\*Candidate options\*\*/);
   assert.match(enBody, /- \*\*Option A: split on first "=" only\*\* \(Recommended\): Pros: Backward-compatible for existing configs; Cons: Keys still cannot contain "="/);
   assert.match(enBody, /- \*\*Option B: support quoted escaping\*\*: Pros: Handles arbitrary keys and values; Cons: Changes parser contract for existing callers/);
 
   // Single-path blocker without options omits the Candidate options section cleanly.
-  const singleTask = f.task();
-  startProgress(f.h.store, singleTask, f.issue);
-  assert.deepEqual(reportMilestone(f.h.store, singleTask.id, {
+  const singleTask = await f.task();
+  await startProgress(f.h.store, singleTask, f.issue);
+  assert.deepEqual(await reportMilestone(f.h.store, singleTask.id, {
     milestone: 'stopped',
     reason: 'The GitHub App installation lacks Workflows: Read and write.',
     human_action: 'Grant Workflows: Read and write on the installation and retry.',
   }), { recorded: true, milestone: 'stopped' });
-  f.set(singleTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
-  const singleBody = renderProgress(f.row(singleTask.id), f.h.store.get('SELECT * FROM tasks WHERE id=?', singleTask.id));
+  await f.set(singleTask.id, { status: 'failed', error_code: 'create_pull_request_required' });
+  const singleBody = renderProgress((await f.row(singleTask.id)), copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', singleTask.id));
   assert.doesNotMatch(singleBody, /\*\*Candidate options\*\*/);
   assert.match(singleBody, /\*\*Reason\*\*: The GitHub App installation lacks Workflows: Read and write\./);
 });
 
 test('completed task missing result.pr_url yet owning an open bot PR in bot_pull_requests never misreports no-PR or adds bot-needs-human (#1543)', async t => {
   const f = await fixture(t);
-  const openTask = f.task();
-  startProgress(f.h.store, openTask, f.issue);
+  const openTask = await f.task();
+  await startProgress(f.h.store, openTask, f.issue);
   await settleProgress(f.h.store, openTask.id, f.github);
   assert.deepEqual(f.state.labels, ['bot-developing']);
 
   // Seed an open PR owned by this task in bot_pull_requests + bot_pr_states, while tasks.result lacks pr_url.
-  f.h.store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',42,'9042','999','101','bot/issue-5',?,?,0)",
-    'a'.repeat(40),
-    openTask.id,
-  );
-  f.h.store.run(
-    "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',42,'open',0,'main',?,?,?,?)",
-    '0'.repeat(40),
-    'a'.repeat(40),
-    'https://github.invalid/fixture/project-101/pull/42',
-    new Date().toISOString(),
-  );
-  f.set(openTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'CI passed on PR #42.' }) });
+  await seed(f.h.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',42,'9042','999','101','bot/issue-5',?,?,0)", 'a'.repeat(40), openTask.id);
+  await seed(f.h.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',42,'open',0,'main',?,?,?,?)", '0'.repeat(40), 'a'.repeat(40), 'https://github.invalid/fixture/project-101/pull/42', new Date().toISOString());
+  await f.set(openTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'CI passed on PR #42.' }) });
 
   assert.equal(await settleProgress(f.h.store, openTask.id, f.github), true);
   assert.deepEqual(f.state.labels, ['bot-developed']);
@@ -454,22 +444,12 @@ test('completed task missing result.pr_url yet owning an open bot PR in bot_pull
 
   // If the owned PR is closed, the safety net must NOT falsely report an opened PR.
   f.state.labels = [];
-  const closedTask = f.task();
-  startProgress(f.h.store, closedTask, f.issue);
+  const closedTask = await f.task();
+  await startProgress(f.h.store, closedTask, f.issue);
   await settleProgress(f.h.store, closedTask.id, f.github);
-  f.h.store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',43,'9043','999','101','bot/issue-5-closed',?,?,0)",
-    'b'.repeat(40),
-    closedTask.id,
-  );
-  f.h.store.run(
-    "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',43,'closed',0,'main',?,?,?,?)",
-    '0'.repeat(40),
-    'b'.repeat(40),
-    'https://github.invalid/fixture/project-101/pull/43',
-    new Date().toISOString(),
-  );
-  f.set(closedTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'PR #43 was closed.' }) });
+  await seed(f.h.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',43,'9043','999','101','bot/issue-5-closed',?,?,0)", 'b'.repeat(40), closedTask.id);
+  await seed(f.h.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,html_url,updated_at) VALUES('101',43,'closed',0,'main',?,?,?,?)", '0'.repeat(40), 'b'.repeat(40), 'https://github.invalid/fixture/project-101/pull/43', new Date().toISOString());
+  await f.set(closedTask.id, { status: 'completed', result: JSON.stringify({ delivery: 'report', summary: 'PR #43 was closed.' }) });
   assert.equal(await settleProgress(f.h.store, closedTask.id, f.github), true);
   assert.deepEqual(f.state.labels, ['bot-needs-human']);
   assert.match(f.state.comments.at(-1).body, /\*\*Status\*\*: Ended \(no pull request\)/);

@@ -16,6 +16,9 @@ import { Projects } from '../../../../manager/projects.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // Lines written to stderr while a test runs.
 const stderr = t => { const lines = []; t.mock.method(console, 'error', (...args) => lines.push(args.map(String).join(' '))); return lines; };
 
@@ -31,11 +34,11 @@ test('an agent that fails keeps its reason in the task log and the stop message,
   // The agent fails before it asks the model anything, so the model is never called.
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'agent-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('agent','101','review.pr','running','pr',4,'claim')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('agent','101','review.pr','running','pr',4,'claim')");
   const redactor = new Redactor(), secret = 'ghs_' + 'x'.repeat(36); redactor.add(secret);
   const logs = [], workspace = { log: entry => logs.push(entry), call: async (_key, input) => input.type === 'workspace_agent_poll'
     ? { state: 'failed', error: 'pi_execution_failed', detail: `final answer is not JSON: Unexpected token 'S' (token ${secret})`, events: [], offset: 0 } : { written: true, started: true } };
-  const task = h.store.get("SELECT * FROM tasks WHERE id='agent'"), guard = async () => {};
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='agent'"), guard = async () => {};
   await assert.rejects(runAgent({
     store: h.store, task, redactor, guard, system: 'Review', prompt: '{}',
     adapter: piAdapter({ store: h.store, taskId: task.id, task, guard, workspace, redactor, config: { system: 'Review', prompt: '{}', tools: [] }, offered: () => true, complete: s => s.result }),
@@ -59,7 +62,8 @@ test('the manager logs why Docker refused an operation and why a computer stoppe
   });
   // A computer that cannot be created says so in the manager's log.
   const lines = stderr(t), docker = new FakeDocker(); docker.failNetwork = true;
-  const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' }); t.after(() => projects.db.close());
+  const db = await managerDatabase(t), projects = new Projects({ db, data: directory, docker, deployment: 'fixture', image: 'approved' });
+  db.beforeClose(() => projects.trajectories.settle());
   await assert.rejects(projects.register('101'), /injected_network_failure/);
   assert.deepEqual(lines, ['[manager] project 101 first provision failed: injected_network_failure']);
 });
@@ -74,7 +78,7 @@ test('reconciliation shows the code a manager answered with, and only an unreach
     return { repository_id: '101', generation: 1, state: failed ? 'failed' : 'stopped', desired: failed ? 'ready' : 'stopped', error: failed ? 'approved_image_missing' : null, revision: failed ? 2 : 1 };
   } };
   const lines = stderr(t), h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  const environment = () => { const row = h.store.get("SELECT state,error FROM project_environments WHERE repository_id='101'"); return [row.state, row.error]; };
+  const environment = () => { const row = copyGet(h.store, "SELECT state,error FROM project_environments WHERE repository_id='101'"); return [row.state, row.error]; };
   await h.projects.reconcile();
   assert.deepEqual(environment(), ['failed', 'approved_image_missing']);
   await h.projects.reconcile(); assert.deepEqual(environment(), ['failed', 'approved_image_missing']);
@@ -93,9 +97,9 @@ test('a saved computer operation the manager refused is logged once as given up 
     return { repository_id: '101', generation: 1, state: 'ready', desired: 'ready', error: null, revision: 1 };
   } };
   const lines = stderr(t), h = await harness(t, manager), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO environment_operations VALUES('op-1','101','configure',?,'pending',NULL)", JSON.stringify({ operation_id: 'op-1', generation: 1, request: {} }));
+  await seed(h.store, "INSERT INTO environment_operations VALUES('op-1','101','configure',?,'pending',NULL)", JSON.stringify({ operation_id: 'op-1', generation: 1, request: {} }));
   await h.projects.reconcile(); await h.projects.reconcile();
-  assert.equal(h.store.get("SELECT state FROM environment_operations WHERE id='op-1'").state, 'failed');
+  assert.equal(copyGet(h.store, "SELECT state FROM environment_operations WHERE id='op-1'").state, 'failed');
   assert.deepEqual(lines.filter(line => line.includes('op-1')), ['[projects] operation configure op-1 of 101: invalid_spec (given up, not retried)']);
   assert.equal(h.projects.failures.last.size, 0);
 });

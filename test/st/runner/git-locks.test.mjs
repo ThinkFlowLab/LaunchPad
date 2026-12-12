@@ -9,6 +9,7 @@ import {workspace} from '../../../runner/workspace.mjs';
 import {clearStaleGitLocks,gitDirectory} from '../../../runner/git-locks.mjs';
 import {randomWorkspaceId} from '../../fixtures/helpers.mjs';
 import {emptyRepositoryFixture} from '../../fixtures/empty-repository-helpers.mjs';
+import { copyAll } from '../../fixtures/identity-copies.mjs';
 
 // #712: a git process killed during finalize left index.lock in the worktree's admin directory of the computer's shared
 // git store (/workspace/git/repo.git/worktrees/<name>/index.lock), and every later finalize failed on it.
@@ -86,7 +87,7 @@ test('#712 the task log names the locks the runner removed before an operation',
     if(request.type==='workspace_snapshot')return {ok:true,result:{tree_sha:request.tree_sha,stale_git_locks_removed:[{file:'index.lock',age_seconds:120}]}};
   }});
   h.setBranch('ready');assert.equal((await h.run()).status,'succeeded');
-  const logs=h.store.all("SELECT content FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='git_locks_removed'",h.taskId).map(row=>JSON.parse(row.content));
+  const logs=copyAll(h.store, "SELECT content FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='git_locks_removed'",h.taskId).map(row=>JSON.parse(row.content));
   assert.deepEqual(logs,[{type:'git_locks_removed',operation:'workspace_snapshot',locks:[{file:'index.lock',age_seconds:120}],
     detail:'workspace_snapshot 前清理了工作区里没有 git 进程持有的遗留锁：index.lock（已存在 120 秒）'}]);
 });

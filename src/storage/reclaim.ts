@@ -16,26 +16,32 @@ export class ManualReclaim {
 
   state(): Json {
     if (this.latest) return this.latest;
-    const saved = this.store.get("SELECT value FROM settings WHERE key='manual_reclaim'");
-    if (!saved) return { status: 'idle' };
-    const last: Result = JSON.parse(saved.value);
+    const saved = this.store.settings.get('manual_reclaim');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return { status: 'idle' };
+    const last = saved as unknown as Result;
     return last.status === 'running' ? { ...last, status: 'interrupted' } : last;
   }
-  start(actor: string): Json {
+  /** Starts a pass; the start is audited and saved in one transaction, whose failure reaches the caller. */
+  async start(actor: string): Promise<Json> {
     if (this.active) return this.state();
     const result: Result = { status: 'running', started_at: new Date().toISOString(), count: 0, file_bytes: 0, payload_bytes: 0, failed: 0 };
-    this.store.transaction(() => { this.store.audit(actor, 'storage.reclaim.started', 'storage'); this.save(result); });
+    const begun = this.store.pg.transaction(async () => { this.store.audit(actor, 'storage.reclaim.started', 'storage'); await this.save(result); });
     this.latest = result;
-    this.active = this.pass(result).catch(() => { result.status = 'failed'; result.failed++; }).finally(() => {
-      result.finished_at = new Date().toISOString();
-      try { this.save(result); } catch { result.status = 'failed'; }
-      this.active = undefined;
-    });
+    this.active = begun.then(() => this.pass(result))
+      .then(() => result.failed ? 'partial' as const : 'completed' as const, () => { result.failed++; return 'failed' as const; })
+      .then(async status => {
+        // The outcome shows once it is saved and the pass let go, so whoever reads it can start the next one.
+        const done: Result = { ...result, status, finished_at: new Date().toISOString() };
+        await this.save(done).catch(() => { done.status = 'failed'; });
+        this.latest = done;
+        this.active = undefined;
+      });
+    await begun;
     return result;
   }
   settle() { return this.active; }
-  private save(result: Result) {
-    this.store.run("INSERT INTO settings VALUES('manual_reclaim',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify(result));
+  private async save(result: Result) {
+    await this.store.settings.set('manual_reclaim', { ...result });
   }
   private async pass(result: Result) {
     const add = (part: Removed, key: 'file_bytes' | 'payload_bytes' = 'file_bytes') => {
@@ -62,6 +68,5 @@ export class ManualReclaim {
       add(await this.workspaces.run());
     }
     await this.refresh();
-    result.status = result.failed ? 'partial' : 'completed';
   }
 }

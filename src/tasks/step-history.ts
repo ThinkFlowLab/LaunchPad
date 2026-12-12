@@ -2,6 +2,7 @@ import type { Row, Store } from '../storage/database.js';
 import { historyData } from '../storage/payloads.js';
 import { roundHistoryFloor } from '../roles/nomination.js';
 import { traceEvent } from './trace.js';
+import { oldRows } from './repo/shape.js';
 import type { Verdict } from './service.js';
 
 const HEX40 = /^[a-f0-9]{40}$/i;
@@ -118,9 +119,9 @@ const posInt = (value: unknown): number | null => {
   return Number.isSafeInteger(n) && n >= 1 ? n : null;
 };
 
-function parseHistoryRow(store: Store, row: Row): Record<string, any> | null {
+async function parseHistoryRow(store: Store, row: Row): Promise<Record<string, any> | null> {
   try {
-    const raw = historyData(store, row);
+    const raw = await historyData(store, row);
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
@@ -155,12 +156,12 @@ function compactValidation(validation: any): any {
 }
 
 /** Persists a compact `branch_pushed` step in `task_history` (omitting large file listings to respect #1403 size hygiene). */
-export function recordBranchPushed(
+export async function recordBranchPushed(
   store: Store,
   taskId: string,
   push: LastPushState,
   options: StepWriteOptions = {},
-): string {
+): Promise<string> {
   const payload = {
     branch: push.branch,
     head_sha: push.head_sha,
@@ -189,12 +190,12 @@ export function recordBranchPushed(
 }
 
 /** Persists a compact `pr_written` step in `task_history` whenever `github_write` creates or updates a PR. */
-export function recordPrWritten(
+export async function recordPrWritten(
   store: Store,
   taskId: string,
   pr: WrittenPrState,
   options: StepWriteOptions = {},
-): string {
+): Promise<string> {
   const payload = {
     method: pr.method ?? 'POST',
     path: pr.path ?? '/pulls',
@@ -211,12 +212,12 @@ export function recordPrWritten(
 }
 
 /** Persists an explicit `pr_settlement_skipped` step in `task_history` when autonomous PR settlement declines. */
-export function recordPrSettlementSkipped(
+export async function recordPrSettlementSkipped(
   store: Store,
   taskId: string,
   info: PrSettlementSkipInfo,
   options: StepWriteOptions = {},
-): string {
+): Promise<string> {
   const payload = {
     reason: info.reason,
     detail: clip(info.detail, 1000) ?? info.reason,
@@ -301,29 +302,22 @@ function hydratePrWritten(data: Record<string, any>, row: Row): RecordedWrittenP
 
 /**
  * Rehydrates the current round's durable push and PR write state from `task_history` (`id > roundFloor`).
- * Uses the existing `task_history_run(task_id, ...)` index without creating new indexes or tables.
+ * Uses the existing `task_history_task(task_id, id)` index without creating new indexes or tables.
  */
-export function loadRoundPushSession(
+export async function loadRoundPushSession(
   store: Store,
   taskId: string,
   roundFloor: number,
   repositoryId?: string,
-): { lastPush: RecordedLastPush | null; writtenPr: RecordedWrittenPr | null; writtenPrs: RecordedWrittenPr[] } {
-  if (!store.hasTable('task_history')) {
-    return { lastPush: null, writtenPr: null, writtenPrs: [] };
-  }
-  const rows = store.all(
-    `SELECT id,type,data,created_at
+): Promise<{ lastPush: RecordedLastPush | null; writtenPr: RecordedWrittenPr | null; writtenPrs: RecordedWrittenPr[] }> {
+  const rows = oldRows(await store.pg.sql`SELECT id,type,data,created_at
      FROM task_history
-     WHERE task_id=? AND id>? AND type IN ('branch_pushed','pr_written')
-     ORDER BY id ASC`,
-    taskId,
-    roundFloor,
-  );
+     WHERE task_id=${taskId} AND id>${roundFloor} AND type IN ('branch_pushed','pr_written')
+     ORDER BY id ASC`);
   let lastPush: RecordedLastPush | null = null;
   const writtenPrs: RecordedWrittenPr[] = [];
   for (const row of rows) {
-    const data = parseHistoryRow(store, row);
+    const data = await parseHistoryRow(store, row);
     if (!data) continue;
     if (row.type === 'branch_pushed') {
       const next = hydrateBranchPushed(data, lastPush, row);
@@ -333,7 +327,7 @@ export function loadRoundPushSession(
       if (pr) writtenPrs.push(pr);
     }
   }
-  const writtenPr = selectMatchingWrittenPr(writtenPrs, null, lastPush, store, repositoryId, taskId) as RecordedWrittenPr | null;
+  const writtenPr = await selectMatchingWrittenPr(writtenPrs, null, lastPush, store, repositoryId, taskId) as RecordedWrittenPr | null;
   return { lastPush, writtenPr, writtenPrs };
 }
 
@@ -342,14 +336,14 @@ export function loadRoundPushSession(
  * When a pushed branch is known, prefers the latest `pr_written` matching that branch (or its `existing_pr_number`
  * or an owned `bot_pull_requests` row for that branch) so an unrelated `PATCH /pulls/99` never shadows the task's own PR.
  */
-export function selectMatchingWrittenPr(
+export async function selectMatchingWrittenPr(
   writtenPrs: ReadonlyArray<WrittenPrState>,
   inMemoryWrittenPr: WrittenPrState | null,
   lastPush: LastPushState | null,
   store?: Store,
   repositoryId?: string,
   taskId?: string,
-): WrittenPrState | null {
+): Promise<WrittenPrState | null> {
   const candidates: WrittenPrState[] = [...writtenPrs];
   if (
     inMemoryWrittenPr &&
@@ -365,32 +359,25 @@ export function selectMatchingWrittenPr(
     candidates.push(inMemoryWrittenPr);
   }
   if (!candidates.length) return null;
+  // The bot PRs among the candidates, with their branch and source task, in one read.
+  const needsOwned = Boolean(store && repositoryId && (lastPush ? candidates.some(item => !item.branch) : taskId));
+  const owned = new Map<number, Row>(needsOwned ? (await store!.pg.sql<Row[]>`SELECT number,branch,source_task_id FROM bot_pull_requests
+    WHERE repository_id=${repositoryId!} AND number=ANY(${[...new Set(candidates.map(item => item.number))]}::bigint[])`)
+    .map(row => [Number(row.number), row]) : []);
   if (lastPush) {
     for (let i = candidates.length - 1; i >= 0; i--) {
       const item = candidates[i]!;
       if (item.branch && item.branch === lastPush.branch) return item;
       if (!item.branch && lastPush.existing_pr_number && item.number === lastPush.existing_pr_number) return item;
-      if (!item.branch && store && repositoryId && store.hasTable('bot_pull_requests')) {
-        const owned = store.get(
-          'SELECT branch FROM bot_pull_requests WHERE repository_id=? AND number=?',
-          repositoryId,
-          item.number,
-        );
-        if (owned?.branch && String(owned.branch) === lastPush.branch) return item;
-      }
+      const branch = !item.branch ? owned.get(item.number)?.branch : undefined;
+      if (branch && String(branch) === lastPush.branch) return item;
     }
     return null;
   }
-  if (store && repositoryId && taskId && store.hasTable('bot_pull_requests')) {
+  if (needsOwned) {
     for (let i = candidates.length - 1; i >= 0; i--) {
       const item = candidates[i]!;
-      const owned = store.get(
-        'SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=? AND source_task_id=?',
-        repositoryId,
-        item.number,
-        taskId,
-      );
-      if (owned) return item;
+      if (owned.get(item.number)?.source_task_id === taskId) return item;
     }
   }
   return candidates.at(-1) ?? null;
@@ -514,30 +501,21 @@ function summarizeStep(row: Row, data: Record<string, any>): Record<string, unkn
  * Bounded, chronological step summary + current-round `last_push` and `written_pr` facts for `TaskRecords.facts()`.
  * Excludes large payloads (diffs, file trees, raw transcripts) so every step can inspect task history directly.
  */
-export function taskStepFacts(store: Store, taskId: string, repositoryId?: string): {
+export async function taskStepFacts(store: Store, taskId: string, repositoryId?: string): Promise<{
   last_push: Record<string, unknown> | null;
   written_pr: Record<string, unknown> | null;
   recent_steps: Record<string, unknown>[];
-} {
-  if (!store.hasTable('task_history')) {
-    return { last_push: null, written_pr: null, recent_steps: [] };
-  }
-  const floor = roundHistoryFloor(store, taskId);
-  const { lastPush, writtenPr } = loadRoundPushSession(store, taskId, floor, repositoryId);
-  const stepRows = store
-    .all(
-      `SELECT id,type,data,created_at
+}> {
+  const floor = await roundHistoryFloor(store, taskId);
+  const { lastPush, writtenPr } = await loadRoundPushSession(store, taskId, floor, repositoryId);
+  const stepRows = oldRows(await store.pg.sql`SELECT id,type,data,created_at
        FROM task_history
-       WHERE task_id=? AND type IN (SELECT value FROM json_each(?))
-       ORDER BY id DESC LIMIT 15`,
-      taskId,
-      JSON.stringify(FACT_STEP_TYPES),
-    )
-    .reverse();
+       WHERE task_id=${taskId} AND type=ANY(${[...FACT_STEP_TYPES]})
+       ORDER BY id DESC LIMIT 15`).reverse();
 
   const recent_steps: Record<string, unknown>[] = [];
   for (const row of stepRows) {
-    const data = parseHistoryRow(store, row);
+    const data = await parseHistoryRow(store, row);
     if (!data) continue;
     recent_steps.push(summarizeStep(row, data));
   }

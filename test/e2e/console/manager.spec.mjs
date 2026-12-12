@@ -1,3 +1,4 @@
+import { seed } from '../../fixtures/store.mjs';
 import { test, expect } from '@playwright/test';
 import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
@@ -6,6 +7,7 @@ import { goRolePage } from '../helpers/open-role-advanced.mjs';
 import { RuleService } from '../../../dist/rules/service.js';
 import { configureDispatch, ruleDecider } from '../../../dist/dispatch/worker.js';
 import { queueWebhook } from '../../../dist/review/queue.js';
+import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 
 // The Manager role owns its prompt/decisions; project listeners own event subscriptions.
 test('the Manager edits its prompt and decisions, while project listeners own event intake', async ({ page }) => {
@@ -18,11 +20,11 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/rules/pr-review.md': '' });
     // One decided event and one the Manager could not decide, as the dispatcher leaves them.
     configureDispatch(null);
-    queueWebhook(h.store, '101', 'issues', { action: 'opened', sender: { type: 'User', login: 'alice', id: 5 }, issue: { number: 3, state: 'open', title: 'Parser drops a line', body: 'x', user: { id: 5 } } }, 'opened-3');
-    queueWebhook(h.store, '101', 'issues', { action: 'opened', sender: { type: 'User', login: 'alice', id: 5 }, issue: { number: 4, state: 'open', title: 'Crash on start', body: 'y', user: { id: 5 } } }, 'opened-4');
-    const [decided, failed] = h.store.all('SELECT id FROM dispatch_events ORDER BY created_at,rowid');
-    h.store.run("UPDATE dispatch_events SET state='decided',decision='ignore',reason='重复的问题，已有 Issue 在处理',decided_at=? WHERE id=?", new Date().toISOString(), decided.id);
-    h.store.run("UPDATE dispatch_events SET state='failed',attempts=8,error=? WHERE id=?", JSON.stringify({ code: 'model_not_configured', detail: '仓库 101 未配置可用模型' }), failed.id);
+    await queueWebhook(h.store, '101', 'issues', { action: 'opened', sender: { type: 'User', login: 'alice', id: 5 }, issue: { number: 3, state: 'open', title: 'Parser drops a line', body: 'x', user: { id: 5 } } }, 'opened-3');
+    await queueWebhook(h.store, '101', 'issues', { action: 'opened', sender: { type: 'User', login: 'alice', id: 5 }, issue: { number: 4, state: 'open', title: 'Crash on start', body: 'y', user: { id: 5 } } }, 'opened-4');
+    const [decided, failed] = copyAll(h.store, 'SELECT id FROM dispatch_events ORDER BY created_at,rowid');
+    await seed(h.store, "UPDATE dispatch_events SET state='decided',decision='ignore',reason='重复的问题，已有 Issue 在处理',decided_at=? WHERE id=?", new Date().toISOString(), decided.id);
+    await seed(h.store, "UPDATE dispatch_events SET state='failed',attempts=8,error=? WHERE id=?", JSON.stringify({ code: 'model_not_configured', detail: '仓库 101 未配置可用模型' }), failed.id);
 
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.goto(h.admin + '/#/projects/101/workflows/review.pr');
@@ -69,7 +71,7 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await expect(dispatchDetail).toContainText('原轮尝试 8 次');
     await dispatchDetail.getByRole('button', { name: '关闭分派详情', exact: true }).click();
     await expect(decisions.locator(`[data-dispatch-event="${failed.id}"]`)).toContainText('等待或自动重试');
-    expect(h.store.get('SELECT state FROM dispatch_events WHERE id=?', failed.id).state).toBe('pending');
+    expect(copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', failed.id).state).toBe('pending');
 
     // The models page shows the project default model and links to Roles without per-work-type overrides.
     await page.evaluate(() => { location.hash = '#/projects/101/model'; });

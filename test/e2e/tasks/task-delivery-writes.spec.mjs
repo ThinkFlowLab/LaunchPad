@@ -7,6 +7,8 @@ import { grantTaskWrites } from '../../../dist/tasks/grants.js';
 import { traceEvent } from '../../../dist/tasks/trace.js';
 import { consoleSave } from '../helpers/console-save.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #814: a generic task's details show what it may deliver, how its writes changed and which delivery tools each run had;
 // the project's capability ceiling form carries the QA gate before a PR.
 const login = async (page, url, password) => {
@@ -20,14 +22,14 @@ test('task details show the granted writes, their changes and each run\'s delive
   page.on('pageerror', error => errors.push(error.message));
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-    h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+    await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
     const operator = { id: 'administrator', role: 'super_admin', repositories: [] };
-    const { id } = new TaskCommands(h.store).api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', request: 'Find out why add(2, 3) is wrong',
+    const { id } = await new TaskCommands(h.store).api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', request: 'Find out why add(2, 3) is wrong',
       contract: { goal: 'Find out why add(2, 3) is wrong', scope: ['calc.mjs'], criteria: ['add(2, 3) returns 5'], endpoint: 'report' } });
-    h.store.run("UPDATE tasks SET status='paused' WHERE id=?", id);
-    traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-1', attempt: 1, tools: ['submit_report'] }, null, 'framework');
-    grantTaskWrites(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', id), { writes: ['pull_request'], reason: '报告发现 calc.mjs 需要改，在同一个任务里开 PR' }, 'role:manager', []);
-    traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-2', attempt: 1, tools: ['submit_report', 'open_pull_request'] }, null, 'framework');
+    await seed(h.store, "UPDATE tasks SET status='paused' WHERE id=?", id);
+    await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-1', attempt: 1, tools: ['submit_report'] }, null, 'framework');
+    await grantTaskWrites(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), { writes: ['pull_request'], reason: '报告发现 calc.mjs 需要改，在同一个任务里开 PR' }, 'role:manager', []);
+    await traceEvent(h.store, id, 'delivery_tools', { role: 'dev', run_id: 'run-2', attempt: 1, tools: ['submit_report', 'open_pull_request'] }, null, 'framework');
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/inbox', password);
     await page.locator(`[data-task-id="${id}"]`).getByRole('button', { name: '查看任务', exact: true }).click();

@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync, deflateRawSync } from 'node:zlib';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ProjectToolsService, PROJECT_TOOLS_QUOTA_KEY, activeProjectToolsForProjects } from '../../../../dist/projects/tools.js';
 import { isSensitiveToolPath, normalizeToolRelativePath } from '../../../../dist/projects/tools-archive.js';
 import { projectToolsPriorityGuidance } from '../../../../dist/projects/tools-assistant.js';
@@ -13,12 +13,12 @@ import { systemInstructions } from '../../../../dist/roles/pool.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { environment as runnerEnv } from '../../../../runner/command.mjs';
 
-function makeStore(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+async function makeStore(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", new Date().toISOString());
-  store.run("INSERT INTO repositories VALUES('101','acme/alpha','owner-1','acc-1')");
-  store.run("INSERT INTO repositories VALUES('202','acme/beta','owner-1','acc-1')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", new Date().toISOString());
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/alpha','owner-1','acc-1')");
+  await seed(store, "INSERT INTO repositories VALUES('202','acme/beta','owner-1','acc-1')");
   return store;
 }
 
@@ -123,7 +123,7 @@ function buildZip(entries) {
 }
 
 test('single-file publish, merge immutability via hardlinks, replace, delete-files, rollback and clear', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   const notified = [];
   const svc = new ProjectToolsService(store, {
@@ -186,7 +186,7 @@ test('single-file publish, merge immutability via hardlinks, replace, delete-fil
 });
 
 test('.tar.gz and .zip streaming extraction with executable bits, relative symlinks and security rejections', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   const svc = new ProjectToolsService(store, { root });
 
@@ -255,11 +255,11 @@ test('.tar.gz and .zip streaming extraction with executable bits, relative symli
 });
 
 test('sensitive filenames, PEM keys, provider tokens and registered secrets are blocked while benign templates pass', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   // Register a secret model API key in the control plane store.
   const secretValue = 'super-secret-deployment-token-9876543210';
-  store.run(
+  await seed(store,
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES('m-1',NULL,'https://example.test','gpt',?,1,?)",
     store.secrets.seal({ value: secretValue }, 'model:m-1'),
     new Date().toISOString(),
@@ -298,7 +298,7 @@ test('sensitive filenames, PEM keys, provider tokens and registered secrets are 
 });
 
 test('GC keeps active + 3 previous revisions, protects mounted revisions, fails closed on unknown mounts, and sweeps orphans', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   let liveMounts = new Set(['101:1']); // pretend a running container still holds rev-1
   const svc = new ProjectToolsService(store, {
@@ -360,17 +360,17 @@ test('PATH places /opt/project-tools/bin at the very end, activeProjectToolsForP
   }
 
   // Verify per-project isolation in activeProjectToolsForProjects
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   const svc = new ProjectToolsService(store, { root });
   await svc.publish({ repositoryId: '101', actorId: 'a', source: 'console', mode: 'replace', kind: 'file', targetPath: 'bin/a', buffer: Buffer.from('a') });
   await svc.publish({ repositoryId: '202', actorId: 'a', source: 'console', mode: 'replace', kind: 'file', targetPath: 'bin/b', buffer: Buffer.from('b') });
-  const onlyAlpha = activeProjectToolsForProjects(store, [{ id: '101', full_name: 'acme/alpha' }]);
+  const onlyAlpha = await activeProjectToolsForProjects(store, [{ id: '101', full_name: 'acme/alpha' }]);
   assert.deepEqual(onlyAlpha, [{ repository_id: '101', mount_name: 'acme__alpha', revision: 1 }]);
 });
 
 test('merge fails closed on missing active revision, crash-orphan rev dir is retryable, disk reserve blocks upload, and unreachable manager yields unknown rotation state', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const root = await tempDir(t);
   let diskLow = false;
   let managerDown = false;

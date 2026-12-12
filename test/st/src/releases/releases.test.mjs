@@ -1,10 +1,11 @@
+import { releaseIdleDrafts } from '../../../../dist/releases/storage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validVersion, compareVersions, nextVersions } from '../../../../dist/releases/version.js';
 import { releaseWorkflow, filter } from '../../../../dist/releases/workflow.js';
 import { noCI, noRelease } from '../../../../dist/releases/preflight.js';
 import { releaseFixture, workflow, writes, target, previous, other, tagObject, run } from '../../../fixtures/release-fixtures.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ReleaseService } from '../../../../dist/releases/service.js';
 import { testPassword } from '../../../fixtures/helpers.mjs';
 import { runEventTasks } from '../../../fixtures/event-tasks.mjs';
@@ -13,12 +14,13 @@ import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { selectedModel } from '../../../../dist/agent/model.js';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor } from '../../../../dist/agent/common.js';
+import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 test('explicit console project administrators release with App tokens without a personal GitHub identity; suspension stops execution', async t => {
   const f = await releaseFixture(t), password = testPassword();
   const user = (await f.admin('/api/users', 'POST', { username: 'delegated-release', password, repository_ids: ['101'] })).value.user;
   const client = f.h.client(); await client('/api/auth/login', 'POST', { username: user.username, password });
-  assert.equal(f.h.store.get('SELECT count(*) n FROM external_identities WHERE principal_id=?', user.id).n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM external_identities WHERE principal_id=?', user.id).n, 0);
   const preview = (await client(f.endpoint + '/preflight?version=v1.2.3')).value;
   assert.equal(preview.available, true);
   const created = await client(f.endpoint, 'POST', { version: preview.version, target_sha: preview.target_sha, credential: preview.credential });
@@ -26,9 +28,9 @@ test('explicit console project administrators release with App tokens without a 
   assert.ok(f.state.requests.some(r => r.method === 'POST' && r.path.endsWith('/git/refs') && r.token.startsWith('Bearer fixture-installation-')));
   assert.ok(f.state.requests.every(r => !r.token?.includes('fixture-user')));
   const writesBefore = writes(f.state).length;
-  f.h.store.run("INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,status,scope_pending,updated_at) VALUES('github.com/123/55','github.com','123','55',?,'10','suspended',1,'fixture')", f.h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id);
-  f.h.store.run("INSERT INTO installation_repositories VALUES('github.com/123/55','101','fixture/project-101','10','fixture',1,0,'fixture')");
-  f.h.store.run('UPDATE project_releases SET next_poll=0 WHERE id=?', created.value.release.id);
+  await seed(f.h.store, "INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,status,scope_pending,updated_at) VALUES('github.com/123/55','github.com','123','55',?,'10','suspended',1,'fixture')", copyGet(f.h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id);
+  await seed(f.h.store, "INSERT INTO installation_repositories VALUES('github.com/123/55','101','fixture/project-101','10','fixture',1,0,'fixture')");
+  await seed(f.h.store, 'UPDATE project_releases SET next_poll=0 WHERE id=?', created.value.release.id);
   await f.service.tick(); assert.equal(writes(f.state).length, writesBefore);
 });
 
@@ -76,20 +78,20 @@ test('confirmation binds the displayed SHA and preflight files, never silently a
   assert.equal((await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: p.target_sha, credential: p.credential })).status, 409);
   f.state.head = target; f.state.files['.github/workflows/release.yml'] += '\n# changed';
   assert.equal((await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: target, credential: p.credential })).status, 409);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 0);
   assert.equal(writes(f.state).length, 0);
 });
 test('concurrent confirmations and workers create one record and one annotated tag', async t => {
   const f = await releaseFixture(t), p = await f.preview();
   const results = await Promise.all(Array.from({ length: 6 }, () => f.admin(f.endpoint, 'POST', { version: p.version, target_sha: target, credential: p.credential })));
   assert.ok(results.every(r => r.status === 201)); assert.equal(new Set(results.map(r => r.value.release.id)).size, 1);
-  const id = results[0].value.release.id, secondStore = new Store(f.h.database, f.h.key), second = new ReleaseService(secondStore, f.apiUrl);
+  const id = results[0].value.release.id, secondStore = await openStore(f.h.database, f.h.key), second = new ReleaseService(secondStore, f.apiUrl);
   try { await Promise.all([f.service.worker.process(id), second.worker.process(id)]); } finally { secondStore.close(); }
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1);
   const mutations = writes(f.state);
   assert.equal(mutations.length, 2); assert.deepEqual(mutations[0].body, { tag: 'v1.2.3', message: 'v1.2.3', object: target, type: 'commit' });
   assert.deepEqual(mutations[1].body, { ref: 'refs/tags/v1.2.3', sha: tagObject });
-  assert.equal(f.h.store.get('SELECT stage FROM project_releases WHERE id=?', id).stage, 'waiting_run');
+  assert.equal(copyGet(f.h.store, 'SELECT stage FROM project_releases WHERE id=?', id).stage, 'waiting_run');
   assert.ok(f.state.tokens.every(token => token.repository_ids.join() === '101' && !token.permissions.workflows && !token.permissions.administration));
 });
 test('same lightweight or annotated tag is reused and a conflicting tag is never moved', async t => {
@@ -112,7 +114,7 @@ test('uncertain tag writes are reconciled and an unknown tag object is never pos
   assert.equal((await g.admin(g.endpoint + '/' + result.value.release.id)).value.release.stage, 'write_unknown');
   const restarted = new ReleaseService(g.h.store, g.apiUrl); await restarted.tick();
   assert.equal(writes(g.state).filter(r => r.path.endsWith('/git/tags')).length, 1);
-  assert.equal(g.h.store.get("SELECT state FROM release_effects WHERE kind='tag_object'").state, 'unknown');
+  assert.equal(copyGet(g.h.store, "SELECT state FROM release_effects WHERE kind='tag_object'").state, 'unknown');
 });
 async function observe(f) { const r = await f.create(); await f.service.worker.process(r.value.release.id); await f.service.worker.process(r.value.release.id); return (await f.admin(f.endpoint + '/' + r.value.release.id)).value.release; }
 const job = (overrides = {}) => ({ id: 1, run_id: 800, run_attempt: 1, name: 'release lane', status: 'completed', conclusion: 'success', html_url: 'https://github.com/fixture/project-101/actions/runs/800/job/1', ...overrides });
@@ -153,10 +155,10 @@ test('manual rerun keeps the bound run and tag and waits for a higher attempt', 
   const rerun = await f.admin(f.endpoint + '/' + r.id + '/rerun', 'POST', { revision: r.revision }); assert.equal(rerun.status, 201);
   f.state.runs[0].conclusion = 'success'; f.state.jobs = [job()]; await f.service.worker.process(r.id);
   let current = (await f.admin(f.endpoint + '/' + r.id)).value.release; assert.equal(current.stage, 'running'); assert.equal(current.ci_success, null);
-  f.state.runs[0].run_attempt = 2; f.state.jobs = [job({ run_attempt: 2 })]; await f.service.worker.process(r.id);
+  f.state.runs[0].run_attempt = 2; f.state.jobs = [job({ run_attempt: 2 })]; await f.pollDue(r.id);
   current = (await f.admin(f.endpoint + '/' + r.id)).value.release; assert.equal(current.stage, 'preparing_notes'); assert.equal(current.ci_success.attempt, 2);
   assert.deepEqual(writes(f.state).slice(before).map(r => r.path), ['/repos/fixture/project-101/actions/runs/800/rerun']);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM release_attempts WHERE release_id=?', r.id).n, 2);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM release_attempts WHERE release_id=?', r.id).n, 2);
   assert.ok(f.state.tokens.some(t => t.permissions.actions === 'write' && t.permissions.contents === 'read'));
 });
 test('rerun refuses a moved tag and never issues a dispatch or tag write', async t => {
@@ -170,7 +172,7 @@ test('rerun refuses a moved tag and never issues a dispatch or tag write', async
 async function toDraft(f, version = 'v1.2.3', notes) {
   f.state.runs = [run({ head_branch: version, head_sha: f.state.head })]; f.state.jobs = [job()];
   const created = await f.create(version); assert.equal(created.status, 201);
-  for (let i = 0; i < 5; i++) { await f.service.worker.process(created.value.release.id); if (notes) await runEventTasks(f.h.store, 'release.notes', notes); }
+  for (let i = 0; i < 5; i++) { await f.pollDue(created.value.release.id); if (notes) await runEventTasks(f.h.store, 'release.notes', notes); }
   return (await f.admin(f.endpoint + '/' + created.value.release.id)).value.release;
 }
 test('release notes freeze the highest reachable SemVer tag and verified merge, squash and rebase PR sources', async t => {
@@ -205,7 +207,7 @@ test('an empty source range blocks preflight and confirmation without creating a
     const result = await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: target, credential: p.credential });
     assert.equal(result.status, 409); assert.equal(result.value.error, 'release_no_changes');
     await f.service.tick();
-    assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 0);
+    assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 0);
     assert.deepEqual(f.state.tags, tags); assert.deepEqual(f.state.releases, []); assert.deepEqual(writes(f.state), []);
   }
 });
@@ -229,7 +231,7 @@ test('a version not above the previous reachable tag is refused with a hint befo
     assert.equal(result.status, 409, version); assert.equal(result.value.error, 'release_version_not_higher'); assert.equal(result.value.release, undefined);
   }
   await f.service.tick();
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 0); assert.deepEqual(writes(f.state), []);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 0); assert.deepEqual(writes(f.state), []);
   const blank = await f.preview('');
   assert.equal(blank.checks.at(-1).ok, false); assert.equal(blank.checks.at(-1).message, '版本号需要高于上一枚版本标签 v1.2.2，例如 v1.2.3 或 v1.3.0');
   for (const version of ['v1.2.3', 'v1.2.3-beta.1', 'v2.0.0']) {
@@ -256,7 +258,7 @@ test('an existing record of a version now below a newer tag is still returned fo
   f.state.tags['v1.3.0'] = { type: 'commit', sha: previous };
   assert.equal((await f.preview('v1.2.3')).version_behind, true);
   const again = await f.create('v1.2.3'); assert.equal(again.status, 201); assert.equal(again.value.release.id, first.value.release.id);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1);
 });
 function advanceHead(f) {
   f.state.histories[f.state.head] = structuredClone(f.state.commits);
@@ -266,25 +268,25 @@ function advanceHead(f) {
 test('an idle draft does not bypass no-changes confirmation and a new commit creates a second draft', async t => {
   const f = await releaseFixture(t), first = await toDraft(f);
   assert.equal(first.stage, 'draft');
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
   const tags = structuredClone(f.state.tags), releases = structuredClone(f.state.releases), before = writes(f.state).length;
-  f.h.store.run('UPDATE project_releases SET active=1 WHERE id=?', first.id);
+  await seed(f.h.store, 'UPDATE project_releases SET active=1 WHERE id=?', first.id);
   const p = await f.preview('v1.2.4'); assert.equal(p.no_changes, true); assert.equal(p.available, false);
   for (let i = 0; i < 2; i++) {
     const result = await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: p.target_sha, credential: p.credential });
     assert.equal(result.status, 409); assert.equal(result.value.error, 'release_no_changes'); assert.equal(result.value.release, undefined);
   }
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1);
   assert.deepEqual(f.state.tags, tags); assert.deepEqual(f.state.releases, releases); assert.equal(writes(f.state).length, before);
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
   const again = await f.create(first.version); assert.equal(again.status, 201); assert.equal(again.value.release.id, first.id);
   advanceHead(f);
   assert.equal((await f.preview('v1.2.4')).available, true);
   const second = await toDraft(f, 'v1.2.4');
   assert.equal(second.stage, 'draft'); assert.equal(second.version, 'v1.2.4'); assert.equal(second.target_sha, other); assert.notEqual(second.id, first.id);
   assert.equal(second.previous_tag.sha, target); assert.deepEqual(second.sources.map(source => source.sha), [other]);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 2);
-  assert.ok(f.h.store.all('SELECT active,lease,stage FROM project_releases').every(row => row.active === 0 && row.lease === null && row.stage === 'draft'));
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 2);
+  assert.ok(copyAll(f.h.store, 'SELECT active,lease,stage FROM project_releases').every(row => row.active === 0 && row.lease === null && row.stage === 'draft'));
   assert.equal(f.state.tags[first.version].commit, target); assert.equal(f.state.tags[second.version].commit, other);
   assert.equal(f.state.releases.length, 2); assert.ok(f.state.releases.every(release => release.draft === true));
   assert.deepEqual(f.state.releases[0], releases[0]);
@@ -298,14 +300,14 @@ test('another active version returns repository busy while same-version confirma
   const f = await releaseFixture(t), created = await f.create(), first = created.value.release;
   const p = await f.preview('v1.2.4'); assert.equal(p.available, true);
   for (const stage of ['tagging', 'waiting_run', 'running', 'preparing_notes', 'creating_draft', 'publishing', 'waiting_permission', 'write_unknown']) {
-    f.h.store.run('UPDATE project_releases SET stage=? WHERE id=?', stage, first.id);
+    await seed(f.h.store, 'UPDATE project_releases SET stage=? WHERE id=?', stage, first.id);
     const result = await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: p.target_sha, credential: p.credential });
     assert.equal(result.status, 409, stage); assert.equal(result.value.error, 'release_repository_busy', stage); assert.equal(result.value.release, undefined);
     assert.equal((await f.create(first.version)).value.release.id, first.id);
-    assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 1);
+    assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 1);
   }
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1); assert.deepEqual(writes(f.state), []);
-  f.h.store.run("UPDATE project_releases SET stage='tagging' WHERE id=?", first.id); await f.service.worker.process(first.id);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1); assert.deepEqual(writes(f.state), []);
+  await seed(f.h.store, "UPDATE project_releases SET stage='tagging' WHERE id=?", first.id); await f.service.worker.process(first.id);
   assert.equal((await f.preview('v1.2.4')).no_changes, true);
   const blocked = await f.create('v1.2.4'); assert.equal(blocked.status, 409); assert.equal(blocked.value.error, 'release_repository_busy');
   assert.equal(blocked.value.release, undefined); assert.equal((await f.create(first.version)).value.release.id, first.id);
@@ -316,37 +318,37 @@ test('concurrent different-version confirmations return one record and one repos
   const accepted = results.find(result => result.status === 201), busy = results.find(result => result.status === 409);
   assert.equal(accepted.value.release.version, results[0] === accepted ? 'v1.2.3' : 'v1.2.4');
   assert.equal(busy.value.error, 'release_repository_busy'); assert.equal(busy.value.release, undefined);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1); assert.deepEqual(writes(f.state), []);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1); assert.deepEqual(writes(f.state), []);
 });
 test('startup frees legacy and expired draft claims while preserving live claims and active workflow stages', async t => {
   const f = await releaseFixture(t), created = await f.create(), id = created.value.release.id;
   for (const [lease, leaseUntil, active] of [[null, 0, 0], ['expired', Date.now() - 1, 0], ['live', Date.now() + 300000, 1]]) {
-    f.h.store.run("UPDATE project_releases SET stage='draft',active=1,lease=?,lease_until=? WHERE id=?", lease, leaseUntil, id);
-    new ReleaseService(f.h.store, f.apiUrl);
-    const row = f.h.store.get('SELECT * FROM project_releases WHERE id=?', id);
+    await seed(f.h.store, "UPDATE project_releases SET stage='draft',active=1,lease=?,lease_until=? WHERE id=?", lease, leaseUntil, id);
+    await releaseIdleDrafts(f.h.store.pg.sql, null, Date.now());
+    const row = copyGet(f.h.store, 'SELECT * FROM project_releases WHERE id=?', id);
     assert.equal(row.active, active); assert.equal(row.lease, active ? lease : null);
   }
   for (const stage of ['tagging', 'waiting_run', 'running', 'preparing_notes', 'creating_draft', 'publishing', 'waiting_permission', 'write_unknown']) {
-    f.h.store.run('UPDATE project_releases SET stage=?,active=1,lease=NULL,lease_until=0 WHERE id=?', stage, id);
-    new ReleaseService(f.h.store, f.apiUrl);
-    const row = f.service.claim(id); f.service.save(row, {}); f.service.unlock(row);
-    assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', id).active, 1, stage);
+    await seed(f.h.store, 'UPDATE project_releases SET stage=?,active=1,lease=NULL,lease_until=0 WHERE id=?', stage, id);
+    await releaseIdleDrafts(f.h.store.pg.sql, null, Date.now());
+    const row = await f.service.claim(id); await f.service.save(row, {}); await f.service.unlock(row);
+    assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', id).active, 1, stage);
   }
   for (const stage of ['draft', 'failed', 'published', 'externally_published']) {
-    f.h.store.run('UPDATE project_releases SET stage=? WHERE id=?', stage, id);
-    const row = f.service.claim(id); f.service.save(row, {}); f.service.unlock(row);
-    assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', id).active, 0, stage);
+    await seed(f.h.store, 'UPDATE project_releases SET stage=? WHERE id=?', stage, id);
+    const row = await f.service.claim(id); await f.service.save(row, {}); await f.service.unlock(row);
+    assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', id).active, 0, stage);
   }
 });
 test('expired draft claims are released on confirmation without restarting the service', async t => {
-  const f = await releaseFixture(t), first = await toDraft(f), row = f.service.claim(first.id);
-  f.h.store.run('UPDATE project_releases SET lease_until=? WHERE id=?', Date.now() - 1, first.id);
+  const f = await releaseFixture(t), first = await toDraft(f), row = await f.service.claim(first.id);
+  await seed(f.h.store, 'UPDATE project_releases SET lease_until=? WHERE id=?', Date.now() - 1, first.id);
   advanceHead(f);
   const second = await f.create('v1.2.4'); assert.equal(second.status, 201); assert.equal(second.value.release.version, 'v1.2.4');
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
   await assert.rejects(() => f.service.guard(row), error => error.code === 'release_lease_lost');
-  f.service.unlock(row);
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', second.value.release.id).active, 1);
+  await f.service.unlock(row);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', second.value.release.id).active, 1);
 });
 test('confirmation rechecks the range when another version tags the candidate after preflight', async t => {
   const f = await releaseFixture(t), p = await f.preview(); assert.equal(p.available, true);
@@ -354,7 +356,7 @@ test('confirmation rechecks the range when another version tags the candidate af
   const result = await f.admin(f.endpoint, 'POST', { version: p.version, target_sha: target, credential: p.credential });
   assert.equal(result.status, 409); assert.equal(result.value.error, 'release_candidate_changed');
   assert.equal((await f.preview()).no_changes, true);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 0); assert.deepEqual(writes(f.state), []);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 0); assert.deepEqual(writes(f.state), []);
 });
 test('an existing failed record can still be viewed and resumed when a later tag makes its range empty', async t => {
   const f = await releaseFixture(t), created = await f.create(), id = created.value.release.id;
@@ -366,7 +368,7 @@ test('an existing failed record can still be viewed and resumed when a later tag
   const resumed = await f.admin(f.endpoint + '/' + id + '/resume', 'POST', { revision: failed.revision });
   assert.equal(resumed.value.release.stage, 'tagging'); await f.service.worker.process(id);
   assert.equal((await f.admin(f.endpoint + '/' + id)).value.release.stage, 'waiting_run');
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 1);
   assert.equal(f.state.tags['v1.2.2'].sha, target);
 });
 test('existing drafts preserve manual text and an existing published release never returns to draft', async t => {
@@ -380,13 +382,13 @@ test('draft saving enforces both revisions and preserves external edits instead 
   const f = await releaseFixture(t), r = await toDraft(f);
   const saved = await f.admin(f.endpoint + '/' + r.id + '/draft', 'PATCH', { revision: r.revision, body_revision: r.body_revision, body: 'Human edited notes' });
   assert.equal(saved.status, 200); assert.equal(f.state.releases[0].body, 'Human edited notes');
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
   assert.equal((await f.admin(f.endpoint + '/' + r.id + '/draft', 'PATCH', { revision: r.revision, body_revision: r.body_revision, body: 'Stale overwrite' })).status, 409);
   const current = saved.value.release; f.state.releases[0].body = 'Edited directly on GitHub';
   assert.equal((await f.admin(f.endpoint + '/' + r.id + '/draft', 'PATCH', { revision: current.revision, body_revision: current.body_revision, body: 'Overwrite external changes' })).status, 409);
   assert.equal(f.state.releases[0].body, 'Edited directly on GitHub');
   assert.equal((await f.admin(f.endpoint + '/' + r.id)).value.release.body, 'Edited directly on GitHub');
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
   assert.ok(writes(f.state).filter(r => r.method === 'PATCH').every(r => Object.keys(r.body).join() === 'body'));
 });
 test('manual draft saving holds the repository only until the edit finishes', async t => {
@@ -394,35 +396,35 @@ test('manual draft saving holds the repository only until the edit finishes', as
   let checked = false;
   f.state.custom = async ({ method, path }) => {
     if (method !== 'PATCH' || !path.endsWith('/releases/' + first.release_id)) return false;
-    const row = f.h.store.get('SELECT active,lease FROM project_releases WHERE id=?', first.id);
+    const row = copyGet(f.h.store, 'SELECT active,lease FROM project_releases WHERE id=?', first.id);
     assert.equal(row.active, 1); assert.ok(row.lease);
-    new ReleaseService(f.h.store, f.apiUrl);
-    assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 1);
+    await releaseIdleDrafts(f.h.store.pg.sql, null, Date.now());
+    assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 1);
     const blocked = await f.create('v1.2.4'); assert.equal(blocked.status, 409); assert.equal(blocked.value.error, 'release_repository_busy');
     checked = true; return false;
   };
   const saved = await f.admin(f.endpoint + '/' + first.id + '/draft', 'PATCH', { revision: first.revision, body_revision: first.body_revision, body: 'Reviewed notes' });
   assert.equal(saved.status, 200); assert.ok(checked); assert.equal(saved.value.release.stage, 'draft');
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', first.id).active, 0);
   assert.equal((await f.create('v1.2.4')).status, 201); assert.equal(f.state.releases[0].draft, true);
 });
 test('repository release-notes Skill is explicitly loaded at the target SHA into a release.notes task that can only read', async t => {
   const f = await releaseFixture(t), skill = 'Group real commits under Changes. Do not invent results.';
   f.state.files['.agents/skills/release-notes/SKILL.md'] = skill;
   await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'fixture-model-release-key', model_name: 'notes-fixture' });
-  const model = f.h.store.get('SELECT id FROM models WHERE repository_id=?', '101');
+  const model = copyGet(f.h.store, 'SELECT id FROM models WHERE repository_id=?', '101');
   const fallback = (await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'fixture-default-model-key', model_name: 'default-fixture' })).value.model;
   await f.admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
   let seen;
   const r = await toDraft(f, 'v1.2.3', ({ input, target: event }) => { seen = { input, event }; return { groups: [{ heading: 'Changes', source_ids: input.sources.map(s => s.id) }] }; });
   assert.equal(r.stage, 'draft'); assert.equal(r.skill.source, 'repository'); assert.equal(r.skill.sha, target); assert.match(r.body, /## Changes/);
   // The task works on a checkout of the release commit, with the verified sources and the Skill as context files.
-  const task = f.h.store.get("SELECT * FROM tasks WHERE kind='release.notes' OR (kind='task.request' AND json_extract(input,'$.event_adapter')='release.notes')");
+  const task = copyGet(f.h.store, "SELECT * FROM tasks WHERE kind='release.notes' OR (kind='task.request' AND json_extract(input,'$.event_adapter')='release.notes')");
   assert.deepEqual([task.status, task.head_sha, seen.event.sha], ['succeeded', target, target]);
   assert.equal(seen.event.files['release-notes-skill.md'], skill); assert.deepEqual(JSON.parse(seen.event.files['sources.json']).map(s => s.id), seen.input.sources.map(s => s.id));
-  assert.equal(selectedModel(f.h.store, '101').model, 'notes-fixture');
+  assert.equal((await selectedModel(f.h.store, '101')).model, 'notes-fixture');
   // Like every workflow it may read GitHub and start agents; its only write is the notes it hands back.
-  const profile = workspaceProfile('release.notes', seen.event.context, taskPermissions(f.h.store, task)), names = profile.tools.map(t => t.function.name);
+  const profile = workspaceProfile('release.notes', seen.event.context, await taskPermissions(f.h.store, task)), names = profile.tools.map(t => t.function.name);
   for (const name of ['read_file', 'github_read_token', 'github_read', 'read_job_log', 'start_agent', 'finish_release_notes']) assert.ok(names.includes(name), name);
   for (const name of ['create_issue', 'create_pull_request', 'finish_review']) assert.ok(!names.includes(name), name);
   assert.ok(profile.system.includes(skill)); assert.deepEqual(profile.finishTools, ['finish_release_notes']);
@@ -457,7 +459,7 @@ test('complete beta release journey requires an explicit publish, preserves prer
   let publishingClaim = false;
   f.state.custom = async ({ method, path, body }) => {
     if (method === 'PATCH' && path.endsWith('/releases/' + r.release_id) && body.draft === false) {
-      const row = f.h.store.get('SELECT stage,active,lease FROM project_releases WHERE id=?', r.id);
+      const row = copyGet(f.h.store, 'SELECT stage,active,lease FROM project_releases WHERE id=?', r.id);
       assert.equal(row.stage, 'publishing'); assert.equal(row.active, 1); assert.ok(row.lease); publishingClaim = true;
     }
     return false;
@@ -465,12 +467,12 @@ test('complete beta release journey requires an explicit publish, preserves prer
   const published = await f.admin(f.endpoint + '/' + r.id + '/publish', 'POST', { revision: current.revision, body_revision: current.body_revision });
   assert.equal(published.status, 201); assert.equal(published.value.release.stage, 'published'); assert.ok(published.value.release.publish_actor); assert.ok(published.value.release.published_at);
   assert.ok(publishingClaim);
-  assert.equal(f.h.store.get('SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT active FROM project_releases WHERE id=?', r.id).active, 0);
   assert.equal(f.state.releases[0].draft, false); assert.equal(f.state.releases[0].prerelease, true);
   const again = await f.admin(f.endpoint + '/' + r.id + '/publish', 'POST', { revision: current.revision, body_revision: current.body_revision });
   assert.equal(again.value.release.release_id, r.release_id);
   const formal = writes(f.state).filter(r => r.body?.draft === false); assert.equal(formal.length, 1); assert.deepEqual(formal[0].body, { draft: false, prerelease: true });
-  assert.equal(f.h.store.get("SELECT COUNT(*) n FROM audit WHERE action='release.publish'").n, 1);
+  assert.equal((await auditGet(f.h.store, "SELECT COUNT(*) n FROM audit WHERE action='release.publish'")).n, 1);
 });
 test('publication rechecks the tag, successful attempt and draft revision before any formal write', async t => {
   const f = await releaseFixture(t), r = await toDraft(f); f.state.tags[r.version] = { type: 'commit', sha: other };
@@ -493,7 +495,7 @@ test('publish timeout is probed and restart recovery never resends formal public
   assert.equal(uncertain.value.release.stage, 'write_unknown');
   await g.admin(g.endpoint + '/' + s.id + '/resume', 'POST', { revision: uncertain.value.release.revision });
   assert.equal(writes(g.state).filter(r => r.body?.draft === false).length, 1);
-  g.state.releases[0].draft = false; g.h.store.run("UPDATE project_releases SET stage='publishing',next_poll=0 WHERE id=?", s.id);
+  g.state.releases[0].draft = false; await seed(g.h.store, "UPDATE project_releases SET stage='publishing',next_poll=0 WHERE id=?", s.id);
   await new ReleaseService(g.h.store, g.apiUrl).tick(); assert.equal((await g.admin(g.endpoint + '/' + s.id)).value.release.stage, 'published');
   assert.equal(writes(g.state).filter(r => r.body?.draft === false).length, 1);
 });
@@ -501,7 +503,7 @@ test('read-only observation can finish without requesting logs and has no write 
   const f = await releaseFixture(t); f.state.runs = [run({ conclusion: 'failure' })]; f.state.jobs = [job({ conclusion: 'failure', steps: [{ name: 'Build', number: 1, conclusion: 'failure' }] })];
   const r = await observe(f), m = await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'observation-fixture-secret', model_name: 'fixture' });
   await f.admin('/api/repositories/101/policy', 'PATCH', { model_id: m.value.model.id });
-  const github = async task => { const client = new GitHub(f.h.store, f.h.store.get('SELECT * FROM repositories WHERE id=?', task.repository_id), new Redactor(), async () => {}, f.apiUrl);
+  const github = async task => { const client = new GitHub(f.h.store, copyGet(f.h.store, 'SELECT * FROM repositories WHERE id=?', task.repository_id), new Redactor(), async () => {}, f.apiUrl);
     await client.connect(false, { contents: 'read', actions: 'read' }, undefined, false); return client; };
   const before = writes(f.state).length, tokens = f.state.tokens.length;
   // Asking for an observation queues a task of the CI observation workflow and changes nothing else.
@@ -511,7 +513,7 @@ test('read-only observation can finish without requesting logs and has no write 
   const done = (await f.admin(f.endpoint + '/' + r.id)).value.release;
   assert.equal(done.observation.run_id, 800); assert.equal(done.observation.advice, 'Inspect the Build step output'); assert.equal(done.observation_task, null); assert.equal(seen.input.run_attempt, 1);
   assert.equal(JSON.parse(seen.event.files['run.json']).jobs[0].id, 1); assert.equal(seen.event.sha, target);
-  const names = workspaceProfile('release.observe', seen.event.context, taskPermissions(f.h.store, { repository_id: '101', kind: 'release.observe', input: '{}' })).tools.map(t => t.function.name);
+  const names = workspaceProfile('release.observe', seen.event.context, await taskPermissions(f.h.store, { repository_id: '101', kind: 'release.observe', input: '{}' })).tools.map(t => t.function.name);
   for (const name of ['create_issue', 'create_pull_request', 'rerun_failed_run', 'report_failure']) assert.ok(!names.includes(name), name);
   assert.ok(f.state.tokens.slice(tokens).every(t => Object.values(t.permissions).every(p => p === 'read')));
   assert.deepEqual(writes(f.state).slice(before), []); assert.equal(f.state.releases.length, 0);
@@ -529,9 +531,9 @@ test('every attempt job page is checked, including a failure on the second page'
   const r = await observe(f); assert.equal(r.stage, 'failed'); assert.equal(r.run.jobs.length, 101); assert.equal(r.run.jobs[100].conclusion, 'failure'); assert.equal(f.state.releases.length, 0);
 });
 test('a missing tag workflow times out diagnostically and does not create another tag', async t => {
-  const f = await releaseFixture(t), r = await observe(f), row = f.h.store.get('SELECT * FROM project_releases WHERE id=?', r.id), data = JSON.parse(row.data);
-  data.wait_started_at = Date.now() - 31 * 60_000; f.h.store.run('UPDATE project_releases SET data=? WHERE id=?', JSON.stringify(data), r.id);
-  await f.service.worker.process(r.id); const result = (await f.admin(f.endpoint + '/' + r.id)).value.release;
+  const f = await releaseFixture(t), r = await observe(f), row = copyGet(f.h.store, 'SELECT * FROM project_releases WHERE id=?', r.id), data = JSON.parse(row.data);
+  data.wait_started_at = Date.now() - 31 * 60_000; await seed(f.h.store, 'UPDATE project_releases SET data=? WHERE id=?', JSON.stringify(data), r.id);
+  await f.pollDue(r.id); const result = (await f.admin(f.endpoint + '/' + r.id)).value.release;
   assert.equal(result.error, 'release_run_missing'); assert.equal(result.detail, '标签已存在，但没有找到该标签触发的 Release 工作流'); assert.ok(result.actions_url); assert.equal(writes(f.state).length, 2);
 });
 test('resume only reconciles an uncertain or rejected rerun and cannot send a new rerun', async t => {
@@ -550,13 +552,13 @@ test('the server refuses both missing integration levels, excluded beta tags and
   delete f.state.files['.github/ci-gates.json']; assert.equal((await submit('v1.2.3')).status, 409);
   f.state.files['.github/ci-gates.json'] = '{}'; delete f.state.files['.github/workflows/release.yml']; assert.equal((await submit('v1.2.3')).status, 409);
   f.state.files['.github/workflows/release.yml'] = workflow.replace("['v*']", "['v*', '!v*-beta*']"); assert.equal((await submit('v1.2.3-beta.1')).status, 409);
-  assert.equal((await submit('v01.2.3')).status, 400); assert.equal(f.h.store.get('SELECT COUNT(*) n FROM project_releases').n, 0); assert.equal(writes(f.state).length, 0);
+  assert.equal((await submit('v01.2.3')).status, 400); assert.equal(copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n, 0); assert.equal(writes(f.state).length, 0);
 });
 test('disabled and uninstalled projects and bot-account credentials cannot write releases', async t => {
   const f = await releaseFixture(t), p = await f.preview(), input = { version: p.version, target_sha: target, credential: p.credential };
-  f.h.store.run('UPDATE policies SET enabled=0 WHERE repository_id=?', '101'); assert.equal((await f.preview()).error, 'release_disabled'); assert.equal((await f.admin(f.endpoint, 'POST', input)).status, 503);
-  f.h.store.run('UPDATE policies SET enabled=1 WHERE repository_id=?', '101'); f.h.store.run('UPDATE installed_repositories SET installed=0 WHERE repository_id=?', '101'); assert.equal((await f.preview()).error, 'release_uninstalled');
-  f.h.store.run('UPDATE installed_repositories SET installed=1 WHERE repository_id=?', '101'); f.h.store.run("UPDATE accounts SET type='bot_account'"); assert.equal((await f.preview()).error, 'release_app_required');
+  await seed(f.h.store, 'UPDATE policies SET enabled=0 WHERE repository_id=?', '101'); assert.equal((await f.preview()).error, 'release_disabled'); assert.equal((await f.admin(f.endpoint, 'POST', input)).status, 503);
+  await seed(f.h.store, 'UPDATE policies SET enabled=1 WHERE repository_id=?', '101'); await seed(f.h.store, 'UPDATE installed_repositories SET installed=0 WHERE repository_id=?', '101'); assert.equal((await f.preview()).error, 'release_uninstalled');
+  await seed(f.h.store, 'UPDATE installed_repositories SET installed=1 WHERE repository_id=?', '101'); await seed(f.h.store, "UPDATE accounts SET type='bot_account'"); assert.equal((await f.preview()).error, 'release_app_required');
   assert.equal(writes(f.state).length, 0);
 });
 
@@ -569,12 +571,12 @@ test('release notes provider outage stops for explicit retry instead of holding 
   let calls = 0;
   const result = await toDraft(f, 'v1.2.3', () => { calls++; return { wait: 'model_http_503' }; });
   assert.equal(result.stage, 'failed'); assert.equal(result.error, 'release_notes_model_failed');
-  assert.equal(f.state.releases.length, 0); assert.equal(calls, 1); assert.equal(f.h.store.get("SELECT status FROM tasks WHERE kind='release.notes'").status, 'cancelled');
+  assert.equal(f.state.releases.length, 0); assert.equal(calls, 1); assert.equal(copyGet(f.h.store, "SELECT status FROM tasks WHERE kind='release.notes'").status, 'cancelled');
   await f.service.worker.process(result.id); assert.equal(calls, 1);
   // Resuming the step asks for a new notes task.
   assert.equal((await f.admin(f.endpoint + '/' + result.id + '/resume', 'POST', { revision: result.revision })).status, 201);
-  for (let i = 0; i < 3; i++) { await f.service.worker.process(result.id); await runEventTasks(f.h.store, 'release.notes', ({ input }) => ({ groups: [{ heading: 'Changes', source_ids: input.sources.map(s => s.id) }] })); }
-  assert.equal(f.h.store.get("SELECT count(*) n FROM tasks WHERE kind='release.notes'").n, 2);
+  for (let i = 0; i < 3; i++) { await f.pollDue(result.id); await runEventTasks(f.h.store, 'release.notes', ({ input }) => ({ groups: [{ heading: 'Changes', source_ids: input.sources.map(s => s.id) }] })); }
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM tasks WHERE kind='release.notes'").n, 2);
   assert.equal((await f.admin(f.endpoint + '/' + result.id)).value.release.stage, 'draft');
 });
 
@@ -583,8 +585,8 @@ test('disabling a project during notes generation rejects the result before adva
   f.state.files['.agents/skills/release-notes/SKILL.md'] = 'Group verified sources.';
   const model = (await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'notes-disable-key', model_name: 'notes-disable' })).value.model;
   await f.admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  const result = await toDraft(f, 'v1.2.3', ({ input }) => {
-    f.h.store.run("UPDATE policies SET enabled=0 WHERE repository_id='101'");
+  const result = await toDraft(f, 'v1.2.3', async ({ input }) => {
+    await seed(f.h.store, "UPDATE policies SET enabled=0 WHERE repository_id='101'");
     return { groups: [{ heading: 'Changes', source_ids: input.sources.map(source => source.id) }] };
   });
   assert.equal(result.stage,'waiting_permission'); assert.equal(result.error,'release_disabled');

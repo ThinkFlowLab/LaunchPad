@@ -12,6 +12,7 @@ import { createManagerServer } from '../../../manager/server.mjs';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
 import { runnerRequestLimit } from '../../../runner/command-policy.mjs';
 import { FakeDocker } from '../../fixtures/fake-docker.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 
 const opId = () => randomBytes(24).toString('hex');
 const hex = n => randomBytes(n).toString('hex');
@@ -83,7 +84,8 @@ test('Projects mounts private per-container /run/bot-runner subpath, uses daemon
 
   const docker = makeSocketAwareFakeDocker({ socketsDir, modelGatewayDir, skillStoreDir });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'tr1378',
     image: 'approved',
@@ -92,7 +94,7 @@ test('Projects mounts private per-container /run/bot-runner subpath, uses daemon
     skillStore: skillStoreDir,
     runnerSockets: socketsDir,
   });
-  t.after(async () => {
+  projects.db.beforeClose(async () => {
     await projects.shutdown();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -173,7 +175,8 @@ test('AssistantComputers mounts /run/bot-runner after assistant HOME (preserving
 
   const docker = makeSocketAwareFakeDocker({ socketsDir, homesDir });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'ac1378',
     image: 'approved',
@@ -192,7 +195,7 @@ test('AssistantComputers mounts /run/bot-runner after assistant HOME (preserving
     },
     globalEnvironment: () => projects.assistantGlobalEnvironment(),
   });
-  t.after(async () => {
+  projects.db.beforeClose(async () => {
     await assistants.shutdown();
     await projects.shutdown();
     rmSync(dir, { recursive: true, force: true });
@@ -242,7 +245,8 @@ test('manager/server.mjs accepts >1.5 MiB execute payloads and proxies async /v1
   docker.runner = (_container, input, timeout, extraEnv) => realClient.execute(input, { timeoutMs: timeout, extraEnv });
 
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'srv1378',
     image: 'approved',
@@ -254,7 +258,7 @@ test('manager/server.mjs accepts >1.5 MiB execute payloads and proxies async /v1
   await recovered;
   const base = `http://127.0.0.1:${server.address().port}`;
 
-  t.after(async () => {
+  projects.db.beforeClose(async () => {
     realClient.close();
     await new Promise(r => server.close(r));
     await projects.shutdown();

@@ -21,6 +21,8 @@ import { accessGaps } from '../../../../dist/app/access.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { botPrGraphql } from '../../../fixtures/bot-pr-graphql.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 
@@ -396,39 +398,28 @@ async function createBotPrWakeFixture(t, { accountType = 'github_app', installat
     model_id: mod.id,
     capability_ceiling: 'develop',
   });
-  h.store.run("UPDATE policies SET automation=? WHERE repository_id='101'", JSON.stringify({ pull_request_qa_gate: false }));
-  scriptedRoles(h.store, '101');
+  await seed(h.store, "UPDATE policies SET automation=? WHERE repository_id='101'", JSON.stringify({ pull_request_qa_gate: false }));
+  await scriptedRoles(h.store, '101');
   await localManager.call('PUT', '/v1/projects/101');
 
   const now = '2026-11-20T08:00:00.000Z';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement Issue #42',?,42,?,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement Issue #42',?,42,?,?,?)",
     JSON.stringify({ generic: true, target: { type: 'issue', number: 42 }, manager: { brief: { goal: 'Add mul helper' } } }),
     prHead1,
     now,
     now,
   );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('bot-task-standalone','101','task.request','pr_opened','Standalone cleanup',?,NULL,?,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('bot-task-standalone','101','task.request','pr_opened','Standalone cleanup',?,NULL,?,?,?)",
     JSON.stringify({ generic: true }),
     pr89Head1,
     now,
     now,
   );
-  h.store.run("INSERT INTO bot_branches VALUES('101','bot/issue-42','src-issue-42')");
-  h.store.run("INSERT INTO bot_branches VALUES('101','bot/task-standalone','bot-task-standalone')");
-  h.store.run(
-    "INSERT INTO bot_pull_requests VALUES('101',88,'5088',?,'101','bot/issue-42',?,'src-issue-42',0)",
-    String(botActor.id),
-    prHead1,
-  );
-  h.store.run(
-    "INSERT INTO bot_pull_requests VALUES('101',89,'5089',?,'101','bot/task-standalone',?,'bot-task-standalone',0)",
-    String(botActor.id),
-    pr89Head1,
-  );
-  h.store.run(
-    'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)',
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/issue-42','src-issue-42')");
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/task-standalone','bot-task-standalone')");
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088',?,'101','bot/issue-42',?,'src-issue-42',0)", String(botActor.id), prHead1);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089',?,'101','bot/task-standalone',?,'bot-task-standalone',0)", String(botActor.id), pr89Head1);
+  await seed(h.store, 'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)',
     acc.id,
     String(botActor.id),
     botActor.login,
@@ -490,14 +481,14 @@ for (const accountType of ['github_app', 'bot_account']) {
       workflow_run: { id: 7005, name: 'CI', status: 'completed', conclusion: 'failure', run_attempt: 1, head_sha: state.prHead1, head_repository: { id: 99999 }, pull_requests: [{ number: 88 }] },
     }, { 'X-GitHub-Event': 'workflow_run' });
 
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 0);
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 0);
 
     await h.hook(acc.path, acc.secret, 'wf-non-bot', {
       action: 'completed',
       repository: { id: 101 },
       workflow_run: { id: 7003, name: 'CI', status: 'completed', conclusion: 'failure', run_attempt: 1, head_sha: state.pr90Head1, head_branch: 'alice/feat', pull_requests: [{ number: 90 }] },
     }, { 'X-GitHub-Event': 'workflow_run' });
-    const pr90Events = h.store.all("SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
+    const pr90Events = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
     assert.equal(pr90Events.length, 1, 'open non-draft non-bot PR #90 wakes for read-only analysis');
     assert.equal(pr90Events[0].thread_key, '101:pr:90');
     assert.equal(JSON.parse(pr90Events[0].facts).bot_pull_request, false);
@@ -525,7 +516,7 @@ for (const accountType of ['github_app', 'bot_account']) {
       },
     }, { 'X-GitHub-Event': 'workflow_run' });
 
-    const events1 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'");
+    const events1 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'");
     assert.equal(events1.length, 1, 'only open non-draft PR #88 wakes; draft PR #89 is skipped');
     assert.equal(events1[0].thread_key, '101:issue:42');
     assert.equal(events1[0].object_type, 'pr');
@@ -560,14 +551,14 @@ for (const accountType of ['github_app', 'bot_account']) {
       repository: { id: 101 },
       check_run: { id: 8801, name: 'unit-tests', status: 'completed', conclusion: 'failure', head_sha: state.prHead1, check_suite: { id: 5001 }, details_url: 'https://github.com/fixture/project-101/actions/runs/7001/job/8801', pull_requests: [{ number: 88 }] },
     }, { 'X-GitHub-Event': 'check_run' });
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1);
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1);
 
     await h.hook(acc.path, acc.secret, 'wf-fail-attempt-2', {
       action: 'completed',
       repository: { id: 101 },
       workflow_run: { id: 7001, check_suite_id: 5001, name: 'CI', run_attempt: 2, status: 'completed', conclusion: 'timed_out', head_sha: state.prHead1, pull_requests: [{ number: 88 }] },
     }, { 'X-GitHub-Event': 'workflow_run' });
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
 
     // 4. Multi-job workflow on undrafted standalone bot PR #89:
     //    Job 1 (`lint`) fails while Job 2 (`e2e`) is still `in_progress` -> deferred (0 premature events);
@@ -576,8 +567,8 @@ for (const accountType of ['github_app', 'bot_account']) {
     const pr89Sha = state.putCommit({ 'standalone.mjs': 'export default 1;\n' }, [state.baseSha1], 'pr 89');
     state.pulls.get(89).draft = false;
     state.pulls.get(89).head.sha = pr89Sha;
-    h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Sha);
-    h.store.run("DELETE FROM bot_pr_states WHERE repository_id='101' AND number=89");
+    await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Sha);
+    await seed(h.store, "DELETE FROM bot_pr_states WHERE repository_id='101' AND number=89");
 
     state.runs.set(7099, {
       id: 7099,
@@ -610,7 +601,7 @@ for (const accountType of ['github_app', 'bot_account']) {
       },
     }, { 'X-GitHub-Event': 'check_run' });
 
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'").n, 0, 'deferred until sibling job in suite completes');
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'").n, 0, 'deferred until sibling job in suite completes');
 
     state.runs.set(7099, { ...state.runs.get(7099), status: 'completed', conclusion: 'failure' });
     state.runJobs.set(7099, [
@@ -646,7 +637,7 @@ for (const accountType of ['github_app', 'bot_account']) {
       workflow_run: { id: 7099, check_suite_id: 9101, name: 'Checks', run_attempt: 1, status: 'completed', conclusion: 'failure', head_sha: pr89Sha, pull_requests: [{ number: 89 }] },
     }, { 'X-GitHub-Event': 'workflow_run' });
 
-    const pr89Events = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'");
+    const pr89Events = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'");
     assert.equal(pr89Events.length, 1, '2 failed check_runs + check_suite + workflow_run collapsed to 1 event');
     assert.equal(pr89Events[0].thread_key, '101:pr:89');
     const pr89Facts = JSON.parse(pr89Events[0].facts);
@@ -700,11 +691,11 @@ test('standard App installation without push/check_suite webhooks detects base-b
   }, { 'X-GitHub-Event': 'pull_request' });
 
   const deadline = Date.now() + 3000;
-  while (Date.now() < deadline && !h.store.get("SELECT 1 FROM dispatch_events WHERE type='pull_request.conflicted'")) {
+  while (Date.now() < deadline && !copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE type='pull_request.conflicted'")) {
     await new Promise(r => setTimeout(r, 25));
   }
 
-  const conflictEvents = h.store.all("SELECT * FROM dispatch_events WHERE type='pull_request.conflicted'");
+  const conflictEvents = copyAll(h.store, "SELECT * FROM dispatch_events WHERE type='pull_request.conflicted'");
   assert.equal(conflictEvents.length, 1);
   assert.equal(conflictEvents[0].thread_key, '101:issue:42');
   const conflictFacts = JSON.parse(conflictEvents[0].facts);
@@ -729,8 +720,8 @@ test('standard App installation without push/check_suite webhooks detects base-b
     pull_request: state.pulls.get(88),
     sender: fx.botActor,
   }, { 'X-GitHub-Event': 'pull_request' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='pull_request.conflicted'").n, 1);
-  assert.ok(h.store.get("SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state='filtered' AND type='pull_request.synchronize'"));
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.conflicted'").n, 1);
+  assert.ok(copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state='filtered' AND type='pull_request.synchronize'"));
 
   // 2. Direct commit advances `main` to `baseSha3` with ZERO webhooks delivered (`push` unsubscribed), and standalone PR #89
   //    both conflicts with `baseSha3` and has BOTH a 2-job failed check suite AND a runless `startup_failure` check suite:
@@ -751,11 +742,11 @@ test('standard App installation without push/check_suite webhooks detects base-b
 
   await engine.botPrWake.tick();
 
-  const pr89Conflicted = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.conflicted'");
+  const pr89Conflicted = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.conflicted'");
   assert.equal(pr89Conflicted.length, 1);
   assert.equal(JSON.parse(pr89Conflicted[0].facts).base_sha, baseSha3);
 
-  const pr89Checks = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY created_at, rowid");
+  const pr89Checks = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY created_at, rowid");
   assert.equal(pr89Checks.length, 2, 'scanner aggregated suite 9955 (2 failed jobs) + detected runless startup_failure suite 9966');
   assert.equal(JSON.parse(pr89Checks[0].facts).check.failed_jobs.length, 2);
   assert.equal(JSON.parse(pr89Checks[1].facts).check.conclusion, 'startup_failure');
@@ -763,7 +754,7 @@ test('standard App installation without push/check_suite webhooks detects base-b
 
   // Idempotent on next scanner pass
   await engine.botPrWake.tick();
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=89").n, 3);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=89").n, 3);
 });
 
 test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full round summaries & human-comment facts, allowing autonomous stop or rerun', async t => {
@@ -863,10 +854,10 @@ test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full
     while (Date.now() < until) {
       dispatcher.tick();
       await dispatcher.idle();
-      engine.tick();
+      await engine.tick();
       if (engine.working('101').length) await Promise.allSettled(engine.working('101'));
-      const pendingEvents = h.store.get("SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')");
-      const activeTasks = h.store.get("SELECT 1 FROM tasks WHERE repository_id='101' AND status NOT IN ('pr_opened','completed','succeeded','failed','cancelled','superseded')");
+      const pendingEvents = copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')");
+      const activeTasks = copyGet(h.store, "SELECT 1 FROM tasks WHERE repository_id='101' AND status NOT IN ('pr_opened','completed','succeeded','failed','cancelled','superseded')");
       if (!pendingEvents && !activeTasks) break;
       await new Promise(r => setTimeout(r, 20));
     }
@@ -936,19 +927,18 @@ test('no hard retry cap: >5 failure/conflict rounds still wake Manager with full
 test('continue_task merges mid-run conflict & check failure into running task, refuses unmerged/no-edit conflict commits, verifies real 2-parent merge, and carries all late unconsumed updates', async t => {
   configureDispatch({ pollMs: 25, retryBaseMs: 25 });
   t.after(() => configureDispatch(null));
+  const firstTurnGate = Promise.withResolvers();
+  t.after(() => firstTurnGate.resolve());
 
   const fx = await createBotPrWakeFixture(t);
   const { h, acc, state, engine } = fx;
   const dispatcher = engine.dispatcher;
 
   // Seed a finished review on PR #88 to prove `continuations()` does NOT offer a finished `review.pr` for check failures.
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('old-review-88','101','review.pr','succeeded','Old review','{}',88,?,'2026-11-20T08:01:00Z','2026-11-20T08:02:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('old-review-88','101','review.pr','succeeded','Old review','{}',88,?,'2026-11-20T08:01:00Z','2026-11-20T08:02:00Z')",
     state.prHead1,
   );
 
-  let releaseFirstTurn;
-  const firstTurnGate = new Promise(resolve => { releaseFirstTurn = resolve; });
   let workerTurn = 0;
   let secondTurnMessages = null;
   const repairReasons = [];
@@ -987,7 +977,7 @@ test('continue_task merges mid-run conflict & check failure into running task, r
 
     workerTurn++;
     if (workerTurn === 1) {
-      await firstTurnGate;
+      await firstTurnGate.promise;
       return toolCall('dev_read', 'read_file', { path: 'calc.mjs' });
     }
     if (workerTurn === 2) {
@@ -1066,8 +1056,9 @@ test('continue_task merges mid-run conflict & check failure into running task, r
 
   dispatcher.tick();
   await dispatcher.idle();
-  engine.tick();
-  const waitRunning = Date.now() + 5000;
+  await engine.tick();
+  // The first dev turn follows workspace setup and a separate Manager delegation turn.
+  const waitRunning = Date.now() + 20_000;
   while (Date.now() < waitRunning && workerTurn < 1) await new Promise(r => setTimeout(r, 20));
   assert.equal(workerTurn, 1);
 
@@ -1093,20 +1084,20 @@ test('continue_task merges mid-run conflict & check failure into running task, r
   }, { 'X-GitHub-Event': 'check_run' });
 
   const waitCont = Date.now() + 5000;
-  while (Date.now() < waitCont && h.store.get("SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) {
+  while (Date.now() < waitCont && copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) {
     dispatcher.tick();
     await dispatcher.idle();
     await new Promise(r => setTimeout(r, 20));
   }
 
-  const continuedRows = h.store.all("SELECT type,decision FROM dispatch_events WHERE repository_id='101' ORDER BY created_at, rowid");
+  const continuedRows = copyAll(h.store, "SELECT type,decision FROM dispatch_events WHERE repository_id='101' ORDER BY created_at, rowid");
   assert.deepEqual(continuedRows.map(r => [r.type, r.decision]), [
     ['pull_request.checks_failed', 'create'],
     ['pull_request.conflicted', 'continue'],
     ['pull_request.checks_failed', 'continue'],
   ]);
 
-  releaseFirstTurn();
+  firstTurnGate.resolve();
   await Promise.allSettled(engine.working('101'));
 
   assert.ok(secondTurnMessages, 'worker executed turn 2');
@@ -1119,26 +1110,24 @@ test('continue_task merges mid-run conflict & check failure into running task, r
   assert.match(repairReasons[0], /tree_unchanged_from_pr_head/);
   assert.match(repairReasons[1], /conflict_markers_present.*calc\.mjs/);
 
-  const devTask = h.store.get("SELECT * FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
+  const devTask = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
   assert.equal(devTask.status, 'pr_opened', JSON.stringify([devTask.status, devTask.error_code]));
   assert.equal(state.createdCommits.length, 1, 'only the verified merge commit was created');
   assert.deepEqual(state.createdCommits[0].parents, [state.baseSha2, state.prHead1]);
   assert.equal(state.refUpdates[0].force, false);
-  assert.equal(h.store.get("SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=88").sha, state.createdCommits[0].sha);
+  assert.equal(copyGet(h.store, "SELECT sha FROM bot_pull_requests WHERE repository_id='101' AND number=88").sha, state.createdCommits[0].sha);
 
   // 3. Verify late/unconsumed carry-over carries BOTH unconsumed conflict/check updates AND late comment updates!
   const newHead = state.createdCommits[0].sha;
   const baseSha3 = state.putCommit({ 'extra.txt': 'v3\n' }, [state.baseSha2], 'main v3');
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('late-task','101','task.request','running','Late test',?,88,?,0,'tok',?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('late-task','101','task.request','running','Late test',?,88,?,0,'tok',?,?)",
     JSON.stringify({ generic: true, target: { type: 'pr', number: 88 }, executor_role: 'dev' }),
     newHead,
     new Date().toISOString(),
     new Date().toISOString(),
   );
-  setGrant(h.store, { id: 'late-task', repository_id: '101' }, ['pull_request'], 'role:manager', null);
-  h.store.run(
-    "INSERT INTO review_updates(task_id,event_key,data) VALUES('late-task','late-conflict-key',?)",
+  await setGrant(h.store, { id: 'late-task', repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES('late-task','late-conflict-key',?)",
     JSON.stringify({
       reason: 'pull_request.conflicted',
       wake_type: 'pull_request.conflicted',
@@ -1149,8 +1138,7 @@ test('continue_task merges mid-run conflict & check failure into running task, r
       conflict: { pr_number: 88, head_sha: newHead, base_sha: baseSha3, base_ref: 'main', mergeable: false, mergeable_state: 'dirty', summary: 'Late conflict' },
     }),
   );
-  h.store.run(
-    "INSERT INTO review_updates(task_id,event_key,data) VALUES('late-task','late-comment-key',?)",
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES('late-task','late-comment-key',?)",
     JSON.stringify({
       reason: 'comment',
       actor: 'alice',
@@ -1158,15 +1146,15 @@ test('continue_task merges mid-run conflict & check failure into running task, r
       comment: { id: 7788, body: 'Please also export div(a, b).', user: { login: 'alice' }, html_url: 'https://github.com/fixture/project-101/pull/88#issuecomment-7788' },
     }),
   );
-  h.store.run("UPDATE tasks SET status='failed',error_code='model_unavailable' WHERE id='late-task'");
-  carryUnconsumedTaskUpdates(h.store, 'late-task', newHead);
+  await seed(h.store, "UPDATE tasks SET status='failed',error_code='model_unavailable' WHERE id='late-task'");
+  await carryUnconsumedTaskUpdates(h.store, 'late-task', newHead);
 
-  const carriedConflict = h.store.get("SELECT * FROM dispatch_events WHERE source='control_plane' AND type='pull_request.conflicted'");
+  const carriedConflict = copyGet(h.store, "SELECT * FROM dispatch_events WHERE source='control_plane' AND type='pull_request.conflicted'");
   assert.ok(carriedConflict, 'unconsumed conflict update on failed task was carried back to Manager');
   assert.equal(JSON.parse(carriedConflict.facts).carried_from, 'late-task');
   assert.equal(JSON.parse(carriedConflict.facts).base_sha, baseSha3);
 
-  const carriedComment = h.store.get("SELECT * FROM dispatch_events WHERE source='control_plane' AND type='pull_request.updated'");
+  const carriedComment = copyGet(h.store, "SELECT * FROM dispatch_events WHERE source='control_plane' AND type='pull_request.updated'");
   assert.ok(carriedComment, 'unconsumed late comment update was also carried back to Manager');
   assert.equal(JSON.parse(carriedComment.facts).carried_from, 'late-task');
   assert.match(JSON.parse(carriedComment.facts).comment.body, /export div/);
@@ -1305,15 +1293,15 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
   }, { 'X-GitHub-Event': 'push' });
 
   const waitDecided = Date.now() + 5000;
-  while (Date.now() < waitDecided && h.store.get("SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) {
+  while (Date.now() < waitDecided && copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) {
     dispatcher.tick();
     await dispatcher.idle();
     await new Promise(r => setTimeout(r, 20));
   }
-  engine.tick();
+  await engine.tick();
   await Promise.allSettled(engine.working('101'));
 
-  const pausedTask = h.store.get("SELECT * FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
+  const pausedTask = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
   assert.equal(pausedTask.status, 'retry_wait', 'skipped base blob fails closed into retry_wait');
   assert.equal(pausedTask.error_code, 'candidate_blob_unavailable');
   assert.equal(devTurn, 0, 'model never ran on an incomplete conflict base');
@@ -1321,18 +1309,18 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
 
   // Unblock the blob and let the retry run: now the >4-hop LCA (`baseSha1`) is found, `hop1-only.mjs` is enforced, and merge succeeds!
   state.skippedBlobs.clear();
-  h.store.run("UPDATE tasks SET next_run_at=0 WHERE id=?", pausedTask.id);
+  await seed(h.store, "UPDATE tasks SET next_run_at=0 WHERE id=?", pausedTask.id);
   const finishDeadline = Date.now() + 10000;
   while (Date.now() < finishDeadline) {
-    engine.tick();
+    await engine.tick();
     const working = engine.working('101');
     if (working.length) await Promise.allSettled(working);
-    const cur = h.store.get('SELECT status FROM tasks WHERE id=?', pausedTask.id);
+    const cur = copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', pausedTask.id);
     if (cur?.status === 'pr_opened') break;
     await new Promise(r => setTimeout(r, 25));
   }
 
-  const finalTask = h.store.get('SELECT status,error_code FROM tasks WHERE id=?', pausedTask.id);
+  const finalTask = copyGet(h.store, 'SELECT status,error_code FROM tasks WHERE id=?', pausedTask.id);
   assert.equal(finalTask.status, 'pr_opened', JSON.stringify(finalTask));
   assert.equal(sixHopRefusals.length, 1, '6-hop conflict base was imported into workspace');
   assert.match(sixHopRefusals[0], /hop = 1/);
@@ -1340,22 +1328,19 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
   assert.deepEqual(state.createdCommits[0].parents, [base6Sha, state.prHead1]);
 
   // 3. Verify `carryUnconsumedTaskUpdates` skips comments already carried by `carryRevisionRequests` (`revision.carried:<taskId>`).
-  h.store.run(
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,created_at)
+  await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,created_at)
      VALUES('rev-carried-ev','101','101:revision.carried:dedup-task','pull_request.updated','control_plane','pr',88,'carried',?,'[]','pending',?)`,
     JSON.stringify({ bot_pull_request: true, carried_from: 'dedup-task', requests: [{ type: 'comment', id: '9988', author: 'alice' }] }),
     new Date().toISOString(),
   );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('dedup-task','101','task.request','pr_opened','Dedup test',?,88,?,0,'tok',?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,review_update_cursor,claim_token,created_at,updated_at) VALUES('dedup-task','101','task.request','pr_opened','Dedup test',?,88,?,0,'tok',?,?)",
     JSON.stringify({ generic: true, target: { type: 'pr', number: 88 }, executor_role: 'dev' }),
     state.createdCommits[0].sha,
     new Date().toISOString(),
     new Date().toISOString(),
   );
-  setGrant(h.store, { id: 'dedup-task', repository_id: '101' }, ['pull_request'], 'role:manager', null);
-  h.store.run(
-    "INSERT INTO review_updates(task_id,event_key,data) VALUES('dedup-task','dup-comment-9988',?)",
+  await setGrant(h.store, { id: 'dedup-task', repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await seed(h.store, "INSERT INTO review_updates(task_id,event_key,data) VALUES('dedup-task','dup-comment-9988',?)",
     JSON.stringify({
       reason: 'comment',
       actor: 'alice',
@@ -1364,9 +1349,9 @@ test('conflict-base import fails closed on skipped base blobs, resolves >4-hop b
       comment: { id: 9988, body: 'Already carried by carryRevisionRequests', user: { login: 'alice' } },
     }),
   );
-  carryUnconsumedTaskUpdates(h.store, 'dedup-task', state.createdCommits[0].sha);
+  await carryUnconsumedTaskUpdates(h.store, 'dedup-task', state.createdCommits[0].sha);
   assert.equal(
-    h.store.get("SELECT count(*) n FROM dispatch_events WHERE event_key LIKE '101:carried:dedup-task:%'").n,
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE event_key LIKE '101:carried:dedup-task:%'").n,
     0,
     'comment already carried in 101:revision.carried:dedup-task was not duplicated',
   );
@@ -1416,7 +1401,7 @@ test('workspace_verify_merge rejects unmerged index & conflict markers while all
   state.pulls.get(88).base.sha = conflictBase;
   state.pulls.get(88).mergeable = false;
   state.pulls.get(88).mergeable_state = 'dirty';
-  h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", prSubHead);
+  await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", prSubHead);
 
   state.pulls.get(90).state = 'closed';
   state.pulls.get(90).merged = true;
@@ -1525,10 +1510,10 @@ test('workspace_verify_merge rejects unmerged index & conflict markers while all
   while (Date.now() < deadline) {
     dispatcher.tick();
     await dispatcher.idle();
-    engine.tick();
+    await engine.tick();
     const working = engine.working('101');
     if (working.length) await Promise.allSettled(working);
-    const done = h.store.get("SELECT status,error_code FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
+    const done = copyGet(h.store, "SELECT status,error_code FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
     if (done?.status === 'pr_opened' || done?.status === 'failed') break;
     await new Promise(r => setTimeout(r, 25));
   }
@@ -1538,7 +1523,7 @@ test('workspace_verify_merge rejects unmerged index & conflict markers while all
   assert.equal(JSON.parse(refusals[0].detail).reason, 'unmerged_index');
   assert.equal(JSON.parse(refusals[1].detail).reason, 'conflict_markers_present');
 
-  const devTask = h.store.get("SELECT status,error_code FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
+  const devTask = copyGet(h.store, "SELECT status,error_code FROM tasks WHERE repository_id='101' AND kind='task.request' AND id NOT IN ('src-issue-42','bot-task-standalone')");
   assert.equal(devTask.status, 'pr_opened', JSON.stringify(devTask));
   assert.equal(state.createdCommits.length, 1);
   assert.deepEqual(state.createdCommits[0].parents, [conflictBase], 'rebased PR published a single linear commit on conflictBase');

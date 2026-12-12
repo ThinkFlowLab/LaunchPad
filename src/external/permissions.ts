@@ -1,7 +1,7 @@
 import { type Store, type Row } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
 import { missingPermissions } from '../github/client.js';
-import { assertCeiling, covers, projectCeiling } from '../projects/ceiling.js';
+import { assertCeiling, covers, type Ceiling } from '../projects/ceiling.js';
 
 /**
  * The GitHub permissions an external client's installation token carries (#1450): per App resource none, read or write.
@@ -31,17 +31,23 @@ export const tokenPermissions = (permissions: Record<string, string>): Record<st
  * roles. Other writes do not depend on the ceiling, as before. Saving refuses it (403 capability_ceiling) and so does every
  * exchange while the ceiling is lower.
  */
-export function assertPermissionCeiling(store: Store, repositoryId: string, permissions: Record<string, string>): void {
-  if (permissions.contents === 'write') assertCeiling(store, repositoryId, 'develop');
+export async function assertPermissionCeiling(store: Store, repositoryId: string, permissions: Record<string, string>): Promise<void> {
+  if (permissions.contents === 'write') await assertCeiling(store, repositoryId, 'develop');
 }
-export const ceilingBlocks = (store: Store, repositoryId: string, permissions: Record<string, string>): boolean =>
-  permissions.contents === 'write' && !covers(projectCeiling(store, repositoryId), 'develop');
+/** Whether a project at `ceiling` (projectCeilings) holds Contents write back. */
+export const ceilingBlocks = (ceiling: Ceiling, permissions: Record<string, string>): boolean =>
+  permissions.contents === 'write' && !covers(ceiling, 'develop');
+/** The grant the installation sync last read for each of these projects, by project; projects without one are absent. */
+export async function installationGrants(store: Store, repositoryIds: readonly string[]): Promise<Map<string, unknown>> {
+  const ids = [...new Set(repositoryIds)];
+  const rows = ids.length ? await store.pg.sql`SELECT r.id, i.permissions FROM repositories r
+    JOIN installed_repositories i ON i.account_id = r.account_id AND i.repository_id = r.id WHERE r.id = ANY(${ids}::text[])` : [];
+  return new Map(rows.map(row => [String(row.id), row.permissions]));
+}
 /**
- * Which of a client's permissions the App installation lacks, from the grant the installation sync last read for the project;
- * null while it has not been read. The exchange still checks the live installation and refuses what it lacks.
+ * Which of a client's permissions the App installation lacks, from the project's grant in installationGrants; null while it
+ * has not been read. The exchange still checks the live installation and refuses what it lacks.
  */
-export function installationMissing(store: Store, repositoryId: string, permissions: Record<string, string>) {
-  const row = store.get('SELECT i.permissions FROM repositories r JOIN installed_repositories i ON i.account_id=r.account_id AND i.repository_id=r.id WHERE r.id=?', repositoryId);
-  let granted: unknown; try { granted = row?.permissions ? JSON.parse(row.permissions) : null; } catch { granted = null; }
+export function installationMissing(granted: unknown, permissions: Record<string, string>) {
   return granted && typeof granted === 'object' && !Array.isArray(granted) ? missingPermissions(granted, permissions) : null;
 }

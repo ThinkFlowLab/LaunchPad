@@ -1,3 +1,4 @@
+import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import { fail, fields, object, randomId, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -7,6 +8,7 @@ import { BOARD_EXTENSION_LIMITS, BUILTIN_BOARD_TABS } from './config.js';
 export { BOARD_EXTENSION_LIMITS };
 import { independentBoardOrigin, resolveBoardNow } from './state.js';
 import { scanPublicBoardText, validateBoardRelativePath } from './security-scan.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export type BoardExtensionRoutingMode = 'static' | 'spa';
 export type BoardExtensionRunMode = 'publish' | 'dry_run';
@@ -516,34 +518,35 @@ export function projectExtensionRunRow(row: Row): BoardExtensionRunView {
   };
 }
 
-export function listBoardExtensions(store: Store, repositoryId: string): BoardExtensionView[] {
-  return store.all(
+export async function listBoardExtensions(store: Store, repositoryId: string): Promise<BoardExtensionView[]> {
+  return (await oldSql(store.pg).all(
     `SELECT * FROM public_board_extensions
       WHERE repository_id=?
       ORDER BY sort_order ASC, slug ASC`,
     repositoryId,
-  ).map(projectExtensionRow);
+  ) as Row[]).map(projectExtensionRow);
 }
 
-export function getBoardExtensionRow(store: Store, repositoryId: string, slug: string): Row | undefined {
+export async function getBoardExtensionRow(store: Store, repositoryId: string, slug: string): Promise<Row | undefined> {
   const normalized = slug.trim().toLowerCase();
   if (!BOARD_EXTENSION_SLUG_RE.test(normalized)) return undefined;
-  return store.get(
+  return await oldSql(store.pg).get(
     'SELECT * FROM public_board_extensions WHERE repository_id=? AND slug=?',
     repositoryId,
     normalized,
-  );
+  ) as Row | undefined;
 }
 
-export function listBoardExtensionRuns(
+export async function listBoardExtensionRuns(
   store: Store,
   extensionId: string,
   limit = 25,
   offset = 0,
-): BoardExtensionRunView[] {
-  const safeLimit = Math.max(1, Math.min(101, Math.floor(limit)));
-  const safeOffset = Math.max(0, Math.floor(offset));
-  return store.all(
+): Promise<BoardExtensionRunView[]> {
+  // NaN and other non-numbers fall back to the defaults before they reach the query.
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(101, Math.floor(limit))) : 25;
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
+  return (await oldSql(store.pg).all(
     `SELECT * FROM public_board_extension_runs
       WHERE extension_id=?
       ORDER BY COALESCE(started_at, 0) DESC, created_at DESC, id DESC
@@ -551,19 +554,19 @@ export function listBoardExtensionRuns(
     extensionId,
     safeLimit,
     safeOffset,
-  ).map(projectExtensionRunRow);
+  ) as Row[]).map(projectExtensionRunRow);
 }
 
-export function parseBoardExtensionDraftOverride(
+export async function parseBoardExtensionDraftOverride(
   store: Store,
   repositoryId: string,
   slug: string,
   rawDraft: unknown,
   isSuperAdmin: boolean,
-): BoardExtensionDraftOverride {
+): Promise<BoardExtensionDraftOverride> {
   const draft = object(rawDraft);
   fields(draft, ['command', 'output_dir', 'routing_mode', 'runtime']);
-  const extRow = getBoardExtensionRow(store, repositoryId, slug);
+  const extRow = await getBoardExtensionRow(store, repositoryId, slug);
   if (!extRow) return fail(404, 'board_extension_not_found');
   const ext = projectExtensionRow(extRow);
 
@@ -580,7 +583,7 @@ export function parseBoardExtensionDraftOverride(
   const runtime = draft.runtime !== undefined
     ? parseBoardExtensionRuntimeInput(draft.runtime, ext.runtime, { isSuperAdmin, field: 'draft.runtime' })
     : ext.runtime;
-  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'draft.runtime.github_read');
+  await assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'draft.runtime.github_read');
 
   return {
     command,
@@ -590,73 +593,61 @@ export function parseBoardExtensionDraftOverride(
   };
 }
 
-export function getBoardExtensionRun(store: Store, extensionId: string, runId: string): BoardExtensionRunView | null {
-  const row = store.get(
+export async function getBoardExtensionRun(store: Store, extensionId: string, runId: string): Promise<BoardExtensionRunView | null> {
+  const row = await oldSql(store.pg).get(
     'SELECT * FROM public_board_extension_runs WHERE extension_id=? AND id=?',
     extensionId,
     runId,
-  );
+  ) as Row | undefined;
   return row ? projectExtensionRunRow(row) : null;
 }
 
-export function getBoardExtensionDetail(
+export async function getBoardExtensionDetail(
   store: Store,
   repositoryId: string,
   slug: string,
-): BoardExtensionDetailView | null {
-  const row = getBoardExtensionRow(store, repositoryId, slug);
+): Promise<BoardExtensionDetailView | null> {
+  const row = await getBoardExtensionRow(store, repositoryId, slug);
   if (!row) return null;
   const base = projectExtensionRow(row);
   return {
     ...base,
-    recent_runs: listBoardExtensionRuns(store, base.id, 20),
+    recent_runs: await listBoardExtensionRuns(store, base.id, 20),
   };
 }
 
-function repositoryAccountType(store: Store, repositoryId: string): string | null {
-  const repo = store.get(
-    `SELECT a.type
-       FROM repositories r
-       JOIN accounts a ON a.id=r.account_id
-      WHERE r.id=?`,
-    repositoryId,
-  );
-  if (repo?.type) return String(repo.type);
-  const installed = store.get(
-    `SELECT a.type
-       FROM installed_repositories i
-       JOIN accounts a ON a.id=i.account_id
-      WHERE i.repository_id=?
-      ORDER BY i.installed DESC, i.synced_at DESC
-      LIMIT 1`,
-    repositoryId,
-  );
-  return installed?.type ? String(installed.type) : null;
+/** The account type of the project's account, else of the account that last listed the repository, in one read. */
+async function repositoryAccountType(store: Store, repositoryId: string): Promise<string | null> {
+  const [row] = await store.pg.sql`SELECT coalesce(
+      (SELECT a.type FROM repositories r JOIN accounts a ON a.id=r.account_id WHERE r.id=${repositoryId}),
+      (SELECT a.type FROM installed_repositories i JOIN accounts a ON a.id=i.account_id WHERE i.repository_id=${repositoryId}
+        ORDER BY i.installed DESC, i.synced_at DESC LIMIT 1)) AS type`;
+  return row?.type ? String(row.type) : null;
 }
 
 /**
  * Ensures `runtime.github_read` is only enabled on GitHub App repositories where short-lived,
  * read-only installation tokens can be minted safely (never injecting a long-lived `bot_account` PAT).
  */
-export function assertBoardExtensionGithubReadSupported(
+export async function assertBoardExtensionGithubReadSupported(
   store: Store,
   repositoryId: string,
   githubRead: boolean,
   field = 'runtime.github_read',
-): void {
+): Promise<void> {
   if (!githubRead) return;
-  if (repositoryAccountType(store, repositoryId) !== 'github_app') {
+  if (await repositoryAccountType(store, repositoryId) !== 'github_app') {
     fail(400, 'board_github_read_requires_github_app', field);
   }
 }
 
-export function createBoardExtension(
+export async function createBoardExtension(
   store: Store,
   repositoryId: string,
   rawInput: unknown,
   actorId: string,
   options: { isSuperAdmin?: boolean } = {},
-): BoardExtensionDetailView {
+): Promise<BoardExtensionDetailView> {
   const input = object(rawInput);
   fields(input, [
     'slug',
@@ -685,64 +676,42 @@ export function createBoardExtension(
     isSuperAdmin: options.isSuperAdmin,
     field: 'runtime',
   });
-  assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
+  await assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
 
   const nowMs = resolveBoardNow(store);
-  const nowIso = new Date(nowMs).toISOString();
+  const now = new Date(nowMs);
   const nextScheduledAt = computeNextScheduledAt(enabled, triggers, nowMs);
 
-  return store.transaction(() => {
-    const count = Number(
-      store.get('SELECT COUNT(*) AS count FROM public_board_extensions WHERE repository_id=?', repositoryId)?.count ?? 0,
-    );
-    if (count >= BOARD_EXTENSION_LIMITS.max_extensions_per_repo) {
+  await store.pg.transaction(async sql => {
+    // One repository's tabs are created one at a time, so the limit holds.
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'board-extensions:' + repositoryId}, 0))`;
+    const [counted] = await sql`SELECT count(*)::int AS count FROM public_board_extensions WHERE repository_id=${repositoryId}`;
+    if (Number(counted?.count ?? 0) >= BOARD_EXTENSION_LIMITS.max_extensions_per_repo) {
       return fail(400, 'board_extension_limit_reached', 'slug', {
         limit: BOARD_EXTENSION_LIMITS.max_extensions_per_repo,
       });
     }
-    const existing = store.get(
-      'SELECT id FROM public_board_extensions WHERE repository_id=? AND slug=?',
-      repositoryId,
-      slug,
-    );
-    if (existing) return fail(409, 'board_extension_exists', 'slug');
-
     const id = randomId();
-    store.run(
-      `INSERT INTO public_board_extensions
+    const created = await sql`INSERT INTO public_board_extensions
         (id, repository_id, slug, title, sort_order, enabled, command, output_dir, routing_mode, revision,
          triggers_json, runtime_json, next_scheduled_at, created_by, updated_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      repositoryId,
-      slug,
-      title,
-      sortOrder,
-      enabled ? 1 : 0,
-      command,
-      outputDir,
-      routingMode,
-      JSON.stringify(triggers),
-      JSON.stringify(runtime),
-      nextScheduledAt,
-      actorId,
-      actorId,
-      nowIso,
-      nowIso,
-    );
+       VALUES (${id}, ${repositoryId}, ${slug}, ${title}, ${sortOrder}, ${enabled ? 1 : 0}, ${command}, ${outputDir}, ${routingMode}, 1,
+         ${JSON.stringify(triggers)}, ${JSON.stringify(runtime)}, ${nextScheduledAt}, ${actorId}, ${actorId}, ${now}, ${now})
+       ON CONFLICT (repository_id, slug) DO NOTHING RETURNING id`;
+    if (!created.length) return fail(409, 'board_extension_exists', 'slug');
     store.audit(actorId, 'repository.board.extension_created', `${repositoryId}/${slug}`, repositoryId);
-    return getBoardExtensionDetail(store, repositoryId, slug)!;
   });
+  return (await getBoardExtensionDetail(store, repositoryId, slug))!;
 }
 
-export function updateBoardExtension(
+export async function updateBoardExtension(
   store: Store,
   repositoryId: string,
   slug: string,
   rawInput: unknown,
   actorId: string,
   options: { isSuperAdmin?: boolean } = {},
-): { detail: BoardExtensionDetailView; metadataChanged: boolean } {
+): Promise<{ detail: BoardExtensionDetailView; metadataChanged: boolean }> {
   const input = object(rawInput);
   fields(input, [
     'expected_revision',
@@ -761,8 +730,10 @@ export function updateBoardExtension(
   const expectedRevision = input.expected_revision;
   const redactorValues = collectRedactorValues(store, repositoryId);
 
-  return store.transaction(() => {
-    const existingRow = getBoardExtensionRow(store, repositoryId, slug);
+  const normalized = slug.trim().toLowerCase();
+  const saved = await store.pg.transaction(async sql => {
+    const [existingRow] = BOARD_EXTENSION_SLUG_RE.test(normalized) ? oldRows(await sql`SELECT * FROM public_board_extensions
+      WHERE repository_id=${repositoryId} AND slug=${normalized} FOR UPDATE`) as Row[] : [];
     if (!existingRow) return fail(404, 'board_extension_not_found');
     const current = projectExtensionRow(existingRow);
     if (current.revision !== expectedRevision) {
@@ -793,10 +764,9 @@ export function updateBoardExtension(
       isSuperAdmin: options.isSuperAdmin,
       field: 'runtime',
     });
-    assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
+    await assertBoardExtensionGithubReadSupported(store, repositoryId, runtime.github_read, 'runtime.github_read');
 
     const nowMs = resolveBoardNow(store);
-    const nowIso = new Date(nowMs).toISOString();
     const scheduleChanged =
       enabled !== current.enabled
       || JSON.stringify(triggers.schedule) !== JSON.stringify(current.triggers.schedule);
@@ -804,40 +774,23 @@ export function updateBoardExtension(
       ? computeNextScheduledAt(enabled, triggers, nowMs)
       : current.next_scheduled_at;
 
-    const updated = store.run(
-      `UPDATE public_board_extensions
-          SET title=?,
-              sort_order=?,
-              enabled=?,
-              command=?,
-              output_dir=?,
-              routing_mode=?,
+    const updated = await sql`UPDATE public_board_extensions
+          SET title=${title},
+              sort_order=${sortOrder},
+              enabled=${enabled ? 1 : 0},
+              command=${command},
+              output_dir=${outputDir},
+              routing_mode=${routingMode},
               revision=revision+1,
-              triggers_json=?,
-              runtime_json=?,
-              next_scheduled_at=?,
-              pending_trigger_json=CASE WHEN ?=0 THEN NULL ELSE pending_trigger_json END,
-              pending_trigger_at=CASE WHEN ?=0 THEN NULL ELSE pending_trigger_at END,
-              updated_by=?,
-              updated_at=?
-        WHERE id=? AND revision=?`,
-      title,
-      sortOrder,
-      enabled ? 1 : 0,
-      command,
-      outputDir,
-      routingMode,
-      JSON.stringify(triggers),
-      JSON.stringify(runtime),
-      nextScheduledAt,
-      enabled ? 1 : 0,
-      enabled ? 1 : 0,
-      actorId,
-      nowIso,
-      current.id,
-      expectedRevision,
-    );
-    if (!updated.changes) {
+              triggers_json=${JSON.stringify(triggers)},
+              runtime_json=${JSON.stringify(runtime)},
+              next_scheduled_at=${nextScheduledAt},
+              pending_trigger_json=CASE WHEN ${enabled} THEN pending_trigger_json END,
+              pending_trigger_at=CASE WHEN ${enabled} THEN pending_trigger_at END,
+              updated_by=${actorId},
+              updated_at=${new Date(nowMs)}
+        WHERE id=${current.id} AND revision=${expectedRevision}`;
+    if (!updated.count) {
       return fail(409, 'board_extension_revision_conflict', 'expected_revision');
     }
     store.audit(actorId, 'repository.board.extension_updated', `${repositoryId}/${current.slug}`, repositoryId);
@@ -846,66 +799,60 @@ export function updateBoardExtension(
       || sortOrder !== current.sort_order
       || enabled !== current.enabled
       || routingMode !== current.routing_mode;
-    return {
-      detail: getBoardExtensionDetail(store, repositoryId, current.slug)!,
-      metadataChanged,
-    };
+    return { slug: current.slug, metadataChanged };
   });
+  return { detail: (await getBoardExtensionDetail(store, repositoryId, saved.slug))!, metadataChanged: saved.metadataChanged };
 }
 
-export function deleteBoardExtensionRecord(
+export async function deleteBoardExtensionRecord(
   store: Store,
   repositoryId: string,
   slug: string,
   actorId: string,
-): { deleted: true; id: string; slug: string } {
-  return store.transaction(() => {
-    const existingRow = getBoardExtensionRow(store, repositoryId, slug);
-    if (!existingRow) return fail(404, 'board_extension_not_found');
-    const id = String(existingRow.id);
-    const normalizedSlug = String(existingRow.slug);
-    store.run('DELETE FROM public_board_extension_runs WHERE extension_id=?', id);
-    store.run('DELETE FROM public_board_extensions WHERE id=?', id);
+): Promise<{ deleted: true; id: string; slug: string }> {
+  return store.pg.transaction(async sql => {
+    const normalized = slug.trim().toLowerCase();
+    if (!BOARD_EXTENSION_SLUG_RE.test(normalized)) return fail(404, 'board_extension_not_found');
+    // The tab's runs go with it (foreign key).
+    const [existing] = await sql`DELETE FROM public_board_extensions WHERE repository_id=${repositoryId} AND slug=${normalized} RETURNING id, slug`;
+    if (!existing) return fail(404, 'board_extension_not_found');
+    const id = String(existing.id), normalizedSlug = String(existing.slug);
     store.audit(actorId, 'repository.board.extension_deleted', `${repositoryId}/${normalizedSlug}`, repositoryId);
-    return { deleted: true, id, slug: normalizedSlug };
+    return { deleted: true as const, id, slug: normalizedSlug };
   });
 }
 
-export function pruneBoardExtensionRuns(
+export async function pruneBoardExtensionRuns(
   store: Store,
   extensionId: string,
   keep = BOARD_EXTENSION_LIMITS.max_runs_retained_per_extension,
-): void {
+): Promise<void> {
   const safeKeep = Math.max(1, Math.floor(keep));
-  store.run(
-    `DELETE FROM public_board_extension_runs
-      WHERE extension_id=?
+  const sql = store.pg.sql;
+  await sql`DELETE FROM public_board_extension_runs
+      WHERE extension_id=${extensionId}
         AND status NOT IN ('queued','running')
         AND id NOT IN (
           SELECT id FROM public_board_extension_runs
-           WHERE extension_id=?
+           WHERE extension_id=${extensionId}
            ORDER BY COALESCE(started_at, 0) DESC, created_at DESC, id DESC
-           LIMIT ?
-        )`,
-    extensionId,
-    extensionId,
-    safeKeep,
-  );
+           LIMIT ${safeKeep}
+        )`;
 }
 
 /**
  * Builds the `extensions` array for `board/data/manifest.json`.
  * Custom static-site tabs are only advertised when an independent public-board origin is configured.
  */
-export function buildManifestExtensions(
+export async function buildManifestExtensions(
   store: Store,
   repositoryId: string,
   publishedSlugs: ReadonlySet<string>,
-): BoardManifestExtensionEntry[] {
+): Promise<BoardManifestExtensionEntry[]> {
   const hasIndependentOrigin = Boolean(independentBoardOrigin(store));
   if (!hasIndependentOrigin) return [];
   const out: BoardManifestExtensionEntry[] = [];
-  for (const ext of listBoardExtensions(store, repositoryId)) {
+  for (const ext of await listBoardExtensions(store, repositoryId)) {
     if (!ext.enabled) continue;
     out.push({
       slug: ext.slug,

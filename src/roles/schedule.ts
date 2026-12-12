@@ -1,5 +1,4 @@
 import type { Store } from '../storage/database.js';
-import { eventHistory, historyOrder } from './role-run.js';
 import { historyData } from '../storage/payloads.js';
 import { contentHash, validateCandidateRef, type CandidateRef } from './protocol.js';
 import { roundHistoryFloor } from './nomination.js';
@@ -20,24 +19,27 @@ export function candidateKey(candidate: CandidateRef | null) {
   return stageHash(version);
 }
 
-export function latestRoleCandidate(s: Store, taskId: string): CandidateRef | null {
-  const floor = roundHistoryFloor(s, taskId);
-  const row = s.get(
-    `SELECT h.data FROM role_run_events e JOIN task_runs r ON r.id=e.run_id JOIN task_history h ON ${eventHistory}
-     WHERE e.task_id=? AND h.id>? AND e.type='ended' AND e.category='completed' AND r.role='dev' AND r.revision=(SELECT revision FROM task_records WHERE task_id=e.task_id) ORDER BY ${historyOrder} DESC LIMIT 1`,
-    taskId,
-    floor,
-  );
-  return row ? JSON.parse(historyData(s, row)).data.candidate_ref ?? null : null;
+/**
+ * The recorded body of the latest completed dev run of the task's current contract revision since `floor` (the round's
+ * first timeline id), or null. A run's `ended` event names its timeline row as `task_history:<id>`.
+ */
+export async function latestDevCompletion(s: Store, taskId: string, floor: number): Promise<any> {
+  const [row] = await s.pg.sql`SELECT h.data FROM role_run_events e JOIN task_runs r ON r.id=e.run_id
+     JOIN task_history h ON h.id=CASE WHEN e.history_ref ~ '^task_history:[0-9]+$' THEN substr(e.history_ref,14)::bigint END
+     WHERE e.task_id=${taskId} AND h.id>${floor} AND e.type='ended' AND e.category='completed' AND r.role='dev' AND r.revision=(SELECT revision FROM task_records WHERE task_id=e.task_id)
+     ORDER BY h.id DESC LIMIT 1`;
+  return row ? JSON.parse(await historyData(s, row)).data : null;
 }
 
-export function deliveryType(s: Store, taskId: string, candidate?: CandidateRef | null): 'code' | 'artifact' | 'no_changes' {
-  const task = s.get('SELECT kind FROM tasks WHERE id=?', taskId);
-  const record = s.get('SELECT contract FROM task_records WHERE task_id=?', taskId);
-  if (!task || !record) throw new Error('task_not_found');
+export async function latestRoleCandidate(s: Store, taskId: string): Promise<CandidateRef | null> {
+  return (await latestDevCompletion(s, taskId, await roundHistoryFloor(s, taskId)))?.candidate_ref ?? null;
+}
+
+export async function deliveryType(s: Store, taskId: string, candidate?: CandidateRef | null): Promise<'code' | 'artifact' | 'no_changes'> {
+  const [found] = await s.pg.sql`SELECT t.kind, r.contract->'endpoint' AS endpoint FROM tasks t JOIN task_records r ON r.task_id=t.id WHERE t.id=${taskId}`;
+  if (!found) throw new Error('task_not_found');
   if (candidate?.kind === 'no_changes') return 'no_changes';
-  const contract = JSON.parse(record.contract);
-  return String(task.kind ?? '').startsWith('development.') || ['code', 'pull_request', 'pr', 'reviewable_pull_request'].includes(contract.endpoint) ? 'code' : 'artifact';
+  return String(found.kind ?? '').startsWith('development.') || ['code', 'pull_request', 'pr', 'reviewable_pull_request'].includes(found.endpoint as string) ? 'code' : 'artifact';
 }
 
 export function artifactCandidate(result: any, treeHash: string | null, revision: number, reference: string, taskKind = ''): CandidateRef {

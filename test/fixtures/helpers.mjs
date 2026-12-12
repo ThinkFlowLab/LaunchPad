@@ -11,6 +11,8 @@ import { configureModelRetry } from '../../dist/agent/runtime.js';
 import { configureGithubPacing, DISABLED_GITHUB_PACING } from '../../dist/github/pacer.js';
 import { configureReviewPacing } from '../../dist/review/pacing.js';
 import { captureTaskConfiguration, taskConfiguration } from '../../dist/tasks/configuration.js';
+import { seed } from './store.mjs';
+import { copyAll } from './identity-copies.mjs';
 
 // A failed model request is retried five times with waits of 1, 3, 9, 27 and 60 seconds; tests keep the schedule in
 // milliseconds so a provider failure fixture ends quickly. Tests that check the waits themselves set their own base.
@@ -65,7 +67,7 @@ export async function harness(t, manager, options = {}) {
   let store, server, cluster, webhooks;
   const h = { directory, database, key };
   h.start = async () => {
-    store = fixtureStore(database, key);
+    store = await fixtureStore(database, key);
     h.projects = manager ? new ProjectService(store, manager) : undefined;
     const extra = typeof options === 'function' ? options(store) : options; h.external = extra.external;
     const { trustedProxies, security, ...rest } = extra;
@@ -100,7 +102,7 @@ export async function account(admin, overrides = {}) {
 }
 // Repositories appear through installation sync and a super administrator starts them; tests take the same path.
 export async function repository(admin, accountId, id) {
-  admin.harness.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(admin.harness.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES(?,?,?,?,?,0,1,?) ON CONFLICT DO NOTHING`, accountId, id, `fixture/project-${id}`, '10', 'fixture', new Date().toISOString());
   const result = await admin(`/api/installations/${id}/activate`, 'POST', { account_id: accountId });
   if (result.status !== 201) throw new Error(JSON.stringify(result));
@@ -121,12 +123,12 @@ export const managerSection = async (admin, id) => (await admin(`/api/repositori
 // Protocol fixtures for pre-Manager task snapshots (the Manager switch off), not project defaults. An ordinary task
 // frozen this way runs under the Manager team (#1256). Current/default Manager routing is exercised separately by
 // manager-settings and roles-v2.
-export function pinLegacyTaskConfiguration(store, id) {
-  const tasks = id ? store.all('SELECT * FROM tasks WHERE id=?', id) : store.all('SELECT * FROM tasks');
+export async function pinLegacyTaskConfiguration(store, id) {
+  const tasks = id ? copyAll(store, 'SELECT * FROM tasks WHERE id=?', id) : copyAll(store, 'SELECT * FROM tasks');
   for (const task of tasks) {
-    captureTaskConfiguration(store, task.id);
-    const fixed = taskConfiguration(store, task); if (!fixed) continue;
+    await captureTaskConfiguration(store, task.id);
+    const fixed = await taskConfiguration(store, task); if (!fixed) continue;
     fixed.roles = { ...fixed.roles, enabled: false };
-    store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(fixed), task.id);
+    await seed(store, 'UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', JSON.stringify(fixed), task.id);
   }
 }

@@ -5,6 +5,7 @@ import {
   createProjectServicePrincipal,
   listEffectiveScopes,
   narrowActor,
+  projectServicePrincipal,
   resolvePrincipalActor,
   resolveServiceActor,
   type ActorContext,
@@ -16,7 +17,9 @@ import { getBoardTaskDataRule } from '../public-board/task-data.js';
 import { validateBoardDataPrefix } from '../public-board/data.js';
 import { projectRefusal } from '../tasks/grants.js';
 import { validateWorkflowDispatchPolicy } from '../tasks/workflow-dispatch.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { oldSql } from '../db/old-sql.js';
 import {
   EVENT_TRIGGER_ALLOWED_WRITES,
   EVENT_TRIGGER_BOARD_DATA_SOURCES,
@@ -69,13 +72,6 @@ function stableHash(value: unknown): string {
         ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, val]) => [k, norm(val)]))
         : v;
   return createHash('sha256').update(JSON.stringify(norm(value))).digest('hex').slice(0, 32);
-}
-
-function projectServicePrincipal(store: Store, projectId: string): string | undefined {
-  return store.get(
-    "SELECT id FROM principals WHERE kind='service' AND active=1 AND project_id=? AND maintenance<>'' ORDER BY rowid LIMIT 1",
-    projectId,
-  )?.id;
 }
 
 function validateTriggerName(raw: unknown, field = 'name'): string {
@@ -259,12 +255,12 @@ function validateGuardrails(raw: unknown): EventTriggerGuardrails {
   };
 }
 
-function validateTaskConfig(
+async function validateTaskConfig(
   store: Store,
   actor: ActorContext,
   projectId: string,
   raw: unknown,
-): EventTriggerTaskConfig {
+): Promise<EventTriggerTaskConfig> {
   const input: Record<string, any> = object(raw);
   for (const key of Object.keys(input)) {
     if (!['instruction', 'summary_template', 'target_branch', 'writes', 'workflow_dispatch_policy', 'board_data_rule_ids', 'file_issues', 'executor_role'].includes(key)) {
@@ -313,8 +309,9 @@ function validateTaskConfig(
     }
   }
 
+  const policy = await readPolicy(store, projectId);
   for (const w of writes) {
-    const refusal = projectRefusal(store, projectId, w);
+    const refusal = projectRefusal(store, projectId, w, policy);
     if (refusal) {
       fail(refusal.code === 'invalid_task_writes' ? 400 : 403, refusal.code, 'task.writes', { write: w, ...refusal });
     }
@@ -331,7 +328,7 @@ function validateTaskConfig(
   let boardDataRuleIds: string[] | undefined;
   if (writes.includes('board_data') || (input.board_data_rule_ids !== undefined && input.board_data_rule_ids !== null)) {
     // Binding board_data write rules to an automated trigger requires human admin authority (same redline as board config).
-    assertHumanBoardAdminActor(store, actor);
+    await assertHumanBoardAdminActor(store, actor);
     if (!Array.isArray(input.board_data_rule_ids) || input.board_data_rule_ids.length === 0 || input.board_data_rule_ids.length > 20) {
       fail(400, 'board_data_rules_required', 'task.board_data_rule_ids');
     }
@@ -340,7 +337,7 @@ function validateTaskConfig(
     for (let i = 0; i < input.board_data_rule_ids.length; i++) {
       const id = typeof input.board_data_rule_ids[i] === 'string' ? input.board_data_rule_ids[i].trim() : '';
       if (!id) fail(400, 'invalid_board_data_rule_ids', `task.board_data_rule_ids[${i}]`);
-      const rule = getBoardTaskDataRule(store, projectId, id);
+      const rule = await getBoardTaskDataRule(store, projectId, id);
       if (!rule) fail(404, 'board_task_data_rule_not_found', `task.board_data_rule_ids[${i}]`);
       if (!seen.has(id)) {
         seen.add(id);
@@ -359,7 +356,7 @@ function validateTaskConfig(
   if (input.executor_role !== undefined && input.executor_role !== null && input.executor_role !== '') {
     if (typeof input.executor_role !== 'string') fail(400, 'invalid_event_trigger_task', 'task.executor_role');
     const cleanRole = input.executor_role.trim();
-    const roleDef = roleConfiguration(store, projectId).roles.find(r => r.role_id === cleanRole && r.enabled && r.kind !== 'evaluator');
+    const roleDef = (await liveRoleConfiguration(store, projectId)).roles.find(r => r.role_id === cleanRole && r.enabled && r.kind !== 'evaluator');
     if (!roleDef) fail(400, 'task_executor_unavailable', 'task.executor_role');
     executorRole = cleanRole;
   } else if (input.executor_role === null) {
@@ -378,18 +375,17 @@ function validateTaskConfig(
   };
 }
 
-export function verifyTriggerExecutionScope(store: Store, projectId: string): void {
-  const p = store.get('SELECT r.*, p.enabled FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE r.id=?', projectId);
+/** Fails unless the project is enabled and its installation and account can still act for it, as PostgreSQL has them now. */
+export async function verifyTriggerExecutionScope(store: Store, projectId: string): Promise<void> {
+  const [p] = await store.pg.sql`SELECT r.account_id, p.enabled, a.id AS account, a.credentials,
+      EXISTS(SELECT 1 FROM installed_repositories i WHERE i.account_id=r.account_id AND i.repository_id=r.id AND i.installed) AS installed
+    FROM repositories r JOIN policies p ON p.repository_id=r.id LEFT JOIN accounts a ON a.id=r.account_id WHERE r.id=${projectId}`;
   if (!p?.enabled) return fail(403, 'event_trigger_project_disabled');
-  if (
-    installationExecutionDenied(store, p.account_id, projectId)
-    || !store.get('SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id=? AND installed=1', p.account_id, projectId)
-  ) {
+  if (await installationExecutionDenied(store, String(p.account_id), projectId) || !p.installed) {
     return fail(403, 'event_trigger_installation_unavailable');
   }
-  const account = store.get('SELECT * FROM accounts WHERE id=?', p.account_id);
-  if (!account) return fail(403, 'event_trigger_account_unavailable');
-  const credential = store.secrets.open(account.credentials, 'account:' + account.id);
+  if (!p.account) return fail(403, 'event_trigger_account_unavailable');
+  const credential = store.secrets.open(p.credentials, 'account:' + p.account);
   if (!credential.token && !credential.private_key) return fail(403, 'event_trigger_account_credentials_revoked');
 }
 
@@ -401,7 +397,9 @@ function captureTriggerServiceGrants(
   existing?: Row,
 ): Row {
   authorize(actor, 'config.write', { project_id: projectId });
-  const principal = store.get("SELECT * FROM principals WHERE id=? AND kind='service' AND project_id=?", spec.actor_id, projectId);
+  // The identity directory (in memory) holds principals, users and grants.
+  const found = store.directory.principal(spec.actor_id);
+  const principal = found?.kind === 'service' && found.project_id === projectId ? found : undefined;
   if (!principal) {
     return fail(409, 'project_service_identity_missing', 'actor_id', { message: MISSING_SERVICE_IDENTITY_MSG });
   }
@@ -411,11 +409,7 @@ function captureTriggerServiceGrants(
     ? [['maintainer', spec.maintainer_id]]
     : [['owner', spec.owner_id], ['maintainer', spec.maintainer_id]];
   for (const [role, id] of people) {
-    const person = store.get(
-      "SELECT 1 FROM principals p JOIN users u ON p.user_id=u.id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1",
-      id,
-    );
-    if (!person) fail(403, 'event_trigger_' + role + '_required');
+    if (!store.directory.activePerson(id)) fail(403, 'event_trigger_' + role + '_required');
     try {
       authorize(resolvePrincipalActor(store, id, principal.tenant_id, projectId), 'schedules.manage', { project_id: projectId });
     } catch {
@@ -428,7 +422,7 @@ function captureTriggerServiceGrants(
       && g.scope === 'project'
       && g.project_id === projectId
       && g.source === 'explicit_delegation'
-      && !!store.get('SELECT grantor_id FROM scoped_grants WHERE id=? AND grantor_id IS NOT NULL', g.grant_id),
+      && !!store.directory.grant(g.grant_id)?.grantor_id,
   );
   if (REQUIRED_SERVICE_CAPABILITIES.some(c => !grants.some(g => g.capabilities.includes(c)))) {
     fail(403, 'event_trigger_service_delegation_required');
@@ -437,20 +431,20 @@ function captureTriggerServiceGrants(
     approver_id: actor.principal_id,
     grants: grants.map(g => ({
       ...g,
-      grantor_id: store.get('SELECT grantor_id FROM scoped_grants WHERE id=?', g.grant_id)!.grantor_id,
+      grantor_id: store.directory.grant(g.grant_id)!.grantor_id,
     })),
     capabilities: [...REQUIRED_SERVICE_CAPABILITIES],
   };
 }
 
 /** Re-verifies the trigger's service principal and maintainer authority live before firing. */
-export function verifyTriggerExecutionActor(store: Store, row: Row, spec: EventTriggerSpec): ActorContext {
+export async function verifyTriggerExecutionActor(store: Store, row: Row, spec: EventTriggerSpec): Promise<ActorContext> {
   const actor = resolveServiceActor(store, spec.actor_id);
   const approved = JSON.parse(String(row.grant_snapshot || '{}'));
   if (REQUIRED_SERVICE_CAPABILITIES.some(c => !Array.isArray(approved.capabilities) || !approved.capabilities.includes(c))) {
     fail(403, 'event_trigger_capability_changed');
   }
-  const principal = store.get('SELECT project_id, tenant_id FROM principals WHERE id=?', spec.actor_id);
+  const principal = store.directory.principal(spec.actor_id);
   if (!principal || principal.project_id !== row.project_id || principal.tenant_id !== row.tenant_id) {
     fail(403, 'event_trigger_service_scope_changed');
   }
@@ -468,7 +462,7 @@ export function verifyTriggerExecutionActor(store: Store, row: Row, spec: EventT
   for (const cap of REQUIRED_SERVICE_CAPABILITIES) {
     authorize(actor, cap, { project_id: row.project_id });
   }
-  verifyTriggerExecutionScope(store, String(row.project_id));
+  await verifyTriggerExecutionScope(store, String(row.project_id));
   return narrowActor(actor, [...REQUIRED_SERVICE_CAPABILITIES]);
 }
 
@@ -495,14 +489,9 @@ export function projectEventTriggerRunRow(row: Row): EventTriggerRunRecord {
   };
 }
 
-export function projectEventTriggerRow(store: Store, row: Row): EventTriggerView {
+/** The view of a trigger row; `latest` is its newest run. */
+export function projectEventTriggerRow(row: Row, latest: Row | undefined): EventTriggerView {
   const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
-  const latest = store.hasTable('project_event_trigger_runs')
-    ? store.get(
-        'SELECT * FROM project_event_trigger_runs WHERE trigger_id=? ORDER BY created_at_ms DESC, id DESC LIMIT 1',
-        row.id,
-      )
-    : undefined;
   return {
     id: String(row.id),
     tenant_id: String(row.tenant_id),
@@ -526,6 +515,20 @@ export function projectEventTriggerRow(store: Store, row: Row): EventTriggerView
   };
 }
 
+/** Views of a project's trigger rows, with each one's newest run (a project keeps at most `max_runs_retained_per_repo`). */
+async function eventTriggerViews(store: Store, projectId: string, rows: Row[]): Promise<EventTriggerView[]> {
+  if (!rows.length) return [];
+  const latest = new Map((await oldSql(store.pg).all(
+    `SELECT DISTINCT ON (trigger_id) * FROM project_event_trigger_runs
+      WHERE project_id=? ORDER BY trigger_id, created_at_ms DESC, id DESC`,
+    projectId,
+  )).map(run => [String(run.trigger_id), run]));
+  return rows.map(row => projectEventTriggerRow(row, latest.get(String(row.id))));
+}
+
+const readTrigger = (store: Store, projectId: string, id: string) =>
+  oldSql(store.pg).get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId);
+
 function parseJsonStringArray(raw: unknown): string[] | null {
   if (typeof raw !== 'string' || !raw.trim()) return null;
   try {
@@ -536,35 +539,29 @@ function parseJsonStringArray(raw: unknown): string[] | null {
   }
 }
 
-export function computeEventTriggerWebhookPreflight(
+export async function computeEventTriggerWebhookPreflight(
   store: Store,
   projectId: string,
   eventsToCheck?: readonly EventTriggerType[],
-): EventTriggerWebhookPreflight {
-  const repo = store.get('SELECT id, account_id FROM repositories WHERE id=?', projectId);
-  const account = repo ? store.get('SELECT type FROM accounts WHERE id=?', repo.account_id) : undefined;
-  const accountType = account?.type ? String(account.type) : null;
+): Promise<EventTriggerWebhookPreflight> {
+  const repo = await oldSql(store.pg).get(
+    `SELECT a.type AS account_type, ir.repository_id AS installed, ir.events,
+            (SELECT gi.events FROM github_installations gi
+              WHERE gi.account_id=r.account_id AND gi.installation_id=ir.installation_id ORDER BY gi.ref LIMIT 1) AS installation_events
+       FROM repositories r
+       LEFT JOIN accounts a ON a.id=r.account_id
+       LEFT JOIN installed_repositories ir ON ir.account_id=r.account_id AND ir.repository_id=r.id
+      WHERE r.id=?`,
+    projectId,
+  );
+  const accountType = repo?.account_type ? String(repo.account_type) : null;
 
   let events: string[] | null = null;
-  if (repo && accountType === 'github_app' && store.hasTable('installed_repositories')) {
-    const ir = store.get(
-      'SELECT installation_id, events FROM installed_repositories WHERE account_id=? AND repository_id=? LIMIT 1',
-      repo.account_id,
-      repo.id,
-    );
-    if (ir) {
-      events = parseJsonStringArray(ir.events);
-      if (ir.installation_id && store.hasTable('github_installations')) {
-        const gi = store.get(
-          'SELECT events FROM github_installations WHERE account_id=? AND installation_id=? LIMIT 1',
-          repo.account_id,
-          ir.installation_id,
-        );
-        const giEvents = gi ? parseJsonStringArray(gi.events) : null;
-        if (giEvents && (giEvents.length > 0 || !events)) {
-          events = giEvents;
-        }
-      }
+  if (accountType === 'github_app' && repo?.installed != null) {
+    events = parseJsonStringArray(repo.events);
+    const giEvents = parseJsonStringArray(repo.installation_events);
+    if (giEvents && (giEvents.length > 0 || !events)) {
+      events = giEvents;
     }
   }
 
@@ -574,14 +571,12 @@ export function computeEventTriggerWebhookPreflight(
   let activeEventTypes: Set<string>;
   if (eventsToCheck !== undefined) {
     activeEventTypes = new Set(eventsToCheck);
-  } else if (store.hasTable('project_event_triggers')) {
-    const rows = store.all(
+  } else {
+    const rows = await oldSql(store.pg).all(
       "SELECT DISTINCT event_type FROM project_event_triggers WHERE project_id=? AND state='active'",
       projectId,
     );
     activeEventTypes = new Set(rows.map(r => String(r.event_type)));
-  } else {
-    activeEventTypes = new Set();
   }
 
   const warnings: EventTriggerPreflightWarning[] = [];
@@ -608,58 +603,54 @@ export function computeEventTriggerWebhookPreflight(
   };
 }
 
-export function listEventTriggers(
+export async function listEventTriggers(
   store: Store,
   projectId: string,
   options: { offset?: number; limit?: number; includeDeleted?: boolean } = {},
-): {
+): Promise<{
   triggers: EventTriggerView[];
   total: number;
   next_offset: number | null;
   limits: typeof EVENT_TRIGGER_LIMITS;
   preflight: EventTriggerWebhookPreflight;
-} {
-  const preflight = computeEventTriggerWebhookPreflight(store, projectId);
-  if (!store.hasTable('project_event_triggers')) {
-    return { triggers: [], total: 0, next_offset: null, limits: EVENT_TRIGGER_LIMITS, preflight };
-  }
+}> {
+  const preflight = await computeEventTriggerWebhookPreflight(store, projectId);
   const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
   const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
     ? Math.min(options.limit, 100)
     : 50;
   const stateClause = options.includeDeleted ? '' : "AND state<>'deleted'";
+  const db = oldSql(store.pg);
   const total = Number(
-    store.get(`SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? ${stateClause}`, projectId)?.count ?? 0,
+    (await db.get(`SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? ${stateClause}`, projectId))?.count ?? 0,
   );
-  const rows = store.all(
+  const rows = await db.all(
     `SELECT * FROM project_event_triggers WHERE project_id=? ${stateClause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
     projectId,
     limit,
     offset,
   );
-  const triggers = rows.map(r => projectEventTriggerRow(store, r));
+  const triggers = await eventTriggerViews(store, projectId, rows);
   const nextOffset = offset + triggers.length < total ? offset + triggers.length : null;
   return { triggers, total, next_offset: nextOffset, limits: EVENT_TRIGGER_LIMITS, preflight };
 }
 
-export function listEventTriggerRuns(
+export async function listEventTriggerRuns(
   store: Store,
   projectId: string,
   options: { triggerId?: string; offset?: number; limit?: number } = {},
-): { runs: EventTriggerRunRecord[]; total: number; next_offset: number | null } {
-  if (!store.hasTable('project_event_trigger_runs')) {
-    return { runs: [], total: 0, next_offset: null };
-  }
+): Promise<{ runs: EventTriggerRunRecord[]; total: number; next_offset: number | null }> {
   const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
   const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
     ? Math.min(options.limit, 100)
     : 30;
   const where = options.triggerId ? 'WHERE project_id=? AND trigger_id=?' : 'WHERE project_id=?';
   const params = options.triggerId ? [projectId, options.triggerId] : [projectId];
+  const db = oldSql(store.pg);
   const total = Number(
-    store.get(`SELECT COUNT(*) AS count FROM project_event_trigger_runs ${where}`, ...params)?.count ?? 0,
+    (await db.get(`SELECT COUNT(*) AS count FROM project_event_trigger_runs ${where}`, ...params))?.count ?? 0,
   );
-  const rows = store.all(
+  const rows = await db.all(
     `SELECT * FROM project_event_trigger_runs ${where} ORDER BY created_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
     ...params,
     limit,
@@ -670,13 +661,13 @@ export function listEventTriggerRuns(
   return { runs, total, next_offset: nextOffset };
 }
 
-export function saveEventTrigger(
+export async function saveEventTrigger(
   store: Store,
   actor: ActorContext,
   projectId: string,
   rawArgs: unknown,
   clock: () => number = Date.now,
-): { trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight } {
+): Promise<{ trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight }> {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
@@ -686,91 +677,108 @@ export function saveEventTrigger(
     ? (args.trigger as Record<string, unknown>)
     : args;
 
-  return store.transaction(() => {
-    const existing = rawId
-      ? store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', rawId, projectId)
-      : undefined;
-    if (rawId && !existing) fail(404, 'event_trigger_not_found');
+  const existing = rawId ? await readTrigger(store, projectId, rawId) : undefined;
+  if (rawId && !existing) fail(404, 'event_trigger_not_found');
+  const checkLimit = async () => {
+    const count = Number(
+      (await oldSql(store.pg).get("SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? AND state<>'deleted'", projectId))?.count ?? 0,
+    );
+    if (count >= EVENT_TRIGGER_LIMITS.max_triggers_per_repo) {
+      fail(400, 'event_trigger_limit_reached', undefined, { max: EVENT_TRIGGER_LIMITS.max_triggers_per_repo });
+    }
+  };
+  if (existing) {
+    if (existing.state === 'deleted') fail(409, 'event_trigger_revision_conflict');
+    const expectedRev = args.revision ?? rawSpec.revision;
+    if (expectedRev !== undefined && Number(expectedRev) !== Number(existing.revision)) {
+      fail(409, 'event_trigger_revision_conflict');
+    }
+  } else {
+    await checkLimit();
+  }
+
+  const existingSpec = existing ? (JSON.parse(String(existing.spec)) as EventTriggerSpec) : undefined;
+  const name = rawSpec.name !== undefined ? validateTriggerName(rawSpec.name) : existingSpec?.name ?? fail(400, 'invalid_event_trigger_name', 'name');
+  const eventRaw = rawSpec.event !== undefined ? String(rawSpec.event).trim() : existingSpec?.event ?? '';
+  if (!EVENT_TYPE_SET.has(eventRaw)) {
+    fail(400, 'invalid_event_trigger_event', 'event', { allowed: [...EVENT_TRIGGER_TYPES] });
+  }
+  const event = eventRaw as EventTriggerType;
+  const enabled = rawSpec.enabled !== undefined ? Boolean(rawSpec.enabled) : existingSpec?.enabled ?? true;
+
+  let actorId = existing
+    ? String(existing.actor_id)
+    : typeof rawSpec.actor_id === 'string' && rawSpec.actor_id.trim()
+      ? rawSpec.actor_id.trim()
+      : 'auto';
+  if (!existing && actorId === 'auto') {
+    // Created in PostgreSQL before the trigger's SQLite row, as a schedule registration does: a save that fails
+    // afterwards leaves the identity for the next one.
+    actorId = projectServicePrincipal(store, projectId)
+      ?? await createProjectServicePrincipal(store, actor, projectId, '项目事件触发器');
+  }
+  const ownerId = existing
+    ? String(existing.owner_id)
+    : !rawSpec.owner_id || rawSpec.owner_id === 'self'
+      ? actor.principal_id
+      : String(rawSpec.owner_id);
+  const maintainerId = !rawSpec.maintainer_id || rawSpec.maintainer_id === 'self'
+    ? (existing ? String(existing.maintainer_id) : actor.principal_id)
+    : String(rawSpec.maintainer_id);
+
+  if (existing && (rawSpec.actor_id && rawSpec.actor_id !== existing.actor_id || rawSpec.owner_id && rawSpec.owner_id !== existing.owner_id)) {
+    fail(403, 'event_trigger_identity_immutable');
+  }
+
+  const filters = validateFilters(event, rawSpec.filters !== undefined ? rawSpec.filters : existingSpec?.filters);
+  const guardrails = validateGuardrails(rawSpec.guardrails !== undefined ? rawSpec.guardrails : existingSpec?.guardrails);
+  const taskConfig = await validateTaskConfig(
+    store,
+    actor,
+    projectId,
+    rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
+  );
+
+  const spec: EventTriggerSpec = {
+    name,
+    enabled,
+    event,
+    actor_id: actorId,
+    owner_id: ownerId,
+    maintainer_id: maintainerId,
+    filters,
+    guardrails,
+    task: taskConfig,
+  };
+
+  const grant = captureTriggerServiceGrants(store, actor, spec, projectId, existing);
+  const tenant = store.directory.project(projectId)!.tenant_id;
+  const execution = await verifyTriggerExecutionActor(
+    store,
+    { tenant_id: tenant, project_id: projectId, grant_snapshot: JSON.stringify(grant) },
+    spec,
+  );
+
+  return store.pg.transaction(async sql => {
+    // The checks above awaited: a save or control of the same trigger in between makes this one stale. The row lock
+    // (or, for a new trigger, the project's trigger lock that keeps two creations from both passing the limit) holds the
+    // checked state until the write commits.
     if (existing) {
-      if (existing.state === 'deleted') fail(409, 'event_trigger_revision_conflict');
-      const expectedRev = args.revision ?? rawSpec.revision;
-      if (expectedRev !== undefined && Number(expectedRev) !== Number(existing.revision)) {
+      const [current] = await sql`SELECT state, revision FROM project_event_triggers
+        WHERE id=${String(existing.id)} AND project_id=${projectId} FOR UPDATE`;
+      if (!current || current.state === 'deleted' || Number(current.revision) !== Number(existing.revision)) {
         fail(409, 'event_trigger_revision_conflict');
       }
     } else {
-      const count = Number(
-        store.get("SELECT COUNT(*) AS count FROM project_event_triggers WHERE project_id=? AND state<>'deleted'", projectId)?.count ?? 0,
-      );
-      if (count >= EVENT_TRIGGER_LIMITS.max_triggers_per_repo) {
-        fail(400, 'event_trigger_limit_reached', undefined, { max: EVENT_TRIGGER_LIMITS.max_triggers_per_repo });
-      }
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'event-triggers:' + projectId}, 0))`;
+      await checkLimit();
     }
-
-    const existingSpec = existing ? (JSON.parse(String(existing.spec)) as EventTriggerSpec) : undefined;
-    const name = rawSpec.name !== undefined ? validateTriggerName(rawSpec.name) : existingSpec?.name ?? fail(400, 'invalid_event_trigger_name', 'name');
-    const eventRaw = rawSpec.event !== undefined ? String(rawSpec.event).trim() : existingSpec?.event ?? '';
-    if (!EVENT_TYPE_SET.has(eventRaw)) {
-      fail(400, 'invalid_event_trigger_event', 'event', { allowed: [...EVENT_TRIGGER_TYPES] });
-    }
-    const event = eventRaw as EventTriggerType;
-    const enabled = rawSpec.enabled !== undefined ? Boolean(rawSpec.enabled) : existingSpec?.enabled ?? true;
-
-    let actorId = existing
-      ? String(existing.actor_id)
-      : typeof rawSpec.actor_id === 'string' && rawSpec.actor_id.trim()
-        ? rawSpec.actor_id.trim()
-        : 'auto';
-    if (!existing && actorId === 'auto') {
-      actorId = projectServicePrincipal(store, projectId)
-        ?? createProjectServicePrincipal(store, actor, projectId, '项目事件触发器');
-    }
-    const ownerId = existing
-      ? String(existing.owner_id)
-      : !rawSpec.owner_id || rawSpec.owner_id === 'self'
-        ? actor.principal_id
-        : String(rawSpec.owner_id);
-    const maintainerId = !rawSpec.maintainer_id || rawSpec.maintainer_id === 'self'
-      ? (existing ? String(existing.maintainer_id) : actor.principal_id)
-      : String(rawSpec.maintainer_id);
-
-    if (existing && (rawSpec.actor_id && rawSpec.actor_id !== existing.actor_id || rawSpec.owner_id && rawSpec.owner_id !== existing.owner_id)) {
-      fail(403, 'event_trigger_identity_immutable');
-    }
-
-    const filters = validateFilters(event, rawSpec.filters !== undefined ? rawSpec.filters : existingSpec?.filters);
-    const guardrails = validateGuardrails(rawSpec.guardrails !== undefined ? rawSpec.guardrails : existingSpec?.guardrails);
-    const taskConfig = validateTaskConfig(
-      store,
-      actor,
-      projectId,
-      rawSpec.task !== undefined ? rawSpec.task : existingSpec?.task,
-    );
-
-    const spec: EventTriggerSpec = {
-      name,
-      enabled,
-      event,
-      actor_id: actorId,
-      owner_id: ownerId,
-      maintainer_id: maintainerId,
-      filters,
-      guardrails,
-      task: taskConfig,
-    };
-
-    const grant = captureTriggerServiceGrants(store, actor, spec, projectId, existing);
-    const tenant = store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', projectId)!.tenant_id;
-    const execution = verifyTriggerExecutionActor(
-      store,
-      { tenant_id: tenant, project_id: projectId, grant_snapshot: JSON.stringify(grant) },
-      spec,
-    );
-
+    const db = oldSql(store.pg);
     const nowMs = clock();
     const id = existing ? String(existing.id) : `evt_${randomId().slice(0, 16)}`;
     const nextState: EventTriggerState = enabled ? 'active' : 'paused';
     if (existing) {
-      store.run(
+      await db.run(
         `UPDATE project_event_triggers
             SET name=?,
                 event_type=?,
@@ -798,7 +806,7 @@ export function saveEventTrigger(
       );
       store.audit(actor.principal_id, 'event_trigger.updated', `${id}:${event}:${name}`, projectId);
     } else {
-      store.run(
+      await db.run(
         `INSERT INTO project_event_triggers
           (id, tenant_id, project_id, name, event_type, creator_id, owner_id, maintainer_id, actor_id,
            approver_id, authorization_revision, grant_snapshot, spec, revision, state, reason, last_triggered_at, created_at, updated_at)
@@ -822,13 +830,13 @@ export function saveEventTrigger(
       );
       store.audit(actor.principal_id, 'event_trigger.created', `${id}:${event}:${name}`, projectId);
     }
-    const row = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
-    const preflight = computeEventTriggerWebhookPreflight(store, projectId, enabled ? [event] : []);
-    return { trigger: projectEventTriggerRow(store, row), preflight };
+    const row = (await readTrigger(store, projectId, id))!;
+    const preflight = await computeEventTriggerWebhookPreflight(store, projectId, enabled ? [event] : []);
+    return { trigger: (await eventTriggerViews(store, projectId, [row]))[0]!, preflight };
   });
 }
 
-export function controlEventTrigger(
+export async function controlEventTrigger(
   store: Store,
   actor: ActorContext,
   projectId: string,
@@ -836,24 +844,30 @@ export function controlEventTrigger(
   id: string,
   revision: number | undefined,
   clock: () => number = Date.now,
-): { trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight } {
+): Promise<{ trigger: EventTriggerView; preflight: EventTriggerWebhookPreflight }> {
   authorize(actor, 'schedules.manage', { project_id: projectId });
   authorize(actor, 'config.write', { project_id: projectId });
 
-  return store.transaction(() => {
-    const row = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId);
-    if (!row) return fail(404, 'event_trigger_not_found');
-    if (row.state === 'deleted' || (revision !== undefined && Number(row.revision) !== Number(revision))) {
+  const row = await readTrigger(store, projectId, id);
+  if (!row) return fail(404, 'event_trigger_not_found');
+  if (row.state === 'deleted' || (revision !== undefined && Number(row.revision) !== Number(revision))) {
+    fail(409, 'event_trigger_revision_conflict');
+  }
+  const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+  const nextState: EventTriggerState = action === 'delete' ? 'deleted' : action === 'resume' ? 'active' : 'paused';
+  if (nextState === 'active') {
+    await verifyTriggerExecutionActor(store, row, spec);
+  }
+  spec.enabled = nextState === 'active';
+  return store.pg.transaction(async sql => {
+    // The resume check awaited: a change of the trigger in between makes this control stale. The row lock also waits
+    // out a firing of the trigger, so a pause or delete that commits is never followed by a firing that read it active.
+    const [current] = await sql`SELECT state, revision FROM project_event_triggers WHERE id=${id} AND project_id=${projectId} FOR UPDATE`;
+    if (!current || current.state === 'deleted' || Number(current.revision) !== Number(row.revision)) {
       fail(409, 'event_trigger_revision_conflict');
     }
-    const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
-    const nextState: EventTriggerState = action === 'delete' ? 'deleted' : action === 'resume' ? 'active' : 'paused';
-    if (nextState === 'active') {
-      verifyTriggerExecutionActor(store, row, spec);
-    }
-    spec.enabled = nextState === 'active';
     const nowMs = clock();
-    store.run(
+    await oldSql(store.pg).run(
       `UPDATE project_event_triggers
           SET state=?,
               reason=?,
@@ -869,27 +883,27 @@ export function controlEventTrigger(
       projectId,
     );
     store.audit(actor.principal_id, `event_trigger.${action}`, `${id}:${spec.event}:${spec.name}`, projectId);
-    const updated = store.get('SELECT * FROM project_event_triggers WHERE id=? AND project_id=?', id, projectId)!;
-    const preflight = computeEventTriggerWebhookPreflight(
+    const updated = (await readTrigger(store, projectId, id))!;
+    const preflight = await computeEventTriggerWebhookPreflight(
       store,
       projectId,
       action === 'resume' ? [spec.event] : undefined,
     );
-    return { trigger: projectEventTriggerRow(store, updated), preflight };
+    return { trigger: (await eventTriggerViews(store, projectId, [updated]))[0]!, preflight };
   });
 }
 
-export function runEventTriggerManagementQuery(
+export async function runEventTriggerManagementQuery(
   store: Store,
   actor: ActorContext,
   operation: string,
   projectId: string,
   args: Record<string, any>,
   projectRevision: string,
-): Json {
+): Promise<Json> {
   authorize(actor, 'tasks.read', { project_id: projectId });
   if (operation === 'list_event_triggers') {
-    const listed = listEventTriggers(store, projectId, {
+    const listed = await listEventTriggers(store, projectId, {
       offset: typeof args.offset === 'number' ? args.offset : 0,
       limit: typeof args.limit === 'number' ? args.limit : 50,
     });
@@ -902,7 +916,7 @@ export function runEventTriggerManagementQuery(
     } as unknown as Json;
   }
   if (operation === 'list_event_trigger_runs') {
-    const listed = listEventTriggerRuns(store, projectId, {
+    const listed = await listEventTriggerRuns(store, projectId, {
       triggerId: typeof args.trigger_id === 'string' && args.trigger_id.trim() ? args.trigger_id.trim() : undefined,
       offset: typeof args.offset === 'number' ? args.offset : 0,
       limit: typeof args.limit === 'number' ? args.limit : 30,
@@ -915,22 +929,22 @@ export function runEventTriggerManagementQuery(
   return fail(400, 'unsupported_management_query');
 }
 
-export function executeEventTriggerManagementCommand(
+export async function executeEventTriggerManagementCommand(
   store: Store,
   actor: ActorContext,
   operation: string,
   projectId: string,
   args: Record<string, any>,
-): Json {
+): Promise<Json> {
   if (operation === 'event_trigger.save') {
-    return saveEventTrigger(store, actor, projectId, args) as unknown as Json;
+    return await saveEventTrigger(store, actor, projectId, args) as unknown as Json;
   }
   if (operation === 'event_trigger.pause' || operation === 'event_trigger.resume' || operation === 'event_trigger.delete') {
     const id = typeof args.id === 'string' ? args.id.trim() : '';
     if (!id) fail(400, 'invalid_management_arguments', 'id');
     const action = operation.slice('event_trigger.'.length) as 'pause' | 'resume' | 'delete';
     const revision = args.revision !== undefined ? Number(args.revision) : undefined;
-    return controlEventTrigger(store, actor, projectId, action, id, revision) as unknown as Json;
+    return await controlEventTrigger(store, actor, projectId, action, id, revision) as unknown as Json;
   }
   return fail(400, 'unsupported_management_operation');
 }

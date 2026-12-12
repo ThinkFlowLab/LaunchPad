@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { managementFixture, query, command, settled } from '../../../fixtures/management-fixture.mjs';
 import { managerSection, repository } from '../../../fixtures/helpers.mjs';
 import { resolveActor, resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
@@ -10,9 +11,12 @@ import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { executionModel, taskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { roleApi } from '../../../../dist/roles/api.js';
-import { managementStorage } from '../../../../dist/management/storage.js';
+import { settleManagementState } from '../../../../dist/management/storage.js';
+import { messagesChanged } from '../../../../dist/management/repo.js';
 import { commands as catalogCommands } from '../../../../dist/management/catalog.js';
 import { batchBytes } from '../../../../dist/agent/tool-context.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditAll, copyAll } from '../../../fixtures/identity-copies.mjs';
 const project={project_id:'101'},workflow={...project,workflow_id:'review.issue'},task={...project,task_id:'blocked'};
 const service=h=>new ManagementService(h.store,new RuleService(h.store),new TaskCommands(h.store));
 
@@ -32,7 +36,7 @@ test('scoped facts, original logs and revisions agree with legacy API; forged ac
   assert.equal((await command(admin,'project.update',task,{review_enabled:true},'wrong-revision-resource',read.revision)).value.error,'invalid_management_target');
   const actor=resolveActor(h.store,single.client.cookie().slice('bot_session='.length));
   await assert.rejects(()=>service(h).query({...actor},{operation:'list_projects',target:{},arguments:{}}),{code:'untrusted_actor'});
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,2);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,2);
 });
 
 test('configuration commands execute normally, conflict without overwrite, replay the same result, and a repository .bot/ file overrides nothing',async t=>{
@@ -46,12 +50,12 @@ test('configuration commands execute normally, conflict without overwrite, repla
   assert.deepEqual(conflicting.value.detail,{current_revision:(await query(admin,'get_effective_config',project)).value.revision});
   assert.equal((await managerSection(admin,'101')),'New default');
   assert.equal((await command(admin,'manager.update',project,{prompt:'Different payload'},'save-one',before.revision)).value.error,'idempotency_conflict');
-  h.store.run('INSERT INTO repository_rule_sources VALUES(?,?,?,?)','101','a'.repeat(40),JSON.stringify({'.bot/rules/issue-review.md':'Repository rule'}),'now');
+  await seed(h.store, 'INSERT INTO repository_rule_sources(repository_id,sha,files,updated_at) VALUES(?,?,?,?)','101','a'.repeat(40),JSON.stringify({'.bot/rules/issue-review.md':'Repository rule'}),new Date().toISOString());
   // The repository's .bot/ files are no longer read (#935): the Manager prompt is the rule.
   const saved=await command(admin,'manager.update',project,{prompt:'Console text'});
   assert.equal(saved.value.result.effect,'future_tasks');assert.equal(saved.value.result.effective,true);assert.equal(saved.value.result.configuration_url,'#/projects/101/roles?tab=manager');
   const effective=(await query(admin,'get_effective_config',project)).value.manager.prompt;assert.equal(effective.source,'console');assert.equal(effective.effective,'Console text');
-  assert.equal(h.store.get("SELECT count(*) n FROM management_approvals").n,0);
+  assert.equal((await h.store.pg.sql`SELECT to_regclass('management_approvals') AS name`)[0].name, null);
   assert.equal((await query(admin,'list_audit',project)).value.audit.filter(r=>r.state==='succeeded'&&r.operation==='manager.update').length,2);
   const eventsOnly=await command(admin,'manager.update',project,{events:{'issue.opened':false}},'events-only');
   assert.equal(eventsOnly.value.state,'succeeded');assert.equal(eventsOnly.value.result.configuration_url,'#/projects/101/basic');
@@ -62,23 +66,23 @@ test('configuration commands execute normally, conflict without overwrite, repla
 test('disabled projects save review and development defaults without enabling execution',async t=>{
   const {h,admin,member}=await managementFixture(t),single=await member('project-admin',{repository_ids:['101']});
   assert.equal((await single.client('/api/repositories/101/policy','PATCH',{enabled:false})).status,200);
-  const count=h.store.get('SELECT count(*) n FROM tasks').n;
+  const count=copyGet(h.store, 'SELECT count(*) n FROM tasks').n;
   assert.deepEqual((await query(single.client,'get_effective_config',project)).value.task_creation,{allowed:false,reason:'project_disabled'});
   for(const key of ['development_enabled','review_enabled']){
-    h.store.run(`UPDATE policies SET ${key}=0 WHERE repository_id='101'`);
+    await seed(h.store, `UPDATE policies SET ${key}=0 WHERE repository_id='101'`);
     const saved=await single.client('/api/repositories/101/policy','PATCH',{[key]:true});
     assert.equal(saved.status,200,JSON.stringify(saved.value));assert.equal(saved.value.policy[key],1);assert.equal(saved.value.policy.enabled,0);
     assert.equal(saved.value.management.state,'succeeded');
-    assert.equal(h.store.get("SELECT * FROM policies WHERE repository_id='101'")[key],1);
+    assert.equal(copyGet(h.store, "SELECT * FROM policies WHERE repository_id='101'")[key],1);
     const managed=await command(single.client,'project.update',project,{[key]:false});
     assert.equal(managed.value.state,'succeeded');assert.equal(managed.value.result.policy.enabled,0);assert.equal(managed.value.result.policy[key],0);
   }
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,count,'saving defaults does not create work');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,count,'saving defaults does not create work');
   const create=await command(single.client,'task.create',project,{request:'Inspect facts',contract:{goal:'Inspect facts',scope:['project'],criteria:['Cite records'],endpoint:'report'}});
   assert.equal(create.status,409);assert.equal(create.value.error,'project_disabled');
   const retry=await single.client('/api/tasks/blocked/retry','POST',{});assert.equal(retry.status,409);assert.equal(retry.value.error,'project_disabled');
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,count);
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,count);
   assert.equal((await admin('/api/repositories/101/policy','PATCH',{enabled:true})).value.policy.enabled,1);
   assert.deepEqual((await query(admin,'get_effective_config',project)).value.task_creation,{allowed:true,reason:null});
   assert.equal((await admin('/api/repositories/101/policy','PATCH',{enabled:false})).value.policy.enabled,0);
@@ -88,41 +92,74 @@ test('concurrent writes commit one revision; task commands create only one busin
   const {h,admin}=await managementFixture(t),rev=(await query(admin,'get_effective_config',project)).value.revision;
   const writes=await Promise.all(['a','b'].map(text=>command(admin,'manager.update',project,{prompt:text},text,rev)));
   assert.deepEqual(writes.map(r=>r.status).sort(),[201,409]);
+  const winner=writes.findIndex(r=>r.status===201),loser=['a','b'][1-winner];
+  assert.equal(writes[winner].value.state,'succeeded');
+  assert.equal(writes[1-winner].value.error,'management_revision_conflict');
+  const replayConflict=await command(admin,'manager.update',project,{prompt:loser},loser,rev);
+  assert.equal(replayConflict.status,409);
+  assert.deepEqual(replayConflict.value,writes[1-winner].value);
+  const saved=await h.store.pg.sql`SELECT content FROM manager_revisions WHERE repository_id='101'`;
+  assert.deepEqual(saved.map(row=>row.content),[['a','b'][winner]]);
+  // Another process has committed a different policy field and the local projection has yet to catch up.
+  await h.store.pg.sql`UPDATE policies SET base_branch='release/next' WHERE repository_id='101'`;
+  const patched=await admin('/api/repositories/101/policy','PATCH',{review_language:'zh'});
+  assert.equal(patched.status,200,JSON.stringify(patched.value));
+  const [policy]=await h.store.pg.sql`SELECT base_branch,review_language FROM policies WHERE repository_id='101'`;
+  assert.deepEqual({...policy},{base_branch:'release/next',review_language:'zh'});
   const args={request:'Write a bounded report',contract:{goal:'Inspect current state',scope:['project 101'],criteria:['Cite original facts'],endpoint:'report'}};
   const first=await command(admin,'task.create',project,args,'new-work');assert.equal(first.value.state,'succeeded');
-  const replay=await command(admin,'task.create',project,args,'new-work',first.value.expected_revision);assert.deepEqual(replay.value,first.value);assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,3);
-  const id=first.value.result.id;assert.equal(h.store.get('SELECT kind FROM tasks WHERE id=?',id).kind,'task.request');assert.ok(h.store.get('SELECT * FROM task_authorizations WHERE task_id=?',id));
-  const record=new TaskRecords(h.store),snapshot=JSON.stringify(record.get(id).contract);
+  const replay=await command(admin,'task.create',project,args,'new-work',first.value.expected_revision);assert.deepEqual(replay.value,first.value);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,3);
+  const id=first.value.result.id;assert.equal(copyGet(h.store, 'SELECT kind FROM tasks WHERE id=?',id).kind,'task.request');assert.ok(copyGet(h.store, 'SELECT * FROM task_authorizations WHERE task_id=?',id));
+  const record=new TaskRecords(h.store),snapshot=JSON.stringify((await record.get(id)).contract);
   assert.equal((await command(admin,'task.instructions',{...project,task_id:id},{instruction:'Cite the raw log link'})).value.state,'succeeded');
-  assert.equal(JSON.stringify(record.get(id).contract),snapshot);assert.equal(h.store.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='supplemental_instruction'",id).n,1);
-  const candidate=record.submit(id,[{kind:'report',reference:'report',version:'v1'}],[],{});const previous=record.get(id).revision;
-  const changed=await command(admin,'task.contract',{...project,task_id:id},{contract:{...args.contract,goal:'A revised goal'}});assert.equal(changed.value.state,'succeeded');assert.equal(record.get(id).revision,previous+1);assert.equal(record.get(id).candidate,null);assert.equal(record.get(id).acceptance,null);
-  assert.throws(()=>record.decide(id,candidate.id,previous,{outcome:'pass',reason:'Old',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true}),/stale_acceptance/);
+  assert.equal(JSON.stringify((await record.get(id)).contract),snapshot);assert.equal(copyGet(h.store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='supplemental_instruction'",id).n,1);
+  const candidate=await record.submit(id,[{kind:'report',reference:'report',version:'v1'}],[],{});const previous=(await record.get(id)).revision;
+  const changed=await command(admin,'task.contract',{...project,task_id:id},{contract:{...args.contract,goal:'A revised goal'}});assert.equal(changed.value.state,'succeeded');assert.equal((await record.get(id)).revision,previous+1);assert.equal((await record.get(id)).candidate,null);assert.equal((await record.get(id)).acceptance,null);
+  await assert.rejects(()=>record.decide(id,candidate.id,previous,{outcome:'pass',reason:'Old',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true}),/stale_acceptance/);
   for(const operation of ['task.pause','task.retry','task.cancel'])assert.equal((await command(admin,operation,task)).value.state,'succeeded');
   assert.equal((await query(admin,'get_task',task)).value.task.status,'cancelled');
 });
 
+// A task's revision moves with what a person reads and acts on, not with the run clock or the copy version every UPDATE
+// bumps; a console command on a task that moved between the console's read and the command's check reads it again.
+test('a task revision ignores the run clock and copy version, and the console reads a task that moved meanwhile again',async t=>{
+  const {h,admin}=await managementFixture(t),revision=async()=>(await query(admin,'get_task',task)).value.revision;
+  const before=await revision();
+  await h.store.pg.sql`UPDATE tasks SET active_since=now(),runtime_complete=false WHERE id='blocked'`;
+  assert.equal(await revision(),before);
+  const read=ManagementService.prototype.taskRevision;let moved=0;
+  t.mock.method(ManagementService.prototype,'taskRevision',async function(target){
+    const value=await read.call(this,target);
+    if(!moved++)await seed(h.store,"UPDATE tasks SET summary='Inspect task facts again' WHERE id='blocked'");
+    return value;
+  });
+  const paused=await admin('/api/tasks/blocked/pause','POST',{});
+  assert.equal(paused.value.management?.state,'succeeded',JSON.stringify(paused.value));
+  assert.ok(moved>=3,'the console read the moved task again');
+  assert.equal((await query(admin,'get_task',task)).value.task.status,'paused');
+});
+
 test('an unsupported task endpoint is refused with the accepted values and creates nothing (#1560)',async t=>{
   const {h,admin}=await managementFixture(t);
-  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   // The command schema the model reads states the values and the development mapping, so one call can choose correctly.
   const endpoint=catalogCommands['task.create'].arguments.properties.contract.properties.endpoint;
   assert.deepEqual(endpoint.enum,undefined,'the shared contract keeps a free string so legacy endpoints stay revisable');
   for(const value of ['report','review','reviewable_pull_request'])assert.match(endpoint.description,new RegExp(value));
   assert.match(endpoint.description,/development/i);
   assert.match(catalogCommands['task.create'].description,/reviewable_pull_request/);
-  const count=h.store.get('SELECT count(*) n FROM tasks').n;
+  const count=copyGet(h.store, 'SELECT count(*) n FROM tasks').n;
   const guessed=await command(admin,'task.create',project,{request:'Fix the card link',intent:'development',contract:{goal:'Fix the card link',scope:['static/channels.js'],criteria:['The card link opens'],endpoint:'pull_request'}},'endpoint-guess');
   assert.equal(guessed.value.state,'failed');
   assert.equal(guessed.value.result.error,'invalid_task_endpoint');
   assert.equal(guessed.value.result.field,'contract.endpoint');
   assert.deepEqual(guessed.value.result.detail.accepted,['report','review','reviewable_pull_request']);
   assert.match(guessed.value.result.detail.message,/reviewable_pull_request/);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,count,'a refused endpoint creates no task');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,count,'a refused endpoint creates no task');
   // The same request with the value the refusal named succeeds and stores it.
   const corrected=await command(admin,'task.create',project,{request:'Fix the card link',intent:'development',contract:{goal:'Fix the card link',scope:['static/channels.js'],criteria:['The card link opens'],endpoint:'reviewable_pull_request'}},'endpoint-corrected');
   assert.equal(corrected.value.state,'succeeded',JSON.stringify(corrected.value));
-  assert.equal(new TaskRecords(h.store).get(corrected.value.result.id).contract.endpoint,'reviewable_pull_request');
+  assert.equal((await new TaskRecords(h.store).get(corrected.value.result.id)).contract.endpoint,'reviewable_pull_request');
   // intent and endpoint must agree, and that refusal names the values too.
   const mismatched=await command(admin,'task.create',project,{request:'Write a report',intent:'development',contract:{goal:'Write a report',scope:['project 101'],criteria:['Cite original facts'],endpoint:'report'}},'endpoint-mismatch');
   assert.equal(mismatched.value.result.error,'invalid_task_endpoint');
@@ -130,78 +167,83 @@ test('an unsupported task endpoint is refused with the accepted values and creat
 });
 
 test('run configuration stays pinned; explicit adoption ends the old run and uses a new execution revision',async t=>{
-  const {h,admin}=await managementFixture(t),row=h.store.get("SELECT * FROM tasks WHERE id='blocked'");
-  const original=executionModel(h.store,row);const before=taskConfiguration(h.store,row);
+  const {h,admin}=await managementFixture(t),row=copyGet(h.store, "SELECT * FROM tasks WHERE id='blocked'");
+  const original=await executionModel(h.store,row);const before=await taskConfiguration(h.store,row);
   const rejected=await command(admin,'project.update',project,{test_command:'npm test'});assert.equal(rejected.status,400);assert.equal(rejected.value.error,'unexpected_management_field');
   await command(admin,'project.update',project,{base_branch:'release/v1'});
-  assert.deepEqual(executionModel(h.store,row),original);assert.deepEqual(taskConfiguration(h.store,row),before);
+  assert.deepEqual(await executionModel(h.store,row),original);assert.deepEqual(await taskConfiguration(h.store,row),before);
   await command(admin,'task.pause',task);const adopted=await command(admin,'task.adopt-config',task);assert.equal(adopted.value.state,'succeeded');
-  executionModel(h.store,h.store.get("SELECT * FROM tasks WHERE id='blocked'"));
-  assert.equal(h.store.get("SELECT revision FROM task_execution_configs WHERE task_id='blocked'").revision,2);
-  assert.notDeepEqual(taskConfiguration(h.store,row),before);
+  await executionModel(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='blocked'"));
+  assert.equal(copyGet(h.store, "SELECT revision FROM task_execution_configs WHERE task_id='blocked'").revision,2);
+  assert.notDeepEqual(await taskConfiguration(h.store,row),before);
 });
 
 test('changing defaults affects newly created tasks while a queued task retains its captured console defaults',async t=>{
   const {h,admin}=await managementFixture(t),args={request:'Inspect facts',contract:{goal:'Inspect facts',scope:['project'],criteria:['Cite original records'],endpoint:'report'}};
   const first=(await command(admin,'task.create',project,args,'before-default-change')).value.result.id;
-  const before=taskConfiguration(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',first));assert.ok(before);
+  const before=await taskConfiguration(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',first));assert.ok(before);
   const roleRev=(await query(admin,'get_effective_config',project)).value.roles.revision;
   await command(admin,'roles.update',project,{expected_revision:roleRev,enabled:true,roles:[{role_id:'reviewer',persona_prompt:'A new default for future tasks'}]});
   const second=(await command(admin,'task.create',project,args,'after-default-change')).value.result.id;
-  assert.deepEqual(taskConfiguration(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',first)),before);
-  const next=taskConfiguration(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',second));assert.equal(next.roles.roles.find(r=>r.role_id==='reviewer').persona_prompt,'A new default for future tasks');
-  const records=new TaskRecords(h.store),candidate=records.submit(first,[{kind:'report',reference:'r',version:'tree'}],[],{});
+  assert.deepEqual(await taskConfiguration(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',first)),before);
+  const next=await taskConfiguration(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',second));assert.equal(next.roles.roles.find(r=>r.role_id==='reviewer').persona_prompt,'A new default for future tasks');
+  const records=new TaskRecords(h.store),candidate=await records.submit(first,[{kind:'report',reference:'r',version:'tree'}],[],{});
   await command(admin,'task.pause',{...project,task_id:first});await command(admin,'task.adopt-config',{...project,task_id:first});
-  const revised=records.submit(first,[{kind:'report',reference:'r',version:'tree'}],[],{});assert.notEqual(candidate.id,revised.id);
+  const revised=await records.submit(first,[{kind:'report',reference:'r',version:'tree'}],[],{});assert.notEqual(candidate.id,revised.id);
 });
 
 test('commands execute directly: a leftover approval policy holds nothing back, the approval endpoint is gone and a waiting command never runs',async t=>{
   const {h,admin,member}=await managementFixture(t),single=await member('single',{repository_ids:['101']});
   // A policy written by an older version is no longer read: the authorized operator's command runs at once.
-  h.store.run("INSERT INTO management_policies(tenant_id,approval_operations) VALUES('github.com:10','[\"manager.update\",\"tasks.write\"]')");
+  await seed(h.store, "INSERT INTO management_policies(tenant_id,approval_operations) VALUES('github.com:10','[\"manager.update\",\"tasks.write\"]')");
   const direct=await command(single.client,'manager.update',project,{prompt:'Saved without approval'},'direct');
   assert.equal(direct.value.state,'succeeded',JSON.stringify(direct.value));assert.equal(await managerSection(admin,'101'),'Saved without approval');
-  assert.equal(h.store.get('SELECT count(*) n FROM management_approvals').n,0);
+  assert.equal((await h.store.pg.sql`SELECT to_regclass('management_approvals') AS name`)[0].name, null);
   assert.equal((await admin('/api/management/commands/'+direct.value.id+'/approval','POST',{parameter_hash:direct.value.parameter_hash,expected_revision:direct.value.expected_revision,decision:'approve'})).status,404);
   // Authorization is still the operator's own: a deactivated user cannot submit.
   await admin('/api/users/'+single.id,'PATCH',{active:false});
   const denied=await command(single.client,'manager.update',project,{prompt:'Must not save'},'revoked',direct.value.after_revision);
   assert.ok(denied.status>=400||denied.value.state==='failed');assert.equal(await managerSection(admin,'101'),'Saved without approval');
   // A command left waiting for approval by an older version ends as failed on startup and is never executed.
-  const before=h.store.get("SELECT status FROM tasks WHERE id='blocked'").status;
-  h.store.run(`INSERT INTO management_commands(id,principal_id,tenant_id,project_id,channel,operation,target,arguments,expected_revision,idempotency_key,parameter_hash,authorization_revision,execution_fence,source_conversation,source_message,state,before_revision,created_at,updated_at)
+  const before=copyGet(h.store, "SELECT status FROM tasks WHERE id='blocked'").status;
+  await seed(h.store, `INSERT INTO management_commands(id,principal_id,tenant_id,project_id,channel,operation,target,arguments,expected_revision,idempotency_key,parameter_hash,authorization_revision,execution_fence,source_conversation,source_message,state,before_revision,created_at,updated_at)
     VALUES('legacy-waiting',?,'github.com:10','101','web','task.pause',?,'{}','r','legacy-key','h',1,'f','fixture','legacy','awaiting_approval','r','2026-01-01','2026-01-01')`,direct.value.principal_id,JSON.stringify(task));
-  managementStorage(h.store);
-  const retired=h.store.get("SELECT * FROM management_commands WHERE id='legacy-waiting'");
+  await settleManagementState(h.store);
+  const retired=copyGet(h.store, "SELECT * FROM management_commands WHERE id='legacy-waiting'");
   assert.equal(retired.state,'failed');assert.equal(JSON.parse(retired.result).error,'approval_retired');
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='blocked'").status,before);
-  assert.ok(h.store.all('SELECT * FROM audit').some(row=>Object.values(row).includes('management.failed')&&Object.values(row).includes('legacy-waiting')));
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='blocked'").status,before);
+  assert.ok((await auditAll(h.store, 'SELECT * FROM audit')).some(row=>Object.values(row).includes('management.failed')&&Object.values(row).includes('legacy-waiting')));
 });
 
 test('pending commands stop on project, installation, credentials or authorization changes; unknown effects reconcile without repeating creation',async t=>{
   const {h,admin}=await managementFixture(t),svc=service(h),actor=resolveActor(h.store,admin.cookie().slice('bot_session='.length));
   let sent=0,found=null;
   svc.register('knowledge.revise',{execute:async()=>{sent++;throw new Error('connection dropped after write');},reconcile:async()=>found});
-  const rev=svc.revision(project),input={operation:'knowledge.revise',target:project,arguments:{id:'fixture-entry',revision:1,body:'Updated knowledge'},expected_revision:rev,idempotency_key:'uncertain',source_conversation:'fixture',source_message:'uncertain'};
+  const rev=await svc.revision(project),input={operation:'knowledge.revise',target:project,arguments:{id:'fixture-entry',revision:1,body:'Updated knowledge'},expected_revision:rev,idempotency_key:'uncertain',source_conversation:'fixture',source_message:'uncertain'};
   const unknown=await svc.submit(actor,input);assert.equal(unknown.state,'unknown');assert.equal(sent,1);
   assert.equal((await svc.submit(actor,input)).state,'unknown');assert.equal(sent,1);
   assert.equal((await svc.resume(actor,unknown.id)).state,'unknown');assert.equal(sent,1);
-  h.store.run("UPDATE management_commands SET state='executing' WHERE id=?",unknown.id);
+  await seed(h.store, "UPDATE management_commands SET state='executing' WHERE id=?",unknown.id);
   found={registered:true,external_id:'schedule-1'};assert.equal((await svc.resume(actor,unknown.id)).state,'succeeded');assert.equal(sent,1);
-  for(const mutation of [()=>h.store.run("UPDATE policies SET enabled=0 WHERE repository_id='101'"),()=>h.store.run("UPDATE installed_repositories SET installed=0 WHERE repository_id='101'")]){
-    mutation();await assert.rejects(()=>svc.submit(actor,{...input,idempotency_key:'deny-'+Math.random()}));
-    h.store.run("UPDATE policies SET enabled=1 WHERE repository_id='101'");h.store.run("UPDATE installed_repositories SET installed=1 WHERE repository_id='101'");
+  for(const mutation of [()=>seed(h.store, "UPDATE policies SET enabled=0 WHERE repository_id='101'"),async()=>await seed(h.store, "UPDATE installed_repositories SET installed=0 WHERE repository_id='101'")]){
+    await mutation();await assert.rejects(()=>svc.submit(actor,{...input,idempotency_key:'deny-'+Math.random()}));
+    await seed(h.store, "UPDATE policies SET enabled=1 WHERE repository_id='101'");await seed(h.store, "UPDATE installed_repositories SET installed=1 WHERE repository_id='101'");
   }
   assert.equal((await command(admin,'knowledge.revise',project,{id:'entry',revision:1,body:'Updated'})).value.result.error,'manager_unavailable');
 });
 
 test('persistent conversations execute actual model tools, replay messages and survive reconnect without a second write',async t=>{
   const {h,admin,requests,member}=await managementFixture(t),created=await admin('/api/management/conversations','POST',{scope:'project:101'}),conversation=created.value.conversation.id;
+  // A turn's end commits with its done event: even with a done event written late, a reader that sees the turn completed
+  // has every event up to next_after.
+  const event=ManagementAgent.prototype.event;t.after(()=>{ManagementAgent.prototype.event=event;});
+  ManagementAgent.prototype.event=function(message,type,data){if(type!=='done')return event.call(this,message,type,data);setTimeout(()=>event.call(this,message,type,data),300);};
   const body={source_message:'message-1',content:'更新任务默认提示词'};
   const sent=await admin('/api/management/conversations/'+conversation+'/messages','POST',body);assert.equal(sent.status,201);
-  const result=await settled(admin,conversation,sent.value.id);assert.equal(result.messages[0].state,'completed');assert.equal(h.store.get("SELECT count(*) n FROM management_commands WHERE source_conversation=?",conversation).n,1);
+  const result=await settled(admin,conversation,sent.value.id);assert.equal(result.messages[0].state,'completed');assert.equal(result.events.at(-1).type,'done');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE source_conversation=?",conversation).n,1);
   assert.equal((await admin('/api/management/conversations/'+conversation+'/messages','POST',body)).value.id,sent.value.id);
-  assert.equal(h.store.get("SELECT count(*) n FROM management_commands WHERE source_conversation=?",conversation).n,1);assert.ok(result.events.some(e=>e.type==='tool_result'&&e.data.result.state==='succeeded'));
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_commands WHERE source_conversation=?",conversation).n,1);assert.ok(result.events.some(e=>e.type==='tool_result'&&e.data.result.state==='succeeded'));
   assert.ok(!JSON.stringify(requests).includes('fixture-provider-key'));
   // The assistant is not told about a repository .bot/ layer: none exists since #935, and a workflow.update takes effect.
   const system=requests[0].messages[0].content;assert.doesNotMatch(system,/\.bot\b/);assert.match(system,/pull request adding or changing repository skills \(\.agents\/skills\/\)/);
@@ -228,7 +270,7 @@ test('stopping a stream before a tool call prevents writes; model faults are exp
   for(let i=0;i<100&&!requests.length;i++)await new Promise(r=>setTimeout(r,10));
   assert.equal((await admin('/api/management/conversations/'+conversation+'/messages/'+sent.id+'/stop','POST',{})).value.state,'stopped');
   release();modelState.gate=null;await new Promise(r=>setTimeout(r,50));
-  assert.equal(h.store.get('SELECT count(*) n FROM management_commands WHERE source_conversation=?',conversation).n,0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM management_commands WHERE source_conversation=?',conversation).n,0);
   modelState.failure=503;
   const failure=(await admin('/api/management/conversations/'+conversation+'/messages','POST',{source_message:'provider-failed',content:'任务为什么没继续'})).value;
   const events=await settled(admin,conversation,failure.id);assert.equal(events.messages.find(m=>m.id===failure.id).state,'failed');assert.ok(events.events.some(e=>e.type==='error'&&e.data.error==='model_http_503'));
@@ -272,7 +314,7 @@ test('console conversation titles and activity stay within the current authoriza
   assert.deepEqual(JSON.parse(titleRequests[0].messages[1].content),{request:body.content});
   assert.equal(titleRequests[0].tools,undefined);
 
-  h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?',reader.id);
+  await seed(h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?',reader.id);
   const reopened=(await reader.client(collection+'/'+first.id)).value;
   assert.deepEqual(reopened.messages,[]);
   assert.equal(reopened.conversation.title,null);
@@ -281,7 +323,7 @@ test('console conversation titles and activity stay within the current authoriza
 
 test('read-only grants cannot write through either API or agent, and revocation hides old conversation facts',async t=>{
   const {h,admin,member}=await managementFixture(t),reader=await member('reader',{repository_ids:['101']});
-  h.store.run("UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=?",reader.id);
+  await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=?",reader.id);
   assert.equal((await query(reader.client,'get_task',task)).status,201);
   assert.deepEqual((await query(reader.client,'get_effective_config',project)).value.task_creation,{allowed:false,reason:'capability_forbidden'});
   assert.equal((await command(reader.client,'task.pause',task)).status,403);
@@ -295,9 +337,9 @@ test('read-only grants cannot write through either API or agent, and revocation 
 
 test('direct commands recheck credentials and withdrawn grants before executing',async t=>{
   const {h,admin,a,member}=await managementFixture(t),operator=await member('operator',{repository_ids:['101']});
-  const credentials=h.store.get('SELECT credentials FROM accounts WHERE id=?',a.id).credentials;
+  const credentials=copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?',a.id).credentials;
   const mutations=[
-    {expected:'account_credentials_revoked',apply:()=>h.store.run('UPDATE accounts SET credentials=? WHERE id=?',h.store.secrets.seal({},'account:'+a.id),a.id),restore:()=>h.store.run('UPDATE accounts SET credentials=? WHERE id=?',credentials,a.id)},
+    {expected:'account_credentials_revoked',apply:async()=>await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',h.store.secrets.seal({},'account:'+a.id),a.id),restore:async()=>await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',credentials,a.id)},
     // An installation change before submission is simply the context the command runs in; the execution fence still stops a
     // reconciliation whose context changed after submission (see the pending-command test above).
   ];
@@ -305,14 +347,14 @@ test('direct commands recheck credentials and withdrawn grants before executing'
   for(const [i,mutation] of mutations.entries()){
     // Without an approval step the same fences stop the command when it executes; nothing runs and the task is unchanged.
     const revision=(await query(operator.client,'get_task',task)).value.revision;
-    mutation.apply();
+    await mutation.apply();
     const result=await command(operator.client,'task.retry',task,{},'direct-'+i,revision);
     assert.ok(result.status>=400||result.value.state==='failed',JSON.stringify(result.value));assert.equal(code(result),mutation.expected,JSON.stringify(result.value));
-    assert.equal(h.store.get("SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');mutation.restore();
+    assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');await mutation.restore();
   }
   await admin('/api/project-admin-assignments','PUT',{user_id:operator.id,repository_ids:[]});
   const denied=await command(operator.client,'task.retry',task,{},'withdrawn','stale');
-  assert.ok(denied.status>=400||denied.value.state==='failed');assert.equal(h.store.get("SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');
+  assert.ok(denied.status>=400||denied.value.state==='failed');assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='blocked'").status,'waiting_environment');
 });
 
 test('management and the roles console share V2 configuration, revision errors and field diagnostics',async t=>{
@@ -334,9 +376,9 @@ test('management and the roles console share V2 configuration, revision errors a
 test('one model message may query ten projects at once; unknown tools and malformed arguments come back to the model and each result is bounded by itself (#333)',async t=>{
   const {h,admin,a,requests,modelState}=await managementFixture(t);
   for(const id of ['103','104','105','106','107','108','109'])await repository(admin,a.id,id);
-  const projects=h.store.all('SELECT id FROM repositories ORDER BY id').map(r=>r.id),time=new Date().toISOString();assert.equal(projects.length,10);
+  const projects=copyAll(h.store, 'SELECT id FROM repositories ORDER BY id').map(r=>r.id),time=new Date().toISOString();assert.equal(projects.length,10);
   // Twenty failed tasks with long Chinese summaries per project: every list_tasks result is larger than its share.
-  for(const project of projects)for(let n=0;n<20;n++)h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,error_code,created_at,updated_at) VALUES(?,?,'task.request','failed','prepare',?,'environment_not_ready',?,?)",
+  for(const project of projects)for(let n=0;n<20;n++)await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,error_code,created_at,updated_at) VALUES(?,?,'task.request','failed','prepare',?,'environment_not_ready',?,?)",
     project+'-'+n,project,'项目电脑没有启动，任务等待环境'.repeat(40),time,time);
   const conversation=(await admin('/api/management/conversations','POST',{scope:'platform'})).value.conversation.id;
   modelState.respond=async(body,res)=>{
@@ -371,7 +413,7 @@ test('long earlier answers stay bounded in the history the management assistant 
   assert.equal(context.history.at(-1).request.content,'说明一下第 19 个问题','the latest rounds stay');
   assert.ok(context.history.every(m=>m.reply.length===4000&&m.reply_truncated===true));
   assert.ok(Buffer.byteLength(JSON.stringify(context.history))<=96*1024);
-  assert.equal(h.store.get("SELECT count(*) n FROM management_messages WHERE conversation_id=? AND state='completed'",conversation).n,21);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_messages WHERE conversation_id=? AND state='completed'",conversation).n,21);
 });
 
 test('public task creation accepts development intent and PR endpoint inference through the management boundary',async t=>{
@@ -380,13 +422,13 @@ test('public task creation accepts development intent and PR endpoint inference 
   const software=intent!=='report',contract={goal:'Observable delivery '+String(intent),scope:['project'],criteria:['Executable result'],endpoint:software?'reviewable_pull_request':'report'};
   const response=await admin('/api/tasks','POST',{repository_id:'101',request:contract.goal,contract,...(intent?{intent}:{})});
   assert.equal(response.status,201,JSON.stringify(response.value));assert.ok(response.value.id);
-  const task=h.store.get('SELECT * FROM tasks WHERE id=?',response.value.id);assert.equal(task.kind,'task.request');assert.equal(task.object_number,null);
+  const task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',response.value.id);assert.equal(task.kind,'task.request');assert.equal(task.object_number,null);
   // One generic task (#814): development intent or a PR endpoint grants it pull_request.
-  assert.deepEqual(JSON.parse(h.store.get('SELECT writes FROM task_write_grants WHERE task_id=?',task.id).writes),software?['pull_request']:[]);
+  assert.deepEqual(JSON.parse(copyGet(h.store, 'SELECT writes FROM task_write_grants WHERE task_id=?',task.id).writes),software?['pull_request']:[]);
  }
- const before=h.store.get('SELECT count(*) n FROM tasks').n;await admin('/api/repositories/101/policy','PATCH',{development_enabled:false});
+ const before=copyGet(h.store, 'SELECT count(*) n FROM tasks').n;await admin('/api/repositories/101/policy','PATCH',{development_enabled:false});
  const refused=await admin('/api/tasks','POST',{repository_id:'101',request:'No grant',intent:'development',contract:{goal:'No grant',scope:['project'],criteria:['result'],endpoint:'reviewable_pull_request'}});
- assert.equal(refused.status,403);assert.equal(refused.value.error,'capability_ceiling');assert.equal(refused.value.detail?.needed,'develop',JSON.stringify(refused.value));assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,before);
+ assert.equal(refused.status,403);assert.equal(refused.value.error,'capability_ceiling');assert.equal(refused.value.detail?.needed,'develop',JSON.stringify(refused.value));assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,before);
 });
 
 test('a project administrator can list and open conversations on a started project, including when the session is tenant-scoped', async t => {
@@ -426,30 +468,22 @@ test('a project administrator with no started project can open a platform conver
 test('a project-scoped actor can create a platform conversation on a started project, and still can after the grant is gone', async t => {
   const {h, member} = await managementFixture(t);
   const adminUser = await member('project-platform', { repository_ids: ['101'] });
-  const principal = h.store.get('SELECT id FROM principals WHERE user_id=?', adminUser.id).id;
-  const tenant = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  const principal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', adminUser.id).id;
+  const tenant = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
   const actor = resolvePrincipalActor(h.store, principal, tenant, '101');
   assert.equal(actor.project_id, '101');
   const agent = new ManagementAgent(h.store, service(h));
-  const created = agent.create(actor, { scope: 'platform' });
+  const created = await agent.create(actor, { scope: 'platform' });
   assert.equal(created.conversation.scope, 'platform');
   assert.ok(created.conversation.id);
 
-  h.store.run('UPDATE scoped_grants SET revoked_at=? WHERE principal_id=?', Date.now(), principal);
+  await seed(h.store, 'UPDATE scoped_grants SET revoked_at=? WHERE principal_id=?', Date.now(), principal);
   const later = resolvePrincipalActor(h.store, principal, tenant, '101');
   assert.equal(later.project_id, '101');
   // Platform scope stays open after the grant is gone; run() explains that there are no projects.
-  const after = agent.create(later, { scope: 'platform' });
+  const after = await agent.create(later, { scope: 'platform' });
   assert.equal(after.conversation.scope, 'platform');
   assert.ok(after.conversation.id);
-});
-
-test('legacy project money budgets are removed by migration while usage remains reportable',async t=>{
-  const {h,admin}=await managementFixture(t);
-  h.store.db.exec("CREATE TABLE management_budgets(project_id TEXT,currency TEXT,limit_amount REAL);INSERT INTO management_budgets VALUES('101','USD',0)");
-  managementStorage(h.store);
-  assert.equal(h.store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='management_budgets'"),undefined);
-  const result=await query(admin,'get_usage',project);assert.equal(result.status,201);assert.equal(Object.hasOwn(result.value,'budgets'),false);assert.ok(Array.isArray(result.value.usage));
 });
 
 // Safe shutdown (#1463): a message sent while the control plane is paused is kept, not run; a running turn stops at its
@@ -493,7 +527,7 @@ test('a safe shutdown keeps console messages: one sent while paused waits, a run
     const events=(await admin('/api/management/conversations/'+conversation+'/events')).value.events.filter(e=>e.message_id===id);
     assert.equal(events.filter(e=>e.type==='reply').length,1,'answered exactly once');
   }
-  assert.equal(h.store.get("SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n,0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM management_messages WHERE state IN ('paused','queued')").n,0);
 });
 
 test('management conversation history supports reverse turn pagination past 100 turns, prunes superseded text deltas, respects authorization_revision fences, and keeps after/stream compatible', async t => {
@@ -502,19 +536,16 @@ test('management conversation history supports reverse turn pagination past 100 
   const other = await member('paged-other', { repository_ids: ['101'] });
   const convId = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
   const foreignConvId = (await other.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
-  const principalId = h.store.get('SELECT id FROM principals WHERE user_id=?', owner.id).id;
-  const rev1 = h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const principalId = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', owner.id).id;
+  const rev1 = copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
   const baseTime = Date.parse('2026-11-20T00:00:00.000Z');
 
-  // Seed 125 messages in a single transaction to verify paging past the legacy 100-message cap.
-  h.store.transaction(() => {
-    const addMsg = (id, src, content, state, at, conv = convId, rev = rev1) => {
-      h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
-        id, conv, src, JSON.stringify({ content }), state, rev, at, at);
-    };
-    const addEv = (mid, type, data, at) => {
-      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', mid, type, JSON.stringify(data), at);
-    };
+  // Seed 125 messages at once, in PostgreSQL as the agent writes them, to verify paging past the legacy 100-message cap.
+  const seededMessages = [], seededEvents = [];
+  {
+    const addMsg = (id, src, content, state, at, conv = convId, rev = rev1) => seededMessages.push({ id, conversation_id: conv, source_message: src,
+      input: JSON.stringify({ content }), state, authorization_revision: rev, created_at: at, updated_at: at });
+    const addEv = (mid, type, data, at) => seededEvents.push({ message_id: mid, type, data: JSON.stringify(data), created_at: at });
     // Foreign conversation row interleaved to guarantee cross-conversation isolation.
     addMsg('foreign-m0', 'foreign-0', 'foreign secret', 'completed', new Date(baseTime).toISOString(), foreignConvId, 1);
     addEv('foreign-m0', 'reply', { text: 'foreign reply' }, new Date(baseTime).toISOString());
@@ -558,9 +589,12 @@ test('management conversation history supports reverse turn pagination past 100 
         addEv(id, 'done', { state: 'completed' }, at);
       }
     }
-  });
+  }
+  await h.store.pg.sql`INSERT INTO management_messages ${h.store.pg.sql(seededMessages)}`;
+  await h.store.pg.sql`INSERT INTO management_events ${h.store.pg.sql(seededEvents)}`;
+  await messagesChanged(h.store, seededMessages.map(message => message.id));
 
-  const maxSeq = h.store.get('SELECT max(e.sequence) AS s FROM management_events e JOIN management_messages m ON m.id=e.message_id WHERE m.conversation_id=?', convId).s;
+  const maxSeq = copyGet(h.store, 'SELECT max(e.sequence) AS s FROM management_events e JOIN management_messages m ON m.id=e.message_id WHERE m.conversation_id=?', convId).s;
 
   // 1. Latest page (default limit=15 via ?limit=15) returns only turns 111..125 in chronological order and only their events.
   const first = await owner.client(`/api/management/conversations/${convId}/events?limit=15`);
@@ -622,7 +656,7 @@ test('management conversation history supports reverse turn pagination past 100 
   assert.deepEqual(legacyAtTip.value.events, []);
   assert.equal(legacyAtTip.value.has_more, false);
   assert.equal(legacyAtTip.value.next_after, maxSeq);
-  h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
+  await seed(h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)',
     'turn-125', 'progress', JSON.stringify({ notice: 'compacted' }), new Date(baseTime + 200_000).toISOString());
   const streamRes = await fetch(`${h.admin}/api/management/conversations/${convId}/events?stream=1&after=${maxSeq}`, { headers: { Cookie: owner.client.cookie() } });
   assert.equal(streamRes.status, 200);
@@ -633,7 +667,7 @@ test('management conversation history supports reverse turn pagination past 100 
 
   // 5. Cross-principal and authorization_revision fence isolation.
   assert.equal((await other.client(`/api/management/conversations/${convId}/events?limit=15`)).status, 404);
-  h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', principalId);
+  await seed(h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', principalId);
   const afterFence = await owner.client(`/api/management/conversations/${convId}/events?limit=15`);
   assert.equal(afterFence.status, 200);
   assert.deepEqual(afterFence.value.messages, []);
@@ -650,35 +684,37 @@ test('management conversation history supports reverse turn pagination past 100 
 
   // 6. Snapshot consistency: historyPage runs inside one store.transaction and never returns a latest_sequence ahead of returned events.
   const snapConv = (await owner.client('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
-  const rev2 = h.store.get('SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
+  const rev2 = copyGet(h.store, 'SELECT authorization_revision FROM principals WHERE id=?', principalId).authorization_revision;
   const snapAt = new Date(baseTime + 500_000).toISOString();
-  h.store.run('INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+  await seed(h.store, 'INSERT INTO management_messages(id,conversation_id,source_message,input,state,authorization_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
     'snap-turn', snapConv, 'snap-1', JSON.stringify({ content: '流式快照测试' }), 'running', rev2, snapAt, snapAt);
-  h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'running', '{}', snapAt);
-  const seqBeforeReply = h.store.get("SELECT max(sequence) AS s FROM management_events WHERE message_id='snap-turn'").s;
+  await seed(h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'running', '{}', snapAt);
+  const seqBeforeReply = copyGet(h.store, "SELECT max(sequence) AS s FROM management_events WHERE message_id='snap-turn'").s;
   const snapAgent = new ManagementAgent(h.store, service(h));
   const snapActor = resolvePrincipalActor(h.store, principalId, undefined, undefined, 'web');
+  // Right after the page's first read, another connection commits a reply and done: the page's reads share one snapshot,
+  // so neither its events nor latest_sequence include them.
+  // Only the transactions historyPage opens count: the copies and listeners of earlier writes may still open their own.
   let txCount = 0, injected = false;
-  const origTx = h.store.transaction.bind(h.store), origAll = h.store.all.bind(h.store);
-  h.store.transaction = fn => { txCount++; return origTx(fn); };
-  // Inject a reply+done right after the page events query returns to prove latest_sequence never skips an unreturned event.
-  h.store.all = (sql, ...args) => {
-    const rows = origAll(sql, ...args);
-    if (!injected && /FROM management_events e\s+WHERE e\.message_id IN/.test(sql)) {
-      injected = true;
-      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'reply', JSON.stringify({ text: '并发写入的回复' }), snapAt);
-      h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', 'snap-turn', 'done', JSON.stringify({ state: 'completed' }), snapAt);
-      h.store.run("UPDATE management_messages SET state='completed',updated_at=? WHERE id='snap-turn'", snapAt);
-    }
-    return rows;
-  };
+  const pg = h.store.pg, origTx = pg.transaction.bind(pg), paging = new AsyncLocalStorage();
+  const inject = () => pg.outside(async () => {
+    await pg.sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES ('snap-turn','reply',${JSON.stringify({ text: '并发写入的回复' })},${snapAt}),
+      ('snap-turn','done',${JSON.stringify({ state: 'completed' })},${snapAt})`;
+    await pg.sql`UPDATE management_messages SET state='completed',updated_at=${snapAt} WHERE id='snap-turn'`;
+  });
+  pg.transaction = (fn, options) => { if (paging.getStore()) txCount++; return origTx(sql => fn(new Proxy(sql, { apply(target, self, args) {
+    const query = Reflect.apply(target, self, args);
+    if (injected || !Array.isArray(args[0]?.raw) || !args[0].join('?').includes('latest_sequence')) return query;
+    injected = true;
+    return query.then(async rows => { await inject(); return rows; });
+  } })), options); };
   let snapPage;
   try {
-    snapPage = snapAgent.historyPage(snapActor, snapConv, { limit: 15 });
+    snapPage = await paging.run(true, () => snapAgent.historyPage(snapActor, snapConv, { limit: 15 }));
   } finally {
-    h.store.transaction = origTx;
-    h.store.all = origAll;
+    pg.transaction = origTx;
   }
+  await messagesChanged(h.store, ['snap-turn']);
   assert.equal(txCount, 1, 'historyPage reads inside a single transaction');
   assert.equal(injected, true);
   assert.equal(snapPage.events.some(e => e.type === 'reply'), false, 'reply arrived after the events read');
@@ -772,7 +808,7 @@ test('topic_key conversations are idempotently created or resumed per principal 
   assert.equal(resumedChatted.value.conversation.message_count, 1);
 
   // 5. Authorization revision bump fences prior messages and title; reopening under new revision resets visible message_count to 0 and refreshes title cleanly.
-  h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', alice.id);
+  await seed(h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', alice.id);
   const listedAfterFence = (await alice.client('/api/management/conversations')).value.conversations.find(c => c.id === first.value.conversation.id);
   assert.equal(listedAfterFence.title, null);
   assert.equal(listedAfterFence.message_count, 0);

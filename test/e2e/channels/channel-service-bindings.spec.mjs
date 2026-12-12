@@ -5,7 +5,10 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { transport, connector, bindFixture, inGroup, post, envelope } from '../../fixtures/channel-fixture.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { sshPublicKey } from '../../../dist/projects/ssh-access.js';
+import { copyGet, copyAll } from '../../fixtures/identity-copies.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { channelAll, channelGet } from '../../../dist/channels/repo.js';
 for (const width of [1440, 390]) test(`maintainer binds a group to the repository assistant over chosen repositories, chooses its permission level, manages schedules inside Feishu conversations and disables it at ${width}px (protocol fixtures)`, async ({ page }) => {
   const wire = transport(), errors = [], h = await harness(undefined, undefined, store => ({
     engine: new TaskEngine(store, { call: async () => null }), channels: { origin: 'https://console.example.test', fetch: wire.fetch, longConnections: false }
@@ -18,7 +21,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
     for (const project of ['101', '102']) expect((await admin(`/api/repositories/${project}/policy`, 'PATCH', { capability_ceiling: 'issue' })).status).toBe(200);
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
-    bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Original local group decision' }); await post(h, id, quiet);
+    await bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Original local group decision' }); await post(h, id, quiet);
     await page.setViewportSize({ width, height: 900 }); await page.goto(h.admin + '/#/identity/feishu');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -91,7 +94,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('GitHub 写入「可提 Issue」');
     await expect(binding).toContainText('项目任务 不可访问');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'issue', project_tasks: 'none', github_issues: 'read', github_actions: 'read', github_contents: 'read', project_memory: 'read' });
+    expect(JSON.parse((await channelGet(h.store, 'SELECT permissions FROM channel_service_bindings')).permissions)).toMatchObject({ github_write: 'issue', project_tasks: 'none', github_issues: 'read', github_actions: 'read', github_contents: 'read', project_memory: 'read' });
     // Quick preset for develop + dispatch once one project reaches merge: the tasks it creates may open PRs, and the card names
     // the project whose ceiling keeps the group lower.
     expect((await admin('/api/repositories/102/policy', 'PATCH', { capability_ceiling: 'merge' })).status).toBe(200);
@@ -101,7 +104,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(github).toContainText('项目能力上限更低的仓库按上限生效：fixture/project-101 按「可提 Issue」。');
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('GitHub 写入「可开 PR」（fixture/project-101 按上限「可提 Issue」）');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'develop', delegation: 'allow', project_tasks: 'create', github_issues: 'read', github_contents: 'read', project_memory: 'read' });
+    expect(JSON.parse((await channelGet(h.store, 'SELECT permissions FROM channel_service_bindings')).permissions)).toMatchObject({ github_write: 'develop', delegation: 'allow', project_tasks: 'create', github_issues: 'read', github_contents: 'read', project_memory: 'read' });
     // Merging is its own tier; reads can be narrowed per resource, and a develop tier without task creation says what it lacks.
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
     await expect(github.getByLabel('可开 PR', { exact: true })).toBeChecked();
@@ -118,12 +121,12 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await github.evaluate(node => { node.scrollIntoView({ block: 'start' }); scrollBy(0, -100); });
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(binding).toContainText('联网搜索与网页读取 关闭');
-    expect(h.store.get('SELECT web_search FROM channel_service_bindings').web_search).toBe(0);
-    expect(JSON.parse(h.store.get('SELECT skill_ids FROM channel_service_bindings').skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards']);
+    expect((await channelGet(h.store, 'SELECT web_search FROM channel_service_bindings')).web_search).toBe(0);
+    expect(JSON.parse((await channelGet(h.store, 'SELECT skill_ids FROM channel_service_bindings')).skill_ids)).toEqual(['layered-ci-gates', 'feishu-cards']);
     await expect(binding).toContainText('GitHub 写入「可合并」（fixture/project-101 按上限「可提 Issue」）；不读 Contents');
     await expect(binding).toContainText('项目任务 完全可读写');
     await expect(binding).toContainText('平台 项目共享知识 读写');
-    expect(JSON.parse(h.store.get('SELECT permissions FROM channel_service_bindings').permissions)).toMatchObject({ github_write: 'merge', project_tasks: 'write', github_contents: 'none', project_memory: 'write' });
+    expect(JSON.parse((await channelGet(h.store, 'SELECT permissions FROM channel_service_bindings')).permissions)).toMatchObject({ github_write: 'merge', project_tasks: 'write', github_contents: 'none', project_memory: 'write' });
     await binding.getByRole('link', { name: '配置群聊助手', exact: true }).click();
     await expect(tasks.getByLabel('完全可读写', { exact: true })).toBeChecked();
     await expect(github.getByLabel('可合并', { exact: true })).toBeChecked(); await expect(github.getByLabel('Contents', { exact: true })).toHaveValue('none');
@@ -133,16 +136,16 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     // A group saved before the ladder with read-only GitHub items and task creation writes nothing itself; its tier only caps
     // the tasks it creates (#1540).
-    const legacyRow = h.store.get('SELECT id,permissions FROM channel_service_bindings'), legacy = { ...JSON.parse(legacyRow.permissions), delegation: 'allow', project_tasks: 'create' };
+    const legacyRow = (await channelGet(h.store, 'SELECT id,permissions FROM channel_service_bindings')), legacy = { ...JSON.parse(legacyRow.permissions), delegation: 'allow', project_tasks: 'create' };
     delete legacy.github_write;
     for (const key of ['github_issues', 'github_pull_requests', 'github_actions', 'github_contents', 'github_checks', 'github_statuses']) legacy[key] = 'read';
-    h.store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), legacyRow.id);
+    await seed(h.store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?', JSON.stringify(legacy), legacyRow.id);
     await page.reload();
     await expect(binding).toContainText('GitHub 写入「只读」；派出的任务按「可开 PR」封顶（fixture/project-101 按上限「可提 Issue」） · 项目任务 只读 + 可新增');
-    const row = h.store.get('SELECT * FROM channel_service_bindings');
+    const row = (await channelGet(h.store, 'SELECT * FROM channel_service_bindings'));
     expect(row.service_role_id).toBe('group-assistant');
-    expect(h.store.all('SELECT project_id FROM scoped_grants WHERE principal_id=? ORDER BY project_id', row.principal_id).map(g => g.project_id)).toEqual(['101', '102']);
-    expect(h.store.get('SELECT kind FROM principals WHERE id=?', row.principal_id).kind).toBe('service');
+    expect(copyAll(h.store, 'SELECT project_id FROM scoped_grants WHERE principal_id=? ORDER BY project_id', row.principal_id).map(g => g.project_id)).toEqual(['101', '102']);
+    expect(copyGet(h.store, 'SELECT kind FROM principals WHERE id=?', row.principal_id).kind).toBe('service');
     // Chat schedules live inside Feishu Conversations (#1232): clicking 定时任务 opens #/conversations/<id>?section=schedules.
     await binding.getByRole('link', { name: '定时任务', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`#/conversations/${row.chat_id}\\?section=schedules$`));
@@ -158,11 +161,11 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     const timer = page.getByRole('article', { name: '定时任务 工作日巡检' });
     await expect(timer.getByText('生效中 · 工作日巡检', { exact: true })).toBeVisible();
     await expect(timer.getByText(/^接下来：/)).toBeVisible();
-    expect({ ...h.store.get('SELECT kind,state,cron,timezone FROM channel_schedules') }).toEqual({ kind: 'group', state: 'active', cron: '0 18 * * 1-5', timezone: 'Asia/Shanghai' });
+    expect({ ...(await channelGet(h.store, 'SELECT kind,state,cron,timezone FROM channel_schedules')) }).toEqual({ kind: 'group', state: 'active', cron: '0 18 * * 1-5', timezone: 'Asia/Shanghai' });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await timer.getByRole('button', { name: '暂停', exact: true }).click();
     await expect(page.getByRole('article', { name: '定时任务 工作日巡检' }).getByText('已暂停 · 工作日巡检', { exact: true })).toBeVisible();
-    expect(h.store.get('SELECT reason FROM channel_schedules').reason).toBe('user_paused');
+    expect((await channelGet(h.store, 'SELECT reason FROM channel_schedules')).reason).toBe('user_paused');
     await page.getByRole('link', { name: '返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     // Clicking the group binding row opens its chat history directly, with local search and a return link.
@@ -180,7 +183,7 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await page.getByRole('dialog').getByRole('button', { name: '确认停用', exact: true }).click();
     await expect(page.getByRole('article', { name: '群聊助手绑定' }).getByText('已停用', { exact: true })).toBeVisible();
     await expect(page.getByRole('article', { name: '群聊助手绑定' }).getByRole('link', { name: '重新启用并配置', exact: true })).toBeVisible();
-    expect(h.store.get('SELECT active FROM principals WHERE id=?', row.principal_id).active).toBe(0); expect(errors).toEqual([]);
+    expect(copyGet(h.store, 'SELECT active FROM principals WHERE id=?', row.principal_id).active).toBe(0); expect(errors).toEqual([]);
   } finally {
     if (searchUrl === undefined) delete process.env.BOT_SEARXNG_URL; else process.env.BOT_SEARXNG_URL = searchUrl;
     if (readerUrl === undefined) delete process.env.BOT_CRAWL4AI_URL; else process.env.BOT_CRAWL4AI_URL = readerUrl;
@@ -196,7 +199,7 @@ test('saving explains an app without the member scope, and a gateway page, inste
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
-    bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Group discussion' }); await post(h, id, quiet);
+    await bindFixture(h, id, principal); const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'Group discussion' }); await post(h, id, quiet);
     // Feishu refuses the member lookup when the app holds none of the member-reading scopes.
     const permissionDenied = () => Response.json({ code: 99991672, msg: 'Access denied.' }, { status: 400 });
     wire.state.audience = permissionDenied;
@@ -225,7 +228,7 @@ test('saving explains an app without the member scope, and a gateway page, inste
   } finally { await h.stop(); }
 });
 
-function seedSshTarget(store, { alias, ownerProject = null, host = '198.51.100.42', port = 2242, verified = 1, jumpHost = null }) {
+async function seedSshTarget(store, { alias, ownerProject = null, host = '198.51.100.42', port = 2242, verified = 1, jumpHost = null }) {
   const id = randomBytes(24).toString('hex');
   let pair, pub;
   for (;;) {
@@ -234,7 +237,7 @@ function seedSshTarget(store, { alias, ownerProject = null, host = '198.51.100.4
     if (pub) break;
   }
   const sealed = store.secrets.seal({ private_key: pair.private }, 'ssh-target:' + id);
-  store.run(
+  await seed(store,
     `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,relay_node,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at)
      VALUES(?,?,?,?,?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,NULL,?,?,?,?,?,?)`,
     id, ownerProject, alias, host, port, 'SHA256:' + 'A'.repeat(43), sealed, pub,
@@ -254,15 +257,15 @@ for (const width of [1440, 390]) test(`Feishu group SSH toggle defaults off, fil
     await repository(admin, a.id, '101');
     await repository(admin, a.id, '102');
     const id = await connector(admin), principal = (await admin('/api/auth/me')).value.id;
-    bindFixture(h, id, principal);
+    await bindFixture(h, id, principal);
     const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: 'SSH setup discussion' }); await post(h, id, quiet);
 
-    const globalBound101 = seedSshTarget(h.store, { alias: 'shared-lab', ownerProject: null, host: '198.51.100.77', port: 2299 });
-    h.store.run('INSERT INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', '101', globalBound101);
-    seedSshTarget(h.store, { alias: 'unbound-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
-    const proj101Host = seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '101', host: '198.51.100.11', port: 2211, jumpHost: '198.51.100.2' });
-    const proj102Host = seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '102', host: '198.51.100.22', port: 2222 });
-    seedSshTarget(h.store, { alias: 'unverified-101', ownerProject: '101', verified: 0 });
+    const globalBound101 = await seedSshTarget(h.store, { alias: 'shared-lab', ownerProject: null, host: '198.51.100.77', port: 2299 });
+    await seed(h.store, 'INSERT INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', '101', globalBound101);
+    await seedSshTarget(h.store, { alias: 'unbound-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
+    const proj101Host = await seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '101', host: '198.51.100.11', port: 2211, jumpHost: '198.51.100.2' });
+    const proj102Host = await seedSshTarget(h.store, { alias: 'prod-1', ownerProject: '102', host: '198.51.100.22', port: 2222 });
+    await seedSshTarget(h.store, { alias: 'unverified-101', ownerProject: '101', verified: 0 });
 
     await page.setViewportSize({ width, height: 900 });
     await page.goto(h.admin + '/#/identity/feishu/groups/new');
@@ -315,7 +318,7 @@ for (const width of [1440, 390]) test(`Feishu group SSH toggle defaults off, fil
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // Reopen editor and verify round-trip persistence + unavailable host warning when one checked host is deleted.
-    h.store.run('DELETE FROM ssh_targets WHERE id=?', proj101Host);
+    await seed(h.store, 'DELETE FROM ssh_targets WHERE id=?', proj101Host);
     await bindingCard.getByRole('link', { name: '配置群聊助手', exact: true }).click();
     await expect(sshToggle).toBeChecked();
     await expect(page.getByTestId('group-ssh-unavailable-warning')).toContainText('1 台 SSH 主机已不可用');
@@ -327,7 +330,7 @@ for (const width of [1440, 390]) test(`Feishu group SSH toggle defaults off, fil
     await expect(bindingCard.getByText('SSH 1 台', { exact: true })).toBeVisible();
 
     // Verify DB state after cleanup, then test toggling SSH back OFF and saving (non-default -> default round-trip).
-    const row = h.store.get('SELECT ssh_enabled, ssh_target_ids FROM channel_service_bindings');
+    const row = (await channelGet(h.store, 'SELECT ssh_enabled, ssh_target_ids FROM channel_service_bindings'));
     expect(row.ssh_enabled).toBe(1);
     expect(JSON.parse(row.ssh_target_ids)).toEqual([globalBound101]);
     await bindingCard.getByRole('link', { name: '配置群聊助手', exact: true }).click();
@@ -336,14 +339,14 @@ for (const width of [1440, 390]) test(`Feishu group SSH toggle defaults off, fil
     await page.getByRole('button', { name: '保存群聊助手', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     await expect(bindingCard.getByText('SSH 1 台', { exact: true })).toHaveCount(0);
-    expect(h.store.get('SELECT ssh_enabled FROM channel_service_bindings').ssh_enabled).toBe(0);
+    expect((await channelGet(h.store, 'SELECT ssh_enabled FROM channel_service_bindings')).ssh_enabled).toBe(0);
 
     // Create a project_admin scoped only to repository 101 and verify /api/channels/service-bindings & editor isolation.
     const paPassword = 'ProjectAdmin1436!Pass';
     const createdPa = await admin('/api/users', 'POST', { username: 'pa101', password: paPassword, role: 'project_admin', repository_ids: ['101'] });
     expect(createdPa.status).toBe(201);
     const paId = createdPa.value.user.id;
-    bindFixture(h, id, paId, 'ou_bob');
+    await bindFixture(h, id, paId, 'ou_bob');
     const quiet2 = inGroup('', 'ou_bob');
     quiet2.event.message.chat_id = 'oc_group_pa';
     quiet2.event.message.mentions = [];
@@ -389,13 +392,13 @@ test.describe('channel-assistant-roles', () => {
       const sharedModel = (await admin('/api/models', 'POST', { model_name: 'Shared team model', api_url: 'http://127.0.0.1:9/v1', api_key: 'fixture-provider-key' })).value.model;
       // A project administrator of both repositories, bound to Feishu and in two groups; no super administrator from here on.
       const password = testPassword(), owner = (await admin('/api/users', 'POST', { username: 'project-owner', password, repository_ids: ['101', '102'] })).value.user;
-      bindFixture(h, id, owner.id, 'ou_owner'); wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_owner', tenant_key: 'actor-tenant' });
+      await bindFixture(h, id, owner.id, 'ou_owner'); wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_owner', tenant_key: 'actor-tenant' });
       for (const chat_id of ['oc_group', 'oc_group_2']) {
         const joined = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1' } });
         joined.event = { chat_id };
         expect((await post(h, id, joined)).status).toBe(200);
       }
-      expect(h.store.get('SELECT count(*) n FROM channel_messages').n).toBe(0);
+      expect((await channelGet(h.store, 'SELECT count(*) n FROM channel_messages')).n).toBe(0);
       await page.setViewportSize({ width, height: 900 }); await page.goto(h.admin + '/#/identity/feishu');
       await page.getByLabel('用户名', { exact: true }).fill('project-owner'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -432,7 +435,7 @@ test.describe('channel-assistant-roles', () => {
       // The binding names the model's provider too (#1332): a model created alone is named after its host.
       await expect(binding.getByText('Project 101 model · 127.0.0.1:9', { exact: true })).toBeVisible();
       await expect(binding).toContainText('先给结论，再列出处。');
-      expect(h.store.get('SELECT scope,model_id,prompt,harness FROM channel_service_bindings')).toEqual({ scope: 'repositories', model_id: projectModel.id, prompt: '先给结论，再列出处。', harness: 'pi' });
+      expect((await channelGet(h.store, 'SELECT scope,model_id,prompt,harness FROM channel_service_bindings'))).toEqual({ scope: 'repositories', model_id: projectModel.id, prompt: '先给结论，再列出处。', harness: 'pi' });
       // There is no backend badge.
       await expect(binding.locator('.feishu-binding-badge-info')).toHaveCount(0);
       // Now bind the second group across both 101 and 102 with a shared model, copying prompt from the first group.
@@ -446,7 +449,7 @@ test.describe('channel-assistant-roles', () => {
       await save.click();
       await expect(page.getByRole('article', { name: '群聊助手绑定' })).toHaveCount(2);
       await expect(page.getByRole('article', { name: '群聊助手绑定' }).last()).toContainText('Shared team model');
-      expect(h.store.all('SELECT harness FROM channel_service_bindings').map(row => row.harness)).toEqual(['pi', 'pi']);
+      expect((await channelAll(h.store, 'SELECT harness FROM channel_service_bindings')).map(row => row.harness)).toEqual(['pi', 'pi']);
       // Project Settings -> Roles no longer displays a separate 群助手角色 view.
       await page.goto(h.admin + '/#/projects/101/roles');
       await expect(page.locator('[data-testid="role-assistant-roles-link"]')).toHaveCount(0);

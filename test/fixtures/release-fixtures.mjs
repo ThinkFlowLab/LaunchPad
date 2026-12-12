@@ -61,6 +61,11 @@ export async function releaseFixture(t) {
   const { admin, password } = await setup(h), owner = await account(admin, { type: 'github_app', app_id: '123', private_key: key, token: undefined });
   await repository(admin, owner.id, '101'); await repository(admin, owner.id, '202');
   return { h, admin, password, state, apiUrl, get service() { return service; }, endpoint: '/api/repositories/101/releases',
+    async pollDue(id) {
+      // Advance the scheduled poll in a fixture without waiting for real time to elapse.
+      await h.store.pg.sql`UPDATE project_releases SET next_poll=0 WHERE id=${id}`;
+      await service.worker.process(id);
+    },
     async preview(version = 'v1.2.3') { return (await admin('/api/repositories/101/releases/preflight?version=' + version)).value; },
     async create(version = 'v1.2.3') { const p = await this.preview(version); return admin(this.endpoint, 'POST', { version, target_sha: p.target_sha, credential: p.credential }); } };
 }

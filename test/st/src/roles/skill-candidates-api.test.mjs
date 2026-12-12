@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { skillCandidatesApi } from '../../../../dist/roles/skill-candidates.js';
 import { evalSkillCandidatesUiEnabled, settingsApi } from '../../../../dist/app/settings.js';
 import { createConsoleSkill, getSkill } from '../../../../dist/roles/skill-library.js';
@@ -32,12 +32,12 @@ function proposalFiles(description) {
 
 async function seedFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'skill-candidates-api-'));
-  const store = fixtureStore(join(directory, 'control.sqlite'), randomBytes(32));
+  const store = await openStore(join(directory, 'control.sqlite'), randomBytes(32));
   t.after(() => store.close());
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
-  const created = createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
+  const created = await createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
   const skillId = created.skill.id;
   return { store, skillId };
 }
@@ -69,7 +69,7 @@ const candidateRoutes = skillId => [
 
 test('switch off: every candidate endpoint fails closed and the skill library stays untouched', async t => {
   const { store, skillId } = await seedFixture(t);
-  const latestBefore = getSkill(store, '101', skillId, { include_content: false }).skill.latest_version;
+  const latestBefore = (await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version;
 
   for (const [method, path, input] of candidateRoutes(skillId)) {
     const error = await httpError(store, superUser, method, path, input);
@@ -77,10 +77,9 @@ test('switch off: every candidate endpoint fails closed and the skill library st
     assert.equal(error.code, 'skill_candidates_disabled', `${method} ${path} must report skill_candidates_disabled, got ${error.code}`);
   }
   // Zero behavior change: no candidate row, no audit row, and the library version did not move.
-  assert.equal(store.get('SELECT count(*) n FROM skill_candidates').n, 0);
-  assert.equal(store.get("SELECT count(*) n FROM audit WHERE action LIKE 'skill_candidate%'").n, 0);
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, latestBefore);
-  assert.equal(store.get('SELECT count(*) n FROM skills').n, store.get('SELECT count(*) n FROM skills').n);
+  assert.equal((await store.pg.sql`SELECT count(*) n FROM skill_candidates`)[0].n, 0);
+  assert.equal((await store.pg.sql`SELECT count(*) n FROM audit WHERE action LIKE 'skill_candidate%'`)[0].n, 0);
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, latestBefore);
 
   // There is no widening path through the candidate surface itself, and the switch can only be
   // flipped by the audited super-admin settings PATCH.
@@ -88,14 +87,14 @@ test('switch off: every candidate endpoint fails closed and the skill library st
     settingsApi(store, projectAdmin, 'PATCH', '/api/settings', { eval_skill_candidates_ui: true }),
     /super_admin_required/,
   );
-  assert.equal(store.get("SELECT value FROM settings WHERE key='eval.skill_candidates_ui'")?.value, undefined);
+  assert.equal((await store.pg.sql`SELECT value FROM settings WHERE key='eval.skill_candidates_ui'`)[0]?.value, undefined);
 
   await settingsApi(store, superUser, 'PATCH', '/api/settings', { eval_skill_candidates_ui: true });
   // The switch lives in the settings table (audited) and reads as on from the module getter.
-  assert.equal(store.get("SELECT value FROM settings WHERE key='eval.skill_candidates_ui'")?.value, '1');
+  assert.equal((await store.pg.sql`SELECT value FROM settings WHERE key='eval.skill_candidates_ui'`)[0]?.value, true);
   assert.equal(evalSkillCandidatesUiEnabled(store), true);
   assert.deepEqual(
-    store.all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_candidates_ui'")
+    (await store.pg.sql`SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_candidates_ui'`)
       .map(row => [row.action, row.resource_id]),
     [['settings.updated', 'eval.skill_candidates_ui']],
   );
@@ -105,15 +104,15 @@ test('switch off: every candidate endpoint fails closed and the skill library st
   assert.equal(evalSkillCandidatesUiEnabled(store), true);
 
   // Immediately after the flip the same surface serves the draft lifecycle.
-  const created = callApi(store, superUser, 'POST', skillPath(skillId), { files: proposalFiles('Enabled flow.') });
+  const created = await callApi(store, superUser, 'POST', skillPath(skillId), { files: proposalFiles('Enabled flow.') });
   assert.equal(created.status, 'draft');
 });
 
 test('flag on: create, detail, status-filtered list, withdraw and the audit trail work end to end', async t => {
   const { store, skillId } = await seedFixture(t);
-  store.run("INSERT INTO settings VALUES('eval.skill_candidates_ui','1') ON CONFLICT(key) DO UPDATE SET value='1'");
+  await store.settings.set('eval.skill_candidates_ui', true);
 
-  const created = callApi(store, superUser, 'POST', skillPath(skillId), { files: proposalFiles('Proposed v2.') });
+  const created = await callApi(store, superUser, 'POST', skillPath(skillId), { files: proposalFiles('Proposed v2.') });
   assert.equal(created.status, 'draft');
   assert.equal(created.skill_id, skillId);
   assert.equal(created.slug, SLUG);
@@ -122,29 +121,29 @@ test('flag on: create, detail, status-filtered list, withdraw and the audit trai
   assert.deepEqual(created.files.map(file => file.path), [`.agents/skills/${SLUG}/SKILL.md`]);
   assert.ok(created.files[0].content.includes('Proposed v2.'));
 
-  const detail = callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}`);
+  const detail = await callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}`);
   assert.equal(detail.id, created.id);
   assert.deepEqual(detail.files, created.files);
 
-  assert.equal(callApi(store, superUser, 'GET', `${skillPath(skillId)}?status=draft`).total, 1);
-  assert.equal(callApi(store, superUser, 'GET', `${skillPath(skillId)}?status=rejected`).total, 0);
+  assert.equal((await callApi(store, superUser, 'GET', `${skillPath(skillId)}?status=draft`)).total, 1);
+  assert.equal((await callApi(store, superUser, 'GET', `${skillPath(skillId)}?status=rejected`)).total, 0);
   const badFilter = await httpError(store, superUser, 'GET', `${skillPath(skillId)}?status=archived`);
   assert.equal(badFilter.code, 'invalid_skill_candidate_status');
 
   assert.deepEqual(
-    callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}/events`).events.map(event => event.event),
+    (await callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}/events`)).events.map(event => event.event),
     ['created'],
   );
 
-  const withdrawn = callApi(store, superUser, 'POST', `${skillPath(skillId)}/${created.id}/withdraw`, { reason: 'superseded' });
+  const withdrawn = await callApi(store, superUser, 'POST', `${skillPath(skillId)}/${created.id}/withdraw`, { reason: 'superseded' });
   assert.equal(withdrawn.status, 'rejected');
   assert.equal(withdrawn.rejection_reason, 'superseded');
   assert.deepEqual(
-    callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}/events`).events.map(event => [event.event, event.to_status]),
+    (await callApi(store, superUser, 'GET', `${skillPath(skillId)}/${created.id}/events`)).events.map(event => [event.event, event.to_status]),
     [['created', 'draft'], ['withdrawn', 'rejected']],
   );
   assert.deepEqual(
-    store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY rowid").map(row => row.action),
+    (await store.pg.sql`SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq`).map(row => row.action),
     ['skill_candidate.created', 'skill_candidate.withdrawn'],
   );
 
@@ -156,25 +155,26 @@ test('flag on: create, detail, status-filtered list, withdraw and the audit trai
   const smuggledWithdraw = await httpError(store, superUser, 'POST', `${skillPath(skillId)}/${created.id}/withdraw`, { reason: 'x', status: 'promoted' });
   assert.equal(smuggledWithdraw.code, 'unknown_field');
   // The reserved promoted state stays unreachable: nothing ever wrote it.
-  assert.equal(store.get("SELECT count(*) n FROM skill_candidates WHERE status IN ('evaluating','promoted')").n, 0);
+  assert.equal((await store.pg.sql`SELECT count(*) n FROM skill_candidates WHERE status IN ('evaluating','promoted')`)[0].n, 0);
 });
 
 test('flag on: out-of-scope proposals are rejected with 400 and audited; non-super-admins are invisible', async t => {
   const { store, skillId } = await seedFixture(t);
-  store.run("INSERT INTO settings VALUES('eval.skill_candidates_ui','1') ON CONFLICT(key) DO UPDATE SET value='1'");
-  const latestBefore = getSkill(store, '101', skillId, { include_content: false }).skill.latest_version;
+  await store.settings.set('eval.skill_candidates_ui', true);
+  const latestBefore = (await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version;
 
   for (const path of ['src/server.ts', '.agents/skills/other-skill/SKILL.md', '.github/workflows/ci.yml']) {
     const error = await httpError(store, superUser, 'POST', skillPath(skillId), { files: [{ path, content: 'x' }] });
     assert.equal(error.status, 400);
     assert.equal(error.code, 'skill_candidate_invalid_scope', `${path} must fail with skill_candidate_invalid_scope, got ${error.code}`);
   }
+  await store.auditWritten();
   assert.deepEqual(
-    store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY rowid").map(row => row.action),
+    (await store.pg.sql`SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq`).map(row => row.action),
     ['skill_candidate.scope_rejected', 'skill_candidate.scope_rejected', 'skill_candidate.scope_rejected'],
   );
-  assert.equal(store.get('SELECT count(*) n FROM skill_candidates').n, 0);
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, latestBefore);
+  assert.equal((await store.pg.sql`SELECT count(*) n FROM skill_candidates`)[0].n, 0);
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, latestBefore);
 
   // Non-super-admins are rejected before the feature even admits to existing: 403, never 409.
   for (const [method, path, input] of candidateRoutes(skillId)) {
@@ -182,7 +182,7 @@ test('flag on: out-of-scope proposals are rejected with 400 and audited; non-sup
     assert.equal(error.status, 403, `${method} ${path} must reject a project admin with 403, got ${error.status}`);
     assert.equal(error.code, 'super_admin_required');
   }
-  assert.equal(store.get('SELECT count(*) n FROM skill_candidates').n, 0);
+  assert.equal((await store.pg.sql`SELECT count(*) n FROM skill_candidates`)[0].n, 0);
 
   // Method and route discipline once the flag is on: unsupported verbs and unknown actions fail loudly.
   const methodError = await httpError(store, superUser, 'PUT', skillPath(skillId), {});

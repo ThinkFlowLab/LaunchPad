@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { channelFixture, privateChat, registerDestination } from '../../fixtures/channel-fixture.mjs';
 import { openScheduleTimeRules, openScheduleIdentity, openSubscriptionAdvanced } from '../helpers/open-schedule-folds.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function environment() {
   let now = Date.now();
@@ -46,8 +47,8 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每天检查 Nightly 的结果，指标变差就分析并提 Issue。');
     await page.getByLabel('常用触发时间', { exact: true }).selectOption('0 18 * * *');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
-    const plan = f.h.store.get('SELECT id, state, spec FROM schedules');
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
+    const plan = copyGet(f.h.store, 'SELECT id, state, spec FROM schedules');
     const spec = typeof plan.spec === 'string' ? JSON.parse(plan.spec) : plan.spec;
     expect(spec.name).toBe('项目定时任务');
     expect(spec.workflow).toBe('manager.check');
@@ -61,7 +62,7 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await expect(page.getByRole('checkbox', { name: 'CI 恢复', exact: true })).not.toBeChecked();
     await page.getByRole('button', { name: '保存事件订阅', exact: true }).click();
     await expect(page.getByText('事件订阅已保存', { exact: true })).toBeVisible();
-    const sub = f.h.store.get('SELECT spec FROM notification_subscriptions');
+    const [sub] = await f.h.store.pg.sql`SELECT spec FROM notification_subscriptions`;
     const subSpec = typeof sub.spec === 'string' ? JSON.parse(sub.spec) : sub.spec;
     expect(subSpec.name).toBe('失败时通知');
     expect(subSpec.events).toEqual(expect.arrayContaining(['task.failed', 'ci.failed']));
@@ -124,8 +125,8 @@ test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每周检查未关闭的过期 Issue，只报告发现。');
     await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
-    const plan = f.h.store.get('SELECT id, spec FROM schedules');
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
+    const plan = copyGet(f.h.store, 'SELECT id, spec FROM schedules');
     const spec = typeof plan.spec === 'string' ? JSON.parse(plan.spec) : plan.spec;
     expect(spec.name).toBe('项目定时任务');
     expect(spec.workflow).toBe('manager.check');
@@ -149,7 +150,7 @@ test('#905 未设置的 file_issues 原样保存，允许与拒绝可以往返',
   test.setTimeout(90000);
   const f = await environment();
   const savedSpec = () => {
-    const row = f.h.store.get('SELECT spec FROM schedules');
+    const row = copyGet(f.h.store, 'SELECT spec FROM schedules');
     return typeof row.spec === 'string' ? JSON.parse(row.spec) : row.spec;
   };
   try {
@@ -159,13 +160,13 @@ test('#905 未设置的 file_issues 原样保存，允许与拒绝可以往返',
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('检查未关闭的 Issue，权限跟随角色。');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
-    const planId = f.h.store.get('SELECT id FROM schedules').id;
+    const planId = copyGet(f.h.store, 'SELECT id FROM schedules').id;
     await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT revision FROM schedules').revision).toBe(2);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT revision FROM schedules').revision).toBe(2);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
 
     await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);

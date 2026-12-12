@@ -1,3 +1,4 @@
+import { seed, seedRoleHead } from '../../fixtures/store.mjs';
 import { test, expect } from '@playwright/test';
 import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
@@ -22,7 +23,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     const memberPassword = testPassword();
     await admin('/api/users', 'POST', { username: 'project-manager', password: memberPassword, repository_ids: ['101'] });
     const { configuration } = (await admin('/api/repositories/101/roles')).value;
-    h.store.run("INSERT INTO settings VALUES('roles:101',?)", JSON.stringify({ ...configuration, enabled: false, controller: { role: 'manager', entries: { development: false, request: false, review: false, actions: false } } }));
+    await seedRoleHead(h.store, '101', { ...configuration, enabled: false, controller: { role: 'manager', entries: { development: false, request: false, review: false, actions: false } } });
     // Legacy #/projects/101/triggers redirects cleanly to #/projects/101/basic (基本与自动化).
     await page.goto(h.admin + '/#/projects/101/triggers');
     await page.getByLabel('用户名', { exact: true }).fill(role === 'super_admin' ? 'administrator' : 'project-manager');
@@ -49,7 +50,11 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await expect(directWrites).not.toBeChecked();
     await expect(page.getByTestId('policy-merge-cap-hint')).toContainText('当前能力上限是「可开 PR」，低于「可合并」');
     await directWrites.check();
-    await consoleSave(page).click();
+    const [policySaved] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/api/repositories/101/policy') && response.request().method() === 'PATCH'),
+      consoleSave(page).click(),
+    ]);
+    expect(policySaved.ok()).toBe(true);
     await expect(page.locator('#project-page .flash')).toHaveText('已保存');
     expect((await admin('/api/repositories/101/policy')).value.policy.auto_merge_policy).toBe('non_bot_only');
     expect((await admin('/api/repositories/101/policy')).value.policy.direct_branch_writes).toBe(1);
@@ -138,12 +143,13 @@ test.describe('actions-failures', () => {
       expect((await admin('/api/repositories/101')).value.policy.development_enabled).toBe(0);
       await expect(toggle).toBeChecked();
       await expect(status).toContainText('配置检查通过后');
-      h.store.run("UPDATE actions_failure_scans SET error='actions_workflow_run_subscription_missing'");
+      // This harness leaves the scanner stopped: the saved switch started the scan, whose checks the rows below simulate.
+      await seed(h.store, "UPDATE actions_failure_scans SET error='actions_workflow_run_subscription_missing'");
       await expect(status).toContainText('此仓库使用的 App 安装未订阅 Webhook 事件「Workflow run」', { timeout: 10000 }); await expect(status).toContainText('失败运行无法生成排查事件');
       await expect(status).toContainText('保存后即生效，不必再接受新权限'); await expect(status).not.toContainText('Review request'); await expect(status).not.toContainText('Accept new permissions');
       // The subscription needs only Actions read; the message must not send people after the Workflows permission.
       await expect(status).toContainText('不是 Workflows 权限'); await expect(status).toContainText('Actions「Read-only」');
-      h.store.run("UPDATE actions_failure_scans SET error='actions_permission_missing'");
+      await seed(h.store, "UPDATE actions_failure_scans SET error='actions_permission_missing'");
       await expect(status).toContainText('此仓库使用的 App 安装没有 Actions 权限', { timeout: 10000 }); await expect(status).toContainText('为 Actions 授予至少只读（Read-only）'); await expect(status).toContainText('不需要 Workflows 权限');
       await expect(status).toContainText('Review request'); await expect(status).toContainText('Accept new permissions');
       await status.scrollIntoViewIfNeeded();
@@ -151,7 +157,12 @@ test.describe('actions-failures', () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       await page.setViewportSize({ width: 1440, height: 1000 });
       // Saving the Actions switch leaves the review work types alone.
-      await toggle.uncheck(); await save.click();
+      await toggle.uncheck();
+      const [disabled] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith('/api/repositories/101/manager') && response.request().method() === 'PUT'),
+        save.click(),
+      ]);
+      expect(disabled.ok()).toBe(true);
       await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
       expect((await admin('/api/repositories/101')).value.policy.actions_failures_enabled).toBe(0);
       await expect(toggle).not.toBeChecked();

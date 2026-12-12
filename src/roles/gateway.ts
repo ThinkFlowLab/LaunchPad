@@ -4,8 +4,10 @@ import { traceEvent, traceSource } from '../tasks/trace.js';
 import { isPhysicalNoteId, memoryTool, readProjectNote, type NotesBridge } from '../memory/project.js';
 import { memoryAuthorize, taskControllerReads, taskTraceAccess } from '../memory/access.js';
 import { authorize, resolvePrincipalActor } from '../identity/authorization.js';
-import { roleAuthority, type RoleSnapshot } from './definition.js';
-import { verifyRunToken, tenantOf } from './role-run.js';
+import { checkRoleAuthority, type RoleSnapshot } from './definition.js';
+import { verifyRunToken, tenantOf, type RunTokenBinding } from './role-run.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { readTask } from '../tasks/repo/tasks.js';
 import { contentHash, roleRunProtocol } from './protocol.js';
 import { managedTaskOrigin, taskToolAllowed } from '../tasks/management.js';
 /**
@@ -37,13 +39,14 @@ export interface GatewayRequest { tool: string; arguments?: any; run_id?: string
 export class TaskToolGateway {
   constructor(private readonly store: Store, private readonly notes?: NotesBridge) {}
   /** Tool definitions this token may call. */
-  catalog(token: string) { const binding = verifyRunToken(this.store, token, {}); return gatewayTools.filter(t => binding.capabilities.includes('gateway:' + t.function.name)); }
+  async catalog(token: string) { const binding = await verifyRunToken(this.store, token, {}); return gatewayTools.filter(t => binding.capabilities.includes('gateway:' + t.function.name)); }
   async call(token: string, request: GatewayRequest): Promise<any> {
     const s = this.store, name = String(request.tool ?? '');
-    let binding: ReturnType<typeof verifyRunToken>;
-    try { binding = verifyRunToken(s, token, { run_id: request.run_id, lease_epoch: request.lease_epoch, role: request.role }); }
+    let binding: RunTokenBinding;
+    try { binding = await verifyRunToken(s, token, { run_id: request.run_id, lease_epoch: request.lease_epoch, role: request.role }); }
     catch (error) { return this.denied(null, name, (error as TaskError).code ?? 'run_token_invalid', request); }
-    const run = s.get('SELECT * FROM task_runs WHERE id=?', binding.run_id), task = run ? s.get('SELECT * FROM tasks WHERE id=?', run.task_id) : undefined;
+    // The run's state decides the call.
+    const [found] = await s.pg.sql`SELECT * FROM task_runs WHERE id = ${binding.run_id}`, run = found ? oldRow(found) : undefined, task = run ? await readTask(s, String(run.task_id)) : undefined;
     if (!run || !task) return this.denied(null, name, 'role_run_unknown', request);
     const context = { run, task, binding };
     if (run.status !== 'running') return this.denied(context, name, 'role_run_not_running', request);
@@ -51,41 +54,43 @@ export class TaskToolGateway {
     if (!gatewayToolNames.includes(name)) return this.denied(context, name, 'tool_not_allowed', request);
     if (!binding.capabilities.includes('gateway:' + name)) return this.denied(context, name, 'run_token_capability_denied', request);
     // The person behind a requested task must still hold the right; event tasks act for the installation the engine guards.
-    const authorization = s.hasTable('task_authorizations') ? s.get('SELECT * FROM task_authorizations WHERE task_id=?', task.id) : null;
+    const [authorization] = await s.pg.sql`SELECT principal_id, tenant_id FROM task_authorizations WHERE task_id=${String(task.id)}`;
     if (authorization) {
       try { authorize(resolvePrincipalActor(s, String(authorization.principal_id), String(authorization.tenant_id), String(task.repository_id)), name === 'propose_experience' ? 'knowledge.write' : name.endsWith('knowledge') ? 'knowledge.read' : 'tasks.read'); }
       catch { return this.denied(context, name, 'principal_authorization_revoked', request); }
     }
-    const snapshotRow = run.role_snapshot ? s.get('SELECT snapshot FROM role_snapshots WHERE id=?', run.role_snapshot) : undefined, snapshot = snapshotRow ? JSON.parse(String(snapshotRow.snapshot)) as RoleSnapshot : null;
+    const [snapshotRow] = run.role_snapshot ? await s.pg.sql`SELECT snapshot FROM role_snapshots WHERE id=${String(run.role_snapshot)}` : [], snapshot = snapshotRow ? JSON.parse(String(snapshotRow.snapshot)) as RoleSnapshot : null;
     if (!snapshot) return this.denied(context, name, 'role_snapshot_unavailable', request);
-    const revoked = roleAuthority(s, String(task.repository_id), snapshot, permissionToolName[name],managedTaskOrigin(s,task.id)?.source_kind==='role');
+    const revoked = await checkRoleAuthority(s, String(task.repository_id), snapshot, permissionToolName[name],(await managedTaskOrigin(s,String(task.id)))?.source_kind==='role');
     if (revoked) return this.denied(context, name, revoked, request);
-    try { if(!taskToolAllowed(s,task,String(run.role),permissionToolName[name]!))return this.denied(context,name,'source_permission_ceiling',request); }
+    try { if(!await taskToolAllowed(s,task,String(run.role),permissionToolName[name]!))return await this.denied(context,name,'source_permission_ceiling',request); }
     catch { return this.denied(context,name,'source_authorization_revoked',request); }
     const args = request.arguments && typeof request.arguments === 'object' && !Array.isArray(request.arguments) ? request.arguments : {};
     let result: any;
     try { result = await this.execute(context, String(run.role ?? ''), name, args, request); }
     catch (error) { result = refusal((error as any).code ?? 'gateway_error'); }
-    traceEvent(s, String(task.id), 'gateway_call', { protocol: roleRunProtocol.id, tool: name, run_id: run.id, lease_epoch: binding.lease_epoch, role: run.role, request_id: request.request_id ?? args.request_id ?? null,
+    await traceEvent(s, String(task.id), 'gateway_call', { protocol: roleRunProtocol.id, tool: name, run_id: run.id, lease_epoch: binding.lease_epoch, role: run.role, request_id: request.request_id ?? args.request_id ?? null,
       outcome: result?.error ? 'refused' : 'served', error: result?.error ?? null, read: result?.version ? { ref: result.ref ?? args.ref ?? args.id ?? null, version: result.version } : null, receipt: result?.receipt ?? null }, String(run.id), 'gateway');
     return result;
   }
-  private denied(context: { run: Row; task: Row } | null, name: string, reason: string, request: GatewayRequest) {
+  private async denied(context: { run: Row; task: Row } | null, name: string, reason: string, request: GatewayRequest) {
     if (context) {
-      traceEvent(this.store, String(context.task.id), 'capability_denied', { role: context.run.role ?? null, tool: name, reason, run_id: context.run.id, transport: 'gateway' }, String(context.run.id), 'framework');
-      traceEvent(this.store, String(context.task.id), 'gateway_call', { protocol: roleRunProtocol.id, tool: name, run_id: context.run.id, lease_epoch: request.lease_epoch ?? null, role: context.run.role ?? null, outcome: 'denied', error: reason }, String(context.run.id), 'gateway');
+      await traceEvent(this.store, String(context.task.id), 'capability_denied', { role: context.run.role ?? null, tool: name, reason, run_id: context.run.id, transport: 'gateway' }, String(context.run.id), 'framework');
+      await traceEvent(this.store, String(context.task.id), 'gateway_call', { protocol: roleRunProtocol.id, tool: name, run_id: context.run.id, lease_epoch: request.lease_epoch ?? null, role: context.run.role ?? null, outcome: 'denied', error: reason }, String(context.run.id), 'gateway');
     }
     return refusal(reason);
   }
-  private async execute(context: { run: Row; task: Row; binding: ReturnType<typeof verifyRunToken> }, role: string, name: string, args: any, request: GatewayRequest) {
+  private async execute(context: { run: Row; task: Row; binding: RunTokenBinding }, role: string, name: string, args: any, request: GatewayRequest) {
     const s = this.store, { run, task } = context;
     if (name === 'read_task_record') return this.read(run, task, role, args);
     if (name === 'list_task_records') {
       const limit = args.limit ?? 50, before = args.before ?? Number.MAX_SAFE_INTEGER;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(before)) return refusal('invalid_page');
       const types = Array.isArray(args.types) ? args.types.filter((t: unknown) => typeof t === 'string').slice(0, 20) : [];
-      const rows = s.all(`SELECT id,type,run_id,created_at FROM task_history WHERE task_id=? AND id<?${types.length ? ` AND type IN (${types.map(() => '?').join(',')})` : ''} ORDER BY id DESC LIMIT ?`, task.id, before, ...types, limit + 1);
-      const visible = rows.filter(r => this.visible(task, run, role, 'task_history:' + r.id));
+      const sql = s.pg.sql;
+      const rows = oldRows(await sql`SELECT id, type, run_id, created_at FROM task_history WHERE task_id = ${String(task.id)} AND id < ${before}${types.length ? sql` AND type = ANY(${types})` : sql``} ORDER BY id DESC LIMIT ${limit + 1}`);
+      const visible: typeof rows = [];
+      for (const r of rows) if (await this.visible(task, run, role, 'task_history:' + r.id)) visible.push(r);
       return { records: visible.slice(0, limit).map(r => ({ ref: 'task_history:' + r.id, type: r.type, run_id: r.run_id, created_at: r.created_at })), next_before: rows.length > limit ? rows[limit - 1]!.id : null };
     }
     // Knowledge reads and writes go directly to the physical project notes volume (../notes/).
@@ -100,7 +105,8 @@ export class TaskToolGateway {
     // An experience candidate is idempotent per request id across every run of the scope: a confirmed write is not replayed.
     const requestId = typeof (request.request_id ?? args.request_id) === 'string' ? String(request.request_id ?? args.request_id).slice(0, 128) : null;
     if (requestId) {
-      const prior = s.get("SELECT h.data FROM task_history h JOIN task_runs r ON r.id=h.run_id WHERE h.task_id=? AND h.type='gateway_call' AND r.lease_scope=? AND json_extract(h.data,'$.tool')='propose_experience' AND json_extract(h.data,'$.request_id')=? AND json_extract(h.data,'$.outcome')='served' ORDER BY h.id DESC LIMIT 1", task.id, run.lease_scope, requestId);
+      const [prior] = await s.pg.sql`SELECT h.data FROM task_history h JOIN task_runs r ON r.id = h.run_id WHERE h.task_id = ${String(task.id)} AND h.type = 'gateway_call' AND r.lease_scope = ${run.lease_scope ?? null}
+        AND task_history_field(h.data, 'tool') = 'propose_experience' AND task_history_field(h.data, 'request_id') = ${requestId} AND task_history_field(h.data, 'outcome') = 'served' ORDER BY h.id DESC LIMIT 1`;
       if (prior) return { receipt: JSON.parse(String(prior.data)).receipt, reused: true };
     }
     if (!Array.isArray(args.evidence) || !args.evidence.length || args.evidence.length > 20) return refusal('experience_evidence_invalid');
@@ -112,7 +118,7 @@ export class TaskToolGateway {
   }
   /** Verifies evidence references for propose_experience, including physical existence and revision of notes:<id>:<rev>. */
   private async evidenceVisible(task: Row, run: Row, role: string, ref: string): Promise<boolean> {
-    if (!this.visible(task, run, role, ref)) return false;
+    if (!await this.visible(task, run, role, ref)) return false;
     const noteRef = /^notes:(.+):(\d+)$/.exec(ref);
     if (!noteRef) return true;
     const rev = Number(noteRef[2]);
@@ -125,40 +131,42 @@ export class TaskToolGateway {
     }
   }
   /** Whether this run's role may expand a reference of its own task (#1121: roles within the same task share observations transparently). */
-  private visible(task: Row, run: Row, role: string, ref: string): boolean {
+  private async visible(task: Row, run: Row, role: string, ref: string): Promise<boolean> {
     const s = this.store;
-    if (!ref.startsWith('project_memories:') && !ref.startsWith('notes:') && taskControllerReads(s, String(task.id), taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }))) return true;
+    if (!ref.startsWith('project_memories:') && !ref.startsWith('notes:') && await taskControllerReads(s, String(task.id), await taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }))) return true;
     const runRef = /^(?:model_requests|task_runs):([^:]+):/.exec(ref);
     if (runRef) {
-      const exists = /^model_requests:/.test(ref) ? s.get('SELECT 1 FROM model_requests WHERE id=? AND task_id=?', runRef[1]!, task.id) : s.get('SELECT 1 FROM task_runs WHERE id=? AND task_id=?', runRef[1]!, task.id);
-      return !!exists;
+      const sql = s.pg.sql, table = /^model_requests:/.test(ref) ? 'model_requests' : 'task_runs';
+      return (await sql`SELECT 1 FROM ${sql(table)} WHERE id=${runRef[1]!} AND task_id=${String(task.id)}`).length > 0;
     }
     const noteRef = /^notes:(.+):(\d+)$/.exec(ref);
     if (noteRef && isPhysicalNoteId(noteRef[1]!)) {
-      try { memoryAuthorize(taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }), String(task.repository_id)); return true; }
+      try { memoryAuthorize(await taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }), String(task.repository_id)); return true; }
       catch { return false; }
     }
     const memory = /^project_memories:([^:]+):(\d+)$/.exec(ref);
     if (memory) {
-      if (!s.hasTable('project_memories') || !s.hasTable('project_memory_versions')) return false;
-      try { memoryAuthorize(taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }), String(task.repository_id)); }
+      try { memoryAuthorize(await taskTraceAccess(s, { ...task, active_role: role, trace_run_id: run.id }), String(task.repository_id)); }
       catch { return false; }
-      return !!s.get('SELECT 1 FROM project_memory_versions v JOIN project_memories m ON m.id=v.memory_id WHERE m.repository_id=? AND m.id=? AND v.revision=?', task.repository_id, memory[1]!, Number(memory[2]));
+      return (await s.pg.sql`SELECT 1 FROM project_memory_versions v JOIN project_memories m ON m.id=v.memory_id
+        WHERE m.repository_id=${task.repository_id} AND m.id=${memory[1]!} AND v.revision=${Number(memory[2])}`).length > 0;
     }
     const history = /^task_history:(\d+)$/.exec(ref);
     if (history) {
-      return !!s.get('SELECT 1 FROM task_history WHERE id=? AND task_id=?', Number(history[1]), task.id);
+      const id = Number(history[1]);
+      return Number.isSafeInteger(id) && (await s.pg.sql`SELECT 1 FROM task_history WHERE id = ${id} AND task_id = ${String(task.id)}`).length > 0;
     }
     return /^(?:task:|contract:revision:|role_snapshots:|task_tools:|task_logs:|github_effects:)/.test(ref);
   }
-  private read(run: Row, task: Row, role: string, args: any) {
+  private async read(run: Row, task: Row, role: string, args: any) {
     const offset = args.offset ?? 0;
     if (!Number.isSafeInteger(offset) || offset < 0) return refusal('invalid_offset');
-    const ref = String(args.ref ?? ''), missing = { error: 'task_record_not_found', ref, instruction: 'Use an offered task_history source, task:' + task.id + ' or contract:revision:' + (this.store.get('SELECT revision FROM task_records WHERE task_id=?', task.id)?.revision ?? 0) };
-    if (!this.visible(task, run, role, ref)) return missing;
-    let source: unknown; try { source = traceSource(this.store, String(task.id), ref, taskTraceAccess(this.store, { ...task, active_role: role, trace_run_id: run.id })); } catch { return missing; }
+    const [record] = await this.store.pg.sql`SELECT revision FROM task_records WHERE task_id=${String(task.id)}`;
+    const ref = String(args.ref ?? ''), missing = { error: 'task_record_not_found', ref, instruction: 'Use an offered task_history source, task:' + task.id + ' or contract:revision:' + (record?.revision ?? 0) };
+    if (!await this.visible(task, run, role, ref)) return missing;
+    let source: unknown; try { source = await traceSource(this.store, String(task.id), ref, await taskTraceAccess(this.store, { ...task, active_role: role, trace_run_id: run.id })); } catch { return missing; }
     const text = JSON.stringify(source), version = contentHash(source);
-    traceEvent(this.store, String(task.id), 'role_record_read', { role, ref, offset, version, via: 'gateway' }, String(run.id), 'role:' + role, [ref]);
+    await traceEvent(this.store, String(task.id), 'role_record_read', { role, ref, offset, version, via: 'gateway' }, String(run.id), 'role:' + role, [ref]);
     return { ref, content: text.slice(offset, offset + 16000), next_offset: offset + 16000 < text.length ? offset + 16000 : null, version };
   }
   /** MCP JSON-RPC over any transport: initialize, tools/list and tools/call for the token's run. */
@@ -166,7 +174,7 @@ export class TaskToolGateway {
     const id = message?.id ?? null, method = message?.method;
     try {
       if (method === 'initialize') return { jsonrpc: '2.0', id, result: { protocolVersion: message.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'bot-task-gateway', version: String(roleRunProtocol.version) } } };
-      if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: this.catalog(token).map(t => ({ name: t.function.name, description: t.function.description, inputSchema: t.function.parameters })) } };
+      if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: (await this.catalog(token)).map(t => ({ name: t.function.name, description: t.function.description, inputSchema: t.function.parameters })) } };
       if (method === 'tools/call') { const value = await this.call(token, { tool: message.params?.name, arguments: message.params?.arguments ?? {} }); return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(value) }], isError: !!value?.error } }; }
       return { jsonrpc: '2.0', id, error: { code: -32601, message: 'method_not_found' } };
     } catch (error) { return { jsonrpc: '2.0', id, error: { code: -32603, message: String((error as any).code ?? 'gateway_error') } }; }

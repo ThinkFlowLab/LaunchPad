@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   deleteFeedbackEntry,
   feedbackSettings,
@@ -29,17 +29,17 @@ import { basicTools, defaultPermissions, fullPermissions, permissionTools, updat
 import { filterPlatformTools, NATIVE_CLI_REPLACED_TOOLS } from '../../../../dist/harness/container-session.js';
 import { groupConsolidationTools, personalConsolidationTools, projectConsolidationTools } from '../../../../dist/memory/consolidation-tools.js';
 
-function createDiskStore(t) {
+async function createDiskStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'feedback-ut-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
   t.after(() => {
     try { store.close(); } catch {}
     rmSync(dir, { recursive: true, force: true });
   });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01')", store.secrets.seal({ token: 'ghp_AccountSecretToken1234567890123456' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01')", store.secrets.seal({ token: 'ghp_AccountSecretToken1234567890123456' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store,
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,?,?,'2026-01-01')",
     'https://user:pass1234@model.invalid/v1/chat?api_key=leak#frag',
     'fixture-model',
@@ -89,24 +89,25 @@ const validArgs = (overrides = {}) => ({
   ...overrides,
 });
 
-test('plaintext .json.gz atomic write, 0o600 permissions, gunzip without master key, and lightweight SQLite index schema', t => {
-  const { dir, store } = createDiskStore(t);
-  const obs = executeSubmitFeedback({
+test('plaintext .json.gz atomic write, 0o600 permissions, gunzip without master key, and lightweight index schema', async t => {
+  const { dir, store } = await createDiskStore(t);
+  const obs = (await executeSubmitFeedback({
     store,
     idempotencyScope: 'ut:plaintext',
     snapshot: () => sampleSnapshot(),
-  }, validArgs());
+  }, validArgs()));
   assert.equal(obs.accepted, true);
   assert.equal(obs.deduplicated, false);
   assert.equal(obs.remaining_in_run, 2);
   assert.ok(obs.feedback_id);
 
-  // SQLite index table has zero large body or snapshot columns
-  const cols = store.all('PRAGMA table_info(feedback_entries)').map(c => c.name);
+  // The index table has zero large body or snapshot columns
+  const cols = (await store.pg.sql`SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'feedback_entries'`).map(c => c.column_name);
+  assert.ok(cols.includes('payload_sha256'));
   for (const forbidden of ['context', 'problem', 'suggestion', 'environment_snapshot', 'payload', 'body']) {
-    assert.equal(cols.includes(forbidden), false, `feedback_entries must not store ${forbidden} in SQLite`);
+    assert.equal(cols.includes(forbidden), false, `feedback_entries must not store ${forbidden}`);
   }
-  const row = getFeedbackEntry(store, obs.feedback_id);
+  const row = (await getFeedbackEntry(store, obs.feedback_id));
   assert.ok(row);
   assert.ok(Buffer.byteLength(JSON.stringify(row), 'utf8') < 1024);
 
@@ -125,8 +126,8 @@ test('plaintext .json.gz atomic write, 0o600 permissions, gunzip without master 
   assert.equal(readFeedbackPayload(store, row.id, row.payload_sha256).id, row.id);
 });
 
-test('readFeedbackPayload fails closed with 409 feedback_payload_corrupt on tamper, missing file, symlink, or corrupt gzip', t => {
-  const { dir, store } = createDiskStore(t);
+test('readFeedbackPayload fails closed with 409 feedback_payload_corrupt on tamper, missing file, symlink, or corrupt gzip', async t => {
+  const { dir, store } = await createDiskStore(t);
   const submit = key => executeSubmitFeedback({
     store,
     idempotencyScope: 'ut:corrupt:' + key,
@@ -134,8 +135,8 @@ test('readFeedbackPayload fails closed with 409 feedback_payload_corrupt on tamp
   }, validArgs({ title: 'Case ' + key }));
 
   // 1. Tampered byte -> sha256 mismatch
-  const r1 = submit('tamper');
-  const row1 = getFeedbackEntry(store, r1.feedback_id);
+  const r1 = await submit('tamper');
+  const row1 = (await getFeedbackEntry(store, r1.feedback_id));
   const p1 = join(dir, 'feedback', row1.payload_relpath);
   const buf = Buffer.from(readFileSync(p1));
   buf[buf.length - 1] ^= 0xff;
@@ -143,14 +144,14 @@ test('readFeedbackPayload fails closed with 409 feedback_payload_corrupt on tamp
   assert.throws(() => readFeedbackPayload(store, row1.id, row1.payload_sha256), err => err.status === 409 && err.code === 'feedback_payload_corrupt');
 
   // 2. Missing file
-  const r2 = submit('missing');
-  const row2 = getFeedbackEntry(store, r2.feedback_id);
+  const r2 = await submit('missing');
+  const row2 = (await getFeedbackEntry(store, r2.feedback_id));
   rmSync(join(dir, 'feedback', row2.payload_relpath));
   assert.throws(() => readFeedbackPayload(store, row2.id, row2.payload_sha256), err => err.status === 409 && err.code === 'feedback_payload_corrupt');
 
   // 3. Symlink replacement -> O_NOFOLLOW ELOOP rejected
-  const r3 = submit('symlink');
-  const row3 = getFeedbackEntry(store, r3.feedback_id);
+  const r3 = await submit('symlink');
+  const row3 = (await getFeedbackEntry(store, r3.feedback_id));
   const p3 = join(dir, 'feedback', row3.payload_relpath);
   const decoy = join(dir, 'decoy.gz');
   writeFileSync(decoy, readFileSync(p3));
@@ -159,28 +160,28 @@ test('readFeedbackPayload fails closed with 409 feedback_payload_corrupt on tamp
   assert.throws(() => readFeedbackPayload(store, row3.id, row3.payload_sha256), err => err.status === 409 && err.code === 'feedback_payload_corrupt');
 
   // 4. Corrupt non-gzip payload even if sha256 matches
-  const r4 = submit('badgzip');
-  const row4 = getFeedbackEntry(store, r4.feedback_id);
+  const r4 = await submit('badgzip');
+  const row4 = (await getFeedbackEntry(store, r4.feedback_id));
   const p4 = join(dir, 'feedback', row4.payload_relpath);
   const junk = Buffer.from('not-a-gzip-stream');
   writeFileSync(p4, junk);
   assert.throws(() => readFeedbackPayload(store, row4.id, '0'.repeat(64)), err => err.status === 409 && err.code === 'feedback_payload_corrupt');
 
   // Deleting an entry removes both index row and file
-  const r5 = submit('delete');
-  const row5 = getFeedbackEntry(store, r5.feedback_id);
+  const r5 = await submit('delete');
+  const row5 = (await getFeedbackEntry(store, r5.feedback_id));
   const p5 = join(dir, 'feedback', row5.payload_relpath);
   assert.equal(existsSync(p5), true);
-  deleteFeedbackEntry(store, row5.id, 'admin');
-  assert.equal(getFeedbackEntry(store, row5.id), null);
+  (await deleteFeedbackEntry(store, row5.id, 'admin'));
+  assert.equal((await getFeedbackEntry(store, row5.id)), null);
   assert.equal(existsSync(p5), false);
 });
 
-test('deep redaction strips configured keys, tokens, PEM, Bearer, URL credentials; writeFeedbackPayload fails closed on raw secret', t => {
-  const { dir, store } = createDiskStore(t);
+test('deep redaction strips configured keys, tokens, PEM, Bearer, URL credentials; writeFeedbackPayload fails closed on raw secret', async t => {
+  const { dir, store } = await createDiskStore(t);
   const extraSecret = 'extra-run-secret-value-999888777';
   const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----';
-  const obs = executeSubmitFeedback({
+  const obs = (await executeSubmitFeedback({
     store,
     idempotencyScope: 'ut:redact',
     extraSecrets: [extraSecret],
@@ -192,10 +193,10 @@ test('deep redaction strips configured keys, tokens, PEM, Bearer, URL credential
     suggestion: `Remove PEM block:\n${pem}`,
     evidence_refs: ['https://bob:topsecret@example.invalid/trace'],
     idempotency_key: 'idem-sk-super-secret-model-key-99887766',
-  }));
+  })));
   assert.equal(obs.accepted, true);
   // Replaying with the same secret-bearing idempotency_key still deduplicates against the redacted index value
-  const deduped = executeSubmitFeedback({
+  const deduped = (await executeSubmitFeedback({
     store,
     idempotencyScope: 'ut:redact',
     extraSecrets: [extraSecret],
@@ -203,11 +204,11 @@ test('deep redaction strips configured keys, tokens, PEM, Bearer, URL credential
   }, validArgs({
     title: 'Key leak sk-super-secret-model-key-99887766 in title',
     idempotency_key: 'idem-sk-super-secret-model-key-99887766',
-  }));
+  })));
   assert.equal(deduped.accepted, true);
   assert.equal(deduped.deduplicated, true);
   assert.equal(deduped.feedback_id, obs.feedback_id);
-  const row = getFeedbackEntry(store, obs.feedback_id);
+  const row = (await getFeedbackEntry(store, obs.feedback_id));
   assert.equal(row.idempotency_key.includes('sk-super-secret-model-key-99887766'), false, 'idempotency_key in SQLite index must be redacted');
   const rawJson = gunzipSync(readFileSync(join(dir, 'feedback', row.payload_relpath))).toString('utf8');
   const serialized = JSON.stringify(row) + '\n' + rawJson;
@@ -239,8 +240,8 @@ test('deep redaction strips configured keys, tokens, PEM, Bearer, URL credential
   assert.equal(existsSync(join(dir, 'feedback', badId.slice(0, 2), `${badId}.json.gz`)), false);
 });
 
-test('validation, size limits, idempotency replay, per-run cap, hourly sliding limit, disk guard, and toggle all return non-fatal observations', t => {
-  const { store } = createDiskStore(t);
+test('validation, size limits, idempotency replay, per-run cap, hourly sliding limit, disk guard, and toggle all return non-fatal observations', async t => {
+  const { store } = await createDiskStore(t);
   let clock = Date.parse('2026-11-24T10:00:00.000Z');
   const ctx = (scope, extra = {}) => ({
     store,
@@ -251,74 +252,74 @@ test('validation, size limits, idempotency replay, per-run cap, hourly sliding l
   });
 
   // Validation errors never throw
-  assert.equal(executeSubmitFeedback(ctx('val'), null).error, 'feedback_invalid_arguments');
-  assert.equal(executeSubmitFeedback(ctx('val'), { ...validArgs(), extra: 1 }).error, 'feedback_unknown_field');
-  assert.equal(executeSubmitFeedback(ctx('val'), validArgs({ category: 'bogus' })).error, 'feedback_invalid_field');
-  assert.equal(executeSubmitFeedback(ctx('val'), validArgs({ severity: 'critical' })).error, 'feedback_invalid_field');
-  assert.equal(executeSubmitFeedback(ctx('val'), validArgs({ title: 'x'.repeat(MAX_FEEDBACK_TITLE_CHARS + 1) })).error, 'feedback_field_too_long');
-  assert.equal(executeSubmitFeedback(ctx('val'), validArgs({ problem: 'a'.repeat(MAX_FEEDBACK_FIELD_BYTES + 1) })).error, 'feedback_field_too_large');
-  assert.equal(executeSubmitFeedback(ctx('val'), validArgs({ evidence_refs: Array.from({ length: MAX_FEEDBACK_EVIDENCE_ITEMS + 1 }, (_, i) => 'e' + i) })).error, 'feedback_field_too_long');
+  assert.equal((await executeSubmitFeedback(ctx('val'), null)).error, 'feedback_invalid_arguments');
+  assert.equal((await executeSubmitFeedback(ctx('val'), { ...validArgs(), extra: 1 })).error, 'feedback_unknown_field');
+  assert.equal((await executeSubmitFeedback(ctx('val'), validArgs({ category: 'bogus' }))).error, 'feedback_invalid_field');
+  assert.equal((await executeSubmitFeedback(ctx('val'), validArgs({ severity: 'critical' }))).error, 'feedback_invalid_field');
+  assert.equal((await executeSubmitFeedback(ctx('val'), validArgs({ title: 'x'.repeat(MAX_FEEDBACK_TITLE_CHARS + 1) }))).error, 'feedback_field_too_long');
+  assert.equal((await executeSubmitFeedback(ctx('val'), validArgs({ problem: 'a'.repeat(MAX_FEEDBACK_FIELD_BYTES + 1) }))).error, 'feedback_field_too_large');
+  assert.equal((await executeSubmitFeedback(ctx('val'), validArgs({ evidence_refs: Array.from({ length: MAX_FEEDBACK_EVIDENCE_ITEMS + 1 }, (_, i) => 'e' + i) }))).error, 'feedback_field_too_long');
   // Combined > 64 KiB (each individual field <= 16 KiB and evidence_refs <= 20 items of <= 512 chars, using 3-byte UTF-8 chars to cross 64 KiB)
   const bigChunk = 'x'.repeat(16 * 1024);
   const multiByteEvidence = Array.from({ length: 20 }, (_, i) => `ev-${i}-` + '中'.repeat(400));
-  const overTotal = executeSubmitFeedback(ctx('val'), validArgs({
+  const overTotal = (await executeSubmitFeedback(ctx('val'), validArgs({
     context: bigChunk,
     problem: bigChunk,
     suggestion: bigChunk,
     evidence_refs: multiByteEvidence,
-  }));
+  })));
   assert.equal(overTotal.accepted, false);
   assert.equal(overTotal.error, 'feedback_payload_too_large');
   assert.equal(MAX_FEEDBACK_TOTAL_BYTES, 64 * 1024);
 
   // Per-run cap (default 3) + idempotency deduplication does NOT consume extra quota
-  const s1 = executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'One', idempotency_key: 'k1' }));
-  const s2 = executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Two', idempotency_key: 'k2' }));
-  const s3 = executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Three', idempotency_key: 'k3' }));
+  const s1 = (await executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'One', idempotency_key: 'k1' })));
+  const s2 = (await executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Two', idempotency_key: 'k2' })));
+  const s3 = (await executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Three', idempotency_key: 'k3' })));
   assert.deepEqual([s1.remaining_in_run, s2.remaining_in_run, s3.remaining_in_run], [2, 1, 0]);
   // Replaying k1 even when 3/3 used still deduplicates cleanly
-  const replay = executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'One retry', idempotency_key: 'k1' }));
+  const replay = (await executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'One retry', idempotency_key: 'k1' })));
   assert.equal(replay.accepted, true);
   assert.equal(replay.deduplicated, true);
   assert.equal(replay.feedback_id, s1.feedback_id);
   assert.equal(replay.remaining_in_run, 0);
   // 4th distinct call rejected cleanly
-  const overCap = executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Four', idempotency_key: 'k4' }));
+  const overCap = (await executeSubmitFeedback(ctx('run:cap'), validArgs({ title: 'Four', idempotency_key: 'k4' })));
   assert.equal(overCap.accepted, false);
   assert.equal(overCap.error, 'feedback_run_limit_reached');
 
   // Hourly sliding-window rate limit per project
   clock += 2 * 3600_000;
-  const h1 = executeSubmitFeedback(ctx('run:h1', { hourlyLimit: 2 }), validArgs({ title: 'H1' }));
-  const h2 = executeSubmitFeedback(ctx('run:h2', { hourlyLimit: 2 }), validArgs({ title: 'H2' }));
-  const h3 = executeSubmitFeedback(ctx('run:h3', { hourlyLimit: 2 }), validArgs({ title: 'H3' }));
+  const h1 = (await executeSubmitFeedback(ctx('run:h1', { hourlyLimit: 2 }), validArgs({ title: 'H1' })));
+  const h2 = (await executeSubmitFeedback(ctx('run:h2', { hourlyLimit: 2 }), validArgs({ title: 'H2' })));
+  const h3 = (await executeSubmitFeedback(ctx('run:h3', { hourlyLimit: 2 }), validArgs({ title: 'H3' })));
   assert.deepEqual([h1.accepted, h2.accepted, h3.accepted, h3.error], [true, true, false, 'feedback_rate_limited']);
   clock += 61 * 60_000;
-  assert.equal(executeSubmitFeedback(ctx('run:h4', { hourlyLimit: 2 }), validArgs({ title: 'H4' })).accepted, true);
+  assert.equal((await executeSubmitFeedback(ctx('run:h4', { hourlyLimit: 2 }), validArgs({ title: 'H4' }))).accepted, true);
 
   // Disk guard refusal
   store.disk = { check: () => ({ low: true, free: 100, reserve: 1000, total: 10000 }) };
-  const diskRefused = executeSubmitFeedback(ctx('run:disk'), validArgs({ title: 'Disk low' }));
+  const diskRefused = (await executeSubmitFeedback(ctx('run:disk'), validArgs({ title: 'Disk low' })));
   assert.equal(diskRefused.accepted, false);
   assert.equal(diskRefused.error, 'feedback_disk_low');
   store.disk = undefined;
 
   // Global disable toggle
   assert.equal(isFeedbackEnabled(store), true);
-  saveFeedbackSettings(store, 'admin', { enabled: false, max_per_run: 5 });
+  await saveFeedbackSettings(store, 'admin', { enabled: false, max_per_run: 5 });
   assert.deepEqual(feedbackSettings(store), { enabled: false, max_per_run: 5 });
   assert.equal(isFeedbackEnabled(store), false);
-  assert.equal(executeSubmitFeedback(ctx('run:disabled'), validArgs({ title: 'Disabled' })).error, 'feedback_disabled');
+  assert.equal((await executeSubmitFeedback(ctx('run:disabled'), validArgs({ title: 'Disabled' }))).error, 'feedback_disabled');
 });
 
-test('orphan sweep cleans >1h unreferenced .json.gz and .tmp while preserving indexed and recent files', t => {
-  const { dir, store } = createDiskStore(t);
-  const active = executeSubmitFeedback({
+test('orphan sweep cleans >1h unreferenced .json.gz and .tmp while preserving indexed and recent files', async t => {
+  const { dir, store } = await createDiskStore(t);
+  const active = (await executeSubmitFeedback({
     store,
     idempotencyScope: 'ut:sweep',
     snapshot: () => sampleSnapshot(),
-  }, validArgs());
-  const activePath = join(dir, 'feedback', getFeedbackEntry(store, active.feedback_id).payload_relpath);
+  }, validArgs()));
+  const activePath = join(dir, 'feedback', (await getFeedbackEntry(store, active.feedback_id)).payload_relpath);
   const shard = join(dir, 'feedback', 'ab');
   mkdirSync(shard, { recursive: true, mode: 0o700 });
   const oldOrphan = join(shard, 'ab1234567890.json.gz');
@@ -330,7 +331,7 @@ test('orphan sweep cleans >1h unreferenced .json.gz and .tmp while preserving in
   utimesSync(oldTmp, oldTime, oldTime);
   utimesSync(activePath, oldTime, oldTime);
 
-  const swept = sweepOrphanFeedbackFiles(store);
+  const swept = (await sweepOrphanFeedbackFiles(store));
   assert.equal(swept.count, 2);
   assert.equal(swept.failed, 0);
   assert.equal(existsSync(oldOrphan), false);

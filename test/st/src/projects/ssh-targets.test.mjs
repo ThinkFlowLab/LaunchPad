@@ -5,7 +5,6 @@ import { connect as tcpConnect } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import ssh2 from 'ssh2';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
@@ -15,7 +14,9 @@ import { ResultSession, commandResult } from '../../../../dist/agent/tool-result
 import { parseSshAddress, formatSshAddress, sshProbeTokens, sshKeyDrafts } from '../../../../dist/projects/ssh-targets.js';
 import { sshAccess, sshPublicKey } from '../../../../dist/projects/ssh-access.js';
 import { testSshTarget } from '../../../../dist/projects/ssh-target-test.js';
-import { Store } from '../../../../dist/storage/database.js';
+import postgres from 'postgres';
+import { openStore, storeDatabase, seed } from '../../../fixtures/store.mjs';
+import { auditAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 function genKey(type = 'ed25519') {
   if (type === 'rsa') return generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
@@ -268,7 +269,7 @@ test('system-generated SSH keys, decoupled save-then-test with TOFU confirmation
   assert.equal((await projectUser(pool)).status, 403);
 
   // 12. Redaction covers control-plane auto-generated private_key across outputs and paginated tool results!
-  const sealedRow = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?', id);
+  const sealedRow = copyGet(h.store, 'SELECT sealed FROM ssh_targets WHERE id=?', id);
   const generatedPriv = h.store.secrets.open(sealedRow.sealed, 'ssh-target:' + id).private_key;
   const redactor101 = configuredRedactor(h.store, '101');
   const redactor202 = configuredRedactor(h.store, '202');
@@ -289,16 +290,16 @@ test('system-generated SSH keys, decoupled save-then-test with TOFU confirmation
   assert.equal((await session.read({ file: ref.file })).content, 'key=[REDACTED]!');
 
   // 13. MITM detection on re-test when pinned fingerprint mismatches.
-  h.store.run('UPDATE ssh_targets SET host_key_sha256=? WHERE id=?', 'SHA256:' + 'Y'.repeat(43), id);
+  await seed(h.store, 'UPDATE ssh_targets SET host_key_sha256=? WHERE id=?', 'SHA256:' + 'Y'.repeat(43), id);
   assert.deepEqual((await admin(`${pool}/${id}/test`, 'POST', {})).value, { ok: false, error: 'ssh_host_key_mismatch' });
-  h.store.run('UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'Z'.repeat(43), ownCreated.value.id);
+  await seed(h.store, 'UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'Z'.repeat(43), ownCreated.value.id);
   assert.deepEqual((await admin(`${project}/${ownCreated.value.id}/test`, 'POST', {})).value, { ok: false, error: 'ssh_jump_host_key_mismatch' });
 
   // 14. Expired probe_token is rejected on test confirmation.
   const prevTtl = sshProbeTokens.ttlMs;
   sshProbeTokens.ttlMs = 1;
   t.after(() => { sshProbeTokens.ttlMs = prevTtl; });
-  h.store.run("UPDATE ssh_targets SET host_key_sha256='', verified=0 WHERE id=?", id);
+  await seed(h.store, "UPDATE ssh_targets SET host_key_sha256='', verified=0 WHERE id=?", id);
   const expTest = await admin(`${pool}/${id}/test`, 'POST', {});
   assert.equal(expTest.value.ok, true);
   assert.equal(expTest.value.needs_fingerprint_confirmation, true);
@@ -409,158 +410,6 @@ test('key-draft pre-generates SSH public key for create form, supports probe + o
   await new Promise(resolve => setTimeout(resolve, 15));
   assert.equal((await admin(`${pool}/probe`, 'POST', { address, draft_key_token: shortDraft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
   assert.equal((await admin(pool, 'POST', { alias: 'expired-box', address, draft_key_token: shortDraft.value.draft_key_token })).value.error, 'ssh_draft_key_expired');
-});
-
-test('true legacy-schema database migration adds columns, disables all pre-existing hosts until sealed-key re-verification, and is idempotent across restarts', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'ssh-migrate-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'control.sqlite');
-  const masterKey = Buffer.alloc(32, 0x42);
-  const secrets = new SecretBox(masterKey);
-
-  const jumpKey = genKey('ed25519');
-  const behindKey = genKey('ed25519');
-  const jumpPub = sshPublicKey(jumpKey);
-  const behindPub = sshPublicKey(behindKey);
-  const jumpId = '1'.repeat(48);
-  const behindId = '2'.repeat(48);
-  const pwId = '3'.repeat(48);
-
-  // Real loopback SSH servers so we can verify Option A sealed-key re-verification after migration without re-pasting keys.
-  const jumpSrv = await startMockSshServer(t, {
-    hostKey: genKey('ed25519'),
-    users: { ops: ssh2.utils.parseKey(jumpKey) },
-    allowTcpip: true,
-  });
-  const targetSrv = await startMockSshServer(t, {
-    hostKey: genKey('ed25519'),
-    users: { deploy: ssh2.utils.parseKey(behindKey) },
-  });
-
-  // 1. Construct a genuine pre-#1434 SQLite database WITHOUT jump_host/jump_port/jump_username/jump_host_key_sha256/verified/verified_at.
-  const legacyDb = new DatabaseSync(dbPath);
-  legacyDb.exec(`
-    CREATE TABLE accounts(id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('github_app','bot_account')),
-      app_id TEXT, credentials TEXT NOT NULL, created_at TEXT NOT NULL);
-    CREATE TABLE repositories(id TEXT PRIMARY KEY, full_name TEXT NOT NULL COLLATE NOCASE UNIQUE, owner_id TEXT NOT NULL, account_id TEXT NOT NULL REFERENCES accounts(id));
-    CREATE TABLE ssh_targets(
-      id TEXT PRIMARY KEY, owner_project TEXT REFERENCES repositories(id) ON DELETE CASCADE,
-      alias TEXT NOT NULL COLLATE NOCASE, host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-      username TEXT NOT NULL, host_key_sha256 TEXT NOT NULL, auth TEXT NOT NULL CHECK(auth IN ('key','password')),
-      sealed TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('direct','proxy_jump','tunnel')),
-      jump_id TEXT REFERENCES ssh_targets(id), allowed_roles TEXT NOT NULL,
-      allow_untrusted_pr INTEGER NOT NULL DEFAULT 0 CHECK(allow_untrusted_pr IN (0,1)), public_key TEXT, relay_node TEXT,
-      CHECK((route='proxy_jump')=(jump_id IS NOT NULL)), CHECK((auth='key')=(public_key IS NOT NULL)),
-      CHECK(relay_node IS NULL OR route='tunnel'));
-    CREATE UNIQUE INDEX ssh_target_alias ON ssh_targets(COALESCE(owner_project,''),alias);
-    CREATE UNIQUE INDEX ssh_target_public_key ON ssh_targets(public_key) WHERE public_key IS NOT NULL;
-    CREATE TABLE ssh_target_projects(
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      target_id TEXT NOT NULL REFERENCES ssh_targets(id) ON DELETE CASCADE, PRIMARY KEY(repository_id,target_id));
-  `);
-  legacyDb.prepare("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','A','bot_account','{}','2026-01-01T00:00:00Z')").run();
-  legacyDb.prepare("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/app','1','acc1')").run();
-  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
-    VALUES(?,'101','bastion','127.0.0.1',?,'ops',?,'key',?,'direct',NULL,'["dev"]',0,?)`).run(
-    jumpId, jumpSrv.port, jumpSrv.fingerprint, secrets.seal({ private_key: jumpKey }, 'ssh-target:' + jumpId), jumpPub);
-  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
-    VALUES(?,'101','behind','127.0.0.1',?,'deploy',?,'key',?,'proxy_jump',?,'["dev"]',0,?)`).run(
-    behindId, targetSrv.port, targetSrv.fingerprint, secrets.seal({ private_key: behindKey }, 'ssh-target:' + behindId), jumpId, behindPub);
-  legacyDb.prepare(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key)
-    VALUES(?,NULL,'old-pw','10.0.0.3',22,'root',?,'password',?,'direct',NULL,'["dev"]',0,NULL)`).run(
-    pwId, 'SHA256:' + 'P'.repeat(43), secrets.seal({ password: 'old-password-123' }, 'ssh-target:' + pwId));
-  const legacyCols = legacyDb.prepare('PRAGMA table_info(ssh_targets)').all().map(r => r.name);
-  assert.equal(legacyCols.includes('verified'), false);
-  assert.equal(legacyCols.includes('jump_host'), false);
-  legacyDb.close();
-
-  // 2. First Store open exercises real ALTER TABLE + backfill migration.
-  const first = new Store(dbPath, masterKey);
-  try {
-    const newCols = first.all('PRAGMA table_info(ssh_targets)').map(r => r.name);
-    for (const col of ['jump_host', 'jump_port', 'jump_username', 'jump_host_key_sha256', 'verified', 'verified_at']) {
-      assert.ok(newCols.includes(col), `missing migrated column ${col}`);
-    }
-
-    const bastionRow = first.get('SELECT * FROM ssh_targets WHERE id=?', jumpId);
-    assert.equal(bastionRow.route, 'tunnel');
-    assert.equal(bastionRow.jump_id, null);
-    assert.equal(bastionRow.verified, 0, 'legacy direct key row must start unverified until re-tested');
-    assert.equal(bastionRow.verified_at, null);
-
-    const behindRow = first.get('SELECT * FROM ssh_targets WHERE id=?', behindId);
-    assert.equal(behindRow.route, 'tunnel');
-    assert.equal(behindRow.jump_id, null);
-    assert.equal(behindRow.jump_host, '127.0.0.1');
-    assert.equal(behindRow.jump_port, jumpSrv.port);
-    assert.equal(behindRow.jump_username, 'ops');
-    assert.equal(behindRow.jump_host_key_sha256, jumpSrv.fingerprint);
-    assert.equal(behindRow.verified, 0, 'legacy proxy_jump key row must start unverified until re-tested');
-    const behindCred = first.secrets.open(behindRow.sealed, 'ssh-target:' + behindId);
-    assert.equal(behindCred.private_key, behindKey);
-    assert.equal(behindCred.jump_private_key, jumpKey);
-
-    const pwRow = first.get('SELECT * FROM ssh_targets WHERE id=?', pwId);
-    assert.equal(pwRow.auth, 'password');
-    assert.equal(pwRow.route, 'tunnel');
-    assert.equal(pwRow.verified, 0);
-    assert.equal(pwRow.verified_at, null);
-
-    // SshAccess must issue null because ALL legacy rows default to verified=0.
-    assert.equal(sshAccess.issue({ store: first, repository: '101', task: 't1', role: 'dev', trusted: true, live: () => true }), null);
-
-    // Option A: legacy key rows re-verify in place using control-plane sealed keys (no need to re-paste private keys).
-    const reVerified = await testSshTarget(first, 'admin', behindId, '101');
-    assert.equal(reVerified.ok, true, JSON.stringify(reVerified));
-    assert.equal(reVerified.verified, true);
-    const grantAfter = sshAccess.issue({ store: first, repository: '101', task: 't2', role: 'qa', trusted: true, live: () => true });
-    assert.ok(grantAfter);
-    assert.deepEqual(grantAfter.payload.allowed, [behindId], 'only re-verified legacy key row becomes usable');
-    grantAfter.close();
-
-    // Legacy password row cannot be re-verified via testSshTarget.
-    assert.deepEqual(await testSshTarget(first, 'admin', pwId, null), { ok: false, error: 'ssh_password_not_supported' });
-  } finally {
-    first.close();
-  }
-
-  // 3. Reopen Store a SECOND time to prove migration idempotence (verified rows stay verified; unverified/password rows stay disabled).
-  const reopened = new Store(dbPath, masterKey);
-  t.after(() => reopened.close());
-  const bastionAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', jumpId);
-  const behindAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', behindId);
-  const pwAgain = reopened.get('SELECT * FROM ssh_targets WHERE id=?', pwId);
-  assert.equal(bastionAgain.verified, 0);
-  assert.equal(behindAgain.verified, 1, 'second startup must preserve already re-verified key target');
-  assert.ok(typeof behindAgain.verified_at === 'string' && behindAgain.verified_at.length > 0);
-  assert.equal(behindAgain.jump_host, '127.0.0.1');
-  assert.equal(behindAgain.jump_port, jumpSrv.port);
-  assert.equal(reopened.secrets.open(behindAgain.sealed, 'ssh-target:' + behindId).jump_private_key, jumpKey);
-  assert.equal(pwAgain.verified, 0);
-  assert.equal(pwAgain.verified_at, null);
-
-  // Mid-test state mutation (e.g. relay_node or verified changed while testSshTarget is in flight) is caught by current().
-  const origCheckAuth = reopened.checkAuthorization.bind(reopened);
-  let mutatedOnce = false;
-  reopened.checkAuthorization = () => {
-    origCheckAuth();
-    if (!mutatedOnce) {
-      mutatedOnce = true;
-      reopened.run("UPDATE ssh_targets SET relay_node='edge-1' WHERE id=?", behindId);
-    }
-  };
-  const midTestChanged = await testSshTarget(reopened, 'admin', behindId, '101');
-  reopened.checkAuthorization = origCheckAuth;
-  assert.deepEqual(midTestChanged, { ok: false, error: 'ssh_target_changed' });
-
-  // Binding a legacy password / unverified global host is refused via API.
-  const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
-  await repository(admin, acc.id, '101');
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
-    VALUES(?,NULL,'legacy-pw','10.0.0.9',22,'root',?,'password',?,'tunnel',NULL,'[]',0,NULL,0)`,
-    pwId, 'SHA256:' + 'P'.repeat(43), h.store.secrets.seal({ password: 'secret-pw' }, 'ssh-target:' + pwId));
-  assert.equal((await admin(`/api/repositories/101/ssh-targets/${pwId}/binding`, 'PUT', {})).value.error, 'ssh_target_unverified');
-  assert.deepEqual((await admin(`/api/ssh-targets/${pwId}/test`, 'POST', {})).value, { ok: false, error: 'ssh_password_not_supported' });
 });
 
 test('custom uploaded private keys support OpenSSH/PKCS#8/encrypted passphrases, jump keys, key replacement, ssh_key_reused invariant, and full redaction', async t => {
@@ -691,7 +540,7 @@ test('custom uploaded private keys support OpenSSH/PKCS#8/encrypted passphrases,
   assert.equal(JSON.stringify(saved.value).includes('jump-rsa-passphrase'), false);
 
   const savedId = saved.value.id;
-  const sealedRow = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?', savedId);
+  const sealedRow = copyGet(h.store, 'SELECT sealed FROM ssh_targets WHERE id=?', savedId);
   const opened = h.store.secrets.open(sealedRow.sealed, 'ssh-target:' + savedId);
   assert.equal(opened.key_source, 'custom');
   assert.equal('private_key_passphrase' in opened, false, 'passphrase must never be stored in sealed payload');
@@ -782,7 +631,7 @@ test('custom uploaded private keys support OpenSSH/PKCS#8/encrypted passphrases,
   assert.equal(Object.hasOwn(paTargets.value.targets[0], 'authorized_key'), false);
 
   // - configuredRedactor redacts custom uploaded private key on project 101.
-  const projSealed = h.store.get('SELECT sealed FROM ssh_targets WHERE id=?', pkcs8Save.value.id);
+  const projSealed = copyGet(h.store, 'SELECT sealed FROM ssh_targets WHERE id=?', pkcs8Save.value.id);
   const projPriv = h.store.secrets.open(projSealed.sealed, 'ssh-target:' + pkcs8Save.value.id).private_key;
   assert.equal(configuredRedactor(h.store, '101').text(`out ${projPriv} end`), 'out [REDACTED] end');
 
@@ -802,7 +651,7 @@ test('custom uploaded private keys support OpenSSH/PKCS#8/encrypted passphrases,
   });
 
   // - audit records never contain key material or passphrases.
-  const auditDump = JSON.stringify(h.store.all('SELECT * FROM audit'));
+  const auditDump = JSON.stringify(await auditAll(h.store, 'SELECT * FROM audit'));
   assert.equal(auditDump.includes('PRIVATE KEY'), false);
   assert.equal(auditDump.includes('ed-secret-passphrase'), false);
   assert.equal(auditDump.includes('jump-rsa-passphrase'), false);

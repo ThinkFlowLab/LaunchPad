@@ -1,5 +1,6 @@
+import { lockProjectConfiguration, readPolicy, writePolicy } from './repo/configuration.js';
+import { oldRow } from '../tasks/repo/shape.js';
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail } from '../core/security.js';
 import { stop } from '../agent/common.js';
 
@@ -57,10 +58,25 @@ export function derivedCeiling(policy: Row | undefined): Ceiling {
   try { reply = JSON.parse(String(policy.work_settings ?? '{}'))?.reply?.enabled === true; } catch { reply = false; }
   return policy.review_enabled || policy.actions_failures_enabled || reply ? 'issue' : 'read';
 }
-const policyOf = (store: ReadStore, repositoryId: string) => store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
-/** The project's ceiling now. */
-export function projectCeiling(store: ReadStore, repositoryId: string, policy: Row | undefined = policyOf(store, repositoryId)): Ceiling {
+/**
+ * The ceiling a policy row holds. Permission decisions pass the row PostgreSQL has now (readPolicy, or currentCeiling
+ * below) or a task's frozen configuration; listings read many at once (projectCeilings).
+ */
+export function projectCeiling(_store: Store, _repositoryId: string, policy: Row | undefined): Ceiling {
   return isCeiling(policy?.capability_ceiling) ? policy!.capability_ceiling : derivedCeiling(policy);
+}
+/** The project's ceiling now, from PostgreSQL. */
+export async function currentCeiling(store: Store, repositoryId: string): Promise<Ceiling> {
+  return projectCeiling(store, repositoryId, await readPolicy(store, repositoryId));
+}
+/** The ceilings of some projects now, from PostgreSQL in one query (listings); a project without a policy row reads 'read'. */
+export async function projectCeilings(store: Store, repositoryIds: readonly string[]): Promise<Map<string, Ceiling>> {
+  const ids = [...new Set(repositoryIds)];
+  if (!ids.length) return new Map();
+  const rows = await store.pg.sql`SELECT repository_id, capability_ceiling, development_enabled, review_enabled, actions_failures_enabled,
+    work_settings FROM policies WHERE repository_id = ANY(${ids}::text[])`;
+  const found = new Map(rows.map(row => [String(row.repository_id), projectCeiling(store, String(row.repository_id), oldRow(row))]));
+  return new Map(ids.map(id => [id, found.get(id) ?? derivedCeiling(undefined)]));
 }
 
 // The tier each task write needs (#1540). github (github_write) is then checked per route at every call.
@@ -100,22 +116,25 @@ export const ceilingMessage = (needed: Ceiling, ceiling: Ceiling) =>
   `项目能力上限为「${ceilingTitles[ceiling]}」(${ceiling}，${ceilingScopes[ceiling]})，这项操作需要「${ceilingTitles[needed]}」(${needed}，${ceilingScopes[needed]})；项目管理员可以在「项目设置 → 监听与触发」调整。`;
 /** For a running task: stops with `code` (capability_ceiling, or capability_ceiling_lowered from the guard) until a person
  * raises the ceiling and retries it. */
-export function stopAboveCeiling(store: Store, repositoryId: string, needed: Ceiling, code = 'capability_ceiling', policy?: Row): void {
-  const ceiling = projectCeiling(store, repositoryId, policy ?? policyOf(store, repositoryId));
+export async function stopAboveCeiling(store: Store, repositoryId: string, needed: Ceiling, code = 'capability_ceiling', policy?: Row): Promise<void> {
+  const ceiling = projectCeiling(store, repositoryId, policy ?? await readPolicy(store, repositoryId));
   if (!covers(ceiling, needed)) stop(code, 'waiting_permission', ceilingMessage(needed, ceiling));
 }
 /** For an API call: refuses with 403 capability_ceiling, naming the level needed and the project's level. */
-export function assertCeiling(store: Store, repositoryId: string, needed: Ceiling): void {
-  const ceiling = projectCeiling(store, repositoryId);
+export async function assertCeiling(store: Store, repositoryId: string, needed: Ceiling): Promise<void> {
+  const ceiling = await currentCeiling(store, repositoryId);
   if (!covers(ceiling, needed)) fail(403, 'capability_ceiling', 'capability_ceiling', { needed, ceiling, message: ceilingMessage(needed, ceiling) });
 }
 
 /** Sets the ceiling and keeps the former switches equal to it. Lowering it stops affected tasks at their next tool call
  * (capability_ceiling_lowered, see the engine's guard); raising it lets them be retried. */
-export function setCeiling(store: Store, repositoryId: string, level: Ceiling, actor: string): void {
-  const before = projectCeiling(store, repositoryId);
-  store.run('UPDATE policies SET capability_ceiling=?,review_enabled=?,development_enabled=? WHERE repository_id=?', level, Number(covers(level, 'comment')), Number(covers(level, 'develop')), repositoryId);
-  if (before !== level) store.audit(actor, 'policy.capability_ceiling', `${before} -> ${level}`, repositoryId);
+export async function setCeiling(store: Store, repositoryId: string, level: Ceiling, actor: string): Promise<void> {
+  await store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const before = projectCeiling(store, repositoryId, await readPolicy(store, repositoryId));
+    await writePolicy(store, sql, repositoryId, { capability_ceiling: level, review_enabled: Number(covers(level, 'comment')), development_enabled: Number(covers(level, 'develop')) });
+    if (before !== level) store.audit(actor, 'policy.capability_ceiling', `${before} -> ${level}`, repositoryId);
+  });
 }
 /**
  * What the policy API's former switches ask for, as a ceiling, in what they meant before the ladder (#1540): review on means
@@ -128,45 +147,4 @@ export function legacySwitchCeiling(current: Ceiling, review: unknown, developme
   if (development === true) { if (review === false) fail(400, 'invalid_capability_ceiling', 'development_enabled'); level = 'merge'; }
   else if (development === false && covers(level, 'develop')) level = 'issue';
   return level;
-}
-
-/**
- * The tier a ceiling saved before the ladder (#1540) has now: comment covered every Issue and pull request write and
- * Actions (issue now), develop also merging and Contents writes (merge now). What a project could write stays the same.
- */
-export const upgradedCeiling = (level: Ceiling): Ceiling => level === 'comment' ? 'issue' : level === 'develop' ? 'merge' : level;
-const ladderMarker = 'migration:1540:capability-ceiling-ladder';
-/** Once: saved ceilings of projects and trusted organizations move onto the ladder. A fresh database only sets the marker. */
-function migrateCeilingLadder(store: Store): void {
-  if (store.get('SELECT 1 FROM settings WHERE key=?', ladderMarker)) return;
-  store.transaction(() => {
-    for (const policy of store.all("SELECT repository_id,capability_ceiling FROM policies WHERE capability_ceiling IN ('comment','develop')")) {
-      const level = upgradedCeiling(policy.capability_ceiling);
-      store.run('UPDATE policies SET capability_ceiling=? WHERE repository_id=?', level, policy.repository_id);
-      store.audit('system', 'policy.capability_ceiling_migrated', `${policy.capability_ceiling} -> ${level}`, String(policy.repository_id));
-    }
-    if (store.hasTable('trusted_organizations') && store.all('PRAGMA table_info(trusted_organizations)').some(column => column.name === 'capability_ceiling'))
-      for (const row of store.all("SELECT owner_id,capability_ceiling FROM trusted_organizations WHERE capability_ceiling IN ('comment','develop')")) {
-        const level = upgradedCeiling(row.capability_ceiling);
-        store.run('UPDATE trusted_organizations SET capability_ceiling=? WHERE owner_id=?', level, row.owner_id);
-        store.audit('system', 'organization.trust_ceiling_migrated', `${row.owner_id}: ${row.capability_ceiling} -> ${level}`);
-      }
-    store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO NOTHING', ladderMarker, new Date().toISOString());
-  });
-}
-
-export function ceilingStorage(store: Store): void {
-  if (!store.all('PRAGMA table_info(policies)').some(column => column.name === 'capability_ceiling'))
-    store.db.exec('ALTER TABLE policies ADD COLUMN capability_ceiling TEXT');
-  // Saved levels move first; levels derived below are already tiers of the ladder.
-  migrateCeilingLadder(store);
-  const pending = store.all('SELECT * FROM policies WHERE capability_ceiling IS NULL');
-  if (!pending.length) return;
-  store.transaction(() => {
-    for (const policy of pending) {
-      const level = derivedCeiling(policy);
-      store.run('UPDATE policies SET capability_ceiling=?,review_enabled=?,development_enabled=? WHERE repository_id=?', level, Number(covers(level, 'comment')), Number(covers(level, 'develop')), policy.repository_id);
-      store.audit('system', 'policy.capability_ceiling_migrated', level, String(policy.repository_id));
-    }
-  });
 }

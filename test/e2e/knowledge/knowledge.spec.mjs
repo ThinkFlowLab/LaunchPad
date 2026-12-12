@@ -40,8 +40,8 @@ test('real directories, stable file ids, safe previews and mobile version restor
   test.setTimeout(90000);const f=await fixture(page);
   try{
     const base='/api/repositories/101/knowledge-files';await f.admin('/api/repositories/101/notes/old.txt','PUT',{content:'old\r\nfree file\r\n'});
-    f.h.store.db.exec('CREATE TABLE IF NOT EXISTS project_memories(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,fact_key TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,updated_at TEXT NOT NULL)');
-    f.h.store.run("INSERT INTO project_memories VALUES('legacy01','101','legacy',1,?,'2026-01-01T00:00:00Z')",JSON.stringify({kind:'experience',status:'active',body:'old knowledge body',catalog:{title:'原有知识'}}));
+    await f.h.store.pg.sql`INSERT INTO project_memories (id, repository_id, fact_key, revision, data, updated_at)
+      VALUES ('legacy01', '101', 'legacy', 1, ${JSON.stringify({kind:'experience',status:'active',body:'old knowledge body',catalog:{title:'原有知识'}})}, '2026-01-01T00:00:00Z')`;
     await f.login({ throughForm: true });await expect(page).toHaveURL(/\/knowledge$/);await treeFile(page,'old.txt').click();await exact(page,'编辑文件').click();await exact(page,'保存文件').click();
     expect((await f.admin('/api/repositories/101/notes/old.txt')).value.content).toBe('old\r\nfree file\r\n');await exact(page,'← 返回目录').click();
     await createFolder(page,'手册');await treeFolder(page,'手册').click();await expect(panel(page).getByText('这个目录是空的。',{exact:true})).toBeVisible();

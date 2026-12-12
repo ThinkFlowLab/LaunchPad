@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import { managementFixture, query, command } from '../../../fixtures/management-fixture.mjs';
 import { RuleService } from '../../../../dist/rules/service.js';
 import { MAX_SKILL_BUNDLES } from '../../../../dist/roles/skill-library.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
@@ -54,12 +56,12 @@ test('project skill library REST API enforces roles.edit, project isolation, >1 
 
   const { h, admin, member } = await managementFixture(t, { githubUrl });
   // Update repo 101 full_name to acme/alpha so fake GitHub routes match cleanly
-  h.store.run("UPDATE repositories SET full_name='acme/alpha' WHERE id='101'");
+  await seed(h.store, "UPDATE repositories SET full_name='acme/alpha' WHERE id='101'");
 
   const projectAdmin = await member('proj-admin', { repository_ids: ['101'] });
   const otherAdmin = await member('other-admin', { repository_ids: ['201'] });
   const readonlyViewer = await member('viewer', {});
-  const viewerPrincipal = h.store.get('SELECT id FROM principals WHERE user_id=?', readonlyViewer.id).id;
+  const viewerPrincipal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', readonlyViewer.id).id;
   assert.equal((await admin('/api/identity/grants', 'POST', {
     principal_id: viewerPrincipal,
     tenant_id: 'github.com:10',
@@ -177,7 +179,7 @@ test('management assistant queries and commands manage the skill library and sup
   // Seed trusted rule cache for cache-mode skill.import
   const rules = new RuleService(h.store);
   const sha = 'c'.repeat(40);
-  rules.cache('101', sha, {
+  await rules.cache('101', sha, {
     '.agents/skills/pr-checklist/SKILL.md': skillMd('pr-checklist', 'PR checklist from repo.'),
     '.agents/skills/pr-checklist/references/rules.md': '# Rules\n',
   });
@@ -280,14 +282,14 @@ test('in-flight skill.import marks command executing and ignores concurrent resu
     },
   });
   const { h, admin } = await managementFixture(t, { githubUrl });
-  h.store.run("UPDATE repositories SET full_name='acme/alpha' WHERE id='101'");
+  await seed(h.store, "UPDATE repositories SET full_name='acme/alpha' WHERE id='101'");
   const project = { project_id: '101' };
   const rev = (await query(admin, 'list_skills', project)).value.revision;
 
   const pendingImport = command(admin, 'skill.import', project, { path: 'live-gated', source: 'live' }, 'skill-import-inflight', rev);
   await blobEnteredPromise;
 
-  const cmdRow = h.store.get("SELECT id,state FROM management_commands WHERE idempotency_key='skill-import-inflight'");
+  const cmdRow = copyGet(h.store, "SELECT id,state FROM management_commands WHERE idempotency_key='skill-import-inflight'");
   assert.equal(cmdRow.state, 'executing');
 
   // Concurrent resume while the first import is awaiting GitHub must return the executing receipt without starting a second fetch

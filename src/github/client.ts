@@ -1,12 +1,13 @@
 import { createSign } from 'node:crypto';
 import { type Store, type Row } from '../storage/database.js';
 import { digest } from '../core/security.js';
-import { appBucket, blockedUntil, bucketName, clearSecondaryStrikes, installationBucket, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
+import { appBucket, blockedUntil, bucketName, clearSecondaryStrikes, installationBucket, rateLimitOwner, refused, userBucket, utcTime, type Bucket } from './rate-limits.js';
 import { GithubPacerBlockedError, GithubPacerDeferredError, pacingReasonLabel } from './pacer.js';
 import { GithubGatewayNetworkError, revokeInstallationToken, revokedByBot, storeGithubGateway, type GithubGatewayResult } from './gateway.js';
 import { errorBody, networkReason, Redactor, safePath, stop, TaskError } from '../agent/common.js';
 import { installationExecutionDenied } from '../installations/archive.js';
-import { recordAccountActor } from './mentions.js';
+import { recordAccountActor } from '../app/accounts.js';
+import { readAccount } from '../tasks/repo/reads.js';
 
 export { revokeInstallationToken };
 
@@ -83,7 +84,7 @@ export class GitHub {
   // The repository's HTTPS clone URL as GitHub reports it; the Git cache fetches from it without putting the token in it.
   cloneUrl = '';
   // A publication fence runs after guards and quota checks, immediately before a write is sent.
-  beforeWrite?: () => void;
+  beforeWrite?: () => void | Promise<void>;
   // The HTTP status of the latest answer (github_write records it for audit).
   status = 0;
   // The rate-limit windows this client's credentials count against: the App's JWT, and the installation (or the bot
@@ -103,9 +104,9 @@ export class GitHub {
     readonly guard: () => Promise<void>, readonly apiUrl = 'https://api.github.com') {}
   path(suffix = ''): string { return '/repos/' + this.fullName.split('/').map(encodeURIComponent).join('/') + suffix; }
   // The App's JWT lives nine minutes; a client that outlives it signs a new one with the account's current key.
-  private appToken(): string {
+  private async appToken(): Promise<string> {
     if (this.jwt && Date.now() - this.jwtAt < 5 * 60_000) return this.jwt;
-    const account = this.store.get('SELECT * FROM accounts WHERE id=?', this.repository.account_id);
+    const account = await readAccount(this.store, String(this.repository.account_id), true);
     const key = account?.type === 'github_app' ? this.store.secrets.open(account.credentials, `account:${account.id}`).private_key : null;
     if (!key) return stop('github_credentials_missing', 'waiting_configuration', 'GitHub App 账号未保存私钥，请重新配置凭据。');
     this.redactor.add(String(key));
@@ -113,7 +114,7 @@ export class GitHub {
     return this.jwt;
   }
   private async mint(reason: string) {
-    const access = await this.request('POST', `/app/installations/${this.installationId}/access_tokens`, { repository_ids:[Number(this.repository.id)], permissions:this.tokenRequest }, false, this.appToken());
+    const access = await this.request('POST', `/app/installations/${this.installationId}/access_tokens`, { repository_ids:[Number(this.repository.id)], permissions:this.tokenRequest }, false, await this.appToken());
     const token = String(access?.token || ''); if (!token) stop('github_token_missing', 'waiting_permission', `GitHub 未返回安装 ${this.installationId} 的访问令牌。`); this.redactor.add(token);
     this.token = token; this.expiresAt = String(access.expires_at || '');
     this.permissions = access.permissions && typeof access.permissions === 'object' ? access.permissions : { ...this.tokenRequest };
@@ -148,10 +149,13 @@ export class GitHub {
   // replaced: the token a first 401 replaced. GitHub answers 401 for a token that expired or was revoked; an installation
   // token this client minted is then minted again and the request sent once more. Only a second 401 stops the task.
   async request(method: string, path: string, body?: unknown, allow404 = false, token = this.token, allowEmptyRepository = false, snapshotBlob = false, jobLogs = false, replaced?: string, artifactMaxBytes?: number, accept = 'application/vnd.github+json'): Promise<any> {
+    // Sent with the client's own token: a concurrent request may renew it while the checks below wait for PostgreSQL.
+    const own = token === this.token;
     await this.guard();
     this.store?.checkAuthorization();
-    if (this.store && installationExecutionDenied(this.store, String(this.repository.account_id), String(this.repository.id)))
+    if (this.store && await installationExecutionDenied(this.store, String(this.repository.account_id), String(this.repository.id)))
       stop('github_installation_access_revoked', 'waiting_permission', 'GitHub App 安装已暂停、卸载或正在核实范围，等待安装同步确认。');
+    if (own) token = this.token;
     const renewable = !!token && token === this.token && !!this.installationId && !!this.tokenRequest;
     if (renewable) { await this.fresh(); token = this.token; }
     // Short-lived tokens minted via `withPermissions()` belong to the same installation bucket as `this.token`.
@@ -237,7 +241,7 @@ export class GitHub {
       const explain=(message:string,note='')=>this.redactor.text(`GitHub 请求 ${method} ${path} 返回 HTTP ${response.status}${note}`
         +(message?'：'+message:'')+(requestId?`（GitHub 请求 ID：${requestId}）`:''));
       // Without a time from GitHub the task backs off on its own (a minute, doubling up to 15 minutes).
-      if(limited){const now=Date.now(),{until,reported}=gatewayResult.rateLimited ?? refused(this.store,window,response.headers,now,gatewayResult.spec.resource);
+      if(limited){const now=Date.now(),{until,reported}=gatewayResult.rateLimited ?? await refused(this.store,window,response.headers,now,gatewayResult.spec.resource);
         stop('github_rate_limited','retry_wait',explain(said||'rate limit exceeded',reported?`，${utcTime(until)} 后重试`:'，GitHub 未给出恢复时间，稍后重试（每次等待加倍）'),reported?until-now:undefined,window?.key);}
       // The second 401 in a row says which tokens GitHub refused, so a person can tell a revoked installation from a bot fault.
       const again = response.status === 401 && replaced ? this.redactor.text(
@@ -292,7 +296,7 @@ export class GitHub {
   async openRawContent(filePath: string, ref?: string, replaced?: string): Promise<Response> {
     await this.guard();
     this.store?.checkAuthorization();
-    if (this.store && installationExecutionDenied(this.store, String(this.repository.account_id), String(this.repository.id)))
+    if (this.store && await installationExecutionDenied(this.store, String(this.repository.account_id), String(this.repository.id)))
       stop('github_installation_access_revoked', 'waiting_permission', 'GitHub App 安装已暂停、卸载或正在核实范围，等待安装同步确认。');
     let token = this.token;
     const renewable = !!token && !!this.installationId && !!this.tokenRequest;
@@ -349,7 +353,7 @@ export class GitHub {
   // permissions. A Token account uses its own token.
   async withPermissions<T>(permissions:Record<string,string>,use:(token:string,granted:Record<string,string>)=>Promise<T>):Promise<T>{
     if(!this.installationId)return use(this.token,this.permissions);
-    const access=await this.request('POST',`/app/installations/${this.installationId}/access_tokens`,{repository_ids:[Number(this.repository.id)],permissions},false,this.appToken());
+    const access=await this.request('POST',`/app/installations/${this.installationId}/access_tokens`,{repository_ids:[Number(this.repository.id)],permissions},false,await this.appToken());
     const token=String(access?.token||'');if(!token)stop('github_token_missing','waiting_permission',`GitHub 未返回安装 ${this.installationId} 的访问令牌。`);this.redactor.add(token);
     const granted=access.permissions&&typeof access.permissions==='object'?access.permissions:{...permissions};
     try{return await use(token,granted);}finally{await storeGithubGateway(this.store).revokeToken(this.apiUrl,token,{bucket:this.tokenWindow}).catch(()=>false);}
@@ -382,8 +386,8 @@ export class GitHub {
       // A used-up or secondary-limited GraphQL window answers 200 with RATE_LIMITED or secondary/abuse messages.
       const secondaryErr = value.errors.some((e:any)=>/secondary[\s_-]*rate[\s_-]*limit|abuse[\s_-]*(?:detection|detected)/i.test(String(e?.message||'')));
       if(value.errors.some((e:any)=>String(e?.type)==='RATE_LIMITED') || secondaryErr){
-        let until=window?blockedUntil(this.store,window,Date.now(),'graphql'):null;
-        if(secondaryErr && !until){ until = refused(this.store, window, new Headers(), Date.now(), 'graphql').until; }
+        let until=window?await blockedUntil(this.store,window,Date.now(),'graphql'):null;
+        if(secondaryErr && !until){ until = (await refused(this.store, window, new Headers(), Date.now(), 'graphql')).until; }
         stop('github_rate_limited','retry_wait',`GitHub 流控：${window?bucketName(window):'GitHub '}的 GraphQL 额度已用完${until?`，${utcTime(until)} 重置后继续`:'，稍后重试'}。`,until?until-Date.now():undefined,window?.key);
       }
       const denied=value.errors.some((e:any)=>['FORBIDDEN','INSUFFICIENT_SCOPES'].includes(String(e?.type)));
@@ -408,7 +412,7 @@ export class GitHub {
   // requiredPermissions must all be granted; requestedPermissions are taken where the installation has them.
   // Read-only webhook preflight can skip actor identity; task publication keeps the default identity checks.
   async connect(development: boolean, requiredPermissions?: Record<string,string>, requestedPermissions?: Record<string,string>, identifyActor = true): Promise<any> {
-    const account = this.store.get('SELECT * FROM accounts WHERE id=?', this.repository.account_id);
+    const account = await readAccount(this.store, String(this.repository.account_id), true);
     if (!account) stop('github_account_missing', 'waiting_configuration', `仓库 ${this.repository.id} 关联的 GitHub 账号不存在，请重新配置账号。`);
     const secrets = this.store.secrets.open(account!.credentials, `account:${account!.id}`);
     this.fullName = this.repository.full_name;
@@ -416,7 +420,7 @@ export class GitHub {
       if (!secrets.token) stop('github_credentials_missing', 'waiting_configuration', 'GitHub 机器人账号未保存访问令牌，请重新配置凭据。'); this.token = String(secrets.token); this.redactor.add(this.token);
       // The login seen last time names the window until GET /user answers, so a used-up window that stops that very
       // request still says whose it is.
-      this.tokenWindow = userBucket(account!.id, this.store.get("SELECT owner FROM github_rate_limits WHERE bucket=? AND owner IS NOT NULL LIMIT 1", 'user:' + account!.id)?.owner ?? null);
+      this.tokenWindow = userBucket(account!.id, await rateLimitOwner(this.store, String(account!.id)));
       if (identifyActor) {
         const key = account!.id + ':' + digest(this.token), known = actors.get(key);
         if (known && Date.now() - known.at < actorTtlMs) Object.assign(this, { actorId: known.id, actorLogin: known.login });
@@ -463,7 +467,7 @@ export class GitHub {
     if ((identifyActor && !this.actorId) || !this.defaultBranch || !/^[\w.-]+\/[\w.-]+$/.test(this.fullName)) stop('github_repository_invalid',undefined,`GitHub 仓库 ${this.repository.id} 缺少有效的机器人身份、默认分支或仓库全名。`);
     // Remember whom this account acts as (#1104), written only when it changes: a webhook that arrives before the bot's pull
     // request is recorded compares its author with it.
-    if (identifyActor && this.actorId) recordAccountActor(this.store, String(account!.id), this.actorLogin, this.actorId);
+    if (identifyActor && this.actorId) await recordAccountActor(this.store, String(account!.id), this.actorLogin, this.actorId);
     return repo;
   }
   authorEmail(): string {

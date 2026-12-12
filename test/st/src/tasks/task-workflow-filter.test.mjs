@@ -2,19 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
 // #238 API slice: the task list can be narrowed to one work type, which is what the costs down-drill needs.
 // A task's work type is workOf(kind): ordinary "workflow.*" kinds are the single 通用回复 work type.
 test('the task list filters by work type and combines with kind as an intersection', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  const insert = (id, kind, created) => h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+  const insert = async (id, kind, created) => await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
     id, '101', kind, 'succeeded', id, created, created);
-  insert('ri', 'review.issue', '2026-11-01T00:00:00Z');
-  insert('rp', 'review.pr', '2026-11-02T00:00:00Z');
-  insert('di', 'development.issue', '2026-11-03T00:00:00Z');
-  insert('wi', 'workflow.issue', '2026-11-04T00:00:00Z');
-  insert('wp', 'workflow.pr', '2026-11-05T00:00:00Z');
-  insert('rn', 'release.notes', '2026-11-06T00:00:00Z');
+  await insert('ri', 'review.issue', '2026-11-01T00:00:00Z');
+  await insert('rp', 'review.pr', '2026-11-02T00:00:00Z');
+  await insert('di', 'development.issue', '2026-11-03T00:00:00Z');
+  await insert('wi', 'workflow.issue', '2026-11-04T00:00:00Z');
+  await insert('wp', 'workflow.pr', '2026-11-05T00:00:00Z');
+  await insert('rn', 'release.notes', '2026-11-06T00:00:00Z');
   const ids = async query => (await admin('/api/tasks' + query)).value.tasks.map(row => row.id).sort();
 
   // One work type selects exactly the tasks it runs as.

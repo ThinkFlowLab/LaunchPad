@@ -1,3 +1,4 @@
+import { botBranchOwner } from '../review/repo.js';
 import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -161,37 +162,27 @@ export function defaultTaskBotBranch(task: Row, input: any, defaultBranch: strin
   return `bot/task-${task.id}`;
 }
 
-export function resolveTaskBotBranch(
+export async function resolveTaskBotBranch(
   store: Store,
   task: Row,
   input: any,
   requestedBranch: string | undefined,
   defaultBranch: string,
   baseBranch: string,
-): { ok: true; branch: string; ownerTaskId: string; existingPr: Row | null } | { ok: false; error: string; detail: string } {
+): Promise<{ ok: true; branch: string; ownerTaskId: string; existingPr: Row | null } | { ok: false; error: string; detail: string }> {
   const repoId = String(task.repository_id);
-  const ownedTaskPr = store.hasTable('bot_pull_requests')
-    ? store.get(
-        `SELECT b.* FROM bot_pull_requests b
-         LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-         WHERE b.repository_id=? AND b.source_task_id=? AND COALESCE(s.state,'open')='open'
-         ORDER BY b.number DESC LIMIT 1`,
-        repoId,
-        task.id,
-      ) ?? null
-    : null;
+  const sql = store.pg.sql;
+  const [ownedTaskPr] = await sql<Row[]>`SELECT b.* FROM bot_pull_requests b
+    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    WHERE b.repository_id=${repoId} AND b.source_task_id=${String(task.id)} AND coalesce(s.state,'open')='open'
+    ORDER BY b.number DESC LIMIT 1`;
   const adoptedPrNumber = Number.isSafeInteger(Number(input?.bot_pr?.number)) && Number(input.bot_pr.number) > 0
     ? Number(input.bot_pr.number)
     : ownedTaskPr ? Number(ownedTaskPr.number) : null;
-  const adoptedPrRowRaw = adoptedPrNumber && store.hasTable('bot_pull_requests')
-    ? store.get(
-        `SELECT b.*, s.state AS pr_state FROM bot_pull_requests b
-         LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-         WHERE b.repository_id=? AND b.number=?`,
-        repoId,
-        adoptedPrNumber,
-      ) ?? ownedTaskPr
-    : ownedTaskPr;
+  const [savedPr] = adoptedPrNumber ? await sql<Row[]>`SELECT b.*,s.state AS pr_state FROM bot_pull_requests b
+    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    WHERE b.repository_id=${repoId} AND b.number=${adoptedPrNumber}` : [];
+  const adoptedPrRowRaw = savedPr ?? ownedTaskPr ?? null;
   const adoptedPrRow = adoptedPrRowRaw && String(adoptedPrRowRaw.pr_state || 'open').toLowerCase() === 'closed'
     ? null
     : adoptedPrRowRaw;
@@ -215,22 +206,14 @@ export function resolveTaskBotBranch(
       detail: `This task is attached to existing bot PR #${adoptedPrNumber} on branch "${adoptedBranch}". Push to "${adoptedBranch}" (or omit branch) instead of "${branch}".`,
     };
   }
-  const existingOwner = store.hasTable('bot_branches')
-    ? store.get('SELECT task_id FROM bot_branches WHERE repository_id=? AND branch=?', repoId, branch)?.task_id
-    : undefined;
+  const existingOwner = await botBranchOwner(store, repoId, branch);
   const ownerTaskId = adoptedBranch && existingOwner ? String(existingOwner) : String(task.id);
   if (existingOwner && String(existingOwner) !== String(task.id) && !adoptedBranch) {
     // Allow reclaiming a deterministic per-baseline branch ONLY if no other open bot PR currently holds it.
-    const openOtherPr = store.hasTable('bot_pull_requests')
-      ? store.get(
-          `SELECT b.number, b.source_task_id FROM bot_pull_requests b
-           LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-           WHERE b.repository_id=? AND b.branch=? AND b.source_task_id<>? AND COALESCE(s.state,'open')='open' LIMIT 1`,
-          repoId,
-          branch,
-          task.id,
-        )
-      : undefined;
+    const [openOtherPr] = await sql<Row[]>`SELECT b.number,b.source_task_id FROM bot_pull_requests b
+      LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+      WHERE b.repository_id=${repoId} AND b.branch=${branch} AND b.source_task_id<>${String(task.id)}
+        AND coalesce(s.state,'open')='open' LIMIT 1`;
     if (openOtherPr || branch !== defaultBranchForTask) {
       return {
         ok: false,
@@ -464,7 +447,7 @@ export async function pushCandidateCommitViaGit(options: {
   writeToken?: string;
   workflowFiles: string[];
   redactor: Redactor;
-  beforePush?: () => void;
+  beforePush?: () => void | Promise<void>;
 }): Promise<string | null> {
   const cloneUrl = validateCloneUrl(options.github.cloneUrl);
   if (!cloneUrl) return null;
@@ -568,7 +551,7 @@ export async function pushCandidateCommitViaGit(options: {
       stop('branch_disappeared', 'needs_replan', `待更新的分支 ${options.branch} 已不存在。`);
     }
 
-    options.beforePush?.();
+    await options.beforePush?.();
     const leaseSpec = `--force-with-lease=refs/heads/${options.branch}:${options.expectedRemoteSha ?? ''}`;
     const pushed = await options.github.paceWrite(
       () => runGit(

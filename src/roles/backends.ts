@@ -6,13 +6,15 @@ import {
   type AgentToolCli,
 } from '../harness/agent-tools.js';
 import { subscriptionStatusView, type CliConfigSnapshot } from '../harness/subscription.js';
-import { openModel, selectedModel, visibleModel } from '../agent/model.js';
+import { openModel, readVisibleModel, selectedModel, servesProject } from '../agent/model.js';
+import { readModel } from '../models/repo.js';
+import { oldRows } from '../tasks/repo/shape.js';
 import { stop, TaskError } from '../agent/common.js';
 import { modelProtocol } from '../models/catalog.js';
 import { testUpstreamModel } from '../app/model-probe.js';
 import { type Json } from '../core/security.js';
 import { harnesses, listedHarnesses, type RegisteredRoleHarness } from './harness.js';
-import { roleConfiguration } from './definition.js';
+import { liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 
 export const recommendedBackend = 'pi';
 const names: Record<string, string> = {
@@ -76,7 +78,7 @@ const emptyConnectivity = (): ModelConnectivityStatus => ({
   detail: null,
 });
 
-export function recordModelProbeResult(store: Store, modelRow: Row, probe: Json): ModelConnectivityStatus {
+export async function recordModelProbeResult(store: Store, modelRow: Row, probe: Json): Promise<ModelConnectivityStatus> {
   const checkedAt = new Date().toISOString();
   const ok = probe.ok === true;
   const httpStatus = typeof probe.status === 'number' ? probe.status : null;
@@ -94,11 +96,7 @@ export function recordModelProbeResult(store: Store, modelRow: Row, probe: Json)
     version: Number(modelRow.version ?? 1),
     model_updated_at: String(modelRow.updated_at ?? ''),
   };
-  store.run(
-    'INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-    'model_probe:' + String(modelRow.id),
-    JSON.stringify(entry),
-  );
+  await store.settings.set(`model_probe:${String(modelRow.id)}`, entry);
   return {
     state: ok ? 'ok' : 'failed',
     source: 'probe',
@@ -117,12 +115,12 @@ const connectivityFailStates = new Set(['http_error', 'transport_error', 'invali
 const connectivityTerminalStates = new Set([...connectivityOkStates, ...connectivityFailStates]);
 const connectivityTailScanLimit = 64;
 
-export function modelConnectivity(
+export async function modelConnectivity(
   store: Store,
   repositoryId: string | null,
   modelRow: Row | null | undefined,
   cache?: Map<string, ModelConnectivityStatus>,
-): ModelConnectivityStatus {
+): Promise<ModelConnectivityStatus> {
   if (!modelRow?.id) return emptyConnectivity();
   const modelId = String(modelRow.id);
   const modelName = String(modelRow.model_name ?? '');
@@ -133,10 +131,10 @@ export function modelConnectivity(
   if (cached) return cached;
 
   let probeCandidate: ModelConnectivityStatus | null = null;
-  const savedProbeRaw = store.get('SELECT value FROM settings WHERE key=?', 'model_probe:' + modelId)?.value;
-  if (savedProbeRaw) {
+  const savedProbe = store.settings.get(`model_probe:${modelId}`);
+  if (savedProbe) {
     try {
-      const saved = JSON.parse(String(savedProbeRaw));
+      const saved = savedProbe as Record<string, any>;
       if (saved && saved.version === version && saved.model_updated_at === updatedAt && typeof saved.checked_at === 'string') {
         probeCandidate = {
           state: saved.ok === true ? 'ok' : 'failed',
@@ -153,33 +151,16 @@ export function modelConnectivity(
   }
 
   let relayCandidate: ModelConnectivityStatus | null = null;
-  if (repositoryId && store.hasTable('model_requests')) {
-    // Fast path: inspect the single newest request through model_request_repo_model(repository_id,model_id,requested_at).
-    // If it is still in flight (`pending`) or locally interrupted, bound the fallback walk to at most 64 tail rows so
-    // an unindexed state predicate can never turn into a full-history random table scan across tens of thousands of rows.
-    const latest = store.get(
-      `SELECT state, http_status, requested_at, finished_at
-         FROM model_requests
-        WHERE repository_id=? AND model_id=? AND requested_at>=?
-        ORDER BY requested_at DESC, rowid DESC LIMIT 1`,
-      repositoryId,
-      modelId,
-      updatedAt,
-    );
-    let req: Row | undefined = latest && connectivityTerminalStates.has(String(latest.state ?? '')) ? latest : undefined;
-    if (!req && latest) {
-      const recent = store.all(
-        `SELECT state, http_status, requested_at, finished_at
-           FROM model_requests
-          WHERE repository_id=? AND model_id=? AND requested_at>=?
-          ORDER BY requested_at DESC, rowid DESC LIMIT ?`,
-        repositoryId,
-        modelId,
-        updatedAt,
-        connectivityTailScanLimit,
-      );
-      req = recent.find(r => connectivityTerminalStates.has(String(r.state ?? '')));
-    }
+  if (repositoryId) {
+    // The latest finished request since the model last changed (`model_request_repo_model`); ties by id.
+    const sql = store.pg.sql, since = Date.parse(updatedAt);
+    const tail = async (limit: number) => oldRows(await sql`SELECT state, http_status, requested_at, finished_at FROM model_requests
+      WHERE repository_id=${repositoryId} AND model_id=${modelId}
+        ${Number.isNaN(since) ? sql`` : sql`AND requested_at>=${new Date(since)}`}
+      ORDER BY requested_at DESC, id DESC LIMIT ${limit}`);
+    const [latest] = await tail(1);
+    const terminal = (r: Row) => connectivityTerminalStates.has(String(r.state ?? ''));
+    const req = !latest || terminal(latest) ? latest : (await tail(connectivityTailScanLimit)).find(terminal);
     if (req) {
       const reqState = String(req.state ?? '');
       const ok = connectivityOkStates.has(reqState);
@@ -230,19 +211,19 @@ export async function probeRepositoryModel(
   const workflow = options.workflow || 'development.issue';
   let row: Row | undefined;
   if (options.modelId) {
-    row = visibleModel(store, repositoryId, options.modelId);
+    row = await readVisibleModel(store, repositoryId, options.modelId);
     if (!row?.api_key) return stop('role_model_not_available', 'waiting_configuration', `模型 ${options.modelId} 不可用或缺少凭据。`);
   } else if (options.role) {
-    const config = roleConfiguration(store, repositoryId);
+    const config = await liveRoleConfiguration(store, repositoryId);
     const roleDef = config.roles.find(r => r.role_id === options.role);
     if (roleDef?.model_profile_ref?.model_id) {
-      row = visibleModel(store, repositoryId, roleDef.model_profile_ref.model_id);
+      row = await readVisibleModel(store, repositoryId, roleDef.model_profile_ref.model_id);
       if (!row?.api_key) return stop('role_model_not_available', 'waiting_configuration', `角色 ${options.role} 指定的模型不可用或缺少凭据。`);
     }
   }
   if (!row) {
-    const selected = selectedModel(store, repositoryId, workflow);
-    row = visibleModel(store, repositoryId, selected.id);
+    const selected = await selectedModel(store, repositoryId, workflow);
+    row = await readVisibleModel(store, repositoryId, selected.id);
     if (!row?.api_key) return stop('model_not_configured', 'waiting_configuration', '项目尚未配置可用默认模型。');
   }
   const opened = openModel(store, row);
@@ -265,12 +246,21 @@ const cliReasonMessages: Record<string, (label: string, root: string, range: str
     `工具卷中已安装的 ${label} 版本（${versions.join('、') || '无'}）不在兼容范围 ${range} 内。`,
 };
 
-function backendModel(
-  cli: string,
-  store?: Store,
-  repositoryId?: string,
-  connectivityCache?: Map<string, ModelConnectivityStatus>,
-) {
+interface BackendProjectOptions {
+  connectivityCache?: Map<string, ModelConnectivityStatus>;
+  configuration: RoleConfiguration;
+  modelCount: number;
+  defaultModel: () => ReturnType<typeof selectedModel>;
+}
+interface BackendProjectReads {
+  connectivityCache: Map<string, ModelConnectivityStatus>;
+  configuration: RoleConfiguration;
+  modelCount: number;
+  defaultModel: () => Promise<{ model: Awaited<ReturnType<typeof selectedModel>>; row: Row | undefined }>;
+}
+
+/** The model a backend would relay to, with the same default model and configuration as the other rows. */
+async function backendModel(cli: string, store?: Store, repositoryId?: string, project?: BackendProjectReads) {
   let modelCount = store ? 0 : 1;
   let resolvedModel: BackendResolvedModel | null = null;
   let resolvedModelRow: Row | null = null;
@@ -282,19 +272,12 @@ function backendModel(
     return supportedApis.includes(proto.interface_type);
   };
 
-  if (store && repositoryId) {
-    modelCount = Number(
-      store.get(
-        `SELECT count(*) n FROM models m WHERE m.api_key IS NOT NULL AND (m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?))))`,
-        repositoryId,
-        repositoryId,
-      )?.n ?? 0,
-    );
+  if (store && repositoryId && project) {
+    modelCount = project.modelCount;
     try {
-      const opened = selectedModel(store, repositoryId);
-      const row = store.get('SELECT * FROM models WHERE id=?', opened.id) ?? null;
+      const { model, row } = await project.defaultModel();
       if (row && isCompatible(row)) {
-        resolvedModel = { id: String(opened.id), name: String(opened.model), source: 'project' };
+        resolvedModel = { id: String(model.id), name: String(model.model), source: 'project' };
         resolvedModelRow = row;
       } else if (row) {
         modelErrorCode = 'harness_model_api_unsupported';
@@ -303,14 +286,13 @@ function backendModel(
       modelErrorCode = err instanceof TaskError ? err.code : 'model_not_configured';
     }
     if (!resolvedModel) {
-      const config = roleConfiguration(store, repositoryId);
-      const boundRoles = config.roles.filter(
+      const boundRoles = project.configuration.roles.filter(
         r => r.enabled && r.harness_ref.id === cli && r.harness_ref.model_source !== 'local_config',
       );
       if (boundRoles.length > 0) {
-        const rows = boundRoles.map(r =>
-          r.model_profile_ref?.model_id ? visibleModel(store, repositoryId, r.model_profile_ref.model_id) : undefined,
-        );
+        const rows = await Promise.all(boundRoles.map(r =>
+          r.model_profile_ref?.model_id ? readVisibleModel(store, repositoryId, r.model_profile_ref.model_id) : undefined,
+        ));
         if (rows.every(r => Boolean(r?.api_key) && isCompatible(r))) {
           const first = rows[0]!;
           resolvedModel = { id: String(first.id), name: String(first.model_name), source: 'role' };
@@ -324,7 +306,7 @@ function backendModel(
   const modelRelayReady = store && repositoryId ? Boolean(resolvedModel) : modelCount > 0;
   const connectivity =
     store && repositoryId && resolvedModelRow
-      ? modelConnectivity(store, repositoryId, resolvedModelRow, connectivityCache)
+      ? await modelConnectivity(store, repositoryId, resolvedModelRow, project?.connectivityCache)
       : emptyConnectivity();
 
   return { modelCount, modelRelayReady, resolvedModel, connectivity, modelErrorCode, supportedApis };
@@ -340,14 +322,14 @@ function relayUnavailable(label: string, modelCount: number, modelErrorCode?: st
     : '项目尚未配置可用于容器内模型中转的上游模型与凭据。';
 }
 
-function containerCliStatus(
+async function containerCliStatus(
   cli: AgentToolCli,
   store?: Store,
   repositoryId?: string,
   toolsRoot?: string,
   cliConfig?: CliConfigSnapshot | null,
-  connectivityCache?: Map<string, ModelConnectivityStatus>,
-): BackendRuntimeStatus {
+  project?: BackendProjectReads,
+): Promise<BackendRuntimeStatus> {
   const root = toolsRoot ?? process.env.BOT_AGENT_TOOLS_DIR ?? DEFAULT_AGENT_TOOLS_ROOT;
   const inspected = inspectAgentTools(root);
   const info = inspected.clis[cli];
@@ -356,10 +338,10 @@ function containerCliStatus(
   const configOverride = Boolean(process.env[overrideVar]);
   const installedVersions = [...info.compatible_versions, ...info.incompatible_versions];
 
-  const { modelCount, modelRelayReady, resolvedModel, connectivity, modelErrorCode, supportedApis } = backendModel(cli, store, repositoryId, connectivityCache);
+  const { modelCount, modelRelayReady, resolvedModel, connectivity, modelErrorCode, supportedApis } = await backendModel(cli, store, repositoryId, project);
   const localConfigView = subscriptionStatusView(cli, cliConfig);
   const usesLocalConfig = Boolean(
-    store && repositoryId && roleConfiguration(store, repositoryId).roles.some(
+    project?.configuration.roles.some(
       r => r.enabled && r.harness_ref.id === cli && r.harness_ref.model_source === 'local_config',
     ),
   );
@@ -403,13 +385,8 @@ function containerCliStatus(
   };
 }
 
-function acpReleaseStatus(
-  id: typeof icodeProductId | typeof workswarmProductId,
-  store?: Store,
-  repositoryId?: string,
-  toolsRoot?: string,
-  connectivityCache?: Map<string, ModelConnectivityStatus>,
-): BackendRuntimeStatus {
+async function acpReleaseStatus(id: typeof icodeProductId | typeof workswarmProductId, store?: Store, repositoryId?: string, toolsRoot?: string,
+  project?: BackendProjectReads): Promise<BackendRuntimeStatus> {
   const root = toolsRoot ?? process.env.BOT_AGENT_TOOLS_DIR ?? DEFAULT_AGENT_TOOLS_ROOT;
   const inspected = inspectAgentTools(root);
   const info = inspected.clis[id];
@@ -433,7 +410,7 @@ function acpReleaseStatus(
   } else if (reasonCode === 'acp_product_invalid') {
     reason = `无法读取当前选用的 ${name} 版本。请检查工具卷中的安装并重新安装或选用已验证的版本。`;
   }
-  const model = backendModel(id, store, repositoryId, connectivityCache);
+  const model = await backendModel(id, store, repositoryId, project);
   if (info.selected_version && !model.modelRelayReady) {
     reasonCode = model.modelErrorCode ?? 'model_not_configured';
     reason = relayUnavailable(name, model.modelCount, model.modelErrorCode, model.supportedApis);
@@ -478,23 +455,33 @@ function declaredRuntimeStatus(h: RegisteredRoleHarness): BackendRuntimeStatus {
   };
 }
 
-export function agentBackends(
-  store?: Store,
-  repositoryId?: string,
-  toolsRoot?: string,
-  cliConfig?: CliConfigSnapshot | null,
-  connectivityCache: Map<string, ModelConnectivityStatus> = new Map(),
-) {
-  return listedHarnesses()
+export async function agentBackends(store?: Store, repositoryId?: string, toolsRoot?: string, cliConfig?: CliConfigSnapshot | null,
+  options?: BackendProjectOptions) {
+  let project: BackendProjectReads | undefined;
+  if (store && repositoryId) {
+    const sql = store.pg.sql;
+    const [configuration, modelCount] = options ? [options.configuration, options.modelCount] : await Promise.all([
+      liveRoleConfiguration(store, repositoryId),
+      sql`SELECT count(*) n FROM models m WHERE m.api_key IS NOT NULL AND ${servesProject(sql, repositoryId)}`
+        .then(rows => Number(rows[0]?.n ?? 0)),
+    ]);
+    let resolved: ReturnType<BackendProjectReads['defaultModel']> | undefined;
+    const defaultModel = async () => {
+      const model = await (options ? options.defaultModel() : selectedModel(store, repositoryId));
+      return { model, row: await readModel(sql, model.id) };
+    };
+    project = { configuration, modelCount, connectivityCache: options?.connectivityCache ?? new Map(), defaultModel: () => resolved ??= defaultModel() };
+  }
+  return Promise.all(listedHarnesses()
     .sort((a, b) => Number(b.id === recommendedBackend) - Number(a.id === recommendedBackend))
-    .map(h => {
+    .map(async h => {
       // The readiness row comes from what the driver declares (#1042): a tool-volume CLI is inspected there, any other
       // driver that declares workspace execution reports its declaration, and a control-plane driver has no volume to
       // report. Adding a backend no longer means editing a list of two ids.
       const runtime_status = h.id === icodeProductId || h.id === workswarmProductId
-        ? acpReleaseStatus(h.id, store, repositoryId, toolsRoot, connectivityCache)
+        ? await acpReleaseStatus(h.id, store, repositoryId, toolsRoot, project)
         : h.tool_volume
-        ? containerCliStatus(h.tool_volume, store, repositoryId, toolsRoot, cliConfig, connectivityCache)
+        ? await containerCliStatus(h.tool_volume, store, repositoryId, toolsRoot, cliConfig, project)
         // Task tools alone do not place a driver in the project computer: a control-plane driver reports its evidence
         // through the platform and has no workspace install path to describe (#1192 review F2).
         : h.environment === 'workspace' && h.capabilities.raw_evidence === 'task_tools' ? declaredRuntimeStatus(h) : null;
@@ -511,6 +498,6 @@ export function agentBackends(
         integration_issue: null,
         runtime_status,
       };
-    });
+    }));
 }
 export const plannedBackend = (_id: string) => false;

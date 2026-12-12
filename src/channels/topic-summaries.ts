@@ -6,12 +6,15 @@ import { Redactor, TaskError } from '../agent/common.js';
 import { openModel, type RuntimeModel } from '../agent/model.js';
 import { requestModel } from '../agent/gateway.js';
 import { groupAssistant, modelGaps } from '../service-roles/roles.js';
+import { modelCatalog } from '../models/catalog.js';
 import { consolidationSettings, evaluateConsolidationWindow } from '../memory/consolidation-storage.js';
 import { localParts } from '../schedules/time.js';
 import { traceClean } from '../tasks/trace.js';
 import { bindingScope, ChannelServiceBindings, scopeProjects } from './service-bindings.js';
 import { ChannelLedger } from './ledger.js';
 import type { ChannelMembers } from './members.js';
+import { channelGet, channelRun, channelTransaction } from './repo.js';
+import { channelAll } from './repo.js';
 
 export const DEFAULT_TOPIC_SUMMARY_IDLE_MS = 30 * 60_000;
 export const DEFAULT_TOPIC_SUMMARY_CONCURRENCY = 2;
@@ -154,12 +157,12 @@ function enrichParticipants(
 }
 
 /** Structured, multi-filter, cursor-paginated query over local topic summaries (#1508). */
-export function queryTopicSummaries(
+export async function queryTopicSummaries(
   store: Store,
   chatId: string,
   input: TopicSummaryQuery = {},
   options: TopicSummaryQueryOptions = {},
-): Json {
+): Promise<Json> {
   const timezone = options.timezone ?? consolidationSettings(store).timezone;
   const limit = input.limit ?? DEFAULT_QUERY_LIMIT;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_QUERY_LIMIT) fail(400, 'invalid_pagination');
@@ -197,26 +200,20 @@ export function queryTopicSummaries(
     }
   }
 
-  const hasTable = store.hasTable('channel_topic_summaries');
-  const stateRow = store.hasTable('channel_topic_summary_state')
-    ? store.get('SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId)
-    : undefined;
+  const stateRow = await channelGet(store, 'SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId);
   const validState = stateRow && (options.fence === undefined || String(stateRow.authorization_fence) === options.fence)
     ? stateRow
     : undefined;
   const fenceClause = options.fence !== undefined ? ' AND authorization_fence=?' : '';
   const fenceArgs = options.fence !== undefined ? [options.fence] : [];
-  const totalTopics = hasTable
-    ? Number(store.get(`SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=?${fenceClause}`, chatId, ...fenceArgs)?.n ?? 0)
-    : 0;
-  const dirtyTopics = hasTable
-    ? Number(store.get(`SELECT count(*) AS n FROM channel_topic_summaries WHERE chat_id=? AND needs_refresh=1${fenceClause}`, chatId, ...fenceArgs)?.n ?? 0)
-    : 0;
+  // Both counts in one query.
+  const counts = await channelGet(store, `SELECT count(*) AS n,count(*) FILTER (WHERE needs_refresh=1) AS dirty FROM channel_topic_summaries WHERE chat_id=?${fenceClause}`, chatId, ...fenceArgs);
+  const totalTopics = Number(counts?.n ?? 0), dirtyTopics = Number(counts?.dirty ?? 0);
 
   const items: Json[] = [];
   let skippedCorrupt = 0;
-  let exhausted = !hasTable;
-  if (hasTable) {
+  let exhausted = false;
+  {
     const conditions = ['chat_id=?'];
     const args: (string | number)[] = [chatId];
     if (options.fence !== undefined) { conditions.push('authorization_fence=?'); args.push(options.fence); }
@@ -228,12 +225,12 @@ export function queryTopicSummaries(
         ? ' AND (end_time<? OR (end_time=? AND (start_time<? OR (start_time=? AND id<?))))'
         : '';
       const cursorArgs = hasCursor ? [scanEnd, scanEnd, scanStart, scanStart, scanId] : [];
-      const batch = store.all(
+      const batch = (await channelAll(store,
         `SELECT * FROM channel_topic_summaries
          WHERE ${conditions.join(' AND ')}${cursorSql}
          ORDER BY end_time DESC, start_time DESC, id DESC LIMIT 100`,
         ...args, ...cursorArgs,
-      );
+      ));
       if (!batch.length) { exhausted = true; break; }
       for (const row of batch) {
         scanEnd = Number(row.end_time);
@@ -346,20 +343,19 @@ export function queryTopicSummaries(
 }
 
 /** Lightweight recent topic summary index injected only on Pi cold start (bounded <= 16 KiB, skips recalled-dirty shards). */
-export function recentTopicSummaryIndex(
+export async function recentTopicSummaryIndex(
   store: Store,
   chatId: string,
   fence: string,
   options: { namer?: (person: { id: string; tenant: string }) => string | undefined; limit?: number } = {},
-): Json[] {
-  if (!store.hasTable('channel_topic_summaries')) return [];
+): Promise<Json[]> {
   const limit = Math.min(options.limit ?? MAX_INDEX_TOPICS, MAX_INDEX_TOPICS);
-  const rows = store.all(
+  const rows = (await channelAll(store,
     `SELECT * FROM channel_topic_summaries
      WHERE chat_id=? AND authorization_fence=? AND NOT (needs_refresh=1 AND refresh_reason='recalled')
      ORDER BY end_time DESC, start_time DESC, id DESC LIMIT ?`,
     chatId, fence, limit,
-  );
+  ));
   const redactor = configuredRedactor(store);
   const entries: Json[] = [];
   let bytes = 2;
@@ -616,73 +612,70 @@ export class ChannelTopicSummarizer {
     return this.active.size;
   }
 
-  private isChatRunning(chatId: string): boolean {
+  private async isChatRunning(chatId: string): Promise<boolean> {
     if (this.options.isChatBusy?.(chatId)) return true;
-    if (this.store.hasTable('channel_service_turns')
-      && this.store.get("SELECT 1 FROM channel_service_turns WHERE chat_id=? AND state='running'", chatId)) {
-      return true;
-    }
-    return false;
+    return !!(await channelGet(this.store, "SELECT 1 FROM channel_service_turns WHERE chat_id=? AND state='running' LIMIT 1", chatId));
   }
 
-  private inspectPendingWork(chatId: string, binding: Row, fence: string): {
+  /** `state` is the chat's summary state row as read by the tick (any fence); only a row under `fence` counts. */
+  private async inspectPendingWork(chatId: string, binding: Row, fence: string, state: Row | undefined): Promise<{
     hasWork: boolean;
-    state: Row | undefined;
     validState: Row | undefined;
-  } {
-    const state = this.store.get('SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId);
+  }> {
     const validState = state && String(state.authorization_fence) === fence ? state : undefined;
-    const hasDirtyShard = !!this.store.get(
+    if (validState && validState.dirty_from !== null && validState.dirty_to !== null) return { hasWork: true, validState };
+    const hasDirtyShard = !!(await channelGet(this.store,
       'SELECT 1 FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence=? AND needs_refresh=1 LIMIT 1',
       chatId, fence,
-    );
-    if (hasDirtyShard) return { hasWork: true, state, validState };
-    if (validState && validState.dirty_from !== null && validState.dirty_to !== null) {
-      return { hasWork: true, state, validState };
-    }
+    ));
+    if (hasDirtyShard) return { hasWork: true, validState };
     const projects = scopeProjects(this.store, String(binding.principal_id));
-    if (!projects.length) return { hasWork: false, state, validState };
+    if (!projects.length) return { hasWork: false, validState };
     const scopes = [bindingScope(String(binding.id)), ...projects];
     const coveredTime = validState ? Number(validState.covered_time) : 0;
     const coveredId = validState ? String(validState.covered_message_id) : '';
-    const nextMsg = this.ledger.visibleAfter(chatId, { created_at: coveredTime, message_id: coveredId }, scopes, fence, 1);
-    return { hasWork: nextMsg.length > 0, state, validState };
+    // Existence only: the plain message rows, without their resource views.
+    const nextMsg = await this.ledger.liveAfter(chatId, { created_at: coveredTime, message_id: coveredId }, scopes, fence, 1);
+    return { hasWork: nextMsg.length > 0, validState };
   }
 
   /** Periodic scan: launches bounded background topic summaries for idle (>= 30m) or nightly-due bound groups. */
   async tick(now = this.clock()): Promise<{ launched: number; skipped: number }> {
     if (this.stopped || this.ticking || safeShutdown.pausing) return { launched: 0, skipped: 0 };
-    if (!this.store.hasTable('channel_service_bindings') || !this.store.hasTable('channel_topic_summaries')) {
-      return { launched: 0, skipped: 0 };
-    }
     this.ticking = true;
     let launched = 0, skipped = 0;
     try {
       const settings = consolidationSettings(this.store);
       const { inWindow: inNightlyWindow, logicalDay } = evaluateConsolidationWindow(now, settings);
-      const groups = this.store.all(
-        `SELECT h.id AS chat_id
+      // One query for every bound group: its binding row plus what decides a skip without the binding's fence (a running
+      // turn, the last message time) and its summary state row (JSON, read against the fence below).
+      const groups = (await channelAll(this.store,
+        `SELECT b.*,
+                EXISTS(SELECT 1 FROM channel_service_turns t WHERE t.chat_id=h.id AND t.state='running') AS topic_turn_running,
+                (SELECT coalesce(max(m.created_at),0) FROM channel_messages m WHERE m.chat_id=h.id) AS topic_last_message_at,
+                (SELECT row_to_json(s) FROM channel_topic_summary_state s WHERE s.chat_id=h.id) AS topic_state
          FROM channel_service_bindings b
          JOIN channel_chats h ON h.id=b.chat_id
          JOIN channel_connectors c ON c.id=h.connector_id
          WHERE b.enabled=1 AND h.chat_type='group' AND h.state='active'
            AND c.enabled=1 AND c.app_id=h.app_id AND c.installation_tenant=h.installation_tenant
          ORDER BY h.id`,
-      );
-      for (const row of groups) {
+      ));
+      for (const binding of groups) {
         if (this.stopped || safeShutdown.pausing || this.active.size >= this.maxConcurrency) break;
-        const chatId = String(row.chat_id);
-        if (this.active.has(chatId) || this.isChatRunning(chatId)) { skipped++; continue; }
-        const binding = this.bindings.active(chatId);
-        if (!binding) { skipped++; continue; }
-        try { this.bindings.assertUsable(binding); } catch { skipped++; continue; }
-        const fence = this.bindings.fence(chatId);
-        const { hasWork, validState } = this.inspectPendingWork(chatId, binding, fence);
+        const chatId = String(binding.chat_id);
+        if (this.active.has(chatId) || this.options.isChatBusy?.(chatId) || binding.topic_turn_running) { skipped++; continue; }
+        const lastMessageAt = Number(binding.topic_last_message_at ?? 0);
+        const isIdle = lastMessageAt === 0 || (now - lastMessageAt >= this.idleMs);
+        // Neither idle nor in the nightly window: skipped whatever the state says, before the binding checks read anything.
+        if (!isIdle && !inNightlyWindow) { skipped++; continue; }
+        try { await this.bindings.assertUsable(binding); } catch { skipped++; continue; }
+        const fence = await this.bindings.fence(chatId);
+        const state = binding.topic_state == null ? undefined : JSON.parse(String(binding.topic_state)) as Row;
+        const { hasWork, validState } = await this.inspectPendingWork(chatId, binding, fence, state);
         if (!hasWork) { skipped++; continue; }
         if (validState && Number(validState.next_attempt ?? 0) > now) { skipped++; continue; }
 
-        const lastMessageAt = Number(this.store.get('SELECT coalesce(max(created_at), 0) AS t FROM channel_messages WHERE chat_id=?', chatId)?.t ?? 0);
-        const isIdle = lastMessageAt === 0 || (now - lastMessageAt >= this.idleMs);
         const isNightlyDue = inNightlyWindow && (!validState || String(validState.last_nightly_day ?? '') !== logicalDay);
         // No message-count fallback: only summarize when idle >= 30m or during nightly fallback window.
         if (!isIdle && !isNightlyDue) { skipped++; continue; }
@@ -762,57 +755,61 @@ export class ChannelTopicSummarizer {
       rethrowControlStop?: boolean;
     },
   ): Promise<TopicCatchUpResult> {
-    const chat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND chat_type='group' AND state='active'", chatId);
-    const binding = chat ? this.bindings.active(chatId) : undefined;
+    const chat = (await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND chat_type='group' AND state='active'", chatId));
+    const binding = chat ? await this.bindings.active(chatId) : undefined;
     if (!chat || !binding) return { processed_windows: 0, topics_written: 0, skipped: 'binding_inactive' };
-    const connector = this.store.get('SELECT enabled, revision, app_id, installation_tenant FROM channel_connectors WHERE id=?', chat.connector_id);
+    const connector = (await channelGet(this.store, 'SELECT enabled, revision, app_id, installation_tenant FROM channel_connectors WHERE id=?', chat.connector_id));
     if (!connector || !connector.enabled || connector.app_id !== chat.app_id || connector.installation_tenant !== chat.installation_tenant) {
       return { processed_windows: 0, topics_written: 0, skipped: 'connector_disabled' };
     }
-    try { this.bindings.assertUsable(binding); } catch { return { processed_windows: 0, topics_written: 0, skipped: 'binding_unusable' }; }
+    try { await this.bindings.assertUsable(binding); } catch { return { processed_windows: 0, topics_written: 0, skipped: 'binding_unusable' }; }
 
-    const fence = this.bindings.fence(chatId);
+    const fence = await this.bindings.fence(chatId);
     const projects = scopeProjects(this.store, String(binding.principal_id));
     if (!projects.length) return { processed_windows: 0, topics_written: 0, skipped: 'scope_paused' };
-    const modelRow = binding.model_id ? this.store.get('SELECT * FROM models WHERE id=?', binding.model_id) : undefined;
+    const modelRow = binding.model_id ? modelCatalog(this.store).model(String(binding.model_id)) : undefined;
     if (!modelRow?.api_key) return { processed_windows: 0, topics_written: 0, skipped: 'model_not_configured' };
     if (modelGaps(this.store, String(modelRow.id), projects).length) return { processed_windows: 0, topics_written: 0, skipped: 'model_unavailable' };
     const model = openModel(this.store, modelRow);
     const billedRepo = binding.scope === 'repositories' && projects.length === 1 ? projects[0]! : null;
     const scopes = [bindingScope(String(binding.id)), ...projects];
     const timezone = consolidationSettings(this.store).timezone;
-    const namer = this.members?.namer(chat);
+    const namer = await this.members?.namer(chat);
     const maxWindows = trigger === 'nightly' ? 24 : 8;
     const initialRetainedAfter = Number(chat.retained_after ?? 0);
     const initialContextRevision = Number(chat.context_revision ?? 0);
     const initialConnectorRevision = Number(connector.revision ?? 0);
 
-    const checkHardSync = () => {
+    // Inside a commit's transaction these reads run in it, so the commit sees the same sources it checked.
+    const checkHard = async () => {
       if (this.stopped || controller.signal.aborted || opts.externalSignal?.aborted) fail(409, 'topic_summary_cancelled');
       if (trigger !== 'nightly' && safeShutdown.pausing) fail(409, 'topic_summary_paused');
-      const liveChat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'", chatId);
-      if (!liveChat
-        || Number(liveChat.retained_after ?? 0) !== initialRetainedAfter
-        || Number(liveChat.context_revision ?? 0) !== initialContextRevision) {
+      // The chat and its connector in one read (connector columns are NULL when the connector row is gone).
+      const live = (await channelGet(this.store,
+        `SELECT h.retained_after,h.context_revision,h.app_id,h.installation_tenant,c.id AS c_id,c.enabled AS c_enabled,c.revision AS c_revision,
+                c.app_id AS c_app_id,c.installation_tenant AS c_tenant
+         FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=? AND h.state='active'`, chatId));
+      if (!live
+        || Number(live.retained_after ?? 0) !== initialRetainedAfter
+        || Number(live.context_revision ?? 0) !== initialContextRevision) {
         return fail(409, 'conversation_source_changed');
       }
-      const liveConnector = this.store.get('SELECT enabled, revision, app_id, installation_tenant FROM channel_connectors WHERE id=?', liveChat.connector_id);
-      if (!liveConnector
-        || !liveConnector.enabled
-        || Number(liveConnector.revision ?? 0) !== initialConnectorRevision
-        || liveConnector.app_id !== liveChat.app_id
-        || liveConnector.installation_tenant !== liveChat.installation_tenant) {
+      if (live.c_id == null
+        || !live.c_enabled
+        || Number(live.c_revision ?? 0) !== initialConnectorRevision
+        || live.c_app_id !== live.app_id
+        || live.c_tenant !== live.installation_tenant) {
         return fail(403, 'channel_connector_disabled');
       }
-      const liveBinding = this.bindings.active(chatId);
+      const liveBinding = await this.bindings.active(chatId);
       if (!liveBinding) return fail(403, 'channel_service_binding_disabled');
-      this.bindings.assertUsable(liveBinding);
-      if (this.bindings.fence(chatId) !== fence) return fail(409, 'conversation_source_changed');
+      await this.bindings.assertUsable(liveBinding);
+      if (await this.bindings.fence(chatId) !== fence) return fail(409, 'conversation_source_changed');
       const liveProjects = scopeProjects(this.store, String(liveBinding.principal_id));
       if (!liveProjects.length || modelGaps(this.store, model.id, liveProjects).length) return fail(409, 'topic_summary_model_gap');
     };
     const guard = async () => {
-      checkHardSync();
+      await checkHard();
       await opts.externalGuard?.();
     };
 
@@ -826,23 +823,22 @@ export class ChannelTopicSummarizer {
     try {
       await guard();
       // Drop any shards/state derived under a superseded authorization fence.
-      this.store.transaction(() => {
-        checkHardSync();
-        this.store.run('DELETE FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence<>?', chatId, fence);
-        const existingState = this.store.get('SELECT authorization_fence FROM channel_topic_summary_state WHERE chat_id=?', chatId);
-        if (!existingState || String(existingState.authorization_fence) !== fence) {
-          this.store.run(
-            `INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,dirty_from,dirty_to,dirty_revision,last_nightly_day,last_run_at,last_trigger,last_status,last_error,attempts,next_attempt,updated_at)
-             VALUES(?,?,0,'',NULL,NULL,0,NULL,0,NULL,NULL,NULL,0,0,?)
-             ON CONFLICT(chat_id) DO UPDATE SET authorization_fence=excluded.authorization_fence,covered_time=0,covered_message_id='',
-               dirty_from=NULL,dirty_to=NULL,dirty_revision=0,last_nightly_day=NULL,attempts=0,next_attempt=0,last_error=NULL,updated_at=excluded.updated_at`,
-            chatId, fence, this.clock(),
-          );
-        }
+      await channelTransaction(this.store, async () => {
+        await checkHard();
+        await channelRun(this.store, 'DELETE FROM channel_topic_summaries WHERE chat_id=? AND authorization_fence<>?', chatId, fence);
+        // A state row under another fence restarts from scratch; one under this fence stays (the WHERE of the upsert).
+        await channelRun(this.store,
+          `INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,dirty_from,dirty_to,dirty_revision,last_nightly_day,last_run_at,last_trigger,last_status,last_error,attempts,next_attempt,updated_at)
+           VALUES(?,?,0,'',NULL,NULL,0,NULL,0,NULL,NULL,NULL,0,0,?)
+           ON CONFLICT(chat_id) DO UPDATE SET authorization_fence=excluded.authorization_fence,covered_time=0,covered_message_id='',
+             dirty_from=NULL,dirty_to=NULL,dirty_revision=0,last_nightly_day=NULL,attempts=0,next_attempt=0,last_error=NULL,updated_at=excluded.updated_at
+           WHERE channel_topic_summary_state.authorization_fence<>excluded.authorization_fence`,
+          chatId, fence, this.clock(),
+        );
       });
 
       // Phase A: refresh dirty windows (recalled / edited / backfilled into existing windows).
-      const dirtyWindows = this.store.all(
+      const dirtyWindows = (await channelAll(this.store,
         `SELECT window_id,
                 min(CASE WHEN window_start_time>0 THEN window_start_time ELSE start_time END) AS w_start,
                 max(CASE WHEN window_end_time>0 THEN window_end_time ELSE end_time END) AS w_end,
@@ -854,27 +850,28 @@ export class ChannelTopicSummarizer {
          GROUP BY window_id
          ORDER BY w_start ASC`,
         chatId, fence,
-      );
+      ));
       for (const dw of dirtyWindows) {
         if (processedWindows >= maxWindows) break;
-        if (trigger === 'idle' && this.isChatRunning(chatId)) { yielded = true; break; }
+        if (trigger === 'idle' && await this.isChatRunning(chatId)) { yielded = true; break; }
         await guard();
         const windowId = String(dw.window_id);
         const wStart = Number(dw.w_start), wEnd = Number(dw.w_end);
         const wFirstId = String(dw.w_first_id || ''), wLastId = String(dw.w_last_id || '');
         const snapshotDirtyAt = Number(dw.snapshot_dirty_at ?? 0);
-        const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
-        const messages = this.ledger.visibleInWindow(
+        const snapshotSourceVersion = await this.ledger.sourceVersion(chatId);
+        const messages = await this.ledger.visibleInWindow(
           chatId,
           { fromTime: wStart, toTime: wEnd, fromMessageId: wFirstId || undefined, toMessageId: wLastId || undefined },
           scopes, fence, 400,
         );
         if (!messages.length) {
-          this.store.transaction(() => {
-            checkHardSync();
-            const currentDirty = Number(this.store.get('SELECT coalesce(max(coalesce(dirty_at,0)),0) AS d FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId)?.d ?? 0);
+          await channelTransaction(this.store, async () => {
+            await checkHard();
+            await this.lockChat(chatId);
+            const currentDirty = Number((await channelGet(this.store, 'SELECT coalesce(max(coalesce(dirty_at,0)),0) AS d FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId))?.d ?? 0);
             if (currentDirty > snapshotDirtyAt) return;
-            this.store.run('DELETE FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId);
+            await channelRun(this.store, 'DELETE FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId);
           });
           processedWindows++;
           continue;
@@ -889,23 +886,24 @@ export class ChannelTopicSummarizer {
           cursorIdx += slice.raw.length;
         }
         const nowCommit = this.clock();
-        this.store.transaction(() => {
-          checkHardSync();
-          const currentDirty = Number(this.store.get('SELECT coalesce(max(coalesce(dirty_at,0)),0) AS d FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId)?.d ?? 0);
-          const liveMsgs = this.ledger.visibleInWindow(
+        await channelTransaction(this.store, async () => {
+          await checkHard();
+          await this.lockChat(chatId);
+          const currentDirty = Number((await channelGet(this.store, 'SELECT coalesce(max(coalesce(dirty_at,0)),0) AS d FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId))?.d ?? 0);
+          const liveMsgs = await this.ledger.liveInWindow(
             chatId,
             { fromTime: wStart, toTime: wEnd, fromMessageId: wFirstId || undefined, toMessageId: wLastId || undefined },
             scopes, fence, messages.length + 1,
           );
-          if (currentDirty > snapshotDirtyAt || this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd) || !sameMessageIds(liveMsgs, messages)) {
+          if (currentDirty > snapshotDirtyAt || await this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd) || !sameMessageIds(liveMsgs, messages)) {
             // Concurrent edit/recall/backfill landed mid-LLM-call; leave dirty for the next pass so stale text never commits.
             return;
           }
-          this.store.run('DELETE FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId);
+          await channelRun(this.store, 'DELETE FROM channel_topic_summaries WHERE chat_id=? AND window_id=?', chatId, windowId);
           for (let ci = 0; ci < replacementChunks.length; ci++) {
             const chunk = replacementChunks[ci]!;
             const chunkWinId = ci === 0 ? windowId : randomId();
-            topicsWritten += this.insertAnchoredTopics(chatId, chunkWinId, fence, chunk.raw, chunk.anchored, nowCommit);
+            topicsWritten += await this.insertAnchoredTopics(chatId, chunkWinId, fence, chunk.raw, chunk.anchored, nowCommit);
           }
         });
         processedWindows++;
@@ -913,7 +911,7 @@ export class ChannelTopicSummarizer {
 
       // Phase B: backfill gaps outside existing windows (`dirty_from..dirty_to`), paginated so gaps >400 messages are never dropped.
       // Strictly clamped to `(covered_time, covered_message_id)` so Phase B never overlaps Phase C on same-millisecond messages.
-      const stateAfterDirty = this.store.get('SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId);
+      const stateAfterDirty = (await channelGet(this.store, 'SELECT * FROM channel_topic_summary_state WHERE chat_id=?', chatId));
       if (!yielded && processedWindows < maxWindows && stateAfterDirty?.dirty_from !== null && stateAfterDirty?.dirty_to !== null) {
         const dirtyFrom = Number(stateAfterDirty!.dirty_from), dirtyTo = Number(stateAfterDirty!.dirty_to);
         const dirtyRevision = Number(stateAfterDirty!.dirty_revision ?? 0);
@@ -921,7 +919,7 @@ export class ChannelTopicSummarizer {
         const phaseBCoveredId = String(stateAfterDirty!.covered_message_id ?? '');
         const effectiveDirtyTo = Math.min(dirtyTo, phaseBCoveredTime);
         const effectiveToId = effectiveDirtyTo === phaseBCoveredTime && phaseBCoveredId ? phaseBCoveredId : undefined;
-        const existingWindows = this.store.all(
+        const existingWindows = (await channelAll(this.store,
           `SELECT DISTINCT window_id,
                   CASE WHEN window_start_time>0 THEN window_start_time ELSE start_time END AS w_start,
                   CASE WHEN window_end_time>0 THEN window_end_time ELSE end_time END AS w_end,
@@ -930,7 +928,7 @@ export class ChannelTopicSummarizer {
            FROM channel_topic_summaries
            WHERE chat_id=? AND authorization_fence=?`,
           chatId, fence,
-        );
+        ));
         const coveredByWindow = (ts: number, msgId: string) => existingWindows.some(w => {
           const ws = Number(w.w_start), we = Number(w.w_end);
           const wf = String(w.w_first_id || ''), wl = String(w.w_last_id || '');
@@ -946,12 +944,12 @@ export class ChannelTopicSummarizer {
         let abortedGap = false;
         while (!gapExhausted && !yielded && processedWindows < maxWindows) {
           const pageRows = scanAfterId === undefined
-            ? this.ledger.visibleInWindow(
+            ? await this.ledger.visibleInWindow(
                 chatId,
                 { fromTime: scanTime, toTime: effectiveDirtyTo, toMessageId: effectiveToId },
                 scopes, fence, gapPageLimit + 1,
               )
-            : this.ledger.visibleAfter(chatId, { created_at: scanTime, message_id: scanAfterId }, scopes, fence, gapPageLimit + 1)
+            : (await this.ledger.visibleAfter(chatId, { created_at: scanTime, message_id: scanAfterId }, scopes, fence, gapPageLimit + 1))
                 .filter(m => {
                   const ts = Number(m.created_at);
                   return ts < effectiveDirtyTo || (ts === effectiveDirtyTo && (!effectiveToId || String(m.message_id) <= effectiveToId));
@@ -975,29 +973,30 @@ export class ChannelTopicSummarizer {
             let idx = 0;
             while (idx < uncovered.length) {
               if (processedWindows >= maxWindows) { pageComplete = false; break; }
-              if (trigger === 'idle' && this.isChatRunning(chatId)) { yielded = true; pageComplete = false; break; }
+              if (trigger === 'idle' && await this.isChatRunning(chatId)) { yielded = true; pageComplete = false; break; }
               await guard();
               const slice = sliceWindowByBytes(uncovered.slice(idx, idx + this.batchMessages), this.batchBytes, timezone, namer);
               if (!slice.raw.length) break;
               const windowId = randomId();
               const wStart = Number(slice.raw[0]!.created_at), wEnd = Number(slice.raw.at(-1)!.created_at);
               const wFirstId = String(slice.raw[0]!.message_id), wLastId = String(slice.raw.at(-1)!.message_id);
-              const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
+              const snapshotSourceVersion = await this.ledger.sourceVersion(chatId);
               const anchored = await this.summarizeWindow(chat, model, billedRepo, windowId, slice.raw, slice.formatted, timezone, namer, controller.signal, opts.externalSignal, guard);
               const nowCommit = this.clock();
               let abortedCommit = false;
-              this.store.transaction(() => {
-                checkHardSync();
-                const liveSpan = this.ledger.visibleInWindow(
+              await channelTransaction(this.store, async () => {
+                await checkHard();
+                await this.lockChat(chatId);
+                const liveSpan = await this.ledger.liveInWindow(
                   chatId,
                   { fromTime: wStart, toTime: wEnd, fromMessageId: wFirstId, toMessageId: wLastId },
                   scopes, fence, slice.raw.length + 1,
                 );
-                if (this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd) || !sameMessageIds(liveSpan, slice.raw)) {
+                if (await this.mutatedInRange(chatId, snapshotSourceVersion, wStart, wEnd) || !sameMessageIds(liveSpan, slice.raw)) {
                   abortedCommit = true;
                   return;
                 }
-                topicsWritten += this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
+                topicsWritten += await this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
               });
               if (abortedCommit) { pageComplete = false; abortedGap = true; break; }
               existingWindows.push({ window_id: windowId, w_start: wStart, w_end: wEnd, w_first_id: wFirstId, w_last_id: wLastId });
@@ -1015,9 +1014,9 @@ export class ChannelTopicSummarizer {
           if (!hasMoreInGap) { gapExhausted = true; break; }
         }
         if (gapExhausted && !abortedGap) {
-          this.store.transaction(() => {
-            checkHardSync();
-            this.store.run(
+          await channelTransaction(this.store, async () => {
+            await checkHard();
+            await channelRun(this.store,
               `UPDATE channel_topic_summary_state
                SET dirty_from=NULL, dirty_to=NULL, updated_at=?
                WHERE chat_id=? AND authorization_fence=? AND dirty_from=? AND dirty_to=? AND dirty_revision=?`,
@@ -1025,9 +1024,9 @@ export class ChannelTopicSummarizer {
             );
           });
         } else if (advancedFrom !== null && advancedFrom > dirtyFrom && !abortedGap) {
-          this.store.transaction(() => {
-            checkHardSync();
-            this.store.run(
+          await channelTransaction(this.store, async () => {
+            await checkHard();
+            await channelRun(this.store,
               `UPDATE channel_topic_summary_state
                SET dirty_from=?, updated_at=?
                WHERE chat_id=? AND authorization_fence=? AND dirty_from=? AND dirty_to=? AND dirty_revision=?`,
@@ -1039,37 +1038,38 @@ export class ChannelTopicSummarizer {
 
       // Phase C: forward unsummarized tail after `(covered_time, covered_message_id)`.
       while (!yielded && processedWindows < maxWindows) {
-        if (trigger === 'idle' && this.isChatRunning(chatId)) { yielded = true; break; }
+        if (trigger === 'idle' && await this.isChatRunning(chatId)) { yielded = true; break; }
         await guard();
-        const curState = this.store.get('SELECT covered_time, covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chatId);
+        const curState = (await channelGet(this.store, 'SELECT covered_time, covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chatId));
         const coveredTime = Number(curState?.covered_time ?? 0);
         const coveredId = String(curState?.covered_message_id ?? '');
-        const candidates = this.ledger.visibleAfter(chatId, { created_at: coveredTime, message_id: coveredId }, scopes, fence, this.batchMessages);
+        const candidates = await this.ledger.visibleAfter(chatId, { created_at: coveredTime, message_id: coveredId }, scopes, fence, this.batchMessages);
         if (!candidates.length) break;
         const slice = sliceWindowByBytes(candidates, this.batchBytes, timezone, namer);
         if (!slice.raw.length) break;
         const windowId = randomId();
         const last = slice.raw.at(-1)!;
         const wEnd = Number(last.created_at);
-        const snapshotSourceVersion = this.ledger.sourceVersion(chatId);
+        const snapshotSourceVersion = await this.ledger.sourceVersion(chatId);
         const anchored = await this.summarizeWindow(chat, model, billedRepo, windowId, slice.raw, slice.formatted, timezone, namer, controller.signal, opts.externalSignal, guard);
         const nowCommit = this.clock();
         let mutated = false;
-        this.store.transaction(() => {
-          checkHardSync();
+        await channelTransaction(this.store, async () => {
+          await checkHard();
+          await this.lockChat(chatId);
           // Verify the entire prefix strictly after `(coveredTime, coveredId)` matches `slice.raw`, so a concurrent backfill
           // inserted between the captured watermark and `slice.raw[0]` (or anywhere inside the slice) aborts the stale commit.
-          const livePrefix = this.ledger.visibleAfter(
+          const livePrefix = await this.ledger.liveAfter(
             chatId,
             { created_at: coveredTime, message_id: coveredId },
             scopes, fence, slice.raw.length,
           );
-          if (this.mutatedInRange(chatId, snapshotSourceVersion, coveredTime, wEnd) || !sameMessageIds(livePrefix, slice.raw)) {
+          if (await this.mutatedInRange(chatId, snapshotSourceVersion, coveredTime, wEnd) || !sameMessageIds(livePrefix, slice.raw)) {
             mutated = true;
             return;
           }
-          topicsWritten += this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
-          this.store.run(
+          topicsWritten += await this.insertAnchoredTopics(chatId, windowId, fence, slice.raw, anchored, nowCommit);
+          await channelRun(this.store,
             `UPDATE channel_topic_summary_state
              SET covered_time=?, covered_message_id=?, last_run_at=?, last_trigger=?, last_status='completed',
                  last_error=NULL, attempts=0, next_attempt=0, updated_at=?
@@ -1083,9 +1083,9 @@ export class ChannelTopicSummarizer {
 
       // Record clean completion (and nightly day marker if applicable).
       const nowDone = this.clock();
-      this.store.transaction(() => {
-        checkHardSync();
-        this.store.run(
+      await channelTransaction(this.store, async () => {
+        await checkHard();
+        await channelRun(this.store,
           `UPDATE channel_topic_summary_state
            SET last_run_at=?, last_trigger=?, last_status='completed', last_error=NULL, attempts=0, next_attempt=0,
                last_nightly_day=COALESCE(?, last_nightly_day), updated_at=?
@@ -1101,16 +1101,15 @@ export class ChannelTopicSummarizer {
         'channel_service_binding_disabled', 'channel_connector_disabled', 'topic_summary_model_gap',
         'assistant_home_sealed', 'consolidation_cancelled', 'consolidation_stopped',
       ].includes(code);
-      if (!isControlStop && this.store.hasTable('channel_topic_summary_state')) {
+      if (!isControlStop) {
         const nowErr = this.clock();
-        const prevAttempts = Number(this.store.get('SELECT attempts FROM channel_topic_summary_state WHERE chat_id=?', chatId)?.attempts ?? 0);
-        const nextAttempts = prevAttempts + 1;
-        const backoff = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.min(nextAttempts - 1, 6)));
-        this.store.run(
+        // The backoff doubles per earlier attempt (capped); computed from the row's own count, so no read precedes the write.
+        await channelRun(this.store,
           `UPDATE channel_topic_summary_state
-           SET last_run_at=?, last_trigger=?, last_status='failed', last_error=?, attempts=?, next_attempt=?, updated_at=?
+           SET last_run_at=?, last_trigger=?, last_status='failed', last_error=?, attempts=attempts+1,
+               next_attempt=?::bigint+least(?::bigint, ?::bigint*(1::bigint << least(attempts,6)::int)), updated_at=?
            WHERE chat_id=? AND authorization_fence=?`,
-          nowErr, trigger, code, nextAttempts, nowErr + backoff, nowErr, chatId, fence,
+          nowErr, trigger, code, nowErr, MAX_BACKOFF_MS, BASE_BACKOFF_MS, nowErr, chatId, fence,
         );
       }
       if (opts.rethrowControlStop && isControlStop) throw error;
@@ -1118,9 +1117,9 @@ export class ChannelTopicSummarizer {
     }
   }
 
-  private mutatedInRange(chatId: string, snapshotSourceVersion: number, fromTime: number, toTime: number): boolean {
-    if (this.ledger.sourceVersion(chatId) <= snapshotSourceVersion) return false;
-    return !!this.store.get(
+  /** Inside a commit's transaction, after `lockChat`: reads PostgreSQL, where every earlier ledger write has committed. */
+  private async mutatedInRange(chatId: string, snapshotSourceVersion: number, fromTime: number, toTime: number): Promise<boolean> {
+    return !!await channelGet(this.store,
       `SELECT 1 FROM channel_source_updates u
        JOIN channel_messages m USING(chat_id, message_id)
        WHERE u.chat_id=? AND u.revision>? AND m.created_at>=? AND m.created_at<=?
@@ -1129,14 +1128,19 @@ export class ChannelTopicSummarizer {
     );
   }
 
-  private insertAnchoredTopics(
+  /** Ledger writes of the chat lock its row first: a commit holding it sees every message write before it. */
+  private async lockChat(chatId: string): Promise<void> {
+    await channelGet(this.store, 'SELECT 1 FROM channel_chats WHERE id=? FOR UPDATE', chatId);
+  }
+
+  private async insertAnchoredTopics(
     chatId: string,
     windowId: string,
     fence: string,
     windowMessages: Json[],
     anchored: AnchoredTopic[],
     now: number,
-  ): number {
+  ): Promise<number> {
     if (!anchored.length || !windowMessages.length) return 0;
     const first = windowMessages[0]!, last = windowMessages.at(-1)!;
     const wStart = Number(first.created_at), wEnd = Number(last.created_at);
@@ -1144,7 +1148,7 @@ export class ChannelTopicSummarizer {
     for (const topic of anchored) {
       const id = randomId();
       const sealed = this.store.secrets.seal(topic.payload as unknown as Json, 'channel-topic-summary:' + chatId + ':' + id);
-      this.store.run(
+      await channelRun(this.store,
         `INSERT INTO channel_topic_summaries(
            id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,
            first_message_id,last_message_id,window_start_time,window_end_time,

@@ -5,6 +5,9 @@ import { repository, superAdmin, type Actor } from '../app/auth.js';
 import { fail, fields, randomId, type Json } from '../core/security.js';
 import { requireProjectConfigWrite } from './service.js';
 import type { Row, Store } from '../storage/database.js';
+import { clusterSql } from '../cluster/repo.js';
+import { clusterView } from '../cluster/view.js';
+import { sshTargetView } from './ssh-view.js';
 import { probeSshConnection, testSshTarget } from './ssh-target-test.js';
 import {
   checkRelayNodeAvailability,
@@ -128,10 +131,7 @@ function validateRelayNode(store: Store, value: unknown): string | null {
   if (!isValidNodeId(nodeId) || nodeId === 'local') {
     return fail(400, 'invalid_ssh_target', 'relay_node');
   }
-  if (!store.hasTable('compute_nodes')) {
-    return fail(400, 'ssh_relay_not_found', 'relay_node');
-  }
-  const node = store.get('SELECT id, status FROM compute_nodes WHERE id=?', nodeId);
+  const node = clusterView(store).node(nodeId);
   if (!node) return fail(400, 'ssh_relay_not_found', 'relay_node');
   if (String(node.status) === 'revoked') return fail(400, 'ssh_relay_revoked', 'relay_node');
   return nodeId;
@@ -294,11 +294,16 @@ class SshKeyDraftStore {
 /** Control-plane ephemeral draft Ed25519 keys shown during host creation so admins can install public keys before saving. */
 export const sshKeyDrafts = new SshKeyDraftStore();
 
+// The console's checks before a write read the in-memory view (src/projects/ssh-view.ts); the write checks again in
+// PostgreSQL inside its transaction.
 function rawTargets(store: Store, project: string | null): Row[] {
-  return project
-    ? store.all(`SELECT ${columns},sealed FROM ssh_targets WHERE owner_project=? OR id IN
-        (SELECT target_id FROM ssh_target_projects WHERE repository_id=?) ORDER BY alias`, project, project)
-    : store.all(`SELECT ${columns},sealed FROM ssh_targets WHERE owner_project IS NULL ORDER BY alias`);
+  const targets = sshTargetView(store);
+  return targets.all().filter(row => project ? row.owner_project === project || targets.linked(String(row.id), project) : row.owner_project == null);
+}
+/** A target as the project (or, for null, the deployment) owns it. */
+function ownedTarget(store: Store, id: string, project: string | null): Row | null {
+  const row = sshTargetView(store).target(id);
+  return row && (row.owner_project ?? null) === project ? row : null;
 }
 
 function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<string, unknown> {
@@ -327,9 +332,7 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
   let relayNodeConnected = false;
   let relayNodeDriver: string | null = null;
   if (relayId) {
-    const node = store.hasTable('compute_nodes')
-      ? store.get('SELECT id, name, status, driver FROM compute_nodes WHERE id=?', relayId)
-      : undefined;
+    const node = clusterView(store).node(relayId);
     if (node) {
       const hub = getStoreClusterHub(store);
       const rawStatus = String(node.status || 'offline');
@@ -380,16 +383,17 @@ function projectTargetRow(store: Store, row: Row, isSuper: boolean): Record<stri
   };
 }
 
-function globalTargetBindings(store: Store): Map<string, Array<{ id: string; full_name: string }>> {
-  const rows = store.all(`SELECT b.target_id, b.repository_id AS id,
-      COALESCE(r.full_name,
+async function globalTargetBindings(store: Store): Promise<Map<string, Array<{ id: string; full_name: string }>>> {
+  // By name without (ASCII) case, as SQLite's NOCASE ordered it.
+  const rows = await store.pg.sql`SELECT * FROM (SELECT b.target_id, b.repository_id AS id,
+      coalesce(r.full_name,
         (SELECT ir.full_name FROM installed_repositories ir WHERE ir.repository_id=b.repository_id ORDER BY ir.installed DESC, ir.synced_at DESC LIMIT 1),
         b.repository_id) AS full_name
     FROM ssh_target_projects b
     JOIN ssh_targets t ON t.id=b.target_id
     LEFT JOIN repositories r ON r.id=b.repository_id
-    WHERE t.owner_project IS NULL
-    ORDER BY full_name COLLATE NOCASE, b.repository_id`);
+    WHERE t.owner_project IS NULL) bound
+    ORDER BY lower(full_name) COLLATE "C", id COLLATE "C"`;
   const map = new Map<string, Array<{ id: string; full_name: string }>>();
   for (const row of rows) {
     let list = map.get(row.target_id);
@@ -555,8 +559,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     const isSuper = user.role === 'super_admin';
     const list = rawTargets(store, project).map(row => projectTargetRow(store, row, isSuper));
     if (project) return { targets: list };
-    const bindings = globalTargetBindings(store);
-    return { targets: list.map(row => ({ ...row, bound_projects: bindings.get(String(row.id)) ?? [] })) };
+    return globalTargetBindings(store).then(bindings => ({ targets: list.map(row => ({ ...row, bound_projects: bindings.get(String(row.id)) ?? [] })) }));
   }
 
   if (topAction === 'key-draft') {
@@ -589,7 +592,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         return fail(400, 'invalid_ssh_target', 'target_id');
       }
       targetId = input.target_id;
-      previous = store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, targetId, project) ?? null;
+      previous = ownedTarget(store, targetId, project);
       if (!previous) return fail(404, 'ssh_target_not_found');
     }
     const hasDraftKeyToken = input.draft_key_token !== undefined && input.draft_key_token !== null && input.draft_key_token !== '';
@@ -610,7 +613,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       ? validateRelayNode(store, input.relay_node)
       : (previous?.relay_node ? validateRelayNode(store, previous.relay_node) : null);
     const resolved = resolveKeys(store, input, previous, Boolean(jumpAddr), false, draftKey);
-    if (store.get('SELECT 1 FROM ssh_targets WHERE public_key=? AND id<>?', resolved.targetKey.publicKey, targetId ?? '')) {
+    if (sshTargetView(store).all().some(row => row.public_key === resolved.targetKey.publicKey && row.id !== targetId)) {
       return fail(409, 'ssh_key_reused');
     }
     return (async () => {
@@ -693,8 +696,9 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     fields(input, ['probe_token']);
     const hasConfirmToken = input.probe_token !== undefined && input.probe_token !== null && input.probe_token !== '';
     if (hasConfirmToken) {
-      return store.transaction(() => {
-        const row = store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, id, project);
+      // The target is read and locked in PostgreSQL, so an edit committed meanwhile is seen and one sent now waits.
+      return store.pg.transaction(async () => {
+        const row = await clusterSql.get(store, `SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ? FOR UPDATE`, id, project);
         if (!row) return fail(404, 'ssh_target_not_found');
         if (row.auth !== 'key' || typeof row.public_key !== 'string' || !row.public_key) {
           return fail(400, 'ssh_password_not_supported');
@@ -722,7 +726,7 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
         const consumed = sshProbeTokens.verify(input.probe_token, binding, true);
         if (!consumed.ok) return fail(400, consumed.error);
         const verifiedAt = new Date().toISOString();
-        store.run(
+        await clusterSql.run(store,
           'UPDATE ssh_targets SET host_key_sha256=?,jump_host_key_sha256=?,verified=1,verified_at=? WHERE id=?',
           consumed.ticket.hostKeySha256,
           consumed.ticket.jumpHostKeySha256,
@@ -770,39 +774,44 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
 
   if (action === 'binding' && id && project && (method === 'PUT' || method === 'DELETE')) {
     fields(input, []);
-    const global = store.get('SELECT alias,auth,verified FROM ssh_targets WHERE id=? AND owner_project IS NULL', id);
+    const global = ownedTarget(store, id, null);
     if (!global) return fail(404, 'ssh_target_not_found');
     if (method === 'PUT' && (global.auth !== 'key' || global.verified !== 1)) {
       return fail(400, 'ssh_target_unverified');
     }
-    const result = store.transaction(() => {
-      if (method === 'PUT') {
-        if (store.get('SELECT 1 FROM ssh_targets WHERE owner_project=? AND alias=?', project, global.alias)) fail(409, 'ssh_alias_in_use');
-        store.run('INSERT OR IGNORE INTO ssh_target_projects VALUES(?,?)', project, id);
-      } else {
-        store.run('DELETE FROM ssh_target_projects WHERE repository_id=? AND target_id=?', project, id);
-      }
+    return (async () => {
+      await store.pg.transaction(async () => {
+        if (method === 'PUT') {
+          // Aliases compare without case, as the unique index on lower(alias) does.
+          if (await clusterSql.get(store, 'SELECT 1 FROM ssh_targets WHERE owner_project=? AND lower(alias)=lower(?)', project, global.alias)) fail(409, 'ssh_alias_in_use');
+          await clusterSql.run(store, 'INSERT OR IGNORE INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', project, id);
+        } else {
+          await clusterSql.run(store, 'DELETE FROM ssh_target_projects WHERE repository_id=? AND target_id=?', project, id);
+        }
+      });
       store.audit(user.id, method === 'PUT' ? 'ssh_target.bound' : 'ssh_target.unbound', id, project);
+      if (method === 'DELETE') sshAccess.reconcile();
       return { id };
-    });
-    if (method === 'DELETE') sshAccess.reconcile();
-    return result;
+    })();
   }
 
   if (action || (id ? !['PUT', 'DELETE'].includes(method) : method !== 'POST')) return fail(405, 'method_not_allowed');
-  const previous = id ? store.get(`SELECT ${columns},sealed FROM ssh_targets WHERE id=? AND owner_project IS ?`, id, project) ?? null : null;
+  const previous = id ? ownedTarget(store, id, project) : null;
   if (id && !previous) return fail(404, 'ssh_target_not_found');
 
   if (id && method === 'DELETE') {
     fields(input, []);
-    if (store.get('SELECT 1 FROM ssh_targets WHERE jump_id=?', id)) return fail(409, 'ssh_target_in_use');
-    const result = store.transaction(() => {
-      store.run('DELETE FROM ssh_targets WHERE id=?', id);
+    if (sshTargetView(store).all().some(row => row.jump_id === id)) return fail(409, 'ssh_target_in_use');
+    return (async () => {
+      await store.pg.transaction(async () => {
+        // The bindings go by name (a cascade would not tell the copies), then the target; a jump host still in use is refused.
+        await clusterSql.run(store, 'DELETE FROM ssh_target_projects WHERE target_id=?', id);
+        await clusterSql.run(store, 'DELETE FROM ssh_targets WHERE id=?', id);
+      });
       store.audit(user.id, 'ssh_target.deleted', id, project);
+      sshAccess.reconcile();
       return { id };
-    });
-    sshAccess.reconcile();
-    return result;
+    })();
   }
 
   rejectPasswordInput(input);
@@ -917,11 +926,16 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
     : null;
 
   const authorizedKey = formatAuthorizedKeyLine(resolved.targetKey.publicKey, 'launchpad-' + alias);
-  const saved = store.transaction(() => {
-    if (rawTargets(store, project).some(target => target.id !== targetId && target.alias === alias)) fail(409, 'ssh_alias_in_use');
-    if (!project && id && store.get(`SELECT 1 FROM ssh_target_projects b JOIN ssh_targets t ON t.owner_project=b.repository_id
-        WHERE b.target_id=? AND t.alias=?`, id, alias)) fail(409, 'ssh_alias_in_use');
-    if (store.get('SELECT 1 FROM ssh_targets WHERE public_key=? AND id<>?', resolved.targetKey.publicKey, targetId)) {
+  return (async () => {
+  const saved = await store.pg.transaction(async () => {
+    const visible = project
+      ? await clusterSql.get(store, `SELECT 1 FROM ssh_targets WHERE (owner_project=? OR id IN (SELECT target_id FROM ssh_target_projects WHERE repository_id=?))
+          AND id<>? AND alias=?`, project, project, targetId, alias)
+      : await clusterSql.get(store, 'SELECT 1 FROM ssh_targets WHERE owner_project IS NULL AND id<>? AND alias=?', targetId, alias);
+    if (visible) fail(409, 'ssh_alias_in_use');
+    if (!project && id && await clusterSql.get(store, `SELECT 1 FROM ssh_target_projects b JOIN ssh_targets t ON t.owner_project=b.repository_id
+        WHERE b.target_id=? AND lower(t.alias)=lower(?)`, id, alias)) fail(409, 'ssh_alias_in_use');
+    if (await clusterSql.get(store, 'SELECT 1 FROM ssh_targets WHERE public_key=? AND id<>?', resolved.targetKey.publicKey, targetId)) {
       fail(409, 'ssh_key_reused');
     }
     if (hasDraftKeyToken && !sshKeyDrafts.verify(input.draft_key_token, user.id, project ?? '', false).ok) {
@@ -938,11 +952,11 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
       nextVerified, nextVerifiedAt,
     ];
     if (id) {
-      store.run(`UPDATE ssh_targets SET alias=?,host=?,port=?,username=?,host_key_sha256=?,auth=?,route=?,jump_id=?,relay_node=?,
+      await clusterSql.run(store, `UPDATE ssh_targets SET alias=?,host=?,port=?,username=?,host_key_sha256=?,auth=?,route=?,jump_id=?,relay_node=?,
         allowed_roles=?,allow_untrusted_pr=?,public_key=?,jump_host=?,jump_port=?,jump_username=?,jump_host_key_sha256=?,
         verified=?,verified_at=?,sealed=COALESCE(?,sealed) WHERE id=?`, ...values, sealed, id);
     } else {
-      store.run(`INSERT INTO ssh_targets(alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,
+      await clusterSql.run(store, `INSERT INTO ssh_targets(alias,host,port,username,host_key_sha256,auth,route,jump_id,relay_node,allowed_roles,
         allow_untrusted_pr,public_key,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at,
         sealed,id,owner_project) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, ...values, sealed, targetId, project);
     }
@@ -965,4 +979,5 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   });
   if (id) sshAccess.reconcile();
   return saved;
+  })();
 }

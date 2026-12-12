@@ -18,18 +18,18 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { command } from '../../../../runner/command.mjs';
 import { appEvents } from '../../../../dist/github/client.js';
 import { installationSettingsUrl } from '../../../../dist/app/github-links.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const installation = { id: 77, account: { id: 10, login: 'fixture', type: 'Organization' } };
 const added = (...ids) => ({ action: 'added', installation, repository_selection: 'all', repositories_removed: [],
   repositories_added: ids.map(id => ({ id, name: 'project-' + id, full_name: 'fixture/project-' + id, private: true })) });
 // These integration-check regressions start from a previously verified scope. Positive webhooks now wait for REST sync.
-function verifiedScope(h, a, ...ids) {
+async function verifiedScope(h, a, ...ids) {
   const value = { ...installation, app_id: 123, repository_selection: 'all', permissions: {}, events: [] };
-  h.store.transaction(() => {
-    recordInstallationEvent(h.store, a.id, 'installation_repositories', added(...ids));
-    commitInstallationProjection(h.store, h.store.get('SELECT * FROM accounts WHERE id=?', a.id), [value],
-      ids.map(id => ({ repository_id: String(id), installation_id: '77', full_name: 'fixture/project-' + id, owner_id: '10', owner_login: 'fixture', private: true })), new Date().toISOString());
-  });
+  await recordInstallationEvent(h.store, a.id, 'installation_repositories', added(...ids));
+  await commitInstallationProjection(h.store, copyGet(h.store, 'SELECT * FROM accounts WHERE id=?', a.id), [value],
+    ids.map(id => ({ repository_id: String(id), installation_id: '77', full_name: 'fixture/project-' + id, owner_id: '10', owner_login: 'fixture', private: true })), new Date().toISOString());
 }
 
 test('installed repositories are listed but only work after an administrator starts them, and can be disabled', async t => {
@@ -45,7 +45,7 @@ test('installed repositories are listed but only work after an administrator sta
   const shared = (await admin('/api/models', 'POST', { repository_id: null, api_url: 'https://model.invalid/v1', api_key: testPassword(), model_name: 'shared' })).value.model;
   const started = (await admin('/api/installations/101/activate', 'POST', { model_id: shared.id })).value.repository;
   assert.deepEqual([started.registered, started.enabled, started.review_enabled, started.development_enabled, started.model_id], [true, true, true, false, shared.id]);
-  assert.ok(h.store.get('SELECT 1 FROM model_projects WHERE model_id=? AND repository_id=?', shared.id, '101'));
+  assert.ok(copyGet(h.store, 'SELECT 1 FROM model_projects WHERE model_id=? AND repository_id=?', shared.id, '101'));
   assert.equal((await h.hook(a.path, a.secret, 'after-start', issue(2))).value.tasks_created, 1);
   assert.equal((await admin('/api/installations/101/disable', 'POST', {})).value.repository.enabled, false);
   assert.equal((await h.hook(a.path, a.secret, 'after-disable', issue(3))).value.tasks_created, 0);
@@ -65,7 +65,7 @@ test('installed repositories are listed but only work after an administrator sta
 test('repositories cannot be registered by hand; they come from installation sync and are started from the console', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   const manual = await admin('/api/repositories', 'POST', { id: '101', full_name: 'fixture/project-101', owner_id: '10', account_id: a.id });
-  assert.equal(manual.status, 404); assert.equal(h.store.get('SELECT count(*) AS n FROM repositories').n, 0);
+  assert.equal(manual.status, 404); assert.equal(copyGet(h.store, 'SELECT count(*) AS n FROM repositories').n, 0);
   assert.equal((await admin('/api/installations/101/activate', 'POST', {})).status, 404);
 });
 
@@ -73,9 +73,9 @@ test('a full sync lists every installation repository and marks the rest as no l
   const h = await harness(t), { admin } = await setup(h), keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), token: undefined });
   await h.hook(a.path, a.secret, 'old', added(303, 101), { 'X-GitHub-Event': 'installation_repositories' });
-  verifiedScope(h, a, 303, 101);
+  await verifiedScope(h, a, 303, 101);
   // A failed App check is still cached as unknown with the time of the check; the caller does not see an error.
-  const checker = new IntegrationChecker(h.store, 'http://127.0.0.1:9'), cached = id => h.store.get('SELECT * FROM repo_integrations WHERE repository_id=?', id);
+  const checker = new IntegrationChecker(h.store, 'http://127.0.0.1:9'), cached = id => copyGet(h.store, 'SELECT * FROM repo_integrations WHERE repository_id=?', id);
   await checker.check('303'); await checker.check('101');
   assert.deepEqual([cached('303').gate_detail, cached('101').dashboard_detail], ['github_unavailable', '看板已关闭']);
   assert.deepEqual([cached('303').gate_state, cached('101').dashboard_state], ['unknown', 'none']);
@@ -96,13 +96,13 @@ test('a full sync lists every installation repository and marks the rest as no l
   const sync = new InstallationSync(h.store, `http://127.0.0.1:${server.address().port}`);
   assert.equal((await sync.sync(a.id)).repositories, 101);
   assert.ok(!requests.includes('POST /app/installations/78/access_tokens'));
-  const rows = h.store.all('SELECT repository_id,installed FROM installed_repositories WHERE account_id=?', a.id);
+  const rows = copyAll(h.store, 'SELECT repository_id,installed FROM installed_repositories WHERE account_id=?', a.id);
   assert.equal(rows.filter(r => r.installed).length, 101); assert.equal(rows.find(r => r.repository_id === '303').installed, 0);
   assert.match(String((await admin('/api/installations')).value.syncs[0].synced_at), /^20/);
   // The repository the listing no longer has loses its cached status in the same write; the one still listed keeps it.
   assert.equal(cached('303'), undefined); assert.ok(cached('101'));
   const expired = '2026-01-01T00:00:00.000Z';
-  h.store.run('UPDATE repo_integrations SET checked_at=? WHERE repository_id=?', expired, '101');
+  await seed(h.store, 'UPDATE repo_integrations SET checked_at=? WHERE repository_id=?', expired, '101');
   await checker.check('101');
   assert.equal(cached('101').gate_detail, 'github_unavailable'); assert.ok(cached('101').checked_at > expired);
   assert.equal(await checker.check('303'), null); assert.equal(cached('303'), undefined);
@@ -155,10 +155,10 @@ test('a GitHub App project is checked with a repository-scoped read-only token t
   const github = await appGitHub(t), h = await harness(t), { admin } = await setup(h);
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: github.privateKey, token: undefined });
   await h.hook(a.path, a.secret, 'app-install', added(101), { 'X-GitHub-Event': 'installation_repositories' });
-  verifiedScope(h, a, 101);
+  await verifiedScope(h, a, 101);
   const checker = new IntegrationChecker(h.store, github.url);
   await checker.check('101');
-  const row = h.store.get('SELECT * FROM repo_integrations WHERE repository_id=?', '101');
+  const row = copyGet(h.store, 'SELECT * FROM repo_integrations WHERE repository_id=?', '101');
   assert.deepEqual([row.gate_state, row.dashboard_state], ['live', 'none']);
   assert.match(row.gate_detail, /最近一次 CI 通过/);
   // Exactly one token, limited to this repository and read-only, then revoked through GitHub.
@@ -178,10 +178,10 @@ test('an App that is not installed, or refuses a token, leaves both states unkno
   for (const [options, detail] of [[{ installed: false }, 'GitHub App 没有安装到该仓库'], [{ mint: 403 }, 'github_http_403']]) {
     const github = await appGitHub(t, options), a = await account(admin, { type: 'github_app', app_id: '123', private_key: github.privateKey, token: undefined });
     await h.hook(a.path, a.secret, options.installed === false ? 'app-missing' : 'app-refused', added(101), { 'X-GitHub-Event': 'installation_repositories' });
-    verifiedScope(h, a, 101);
+    await verifiedScope(h, a, 101);
     const checker = new IntegrationChecker(h.store, github.url);
     await checker.check('101');
-    const row = h.store.get('SELECT * FROM repo_integrations WHERE repository_id=?', '101');
+    const row = copyGet(h.store, 'SELECT * FROM repo_integrations WHERE repository_id=?', '101');
     assert.deepEqual([row.gate_state, row.dashboard_state, row.gate_detail], ['unknown', 'none', detail]);
     assert.deepEqual(github.revoked, []);
     // No token was minted, so nothing is revoked either; the only non-read is the refused token request.
@@ -193,7 +193,7 @@ test('a repository that leaves the installation drops its cached integration sta
   const github = await emptyGitHub(t);
   const h = await harness(t, undefined, store => ({ integrations: new IntegrationChecker(store, github.url) }));
   const { admin } = await setup(h), a = await account(admin), events = { 'X-GitHub-Event': 'installation_repositories' };
-  const cached = id => h.store.get('SELECT * FROM repo_integrations WHERE repository_id=?', id), ids = list => list.map(item => item.repository_id);
+  const cached = id => copyGet(h.store, 'SELECT * FROM repo_integrations WHERE repository_id=?', id), ids = list => list.map(item => item.repository_id);
   const checks = id => github.requests.filter(path => path === `/repos/fixture/project-${id}/contents/.github/ci-gates.json`).length;
   await h.hook(a.path, a.secret, 'install', added(101, 202, 303), events);
   assert.equal((await admin('/api/installations/202/activate', 'POST', {})).status, 201);
@@ -201,7 +201,7 @@ test('a repository that leaves the installation drops its cached integration sta
   assert.deepEqual([checks('101'), checks('202')], [1, 1]);
   // 101 stays installed with a status older than the cache allows; the started project 202 leaves the installation.
   const expired = '2026-01-01T00:00:00.000Z';
-  h.store.run('UPDATE repo_integrations SET checked_at=? WHERE repository_id=?', expired, '101');
+  await seed(h.store, 'UPDATE repo_integrations SET checked_at=? WHERE repository_id=?', expired, '101');
   await h.hook(a.path, a.secret, 'remove-202', { ...added(), action: 'removed', repositories_removed: [{ id: 202, full_name: 'fixture/project-202' }] }, events);
   assert.equal(cached('202'), undefined);
   assert.deepEqual((await admin('/api/integrations')).value.integrations.map(i => [i.repository_id, i.stale]), [['101', true], ['303', false]]);
@@ -211,11 +211,11 @@ test('a repository that leaves the installation drops its cached integration sta
   assert.deepEqual([checks('101'), checks('202')], [2, 1]); assert.equal(cached('202'), undefined);
   assert.equal((await admin('/api/integrations/check', 'POST', { repository_id: '202' })).value.integrations.length, 2); assert.equal(cached('202'), undefined);
   // The project keeps its registration and policy; only the cached status went.
-  assert.ok(h.store.get('SELECT 1 FROM policies WHERE repository_id=?', '202'));
+  assert.ok(copyGet(h.store, 'SELECT 1 FROM policies WHERE repository_id=?', '202'));
   const removed = (await admin('/api/installations')).value.repositories.find(r => r.id === '202');
   assert.deepEqual([removed.registered, removed.installed], [true, false]);
   // A row an older version left behind is not listed, and the next check drops it.
-  h.store.run('INSERT INTO repo_integrations(repository_id,checked_at) VALUES(?,?)', '202', expired);
+  await seed(h.store, 'INSERT INTO repo_integrations(repository_id,checked_at) VALUES(?,?)', '202', expired);
   assert.deepEqual(ids((await admin('/api/integrations')).value.integrations), ['101', '303']);
   await admin('/api/integrations/check', 'POST', {}); assert.equal(cached('202'), undefined);
   // Deleting or suspending the installation drops every repository it covered.
@@ -285,25 +285,25 @@ test('the console reads the output of the command a running task is executing', 
   } };
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,attempt,generation,workspace_id) VALUES('t1','101','review.pr','running','pr',4,2,1,'w1')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,attempt,generation,workspace_id) VALUES('t1','101','review.pr','running','pr',4,2,1,'w1')");
   // A row an interrupted attempt left pending is not running anymore and must not be shown as the current command.
   const stale = 'b'.repeat(48);
-  h.store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,NULL,'pending')", stale, 't1', JSON.stringify({ operation_id: stale, generation: 1, request: { type: 'workspace_command', command: 'old command' } }));
+  await seed(h.store, "INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,NULL,'pending')", stale, 't1', JSON.stringify({ operation_id: stale, generation: 1, request: { type: 'workspace_command', command: 'old command' } }));
   const engine = new TaskEngine(h.store, manager, undefined, undefined, acceptanceFixture), url = path => new URL('http://local' + path);
   const user = { id: 'x', role: 'super_admin', repositories: [] };
   assert.deepEqual(await engine.api(user, 'GET', url('/api/tasks/t1/live'), {}), { running: false });
-  const task = h.store.get("SELECT * FROM tasks WHERE id='t1'");
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='t1'");
   const workspace = new Workspace(h.store, manager, task, new Redactor(), async () => {}, () => {});
   const command = workspace.call('test', { type: 'workspace_command', command: 'npm test', timeout_ms: 600000, keep_background: false });
   while (!finish) await new Promise(resolve => setImmediate(resolve));
-  const op = h.store.get("SELECT id FROM task_tools WHERE task_id='t1' AND id<>?", stale).id;
+  const op = copyGet(h.store, "SELECT id FROM task_tools WHERE task_id='t1' AND id<>?", stale).id;
   calls.length = 0;
   assert.deepEqual(await engine.api(user, 'GET', url('/api/tasks/t1/live?offset=3'), {}),
     { running: true, operation_id: op, command: 'npm test', timeout_ms: 600000, keep_background: false, output: 'step 1\n', offset: 7, state: 'running' });
   assert.deepEqual(calls, [`/v1/projects/101/output/${op}?offset=3`]);
   finish({ ok: true, result: { exit_code: 0, output: 'ok' } });await command;
   assert.deepEqual(await engine.api(user, 'GET', url('/api/tasks/t1/live'), {}), { running: false });
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id='t1'");
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id='t1'");
   assert.deepEqual(await engine.api(user, 'GET', url('/api/tasks/t1/live'), {}), { running: false });
   await assert.rejects(engine.api({ id: 'y', role: 'project_admin', repositories: ['202'] }, 'GET', url('/api/tasks/t1/live'), {}), /task_not_found/);
 });
@@ -487,11 +487,11 @@ test('an installed but never started repository is hidden from the list, survive
   assert.deepEqual(await listed(), ['101']);
   const hiddenRows = (await admin('/api/installations/hidden')).value.repositories;
   assert.deepEqual(hiddenRows.map(row => [row.id, row.hidden, row.registered]), [['202', true, false]]);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.hidden'"));
-  assert.equal(h.store.get("SELECT enabled FROM policies WHERE repository_id='202'"), undefined);
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.hidden'")));
+  assert.equal(copyGet(h.store, "SELECT enabled FROM policies WHERE repository_id='202'"), undefined);
   // A full sync sees both repositories again, but the hidden flag survives and the list stays without it.
   assert.equal((await sync.sync(a.id)).repositories, 2);
-  assert.equal(h.store.get('SELECT hidden FROM installed_repositories WHERE repository_id=?', '202').hidden, 1);
+  assert.equal(copyGet(h.store, 'SELECT hidden FROM installed_repositories WHERE repository_id=?', '202').hidden, 1);
   assert.deepEqual(await listed(), ['101']);
   // Let the hook's scheduled sync finish, then require restore to be silent as well.
   await sync.sync(a.id).catch(() => {}); requests.length = 0;
@@ -500,7 +500,7 @@ test('an installed but never started repository is hidden from the list, survive
   assert.deepEqual([restored.status, restored.value], [201, { hidden: false }]);
   assert.deepEqual(await listed(), ['101', '202']);
   assert.deepEqual((await admin('/api/installations/hidden')).value.repositories, []);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.restored'"));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.restored'")));
   // Unknown repositories are 404 on both endpoints, and nothing above asked GitHub anything.
   assert.deepEqual([(await admin('/api/installations/999', 'DELETE', {})).status, (await admin('/api/installations/999/restore', 'POST', {})).status], [404, 404]);
   assert.equal((await admin('/api/installations/999', 'DELETE', {})).value.error, 'repository_not_installed');
@@ -545,13 +545,13 @@ test('global project actions offer deletion and an installed but never started p
 test('a damaged events grant is unknown for its row instead of failing the whole list', async t => {
   const h = await harness(t), { admin } = await setup(h), keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), token: undefined });
-  verifiedScope(h, a, 101, 202);
+  await verifiedScope(h, a, 101, 202);
   // A grant and a subscription the list can still compare; only the second row's events column is damaged below.
   const grant = JSON.stringify({ contents: 'write', issues: 'write', metadata: 'read', pull_requests: 'write' });
-  h.store.run('UPDATE installed_repositories SET permissions=?,permissions_at=?,events=? WHERE account_id=? AND repository_id=?',
+  await seed(h.store, 'UPDATE installed_repositories SET permissions=?,permissions_at=?,events=? WHERE account_id=? AND repository_id=?',
     grant, new Date().toISOString(), JSON.stringify(appEvents), a.id, '101');
-  h.store.run('UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '202');
-  h.store.run("UPDATE installed_repositories SET events=? WHERE repository_id='202'", '{"issues":');
+  await seed(h.store, 'UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '202');
+  await seed(h.store, "UPDATE installed_repositories SET events=? WHERE repository_id='202'", '{"issues":');
   const answer = await admin('/api/installations');
   assert.equal(answer.status, 200);
   const rows = answer.value.repositories, damaged = rows.find(r => r.id === '202'), readable = rows.find(r => r.id === '101');
@@ -568,13 +568,13 @@ test('a damaged events grant is unknown for its row instead of failing the whole
 test('an events column that parses but is not an array is unknown, not "nothing subscribed"', async t => {
   const h = await harness(t), { admin } = await setup(h), keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: keys.privateKey.export({ type: 'pkcs8', format: 'pem' }), token: undefined });
-  verifiedScope(h, a, 101, 202);
+  await verifiedScope(h, a, 101, 202);
   const grant = JSON.stringify({ contents: 'write', issues: 'write', metadata: 'read', pull_requests: 'write' });
-  h.store.run('UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '101');
-  h.store.run('UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '202');
+  await seed(h.store, 'UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '101');
+  await seed(h.store, 'UPDATE installed_repositories SET permissions=?,permissions_at=? WHERE account_id=? AND repository_id=?', grant, new Date().toISOString(), a.id, '202');
   // Both values are valid JSON, so the parse succeeds; neither is the array of subscribed events it must be.
-  h.store.run("UPDATE installed_repositories SET events='{}' WHERE repository_id='101'");
-  h.store.run('UPDATE installed_repositories SET events=? WHERE repository_id=\'202\'', JSON.stringify('workflow_run'));
+  await seed(h.store, "UPDATE installed_repositories SET events='{}' WHERE repository_id='101'");
+  await seed(h.store, 'UPDATE installed_repositories SET events=? WHERE repository_id=\'202\'', JSON.stringify('workflow_run'));
   const answer = await admin('/api/installations');
   assert.equal(answer.status, 200);
   for (const id of ['101', '202']) {

@@ -44,8 +44,8 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
     expect((await reading(retention)).text).toBe('网络连接失败，请稍后重试');
     faults.retention = false;
     await retention.getByRole('button', { name: '保存清理设置', exact: true }).click();
-    await expect.poll(async () => (await reading(retention)).role).toBe('status');
-    expect((await reading(retention)).text).toBe('已保存，下一次每日清理按新设置执行。');
+    // A click first empties the region as a status; the sentence follows once the save answers, so both are awaited.
+    await expect.poll(() => reading(retention)).toEqual({ role: 'status', text: '已保存，下一次每日清理按新设置执行。' });
 
     // 2. 外部执行兑换地址 — a service failure keeps the service's own code, again through readErrorText.
     await page.goto(h.admin + '/#/settings/access');
@@ -57,8 +57,7 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
     expect((await reading(external)).text).toBe('500 · external_audience_rejected');
     faults.external = false;
     await external.getByRole('button', { name: '保存兑换地址', exact: true }).click();
-    await expect.poll(async () => (await reading(external)).role).toBe('status');
-    expect((await reading(external)).text).toBe('兑换地址已保存。');
+    await expect.poll(() => reading(external)).toEqual({ role: 'status', text: '兑换地址已保存。' });
 
     // 3. 同时运行的任务 — this form was the reverse: alert for everything, including a success.
     await page.goto(h.admin + '/#/settings/work-computers');
@@ -76,8 +75,7 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
     expect((await reading(concurrency)).text).toBe('500 · settings_write_failed');
     faults.concurrency = false;
     await concurrency.getByRole('button', { name: '保存', exact: true }).click();
-    await expect.poll(async () => (await reading(concurrency)).role).toBe('status');
-    expect((await reading(concurrency)).text).toBe('已保存，新任务按这个并发数排队');
+    await expect.poll(() => reading(concurrency)).toEqual({ role: 'status', text: '已保存，新任务按这个并发数排队' });
 
     // Narrow screen: the roles are viewport-independent, but a region whose role changed must not start overflowing.
     await page.setViewportSize({ width: 390, height: 900 });

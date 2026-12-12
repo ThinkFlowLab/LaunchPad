@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { selectLocale } from '../helpers/console-navigation.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 // #527 slice: the project-list column labels come from the dictionary, so an English console names its columns in
 // English. The list prints those labels two different ways: at 1440 it draws the real header; below 1280 the header is
@@ -25,9 +26,9 @@ async function openProjects(page, h) {
   const { admin, password } = await setup(h), a = await account(admin);
   for (const [id, owner, name] of [['101', '20', 'alpha/one'], ['202', '10', 'beta/two']]) {
     await repository(admin, a.id, id);
-    h.store.run('UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
-    h.store.run('UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, 'org-' + owner, new Date().toISOString(), id);
-    h.store.run('INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
+    await seed(h.store, 'UPDATE repositories SET full_name=?,owner_id=? WHERE id=?', name, owner, id);
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?,owner_id=?,owner_login=?,permissions_at=? WHERE repository_id=?', name, owner, 'org-' + owner, new Date().toISOString(), id);
+    await seed(h.store, 'INSERT INTO public_board_settings(repository_id,enabled) VALUES(?,0) ON CONFLICT(repository_id) DO UPDATE SET enabled=0', id);
   }
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(h.admin + '/#/projects');

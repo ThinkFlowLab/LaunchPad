@@ -2,14 +2,16 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #936: a task detail opened from 待处理 or the board is a dialog of that page. When the address moves to another page,
 // route() has to close it - otherwise the reader lands on the target page with the old dialog still on top and has to
 // close it by hand. A repaint of the same address (a list refresh or a poll) is not a page change and must keep it.
 async function fixture() {
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase) VALUES('route-task','101','review.pr','failed','Route task',7,'model')");
-  for (let i = 0; i < 5; i++) h.store.run("INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)", 'route-line-' + i, 'route-task',
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase) VALUES('route-task','101','review.pr','failed','Route task',7,'model')");
+  for (let i = 0; i < 5; i++) await seed(h.store, "INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)", 'route-line-' + i, 'route-task',
     JSON.stringify({ type: 'model', step: i + 1, content: 'Public output ' + i }));
   return { h, admin, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
 }
@@ -76,8 +78,8 @@ test('changing the address closes an open delivery detail as well', async ({ pag
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   await h.hook(a.path, a.secret, 'delivery-route', { repository: { id: 101, full_name: 'fixture/project-101' }, action: 'opened', issue: { number: 1, title: 'Review' } });
-  const event = h.store.get("SELECT id FROM deliveries WHERE delivery_id='delivery-route'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('delivery-task','101','review.issue','failed','Review from webhook',1,'complete',?,'2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
+  const event = copyGet(h.store, "SELECT id FROM deliveries WHERE delivery_id='delivery-route'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('delivery-task','101','review.issue','failed','Review from webhook',1,'complete',?,'2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
   const errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
     await page.goto(h.admin + '/#/projects/101/inbox');

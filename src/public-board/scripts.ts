@@ -46,19 +46,17 @@ export function boardScriptsRoot(boardDirectory: string, repositoryId: string): 
 }
 
 export function boardScriptsRevision(store: Store, repositoryId: string): number {
-  const row = store.get('SELECT value FROM settings WHERE key=?', `board_scripts_rev:${repositoryId}`);
-  const parsed = row ? Number(row.value) : 0;
+  const parsed = Number(store.settings.get(`board_scripts_rev:${repositoryId}`) ?? 0);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
-function bumpBoardScriptsRevision(store: Store, repositoryId: string): number {
-  const next = boardScriptsRevision(store, repositoryId) + 1;
-  store.run(
-    'INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)',
-    `board_scripts_rev:${repositoryId}`,
-    String(next),
-  );
-  return next;
+/** The next revision, counted in PostgreSQL so two saves never take the same one; the save's audit commits with it. */
+async function bumpBoardScriptsRevision(store: Store, repositoryId: string, audit: () => void): Promise<number> {
+  return store.pg.transaction(async () => {
+    const next = await store.settings.add(`board_scripts_rev:${repositoryId}`, 1);
+    audit();
+    return next;
+  });
 }
 
 function validateScriptPath(raw: unknown, field = 'path'): string {
@@ -324,8 +322,8 @@ export async function saveBoardScript(
   }
 
   const info = await lstat(target);
-  const revision = bumpBoardScriptsRevision(store, repositoryId);
-  store.audit(actorId, 'repository.board.script_saved', `${repositoryId}/${relPath}`, repositoryId);
+  const revision = await bumpBoardScriptsRevision(store, repositoryId,
+    () => store.audit(actorId, 'repository.board.script_saved', `${repositoryId}/${relPath}`, repositoryId));
 
   return {
     script: {
@@ -367,8 +365,8 @@ export async function deleteBoardScript(
   }
 
   const after = await walkScripts(rootDir);
-  const revision = bumpBoardScriptsRevision(store, repositoryId);
-  store.audit(actorId, 'repository.board.script_deleted', `${repositoryId}/${relPath}`, repositoryId);
+  const revision = await bumpBoardScriptsRevision(store, repositoryId,
+    () => store.audit(actorId, 'repository.board.script_deleted', `${repositoryId}/${relPath}`, repositoryId));
 
   return {
     deleted: true,

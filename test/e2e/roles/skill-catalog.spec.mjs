@@ -39,7 +39,7 @@ test('Skill Library CRUD/import, legacy ?view=skills redirect, direct role skill
       '---\nname: test-driven-development\ndescription: Upgraded TDD workflow v2.\n---\n# TDD v2\nWrite failing test first.\n',
       'utf8',
     );
-    syncBuiltinSkills(h.store, { root: upgradeDir, imageTag: 'v2.0.0' });
+    await syncBuiltinSkills(h.store, { root: upgradeDir, imageTag: 'v2.0.0' });
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(h.admin + '/#/projects/101/roles');

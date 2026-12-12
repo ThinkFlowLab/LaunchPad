@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #771 pins two things before any implementation exists: a notes volume that a committed deletion could not remove is
 // found by one reconciliation pass and deleted on retry, and the volumes that stay behind are counted where the
@@ -23,9 +25,9 @@ test('a notes volume a committed deletion could not remove is found by one recon
   // The manager cannot delete the volume: the deletion still commits (logical delete) and records the intent.
   f.docker.failVolume = true;
   assert.equal((await remove(admin, '101')).status, 200, 'a volume the manager cannot delete does not fail the deletion');
-  assert.equal(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the rows are gone');
+  assert.equal(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the rows are gone');
   assert.ok(f.docker.volumes.has(f.projects.notesName('101')), 'the volume is still on the manager');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_removal_failed'"), 'the intent is durable');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_removal_failed'")), 'the intent is durable');
 
   const reclaim = await import('../../../../dist/projects/reclaim.js').catch(() => undefined);
   assert.ok(reclaim, 'the reconciliation module exists');
@@ -35,7 +37,7 @@ test('a notes volume a committed deletion could not remove is found by one recon
   const left = await reclaimer.sweep();
   assert.deepEqual(left, [], 'nothing is left after the retry succeeded');
   assert.equal(f.docker.volumes.has(f.projects.notesName('101')), false, 'the retry deleted the volume');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'"), 'the reclaim is recorded');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'")), 'the reclaim is recorded');
   assert.equal((await fetch(h.admin + '/readyz')).status, 200, 'no orphan is left to report');
 });
 
@@ -85,7 +87,7 @@ test('a repository connected again starts from empty notes even when the old vol
   const started = calls.findIndex(call => call.startsWith('POST /containers/create') && call.includes('101'));
   assert.ok(started < 0 || removed < started, 'the stale volume is deleted before the project container is created');
   // The project that starts afterwards gets a new, empty volume; the old one is gone before it can be mounted.
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'"), 'the reclaim is recorded');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'")), 'the reclaim is recorded');
   // The volume the project gets is a fresh one: the stale volume was reclaimed before it could be mounted, so nothing the
   // old project wrote is readable and the notes directory starts empty.
   await assert.rejects(readFile(join(f.projects.notesRoot, '101', 'repository.md')), /ENOENT/, 'the old notes file is gone');
@@ -99,10 +101,10 @@ test('a post-commit cleanup failure is audited for projects and conversations al
   results.remove = () => { throw new Error('injected_cleanup_failure'); };
   t.after(() => { results.remove = realRemove; });
   // Both owner kinds go through one hook, so both leave one audit row and neither throws back into the caller.
-  h.store.trajectories.remove({ repository_id: '101' });
-  h.store.trajectories.remove({ conversation_id: 'chat-1' });
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.evidence_removal_failed'"), 'the project files left behind are audited');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE resource_id='chat-1' AND action='channel.history_cleanup_failed'"), 'the conversation files left behind are audited');
+  await h.store.trajectories.remove({ repository_id: '101' });
+  await h.store.trajectories.remove({ conversation_id: 'chat-1' });
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.evidence_removal_failed'")), 'the project files left behind are audited');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE resource_id='chat-1' AND action='channel.history_cleanup_failed'")), 'the conversation files left behind are audited');
   assert.equal((await remove(admin, '101')).status, 200, 'the deletion still reports the committed rows');
 });
 
@@ -116,13 +118,13 @@ test('the conversation directory is not reported as an orphan trajectory directo
 
 test('a second failed deletion of the same repository is a new intent even when an earlier reclaim answered the first', async t => {
   const f = await managerFixture(t), h = await harness(t, f.manager);
-  const audit = (action, at) => h.store.run("INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)",
+  const audit = (action, at) => seed(h.store, "INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)",
     action + at, 'system', '101', action, '101', at);
-  audit('repository.notes_removal_failed', '2026-01-01T00:00:00.000Z');
-  audit('repository.notes_volume_reclaimed', '2026-01-01T00:01:00.000Z');
-  audit('repository.notes_removal_failed', '2026-01-02T00:00:00.000Z');
+  await audit('repository.notes_removal_failed', '2026-01-01T00:00:00.000Z');
+  await audit('repository.notes_volume_reclaimed', '2026-01-01T00:01:00.000Z');
+  await audit('repository.notes_removal_failed', '2026-01-02T00:00:00.000Z');
   const reclaim = await import('../../../../dist/projects/reclaim.js');
-  assert.deepEqual(reclaim.notesOrphanIntents(h.store), [{ repository_id: '101', first_failed_at: '2026-01-02T00:00:00.000Z' }],
+  assert.deepEqual(await reclaim.notesOrphanIntents(h.store), [{ repository_id: '101', first_failed_at: '2026-01-02T00:00:00.000Z' }],
     'only the failure no later reclaim answers is an open intent');
 });
 
@@ -169,12 +171,12 @@ test('a sweep treats an unreadable notes-volume list as a failure, not as nothin
   const blind = new reclaim.NotesReclaimer(h.store, unreadable, { baseDelayMs: 0 });
   await assert.rejects(blind.sweep(), { status: 503, code: 'manager_notes_volumes_unavailable' },
     'a sweep does not mistake an unreadable list for an empty one');
-  assert.equal(h.store.get("SELECT 1 FROM audit WHERE action='repository.notes_volume_reclaimed'"), undefined, 'nothing is recorded as reclaimed');
+  assert.equal((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='repository.notes_volume_reclaimed'")), undefined, 'nothing is recorded as reclaimed');
   // The next sweep with a manager that answers reclaims the volume the failed one left alone.
   f.docker.failVolume = false;
   const reclaimer = new reclaim.NotesReclaimer(h.store, h.projects, { baseDelayMs: 0 });
   assert.deepEqual(await reclaimer.sweep(), [], 'the volume is reclaimed once the manager answers');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'"), 'the reclaim is recorded');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_volume_reclaimed'")), 'the reclaim is recorded');
 });
 
 test('the notes-volume list reads a bare array and a volumes envelope, and refuses an answer it cannot read', async t => {
@@ -199,9 +201,9 @@ test('reclaimNotes removes stopped orphan containers holding a deleted repositor
   const networkName = f.projects.names('101', 1).network;
   const volumeName = f.projects.notesName('101');
   assert.ok(f.docker.containers.get(containerName)?.State?.Running, 'project container starts running');
-  h.store.run('DELETE FROM policies WHERE repository_id=?', '101');
-  h.store.run('DELETE FROM project_environments WHERE repository_id=?', '101');
-  h.store.run('DELETE FROM repositories WHERE id=?', '101');
+  await seed(h.store, 'DELETE FROM policies WHERE repository_id=?', '101');
+  await seed(h.store, 'DELETE FROM project_environments WHERE repository_id=?', '101');
+  await seed(h.store, 'DELETE FROM repositories WHERE id=?', '101');
 
   // While the container is still running, reclaim refuses (409) instead of killing it blindly.
   await assert.rejects(f.projects.reclaimNotes('101'), { status: 409, message: 'notes_volume_in_use' });
@@ -218,8 +220,8 @@ test('reclaimNotes removes stopped orphan containers holding a deleted repositor
   assert.equal(f.docker.containers.has(containerName), false, 'stopped orphan container removed');
   assert.equal(f.docker.networks.has(networkName), false, 'orphan network removed');
   assert.equal(f.docker.volumes.has(volumeName), false, 'notes volume deleted once unmounted');
-  assert.equal(f.projects.db.prepare('SELECT count(*) n FROM resources WHERE repository_id=?').get('101').n, 0, 'orphan resources cleared');
-  assert.equal(f.projects.get('101').state, 'deleted', 'orphan project marked deleted');
+  assert.equal((await f.db.sql`SELECT count(*) AS n FROM resources WHERE repository_id = '101'`)[0].n, 0, 'orphan resources cleared');
+  assert.equal((await f.projects.get('101')).state, 'deleted', 'orphan project marked deleted');
   assert.equal((await fetch(h.admin + '/readyz')).status, 200, 'readiness heals to 200');
 });
 
@@ -238,7 +240,7 @@ test('notes reclaim checks container Mounts (ignores non-mounting running contai
     Mounts: [{ Type: 'volume', Name: 'other-work-vol', Source: 'other-work-vol', Destination: '/workspace' }],
     State: { Running: true, StartedAt: '99' },
   });
-  f.projects.db.prepare('INSERT INTO resources VALUES(?,?,?)').run('101', 99, 'sha256:fixture');
+  await f.db.sql`INSERT INTO resources VALUES ('101', 99, 'sha256:fixture')`;
   // Stop gen1 (which mounts -notes) and run reclaimNotes: gen1 is removed, gen99 & its resource survive.
   f.docker.containers.get(gen1Container).State.Running = false;
   const res = await f.projects.reclaimNotes('101');
@@ -246,11 +248,11 @@ test('notes reclaim checks container Mounts (ignores non-mounting running contai
   assert.equal(f.docker.containers.has(gen1Container), false, 'gen1 mounting container removed');
   assert.equal(f.docker.containers.has(otherContainer), true, 'non-mounting running container stays untouched');
   assert.equal(f.docker.volumes.has(volumeName), false, 'notes volume deleted');
-  assert.equal(f.projects.db.prepare('SELECT count(*) n FROM resources WHERE repository_id=? AND generation=99').get('101').n, 1, 'non-mounting generation resource stays intact');
-  assert.notEqual(f.projects.get('101').state, 'deleted', 'live project row with another container is not forced to deleted');
+  assert.equal((await f.db.sql`SELECT count(*) AS n FROM resources WHERE repository_id = '101' AND generation = 99`)[0].n, 1, 'non-mounting generation resource stays intact');
+  assert.notEqual((await f.projects.get('101')).state, 'deleted', 'live project row with another container is not forced to deleted');
   // Clean up synthetic gen99 container/resource before testing the other two entry points.
   f.docker.containers.delete(otherContainer);
-  f.projects.db.prepare('DELETE FROM resources WHERE repository_id=? AND generation=99').run('101');
+  await f.db.sql`DELETE FROM resources WHERE repository_id = '101' AND generation = 99`;
 
   // 2. reclaimStaleNotes (reconnect / notes read path) clears a stopped orphan container mounting -notes,
   // and returns 503 notes_residue_unclearable when a mounting container is running.
@@ -260,7 +262,7 @@ test('notes reclaim checks container Mounts (ignores non-mounting running contai
     Mounts: [{ Type: 'volume', Name: volumeName, Source: volumeName, Destination: '/workspace/project-notes' }],
     State: { Running: true, StartedAt: '2' },
   });
-  f.projects.db.prepare('UPDATE projects SET notes_purge=1 WHERE repository_id=?').run('101');
+  await f.db.sql`UPDATE projects SET notes_purge = true WHERE repository_id = '101'`;
   await assert.rejects(f.projects.reclaimStaleNotes('101'), { status: 503, message: 'notes_residue_unclearable' });
   assert.ok(f.docker.containers.has('orphan-stale-101'), 'running mounting container is not removed by reclaimStaleNotes');
 
@@ -268,7 +270,7 @@ test('notes reclaim checks container Mounts (ignores non-mounting running contai
   assert.equal(await f.projects.reclaimStaleNotes('101'), true, 'reclaimStaleNotes removes stopped mounting container and volume');
   assert.equal(f.docker.containers.has('orphan-stale-101'), false);
   assert.equal(f.docker.volumes.has(volumeName), false);
-  assert.equal(Number(f.projects.get('101').notes_purge), 0);
+  assert.equal((await f.projects.get('101')).notes_purge, false);
 
   // 3. Project deletion with delete_notes clears an untracked stopped orphan container mounting -notes.
   await f.projects.notesVolume('101', true);
@@ -280,7 +282,7 @@ test('notes reclaim checks container Mounts (ignores non-mounting running contai
   await f.projects.operate('101', 'delete', { operation_id: 'b'.repeat(48), generation: 1, request: { delete_notes: true } });
   assert.equal(f.docker.containers.has('untracked-delete-101'), false, 'delete removes untracked stopped mounting container');
   assert.equal(f.docker.volumes.has(volumeName), false, 'delete removes notes volume cleanly');
-  assert.equal(f.projects.get('101').state, 'deleted');
-  assert.equal(Number(f.projects.get('101').notes_purge), 0);
+  assert.equal((await f.projects.get('101')).state, 'deleted');
+  assert.equal((await f.projects.get('101')).notes_purge, false);
   void admin;
 });

@@ -3,10 +3,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { authorize, listEffectiveScopes, resolveActor } from '../../../../dist/identity/authorization.js';
 import { verificationExempt } from '../../../../dist/identity/github.js';
 import { memberCapabilities, projectCapabilities } from '../../../../dist/identity/storage.js';
+import { copyGet, auditAll } from '../../../fixtures/identity-copies.mjs';
 
 const tenant = 'github.com:10';
 // A console client of a session: JSON in and out, with the session's CSRF token on writes.
@@ -33,7 +34,7 @@ test('Write and Maintain collaborators may ask and create tasks, Triage and Read
   }
   // A narrower GitHub role is lost authority: the revision moves when Write becomes Read, not when it stays.
   f.state.permission = 'write'; await f.identity.reverify(principal);
-  const revision = () => f.h.store.get('SELECT authorization_revision r FROM principals WHERE id=?', principal).r, before = revision();
+  const revision = () => copyGet(f.h.store, 'SELECT authorization_revision r FROM principals WHERE id=?', principal).r, before = revision();
   await f.identity.reverify(principal); assert.equal(revision(), before);
   f.state.permission = 'read'; await f.identity.reverify(principal); assert.ok(revision() > before);
 });
@@ -45,7 +46,7 @@ test('a project administrator delegates and revokes inside their project only, a
   f.state.collaborators = [{ id: 43, login: 'reader-b', role_name: 'read' }];
   as(f, 42, 'owner-a', {}); const a = await f.login(), A = a.result.principal_id;
   as(f, 43, 'reader-b', {}); const b = await f.login(), B = b.result.principal_id;
-  const sessionA = session(h.store, A, a.result.identity_id), sessionB = session(h.store, B, b.result.identity_id), byA = client(f, sessionA), byB = client(f, sessionB);
+  const sessionA = await createSession(h.store, A, a.result.identity_id), sessionB = await createSession(h.store, B, b.result.identity_id), byA = client(f, sessionA), byB = client(f, sessionB);
   assert.equal(can(f, sessionB, 'tasks.read'), true); assert.equal(can(f, sessionB, 'tasks.write'), false);
   // A gives B task write by GitHub login, then appoints B project administrator.
   const member = await byA('/api/identity/grants', 'POST', { github_login: '@Reader-B', tenant_id: tenant, project_id: '101', capabilities: memberCapabilities });
@@ -88,5 +89,5 @@ test('a project administrator delegates and revokes inside their project only, a
   assert.equal(listEffectiveScopes(h.store, B).filter(g => g.source === 'github_derived' && g.state === 'active').length, 0);
   assert.equal((await byA('/api/identity/grants/' + member.value.grant_id, 'DELETE', {})).status, 200);
   assert.equal(can(f, sessionB, 'tasks.read'), false);
-  assert.ok(h.store.all("SELECT action FROM audit WHERE action IN ('delegation.created','delegation.revoked')").length >= 4);
+  assert.ok((await auditAll(h.store, "SELECT action FROM audit WHERE action IN ('delegation.created','delegation.revoked')")).length >= 4);
 });

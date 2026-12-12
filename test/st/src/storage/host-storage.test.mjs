@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
@@ -26,10 +26,10 @@ test("the manager reads Docker's images and build cache in one background pass, 
   // The container and volume reads get a longer limit than the default request() would, because Docker walks each
   // writable layer and each volume.
   assert.deepEqual(f.docker.timeouts.map(read => read.timeout), [90000, 300000, 300000]);
-  assert.deepEqual(f.projects.storage().docker, dockerUsage);
+  assert.deepEqual((await f.projects.storage()).docker, dockerUsage);
   // Unlabelled volumes are outside what the table counts, so they are Docker's own footprint; no assistant HOME here.
-  assert.deepEqual(f.projects.storage().docker.volumes, { count: 2, bytes: 400 });
-  assert.equal(f.projects.storage().docker.assistant_homes, null);
+  assert.deepEqual((await f.projects.storage()).docker.volumes, { count: 2, bytes: 400 });
+  assert.equal((await f.projects.storage()).docker.assistant_homes, null);
   // Read once per day at 04:00 Asia/Shanghai by default, so the page never waits for Docker and heavy volume walks never run during daytime.
   await f.projects.readDockerUsage(Date.parse('2026-10-02T03:59:00+08:00'));
   assert.equal(f.docker.calls.length, 3);
@@ -57,7 +57,7 @@ test('a volume the deployment already counts is left out, a volume outside it is
       { Name: 'unrelated-cache', UsageData: { Size: 50 } }
     ] };
   await f.projects.readDockerUsage();
-  const docker = f.projects.storage().docker;
+  const docker = (await f.projects.storage()).docker;
   assert.deepEqual(docker.volumes, { count: 1, bytes: 50 }, 'only the volume outside the deployment is counted, so no byte is counted twice');
   assert.deepEqual(docker.assistant_homes, { bytes: 200 });
   assert.equal(docker.images.bytes, 1000);
@@ -69,12 +69,12 @@ test('a volume read that times out leaves only the volume rows unmeasured', asyn
   f.docker.df = { LayersSize: 500, Images: [{ Size: 500, Containers: 1 }], Containers: [{ SizeRw: 7 }], BuildCache: [{ Size: 40 }],
     Volumes: [{ Name: 'scratch', UsageData: { Size: 9 } }] };
   await f.projects.readDockerUsage();
-  assert.deepEqual(f.projects.storage().docker.volumes, { count: 1, bytes: 9 });
+  assert.deepEqual((await f.projects.storage()).docker.volumes, { count: 1, bytes: 9 });
   // The next pass answers the other three reads and times out on the volumes: only the two volume rows become unknown.
   f.projects.dockerUsageAt = 0;
   f.docker.dfFailure = 'type=volume';
   await f.projects.readDockerUsage();
-  const docker = f.projects.storage().docker;
+  const docker = (await f.projects.storage()).docker;
   assert.equal(docker.volumes, null);
   assert.equal(docker.assistant_homes, null);
   assert.deepEqual([docker.images.bytes, docker.containers.bytes, docker.build_cache.bytes], [500, 7, 40], 'the reads that answered are kept');
@@ -85,14 +85,14 @@ test('a volume Docker did not size leaves the row unmeasured instead of a short 
   f.docker.df = { Images: [], Containers: [], BuildCache: [],
     Volumes: [{ Name: 'sized', UsageData: { Size: 10 } }, { Name: 'unsized', UsageData: {} }] };
   await f.projects.readDockerUsage();
-  assert.deepEqual(f.projects.storage().docker.volumes, { count: 2, bytes: null });
+  assert.deepEqual((await f.projects.storage()).docker.volumes, { count: 2, bytes: null });
 });
 
 test('a container counts its writable layer, and a container Docker did not size leaves that kind unmeasured', async t => {
   const f = await managerFixture(t);
   f.docker.df = { Images: [{ Size: 700, Containers: 0 }, { Size: 300, Containers: 0 }], Containers: [{ SizeRootFs: 5000 }] };
   await f.projects.readDockerUsage();
-  const docker = f.projects.storage().docker;
+  const docker = (await f.projects.storage()).docker;
   // Without LayersSize the listed image sizes are the fallback.
   assert.deepEqual(docker.images, { count: 2, bytes: 1000, unused_count: 2, reclaimable_bytes: 1000 });
   // A container without SizeRw was not sized: the count stays, the bytes are unknown, not a measured 0.
@@ -104,14 +104,14 @@ test('an image or build-cache row Docker did not size leaves that kind unmeasure
   // moby answers -1 for a total it could not compute; the per-image fallback is only as good as the rows behind it.
   f.docker.df = { LayersSize: -1, Images: [{ Size: 700, Containers: 0 }, {}], Containers: [], BuildCache: [{ Size: 40 }, {}] };
   await f.projects.readDockerUsage();
-  let docker = f.projects.storage().docker;
+  let docker = (await f.projects.storage()).docker;
   assert.equal(docker.images.bytes, null, 'one image without a size makes the layer total unknown, not 700');
   assert.deepEqual([docker.build_cache.bytes, docker.build_cache.reclaimable_bytes], [null, null], 'a cache row without a size is unknown, not 40');
   // Every row sized: the totals are numbers again.
   f.projects.dockerUsageAt = 0;
   f.docker.df = { LayersSize: 1000, Images: [{ Size: 700, Containers: 0, SharedSize: 100 }, { Size: 300, Containers: 0 }], Containers: [], BuildCache: [{ Size: 40 }] };
   await f.projects.readDockerUsage();
-  docker = f.projects.storage().docker;
+  docker = (await f.projects.storage()).docker;
   assert.deepEqual([docker.images.bytes, docker.build_cache.bytes], [1000, 40]);
 });
 
@@ -119,14 +119,14 @@ test('a container read that times out leaves the images and build cache it did n
   const f = await managerFixture(t);
   f.docker.df = { LayersSize: 500, Images: [{ Size: 500, Containers: 1 }], Containers: [{ SizeRw: 7 }], BuildCache: [{ Size: 40 }] };
   await f.projects.readDockerUsage();
-  const first = f.projects.storage().docker;
+  const first = (await f.projects.storage()).docker;
   assert.deepEqual(first.containers, { count: 1, bytes: 7 });
   // The next pass answers the quick read and times out on the containers: the two rows stand, only containers is unknown.
   f.projects.dockerUsageAt = 0;
   f.docker.df = { LayersSize: 500, Images: [{ Size: 500, Containers: 1 }], Containers: [], BuildCache: [{ Size: 60 }] };
   f.docker.dfFailure = 'type=container';
   await f.projects.readDockerUsage();
-  const docker = f.projects.storage().docker;
+  const docker = (await f.projects.storage()).docker;
   assert.deepEqual([docker.images.bytes, docker.build_cache.bytes], [500, 60], 'the pass that answered is kept');
   assert.equal(docker.containers, null, 'the kind that timed out is not measured, and is not the old number either');
 });
@@ -135,19 +135,19 @@ test('a read Docker cannot answer keeps the last numbers and never fails the sto
   const f = await managerFixture(t);
   f.docker.df = { LayersSize: 5, Containers: [{ SizeRw: 7 }], BuildCache: [] };
   await f.projects.readDockerUsage();
-  const first = f.projects.storage().docker;
+  const first = (await f.projects.storage()).docker;
   assert.deepEqual(first.containers, { count: 1, bytes: 7 });
   f.docker.request = async () => { throw new Error('docker_response_too_large'); };
   f.projects.dockerUsageAt = 0;
   await f.projects.readDockerUsage();
-  assert.deepEqual(f.projects.storage().docker, first);
+  assert.deepEqual((await f.projects.storage()).docker, first);
 });
 
-function reportFixture(t, docker, disk = { free_bytes: 1, total_bytes: 2 }) {
-  const directory = mkdtempSync(join(tmpdir(), 'host-storage-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
+async function reportFixture(t, docker, disk = { free_bytes: 1, total_bytes: 2 }) {
+  const directory = mkdtempSync(join(tmpdir(), 'host-storage-')), store = await openStore(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run('INSERT INTO repositories VALUES(?,?,?,?)', '101', 'fixture/project-101', '10', 'a');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', '101', 'fixture/project-101', '10', 'a');
   const manager = { async call(method, path) {
     assert.equal(`${method} ${path}`, 'GET /v1/storage');
     return { usage: [], database: { bytes: 8192, free_pages: 1, free_bytes: 4096 }, disk, migration: {}, expiry: {}, docker };
@@ -157,7 +157,7 @@ function reportFixture(t, docker, disk = { free_bytes: 1, total_bytes: 2 }) {
 const superAdmin = { id: 'admin', role: 'super_admin', repositories: [] };
 
 test("the disk's storage table counts Docker's containers and only the volumes outside what it already knows", async t => {
-  const view = await reportFixture(t, dockerUsage).api(superAdmin, 'GET', '/api/storage');
+  const view = await (await reportFixture(t, dockerUsage)).api(superAdmin, 'GET', '/api/storage');
   assert.deepEqual(view.totals.manager.docker, dockerUsage);
   assert.equal(view.host.known.docker_containers, 30);
   assert.equal(view.host.known.docker_images, 1200);
@@ -171,7 +171,7 @@ test("the disk's storage table counts Docker's containers and only the volumes o
 
 test('assistant-homes is its own row, so it no longer lands in "other"', async t => {
   const usage = { ...dockerUsage, volumes: { count: 1, bytes: 50 }, assistant_homes: { bytes: 200 } };
-  const view = await reportFixture(t, usage).api(superAdmin, 'GET', '/api/storage');
+  const view = await (await reportFixture(t, usage)).api(superAdmin, 'GET', '/api/storage');
   assert.equal(view.host.known.docker_volumes, 50);
   assert.equal(view.host.known.assistant_homes, 200);
   assert.ok(!view.host.unmeasured.includes('docker_volumes'));
@@ -184,7 +184,7 @@ test('assistant-homes is its own row, so it no longer lands in "other"', async t
 
 test('a Docker total the manager could not measure lists that row as unmeasured on the storage page', async t => {
   const usage = { ...dockerUsage, containers: null };
-  const view = await reportFixture(t, usage).api(superAdmin, 'GET', '/api/storage');
+  const view = await (await reportFixture(t, usage)).api(superAdmin, 'GET', '/api/storage');
   assert.equal(view.host.known.docker_containers, null);
   assert.ok(view.host.unmeasured.includes('docker_containers'));
   assert.equal(view.host.known.docker_images, 1200, 'the rows read in the other request are still measured');

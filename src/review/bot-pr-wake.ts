@@ -1,6 +1,9 @@
+import { botPrState, cancelClosedReviewWork, changeBotPrState, claimBotPrWork, lockBotPr, lockReviewDispatch, ownedBotPr, releaseBotPrClaim, renewBotPrClaim, reviewObject, revisionFacts, saveReviewObject, type BotPrClaim } from './repo.js';
+import { enqueueDispatchHandoff, type DispatchHandoff } from '../dispatch/handoffs.js';
+import { resumeDispatchHandoffs } from '../dispatch/store.js';
 import type { Store, Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
-import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateDataPg, readReviewUpdates } from '../storage/dispatch-payloads.js';
 import { type Json, randomId } from '../core/security.js';
 import { GitHub, revokeInstallationToken } from '../github/client.js';
 import { sha as digest } from '../agent/common.js';
@@ -8,14 +11,17 @@ import { publicContent, registeredRedactor } from '../core/redaction.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 import { botPullRequestsOfIssue, recordEvent, rootIssueOfBotPr, threadKey, type CreateOption, type Decision, type EventInput } from '../dispatch/store.js';
 import { eventFilters } from '../dispatch/settings.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
 import { taskPermissions } from '../tasks/configuration.js';
+import { expr, readTask, updateTask } from '../tasks/repo/tasks.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { readAccount, repositoryActor } from '../tasks/repo/reads.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { isDequeuedCheckFailureReason, isMergeGroupRunFresh, parseMergeQueueBranch } from './merge-queue.js';
 import { syncOpenPrMergeableState } from '../pr-metrics/collector.js';
 import {
   cleanupDueBotPrBranches,
   computeBotPrBranchCleanupPlan,
-  ensureBotPrBranchCleanupColumns,
   parseIsoMs,
   resolveBotPrBranchCleanupConfig,
   scheduleBotPrBranchCleanup,
@@ -154,60 +160,13 @@ const extractWorkflowRunIdFromUrl = (...urls: unknown[]): number | null => {
   return null;
 };
 
-export function botPrWakeStorage(store: Store) {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS bot_pr_states(
-      repository_id TEXT NOT NULL,
-      number INTEGER NOT NULL,
-      state TEXT NOT NULL DEFAULT 'open',
-      draft INTEGER NOT NULL DEFAULT 0,
-      base_ref TEXT,
-      base_sha TEXT,
-      head_sha TEXT,
-      mergeable INTEGER,
-      mergeable_state TEXT,
-      title TEXT,
-      html_url TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, number)
-    );
-    CREATE INDEX IF NOT EXISTS bot_pr_states_open ON bot_pr_states(repository_id, state, draft);
-  `);
-  const cols = new Set(store.all('PRAGMA table_info(bot_pr_states)').map(c => String(c.name)));
-  for (const [name, type] of [
-    ['last_patrol_at', 'TEXT'],
-    ['last_patrol_event_at', 'TEXT'],
-    ['patrol_env_fingerprint', 'TEXT'],
-    ['patrol_env_summary', 'TEXT'],
-    ['patrol_head_sha', 'TEXT'],
-    ['patrol_base_sha', 'TEXT'],
-    ['patrol_status', 'TEXT'],
-    ['conflict_suppressed_head_sha', 'TEXT'],
-    ['conflict_suppressed_env', 'TEXT'],
-    ['conflict_suppressed_at', 'TEXT'],
-    ['conflict_suppressed_reason', 'TEXT'],
-    // The fallback reconcile's schedule (#1396), in epoch milliseconds: when it last read the PR, when it reads it next
-    // and the interval in between; what it saw (a digest of state, head, base, mergeability, updated_at and check suites);
-    // and the digest of the project's local settings then, so a change to them makes the PR due again.
-    ['reconcile_at', 'INTEGER'],
-    ['reconcile_due_at', 'INTEGER'],
-    ['reconcile_interval_ms', 'INTEGER'],
-    ['reconcile_fingerprint', 'TEXT'],
-    ['reconcile_env', 'TEXT'],
-    ['head_updated_at', 'TEXT'],
-  ] as const) {
-    if (!cols.has(name)) store.db.exec(`ALTER TABLE bot_pr_states ADD COLUMN ${name} ${type}`);
-  }
-  ensureBotPrBranchCleanupColumns(store);
-}
-
 /**
  * Makes the open bot PRs a webhook is about due for the fallback reconcile as soon as their 5-minute minimum allows, with
  * the interval back at its minimum: the PR itself (its events, reviews and comments), the PRs whose head is the commit a
  * check or status reports on, and the PRs whose head or base is a pushed branch or the base a merged PR advanced.
  */
-export function markBotPrsForReconcile(store: Store, repositoryId: string, event: string, payload: any, nowMs = resolvePatrolConfig().now()): number {
-  if (!repositoryId || !payload || typeof payload !== 'object' || !store.hasTable('bot_pull_requests')) return 0;
+export async function markBotPrsForReconcile(store: Store, repositoryId: string, event: string, payload: any, nowMs = resolvePatrolConfig().now()): Promise<number> {
+  if (!repositoryId || !payload || typeof payload !== 'object') return 0;
   const numbers = new Set<number>(), shas = new Set<string>(), heads = new Set<string>(), bases = new Set<string>();
   const addNumber = (value: unknown) => { const n = Number(value); if (Number.isSafeInteger(n) && n > 0) numbers.add(n); };
   const addLinked = (prs: unknown) => {
@@ -241,33 +200,12 @@ export function markBotPrsForReconcile(store: Store, repositoryId: string, event
     if (ref) { heads.add(ref); bases.add(ref); }
   }
   if (!numbers.size && !shas.size && !heads.size && !bases.size) return 0;
-  if (!store.hasTable('bot_pr_states')) botPrWakeStorage(store);
-  const list = (values: Set<number> | Set<string>): Array<number | string | null> => values.size ? [...values] : [null];
-  const marks = (values: Set<number> | Set<string>) => list(values).map(() => '?').join(',');
-  // A PR without a state row has never been reconciled and is due already.
-  const rows = store.all(
-    `SELECT b.number FROM bot_pull_requests b JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-     WHERE b.repository_id=? AND s.state<>'closed'
-       AND (b.number IN (${marks(numbers)}) OR lower(b.sha) IN (${marks(shas)}) OR lower(s.head_sha) IN (${marks(shas)})
-         OR b.branch IN (${marks(heads)}) OR s.base_ref IN (${marks(bases)}))`,
-    repositoryId,
-    ...list(numbers),
-    ...list(shas),
-    ...list(shas),
-    ...list(heads),
-    ...list(bases),
-  );
-  for (const row of rows) {
-    store.run(
-      `UPDATE bot_pr_states SET reconcile_interval_ms=?, reconcile_due_at=max(?, coalesce(reconcile_at,0)+?)
-       WHERE repository_id=? AND number=?`,
-      BOT_PR_RECONCILE_MIN_MS,
-      nowMs,
-      BOT_PR_RECONCILE_MIN_MS,
-      repositoryId,
-      Number(row.number),
-    );
-  }
+  const rows = await store.pg.sql`UPDATE bot_pr_states s SET reconcile_interval_ms=${BOT_PR_RECONCILE_MIN_MS},
+    reconcile_due_at=greatest(${nowMs},coalesce(s.reconcile_at,0)+${BOT_PR_RECONCILE_MIN_MS})
+    FROM bot_pull_requests b WHERE b.repository_id=${repositoryId} AND b.repository_id=s.repository_id AND b.number=s.number
+      AND s.state<>'closed' AND (b.number=ANY(${[...numbers]}::bigint[]) OR lower(b.sha)=ANY(${[...shas]}::text[])
+        OR lower(s.head_sha)=ANY(${[...shas]}::text[]) OR b.branch=ANY(${[...heads]}::text[]) OR s.base_ref=ANY(${[...bases]}::text[]))
+    RETURNING s.number`;
   return rows.length;
 }
 
@@ -327,42 +265,43 @@ function parseJsonObject(raw: unknown): Record<string, any> | null {
  * project policy, and project-computer availability so internal bot PR patrol detects real unblocking changes
  * without flipping on volatile timestamps or transient `ready`/`busy` transitions.
  */
-export function computePatrolEnvironmentSnapshot(
+export async function computePatrolEnvironmentSnapshot(
   store: Store,
   repositoryId: string,
   liveInstallationPermissions?: Record<string, string> | null,
   capabilityVersion?: string,
-): PatrolEnvironmentSnapshot {
+): Promise<PatrolEnvironmentSnapshot> {
   const cfg = resolvePatrolConfig(capabilityVersion ? { capabilityVersion } : undefined);
-  const repo = store.get('SELECT account_id,owner_id FROM repositories WHERE id=?', repositoryId);
-  const account = repo?.account_id ? store.get('SELECT id,type,app_id FROM accounts WHERE id=?', repo.account_id) : undefined;
+  const sql = store.pg.sql;
+  // The repository, its account, policy, installed-repository row and project computer in one read.
+  const [facts] = await sql`SELECT r.account_id,r.owner_id,a.type AS account_type,a.app_id,
+      i.permissions AS repo_permissions,i.installed AS repo_installed,(i.repository_id IS NOT NULL) AS repo_listed,
+      e.generation,e.state AS env_state,e.toolchain_pending
+    FROM repositories r LEFT JOIN accounts a ON a.id=r.account_id
+    LEFT JOIN installed_repositories i ON i.account_id=r.account_id AND i.repository_id=r.id
+    LEFT JOIN project_environments e ON e.repository_id=r.id
+    WHERE r.id=${repositoryId}`;
+  const repo = facts ? oldRow(facts) as Row : undefined;
+  const account = repo?.account_id && repo.account_type ? { id: repo.account_id, type: repo.account_type, app_id: repo.app_id } : undefined;
   const accountType = String(account?.type || 'unknown');
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  const policy = await readPolicy(store, repositoryId);
 
   let installStatus = accountType === 'bot_account' ? 'bot_account' : 'unknown';
   let scopePending = false;
   let storedPerms: Record<string, unknown> = {};
 
-  if (accountType === 'github_app' && account?.app_id && store.hasTable('github_installations')) {
-    const instRow = store.get(
-      `SELECT g.status,g.scope_pending,g.permissions
+  if (accountType === 'github_app' && account?.app_id) {
+    const [found] = await sql`SELECT g.status,g.scope_pending,g.permissions
        FROM installation_repositories r
        JOIN github_installations g ON g.ref=r.installation_ref
-       LEFT JOIN installed_repositories i ON i.account_id=? AND i.installation_id=g.installation_id AND i.repository_id=r.repository_id
-       WHERE g.github_host='github.com' AND g.app_id=? AND r.repository_id=?
-       ORDER BY CASE WHEN i.repository_id IS NOT NULL THEN 0 ELSE 1 END,r.present DESC,g.updated_at DESC LIMIT 1`,
-      account.id,
-      String(account.app_id),
-      repositoryId,
-    ) ?? (repo?.owner_id
-      ? store.get(
-          `SELECT status,scope_pending,permissions FROM github_installations
-           WHERE github_host='github.com' AND app_id=? AND target_id=?
-           ORDER BY updated_at DESC LIMIT 1`,
-          String(account.app_id),
-          String(repo.owner_id),
-        )
-      : undefined);
+       LEFT JOIN installed_repositories i ON i.account_id=${String(account.id)} AND i.installation_id=g.installation_id AND i.repository_id=r.repository_id
+       WHERE g.github_host='github.com' AND g.app_id=${String(account.app_id)} AND r.repository_id=${repositoryId}
+       ORDER BY CASE WHEN i.repository_id IS NOT NULL THEN 0 ELSE 1 END,r.present DESC,g.updated_at DESC LIMIT 1`;
+    const [byOwner] = found || !repo?.owner_id ? [] : await sql`SELECT status,scope_pending,permissions FROM github_installations
+      WHERE github_host='github.com' AND app_id=${String(account.app_id)} AND target_id=${String(repo.owner_id)}
+      ORDER BY updated_at DESC LIMIT 1`;
+    const installation = found ?? byOwner;
+    const instRow = installation ? oldRow(installation) as Row : undefined;
     if (instRow) {
       installStatus = String(instRow.status || 'active');
       scopePending = Boolean(instRow.scope_pending);
@@ -370,17 +309,10 @@ export function computePatrolEnvironmentSnapshot(
     }
   }
 
-  if (repo?.account_id && store.hasTable('installed_repositories')) {
-    const repoInst = store.get(
-      'SELECT permissions,installed FROM installed_repositories WHERE account_id=? AND repository_id=?',
-      repo.account_id,
-      repositoryId,
-    );
-    if (repoInst) {
-      const repoPerms = parseJsonObject(repoInst.permissions) ?? {};
-      if (!Object.keys(storedPerms).length && Object.keys(repoPerms).length) storedPerms = repoPerms;
-      if (installStatus === 'unknown') installStatus = Number(repoInst.installed) === 1 ? 'active' : 'uninstalled';
-    }
+  if (repo?.account_id && repo.repo_listed) {
+    const repoPerms = parseJsonObject(repo.repo_permissions) ?? {};
+    if (!Object.keys(storedPerms).length && Object.keys(repoPerms).length) storedPerms = repoPerms;
+    if (installStatus === 'unknown') installStatus = Number(repo.repo_installed) === 1 ? 'active' : 'uninstalled';
   }
 
   const mergedPerms = normalizePermissionsMap({
@@ -391,7 +323,7 @@ export function computePatrolEnvironmentSnapshot(
   let enabledRoles: string[] = [];
   let devHarness: string | null = null;
   try {
-    const roles = roleConfiguration(store, repositoryId).roles;
+    const roles = (await liveRoleConfiguration(store, repositoryId)).roles;
     enabledRoles = roles.filter(r => r.enabled).map(r => r.role_id).sort();
     devHarness = roles.find(r => r.role_id === 'dev')?.harness_ref?.id ?? null;
   } catch {
@@ -399,9 +331,7 @@ export function computePatrolEnvironmentSnapshot(
     devHarness = null;
   }
 
-  const envRow = store.hasTable('project_environments')
-    ? store.get('SELECT generation,state,toolchain_pending FROM project_environments WHERE repository_id=?', repositoryId)
-    : undefined;
+  const envRow = repo?.env_state != null ? { generation: repo.generation, state: repo.env_state, toolchain_pending: repo.toolchain_pending } : undefined;
   const rawState = envRow?.state ? String(envRow.state) : '';
   const availability = !rawState
     ? 'unknown'
@@ -499,113 +429,81 @@ export function diffPatrolEnvironments(
 }
 
 /** Keeps auxiliary state for PRs recorded in `bot_pull_requests` without altering its 9-column schema. */
-export function syncBotPullRequestState(store: Store, repositoryId: string, pr: any, now?: string): void {
+export async function syncBotPullRequestState(store: Store, repositoryId: string, pr: any, now?: string,
+  observation?: BotPrClaim): Promise<boolean> {
   const number = Number(pr?.number);
-  if (!repositoryId || !Number.isSafeInteger(number) || number < 1) return;
-  if (!store.hasTable('bot_pull_requests')) return;
-  const owned = store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, number);
-  if (!owned) return;
-  if (pr?.user?.id != null && String(pr.user.id) !== String(owned.author_id)) return;
-  if (pr?.head?.repo?.id != null && String(pr.head.repo.id) !== String(owned.head_repository_id)) return;
-  if (!store.hasTable('bot_pr_states')) botPrWakeStorage(store);
-  else ensureBotPrBranchCleanupColumns(store);
-
+  if (!repositoryId || !Number.isSafeInteger(number) || number < 1) return false;
   const cleanupCfg = resolveBotPrBranchCleanupConfig(patrolTestOverrides?.now ? { now: patrolTestOverrides.now } : undefined);
   const nowMs = now ? (parseIsoMs(now) ?? cleanupCfg.now()) : cleanupCfg.now();
   const nowIso = now ?? new Date(nowMs).toISOString();
+  const remoteUpdatedAt = parseIsoMs(pr?.updated_at);
 
-  const prev = store.get('SELECT * FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, number);
-  const state = typeof pr?.state === 'string' && pr.state ? pr.state : String(prev?.state ?? 'open');
-  const draft = pr?.draft !== undefined ? (pr.draft === true ? 1 : 0) : Number(prev?.draft ?? 0);
-  const baseRef = typeof pr?.base?.ref === 'string' && pr.base.ref ? pr.base.ref : (prev?.base_ref ? String(prev.base_ref) : null);
-  const baseSha = normSha(pr?.base?.sha) ?? (prev?.base_sha ? String(prev.base_sha) : null);
-  const headSha = normSha(pr?.head?.sha) ?? (prev?.head_sha ? String(prev.head_sha) : normSha(owned.sha));
-  const mergeable = pr?.mergeable === true ? 1 : pr?.mergeable === false ? 0 : pr?.mergeable === null ? null : (prev?.mergeable ?? null);
-  const mergeableState = typeof pr?.mergeable_state === 'string' && pr.mergeable_state
-    ? pr.mergeable_state
-    : (prev?.mergeable_state ? String(prev.mergeable_state) : null);
-  const title = typeof pr?.title === 'string' && pr.title ? pr.title.slice(0, 400) : (prev?.title ? String(prev.title) : null);
-  const htmlUrl = safeHttpUrl(pr?.html_url) ?? (prev?.html_url ? String(prev.html_url) : null);
-  const clearSuppression =
-    state !== 'open'
-    || draft === 1
-    || pr?.mergeable === true
-    || String(pr?.mergeable_state || '').toLowerCase() === 'clean'
-    || Boolean(prev?.conflict_suppressed_head_sha && headSha && String(prev.conflict_suppressed_head_sha).toLowerCase() !== headSha);
-  const cleanupPlan = computeBotPrBranchCleanupPlan(prev, state, pr, nowIso, nowMs, cleanupCfg.retentionMs);
+  return store.pg.transaction(async sql => {
+    await lockBotPr(sql, repositoryId, number);
+    const owned = await ownedBotPr(store, repositoryId, number);
+    if (!owned) return false;
+    if (pr?.user?.id != null && String(pr.user.id) !== String(owned.author_id)) return false;
+    if (pr?.head?.repo?.id != null && String(pr.head.repo.id) !== String(owned.head_repository_id)) return false;
+    const [prev] = await sql<Row[]>`SELECT * FROM bot_pr_states WHERE repository_id=${repositoryId} AND number=${number} FOR UPDATE`;
+    if (prev && remoteUpdatedAt != null && prev.remote_updated_at != null && remoteUpdatedAt < Number(prev.remote_updated_at)) return false;
+    if (observation && (!prev || Number(prev.observation_version) !== observation.version ||
+        prev.reconcile_token !== observation.token || Number(prev.reconcile_lease_until) <= Date.now())) return false;
+    const state = typeof pr?.state === 'string' && pr.state ? pr.state : String(prev?.state ?? 'open');
+    const draft = pr?.draft !== undefined ? (pr.draft === true ? 1 : 0) : Number(prev?.draft ?? 0);
+    const baseRef = typeof pr?.base?.ref === 'string' && pr.base.ref ? pr.base.ref : (prev?.base_ref ? String(prev.base_ref) : null);
+    const baseSha = normSha(pr?.base?.sha) ?? (prev?.base_sha ? String(prev.base_sha) : null);
+    const headSha = normSha(pr?.head?.sha) ?? (prev?.head_sha ? String(prev.head_sha) : normSha(owned.sha));
+    const mergeable = pr?.mergeable === true ? 1 : pr?.mergeable === false ? 0 : pr?.mergeable === null ? null : (prev?.mergeable ?? null);
+    const mergeableState = typeof pr?.mergeable_state === 'string' && pr.mergeable_state
+      ? pr.mergeable_state
+      : (prev?.mergeable_state ? String(prev.mergeable_state) : null);
+    const title = typeof pr?.title === 'string' && pr.title ? pr.title.slice(0, 400) : (prev?.title ? String(prev.title) : null);
+    const htmlUrl = safeHttpUrl(pr?.html_url) ?? (prev?.html_url ? String(prev.html_url) : null);
+    const clearSuppression =
+      state !== 'open'
+      || draft === 1
+      || pr?.mergeable === true
+      || String(pr?.mergeable_state || '').toLowerCase() === 'clean'
+      || Boolean(prev?.conflict_suppressed_head_sha && headSha && String(prev.conflict_suppressed_head_sha).toLowerCase() !== headSha);
+    const cleanupPlan = computeBotPrBranchCleanupPlan(prev, state, pr, nowIso, nowMs, cleanupCfg.retentionMs);
 
-  const headChanged = Boolean(prev?.head_sha && headSha && normSha(prev.head_sha) !== headSha);
-  const nextHeadUpdatedAt = headChanged
-    ? (typeof pr?.updated_at === 'string' && Number.isFinite(Date.parse(pr.updated_at)) ? pr.updated_at : nowIso)
-    : (prev?.head_updated_at ? String(prev.head_updated_at) : null);
+    const headChanged = Boolean(prev?.head_sha && headSha && normSha(prev.head_sha) !== headSha);
+    const nextHeadUpdatedAt = headChanged
+      ? (typeof pr?.updated_at === 'string' && Number.isFinite(Date.parse(pr.updated_at)) ? pr.updated_at : nowIso)
+      : (prev?.head_updated_at ? String(prev.head_updated_at) : null);
 
-  store.run(
-    `INSERT INTO bot_pr_states(
-       repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,html_url,updated_at,head_updated_at,
-       merged,closed_at,branch_delete_due_at,branch_cleanup_status,branch_cleanup_reason,branch_cleanup_at,branch_cleanup_attempts
-     )
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-     ON CONFLICT(repository_id,number) DO UPDATE SET
-       state=excluded.state,
-       draft=excluded.draft,
-       base_ref=coalesce(excluded.base_ref,bot_pr_states.base_ref),
-       base_sha=coalesce(excluded.base_sha,bot_pr_states.base_sha),
-       head_sha=coalesce(excluded.head_sha,bot_pr_states.head_sha),
-       mergeable=excluded.mergeable,
-       mergeable_state=excluded.mergeable_state,
-       title=coalesce(excluded.title,bot_pr_states.title),
-       html_url=coalesce(excluded.html_url,bot_pr_states.html_url),
-       updated_at=excluded.updated_at,
-       head_updated_at=coalesce(excluded.head_updated_at,bot_pr_states.head_updated_at),
-       merged=excluded.merged,
-       closed_at=excluded.closed_at,
-       branch_delete_due_at=excluded.branch_delete_due_at,
-       branch_cleanup_status=excluded.branch_cleanup_status,
-       branch_cleanup_reason=excluded.branch_cleanup_reason,
-       branch_cleanup_at=excluded.branch_cleanup_at,
-       branch_cleanup_attempts=excluded.branch_cleanup_attempts,
-       conflict_suppressed_head_sha=CASE WHEN ? THEN NULL ELSE bot_pr_states.conflict_suppressed_head_sha END,
-       conflict_suppressed_env=CASE WHEN ? THEN NULL ELSE bot_pr_states.conflict_suppressed_env END,
-       conflict_suppressed_at=CASE WHEN ? THEN NULL ELSE bot_pr_states.conflict_suppressed_at END,
-       conflict_suppressed_reason=CASE WHEN ? THEN NULL ELSE bot_pr_states.conflict_suppressed_reason END`,
-    repositoryId,
-    number,
-    state,
-    draft,
-    baseRef,
-    baseSha,
-    headSha,
-    mergeable,
-    mergeableState,
-    title,
-    htmlUrl,
-    nowIso,
-    nextHeadUpdatedAt,
-    cleanupPlan.merged,
-    cleanupPlan.closedAt,
-    cleanupPlan.branchDeleteDueAt,
-    cleanupPlan.branchCleanupStatus,
-    cleanupPlan.branchCleanupReason,
-    cleanupPlan.branchCleanupAt,
-    cleanupPlan.branchCleanupAttempts,
-    clearSuppression ? 1 : 0,
-    clearSuppression ? 1 : 0,
-    clearSuppression ? 1 : 0,
-    clearSuppression ? 1 : 0,
-  );
-  if (cleanupPlan.cancelledPending) {
-    store.audit(
-      'system',
-      'bot_pr.branch_cleanup_cancelled',
-      `pr#${number}:${String(owned.branch || 'unknown').slice(0, 200)}:reopened`,
-      repositoryId,
-    );
-  }
-  if (headSha && pr?.state === 'open' && pr?.draft !== true && String(owned.sha).toLowerCase() !== headSha) {
-    if (!pr?.head?.ref || pr.head.ref === String(owned.branch)) {
-      store.run('UPDATE bot_pull_requests SET sha=? WHERE repository_id=? AND number=?', headSha, repositoryId, number);
+    const values = {
+      repository_id: repositoryId, number, state, draft, base_ref: baseRef, base_sha: baseSha, head_sha: headSha,
+      mergeable, mergeable_state: mergeableState, title, html_url: htmlUrl, updated_at: nowIso,
+      head_updated_at: nextHeadUpdatedAt, observed_at: nowMs, remote_updated_at: remoteUpdatedAt ?? prev?.remote_updated_at ?? null,
+      observation_version: Number(prev?.observation_version ?? 0) + 1,
+      merged: cleanupPlan.merged, closed_at: cleanupPlan.closedAt, branch_delete_due_at: cleanupPlan.branchDeleteDueAt,
+      branch_cleanup_status: cleanupPlan.branchCleanupStatus, branch_cleanup_reason: cleanupPlan.branchCleanupReason,
+      branch_cleanup_at: cleanupPlan.branchCleanupAt, branch_cleanup_attempts: cleanupPlan.branchCleanupAttempts,
+      ...(clearSuppression ? { conflict_suppressed_head_sha: null, conflict_suppressed_env: null,
+        conflict_suppressed_at: null, conflict_suppressed_reason: null } : {}),
+      ...(state === 'open' || headChanged ? { branch_cleanup_token: null, branch_cleanup_lease_until: null } : {}),
+    };
+    if (observation) {
+      if (!await changeBotPrState(store, repositoryId, number, values, observation)) return false;
+    } else {
+      await sql`INSERT INTO bot_pr_states ${sql(values as never)} ON CONFLICT (repository_id,number) DO UPDATE SET ${sql(values as never)}`;
     }
-  }
+    if (cleanupPlan.cancelledPending) {
+      store.audit(
+        'system',
+        'bot_pr.branch_cleanup_cancelled',
+        `pr#${number}:${String(owned.branch || 'unknown').slice(0, 200)}:reopened`,
+        repositoryId,
+      );
+    }
+    if (headSha && pr?.state === 'open' && pr?.draft !== true && String(owned.sha).toLowerCase() !== headSha) {
+      if (!pr?.head?.ref || pr.head.ref === String(owned.branch)) {
+        await sql`UPDATE bot_pull_requests SET sha=${headSha} WHERE repository_id=${repositoryId} AND number=${number}`;
+      }
+    }
+    return true;
+  });
 }
 
 interface VerifiedBotPr {
@@ -659,14 +557,34 @@ function botPrToTarget(repositoryId: string, verified: VerifiedBotPr): VerifiedP
   };
 }
 
-function isOwnedBotPrRecord(store: Store, repositoryId: string, prNumber: number): boolean {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !store.hasTable('bot_pull_requests')) return false;
-  return Boolean(store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber));
+async function isOwnedBotPrRecord(store: Store, repositoryId: string, prNumber: number): Promise<boolean> {
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) return false;
+  return (await store.pg.sql`SELECT 1 FROM bot_pull_requests WHERE repository_id=${repositoryId} AND number=${prNumber}`).length > 0;
 }
 
-function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: number, pr?: any): VerifiedBotPr | null {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1 || !store.hasTable('bot_pull_requests')) return null;
-  const owned = store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber);
+/** Which of `numbers` are the bot's pull requests in the repository, in one read. */
+async function ownedBotPrNumbers(store: Store, repositoryId: string, numbers: number[]): Promise<Set<number>> {
+  const valid = numbers.filter(n => Number.isSafeInteger(n) && n > 0);
+  if (!valid.length) return new Set();
+  const rows = await store.pg.sql`SELECT number FROM bot_pull_requests WHERE repository_id=${repositoryId} AND number=ANY(${valid}::bigint[])`;
+  return new Set(rows.map(row => Number(row.number)));
+}
+
+/** The repository's full name, base branch setting and the GitHub login its account acts as. */
+async function repositoryNames(store: Store, repositoryId: string): Promise<{ fullName: string; baseBranch: string; login: string | undefined }> {
+  const [row] = await store.pg.sql`SELECT r.full_name,p.base_branch,a.login FROM repositories r
+    LEFT JOIN policies p ON p.repository_id=r.id LEFT JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=${repositoryId}`;
+  return { fullName: String(row?.full_name || ''), baseBranch: String(row?.base_branch || '').trim(), login: row?.login ?? undefined };
+}
+
+/** Whether the repository's account is a GitHub App, whose installation token is revoked after use. */
+async function appAccount(store: Store, accountId: unknown): Promise<boolean> {
+  return accountId != null && (await readAccount(store, String(accountId)))?.type === 'github_app';
+}
+
+async function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: number, pr?: any): Promise<VerifiedBotPr | null> {
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) return null;
+  const owned = await ownedBotPr(store, repositoryId, prNumber);
   if (!owned || String(owned.head_repository_id) !== String(repositoryId)) return null;
   if (pr && typeof pr === 'object') {
     if (pr.user?.id != null && String(pr.user.id) !== String(owned.author_id)) return null;
@@ -675,12 +593,8 @@ function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: nu
     if (typeof pr.head?.ref === 'string' && pr.head.ref && pr.head.ref !== String(owned.branch)) return null;
     if (pr.id != null && /^\d+$/.test(String(owned.pr_id)) && String(pr.id) !== String(owned.pr_id)) return null;
   }
-  const savedState = store.hasTable('bot_pr_states')
-    ? store.get('SELECT * FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, prNumber)
-    : undefined;
-  const closedReview = store.hasTable('review_objects')
-    ? store.get("SELECT closed_at FROM review_objects WHERE repository_id=? AND kind='review.pr' AND object_number=?", repositoryId, prNumber)
-    : undefined;
+  const savedState = await botPrState(store, repositoryId, prNumber);
+  const closedReview = await reviewObject(store, repositoryId, 'review.pr', prNumber);
 
   const state = typeof pr?.state === 'string' && pr.state
     ? pr.state
@@ -695,11 +609,10 @@ function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: nu
   const headSha = normSha(pr?.head?.sha) ?? normSha(savedState?.head_sha) ?? normSha(owned.sha);
   if (!headSha) return null;
 
-  const boardRow = store.hasTable('board_objects')
-    ? store.get("SELECT title FROM board_objects WHERE repository_id=? AND object_type='pr' AND object_number=?", repositoryId, prNumber)
-    : undefined;
-  const repoFullName = String(store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId)?.full_name || '');
-  const defaultBase = String(store.get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId)?.base_branch || '').trim() || null;
+  const [boardRow] = await store.pg.sql`SELECT title FROM board_objects WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${prNumber}`;
+  const names = await repositoryNames(store, repositoryId);
+  const repoFullName = names.fullName;
+  const defaultBase = names.baseBranch || null;
   const baseRef = typeof pr?.base?.ref === 'string' && pr.base.ref
     ? pr.base.ref
     : savedState?.base_ref
@@ -708,7 +621,7 @@ function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: nu
   const baseSha = normSha(pr?.base?.sha) ?? normSha(savedState?.base_sha);
   const title = clip(pr?.title ?? savedState?.title ?? boardRow?.title ?? `Bot PR #${prNumber}`, 300);
   const htmlUrl = safeHttpUrl(pr?.html_url ?? savedState?.html_url) ?? (repoFullName ? `https://github.com/${repoFullName}/pull/${prNumber}` : null);
-  const actorLogin = store.get('SELECT a.login FROM repositories r JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=?', repositoryId)?.login;
+  const actorLogin = names.login;
   const createdAt = typeof pr?.created_at === 'string' && Number.isFinite(Date.parse(pr.created_at)) ? pr.created_at : null;
   const headUpdatedAt = savedState?.head_updated_at && Number.isFinite(Date.parse(String(savedState.head_updated_at)))
     ? String(savedState.head_updated_at)
@@ -743,16 +656,16 @@ function verifiedOwnedOpenBotPr(store: Store, repositoryId: string, prNumber: nu
 }
 
 /** Verifies an open, non-draft pull request opened by someone other than this bot against live GitHub PR metadata. */
-function verifiedOpenNonBotPr(store: Store, repositoryId: string, prNumber: number, pr?: any): VerifiedPrTarget | null {
+async function verifiedOpenNonBotPr(store: Store, repositoryId: string, prNumber: number, pr?: any): Promise<VerifiedPrTarget | null> {
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return null;
-  if (isOwnedBotPrRecord(store, repositoryId, prNumber)) return null;
+  if (await isOwnedBotPrRecord(store, repositoryId, prNumber)) return null;
   if (!pr || typeof pr !== 'object') return null;
   if (Number(pr.number) !== prNumber) return null;
   if (pr.state !== 'open' || pr.draft === true) return null;
   if (pr.base?.repo?.id != null && String(pr.base.repo.id) !== String(repositoryId)) return null;
   const headSha = normSha(pr.head?.sha);
   if (!headSha) return null;
-  const repoFullName = String(store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId)?.full_name || '');
+  const repoFullName = (await repositoryNames(store, repositoryId)).fullName;
   const baseRef = typeof pr.base?.ref === 'string' && pr.base.ref ? pr.base.ref : null;
   const baseSha = normSha(pr.base?.sha);
   const headRef = typeof pr.head?.ref === 'string' && pr.head.ref ? pr.head.ref : '';
@@ -991,10 +904,18 @@ function parseFailedCheckDelivery(repositoryId: string, repoFullName: string, ev
   return null;
 }
 
-function candidatePrNumbersForCheck(store: Store, repositoryId: string, parsed: ParsedFailedCheck, includeNonBot: boolean): number[] {
+async function candidatePrNumbersForCheck(store: Store, repositoryId: string, parsed: ParsedFailedCheck, includeNonBot: boolean): Promise<number[]> {
+  const sql = store.pg.sql;
   const numbers = new Set<number>();
-  const hasBotTable = store.hasTable('bot_pull_requests');
-  const isBotPr = (n: number) => hasBotTable && Boolean(store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, n));
+  // The bot PRs among the ones the delivery names, with their saved state, in one read; the head lookup below adds its own.
+  const bot = new Map<number, Row>();
+  const remember = (rows: Row[]) => { for (const row of rows) bot.set(Number(row.number), row); };
+  const named = [parsed.mergeGroupPrNumber, ...parsed.pullRequests.map(pr => Number(pr?.number))]
+    .filter((n): n is number => Number.isSafeInteger(n) && Number(n) >= 1);
+  if (named.length) remember(await sql<Row[]>`SELECT b.number,s.state,s.draft FROM bot_pull_requests b
+    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    WHERE b.repository_id=${repositoryId} AND b.number=ANY(${named}::bigint[])`);
+  const isBotPr = (n: number) => bot.has(n);
 
   if (parsed.mergeGroupPrNumber && Number.isSafeInteger(parsed.mergeGroupPrNumber) && parsed.mergeGroupPrNumber >= 1) {
     if (!parsed.headRepositoryId || parsed.headRepositoryId === String(repositoryId)) {
@@ -1018,44 +939,31 @@ function candidatePrNumbersForCheck(store: Store, repositoryId: string, parsed: 
     }
   }
 
-  if (!numbers.size && !parsed.mergeGroup && hasBotTable && (!parsed.headRepositoryId || parsed.headRepositoryId === String(repositoryId))) {
-    const byShaOrBranch = store.all(
-      'SELECT number FROM bot_pull_requests WHERE repository_id=? AND (lower(sha)=? OR (? IS NOT NULL AND branch=?)) ORDER BY number DESC',
-      repositoryId,
-      parsed.headSha,
-      parsed.headBranch,
-      parsed.headBranch,
-    );
+  if (!numbers.size && !parsed.mergeGroup && (!parsed.headRepositoryId || parsed.headRepositoryId === String(repositoryId))) {
+    const byShaOrBranch = await sql<Row[]>`SELECT b.number,s.state,s.draft FROM bot_pull_requests b
+      LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+      WHERE b.repository_id=${repositoryId} AND (lower(b.sha)=${parsed.headSha} OR b.branch=${parsed.headBranch}) ORDER BY b.number DESC`;
+    remember(byShaOrBranch);
     for (const row of byShaOrBranch) numbers.add(Number(row.number));
   }
 
   return [...numbers].filter(n => {
-    if (!isBotPr(n)) return includeNonBot;
-    const st = store.hasTable('bot_pr_states')
-      ? store.get('SELECT state,draft FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, n)
-      : undefined;
-    if (st && (st.state === 'closed' || Number(st.draft) === 1)) return false;
-    return true;
+    const st = bot.get(n);
+    if (!st) return includeNonBot;
+    return !(st.state === 'closed' || Number(st.draft) === 1);
   });
 }
 
-function hasLocalPrTaskForSha(store: Store, repositoryId: string, headSha: string): boolean {
-  if (!store.hasTable('tasks')) return false;
-  return Boolean(
-    store.get(
-      `SELECT 1 FROM (
-         SELECT head_sha, kind, object_number, input FROM tasks
-         WHERE repository_id=?
-         ORDER BY created_at DESC, id DESC
-         LIMIT 100
-       )
-       WHERE lower(head_sha)=? AND object_number IS NOT NULL
-         AND (kind LIKE '%.pr' OR (kind='task.request' AND json_extract(input,'$.target.type')='pr'))
-       LIMIT 1`,
-      repositoryId,
-      headSha,
-    ),
-  );
+async function hasLocalPrTaskForSha(store: Store, repositoryId: string, headSha: string): Promise<boolean> {
+  return (await store.pg.sql`SELECT 1 FROM (
+      SELECT head_sha, kind, object_number, target_type FROM tasks
+      WHERE repository_id=${repositoryId}
+      ORDER BY created_at DESC, id DESC
+      LIMIT 100
+    ) recent
+    WHERE lower(head_sha)=${headSha} AND object_number IS NOT NULL
+      AND (kind LIKE '%.pr' OR (kind='task.request' AND target_type='pr'))
+    LIMIT 1`).length > 0;
 }
 
 function checkFailureEventKey(repositoryId: string, prNumber: number, parsed: ParsedFailedCheck): string {
@@ -1066,17 +974,14 @@ function checkFailureEventKey(repositoryId: string, prNumber: number, parsed: Pa
  * Collapses `workflow_run`, `check_suite`, `pull_request.dequeued`, and all job `check_run`s of the same attempt into
  * one Manager wakeup, even when one source supplies `workflow_run_id` and another supplies `check_suite_id`.
  */
-function hasRecordedCheckFailure(store: Store, repositoryId: string, prNumber: number, parsed: ParsedFailedCheck): boolean {
-  if (store.get('SELECT 1 FROM dispatch_events WHERE event_key=?', checkFailureEventKey(repositoryId, prNumber, parsed))) {
+async function hasRecordedCheckFailure(store: Store, repositoryId: string, prNumber: number, parsed: ParsedFailedCheck): Promise<boolean> {
+  const sql = store.pg.sql;
+  if ((await sql`SELECT 1 FROM dispatch_events WHERE event_key=${checkFailureEventKey(repositoryId, prNumber, parsed)}`).length) {
     return true;
   }
   if (!parsed.workflowRunId && !parsed.checkSuiteId) return false;
-  const rows = store.all(
-    `SELECT facts FROM dispatch_events
-     WHERE repository_id=? AND object_type='pr' AND object_number=? AND type='pull_request.checks_failed' AND source='github'`,
-    repositoryId,
-    prNumber,
-  );
+  const rows = await sql<Row[]>`SELECT facts FROM dispatch_events
+     WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${prNumber} AND type='pull_request.checks_failed' AND source='github'`;
   for (const row of rows) {
     try {
       const f = JSON.parse(String(row.facts || '{}'));
@@ -1099,21 +1004,17 @@ function hasRecordedCheckFailure(store: Store, repositoryId: string, prNumber: n
  *   when a recent runless `pull_request.dequeued` fallback was already recorded for this PR head, so distinct
  *   `merge_group` runs on the same unchanged PR head (e.g. re-enqueued without a push) each wake normally.
  */
-function hasRecentMergeGroupCheckFailure(
+async function hasRecentMergeGroupCheckFailure(
   store: Store,
   repositoryId: string,
   prNumber: number,
   prHeadSha: string,
   runlessFallbackOnly = false,
   nowMs = Date.now(),
-): boolean {
-  const rows = store.all(
-    `SELECT facts, created_at FROM dispatch_events
-     WHERE repository_id=? AND object_type='pr' AND object_number=? AND type='pull_request.checks_failed' AND source='github'
-     ORDER BY +created_at DESC, rowid DESC LIMIT 10`,
-    repositoryId,
-    prNumber,
-  );
+): Promise<boolean> {
+  const rows = await store.pg.sql<Row[]>`SELECT facts, created_at FROM dispatch_events
+     WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${prNumber} AND type='pull_request.checks_failed' AND source='github'
+     ORDER BY created_at DESC, seq DESC LIMIT 10`;
   for (const row of rows) {
     const createdMs = Date.parse(String(row.created_at || ''));
     if (Number.isFinite(createdMs) && nowMs - createdMs > RECENT_DEQUEUED_DEDUP_MS) continue;
@@ -1139,22 +1040,18 @@ function hasRecentMergeGroupCheckFailure(
  * `workflow_run_id`/`check_suite_id` on the same unchanged PR head (while an earlier event for that run/suite is
  * `pending`/`dispatching`, or within 10 minutes of the prior wakeup). Distinct workflows/suites or new heads still wake.
  */
-function hasNonBotCheckFailureThrottled(
+async function hasNonBotCheckFailureThrottled(
   store: Store,
   repositoryId: string,
   prNumber: number,
   prHeadSha: string,
   parsed: Pick<ParsedFailedCheck, 'mergeGroup' | 'workflowRunId' | 'checkSuiteId'>,
   nowMs = Date.now(),
-): boolean {
+): Promise<boolean> {
   if (!parsed.workflowRunId && !parsed.checkSuiteId) return false;
-  const rows = store.all(
-    `SELECT state, facts, created_at FROM dispatch_events
-     WHERE repository_id=? AND object_type='pr' AND object_number=? AND type='pull_request.checks_failed' AND source='github'
-     ORDER BY +created_at DESC, rowid DESC LIMIT 20`,
-    repositoryId,
-    prNumber,
-  );
+  const rows = await store.pg.sql<Row[]>`SELECT state, facts, created_at FROM dispatch_events
+     WHERE repository_id=${repositoryId} AND object_type='pr' AND object_number=${prNumber} AND type='pull_request.checks_failed' AND source='github'
+     ORDER BY created_at DESC, seq DESC LIMIT 20`;
   for (const row of rows) {
     try {
       const f = JSON.parse(String(row.facts || '{}'));
@@ -1180,23 +1077,17 @@ function conflictEventKey(repositoryId: string, prNumber: number, headSha: strin
   return `${repositoryId}:pull_request.conflicted:${prNumber}:${headSha}:${baseSha}`;
 }
 
-function openBotPrNumbersTargetingBranch(store: Store, repositoryId: string, branch: string, excludePrNumber?: number): number[] {
-  if (!store.hasTable('bot_pull_requests')) return [];
-  const rows = store.all('SELECT number FROM bot_pull_requests WHERE repository_id=? ORDER BY number DESC', repositoryId);
-  return rows
-    .map(r => Number(r.number))
-    .filter(n => {
-      if (excludePrNumber && n === excludePrNumber) return false;
-      const st = store.hasTable('bot_pr_states')
-        ? store.get('SELECT state,draft,base_ref FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, n)
-        : undefined;
-      if (st && (st.state === 'closed' || Number(st.draft) === 1)) return false;
-      if (st?.base_ref && String(st.base_ref) !== branch) return false;
-      const closed = store.hasTable('review_objects')
-        ? store.get("SELECT closed_at FROM review_objects WHERE repository_id=? AND kind='review.pr' AND object_number=?", repositoryId, n)
-        : undefined;
-      return !closed?.closed_at;
-    });
+async function openBotPrNumbersTargetingBranch(store: Store, repositoryId: string, branch: string, excludePrNumber?: number): Promise<number[]> {
+  // The repository's bot PRs with their saved state and review object in one read: not closed, not a draft, and based on
+  // the branch (or with no base saved yet).
+  const rows = await store.pg.sql<Row[]>`SELECT b.number FROM bot_pull_requests b
+    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    LEFT JOIN review_objects o ON o.repository_id=b.repository_id AND o.kind='review.pr' AND o.object_number=b.number
+    WHERE b.repository_id=${repositoryId} AND b.number<>${excludePrNumber || 0}
+      AND (s.number IS NULL OR s.state<>'closed' AND s.draft<>1 AND (coalesce(s.base_ref,'')='' OR s.base_ref=${branch}))
+      AND coalesce(o.closed_at,0)=0
+    ORDER BY b.number DESC`;
+  return rows.map(r => Number(r.number));
 }
 
 export interface BotWakePreflightPlan {
@@ -1232,18 +1123,19 @@ export interface BotWakePreflight {
   suitePending?: boolean;
 }
 
-export function botWakePreflightPlan(store: Store, repositoryId: string, event: string, payload: Json): BotWakePreflightPlan | null {
+export async function botWakePreflightPlan(store: Store, repositoryId: string, event: string, payload: Json): Promise<BotWakePreflightPlan | null> {
   if (!repositoryId || !payload || typeof payload !== 'object') return null;
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) return null;
-  const repoFullName = String(store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId)?.full_name || '');
+  const repoFullName = (await repositoryNames(store, repositoryId)).fullName;
   const nonBotChecksEnabled = eventFilters(store, repositoryId, policy)['pull_request.checks_failed'];
 
   if (event === 'workflow_run' || event === 'check_suite' || event === 'check_run') {
     const parsed = parseFailedCheckDelivery(repositoryId, repoFullName, event, payload);
     if (!parsed) return null;
-    const candidates = candidatePrNumbersForCheck(store, repositoryId, parsed, nonBotChecksEnabled);
-    const unseen = candidates.filter(n => !hasRecordedCheckFailure(store, repositoryId, n, parsed));
+    const candidates = await candidatePrNumbersForCheck(store, repositoryId, parsed, nonBotChecksEnabled);
+    const unseen: number[] = [];
+    for (const n of candidates) if (!await hasRecordedCheckFailure(store, repositoryId, n, parsed)) unseen.push(n);
     if (unseen.length) {
       return {
         kind: 'check_failure',
@@ -1271,7 +1163,7 @@ export function botWakePreflightPlan(store: Store, repositoryId: string, event: 
         || parsed.workflowEvent === 'pull_request_target'
         || (parsed.headRepositoryId !== null && parsed.headRepositoryId !== repositoryId)
         || (parsed.source === 'workflow_run' && parsed.workflowEvent === 'push' && parsed.headBranch !== null && parsed.headBranch !== defaultBranch)
-        || hasLocalPrTaskForSha(store, repositoryId, parsed.headSha)
+        || await hasLocalPrTaskForSha(store, repositoryId, parsed.headSha)
       )
     ) {
       return {
@@ -1296,7 +1188,7 @@ export function botWakePreflightPlan(store: Store, repositoryId: string, event: 
     if (!baseSha) return null;
     const branch = p.ref.slice('refs/heads/'.length);
     if (!branch) return null;
-    const prNumbers = openBotPrNumbersTargetingBranch(store, repositoryId, branch);
+    const prNumbers = await openBotPrNumbersTargetingBranch(store, repositoryId, branch);
     if (!prNumbers.length) return null;
     return { kind: 'push_conflict', prNumbers, branch, baseSha };
   }
@@ -1308,7 +1200,7 @@ export function botWakePreflightPlan(store: Store, repositoryId: string, event: 
     // When ANY pull request merges into a base branch (`pull_request` is in baseline `appEvents`!), that base branch
     // just advanced: inspect all other open `bot_pull_requests` targeting the same branch for new merge conflicts.
     if (p.action === 'closed' && pr?.merged === true && typeof pr?.base?.ref === 'string' && pr.base.ref) {
-      const prNumbers = openBotPrNumbersTargetingBranch(store, repositoryId, pr.base.ref, Number.isSafeInteger(n) ? n : undefined);
+      const prNumbers = await openBotPrNumbersTargetingBranch(store, repositoryId, pr.base.ref, Number.isSafeInteger(n) ? n : undefined);
       if (prNumbers.length) {
         const baseSha = normSha(pr.merge_commit_sha);
         return { kind: 'push_conflict', prNumbers, branch: pr.base.ref, ...(baseSha ? { baseSha } : {}) };
@@ -1316,7 +1208,7 @@ export function botWakePreflightPlan(store: Store, repositoryId: string, event: 
       return null;
     }
     if (p.action === 'dequeued' && pr && pr.state === 'open' && pr.draft !== true && Number.isSafeInteger(n) && n >= 1 && isDequeuedCheckFailureReason(p.reason)) {
-      if (isOwnedBotPrRecord(store, repositoryId, n) || nonBotChecksEnabled) {
+      if (await isOwnedBotPrRecord(store, repositoryId, n) || nonBotChecksEnabled) {
         return {
           kind: 'dequeued_check_failure',
           prNumbers: [n],
@@ -1327,8 +1219,8 @@ export function botWakePreflightPlan(store: Store, repositoryId: string, event: 
       }
       return null;
     }
-    if (!pr || pr.state !== 'open' || pr.draft === true || pr.mergeable !== null || !Number.isSafeInteger(n) || n < 1 || !store.hasTable('bot_pull_requests')) return null;
-    const owned = store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, n);
+    if (!pr || pr.state !== 'open' || pr.draft === true || pr.mergeable !== null || !Number.isSafeInteger(n) || n < 1) return null;
+    const owned = await ownedBotPr(store, repositoryId, n);
     if (!owned || (pr.user?.id != null && String(pr.user.id) !== String(owned.author_id))) return null;
     return { kind: 'pr_mergeable_pending', prNumbers: [n] };
   }
@@ -1526,7 +1418,7 @@ export async function collectBotWakePreflight(
       out.pullRequests![prNumber] = pr;
       if (pr.state === 'open' && pr.draft !== true) {
         hasOpenCandidatePr = true;
-        const isBot = isOwnedBotPrRecord(store, repoId, prNumber);
+        const isBot = await isOwnedBotPrRecord(store, repoId, prNumber);
         if (isBot && (plan.kind === 'check_failure' || plan.kind === 'dequeued_check_failure' || pr.mergeable === false || String(pr.mergeable_state || '').toLowerCase() === 'dirty')) {
           const comments = await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => null);
           if (Array.isArray(comments)) out.comments![prNumber] = comments;
@@ -1575,9 +1467,7 @@ export async function collectBotWakePreflight(
     if (plan.kind === 'dequeued_check_failure' && hasOpenCandidatePr && targetPrNumbers.length) {
       const prNumber = targetPrNumbers[0]!;
       const pr = out.pullRequests![prNumber] as any;
-      const savedState = store.hasTable('bot_pr_states')
-        ? store.get('SELECT head_updated_at FROM bot_pr_states WHERE repository_id=? AND number=?', repoId, prNumber)
-        : undefined;
+      const savedState = await botPrState(store, repoId, prNumber);
       const runsRes = await github.request('GET', github.path('/actions/runs?event=merge_group&per_page=30'), undefined, true).catch(() => null);
       const runs = Array.isArray(runsRes?.workflow_runs) ? runsRes.workflow_runs : [];
       const matched = matchingFailedMergeGroupRuns(
@@ -1609,7 +1499,7 @@ export async function collectBotWakePreflight(
     }
     return out;
   } finally {
-    if (github.token && store.get('SELECT type FROM accounts WHERE id=?', owner.account_id)?.type === 'github_app') {
+    if (github.token && await appAccount(store, owner.account_id)) {
       await revokeInstallationToken(githubUrl || 'https://api.github.com', github.token).catch(() => false);
     }
   }
@@ -1623,12 +1513,13 @@ async function flushPendingSuiteForNonBotPrs(
   deliveryId: string | null,
 ): Promise<void> {
   const pending = pendingSuiteFlushes.get(flushKey);
-  if (!pending || !store.db.isOpen) return;
+  if (!pending || store.isClosed) return;
   const repoId = String(owner.id);
   const repoFullName = String(owner.full_name || '');
-  const nonBotPrs = pending.prNumbers.filter(n => !isOwnedBotPrRecord(store, repoId, n));
+  const owned = await ownedBotPrNumbers(store, repoId, pending.prNumbers);
+  const nonBotPrs = pending.prNumbers.filter(n => !owned.has(n));
   if (!nonBotPrs.length) return;
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
+  const policy = await readPolicy(store, repoId);
   if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) return;
   if (!eventFilters(store, repoId, policy)['pull_request.checks_failed']) return;
 
@@ -1670,25 +1561,25 @@ async function flushPendingSuiteForNonBotPrs(
     };
 
     for (const prNumber of nonBotPrs) {
-      if (!store.db.isOpen) break;
+      if (store.isClosed) break;
       const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true).catch(() => null);
-      const target = verifiedOpenNonBotPr(store, repoId, prNumber, pr);
+      const target = await verifiedOpenNonBotPr(store, repoId, prNumber, pr);
       if (!target) continue;
       if (pending.mergeGroup) {
         const commitDate = await readHeadCommitDate(github, target.headSha);
         if (!isMergeGroupRunFresh(parsed, target, commitDate)) continue;
-        if (hasRecentMergeGroupCheckFailure(store, repoId, prNumber, target.headSha, true)) continue;
+        if (await hasRecentMergeGroupCheckFailure(store, repoId, prNumber, target.headSha, true)) continue;
       } else {
         if (target.headSha !== parsed.headSha) continue;
         if (parsed.headRepositoryId && target.headRepoId !== parsed.headRepositoryId) continue;
       }
-      if (hasRecordedCheckFailure(store, repoId, prNumber, parsed)) continue;
-      if (hasNonBotCheckFailureThrottled(store, repoId, prNumber, target.headSha, parsed)) continue;
-      const ev = buildCheckFailedEventInput(store, repoId, parsed.source, 'completed', '', deliveryId, target, parsed, inspected.failedJobs);
-      store.transaction(() => recordEvent(store, ev));
+      if (await hasRecordedCheckFailure(store, repoId, prNumber, parsed)) continue;
+      if (await hasNonBotCheckFailureThrottled(store, repoId, prNumber, target.headSha, parsed)) continue;
+      const ev = await buildCheckFailedEventInput(store, repoId, parsed.source, 'completed', '', deliveryId, target, parsed, inspected.failedJobs);
+      await recordEvent(store, ev);
     }
   } finally {
-    if (github.token && store.get('SELECT type FROM accounts WHERE id=?', owner.account_id)?.type === 'github_app') {
+    if (github.token && await appAccount(store, owner.account_id)) {
       await revokeInstallationToken(githubUrl || 'https://api.github.com', github.token).catch(() => false);
     }
   }
@@ -1707,20 +1598,21 @@ function schedulePendingSuiteRecheck(
   void (async () => {
     try {
       for (const delay of recheckDelaysMs) {
-        if (!pendingSuiteFlushes.has(flushKey) || !store.db.open) break;
+        if (!pendingSuiteFlushes.has(flushKey) || store.isClosed) break;
         if (delay > 0) {
           await new Promise<void>(resolve => {
             const t = setTimeout(resolve, delay);
             t.unref?.();
           });
         }
-        if (!pendingSuiteFlushes.has(flushKey) || !store.db.open) break;
+        if (!pendingSuiteFlushes.has(flushKey) || store.isClosed) break;
         const repoId = String(owner.id);
-        const botPrs = prNumbers.filter(n => isOwnedBotPrRecord(store, repoId, n));
+        const owned = await ownedBotPrNumbers(store, repoId, prNumbers);
+        const botPrs = prNumbers.filter(n => owned.has(n));
         if (botPrs.length) {
           await reconcileOpenBotPullRequestsForRepo(store, owner, githubUrl, deliveryId, botPrs).catch(() => {});
         }
-        if (pendingSuiteFlushes.has(flushKey) && store.db.isOpen) {
+        if (pendingSuiteFlushes.has(flushKey) && !store.isClosed) {
           await flushPendingSuiteForNonBotPrs(store, owner, flushKey, githubUrl, deliveryId).catch(() => {});
         }
       }
@@ -1754,15 +1646,15 @@ function scheduleMergeableRecheck(
     try {
       let remaining = [...targets];
       for (const delay of recheckDelaysMs) {
-        if (!remaining.length || !store.db.open) break;
+        if (!remaining.length || store.isClosed) break;
         if (delay > 0) {
           await new Promise<void>(resolve => {
             const t = setTimeout(resolve, delay);
             t.unref?.();
           });
         }
-        if (!store.db.isOpen) break;
-        const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repoId);
+        if (store.isClosed) break;
+        const policy = await readPolicy(store, repoId);
         if (!policy?.enabled || !covers(projectCeiling(store, repoId, policy), 'comment')) break;
         const redactor = registeredRedactor(store);
         const github = new GitHub(store, owner, redactor, async () => {}, githubUrl);
@@ -1773,41 +1665,48 @@ function scheduleMergeableRecheck(
         }
         const stillNull: number[] = [];
         for (const prNumber of remaining) {
-          if (!store.db.isOpen) break;
+          if (store.isClosed) break;
           const pr = await github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true).catch(() => null);
-          if (!pr || typeof pr !== 'object' || !store.db.open) continue;
+          if (!pr || typeof pr !== 'object' || store.isClosed) continue;
           const comments = isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')
             ? await github.pages(github.path(`/issues/${prNumber}/comments`)).catch(() => [])
             : [];
-          store.transaction(() => {
-            syncBotPullRequestState(store, repoId, pr);
-            if (pr.state !== 'open' || pr.draft === true) return;
-            if (pushedBranch && pr.base?.ref && pr.base.ref !== pushedBranch) return;
+          // The PR's state is saved and checked in one SQLite transaction; the event (whose facts read the task timeline in
+          // PostgreSQL) is built and written after it.
+          const conflicted = await store.pg.transaction(async () => {
+            if (!await syncBotPullRequestState(store, repoId, pr)) return null;
+            if (pr.state !== 'open' || pr.draft === true) return null;
+            if (pushedBranch && pr.base?.ref && pr.base.ref !== pushedBranch) return null;
             if (isPullRequestConflicted(pr, pushedBranch ? 'push' : 'pull_request', '')) {
-              const verified = verifiedOwnedOpenBotPr(store, repoId, prNumber, pr);
-              if (!verified) return;
-              if (isConflictWakeSuppressed(store, repoId, verified, comments)) return;
+              const verified = await verifiedOwnedOpenBotPr(store, repoId, prNumber, pr);
+              if (!verified) return null;
+              if (await isConflictWakeSuppressed(store, repoId, verified, comments)) return null;
               const baseSha = pushedBaseSha ?? normSha(pr.base?.sha) ?? verified.baseSha;
-              if (!baseSha) return;
-              const ev = buildConflictEventInput(
-                store,
-                repoId,
-                pushedBranch ? 'push' : 'pull_request',
-                pushedBranch ? 'branch_advanced' : 'rechecked',
-                '',
-                deliveryId,
-                verified,
-                baseSha,
-                pushedBranch ?? verified.baseRef,
-                typeof pr.mergeable_state === 'string' ? pr.mergeable_state : 'dirty',
-                pushedBranch ? 'base_advanced' : 'pull_request',
-                comments,
-              );
-              recordEvent(store, ev);
+              if (!baseSha) return null;
+              return { verified, baseSha };
             } else if (pr.mergeable === null) {
               stillNull.push(prNumber);
             }
+            return null;
           });
+          if (conflicted) {
+            const { verified, baseSha } = conflicted;
+            const ev = await buildConflictEventInput(
+              store,
+              repoId,
+              pushedBranch ? 'push' : 'pull_request',
+              pushedBranch ? 'branch_advanced' : 'rechecked',
+              '',
+              deliveryId,
+              verified,
+              baseSha,
+              pushedBranch ?? verified.baseRef,
+              typeof pr.mergeable_state === 'string' ? pr.mergeable_state : 'dirty',
+              pushedBranch ? 'base_advanced' : 'pull_request',
+              comments,
+            );
+            await recordEvent(store, ev);
+          }
         }
         remaining = stillNull;
       }
@@ -1843,8 +1742,8 @@ function objectFacts(pr: any) {
   };
 }
 
-function botIdentitySets(store: Store, repositoryId: string, ownedAuthorId?: string | null) {
-  const actorRow = store.get('SELECT a.actor_id,a.login FROM repositories r JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=?', repositoryId);
+async function botIdentitySets(store: Store, repositoryId: string, ownedAuthorId?: string | null) {
+  const actorRow = await repositoryActor(store, repositoryId);
   const botIds = new Set<string>([ownedAuthorId ? String(ownedAuthorId) : '', actorRow?.actor_id ? String(actorRow.actor_id) : ''].filter(Boolean));
   const botLogins = new Set<string>(actorRow?.login ? [String(actorRow.login).toLowerCase()] : []);
   return { botIds, botLogins };
@@ -1872,19 +1771,12 @@ function isTimestampAfter(candidate: string | null | undefined, baseline: string
   return candidate > baseline;
 }
 
-function clearBotPrConflictSuppression(store: Store, repositoryId: string, prNumber: number): void {
-  if (!store.hasTable('bot_pr_states')) return;
-  store.run(
-    `UPDATE bot_pr_states
-     SET conflict_suppressed_head_sha=NULL,conflict_suppressed_env=NULL,conflict_suppressed_at=NULL,conflict_suppressed_reason=NULL
-     WHERE repository_id=? AND number=?`,
-    repositoryId,
-    prNumber,
-  );
+async function clearBotPrConflictSuppression(store: Store, repositoryId: string, prNumber: number, claim?: BotPrClaim): Promise<void> {
+  await changeBotPrState(store, repositoryId, prNumber, { conflict_suppressed_head_sha: null, conflict_suppressed_env: null,
+    conflict_suppressed_at: null, conflict_suppressed_reason: null }, claim);
 }
 
-function clearBotPrConflictSuppressionOnHumanActivity(store: Store, repositoryId: string, event: string, payload: any): void {
-  if (!store.hasTable('bot_pull_requests') || !store.hasTable('bot_pr_states')) return;
+async function clearBotPrConflictSuppressionOnHumanActivity(store: Store, repositoryId: string, event: string, payload: any): Promise<void> {
   if (!['issue_comment', 'pull_request_review', 'pull_request_review_comment'].includes(event)) return;
   const action = String(payload?.action || '');
   const isCreateOrSubmit =
@@ -1909,31 +1801,31 @@ function clearBotPrConflictSuppressionOnHumanActivity(store: Store, repositoryId
     const num = Number(payload?.issue?.number);
     if (!Number.isSafeInteger(num) || num < 1) return;
     if (payload?.issue?.pull_request) targetPrNumbers.push(num);
-    else targetPrNumbers.push(...botPullRequestsOfIssue(store, repositoryId, num));
+    else targetPrNumbers.push(...await botPullRequestsOfIssue(store, repositoryId, num));
   } else {
     const num = Number(payload?.pull_request?.number);
     if (Number.isSafeInteger(num) && num >= 1) targetPrNumbers.push(num);
   }
   for (const prNumber of targetPrNumbers) {
-    const owned = store.get('SELECT author_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber);
+    const owned = await ownedBotPr(store, repositoryId, prNumber);
     if (!owned) continue;
-    const { botIds, botLogins } = botIdentitySets(store, repositoryId, String(owned.author_id));
+    const { botIds, botLogins } = await botIdentitySets(store, repositoryId, String(owned.author_id));
     if (isOwnBotActor(botIds, botLogins, actor?.id, actor?.login, body)) continue;
-    clearBotPrConflictSuppression(store, repositoryId, prNumber);
+    await clearBotPrConflictSuppression(store, repositoryId, prNumber);
   }
 }
 
-function fallbackPermissionsForSnapshot(
+async function fallbackPermissionsForSnapshot(
   store: Store,
   repositoryId: string,
   stateRow?: Row,
   facts?: Record<string, any> | null,
-): Record<string, string> | undefined {
+): Promise<Record<string, string> | undefined> {
   const savedSummary = parseJsonObject(stateRow?.patrol_env_summary);
   const fromFacts = facts?.environment_snapshot?.installation?.permissions ?? facts?.patrol?.environment_snapshot?.installation?.permissions;
   const candidate = (fromFacts && typeof fromFacts === 'object' ? fromFacts : savedSummary?.installation?.permissions) as Record<string, unknown> | undefined;
   if (!candidate || !Object.keys(candidate).length) return undefined;
-  const base = computePatrolEnvironmentSnapshot(store, repositoryId);
+  const base = await computePatrolEnvironmentSnapshot(store, repositoryId);
   if (Object.keys(base.summary.installation.permissions).length > 0) return undefined;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(candidate)) if (typeof v === 'string' && v.trim()) out[k] = v.trim();
@@ -1944,26 +1836,26 @@ function fallbackPermissionsForSnapshot(
  * Returns true when Manager already explicitly ignored merge conflicts on this exact `(pr, head_sha, env_fingerprint)`
  * and no new human comment arrived since that decision, suppressing high-frequency `pull_request.conflicted` burn.
  */
-function isConflictWakeSuppressed(
+async function isConflictWakeSuppressed(
   store: Store,
   repositoryId: string,
   verified: VerifiedBotPr,
   liveComments?: any[],
   currentEnvFingerprint?: string,
-): boolean {
-  if (!store.hasTable('bot_pr_states')) return false;
-  const stateRow = store.get('SELECT * FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, verified.number);
+  claim?: BotPrClaim,
+): Promise<boolean> {
+  const stateRow = await botPrState(store, repositoryId, verified.number);
   if (!stateRow?.conflict_suppressed_head_sha || !stateRow.conflict_suppressed_at) return false;
   if (normSha(stateRow.conflict_suppressed_head_sha) !== verified.headSha) return false;
   const envFp =
     currentEnvFingerprint
-    ?? computePatrolEnvironmentSnapshot(store, repositoryId, fallbackPermissionsForSnapshot(store, repositoryId, stateRow)).fingerprint;
+    ?? (await computePatrolEnvironmentSnapshot(store, repositoryId, await fallbackPermissionsForSnapshot(store, repositoryId, stateRow))).fingerprint;
   if (!stateRow.conflict_suppressed_env || String(stateRow.conflict_suppressed_env) !== envFp) return false;
-  const rootIssue = rootIssueOfBotPr(store, repositoryId, verified.number);
-  const humanComments = collectHumanComments(store, repositoryId, verified.number, rootIssue, String(verified.owned.author_id), liveComments);
+  const rootIssue = await rootIssueOfBotPr(store, repositoryId, verified.number);
+  const humanComments = await collectHumanComments(store, repositoryId, verified.number, rootIssue, String(verified.owned.author_id), liveComments);
   const suppressedAt = String(stateRow.conflict_suppressed_at);
   if (humanComments.some(c => isTimestampAfter(c.created_at, suppressedAt))) {
-    clearBotPrConflictSuppression(store, repositoryId, verified.number);
+    await clearBotPrConflictSuppression(store, repositoryId, verified.number, claim);
     return false;
   }
   return true;
@@ -1972,129 +1864,49 @@ function isConflictWakeSuppressed(
 /**
  * Persists conflict suppression and patrol baseline updates atomically whenever Manager decides a bot PR event.
  */
-export function recordBotPrDispatchOutcome(
+export async function recordBotPrDispatchOutcome(
   store: Store,
   event: Row,
   decision: Decision,
   _created: string[],
   _continued: string[],
   now = new Date().toISOString(),
-): void {
+): Promise<void> {
   const eventType = String(event.type || '');
-  if (!['pull_request.conflicted', 'pull_request.patrol', 'pull_request.checks_failed', 'pull_request.updated', 'pull_request.mention'].includes(eventType)) {
-    return;
-  }
-  if (!store.hasTable('bot_pull_requests')) return;
-  const repositoryId = String(event.repository_id);
-  const facts = parseJsonObject(event.facts) ?? {};
-  const prNumber = event.object_type === 'pr' && event.object_number != null
-    ? Number(event.object_number)
-    : Number(facts.pr_number || 0);
+  if (!['pull_request.conflicted', 'pull_request.patrol', 'pull_request.checks_failed', 'pull_request.updated', 'pull_request.mention'].includes(eventType)) return;
+  const repositoryId = String(event.repository_id), facts = parseJsonObject(event.facts) ?? {};
+  const prNumber = Number(event.object_type === 'pr' && event.object_number != null ? event.object_number : facts.pr_number || 0);
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return;
-  const owned = store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber);
-  if (!owned) return;
-  if (!store.hasTable('bot_pr_states')) botPrWakeStorage(store);
-
-  const prev = store.get('SELECT * FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, prNumber);
-  const headSha = normSha(facts.head_sha) ?? normSha(prev?.head_sha) ?? normSha(owned.sha);
-  const baseSha = normSha(facts.base_sha) ?? normSha(prev?.base_sha);
-  const baseRef = typeof facts.base_ref === 'string' && facts.base_ref ? facts.base_ref : (prev?.base_ref ? String(prev.base_ref) : null);
-
-  if (!prev) {
-    store.run(
-      `INSERT OR IGNORE INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,updated_at)
-       VALUES(?,?,'open',0,?,?,?,?)`,
-      repositoryId,
-      prNumber,
-      baseRef,
-      baseSha,
-      headSha,
-      now,
-    );
-  }
-
-  const livePermsFallback = fallbackPermissionsForSnapshot(store, repositoryId, prev, facts);
-  const currentEnv = computePatrolEnvironmentSnapshot(store, repositoryId, livePermsFallback);
-  const envSummaryJson = JSON.stringify(currentEnv.summary);
-  const isConflictDecision =
-    eventType === 'pull_request.conflicted'
-    || (eventType === 'pull_request.patrol' && Boolean(facts.patrol?.is_conflicted));
-
-  if (decision.decision === 'ignore') {
-    if (isConflictDecision && headSha) {
-      store.run(
-        `UPDATE bot_pr_states
-         SET conflict_suppressed_head_sha=?,
-             conflict_suppressed_env=?,
-             conflict_suppressed_at=?,
-             conflict_suppressed_reason=?,
-             patrol_env_fingerprint=?,
-             patrol_env_summary=?,
-             patrol_head_sha=coalesce(?,patrol_head_sha),
-             patrol_base_sha=coalesce(?,patrol_base_sha),
-             patrol_status='suppressed_dirty',
-             last_patrol_at=CASE WHEN ? THEN ? ELSE last_patrol_at END
-         WHERE repository_id=? AND number=?`,
-        headSha,
-        currentEnv.fingerprint,
-        now,
-        clip(decision.reason, 400),
-        currentEnv.fingerprint,
-        envSummaryJson,
-        headSha,
-        baseSha,
-        eventType === 'pull_request.patrol' ? 1 : 0,
-        now,
-        repositoryId,
-        prNumber,
-      );
-    } else if (eventType === 'pull_request.patrol' || eventType === 'pull_request.checks_failed') {
-      store.run(
-        `UPDATE bot_pr_states
-         SET patrol_env_fingerprint=?,
-             patrol_env_summary=?,
-             patrol_head_sha=coalesce(?,patrol_head_sha),
-             patrol_base_sha=coalesce(?,patrol_base_sha),
-             patrol_status='ignored',
-             last_patrol_at=CASE WHEN ? THEN ? ELSE last_patrol_at END
-         WHERE repository_id=? AND number=?`,
-        currentEnv.fingerprint,
-        envSummaryJson,
-        headSha,
-        baseSha,
-        eventType === 'pull_request.patrol' ? 1 : 0,
-        now,
-        repositoryId,
-        prNumber,
-      );
-    }
-    return;
-  }
-
-  // Manager actively created or continued work: lift any conflict suppression and advance patrol env baseline.
-  store.run(
-    `UPDATE bot_pr_states
-     SET conflict_suppressed_head_sha=NULL,
-         conflict_suppressed_env=NULL,
-         conflict_suppressed_at=NULL,
-         conflict_suppressed_reason=NULL,
-         patrol_env_fingerprint=?,
-         patrol_env_summary=?,
-         patrol_head_sha=coalesce(?,patrol_head_sha),
-         patrol_base_sha=coalesce(?,patrol_base_sha),
-         patrol_status=?,
-         last_patrol_at=CASE WHEN ? THEN ? ELSE last_patrol_at END
-     WHERE repository_id=? AND number=?`,
-    currentEnv.fingerprint,
-    envSummaryJson,
-    headSha,
-    baseSha,
-    decision.decision === 'create' ? 'task_created' : 'task_continued',
-    eventType === 'pull_request.patrol' ? 1 : 0,
-    now,
-    repositoryId,
-    prNumber,
-  );
+  await store.pg.transaction(async sql => {
+    await lockBotPr(sql, repositoryId, prNumber);
+    const owned = await ownedBotPr(store, repositoryId, prNumber);
+    if (!owned) return;
+    const prev = await botPrState(store, repositoryId, prNumber);
+    const eventHead = normSha(facts.head_sha), eventBase = normSha(facts.base_sha);
+    if (prev?.state === 'closed' || eventHead && prev?.head_sha && eventHead !== normSha(prev.head_sha)
+        || prev?.last_patrol_at && String(prev.last_patrol_at) > now) return;
+    const headSha = eventHead ?? normSha(prev?.head_sha) ?? normSha(owned.sha);
+    const baseSha = eventBase ?? normSha(prev?.base_sha);
+    if (!prev) await sql`INSERT INTO bot_pr_states (repository_id,number,base_ref,base_sha,head_sha,updated_at)
+      VALUES (${repositoryId},${prNumber},${typeof facts.base_ref === 'string' ? facts.base_ref : null},${baseSha},${headSha},${now}) ON CONFLICT DO NOTHING`;
+    const isPatrol = eventType === 'pull_request.patrol';
+    const conflict = eventType === 'pull_request.conflicted' || isPatrol && Boolean(facts.patrol?.is_conflicted);
+    const ignored = decision.decision === 'ignore';
+    if (ignored && !(conflict && headSha) && !isPatrol && eventType !== 'pull_request.checks_failed') return;
+    const env = await computePatrolEnvironmentSnapshot(store, repositoryId, await fallbackPermissionsForSnapshot(store, repositoryId, prev, facts));
+    const suppression = ignored && conflict && headSha
+      ? { conflict_suppressed_head_sha: headSha, conflict_suppressed_env: env.fingerprint,
+          conflict_suppressed_at: now, conflict_suppressed_reason: clip(decision.reason, 400) }
+      : ignored ? {} : { conflict_suppressed_head_sha: null, conflict_suppressed_env: null,
+          conflict_suppressed_at: null, conflict_suppressed_reason: null };
+    await changeBotPrState(store, repositoryId, prNumber, { ...suppression,
+      patrol_env_fingerprint: env.fingerprint, patrol_env_summary: JSON.stringify(env.summary),
+      ...(headSha ? { patrol_head_sha: headSha } : {}), ...(baseSha ? { patrol_base_sha: baseSha } : {}),
+      patrol_status: ignored ? conflict && headSha ? 'suppressed_dirty' : 'ignored'
+        : decision.decision === 'create' ? 'task_created' : 'task_continued',
+      ...(isPatrol ? { last_patrol_at: now } : {}),
+    });
+  });
 }
 
 interface HumanCommentSummary {
@@ -2106,8 +1918,8 @@ interface HumanCommentSummary {
   url: string | null;
 }
 
-function collectHumanComments(store: Store, repositoryId: string, prNumber: number, rootIssue: number | null, ownedAuthorId: string, liveComments?: any[]): HumanCommentSummary[] {
-  const { botIds, botLogins } = botIdentitySets(store, repositoryId, ownedAuthorId);
+async function collectHumanComments(store: Store, repositoryId: string, prNumber: number, rootIssue: number | null, ownedAuthorId: string, liveComments?: any[]): Promise<HumanCommentSummary[]> {
+  const { botIds, botLogins } = await botIdentitySets(store, repositoryId, ownedAuthorId);
   const byKey = new Map<string, HumanCommentSummary>();
 
   const addCandidate = (key: string, id: string, userType: unknown, userId: unknown, login: unknown, body: unknown, createdAt: unknown, url: unknown) => {
@@ -2139,19 +1951,12 @@ function collectHumanComments(store: Store, repositoryId: string, prNumber: numb
   }
 
   const numbers = [prNumber, ...(rootIssue ? [rootIssue] : [])];
-  const marks = numbers.map(() => '?').join(',');
-  // The PR's and its Issue's events through dispatch_events_object (#1401). Without statistics SQLite read them through
-  // dispatch_events_repository (repository_id,created_at), whose order spares the sort: every event of the repository,
-  // about 40 KB each, for up to 24 s. These four types are recorded with object type 'pr' or 'issue' (review/queue.ts,
-  // review/development.ts), so naming both keeps the rows; `+created_at` sorts the few rows found instead.
-  for (const row of store.all(
-    `SELECT id,type,facts,created_at FROM dispatch_events
-     WHERE repository_id=? AND object_type IN ('pr','issue') AND object_number IN (${marks})
+  // The PR's and its Issue's events through dispatch_events_object (#1401), never every event of the repository (about
+  // 40 KB each). These four types are recorded with object type 'pr' or 'issue' (review/queue.ts, review/development.ts).
+  for (const row of await store.pg.sql<Row[]>`SELECT id,type,facts,created_at FROM dispatch_events
+     WHERE repository_id=${repositoryId} AND object_type IN ('pr','issue') AND object_number=ANY(${numbers}::bigint[])
        AND type IN ('pull_request.updated','pull_request.mention','issue.updated','issue.mention')
-     ORDER BY +created_at ASC, rowid ASC`,
-    repositoryId,
-    ...numbers,
-  )) {
+     ORDER BY created_at ASC, seq ASC`) {
     let facts: any = null;
     try { facts = JSON.parse(String(row.facts || '{}')); } catch { facts = null; }
     if (!facts) continue;
@@ -2173,50 +1978,23 @@ function collectHumanComments(store: Store, repositoryId: string, prNumber: numb
 }
 
 /**
- * The tasks a bot PR was woken for, selected by the PR alone (#1353). The three wake types are recorded by this module
- * with `object: { type: 'pr', number }` (`recordEvent` stores `object_type`/`object_number` from it), so
- * `object_type='pr'` keeps exactly the rows the earlier `(e.object_number=? OR t.object_number=?)` selected.
- *
- * The previous single statement joined every task and every event of the repository through the cross-table `OR`:
- * `board_task_object (repository_id=?)` × `dispatch_events_object (repository_id=?)` took 3.5 s per call on a repository
- * with 5k tasks and 13k events. Both halves of the `OR` are now index-driven branches that `UNION` to the same deduplicated
- * task ids: the PR's wake events through `dispatch_events_object` → `task_events_event`, and the PR's own tasks through
- * `board_task_object`/`board_task_latest` → their linked events.
- *
- * Every join is a `CROSS JOIN` because SQLite does not reorder the tables on either side of one, so the join order
- * these statements rely on is fixed by the SQL instead of by the planner version: the event branch reads the PR's events
- * and then their task links, the task branch reads the PR's tasks, their task links by `task_id`, and each event by its
- * primary key, and the outer `CROSS JOIN tasks t` keeps `w`'s few ids as the loop with the task row as a primary-key
- * lookup. Without the pinning, SQLite 3.50.4 joined `dispatch_events` before `task_events` in the task branch, i.e. it
- * read every event of the repository once per task of the PR. The pinning fixes that order, not the index choice: within
- * it the planner still picks the index (with ANALYZE statistics it may, for example, prefer `board_task_cover` or scan
- * `task_events`), and that choice stays PR-driven.
- *
- * The task branch only exists to keep the row set identical to the earlier `OR` statement: a task numbered for the PR is
- * returned even when its linked wake events belong to another PR. It cannot change the counted rounds, because `wakeLinks`
- * compares `object_number`, which this projection does not select (`Number(t.object_number || 0)` is 0), so only the PR's
- * own events produce a round.
+ * The tasks a bot PR was woken for, selected by the PR alone (#1353): the PR's wake events lead to their tasks, and the
+ * PR's own tasks to their linked wake events, each half through its own index, never the repository's tasks against its
+ * events. A task numbered for the PR is kept even when its wake events belong to another PR, as the earlier
+ * `(e.object_number=? OR t.object_number=?)` did; its links are not the PR's, so it adds no round.
  */
-export const BOT_PR_WAKE_TASK_ROWS_SQL = `
-  SELECT t.id,t.kind,t.status,t.summary,t.head_sha,t.error_code,t.input,t.result,t.created_at,t.updated_at
-  FROM (
-    SELECT te.task_id AS task_id
-    FROM dispatch_events e
-    CROSS JOIN task_events te ON te.event_id=e.id
-    WHERE e.repository_id=? AND e.object_type='pr' AND e.object_number=?
-      AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol')
-    UNION
-    SELECT te.task_id AS task_id
-    FROM tasks s
-    CROSS JOIN task_events te ON te.task_id=s.id
-    CROSS JOIN dispatch_events e ON e.id=te.event_id
-    WHERE s.repository_id=? AND s.object_number=?
-      AND e.repository_id=?
-      AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol')
-  ) w
-  CROSS JOIN tasks t
-  WHERE t.id=w.task_id AND t.repository_id=?
-  ORDER BY t.created_at ASC, t.rowid ASC`;
+async function botPrWakeTaskRows(store: Store, repositoryId: string, prNumber: number): Promise<Row[]> {
+  return oldRows(await store.pg.sql`SELECT t.id,t.kind,t.status,t.summary,t.head_sha,t.error_code,t.input,t.result,t.created_at,t.updated_at
+    FROM tasks t WHERE t.repository_id=${repositoryId} AND t.id IN (
+      SELECT te.task_id FROM dispatch_events e JOIN task_events te ON te.event_id=e.id
+      WHERE e.repository_id=${repositoryId} AND e.object_type='pr' AND e.object_number=${prNumber}
+        AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol')
+      UNION
+      SELECT te.task_id FROM tasks s JOIN task_events te ON te.task_id=s.id JOIN dispatch_events e ON e.id=te.event_id
+      WHERE s.repository_id=${repositoryId} AND s.object_number=${prNumber} AND e.repository_id=${repositoryId}
+        AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol'))
+    ORDER BY t.created_at ASC, t.id ASC`) as Row[];
+}
 
 /**
  * Computes comprehensive, untruncated-count revision history facts for a bot PR (#1167):
@@ -2224,107 +2002,54 @@ export const BOT_PR_WAKE_TASK_ROWS_SQL = `
  * - per-round task outcome summaries (`rounds`)
  * - whether new human comments arrived in the meantime (`has_new_human_comments` + `new_human_comments`)
  */
-export function botPrWakeRevisionFacts(store: Store, repositoryId: string, prNumber: number, liveComments?: any[]) {
+export async function botPrWakeRevisionFacts(store: Store, repositoryId: string, prNumber: number, liveComments?: any[]) {
   const redactor = registeredRedactor(store);
-  const owned = store.hasTable('bot_pull_requests')
-    ? store.get('SELECT * FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber)
-    : undefined;
-  const rootIssue = rootIssueOfBotPr(store, repositoryId, prNumber);
-  const forRequests = store.hasTable('bot_pr_requests')
-    ? (() => {
-        const reqRows = store.all("SELECT task_id, created_at FROM bot_pr_requests WHERE repository_id=? AND number=? AND state='done'", repositoryId, prNumber);
-        if (!reqRows.length) return 0;
-        const contsByTask = new Map<string, { round: number; at: string }[]>();
-        if (store.hasTable('task_history')) {
-          for (const tid of new Set(reqRows.map(r => String(r.task_id || '')))) {
-            if (!tid) continue;
-            const cs = store.all("SELECT json_extract(data,'$.round') AS round, created_at FROM task_history WHERE task_id=? AND run_id IS NULL AND type='task_continued' ORDER BY id ASC", tid);
-            if (cs.length) contsByTask.set(tid, cs.map(c => ({ round: Number(c.round) || 2, at: String(c.created_at || '') })));
-          }
-        }
-        const distinct = new Set<string>();
-        for (const r of reqRows) {
-          const tid = String(r.task_id || ''), at = String(r.created_at || '');
-          let round = 1;
-          for (const c of contsByTask.get(tid) ?? []) if (c.at <= at) round = c.round;
-          distinct.add(`${tid}:${round}`);
-        }
-        return distinct.size;
-      })()
-    : 0;
+  const sql = store.pg.sql;
+  const owned = await ownedBotPr(store, repositoryId, prNumber);
+  const rootIssue = await rootIssueOfBotPr(store, repositoryId, prNumber);
+  const { for_requests: forRequests } = await revisionFacts(store, repositoryId, prNumber, null);
 
-  const taskRows = store.hasTable('task_events')
-    ? store.all(
-        BOT_PR_WAKE_TASK_ROWS_SQL,
-        repositoryId,
-        prNumber,
-        repositoryId,
-        prNumber,
-        repositoryId,
-        repositoryId,
-      )
-    : [];
+  const taskRows = await botPrWakeTaskRows(store, repositoryId, prNumber);
+  // The tasks' wake links (only the PR's own events), their continued rounds and deliveries, and their executor roles:
+  // one read each for all the tasks. A `delivery` row written while a run is active carries its `run_id`, one written
+  // outside a run keeps `run_id IS NULL`: both are the task's own, never the history of another task's run.
+  const ids = taskRows.map(t => String(t.id));
+  const links = ids.length ? await sql<Row[]>`SELECT te.task_id, e.id AS event_id, e.type, e.created_at AS event_at, te.relation, te.created_at AS linked_at
+    FROM task_events te JOIN dispatch_events e ON e.id=te.event_id
+    WHERE te.task_id=ANY(${ids}::text[]) AND e.repository_id=${repositoryId} AND e.object_number=${prNumber}
+      AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol')
+    ORDER BY te.created_at ASC, te.event_id ASC` : [];
+  // The run is joined by its key: an EXISTS under the OR becomes a hashed subplan that reads every run.
+  const history = ids.length ? oldRows(await sql`SELECT h.task_id, h.id, h.type, h.data, h.created_at FROM task_history h
+    LEFT JOIN task_runs r ON r.id=h.run_id AND r.task_id=h.task_id
+    WHERE h.task_id=ANY(${ids}::text[]) AND h.type IN ('task_continued','delivery')
+      AND (h.type='task_continued' AND h.run_id IS NULL OR h.type='delivery' AND (h.run_id IS NULL OR r.id IS NOT NULL))
+    ORDER BY h.id ASC`) as Row[] : [];
+  const roles = new Map((ids.length ? await sql<Row[]>`SELECT task_id, executor_role FROM task_origins WHERE task_id=ANY(${ids}::text[])` : [])
+    .map(row => [String(row.task_id), row]));
 
   let forChecksFailed = 0;
   let forConflicts = 0;
   let forPatrol = 0;
   const rawRounds: any[] = [];
   for (const t of taskRows) {
-    const wakeLinks = store.all(
-      `SELECT e.id AS event_id, e.type, e.created_at AS event_at, te.relation, te.created_at AS linked_at
-       FROM task_events te JOIN dispatch_events e ON e.id=te.event_id
-       WHERE te.task_id=? AND e.repository_id=?
-         AND e.type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol')
-         AND (e.object_number=? OR ?=?)
-       ORDER BY te.created_at ASC, te.rowid ASC`,
-      t.id,
-      repositoryId,
-      prNumber,
-      Number(t.object_number || 0),
-      prNumber,
-    );
-    const continuedEvents = store.hasTable('task_history')
-      ? store.all(
-          "SELECT id, data, created_at FROM task_history WHERE task_id=? AND run_id IS NULL AND type='task_continued' ORDER BY id ASC",
-          t.id,
-        ).map(row => {
-          let d: any = {};
-          try { d = JSON.parse(String(row.data || '{}')); } catch {}
-          return { id: Number(row.id), round: Number(d.round) || 2, event_id: d.event_id ? String(d.event_id) : null, at: String(row.created_at || '') };
-        })
-      : [];
-    // `delivery` rows written while `attemptRun` is active receive `run_id = attemptRun.id` via `trace_history_scope`,
-    // whereas rows written outside an active run keep `run_id IS NULL`. Query both disjoint slices through existing
-    // indexes (`task_history_run` and `task_history_run_type` via `task_run_task`) without scanning child run history.
-    const deliveries = store.hasTable('task_history')
-      ? [
-          ...store.all(
-            "SELECT id, data, created_at FROM task_history WHERE task_id=? AND run_id IS NULL AND type='delivery' ORDER BY id ASC",
-            t.id,
-          ),
-          ...(store.hasTable('task_runs')
-            ? store.all(
-                "SELECT id, data, created_at FROM task_history WHERE run_id IN (SELECT id FROM task_runs WHERE task_id=?) AND type='delivery' AND +task_id=?",
-                t.id,
-                t.id,
-              )
-            : []),
-        ]
-          .sort((a, b) => Number(a.id) - Number(b.id))
-          .map(row => {
-            let d: any = null;
-            try { d = JSON.parse(String(row.data || 'null')); } catch {}
-            return { id: Number(row.id), data: d, at: String(row.created_at || '') };
-          })
-      : [];
+    const wakeLinks = links.filter(link => String(link.task_id) === String(t.id));
+    const continuedEvents = history.filter(row => row.task_id === t.id && row.type === 'task_continued').map(row => {
+        let d: any = {};
+        try { d = JSON.parse(String(row.data || '{}')); } catch {}
+        return { id: Number(row.id), round: Number(d.round) || 2, event_id: d.event_id ? String(d.event_id) : null, at: String(row.created_at || '') };
+      });
+    const deliveries = history.filter(row => row.task_id === t.id && row.type === 'delivery').map(row => {
+        let d: any = null;
+        try { d = JSON.parse(String(row.data || 'null')); } catch {}
+        return { id: Number(row.id), data: d, at: String(row.created_at || '') };
+      });
 
     let parsedResult: any = null;
     let parsedInput: any = null;
     try { parsedResult = t.result ? JSON.parse(String(t.result)) : null; } catch { parsedResult = null; }
     try { parsedInput = t.input ? taskInput(store, t.input) : null; } catch { parsedInput = null; }
-    const roleRow = store.hasTable('task_origins')
-      ? store.get('SELECT executor_role FROM task_origins WHERE task_id=?', t.id)
-      : undefined;
+    const roleRow = roles.get(String(t.id));
     const currentRound = Number(parsedInput?.round || 1);
 
     // Group wake events into logical rounds: Round 1 (before any task_continued) + each continued round N (#1331).
@@ -2400,14 +2125,14 @@ export function botPrWakeRevisionFacts(store: Store, repositoryId: string, prNum
   rawRounds.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.task_round - b.task_round);
   const allRounds = rawRounds.map((r, index) => ({ round: index + 1, ...r }));
 
-  const sourceTask = owned?.source_task_id
-    ? store.get('SELECT created_at FROM tasks WHERE id=?', owned.source_task_id)
-    : undefined;
+  const [sourceTask] = owned?.source_task_id
+    ? oldRows(await sql`SELECT created_at FROM tasks WHERE id=${String(owned.source_task_id)}`)
+    : [];
   const firstRevisionAt = allRounds[0]?.created_at ?? null;
   const lastRevisionAt = allRounds.at(-1)?.created_at ?? null;
   const baselineForNewComments = lastRevisionAt ?? (sourceTask?.created_at ? String(sourceTask.created_at) : null);
 
-  const humanComments = collectHumanComments(
+  const humanComments = await collectHumanComments(
     store,
     repositoryId,
     prNumber,
@@ -2443,13 +2168,13 @@ export function botPrWakeRevisionFacts(store: Store, repositoryId: string, prNum
 }
 
 /** Refreshes `facts.revisions` right when `dispatchContext` runs so serialized events see just-completed rounds. */
-export function refreshBotPrWakeFacts(store: Store, event: Row, facts: Record<string, any>): Record<string, any> {
+export async function refreshBotPrWakeFacts(store: Store, event: Row, facts: Record<string, any>): Promise<Record<string, any>> {
   const type = String(event.type || '');
   if (type !== 'pull_request.checks_failed' && type !== 'pull_request.conflicted' && type !== 'pull_request.patrol') return facts;
   if (facts?.bot_pull_request === false) return facts;
   const prNumber = Number(facts?.pr_number ?? event.object_number ?? 0);
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return facts;
-  if (type === 'pull_request.checks_failed' && !isOwnedBotPrRecord(store, String(event.repository_id), prNumber)) return facts;
+  if (type === 'pull_request.checks_failed' && !await isOwnedBotPrRecord(store, String(event.repository_id), prNumber)) return facts;
   const capturedHumanComments = Array.isArray(facts?.revisions?.new_human_comments)
     ? facts.revisions.new_human_comments.map((c: any) => ({
         id: c.id,
@@ -2461,11 +2186,11 @@ export function refreshBotPrWakeFacts(store: Store, event: Row, facts: Record<st
     : undefined;
   return {
     ...facts,
-    revisions: botPrWakeRevisionFacts(store, String(event.repository_id), prNumber, capturedHumanComments),
+    revisions: await botPrWakeRevisionFacts(store, String(event.repository_id), prNumber, capturedHumanComments),
   };
 }
 
-function buildCheckFailedEventInput(
+async function buildCheckFailedEventInput(
   store: Store,
   repositoryId: string,
   event: string,
@@ -2476,9 +2201,9 @@ function buildCheckFailedEventInput(
   parsed: ParsedFailedCheck,
   failedJobs?: Json[],
   liveComments?: any[],
-): EventInput {
+): Promise<EventInput> {
   const redactor = registeredRedactor(store);
-  const rootIssue = target.isBotPr ? rootIssueOfBotPr(store, repositoryId, target.number) : null;
+  const rootIssue = target.isBotPr ? await rootIssueOfBotPr(store, repositoryId, target.number) : null;
   const eventKey = checkFailureEventKey(repositoryId, target.number, parsed);
   const jobSummary = Array.isArray(failedJobs) && failedJobs.length
     ? ` Failed jobs: ${failedJobs.map((j: any) => `${j.name}${j.failed_steps?.length ? ` (${j.failed_steps.join(', ')})` : ''}`).join('; ')}.`
@@ -2512,7 +2237,7 @@ function buildCheckFailedEventInput(
     redactor,
   );
 
-  const revisions = target.isBotPr ? botPrWakeRevisionFacts(store, repositoryId, target.number, liveComments) : undefined;
+  const revisions = target.isBotPr ? await botPrWakeRevisionFacts(store, repositoryId, target.number, liveComments) : undefined;
   const wakeSummary = {
     type: 'pull_request.checks_failed',
     bot_pull_request: target.isBotPr,
@@ -2624,7 +2349,7 @@ function buildCheckFailedEventInput(
   };
 }
 
-function buildConflictEventInput(
+async function buildConflictEventInput(
   store: Store,
   repositoryId: string,
   event: string,
@@ -2638,9 +2363,9 @@ function buildConflictEventInput(
   detectedVia: 'push' | 'pull_request' | 'base_advanced' | 'reconcile',
   liveComments?: any[],
   envSnapshot?: PatrolEnvironmentSnapshot,
-): EventInput {
+): Promise<EventInput> {
   const redactor = registeredRedactor(store);
-  const rootIssue = rootIssueOfBotPr(store, repositoryId, verified.number);
+  const rootIssue = await rootIssueOfBotPr(store, repositoryId, verified.number);
   const eventKey = conflictEventKey(repositoryId, verified.number, verified.headSha, baseSha);
   const targetBranch = baseRef ?? verified.baseRef ?? 'main';
   const conflictFacts = publicContent(
@@ -2658,7 +2383,7 @@ function buildConflictEventInput(
     },
     redactor,
   );
-  const revisions = botPrWakeRevisionFacts(store, repositoryId, verified.number, liveComments);
+  const revisions = await botPrWakeRevisionFacts(store, repositoryId, verified.number, liveComments);
   const wakeSummary = {
     type: 'pull_request.conflicted',
     pr_number: verified.number,
@@ -2788,31 +2513,32 @@ function applyResolvedCheckPreflight(parsed: ParsedFailedCheck, preflight?: BotW
  * Merge Queue `merge_group` runs and CI-failure `pull_request.dequeued` fallbacks) and `pull_request.conflicted`
  * (for open non-draft bot PRs) Manager events.
  */
-export function botPrWakeEvents(
+export async function botPrWakeEvents(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   delivery: string,
   preflight?: BotWakePreflight,
-): EventInput[] {
+): Promise<EventInput[]> {
   if (!repositoryId || !payload || typeof payload !== 'object') return [];
   const p = payload as any;
   const action = String(p.action || '');
   const actor = String(p.sender?.login || '');
-  const repoFullName = String(store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId)?.full_name || '');
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  const names = await repositoryNames(store, repositoryId);
+  const repoFullName = names.fullName;
+  const policy = await readPolicy(store, repositoryId);
   const canComment = Boolean(policy?.enabled && covers(projectCeiling(store, repositoryId, policy), 'comment'));
   const nonBotChecksEnabled = canComment && eventFilters(store, repositoryId, policy)['pull_request.checks_failed'];
 
   if (event === 'pull_request' && p.pull_request && !preflight?.pullRequests?.[Number(p.pull_request.number)]) {
-    syncBotPullRequestState(store, repositoryId, p.pull_request);
+    await syncBotPullRequestState(store, repositoryId, p.pull_request);
   }
   if (preflight?.pullRequests) {
-    for (const pr of Object.values(preflight.pullRequests)) syncBotPullRequestState(store, repositoryId, pr);
+    for (const pr of Object.values(preflight.pullRequests)) await syncBotPullRequestState(store, repositoryId, pr);
   }
-  clearBotPrConflictSuppressionOnHumanActivity(store, repositoryId, event, p);
-  markBotPrsForReconcile(store, repositoryId, event, p);
+  await clearBotPrConflictSuppressionOnHumanActivity(store, repositoryId, event, p);
+  await markBotPrsForReconcile(store, repositoryId, event, p);
 
   const events: EventInput[] = [];
 
@@ -2831,26 +2557,26 @@ export function botPrWakeEvents(
     }
 
     const prNumbers = [...new Set([
-      ...candidatePrNumbersForCheck(store, repositoryId, parsed, nonBotChecksEnabled),
+      ...await candidatePrNumbersForCheck(store, repositoryId, parsed, nonBotChecksEnabled),
       ...(nonBotChecksEnabled && Array.isArray(preflight?.discoveredPrNumbers) ? preflight.discoveredPrNumbers : []),
     ])];
     for (const prNumber of prNumbers) {
       const livePr = preflight?.pullRequests?.[prNumber];
-      const isOwned = isOwnedBotPrRecord(store, repositoryId, prNumber);
+      const isOwned = await isOwnedBotPrRecord(store, repositoryId, prNumber);
       if (isOwned) {
         if (parsed.headRepositoryId && parsed.headRepositoryId !== String(repositoryId)) continue;
-        const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
+        const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
         if (!verified) continue;
         const target = botPrToTarget(repositoryId, verified);
         if (parsed.mergeGroup) {
           if (!isMergeGroupRunFresh(parsed, target, preflight?.headCommitDates?.[prNumber] ?? null)) continue;
-          if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) continue;
+          if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) continue;
         } else if (target.headSha !== parsed.headSha) {
           continue;
         }
-        if (hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
+        if (await hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
         events.push(
-          buildCheckFailedEventInput(
+          await buildCheckFailedEventInput(
             store,
             repositoryId,
             event,
@@ -2865,20 +2591,20 @@ export function botPrWakeEvents(
         );
       } else {
         if (!nonBotChecksEnabled) continue;
-        const target = verifiedOpenNonBotPr(store, repositoryId, prNumber, livePr);
+        const target = await verifiedOpenNonBotPr(store, repositoryId, prNumber, livePr);
         if (!target) continue;
         if (parsed.mergeGroup) {
           if (parsed.headRepositoryId && parsed.headRepositoryId !== String(repositoryId)) continue;
           if (!isMergeGroupRunFresh(parsed, target, preflight?.headCommitDates?.[prNumber] ?? null)) continue;
-          if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) continue;
+          if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) continue;
         } else {
           if (target.headSha !== parsed.headSha) continue;
           if (parsed.headRepositoryId && target.headRepoId !== parsed.headRepositoryId) continue;
         }
-        if (hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
-        if (hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, parsed)) continue;
+        if (await hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
+        if (await hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, parsed)) continue;
         events.push(
-          buildCheckFailedEventInput(
+          await buildCheckFailedEventInput(
             store,
             repositoryId,
             event,
@@ -2895,28 +2621,27 @@ export function botPrWakeEvents(
     return events;
   }
 
-  const inspectBranchAdvance = (pushedBranch: string, baseSha: string, sourceEvent: 'push' | 'pull_request', detectedVia: 'push' | 'base_advanced', excludePr?: number) => {
-    if (!store.hasTable('bot_pull_requests')) return;
-    const rows = store.all('SELECT number FROM bot_pull_requests WHERE repository_id=? ORDER BY number ASC', repositoryId);
+  const inspectBranchAdvance = async (pushedBranch: string, baseSha: string, sourceEvent: 'push' | 'pull_request', detectedVia: 'push' | 'base_advanced', excludePr?: number) => {
+    const rows = await store.pg.sql`SELECT number FROM bot_pull_requests WHERE repository_id=${repositoryId} ORDER BY number ASC`;
     for (const row of rows) {
       const prNumber = Number(row.number);
       if (excludePr && prNumber === excludePr) continue;
       const livePr = preflight?.pullRequests?.[prNumber];
-      const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
+      const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
       if (!verified) continue;
-      const targetBranch = verified.baseRef ?? (String(store.get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId)?.base_branch || '').trim() || 'main');
+      const targetBranch = verified.baseRef ?? (names.baseBranch || 'main');
       if (targetBranch !== pushedBranch) continue;
       const stateSource = livePr ?? verified.savedState;
       if (!isPullRequestConflicted(stateSource, sourceEvent, '')) continue;
       const liveComments = preflight?.comments?.[prNumber] as any[] | undefined;
-      if (isConflictWakeSuppressed(store, repositoryId, verified, liveComments)) continue;
+      if (await isConflictWakeSuppressed(store, repositoryId, verified, liveComments)) continue;
       const mergeableState = typeof (livePr as any)?.mergeable_state === 'string'
         ? String((livePr as any).mergeable_state)
         : verified.savedState?.mergeable_state
           ? String(verified.savedState.mergeable_state)
           : 'dirty';
       events.push(
-        buildConflictEventInput(
+        await buildConflictEventInput(
           store,
           repositoryId,
           sourceEvent,
@@ -2940,7 +2665,7 @@ export function botPrWakeEvents(
     if (!baseSha) return [];
     const pushedBranch = p.ref.slice('refs/heads/'.length);
     if (!pushedBranch) return [];
-    inspectBranchAdvance(pushedBranch, baseSha, 'push', 'push');
+    await inspectBranchAdvance(pushedBranch, baseSha, 'push', 'push');
     return events;
   }
 
@@ -2948,18 +2673,18 @@ export function botPrWakeEvents(
     const prNumber = Number(p.pull_request.number);
     if (action === 'closed' && p.pull_request.merged === true && typeof p.pull_request.base?.ref === 'string' && p.pull_request.base.ref) {
       const baseSha = normSha(p.pull_request.merge_commit_sha) ?? normSha(preflight?.resolvedBaseSha ?? null);
-      if (baseSha) inspectBranchAdvance(p.pull_request.base.ref, baseSha, 'pull_request', 'base_advanced', prNumber);
+      if (baseSha) await inspectBranchAdvance(p.pull_request.base.ref, baseSha, 'pull_request', 'base_advanced', prNumber);
       return events;
     }
     const livePr = preflight?.pullRequests?.[prNumber] ?? p.pull_request;
     const dequeueReason = String(p.reason || '').trim();
     if (action === 'dequeued' && isDequeuedCheckFailureReason(dequeueReason) && !isPullRequestConflicted(livePr, 'pull_request', action, dequeueReason)) {
       if (!canComment) return [];
-      const isOwned = isOwnedBotPrRecord(store, repositoryId, prNumber);
-      const botVerified = isOwned ? verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr) : null;
+      const isOwned = await isOwnedBotPrRecord(store, repositoryId, prNumber);
+      const botVerified = isOwned ? await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr) : null;
       const target = isOwned
         ? (botVerified ? botPrToTarget(repositoryId, botVerified) : null)
-        : (nonBotChecksEnabled ? verifiedOpenNonBotPr(store, repositoryId, prNumber, livePr) : null);
+        : (nonBotChecksEnabled ? await verifiedOpenNonBotPr(store, repositoryId, prNumber, livePr) : null);
       if (!target) return [];
       const payloadHeadSha = normSha(p.pull_request?.head?.sha);
       if (payloadHeadSha && payloadHeadSha !== target.headSha) return [];
@@ -2968,11 +2693,11 @@ export function botPrWakeEvents(
         const rawParsed = parseWorkflowRunObject(repoFullName, matchedRun, dequeueReason);
         if (rawParsed) {
           const parsed = applyResolvedCheckPreflight(rawParsed, preflight);
-          if (hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) return [];
-          if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) return [];
-          if (!target.isBotPr && hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, parsed)) return [];
+          if (await hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) return [];
+          if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha, true)) return [];
+          if (!target.isBotPr && await hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, parsed)) return [];
           events.push(
-            buildCheckFailedEventInput(
+            await buildCheckFailedEventInput(
               store,
               repositoryId,
               'pull_request',
@@ -2989,7 +2714,7 @@ export function botPrWakeEvents(
         }
       }
       if (!payloadHeadSha || payloadHeadSha !== target.headSha) return [];
-      if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha)) return [];
+      if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, target.headSha)) return [];
       const fallbackParsed: ParsedFailedCheck = {
         source: 'pull_request_dequeued',
         headSha: target.headSha,
@@ -3015,10 +2740,10 @@ export function botPrWakeEvents(
         summary: clip(`PR #${prNumber} was dequeued from the merge queue due to ${dequeueReason}.`, 1500),
         pullRequests: [{ number: prNumber }],
       };
-      if (hasRecordedCheckFailure(store, repositoryId, prNumber, fallbackParsed)) return [];
-      if (!target.isBotPr && hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, fallbackParsed)) return [];
+      if (await hasRecordedCheckFailure(store, repositoryId, prNumber, fallbackParsed)) return [];
+      if (!target.isBotPr && await hasNonBotCheckFailureThrottled(store, repositoryId, prNumber, target.headSha, fallbackParsed)) return [];
       events.push(
-        buildCheckFailedEventInput(
+        await buildCheckFailedEventInput(
           store,
           repositoryId,
           'pull_request',
@@ -3034,15 +2759,15 @@ export function botPrWakeEvents(
       return events;
     }
 
-    const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
+    const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, livePr);
     if (!verified) return [];
     if (!isPullRequestConflicted(livePr, 'pull_request', action, dequeueReason)) return [];
     const liveComments = preflight?.comments?.[prNumber] as any[] | undefined;
-    if (isConflictWakeSuppressed(store, repositoryId, verified, liveComments)) return [];
+    if (await isConflictWakeSuppressed(store, repositoryId, verified, liveComments)) return [];
     const baseSha = normSha((livePr as any)?.base?.sha) ?? verified.baseSha ?? digest(`base:${verified.baseRef ?? 'main'}:${verified.headSha}`).slice(0, 40);
     const mergeableState = typeof (livePr as any)?.mergeable_state === 'string' ? String((livePr as any).mergeable_state) : 'dirty';
     events.push(
-      buildConflictEventInput(
+      await buildConflictEventInput(
         store,
         repositoryId,
         'pull_request',
@@ -3073,15 +2798,15 @@ interface UnresolvedReviewSummary {
   url: string | null;
 }
 
-function collectUnresolvedChangesRequested(
+async function collectUnresolvedChangesRequested(
   store: Store,
   repositoryId: string,
   verified: VerifiedBotPr,
   reviews: any[],
-): UnresolvedReviewSummary[] {
+): Promise<UnresolvedReviewSummary[]> {
   if (!Array.isArray(reviews) || !reviews.length) return [];
   const redactor = registeredRedactor(store);
-  const { botIds, botLogins } = botIdentitySets(store, repositoryId, String(verified.owned.author_id));
+  const { botIds, botLogins } = await botIdentitySets(store, repositoryId, String(verified.owned.author_id));
   const ordered = [...reviews]
     .filter(r => r && typeof r === 'object')
     .sort((a, b) => {
@@ -3107,14 +2832,10 @@ function collectUnresolvedChangesRequested(
     // COMMENTED / PENDING never dismisses an existing CHANGES_REQUESTED review.
   }
 
-  const latestPrOpenedTask = store.get(
-    `SELECT updated_at FROM tasks
-     WHERE repository_id=? AND object_number=? AND status='pr_opened'
-       AND (kind='development.pr' OR (kind='task.request' AND json_extract(input,'$.target.type')='pr'))
-     ORDER BY updated_at DESC, rowid DESC LIMIT 1`,
-    repositoryId,
-    verified.number,
-  );
+  const [latestPrOpenedTask] = oldRows(await store.pg.sql`SELECT updated_at FROM tasks
+     WHERE repository_id=${repositoryId} AND object_number=${verified.number} AND status='pr_opened'
+       AND (kind='development.pr' OR (kind='task.request' AND target_type='pr'))
+     ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 1`);
   const latestPrOpenedAt = latestPrOpenedTask?.updated_at ? String(latestPrOpenedTask.updated_at) : null;
 
   const unresolved: UnresolvedReviewSummary[] = [];
@@ -3123,14 +2844,8 @@ function collectUnresolvedChangesRequested(
     const submittedAt = String(r.submitted_at || r.created_at || '');
     const commitId = normSha(r.commit_id);
     if (commitId && commitId !== verified.headSha) {
-      const addressedReq = rid && store.hasTable('bot_pr_requests')
-        ? store.get(
-            "SELECT 1 FROM bot_pr_requests WHERE repository_id=? AND number=? AND source_id=? AND state='done'",
-            repositoryId,
-            verified.number,
-            rid,
-          )
-        : undefined;
+      const [addressedReq] = rid ? await store.pg.sql`SELECT 1 FROM bot_pr_requests WHERE repository_id=${repositoryId}
+        AND number=${verified.number} AND source_id=${rid} AND state='done'` : [];
       if (addressedReq || (latestPrOpenedAt && submittedAt && isTimestampAfter(latestPrOpenedAt, submittedAt))) {
         continue;
       }
@@ -3242,7 +2957,7 @@ interface LocalBotPrInspection {
   hasPriorObstacle: boolean;
 }
 
-export function inspectLocalBotPrTasks(
+export async function inspectLocalBotPrTasks(
   store: Store,
   repositoryId: string,
   verified: VerifiedBotPr,
@@ -3252,48 +2967,34 @@ export function inspectLocalBotPrTasks(
   stalledTaskAgeMs: number,
   envChanged: boolean,
   prevState: Row | undefined,
-): LocalBotPrInspection {
+): Promise<LocalBotPrInspection> {
   const redactor = registeredRedactor(store);
   // The PR's own tasks and the task that opened it. Written as `object_number=? AND … OR id=?`, the number could not use
   // an index and every task of the repository was read (#1457): each half now has its own index, and the union is the
   // same set of rows, in the same order.
-  const prTasks = store.all(
-    `SELECT id,repository_id,kind,status,summary,head_sha,error_code,input,result,created_at,updated_at
+  const sql = store.pg.sql;
+  const prTasks = oldRows(await sql`SELECT id,repository_id,kind,status,summary,head_sha,error_code,input,result,created_at,updated_at
      FROM tasks
-     WHERE rowid IN (
-       SELECT rowid FROM tasks WHERE repository_id=? AND object_number=?
-         AND (kind LIKE '%.pr' OR (kind='task.request' AND json_extract(input,'$.target.type')='pr'))
-       UNION ALL
-       SELECT rowid FROM tasks WHERE id=? AND repository_id=?
-     )
-     ORDER BY updated_at DESC, rowid DESC LIMIT 10`,
-    repositoryId,
-    verified.number,
-    String(verified.owned.source_task_id || ''),
-    repositoryId,
-  );
+     WHERE repository_id=${repositoryId} AND (object_number=${verified.number}
+         AND (kind LIKE '%.pr' OR (kind='task.request' AND target_type='pr'))
+       OR id=${String(verified.owned.source_task_id || '')})
+     ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 10`) as Row[];
   const issueActiveTasks = rootIssue
-    ? store.all(
-        `SELECT id,repository_id,kind,status,summary,head_sha,error_code,input,result,created_at,updated_at
-         FROM tasks
-         WHERE repository_id=? AND object_number=?
-           AND (kind='development.issue' OR (kind='task.request' AND json_extract(input,'$.target.type')='issue'
-             AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=tasks.id AND json_valid(g.writes) AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value='pull_request'))))
-           AND status IN (${[...ACTIVE_EXECUTING_TASK_STATUSES, ...STALLABLE_WAITING_TASK_STATUSES].map(() => '?').join(',')})
-         ORDER BY updated_at DESC, rowid DESC LIMIT 5`,
-        repositoryId,
-        rootIssue,
-        ...ACTIVE_EXECUTING_TASK_STATUSES,
-        ...STALLABLE_WAITING_TASK_STATUSES,
-      )
+    ? oldRows(await sql`SELECT id,repository_id,kind,status,summary,head_sha,error_code,input,result,created_at,updated_at
+         FROM tasks t
+         WHERE repository_id=${repositoryId} AND object_number=${rootIssue}
+           AND (kind='development.issue' OR (kind='task.request' AND target_type='issue'
+             AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND jsonb_typeof(g.writes)='array' AND g.writes ? 'pull_request')))
+           AND status=ANY(${[...ACTIVE_EXECUTING_TASK_STATUSES, ...STALLABLE_WAITING_TASK_STATUSES]}::text[])
+         ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 5`) as Row[]
     : [];
 
   const allTasks = [...prTasks, ...issueActiveTasks.filter(t => !prTasks.some(p => p.id === t.id))];
-  const summarizeTask = (t: Row): LocalBotPrTaskSummary => {
+  const summarizeTask = async (t: Row): Promise<LocalBotPrTaskSummary> => {
     const parsedInput = parseJsonObject(t.input);
     const parsedResult = parseJsonObject(t.result);
     const writes = t.kind === 'task.request'
-      ? taskPermissions(store, t).writes
+      ? (await taskPermissions(store, t)).writes
       : String(t.kind).startsWith('development.')
         ? ['pull_request']
         : [];
@@ -3336,28 +3037,24 @@ export function inspectLocalBotPrTasks(
       const ageMs = updatedMs > 0 ? Math.max(0, nowMs - updatedMs) : stalledTaskAgeMs;
       const unblockedWait = envChanged && ['waiting_permission', 'waiting_environment', 'waiting_configuration'].includes(status);
       if (ageMs >= stalledTaskAgeMs || unblockedWait) {
-        stalledTasks.push(summarizeTask(t));
+        stalledTasks.push(await summarizeTask(t));
       } else {
         hasActiveExecutingTask = true;
       }
     }
   }
 
-  const lastPrTask = prTasks.length ? summarizeTask(prTasks[0]!) : null;
+  const lastPrTask = prTasks.length ? await summarizeTask(prTasks[0]!) : null;
   const lastPrOpenedAt = prTasks.find(t => String(t.status) === 'pr_opened' && !t.error_code)?.updated_at
     ? String(prTasks.find(t => String(t.status) === 'pr_opened' && !t.error_code)!.updated_at)
     : null;
 
   let hadIgnoredObstacle = false;
-  const recentDecisions = store.all(
-    `SELECT type,decision,facts,refusals,created_at
+  const recentDecisions = await sql<Row[]>`SELECT type,decision,facts,refusals,created_at
      FROM dispatch_events
-     WHERE repository_id=? AND thread_key=? AND state='decided'
+     WHERE repository_id=${repositoryId} AND thread_key=${tKey} AND state='decided'
        AND type IN ('pull_request.checks_failed','pull_request.conflicted','pull_request.patrol','pull_request.updated')
-     ORDER BY created_at DESC, rowid DESC LIMIT 5`,
-    repositoryId,
-    tKey,
-  );
+     ORDER BY created_at DESC, seq DESC LIMIT 5`;
   for (const ev of recentDecisions) {
     if (lastPrOpenedAt && ev.created_at && !isTimestampAfter(String(ev.created_at), lastPrOpenedAt)) continue;
     const evFacts = parseJsonObject(ev.facts);
@@ -3386,7 +3083,7 @@ export function inspectLocalBotPrTasks(
   };
 }
 
-function buildPatrolEventInput(
+async function buildPatrolEventInput(
   store: Store,
   repositoryId: string,
   verified: VerifiedBotPr,
@@ -3407,9 +3104,9 @@ function buildPatrolEventInput(
   patrolConfig: BotPatrolConfig,
   nowMs: number,
   liveComments?: any[],
-): EventInput {
+): Promise<EventInput> {
   const redactor = registeredRedactor(store);
-  const rootIssue = rootIssueOfBotPr(store, repositoryId, verified.number);
+  const rootIssue = await rootIssueOfBotPr(store, repositoryId, verified.number);
   const changesKey = [...changesSinceLastCheck].sort().join('+');
   const windowUnit = Math.max(1, Math.min(patrolConfig.cooldownMs, patrolConfig.intervalMs));
   const windowBucket = changesSinceLastCheck.includes('environment_or_policy_changed')
@@ -3417,7 +3114,7 @@ function buildPatrolEventInput(
     : `w:${Math.floor(nowMs / windowUnit)}`;
   const eventKey = `${repositoryId}:pull_request.patrol:${verified.number}:${verified.headSha}:${effectiveBaseSha ?? 'nobase'}:${changesKey}:${windowBucket}`;
 
-  const revisions = botPrWakeRevisionFacts(store, repositoryId, verified.number, liveComments);
+  const revisions = await botPrWakeRevisionFacts(store, repositoryId, verified.number, liveComments);
   const patrolFacts = publicContent(
     {
       is_conflicted: isConflicted,
@@ -3554,7 +3251,7 @@ function buildPatrolEventInput(
   };
 }
 
-function savePatrolState(
+async function savePatrolState(
   store: Store,
   repositoryId: string,
   prNumber: number,
@@ -3564,28 +3261,13 @@ function savePatrolState(
   headSha: string,
   baseSha: string | null,
   status: string,
-): void {
-  store.run(
-    `UPDATE bot_pr_states
-     SET last_patrol_at=?,
-         last_patrol_event_at=CASE WHEN ? THEN ? ELSE last_patrol_event_at END,
-         patrol_env_fingerprint=?,
-         patrol_env_summary=?,
-         patrol_head_sha=?,
-         patrol_base_sha=coalesce(?,patrol_base_sha),
-         patrol_status=?
-     WHERE repository_id=? AND number=?`,
-    nowIso,
-    eventRecorded ? 1 : 0,
-    nowIso,
-    currentEnv.fingerprint,
-    JSON.stringify(currentEnv.summary),
-    headSha,
-    baseSha,
-    status,
-    repositoryId,
-    prNumber,
-  );
+  claim: BotPrClaim,
+): Promise<void> {
+  await changeBotPrState(store, repositoryId, prNumber, { last_patrol_at: nowIso,
+    ...(eventRecorded ? { last_patrol_event_at: nowIso } : {}), patrol_env_fingerprint: currentEnv.fingerprint,
+    patrol_env_summary: JSON.stringify(currentEnv.summary), patrol_head_sha: headSha,
+    ...(baseSha ? { patrol_base_sha: baseSha } : {}), patrol_status: status,
+  }, claim);
 }
 
 interface ReconcileOptions {
@@ -3686,33 +3368,22 @@ function botPrReconcileDue(row: Row, nowMs: number, localEnv: string, patrol: Bo
  * Records one read of a bot PR and schedules the next: 5 minutes after a change, otherwise twice the previous interval up to
  * 4 hours. A webhook that marked the PR while it was being read (its due time no longer what the read started from) wins.
  */
-function saveBotPrReconcile(store: Store, repositoryId: string, prNumber: number, nowMs: number, fingerprint: string, previous: Row, localEnv: string): void {
+async function saveBotPrReconcile(store: Store, repositoryId: string, prNumber: number, nowMs: number, fingerprint: string, previous: Row, localEnv: string, claim: BotPrClaim): Promise<void> {
   const changed = fingerprint !== (previous.reconcile_fingerprint == null ? null : String(previous.reconcile_fingerprint));
   const prior = Number(previous.reconcile_interval_ms) || 0;
   const interval = changed || !prior ? BOT_PR_RECONCILE_MIN_MS : Math.min(BOT_PR_RECONCILE_MAX_MS, Math.max(BOT_PR_RECONCILE_MIN_MS, prior * 2));
   const readDue = previous.reconcile_due_at == null ? null : Number(previous.reconcile_due_at);
-  store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,updated_at,reconcile_at,reconcile_due_at,reconcile_interval_ms,reconcile_fingerprint,reconcile_env)
-     VALUES(?,?,?,?,?,?,?,?)
-     ON CONFLICT(repository_id,number) DO UPDATE SET
-       reconcile_at=excluded.reconcile_at,
-       reconcile_due_at=CASE WHEN bot_pr_states.reconcile_due_at IS NOT ? THEN ? ELSE excluded.reconcile_due_at END,
-       reconcile_interval_ms=CASE WHEN bot_pr_states.reconcile_due_at IS NOT ? THEN ? ELSE excluded.reconcile_interval_ms END,
-       reconcile_fingerprint=excluded.reconcile_fingerprint,
-       reconcile_env=excluded.reconcile_env`,
-    repositoryId,
-    prNumber,
-    new Date(nowMs).toISOString(),
-    nowMs,
-    nowMs + interval,
-    interval,
-    fingerprint,
-    localEnv,
-    readDue,
-    nowMs + BOT_PR_RECONCILE_MIN_MS,
-    readDue,
-    BOT_PR_RECONCILE_MIN_MS,
-  );
+  if (!await renewBotPrClaim(store, claim)) return;
+  await store.pg.transaction(async sql => {
+    await lockBotPr(sql, repositoryId, prNumber);
+    const current = await botPrState(store, repositoryId, prNumber);
+    if (!current) return;
+    const currentDue = current.reconcile_due_at == null ? null : Number(current.reconcile_due_at);
+    await changeBotPrState(store, repositoryId, prNumber, { reconcile_at: nowMs, reconcile_fingerprint: fingerprint, reconcile_env: localEnv,
+      ...(currentDue === readDue ? { reconcile_due_at: nowMs + interval, reconcile_interval_ms: interval }
+        : { reconcile_due_at: nowMs + BOT_PR_RECONCILE_MIN_MS, reconcile_interval_ms: BOT_PR_RECONCILE_MIN_MS }),
+    }, claim);
+  });
 }
 
 async function reconcileOpenBotPullRequestsForRepo(
@@ -3725,10 +3396,8 @@ async function reconcileOpenBotPullRequestsForRepo(
 ): Promise<{ graphqlRateLimited: boolean }> {
   const repositoryId = String(repo.id);
   const repoFullName = String(repo.full_name || '');
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled || !covers(projectCeiling(store, repositoryId, policy), 'comment')) return { graphqlRateLimited: false };
-  if (!store.hasTable('bot_pull_requests')) return { graphqlRateLimited: false };
-  if (!store.hasTable('bot_pr_states')) botPrWakeStorage(store);
 
   const patrolConfig = resolvePatrolConfig(options?.patrol);
   const nowMs = patrolConfig.now();
@@ -3740,19 +3409,15 @@ async function reconcileOpenBotPullRequestsForRepo(
   if (prFilter && !prFilter.length) return { graphqlRateLimited: false };
   // Every open bot PR is a candidate (#1396 removed the newest-25 cap). A webhook-driven recheck (prFilter) reads its
   // PRs over REST at once; the scheduled reconcile reads only the PRs that are due, and connects only when one is.
-  const allCandidates = store.all(
-    `SELECT b.number, s.base_sha AS prev_base_sha, s.reconcile_at, s.reconcile_due_at, s.reconcile_interval_ms,
-            s.reconcile_fingerprint, s.reconcile_env, s.last_patrol_at
-     FROM bot_pull_requests b
-     LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-     WHERE b.repository_id=? AND coalesce(s.state,'open')<>'closed'
-       ${prFilter ? `AND b.number IN (${prFilter.map(() => '?').join(',')})` : ''}
-     ORDER BY b.number DESC`,
-    repositoryId,
-    ...(prFilter ?? []),
-  );
+  const sql = store.pg.sql;
+  const allCandidates = await sql<Row[]>`SELECT b.number, s.base_sha AS prev_base_sha, s.reconcile_at, s.reconcile_due_at, s.reconcile_interval_ms,
+    s.reconcile_fingerprint, s.reconcile_env, s.last_patrol_at, coalesce(s.observation_version,0) AS observation_version
+    FROM bot_pull_requests b LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    WHERE b.repository_id=${repositoryId} AND coalesce(s.state,'open')<>'closed'
+      ${prFilter ? sql`AND b.number=ANY(${prFilter}::bigint[])` : sql``}
+    ORDER BY b.number DESC`;
   const scheduled = !prFilter;
-  const localEnv = scheduled ? computePatrolEnvironmentSnapshot(store, repositoryId, undefined, patrolConfig.capabilityVersion).fingerprint : '';
+  const localEnv = scheduled ? (await computePatrolEnvironmentSnapshot(store, repositoryId, undefined, patrolConfig.capabilityVersion)).fingerprint : '';
   const candidates = scheduled && !options?.forcePatrol
     ? allCandidates.filter(row => botPrReconcileDue(row, nowMs, localEnv, patrolConfig))
     : allCandidates;
@@ -3762,7 +3427,7 @@ async function reconcileOpenBotPullRequestsForRepo(
   const github = new GitHub(store, repo, redactor, async () => {}, apiUrl);
   try {
     await github.connect(false, undefined, { contents: 'read', pull_requests: 'read', issues: 'read', checks: 'read', actions: 'read' }, false);
-    const currentEnv = computePatrolEnvironmentSnapshot(store, repositoryId, github.installationPermissions, patrolConfig.capabilityVersion);
+    const currentEnv = await computePatrolEnvironmentSnapshot(store, repositoryId, github.installationPermissions, patrolConfig.capabilityVersion);
     const branchHeads = new Map<string, string | null>();
     let rateLimited = false;
     const guardRequest = <T>(p: Promise<T>): Promise<T | null> =>
@@ -3796,9 +3461,15 @@ async function reconcileOpenBotPullRequestsForRepo(
     }
 
     for (const row of candidates) {
-      if (!store.db.open || rateLimited) break;
+      if (store.isClosed || rateLimited) break;
       const prNumber = Number(row.number);
-      const prevState = store.get('SELECT * FROM bot_pr_states WHERE repository_id=? AND number=?', repositoryId, prNumber);
+      const claim = await claimBotPrWork(store, 'reconcile', repositoryId, prNumber, Number(row.observation_version));
+      if (!claim) continue;
+      const record = (event: EventInput) => store.pg.transaction(async tx => {
+        await lockReviewDispatch(tx, repositoryId, 'pr', prNumber);
+        return await renewBotPrClaim(store, claim) ? recordEvent(store, event) : 0;
+      });
+      const prevState = await botPrState(store, repositoryId, prNumber);
       const snapshot = snapshots?.get(prNumber);
       // What this read saw; null until known (a REST read fills it in), saved with the next schedule when the read ends.
       let seen: string | null = snapshot ? `${snapshot.pr}:${snapshot.checks}` : snapshot === null ? 'missing' : null;
@@ -3840,19 +3511,25 @@ async function reconcileOpenBotPullRequestsForRepo(
         const pr = await guardRequest(github.request('GET', github.path(`/pulls/${prNumber}`), undefined, true));
         // A change GitHub reported but that could not be read in detail stays a change: it is read again at the next pass.
         if (!pr || typeof pr !== 'object') seen = null;
-        if (!pr || typeof pr !== 'object' || !store.db.open || rateLimited) continue;
+        if (!pr || typeof pr !== 'object' || store.isClosed || rateLimited) continue;
         if (!snapshot) seen = `${snapshotDigest(['rest', pr.state, pr.draft === true, pr.mergeable ?? null, pr.head?.ref ?? null, normSha(pr.head?.sha), pr.base?.ref ?? null, normSha(pr.base?.sha), pr.updated_at ?? null])}:unread`;
-        syncBotPullRequestState(store, repositoryId, pr, nowIso);
-        try {
-          syncOpenPrMergeableState(store, repositoryId, prNumber, {
-            mergeable: pr.mergeable_state ?? pr.mergeable,
-            isDraft: pr.draft === true,
-            state: pr.merged ? 'merged' : pr.state,
-            headSha: pr.head?.sha ?? null,
-          }, nowIso);
-        } catch {}
+        const accepted = await store.pg.transaction(async tx => {
+          const closed = pr.state === 'closed';
+          const terminal = closed || pr.draft === true;
+          if (terminal) await lockReviewDispatch(tx, repositoryId, 'pr', prNumber);
+          if (!await syncBotPullRequestState(store, repositoryId, pr, nowIso, claim)) return false;
+          if (terminal) {
+            if (closed) await saveReviewObject(store, repositoryId, 'review.pr', prNumber, true, parseIsoMs(pr.updated_at) ?? nowMs);
+            const owned = await ownedBotPr(store, repositoryId, prNumber);
+            await cancelClosedReviewWork(store, { repository: repositoryId, type: 'pr', number: prNumber,
+              sourceTaskId: owned?.source_task_id, errorCode: 'object_closed_or_draft', reason: '巡检确认对象已关闭或转为草稿。' });
+          }
+          return true;
+        });
+        if (!accepted) continue;
+        claim.version++;
         if (pr.state !== 'open' || pr.draft === true) continue;
-        const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber, pr);
+        const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, pr);
         if (!verified) continue;
 
         const targetBranch = verified.baseRef ?? github.defaultBranch ?? 'main';
@@ -3874,13 +3551,13 @@ async function reconcileOpenBotPullRequestsForRepo(
           const suppressedFast = suppressedOnSameHead
             && (
               (envChangedFromSuppression && patrolEnabled)
-              || isConflictWakeSuppressed(store, repositoryId, verified, undefined, currentEnv.fingerprint)
+              || await isConflictWakeSuppressed(store, repositoryId, verified, undefined, currentEnv.fingerprint, claim)
             );
-          if (!suppressedFast && effectiveBaseSha && !store.get('SELECT 1 FROM dispatch_events WHERE event_key=?', conflictEventKey(repositoryId, prNumber, verified.headSha, effectiveBaseSha))) {
+          if (!suppressedFast && effectiveBaseSha && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE event_key=${conflictEventKey(repositoryId, prNumber, verified.headSha, effectiveBaseSha)}`).length) {
             cachedComments = (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
             if (rateLimited) break;
-            if (!isConflictWakeSuppressed(store, repositoryId, verified, cachedComments, currentEnv.fingerprint)) {
-              const ev = buildConflictEventInput(
+            if (!await isConflictWakeSuppressed(store, repositoryId, verified, cachedComments, currentEnv.fingerprint, claim)) {
+              const ev = await buildConflictEventInput(
                 store,
                 repositoryId,
                 'pull_request',
@@ -3895,7 +3572,7 @@ async function reconcileOpenBotPullRequestsForRepo(
                 cachedComments,
                 currentEnv,
               );
-              store.transaction(() => recordEvent(store, ev));
+              await record(ev);
             }
           }
         } else if (pr.mergeable === null && effectiveBaseSha && effectiveBaseSha !== normSha(row.prev_base_sha)) {
@@ -3987,11 +3664,11 @@ async function reconcileOpenBotPullRequestsForRepo(
               };
               if (group.suiteId) pendingSuiteFlushes.delete(`${repositoryId}:suite:${group.suiteId}:${group.attempt}`);
               if (group.wfRunId) pendingSuiteFlushes.delete(`${repositoryId}:run:${group.wfRunId}:${group.attempt}`);
-              if (hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
+              if (await hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
               cachedComments ??= (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
               const failedJobs = failedRuns.slice(0, 15).map(summarizeFailedCheckRun);
-              const ev = buildCheckFailedEventInput(store, repositoryId, parsed.source, 'completed', '', deliveryId, botPrToTarget(repositoryId, verified), parsed, failedJobs, cachedComments);
-              store.transaction(() => recordEvent(store, ev));
+              const ev = await buildCheckFailedEventInput(store, repositoryId, parsed.source, 'completed', '', deliveryId, botPrToTarget(repositoryId, verified), parsed, failedJobs, cachedComments);
+              await record(ev);
             }
 
             for (const cs of checkSuites) {
@@ -4027,10 +3704,10 @@ async function reconcileOpenBotPullRequestsForRepo(
                 summary: clip(`Check suite "${appName}" (#${suiteId}, attempt ${attempt}) concluded with ${conclusion}.`, 1500),
                 pullRequests: [{ number: prNumber }],
               };
-              if (hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
+              if (await hasRecordedCheckFailure(store, repositoryId, prNumber, parsed)) continue;
               cachedComments ??= (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
-              const ev = buildCheckFailedEventInput(store, repositoryId, 'check_suite', 'completed', '', deliveryId, botPrToTarget(repositoryId, verified), parsed, [], cachedComments);
-              store.transaction(() => recordEvent(store, ev));
+              const ev = await buildCheckFailedEventInput(store, repositoryId, 'check_suite', 'completed', '', deliveryId, botPrToTarget(repositoryId, verified), parsed, [], cachedComments);
+              await record(ev);
             }
           }
         }
@@ -4050,9 +3727,9 @@ async function reconcileOpenBotPullRequestsForRepo(
           const verifiedTarget = botPrToTarget(repositoryId, verified);
           const freshMqRuns = matchingFailedMergeGroupRuns(candidateMqRuns, repoFullName, prNumber, verifiedTarget, headCommitDate);
           for (const { parsed: mqParsed } of freshMqRuns) {
-            if (rateLimited || !store.db.isOpen) break;
-            if (hasRecordedCheckFailure(store, repositoryId, prNumber, mqParsed)) continue;
-            if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, verifiedTarget.headSha, true)) continue;
+            if (rateLimited || store.isClosed) break;
+            if (await hasRecordedCheckFailure(store, repositoryId, prNumber, mqParsed)) continue;
+            if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, verifiedTarget.headSha, true)) continue;
             const inspected = await inspectWorkflowOrSuiteChecks(github, mqParsed.headSha, mqParsed.workflowRunId, mqParsed.checkSuiteId);
             if (inspected.suitePending) continue;
             const resolved = applyResolvedCheckPreflight(mqParsed, {
@@ -4064,11 +3741,11 @@ async function reconcileOpenBotPullRequestsForRepo(
             });
             if (resolved.checkSuiteId) pendingSuiteFlushes.delete(`${repositoryId}:suite:${resolved.checkSuiteId}:${resolved.attempt}`);
             if (resolved.workflowRunId) pendingSuiteFlushes.delete(`${repositoryId}:run:${resolved.workflowRunId}:${resolved.attempt}`);
-            if (hasRecordedCheckFailure(store, repositoryId, prNumber, resolved)) continue;
-            if (hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, verifiedTarget.headSha, true)) continue;
+            if (await hasRecordedCheckFailure(store, repositoryId, prNumber, resolved)) continue;
+            if (await hasRecentMergeGroupCheckFailure(store, repositoryId, prNumber, verifiedTarget.headSha, true)) continue;
             cachedComments ??= (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
             if (rateLimited) break;
-            const ev = buildCheckFailedEventInput(
+            const ev = await buildCheckFailedEventInput(
               store,
               repositoryId,
               resolved.source,
@@ -4080,32 +3757,28 @@ async function reconcileOpenBotPullRequestsForRepo(
               inspected.failedJobs,
               cachedComments,
             );
-            store.transaction(() => recordEvent(store, ev));
+            await record(ev);
           }
         }
 
-        if (!patrolDue || rateLimited || !store.db.open) continue;
+        if (!patrolDue || rateLimited || store.isClosed) continue;
 
         // Low-frequency internal open-PR patrol (strictly internal to control plane; zero external chat/notification triggers).
         try {
-          const rootIssue = rootIssueOfBotPr(store, repositoryId, prNumber);
-          const tKey = threadKey(store, {
+          const rootIssue = await rootIssueOfBotPr(store, repositoryId, prNumber);
+          const tKey = await threadKey(store, {
             repository_id: repositoryId,
             object_type: 'pr',
             object_number: prNumber,
             source: 'control_plane',
             type: 'pull_request.patrol',
           });
-          const hasPendingEvent = Boolean(
-            store.get(
-              // thread_key alone: it already carries the repository id, and adding repository_id scans the repository's events (#1350).
-              "SELECT 1 FROM dispatch_events WHERE thread_key=? AND state IN ('pending','dispatching') LIMIT 1",
-              tKey,
-            ),
-          );
+          // thread_key alone: it already carries the repository id (#1350).
+          const hasPendingEvent = (await store.pg.sql`SELECT 1 FROM dispatch_events WHERE thread_key=${tKey}
+            AND state IN ('pending','dispatching') LIMIT 1`).length > 0;
           if (hasPendingEvent) continue;
 
-          const local = inspectLocalBotPrTasks(
+          const local = await inspectLocalBotPrTasks(
             store,
             repositoryId,
             verified,
@@ -4131,13 +3804,13 @@ async function reconcileOpenBotPullRequestsForRepo(
 
           const reviews = (await guardRequest(github.pages(github.path(`/pulls/${prNumber}/reviews`)))) ?? [];
           if (rateLimited) break;
-          const unresolvedChangesRequested = collectUnresolvedChangesRequested(store, repositoryId, verified, reviews);
+          const unresolvedChangesRequested = await collectUnresolvedChangesRequested(store, repositoryId, verified, reviews);
 
           if (isConflicted && suppressedOnSameHead && cachedComments === undefined) {
             cachedComments = (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
             if (rateLimited) break;
           }
-          const suppressedDirty = isConflicted && isConflictWakeSuppressed(store, repositoryId, verified, cachedComments, currentEnv.fingerprint);
+          const suppressedDirty = isConflicted && await isConflictWakeSuppressed(store, repositoryId, verified, cachedComments, currentEnv.fingerprint, claim);
 
           const prevEnvSummary = parseJsonObject(prevState?.patrol_env_summary) as PatrolEnvironmentSummary | null;
           const envDiffs = envChanged ? diffPatrolEnvironments(prevEnvSummary, currentEnv.summary) : [];
@@ -4189,7 +3862,7 @@ async function reconcileOpenBotPullRequestsForRepo(
               : isConflicted || failedChecks.length > 0 || unresolvedChangesRequested.length > 0 || local.stalledTasks.length > 0
                 ? 'cooldown'
                 : 'clean';
-            savePatrolState(store, repositoryId, prNumber, nowIso, false, currentEnv, verified.headSha, effectiveBaseSha, nextStatus);
+            await savePatrolState(store, repositoryId, prNumber, nowIso, false, currentEnv, verified.headSha, effectiveBaseSha, nextStatus, claim);
             continue;
           }
 
@@ -4203,7 +3876,7 @@ async function reconcileOpenBotPullRequestsForRepo(
 
           cachedComments ??= (await guardRequest(github.pages(github.path(`/issues/${prNumber}/comments`)))) ?? [];
           if (rateLimited) break;
-          const ev = buildPatrolEventInput(
+          const ev = await buildPatrolEventInput(
             store,
             repositoryId,
             verified,
@@ -4225,21 +3898,25 @@ async function reconcileOpenBotPullRequestsForRepo(
             nowMs,
             cachedComments,
           );
-          store.transaction(() => {
-            const recorded = recordEvent(store, ev);
-            savePatrolState(store, repositoryId, prNumber, nowIso, recorded > 0, currentEnv, verified.headSha, effectiveBaseSha, recorded > 0 ? 'woken' : 'cooldown');
-          });
+          const recorded = await record(ev);
+          await savePatrolState(store, repositoryId, prNumber, nowIso, recorded > 0, currentEnv, verified.headSha, effectiveBaseSha, recorded > 0 ? 'woken' : 'cooldown', claim);
         } catch {
           // Isolate per-PR patrol errors so one malformed row or transient failure never stalls scanning other PRs.
         }
       } finally {
         // A read that ran into the rate limit is not recorded: the PR stays due and is read once the window allows.
-        if (scheduled && !rateLimited && store.db.isOpen) saveBotPrReconcile(store, repositoryId, prNumber, nowMs, seen ?? 'unreadable', row, localEnv);
+        if (!store.isClosed) {
+          try {
+            if (scheduled && !rateLimited) await saveBotPrReconcile(store, repositoryId, prNumber, nowMs, seen ?? 'unreadable', row, localEnv, claim);
+          } finally {
+            await releaseBotPrClaim(store, claim);
+          }
+        }
       }
     }
     return { graphqlRateLimited: false };
   } finally {
-    if (github.token && store.get('SELECT type FROM accounts WHERE id=?', repo.account_id)?.type === 'github_app') {
+    if (github.token && await appAccount(store, repo.account_id)) {
       await revokeInstallationToken(apiUrl || 'https://api.github.com', github.token).catch(() => false);
     }
   }
@@ -4275,7 +3952,7 @@ export class BotPrWakeScanner {
     if (this.activeCleanups.size) await Promise.allSettled([...this.activeCleanups]);
   }
   scheduleBranchCleanup(repositoryId: string, prNumber: number): Promise<BotPrBranchCleanupResult> {
-    if (this.closing || !this.store.db.isOpen) {
+    if (this.closing || this.store.isClosed) {
       return Promise.resolve({ repositoryId, prNumber, branch: null, status: 'noop', reason: 'closing' });
     }
     const patrolNow = patrolTestOverrides?.now ?? this.patrolOptions?.now;
@@ -4289,29 +3966,26 @@ export class BotPrWakeScanner {
     });
   }
   async tick(options?: { forcePatrol?: boolean; patrol?: Partial<BotPatrolConfig> }): Promise<void> {
-    if (this.closing || !this.store.db.isOpen || !this.store.hasTable('bot_pull_requests')) return;
+    if (this.closing || this.store.isClosed) return;
     if (this.active) return this.active;
     const mergedPatrol = { ...this.patrolOptions, ...options?.patrol };
     const cleanupNow = patrolTestOverrides?.now ?? mergedPatrol.now;
     this.active = (async () => {
-      const repos = this.store.all(
-        `SELECT DISTINCT r.*
-         FROM repositories r
+      const repos = oldRows(await this.store.pg.sql`SELECT r.* FROM repositories r
          JOIN policies p ON p.repository_id=r.id
-         JOIN bot_pull_requests b ON b.repository_id=r.id
-         LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
-         WHERE p.enabled=1 AND coalesce(s.state,'open')<>'closed'`,
-      );
+         WHERE p.enabled=1 AND EXISTS (SELECT 1 FROM bot_pull_requests b
+           LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+           WHERE b.repository_id=r.id AND coalesce(s.state,'open')<>'closed')`) as Row[];
       const graphqlRateLimitedRepos = new Set<string>();
       for (const repo of repos) {
-        if (this.closing || !this.store.db.isOpen) break;
+        if (this.closing || this.store.isClosed) break;
         const outcome = await reconcileOpenBotPullRequestsForRepo(this.store, repo, this.apiUrl, null, undefined, {
           patrol: mergedPatrol,
           forcePatrol: options?.forcePatrol,
         }).catch(() => ({ graphqlRateLimited: false }));
         if (outcome?.graphqlRateLimited) graphqlRateLimitedRepos.add(String(repo.id));
       }
-      if (!this.closing && this.store.db.isOpen) {
+      if (!this.closing && !this.store.isClosed) {
         await cleanupDueBotPrBranches(this.store, this.apiUrl, {
           now: cleanupNow,
           isClosing: () => this.closing,
@@ -4327,60 +4001,77 @@ export class BotPrWakeScanner {
  * Atomically reads pending `review_updates` (`id > review_update_cursor`) for an active non-`review.*` task
  * and advances `review_update_cursor` so mid-turn execution consumes continued check failures, conflicts, and comments.
  */
-export function consumePendingTaskUpdates(store: Store, taskId: string): any[] {
-  if (!taskId || !store.hasTable('review_updates')) return [];
-  const task = store.get('SELECT id,kind,review_update_cursor FROM tasks WHERE id=?', taskId);
-  if (!task || String(task.kind).startsWith('review.')) return [];
-  const cursor = Number(task.review_update_cursor || 0);
-  const rows = store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor);
-  if (!rows.length) return [];
-  const updates = rows.map(r => dispatchUpdateData(store, r.data, raw => ({ raw })));
-  const maxId = Number(rows.at(-1)!.id);
-  store.run('UPDATE tasks SET review_update_cursor=max(review_update_cursor,?) WHERE id=?', maxId, taskId);
-  return updates;
+export async function consumePendingTaskUpdates(store: Store, taskId: string): Promise<any[]> {
+  if (!taskId) return [];
+  // The cursor is read on the locked row, so two readers never both take the same updates.
+  return store.pg.transaction(async sql => {
+    const [task] = await sql`SELECT kind,review_update_cursor FROM tasks WHERE id=${taskId} FOR UPDATE`;
+    if (!task || String(task.kind).startsWith('review.')) return [];
+    const cursor = Number(task.review_update_cursor || 0);
+    const rows = await readReviewUpdates(store, taskId, cursor);
+    if (!rows.length) return [];
+    const updates = await Promise.all(rows.map(r => dispatchUpdateDataPg(store, r.data, raw => ({ raw }))));
+    const maxId = Number(rows.at(-1)!.id);
+    await updateTask(store, taskId, { review_update_cursor: expr(sql => sql`greatest(review_update_cursor,${maxId}::bigint)`) });
+    return updates;
+  });
 }
 
 /**
  * Carries any `review_updates` (`id > review_update_cursor`) that joined a revision task after its last model turn
  * (during acceptance/publish) or before a terminal failure back to the Manager thread so zero updates are dropped.
  */
-export function carryUnconsumedTaskUpdates(store: Store, taskId: string, currentHeadSha: string | null): void {
-  if (!taskId || !store.hasTable('review_updates')) return;
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-  if (!task || String(task.kind).startsWith('review.')) return;
-  let parsedInput: any = {};
-  try { parsedInput = taskInput(store, task.input); } catch { parsedInput = {}; }
-  const isDevTask = String(task.kind).startsWith('development.')
-    || (task.kind === 'task.request' && taskPermissions(store, task).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun'));
-  if (!isDevTask) return;
+export async function carryUnconsumedTaskUpdates(store: Store, taskId: string, currentHeadSha: string | null): Promise<void> {
+  if (!taskId) return;
+  // The updates are taken on the locked row (the cursor moves past them), and carried to the Manager after that commits.
+  await store.pg.transaction(async () => {
+    const task = await readTask(store, taskId, true);
+    if (!task || String(task.kind).startsWith('review.')) return null;
+    let parsedInput: any = {};
+    try { parsedInput = taskInput(store, task.input); } catch { parsedInput = {}; }
+    const isDevTask = String(task.kind).startsWith('development.')
+      || (task.kind === 'task.request' && (await taskPermissions(store, task)).writes.some((w: string) => w === 'pull_request' || w === 'actions_rerun'));
+    if (!isDevTask) return null;
 
-  const cursor = Number(task.review_update_cursor || 0);
-  const rows = store.all('SELECT id,event_key,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id ASC', taskId, cursor);
-  if (!rows.length) return;
-  const updates = rows.map(row => {
-    const data = dispatchUpdateData(store, row.data, () => null);
-    return { id: row.id, event_key: row.event_key, data: data && typeof data === 'object' && !Array.isArray(data) ? data : null };
+    const cursor = Number(task.review_update_cursor || 0);
+    const rows = await readReviewUpdates(store, taskId, cursor);
+    if (!rows.length) return null;
+    const maxId = Number(rows.at(-1)!.id);
+    await updateTask(store, taskId, { review_update_cursor: expr(sql => sql`greatest(review_update_cursor,${maxId}::bigint)`) });
+    const prefix = `carry:${taskId}:`;
+    for (const row of rows) {
+      await enqueueDispatchHandoff(store, prefix + row.id, {
+        kind: 'carry_updates',
+        task: { id: task.id, repository_id: task.repository_id, object_number: task.object_number, status: task.status,
+          source_delivery_id: task.source_delivery_id, head_sha: task.head_sha },
+        parsedInput: { target: parsedInput.target, bot_pr: { number: parsedInput.bot_pr?.number } },
+        updates: [{ id: row.id, data: row.data }], head: currentHeadSha,
+      });
+    }
+    await store.pg.afterCommit(() => resumeDispatchHandoffs(store, prefix));
   });
-  const maxId = Number(rows.at(-1)!.id);
-  store.run('UPDATE tasks SET review_update_cursor=max(review_update_cursor,?) WHERE id=?', maxId, taskId);
+}
 
+export async function deliverCarriedTaskUpdates(store: Store, action: Extract<DispatchHandoff, { kind: 'carry_updates' }>): Promise<void> {
+  const { task, parsedInput, updates, head: currentHeadSha } = action;
+  const taskId = String(task.id);
   const repositoryId = String(task.repository_id);
   for (const row of updates) {
-    const data = row.data;
-    if (!data) continue;
+    const data = await dispatchUpdateDataPg(store, row.data, () => null);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
     const wakeType = String(data.wake_type || '');
     const prNumber = Number(data.pr_number ?? (parsedInput.target?.type === 'pr' ? parsedInput.target.number : parsedInput.bot_pr?.number ?? task.object_number));
     const carryKey = `${repositoryId}:carried:${taskId}:${row.id}`;
 
     if (wakeType === 'pull_request.checks_failed' && data.check) {
       if (!Number.isSafeInteger(prNumber) || prNumber < 1) continue;
-      const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber);
+      const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber);
       if (!verified) continue;
       const effectiveHead = normSha(currentHeadSha) ?? verified.headSha;
       if (normSha(data.head_sha) && effectiveHead !== normSha(data.head_sha)) continue;
-      const rootIssue = rootIssueOfBotPr(store, repositoryId, prNumber);
-      const revisions = botPrWakeRevisionFacts(store, repositoryId, prNumber);
-      recordEvent(store, {
+      const rootIssue = await rootIssueOfBotPr(store, repositoryId, prNumber);
+      const revisions = await botPrWakeRevisionFacts(store, repositoryId, prNumber);
+      await recordEvent(store, {
         repositoryId,
         key: carryKey,
         type: 'pull_request.checks_failed',
@@ -4432,15 +4123,16 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
       });
     } else if (wakeType === 'pull_request.conflicted' && data.conflict) {
       if (!Number.isSafeInteger(prNumber) || prNumber < 1) continue;
-      const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber);
+      const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber);
       if (!verified) continue;
       const effectiveHead = normSha(currentHeadSha) ?? verified.headSha;
       const baseSha = normSha(data.base_sha) ?? normSha(data.conflict?.base_sha);
       if (!baseSha) continue;
       let candidateData: any = null;
-      try { candidateData = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', taskId)?.data || 'null')); } catch { candidateData = null; }
+      const [candidate] = await store.pg.sql`SELECT data FROM development_candidates WHERE task_id=${taskId}`;
+      try { candidateData = JSON.parse(String(candidate?.data || 'null')); } catch { candidateData = null; }
       if (task.status === 'pr_opened' && candidateData?.base_sha === baseSha) continue;
-      const ev = buildConflictEventInput(
+      const ev = await buildConflictEventInput(
         store,
         repositoryId,
         'pull_request',
@@ -4453,7 +4145,7 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
         data.conflict?.mergeable_state ?? 'dirty',
         'pull_request',
       );
-      recordEvent(store, {
+      await recordEvent(store, {
         ...ev,
         key: carryKey,
         source: 'control_plane',
@@ -4464,29 +4156,31 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
     } else {
       // Late comment, review, or object update joined into `task.request` via `continue_task` after its last model turn
       // or before terminal failure: carry it back to the object Manager thread instead of dropping it.
-      const isIssueObj = parsedInput.target?.type === 'issue' && (!Number.isSafeInteger(prNumber) || !store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber));
+      const isIssueObj = parsedInput.target?.type === 'issue' && (!Number.isSafeInteger(prNumber) || !await isOwnedBotPrRecord(store, repositoryId, prNumber));
       const objType: 'pr' | 'issue' = isIssueObj ? 'issue' : 'pr';
       const objNum = objType === 'issue' ? Number(parsedInput.target?.number ?? task.object_number) : prNumber;
       if (!Number.isSafeInteger(objNum) || objNum < 1) continue;
       // Avoid duplicating if `carryRevisionRequests` (`revision.carried:${taskId}`) already carried this exact comment/request ID.
       const sourceId = data.revision_request?.id ?? data.source?.id ?? data.comment?.id;
       if (sourceId != null && !data.edited) {
-        const revCarried = store.get('SELECT facts FROM dispatch_events WHERE event_key=?', `${repositoryId}:revision.carried:${taskId}`);
+        const [revCarried] = await store.pg.sql`SELECT facts FROM dispatch_events WHERE event_key=${`${repositoryId}:revision.carried:${taskId}`}`;
         if (revCarried?.facts) {
           let carriedReqs: any[] = [];
           try { carriedReqs = JSON.parse(String(revCarried.facts))?.requests ?? []; } catch { carriedReqs = []; }
           if (Array.isArray(carriedReqs) && carriedReqs.some(r => String(r?.id) === String(sourceId))) continue;
         }
-        if (store.get('SELECT 1 FROM dispatch_events WHERE repository_id=? AND event_key LIKE ?', repositoryId, `${repositoryId}:pull_request.updated:${objNum}:carried:%:${sourceId}`)) {
+        // The object's events, through dispatch_events_object: the key names the object, and a LIKE pattern reaches no index.
+        if ((await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${repositoryId} AND object_type IN ('pr','issue')
+            AND object_number=${objNum} AND event_key LIKE ${`${repositoryId}:pull_request.updated:${objNum}:carried:%:${sourceId}`} LIMIT 1`).length) {
           continue;
         }
       }
-      const verified = objType === 'pr' ? verifiedOwnedOpenBotPr(store, repositoryId, objNum) : null;
+      const verified = objType === 'pr' ? await verifiedOwnedOpenBotPr(store, repositoryId, objNum) : null;
       const effectiveHead = normSha(currentHeadSha) ?? verified?.headSha ?? normSha(task.head_sha);
       const redactor = registeredRedactor(store);
       const actor = String(data.actor ?? data.comment?.user?.login ?? data.review?.user?.login ?? '');
       const bodyText = clip(data.comment?.body ?? data.review?.body ?? data.summary ?? '', 1200);
-      recordEvent(store, {
+      await recordEvent(store, {
         repositoryId,
         key: carryKey,
         type: objType === 'pr' ? 'pull_request.updated' : 'issue.updated',
@@ -4498,7 +4192,7 @@ export function carryUnconsumedTaskUpdates(store: Store, taskId: string, current
           {
             carried_from: String(taskId),
             actor,
-            ...(verified ? { bot_pull_request: true, revisions: botPrWakeRevisionFacts(store, repositoryId, objNum) } : {}),
+            ...(verified ? { bot_pull_request: true, revisions: await botPrWakeRevisionFacts(store, repositoryId, objNum) } : {}),
             trigger: data,
             ...(bodyText ? { comment: { id: sourceId ?? String(row.id), author: actor || null, body: bodyText, url: safeHttpUrl(data.url ?? data.comment?.html_url) } } : {}),
             object: verified ? objectFacts(verified.prObject) : { number: objNum },

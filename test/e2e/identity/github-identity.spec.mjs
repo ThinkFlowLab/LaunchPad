@@ -3,6 +3,8 @@ import { test, expect } from '@playwright/test';
 import { mkdirSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 
 const output = resolve('.tmp/github-login-163');
 test.beforeEach(async ({ page }) => {
@@ -20,7 +22,7 @@ test('GitHub 登录、组织切换、权限来源、撤销与本地恢复', asyn
     await expect(page.locator('#identity-panel')).toContainText('GitHub 当前权限（继承）');
     await expect(page.getByRole('link', { name: '全局设置', exact: true })).toHaveCount(0);
     await expect(page.getByRole('link', { name: '系统设置', exact: true })).toBeVisible();
-    const principal = f.h.store.get("SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
+    const principal = copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
     await f.admin('/api/project-admin-assignments', 'PUT', { user_id: principal, repository_ids: ['101'] });
     await page.reload(); await openIdentityAdvanced(page); await expect(page.locator('#identity-panel')).toContainText('手动分配');
     await page.getByLabel('当前租户').selectOption('github.com:10');
@@ -61,7 +63,7 @@ test('GitHub 页头展示用户名与头像，旧会话和改名可刷新，窄�
     await expect(who).toContainText('@administrator'); await expect(who).not.toContainText('github:42:');
     await expect(avatar).toBeVisible();
     await expect.poll(() => avatar.evaluate(img => img.complete && img.naturalWidth > 0)).toBe(true);
-    const principal = f.h.store.get("SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
+    const principal = copyGet(f.h.store, "SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
     f.state.login = 'a-github-username-with-thirty-nine-chars1'; await f.identity.reverify(principal);
     await page.reload(); await expect(who).toContainText('@' + f.state.login);
     // The header updates before start() finishes routing, which closes any account menu opened in that gap.
@@ -125,7 +127,7 @@ test('全局用户按实际项目显示 GitHub 继承与手工委派，编辑手
     await picker.selectOption([]); await editor.getByRole('button', { name: '保存', exact: true }).click();
     await expect(row).toContainText('fixture/project-101 · 可配置 · 来自 GitHub');
     await f.admin('/api/project-admin-assignments', 'PUT', { user_id: principal, repository_ids: ['201'] });
-    f.h.store.run("UPDATE scoped_grants SET expires_at=0 WHERE principal_id=? AND source='github_derived'", principal);
+    await seed(f.h.store, "UPDATE scoped_grants SET expires_at=0 WHERE principal_id=? AND source='github_derived'", principal);
     await page.reload(); await expect(row).toContainText('GitHub 权限待验证');
     await expect(row).toContainText('other/project-201 · 可配置 · 手动分配'); await expect(row).not.toContainText('fixture/project-101');
     await page.setViewportSize({ width: 390, height: 844 });
@@ -138,12 +140,12 @@ test('全局用户按实际项目显示 GitHub 继承与手工委派，编辑手
 test('已登录但没有仓库时可以去 GitHub 选择仓库，接入向导接口仍仅限超级管理员', async ({ page }) => {
   const f = await identityFixture();
   try {
-    f.h.store.run("INSERT INTO settings VALUES('onboarding.app',?)", JSON.stringify({
+    await f.h.store.settings.set('onboarding.app', {
       account_id: f.a.id, app_id: '123', slug: 'fixture-app',
       settings_url: 'https://github.com/settings/apps/fixture-app',
       webhook_url: 'https://hooks.invalid/secret-webhook',
       install_url: 'https://github.com/apps/fixture-app/installations/new',
-    }));
+    });
     f.state.owner = false; f.state.admin = false; f.state.permission = 'none';
     await page.goto(f.h.admin); await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.locator('#identity-panel')).toContainText('已登录 GitHub，但还没有授权任何仓库');
@@ -175,13 +177,8 @@ test('已安装但未启动的仓库写明启动需超级管理员同意，项�
     await page.goto(f.h.admin);
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
-    f.h.store.transaction(() => {
-      f.h.store.run("DELETE FROM policies WHERE repository_id='101'");
-      // A started project has Actions failure handling on (#851).
-      f.h.store.run("DELETE FROM actions_failure_scans WHERE repository_id='101'");
-      f.h.store.run("DELETE FROM identity_projects WHERE project_id='101'");
-      f.h.store.run("DELETE FROM repositories WHERE id='101'");
-    });
+    await seed(f.h.store, "DELETE FROM policies WHERE repository_id='101'");
+    await seed(f.h.store, "DELETE FROM repositories WHERE id='101'");
     const { mkdirSync } = await import('node:fs');
     const shot = async (name, width) => {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
@@ -258,18 +255,18 @@ test('身份页概览在 1440 与 390 下完整可见，展开的高级区占满
     await expect(page.locator('.identity-connection-status')).toContainText('已连接 GitHub');
     await shot('connected');
 
-    const identity = f.h.store.get("SELECT id, principal_id FROM external_identities WHERE provider='github'");
-    f.h.store.run("UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
+    const identity = copyGet(f.h.store, "SELECT id, principal_id FROM external_identities WHERE provider='github'");
+    await seed(f.h.store, "UPDATE external_identities SET status='pending_verification' WHERE id=?", identity.id);
     await page.reload();
     await expect(page.locator('.identity-connection-status')).toContainText('待验证');
     await expect(page.getByRole('button', { name: '重新验证 GitHub 权限', exact: true })).toBeVisible();
     await shot('pending');
 
-    f.h.store.run("UPDATE external_identities SET status='active' WHERE id=?", identity.id);
-    f.h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.app',?)", JSON.stringify({
+    await seed(f.h.store, "UPDATE external_identities SET status='active' WHERE id=?", identity.id);
+    await f.h.store.settings.set('onboarding.app', {
       account_id: f.a.id, app_id: '123', slug: 'fixture-app',
       install_url: 'https://github.com/apps/fixture-app/installations/select_target',
-    }));
+    });
     f.state.owner = false; f.state.admin = false; f.state.permission = 'none';
     await f.identity.reverify(identity.principal_id);
     await page.reload();
@@ -285,10 +282,10 @@ test('身份页同时列出已启动的项目和待启动仓库，两句话不�
     await page.goto(f.h.admin);
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.locator('.identity-overview')).toBeVisible();
-    const owner = f.h.store.get("SELECT owner_id FROM installation_repositories WHERE repository_id='101'")?.owner_id || '10';
-    f.h.store.run("UPDATE repositories SET full_name='open-x-agents/Douya' WHERE id='101'");
-    f.h.store.run("UPDATE installation_repositories SET full_name='open-x-agents/Douya' WHERE repository_id='101'");
-    f.h.store.run(`INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','ThinkFlowLab/FlyBot',?,?,1,1,?)`,
+    const owner = copyGet(f.h.store, "SELECT owner_id FROM installation_repositories WHERE repository_id='101'")?.owner_id || '10';
+    await seed(f.h.store, "UPDATE repositories SET full_name='open-x-agents/Douya' WHERE id='101'");
+    await seed(f.h.store, "UPDATE installation_repositories SET full_name='open-x-agents/Douya' WHERE repository_id='101'");
+    await seed(f.h.store, `INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','ThinkFlowLab/FlyBot',?,?,1,1,?)`,
       owner, 'ThinkFlowLab', new Date().toISOString());
     await page.goto(f.h.admin + '/#/projects');
     await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
@@ -318,8 +315,8 @@ test('会话限定在别的组织时，身份页不再说「可在项目列表�
   try {
     await page.goto(f.h.admin); await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.locator('.identity-connection-status')).toContainText('已连接 GitHub，可访问 1 个仓库');
-    f.h.store.run("INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:30','github.com','30','elsewhere')");
-    f.h.store.run("UPDATE sessions SET tenant_id='github.com:30'");
+    await seed(f.h.store, "INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:30','github.com','30','elsewhere')");
+    await seed(f.h.store, "UPDATE sessions SET tenant_id='github.com:30'");
     await page.goto(f.h.admin + '/#/projects'); await page.reload();
     await expect(page.locator('#count')).toHaveText('0 个项目');
     await page.goto(f.h.admin + '/#/identity');
@@ -345,7 +342,8 @@ test('会话限定在别的组织时，身份页不再说「可在项目列表�
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
     await widen.click();
     await expect(page.locator('.identity-connection-status')).toHaveText('已连接 GitHub，可访问 1 个仓库');
-    expect(f.h.store.get('SELECT tenant_id FROM sessions ORDER BY rowid DESC LIMIT 1').tenant_id).toBe(null);
+    // The browser's session is the one signed in through GitHub; copies hold no insertion order.
+    expect(copyAll(f.h.store, 'SELECT tenant_id FROM sessions WHERE identity_id IS NOT NULL')).toEqual([{ tenant_id: null }]);
     await page.goto(f.h.admin + '/#/projects');
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
@@ -359,12 +357,8 @@ test('待启动仓库很多时项目列表和身份页默认折叠，可按名�
     await page.goto(f.h.admin);
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
-    f.h.store.transaction(() => {
-      f.h.store.run("DELETE FROM policies WHERE repository_id='101'");
-      f.h.store.run("DELETE FROM actions_failure_scans WHERE repository_id='101'");
-      f.h.store.run("DELETE FROM identity_projects WHERE project_id='101'");
-      f.h.store.run("DELETE FROM repositories WHERE id='101'");
-    });
+    await seed(f.h.store, "DELETE FROM policies WHERE repository_id='101'");
+    await seed(f.h.store, "DELETE FROM repositories WHERE id='101'");
     // The fixture installs one repository; the reader's identity answer is widened to many to show the long list.
     await page.route('**/api/identity', async route => {
       const response = await route.fetch(), body = await response.json();

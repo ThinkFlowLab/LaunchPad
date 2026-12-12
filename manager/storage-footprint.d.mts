@@ -4,4 +4,4 @@ export interface Footprint {
   entries: {kind: Category; label?: string; device: string | null; bytes: number; projects: Record<string, number>}[];
   missing: Category[];
 }
-export function storageFootprint(database: string, locations: [Category, string, boolean?, string?][]): Promise<Footprint>;
+export function storageFootprint(database: string | null, locations: [Category, string, boolean?, string?][], data?: string | null): Promise<Footprint>;

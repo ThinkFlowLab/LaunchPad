@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { runAgent } from '../../../../dist/agent/runtime.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomWorkspaceId } from '../../../fixtures/helpers.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('local runner uses its project directory and scoped cleanup leaves unrelated host processes alive', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-local-'));
@@ -48,17 +49,17 @@ test('local model transport retries preserve the same running agent adapter', as
   });
   server.listen(0,'127.0.0.1'); await once(server,'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const store = new Store(':memory:',randomBytes(32)); t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','bot_account',NULL,'{}','')");
-  store.run("INSERT INTO repositories VALUES('123','fixture/repo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','123',`http://127.0.0.1:${server.address().port}/v1`,'test',store.secrets.seal({value:'fixture-model-token'},'model:m'),'');
-  store.run("INSERT INTO policies(repository_id,model_id) VALUES('123','m')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('retry-test','123','review.issue','running','test')");
-  const result = await runAgent({store,task:store.get("SELECT * FROM tasks WHERE id='retry-test'"),redactor:new Redactor(),guard:async()=>{},system:'test',prompt:'test',
+  const store = await openStore(':memory:',randomBytes(32)); t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','bot_account',NULL,'{}','')");
+  await seed(store, "INSERT INTO repositories VALUES('123','fixture/repo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','123',`http://127.0.0.1:${server.address().port}/v1`,'test',store.secrets.seal({value:'fixture-model-token'},'model:m'),'');
+  await seed(store, "INSERT INTO policies(repository_id,model_id) VALUES('123','m')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('retry-test','123','review.issue','running','test')");
+  const result = await runAgent({store,task:copyGet(store, "SELECT * FROM tasks WHERE id='retry-test'"),redactor:new Redactor(),guard:async()=>{},system:'test',prompt:'test',
     adapter:async services=>{starts++;return services.request({messages:[{role:'user',content:'OK'}]},'request-1');}});
   assert.equal(result.value.choices[0].message.content,'OK');
   assert.equal(calls,2);assert.equal(starts,1);
-  assert.equal(store.get("SELECT count(*) AS n FROM task_logs WHERE json_extract(content,'$.type')='model_retry'").n,1);
+  assert.equal(copyGet(store, "SELECT count(*) AS n FROM task_logs WHERE json_extract(content,'$.type')='model_retry'").n,1);
 });
 
 test('shared task workspace reads pinned Git commit snapshots accurately despite later working-tree edits and allows cross-directory notes',async t=>{

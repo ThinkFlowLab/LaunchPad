@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
+import { seed as seedTable } from '../../fixtures/store.mjs';
 
 // #1124: the activity panel is rebuilt every five seconds and a rebuild replaces the card nodes, so one read of three
 // boxes can span one and get null instead of a geometry. Read every card, accept a reading only when the next one
@@ -30,15 +31,15 @@ test('项目运行状态展示执行和排队任务，自动刷新并保留项�
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     for (const id of ['101', '202']) await repository(admin, a.id, id);
-    const seed = (id, repo, number, status, time) => h.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+    const seed = async (id, repo, number, status, time) => await seedTable(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
       VALUES(?,?,'review.issue',?,'Review fixture',?,?,?)`, id, repo, status, number, time, time);
-    const claim = id => h.store.run("INSERT INTO task_claims VALUES(?,'101','fixture-claim','2026-11-05T00:00:00Z')", id);
-    seed('active', '101', 1, 'running', '2026-11-05T00:00:00Z'); claim('active');
-    for (let i = 2; i <= 4; i++) seed('queued-' + i, '101', i, 'queued', `2026-11-05T00:00:0${i}Z`);
-    seed('foreign', '202', 999, 'queued', '2026-11-05T00:00:00Z');
+    const claim = async id => await seedTable(h.store, "INSERT INTO task_claims VALUES(?,'101','fixture-claim','2026-11-05T00:00:00Z')", id);
+    await seed('active', '101', 1, 'running', '2026-11-05T00:00:00Z'); await claim('active');
+    for (let i = 2; i <= 4; i++) await seed('queued-' + i, '101', i, 'queued', `2026-11-05T00:00:0${i}Z`);
+    await seed('foreign', '202', 999, 'queued', '2026-11-05T00:00:00Z');
     // All queued tasks predate the recent-history window; the queue must not be derived from that window.
-    for (let i = 0; i < 20; i++) seed('done-' + i, '101', 100 + i, 'succeeded', `2026-11-05T00:01:${String(i).padStart(2, '0')}Z`);
-    h.store.run('INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)', 'command', 'active', JSON.stringify({ type: 'command', command: 'echo COMMAND_HISTORY_ONLY', exit_code: 0 }));
+    for (let i = 0; i < 20; i++) await seed('done-' + i, '101', 100 + i, 'succeeded', `2026-11-05T00:01:${String(i).padStart(2, '0')}Z`);
+    await seedTable(h.store, 'INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)', 'command', 'active', JSON.stringify({ type: 'command', command: 'echo COMMAND_HISTORY_ONLY', exit_code: 0 }));
     const login = async (target, username, secret) => {
       await target.goto(h.admin + '/#/projects/101/activity');
       await target.getByLabel('用户名', { exact: true }).fill(username); await target.getByLabel('密码', { exact: true }).fill(secret);
@@ -54,7 +55,7 @@ test('项目运行状态展示执行和排队任务，自动刷新并保留项�
     await card('排队任务 3').getByRole('button', { name: '检视 Issue #2', exact: true }).click();
     await expect(page.locator('#task-view')).toBeVisible(); await page.keyboard.press('Escape'); await expect(page.locator('#task-view')).toBeHidden();
     // Keep the visual evidence compact after checking the full recent-history window above.
-    h.store.run("DELETE FROM tasks WHERE id LIKE 'done-%' AND object_number<116"); await page.reload();
+    await seedTable(h.store, "DELETE FROM tasks WHERE id LIKE 'done-%' AND object_number<116"); await page.reload();
     await expect(card('最近任务').getByRole('button')).toHaveCount(8); // Four completed plus four active/queued tasks.
     await page.setViewportSize({ width: 1440, height: 900 });
     // #1124: the activity panel is rebuilt every five seconds and a rebuild replaces the card nodes. Ask for a rebuild
@@ -71,8 +72,8 @@ test('项目运行状态展示执行和排队任务，自动刷新并保留项�
     await expect(page.getByLabel('当前页面', { exact: true })).toBeInViewport();
     await expect(page.getByLabel('当前页面', { exact: true })).toHaveValue('#/projects/101/activity');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    h.store.run("UPDATE tasks SET status='succeeded' WHERE id='active'"); h.store.run("DELETE FROM task_claims WHERE task_id='active'");
-    h.store.run("UPDATE tasks SET status='running' WHERE id='queued-2'"); claim('queued-2');
+    await seedTable(h.store, "UPDATE tasks SET status='succeeded' WHERE id='active'"); await seedTable(h.store, "DELETE FROM task_claims WHERE task_id='active'");
+    await seedTable(h.store, "UPDATE tasks SET status='running' WHERE id='queued-2'"); await claim('queued-2');
     await expect(panel.getByRole('heading', { name: '排队任务 2', exact: true })).toBeVisible({ timeout: 10000 });
     await expect(card('正在执行 1／1')).toContainText('检视 Issue #2'); await expect(card('排队任务 2')).not.toContainText('检视 Issue #2');
     await page.reload(); await expect(panel.getByRole('heading', { name: '排队任务 2', exact: true })).toBeVisible();
@@ -82,7 +83,7 @@ test('项目运行状态展示执行和排队任务，自动刷新并保留项�
       await login(member, 'member', memberPassword); await expect(member.locator('#activity-status')).not.toContainText('#999');
       expect(await member.evaluate(async () => (await fetch('/api/environments/202')).status)).toBe(403);
     } finally { await context.close(); }
-    h.store.run("DELETE FROM task_claims WHERE repository_id='101'"); h.store.run("UPDATE tasks SET status='succeeded' WHERE repository_id='101'");
+    await seedTable(h.store, "DELETE FROM task_claims WHERE repository_id='101'"); await seedTable(h.store, "UPDATE tasks SET status='succeeded' WHERE repository_id='101'");
     await expect(panel).toContainText('暂无正在执行的任务。', { timeout: 10000 }); await expect(panel).toContainText('暂无排队任务。');
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

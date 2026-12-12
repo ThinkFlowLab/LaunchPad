@@ -1,6 +1,7 @@
 import {managedSession} from '../harness/session.js';
 import { resultSpec, type ResultSession } from './tool-results.js';
 import { executionModel, taskConfiguration } from '../tasks/configuration.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { beginRun, endRun, withRunTraceScope } from '../tasks/trace.js';
 import { insertTaskLog } from '../storage/payloads.js';
 import type { Store, Row } from '../storage/database.js';
@@ -93,7 +94,11 @@ export interface AgentSpec<T> {
    */
   resumeMessage?: string;
   /** The run's capability token for adapters that present it (worker RPC, MCP), and the server-side check of a presented one. */
-  runAccess?: { readonly token: string; check: (presented: unknown, capability?: string) => void };
+  /**
+   * `check` is synchronous, for callbacks that cannot wait: it refuses a token whose last full verification failed.
+   * `verify`, where a caller can wait, verifies the token in PostgreSQL first (revocation, expiry, lease) on every call.
+   */
+  runAccess?: { readonly token: string; check: (presented: unknown, capability?: string) => void; verify?: (presented: unknown, capability?: string) => Promise<void> };
   /** Controlled SSH provider for assistant-computer sessions (management assistant and Feishu group assistant). */
   assistantSsh?: import('../projects/ssh-access.js').AssistantSshProvider;
   /** Controlled project secrets provider for a project administrator's management assistant sessions (never Feishu group assistants). */
@@ -124,7 +129,7 @@ export interface AgentSpec<T> {
     keepRawTools?: boolean;
   };
   session?: { messages:any[]; save:(messages:any[])=>void };
-  onRun?: (id:string)=>void;
+  onRun?: (id:string)=>void|Promise<void>;
   roleRun?: {instance_id:string;role:string;version:string;harness:string;harness_version?:string;assignment_id?:string;recovery_mode:string;snapshot_id?:string};
   /** A safe checkpoint between turns (every tool result recorded). It may end the run, for example on a new role revision. */
   checkpoint?: () => Promise<void>;
@@ -200,11 +205,11 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
     return stop('agent_tools_invalid', 'waiting_configuration', 'Agent 工具配置无效或重复。');
   const allowed = new Map(tools.map(tool => [tool.function.name, tool]));
   if(spec.finish&&!allowed.has(spec.finish.name))return stop('agent_tools_invalid','waiting_configuration','提交工具未在本次执行中提供。');
-  const model = spec.model ?? executionModel(spec.store, spec.task);
+  const model = spec.model ?? await executionModel(spec.store, spec.task);
   spec = { ...spec, maxOutputTokens: modelOutputTokens(model,spec.maxOutputTokens) };
   spec.redactor.add(model.key);
   const previousRun=spec.task.trace_run_id;
-  const run=beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:spec.redactor.text(spec.system),prompt:spec.redactor.text(spec.prompt),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??DEFAULT_MAX_OUTPUT_TOKENS,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:taskConfiguration(spec.store,spec.task)?.policy??spec.store.get('SELECT * FROM policies WHERE repository_id=?',spec.task.repository_id)});
+  const run=await beginRun(spec.store,spec.task,spec.roleRun?.role==='qa'||spec.requestPrefix?.startsWith('acceptance:')?'acceptance':'execution',{requestPrefix:spec.requestPrefix??null,system:spec.redactor.text(spec.system),prompt:spec.redactor.text(spec.prompt),model:spec.modelTrace??{id:model.id,name:model.model,version:model.version,url:model.url},tools,maxTurns:spec.maxTurns??16,maxOutputTokens:spec.maxOutputTokens??DEFAULT_MAX_OUTPUT_TOKENS,modelAttempts:attempts,bot_version:process.env.BOT_VERSION||'unknown',policy:(await taskConfiguration(spec.store,spec.task))?.policy??await readPolicy(spec.store,String(spec.task.repository_id))});
   spec.task.trace_run_id=run?.id;
   const services: AgentServices = {
     model, outputTokens:spec.maxOutputTokens, guard: spec.guard,
@@ -228,7 +233,7 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
           }
           const retry: ModelRetry = { retry: attempt + 1, retries: attempts - 1, code: error.code, ...(error.detail ? { detail: error.detail } : {}),
             delay_ms: modelRetryDelay(attempt + 1), request_id: requestId };
-          if (spec.task.id && spec.store.get('SELECT id FROM tasks WHERE id=?', spec.task.id)) insertTaskLog(spec.store, spec.task,
+          if (spec.task.id && (await spec.store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(spec.task.id)}`).length) await insertTaskLog(spec.store, spec.task,
             JSON.stringify({ type: 'model_retry', code: error.code, request_id: requestId, retry: retry.retry, ...(error.detail ? { detail: error.detail } : {}), delay_ms: retry.delay_ms }));
           await spec.onModelRetry?.(retry);
           await options?.onRetry?.(retry);
@@ -239,8 +244,10 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
     }
   };
   try {
-  if(run&&spec.roleRun){const r=spec.roleRun;spec.store.run('UPDATE task_runs SET role_instance_id=?,role=?,role_version=?,harness=?,harness_version=?,assignment_id=?,recovery_mode=?,role_snapshot=? WHERE id=?',r.instance_id,r.role,r.version,r.harness,r.harness_version??'1',r.assignment_id??null,r.recovery_mode,r.snapshot_id??null,run.id);}
-  if(run)spec.onRun?.(run.id);
+  if(run&&spec.roleRun){const r=spec.roleRun,sql=spec.store.pg.sql;
+    await sql`UPDATE task_runs SET role_instance_id=${r.instance_id},role=${r.role},role_version=${r.version},harness=${r.harness},harness_version=${r.harness_version??'1'},assignment_id=${r.assignment_id??null},recovery_mode=${r.recovery_mode},role_snapshot=${r.snapshot_id??null} WHERE id=${run.id}`;
+    roleRunStarted(String(spec.task.id),String(run.id),r.role);}
+  if(run)await spec.onRun?.(run.id);
     const activeRole = spec.roleRun?.role ?? (typeof spec.task.active_role === 'string' ? spec.task.active_role : null);
     const adapter = spec.adapter!;
     const connection = spec.roleRun ? null : managedSession(signal => adapter({...services,guard:async()=>{if(signal.aborted)throw signal.reason;await services.guard();}}), event=>spec.onHarnessEvent?.(event));
@@ -249,8 +256,19 @@ export async function runAgent<T>(spec: AgentSpec<T>): Promise<T> {
     let result:T;
     try{if(spec.executionSignal?.aborted)throw spec.executionSignal.reason;result=await withRunTraceScope(String(spec.task.id??''),run?.id??null,activeRole,()=>connection?connection.run():adapter(services));}
     finally{spec.executionSignal?.removeEventListener('abort',abort);await connection?.close();}
-    await spec.guard();endRun(spec.store,run,'succeeded');return result;
+    await spec.guard();await endRun(spec.store,run,'succeeded');return result;
   // A run paused for maintenance (#1463) is not a fault: it stopped at a safe point and its next run continues it.
-  } catch(error){if(isPaused(error))endRun(spec.store,run,'stopped',maintenancePaused);else endRun(spec.store,run,'fault',(error as any).code||'runtime_error');throw error;}
-  finally {spec.task.trace_run_id=previousRun;}
+  } catch(error){if(isPaused(error))await endRun(spec.store,run,'stopped',maintenancePaused);else await endRun(spec.store,run,'fault',(error as any).code||'runtime_error');throw error;}
+  finally {spec.task.trace_run_id=previousRun;if(run&&spec.roleRun)roleRunEnded(String(spec.task.id),String(run.id));}
 }
+
+// The role runs running now in this process, per task and newest last: what a safe shutdown shows a running task doing
+// (TaskEngine.pausingWork), which its provider answers synchronously.
+const rolesRunning = new Map<string, { run: string; role: string }[]>();
+function roleRunStarted(taskId: string, run: string, role: string) { rolesRunning.set(taskId, [...rolesRunning.get(taskId) ?? [], { run, role }]); }
+function roleRunEnded(taskId: string, run: string) {
+  const left = (rolesRunning.get(taskId) ?? []).filter(entry => entry.run !== run);
+  if (left.length) rolesRunning.set(taskId, left); else rolesRunning.delete(taskId);
+}
+/** The role of the newest role run of `taskId` running in this process. */
+export const runningRole = (taskId: string): string | undefined => rolesRunning.get(taskId)?.at(-1)?.role;

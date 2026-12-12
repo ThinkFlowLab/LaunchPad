@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   knowledgePath,
   memoryTool,
@@ -16,29 +16,30 @@ import {
 } from '../../../../dist/memory/project.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { toolCapabilityError } from '../../../../runner/capabilities.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const sha = 'a'.repeat(40);
 const owner = 'user:owner';
 
-function seed(s) {
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  s.run("INSERT INTO repositories VALUES('101','fixture/OpenToday','o','a')");
-  s.run("INSERT INTO repositories VALUES('202','private/other','o','a')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('t','101','task.request','running','memory filter followup',?)", sha);
-  authorizeKnowledgeTask(s);
+async function seedProject(s) {
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('101','fixture/OpenToday','o','a')");
+  await seed(s, "INSERT INTO repositories VALUES('202','private/other','o','a')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,head_sha) VALUES('t','101','task.request','running','memory filter followup',?)", sha);
+  await authorizeKnowledgeTask(s);
 }
 
-function fixture(t) {
+async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'memory-unified-'));
-  const s = new Store(':memory:', Buffer.alloc(32));
+  const s = await openStore(':memory:', Buffer.alloc(32));
   const manager = new LocalManager('101', dir);
-  seed(s);
+  await seedProject(s);
   t.after(() => { s.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { s, dir, manager, task: { ...s.get("SELECT * FROM tasks WHERE id='t'"), trace_run_id: 'run' } };
+  return { s, dir, manager, task: { ...copyGet(s, "SELECT * FROM tasks WHERE id='t'"), trace_run_id: 'run' } };
 }
 
 test('physical project notes persist revisions across reopen, support exact historical reads and paginate long bodies', async t => {
-  const { s, dir, manager, task } = fixture(t);
+  const { s, dir, manager, task } = await fixture(t);
   const v1 = 'Filter preference uses localStorage; unknown values fall back to all.';
   const v2 = 'Updated behavior:\n' + 'x'.repeat(9000) + 'TAIL_MARKER';
 
@@ -67,11 +68,11 @@ test('physical project notes persist revisions across reopen, support exact hist
   const page2 = await memoryTool(s, task, 'read_project_memory', { id: saved1.id, revision: 2, offset: page1.next_offset }, { manager: reopened });
   assert.ok(page2.body.endsWith('TAIL_MARKER'));
   assert.equal(page2.next_offset, null);
-  assert.equal(s.get("SELECT count(*) n FROM task_history WHERE type='memory_read'").n, 2);
+  assert.equal(copyGet(s, "SELECT count(*) n FROM task_history WHERE type='memory_read'").n, 2);
 });
 
 test('memoryTool searches filenames, paths and bodies with previews, respects prefix filter and rejects sensitive paths', async t => {
-  const { s, manager, task } = fixture(t);
+  const { s, manager, task } = await fixture(t);
   await saveProjectNote(s, manager, '101', { path: 'ops/deploy.md', content: 'Always verify compose config before rollout.' }, owner);
   await saveProjectNote(s, manager, '101', { path: 'guides/testing.md', content: 'Use page.clock instead of fixed sleeps.' }, owner);
 
@@ -80,7 +81,7 @@ test('memoryTool searches filenames, paths and bodies with previews, respects pr
   assert.equal(search.items[0].path, 'ops/deploy.md');
   assert.equal(search.items[0].match_in, 'content');
   assert.ok(search.items[0].preview.includes('compose config'));
-  assert.equal(s.get("SELECT count(*) n FROM task_history WHERE type='memory_read'").n, 0, 'search does not claim a read');
+  assert.equal(copyGet(s, "SELECT count(*) n FROM task_history WHERE type='memory_read'").n, 0, 'search does not claim a read');
 
   const scoped = await searchProjectNotes(manager, '101', '', { path: 'guides/' });
   assert.deepEqual(scoped.items.map(i => i.path), ['guides/testing.md']);
@@ -96,8 +97,8 @@ test('memoryTool searches filenames, paths and bodies with previews, respects pr
 });
 
 test('memoryTool preserves ordinary auth examples, masks registered credentials, checks capabilities and handles missing bridge', async t => {
-  const { s, manager, task } = fixture(t);
-  s.run('UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'registered-project-token-88' }, 'account:a'), 'a');
+  const { s, manager, task } = await fixture(t);
+  await seed(s, 'UPDATE accounts SET credentials=? WHERE id=?', s.secrets.seal({ token: 'registered-project-token-88' }, 'account:a'), 'a');
 
   const example = 'sk-' + '1'.repeat(28);
   const savedExample = await memoryTool(s, task, 'remember_project_memory', { key: 'auth-example', body: example }, { manager });
@@ -106,10 +107,10 @@ test('memoryTool preserves ordinary auth examples, masks registered credentials,
   const savedSecret = await memoryTool(s, task, 'remember_project_memory', { key: 'secret-check', body: 'leak registered-project-token-88 here' }, { manager });
   assert.equal((await readProjectNote(manager, '101', savedSecret.id)).content, 'leak [REDACTED] here');
 
-  // Missing notes bridge fails explicitly without touching SQLite.
+  // Missing notes bridge fails explicitly without writing to the archive.
   const unavailable = await memoryTool(s, task, 'search_project_memory', { query: 'anything' });
   assert.equal(unavailable.error, 'notes_unavailable');
-  assert.equal(s.hasTable('project_memories'), false);
+  assert.equal((await s.pg.sql`SELECT count(*) AS n FROM project_memories`)[0].n, 0);
 
   // Runner capability gate still blocks remember_project_memory without write permission.
   assert.equal(toolCapabilityError({ capabilities: { workspace: { read: true } } }, 'remember_project_memory', {}), 'memory_write_not_allowed');

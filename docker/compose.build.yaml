@@ -9,6 +9,11 @@ services:
     build:
       context: ${BOT_BUILD_CONTEXT:-..}
       dockerfile: docker/control-plane.Dockerfile
+  db-init:
+    image: department-bot-control-plane:local
+    build:
+      context: ${BOT_BUILD_CONTEXT:-..}
+      dockerfile: docker/control-plane.Dockerfile
   bot:
     image: department-bot-control-plane:local
     build:

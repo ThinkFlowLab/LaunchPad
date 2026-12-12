@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { attachChild, childTaskContext } from '../../../../dist/tasks/children.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
@@ -29,13 +29,14 @@ import { applyDecision, recordEvent } from '../../../../dist/dispatch/store.js';
 import { workspace as runnerWorkspace } from '../../../../runner/workspace.mjs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function makeStore(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 9));
+async function makeStore(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','1','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling) VALUES('101',1,1,'develop')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','1','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling) VALUES('101',1,1,'develop')");
   return store;
 }
 
@@ -73,8 +74,8 @@ test('summarizeFileChanges reports added/modified/deleted with truncation and wo
   assert.equal(capped.total, 6);
 });
 
-test('buildDeliveryContext and buildDeliveryHandoff stay intact even when boundedCandidate folds huge file lists', t => {
-  const store = makeStore(t);
+test('buildDeliveryContext and buildDeliveryHandoff stay intact even when boundedCandidate folds huge file lists', async t => {
+  const store = await makeStore(t);
   const baseSha = 'a'.repeat(40);
   const snapshotFiles = Array.from({ length: 400 }, (_, i) => ({
     path: `src/pkg/module-${String(i).padStart(4, '0')}.ts`,
@@ -103,16 +104,14 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
     workspace_base_head_sha: baseSha,
     snapshot_files: snapshotFiles,
   };
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,created_at,updated_at) VALUES('t-handoff','101','task.request','running','acceptance','Fix release branch',?,42,?,'2026-01-01','2026-01-01')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,created_at,updated_at) VALUES('t-handoff','101','task.request','running','acceptance','Fix release branch',?,42,?,'2026-01-01','2026-01-01')",
     JSON.stringify(input),
     baseSha,
   );
-  setGrant(store, { id: 't-handoff', repository_id: '101' }, ['pull_request'], 'user:op', null);
+  await setGrant(store, { id: 't-handoff', repository_id: '101' }, ['pull_request'], 'user:op', null);
   const records = new TaskRecords(store);
-  records.contract('t-handoff', { goal: 'Fix bug on release/v2', scope: ['src/pkg/module-0001.ts'], criteria: ['tests pass'], endpoint: 'reviewable_pull_request', completeness: 'explicit' });
-  store.run(
-    "INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-handoff','delivery_nominated',?,'2026-01-01')",
+  await records.contract('t-handoff', { goal: 'Fix bug on release/v2', scope: ['src/pkg/module-0001.ts'], criteria: ['tests pass'], endpoint: 'reviewable_pull_request', completeness: 'explicit' });
+  await seed(store, "INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-handoff','delivery_nominated',?,'2026-01-01')",
     JSON.stringify({
       result_ref: 'task_history:7',
       is_child_task: false,
@@ -124,8 +123,8 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
     }),
   );
 
-  const task = store.get("SELECT * FROM tasks WHERE id='t-handoff'");
-  const ctx = buildDeliveryContext(store, task);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t-handoff'");
+  const ctx = await buildDeliveryContext(store, task);
   assert.equal(ctx.base_branch, 'release/v2');
   assert.equal(ctx.base_sha, baseSha);
   assert.equal(ctx.intended_delivery, 'pull_request');
@@ -163,7 +162,7 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
   assert.equal(folded.artifacts[0].content.files.omitted, true);
   assert.equal(folded.artifacts[0].content.snapshot_files.omitted, true);
   // ...while top-level delivery_handoff preserves complete baseline, changes, and nomination metadata!
-  const handoff = buildDeliveryHandoff(store, task, candidate);
+  const handoff = await buildDeliveryHandoff(store, task, candidate);
   assert.equal(handoff.goal, 'Fix bug on release/v2');
   assert.equal(handoff.intended_delivery, 'pull_request');
   assert.equal(handoff.actual_delivery, 'pull_request');
@@ -185,29 +184,27 @@ test('buildDeliveryContext and buildDeliveryHandoff stay intact even when bounde
   assert.equal(handoff.nomination.checks_note, 'Reviewed by independent reviewer');
 });
 
-test('read_child_tasks (childTaskContext) exposes target, base_branch, delivery, and pr_url', t => {
-  const store = makeStore(t);
+test('read_child_tasks (childTaskContext) exposes target, base_branch, delivery, and pr_url', async t => {
+  const store = await makeStore(t);
   const records = new TaskRecords(store);
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('parent','101','task.request','running','parent','{}')");
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES('child-pr','101','task.request','running','child pr',?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('parent','101','task.request','running','parent','{}')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES('child-pr','101','task.request','running','child pr',?,?)",
     JSON.stringify({ target: { type: 'issue', number: 12, ref: 'release/v2' }, base_branch: 'release/v2', delivery: 'pull_request' }),
     JSON.stringify({ summary: 'Opened PR', delivery: 'pull_request', pr_number: 88, pr_url: 'https://github.invalid/fixture/repo/pull/88' }),
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES('child-rep','101','task.request','running','child report',?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES('child-rep','101','task.request','running','child report',?,?)",
     JSON.stringify({ target: { type: 'branch', ref: 'dev' }, base_branch: 'dev', delivery: 'report' }),
     JSON.stringify({ summary: 'Diagnosis report', delivery: 'report' }),
   );
   for (const id of ['parent', 'child-pr', 'child-rep']) {
-    records.contract(id, { goal: id, scope: [id], criteria: ['done'], endpoint: 'report' });
+    await records.contract(id, { goal: id, scope: [id], criteria: ['done'], endpoint: 'report' });
   }
-  store.run("UPDATE tasks SET status='pr_opened' WHERE id='child-pr'");
-  store.run("UPDATE tasks SET status='completed' WHERE id='child-rep'");
-  attachChild(store, 'parent', 'child-pr');
-  attachChild(store, 'parent', 'child-rep');
+  await seed(store, "UPDATE tasks SET status='pr_opened' WHERE id='child-pr'");
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id='child-rep'");
+  await attachChild(store, 'parent', 'child-pr');
+  await attachChild(store, 'parent', 'child-rep');
 
-  const ctx = childTaskContext(store, 'parent');
+  const ctx = await childTaskContext(store, 'parent');
   const prChild = ctx.children.find(c => c.id === 'child-pr');
   const repChild = ctx.children.find(c => c.id === 'child-rep');
   assert.deepEqual(prChild.target, { type: 'issue', number: 12, ref: 'release/v2' });
@@ -220,9 +217,9 @@ test('read_child_tasks (childTaskContext) exposes target, base_branch, delivery,
   assert.equal(repChild.pr_url, null);
 });
 
-test('dispatch store deduplication key includes target.ref for issue tasks', t => {
-  const store = makeStore(t);
-  recordEvent(store, {
+test('dispatch store deduplication key includes target.ref for issue tasks', async t => {
+  const store = await makeStore(t);
+  await recordEvent(store, {
     repositoryId: '101',
     key: 'evt:issue:42:ref-test',
     type: 'issue.comment',
@@ -232,8 +229,8 @@ test('dispatch store deduplication key includes target.ref for issue tasks', t =
     object: { type: 'issue', number: 42 },
     options: [{ id: 'review', work: 'review.issue', title: 'Review', spec: { type: 'generic' } }],
   });
-  const ev = store.get("SELECT * FROM dispatch_events WHERE event_key='evt:issue:42:ref-test'");
-  const first = applyDecision(store, ev, {
+  const ev = copyGet(store, "SELECT * FROM dispatch_events WHERE event_key='evt:issue:42:ref-test'");
+  const first = await applyDecision(store, ev, {
     decision: 'create',
     option_ids: [],
     role: 'reviewer',
@@ -242,12 +239,12 @@ test('dispatch store deduplication key includes target.ref for issue tasks', t =
     reason: 'Inspect on release/v1',
   }, null);
   assert.equal(first.created.length, 1);
-  const firstKey = store.get('SELECT unique_key FROM tasks WHERE id=?', first.created[0]).unique_key;
+  const firstKey = copyGet(store, 'SELECT unique_key FROM tasks WHERE id=?', first.created[0]).unique_key;
   assert.match(firstKey, /issue:42@release\/v1$/);
 
   // Reset event to pending and dispatch same event with a DIFFERENT target.ref -> must not collide!
-  store.run("UPDATE dispatch_events SET state='pending' WHERE id=?", ev.id);
-  const second = applyDecision(store, ev, {
+  await seed(store, "UPDATE dispatch_events SET state='pending' WHERE id=?", ev.id);
+  const second = await applyDecision(store, ev, {
     decision: 'create',
     option_ids: [],
     role: 'reviewer',
@@ -256,7 +253,7 @@ test('dispatch store deduplication key includes target.ref for issue tasks', t =
     reason: 'Inspect on release/v2',
   }, null);
   assert.equal(second.created.length, 1);
-  const secondKey = store.get('SELECT unique_key FROM tasks WHERE id=?', second.created[0]).unique_key;
+  const secondKey = copyGet(store, 'SELECT unique_key FROM tasks WHERE id=?', second.created[0]).unique_key;
   assert.match(secondKey, /issue:42@release\/v2$/);
   assert.notEqual(firstKey, secondKey);
 });
@@ -285,7 +282,7 @@ test('nominationSchema exposes delivery and validateNominationResult validates a
 });
 
 test('runTeam enforces nomination delivery semantics, child PR aggregation, and passes delivery_context/candidate_changes', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   let script = () => { throw new Error('unscripted'); };
   const bodies = [];
   const model = createServer(async (req, res) => {
@@ -300,12 +297,12 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
   t.after(() => new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }));
-  store.run(
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'key' }, 'model:m'), 'now',
   );
-  store.run("UPDATE policies SET model_id='m' WHERE repository_id='101'");
-  roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
+  await seed(store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
+  await roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
     expected_revision: 0,
     enabled: true,
     roles: ['manager', 'dev', 'reviewer', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })),
@@ -323,42 +320,39 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
     { path: 'src/b.ts', mode: '100644', sha: '3'.repeat(40) },
   ];
 
-  const setupParent = (id, contractEndpoint = 'reviewable_pull_request', writes = ['pull_request']) => {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,head_sha,attempt,created_at,updated_at) VALUES(?,'101','task.request','running','model','Parent task',?,?,1,'2026-01-01','2026-01-01')",
+  const setupParent = async (id, contractEndpoint = 'reviewable_pull_request', writes = ['pull_request']) => {
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,head_sha,attempt,created_at,updated_at) VALUES(?,'101','task.request','running','model','Parent task',?,?,1,'2026-01-01','2026-01-01')",
       id,
       JSON.stringify({ generic: true, target: { type: 'issue', number: 7, ref: 'release/v2' }, base_branch: 'release/v2', snapshot_sha: baseSha, snapshot_files: snapshotFiles }),
       baseSha,
     );
-    setGrant(store, { id, repository_id: '101' }, writes, 'user:op', null);
-    new TaskRecords(store).contract(id, { goal: 'Ship feature on release/v2', scope: ['src/'], criteria: ['pass'], endpoint: contractEndpoint, completeness: 'explicit' });
-    return store.get('SELECT * FROM tasks WHERE id=?', id);
+    await setGrant(store, { id, repository_id: '101' }, writes, 'user:op', null);
+    await new TaskRecords(store).contract(id, { goal: 'Ship feature on release/v2', scope: ['src/'], criteria: ['pass'], endpoint: contractEndpoint, completeness: 'explicit' });
+    return copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
   };
-  const addAcceptedChild = (parentId, childId, childResult) => {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES(?,'101','task.request','running','child',?,?)",
+  const addAcceptedChild = async (parentId, childId, childResult) => {
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result) VALUES(?,'101','task.request','running','child',?,?)",
       childId, JSON.stringify({ generic: true }), JSON.stringify(childResult),
     );
     const records = new TaskRecords(store);
-    records.contract(childId, { goal: 'child goal', scope: ['src/'], criteria: ['pass'], endpoint: 'report' });
-    const rev = records.get(childId).revision;
-    store.run("UPDATE tasks SET status=? WHERE id=?", childResult.pr_url ? 'pr_opened' : 'completed', childId);
-    store.run(
-      "UPDATE task_records SET candidate=?,acceptance=? WHERE task_id=?",
+    await records.contract(childId, { goal: 'child goal', scope: ['src/'], criteria: ['pass'], endpoint: 'report' });
+    const rev = (await records.get(childId)).revision;
+    await seed(store, "UPDATE tasks SET status=? WHERE id=?", childResult.pr_url ? 'pr_opened' : 'completed', childId);
+    await seed(store, "UPDATE task_records SET candidate=?,acceptance=? WHERE task_id=?",
       JSON.stringify({ id: 'c-' + childId, revision: rev, artifacts: [{ kind: 'report', reference: 'r', version: 'v' }] }),
       JSON.stringify({ outcome: 'pass', revision: rev, candidate_id: 'c-' + childId }),
       childId,
     );
-    attachChild(store, parentId, childId);
+    await attachChild(store, parentId, childId);
   };
 
-  const makeSpec = (task, finishedTools) => ({
+  const makeSpec = async (task, finishedTools) => ({
     store,
     task,
     redactor: new Redactor(),
     guard: async () => {},
     system: 'Execute',
-    prompt: JSON.stringify({ delivery_context: buildDeliveryContext(store, task) }),
+    prompt: JSON.stringify({ delivery_context: await buildDeliveryContext(store, task) }),
     tools: [
       { type: 'function', function: { name: 'open_pull_request', description: 'open pr', parameters: { type: 'object', properties: { summary: { type: 'string' }, change_title: { type: 'string' }, artifacts: { type: 'array' } }, required: ['summary', 'change_title', 'artifacts'] } } },
       { type: 'function', function: { name: 'submit_report', description: 'report', parameters: { type: 'object', properties: { summary: { type: 'string' }, artifacts: { type: 'array' } }, required: ['summary', 'artifacts'] } } },
@@ -379,8 +373,8 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
 
   // Scenario 1: Parent requires reviewable_pull_request; nominating a child WITHOUT pr_url and WITHOUT delivery is rejected,
   // then explicit delivery:'pull_request' validates through open_pull_request (not hardcoded submit_report!).
-  const p1 = setupParent('p1', 'reviewable_pull_request', ['pull_request']);
-  addAcceptedChild('p1', 'c1-nopr', { summary: 'Child analysis', change_title: 'fix: child change', artifacts: [], delivery: 'report' });
+  const p1 = await setupParent('p1', 'reviewable_pull_request', ['pull_request']);
+  await addAcceptedChild('p1', 'c1-nopr', { summary: 'Child analysis', change_title: 'fix: child change', artifacts: [], delivery: 'report' });
   const tools1 = [];
   let sawRejection1 = false;
   script = body => {
@@ -392,14 +386,14 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
     sawRejection1 = toolMsgs.some(m => m.reason === 'child_nomination_requires_explicit_delivery');
     return call('nominate_delivery', { result_ref: 'task:c1-nopr', delivery: 'pull_request' });
   };
-  const out1 = await runTeam(makeSpec(p1, tools1), { prepare: async () => undefined });
+  const out1 = await runTeam(await makeSpec(p1, tools1), { prepare: async () => undefined });
   assert.equal(sawRejection1, true, 'must reject silent downgrade of reviewable_pull_request parent when child has no pr_url');
   assert.deepEqual(tools1, ['open_pull_request']);
   assert.equal(out1.delivery, 'pull_request');
 
   // Scenario 2: Child ALREADY opened a PR (pr_url present); parent defaults to 'report' with child PR linkage, no duplicate PR!
-  const p2 = setupParent('p2', 'reviewable_pull_request', ['pull_request']);
-  addAcceptedChild('p2', 'c2-pr', {
+  const p2 = await setupParent('p2', 'reviewable_pull_request', ['pull_request']);
+  await addAcceptedChild('p2', 'c2-pr', {
     summary: 'Child PR delivered',
     change_title: 'feat: child',
     artifacts: [],
@@ -410,14 +404,14 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
   });
   const tools2 = [];
   script = () => call('nominate_delivery', { result_ref: 'task:c2-pr' });
-  const out2 = await runTeam(makeSpec(p2, tools2), { prepare: async () => undefined });
+  const out2 = await runTeam(await makeSpec(p2, tools2), { prepare: async () => undefined });
   assert.deepEqual(tools2, ['submit_report']);
   assert.equal(out2.delivery, 'report');
   assert.equal(out2.pr_url, 'https://github.invalid/fixture/repo/pull/55');
   assert.deepEqual(out2.child_pull_requests, [{ task_id: 'c2-pr', pr_number: 55, pr_url: 'https://github.invalid/fixture/repo/pull/55', branch: 'bot/task-c2-pr' }]);
 
   // Scenario 3: Dev + Reviewer delegation exposes delivery & changed_files_count to Manager and candidate_changes to Reviewer!
-  const p3 = setupParent('p3', 'reviewable_pull_request', ['pull_request']);
+  const p3 = await setupParent('p3', 'reviewable_pull_request', ['pull_request']);
   const tools3 = [];
   let delegateReturn = null;
   let reviewerPrompt = null;
@@ -439,7 +433,7 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
     }
     return call('open_pull_request', { summary: 'Implemented change', change_title: 'feat: change', artifacts: [] });
   };
-  await runTeam(makeSpec(p3, tools3), { workspace: fakeWorkspace, prepare: async () => undefined });
+  await runTeam(await makeSpec(p3, tools3), { workspace: fakeWorkspace, prepare: async () => undefined });
   assert.equal(delegateReturn.delivery, 'pull_request');
   assert.equal(delegateReturn.changed_files_count, 2);
   assert.equal(reviewerPrompt.delivery_context.base_branch, 'release/v2');
@@ -449,7 +443,7 @@ test('runTeam enforces nomination delivery semantics, child PR aggregation, and 
 });
 
 test('isTestFixturePath and deterministicCandidateIssues relax privateKeyBlock only for test paths while keeping credentials, dirty paths, and HEAD drift strict', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   for (const p of [
     'test/crypto.mjs',
     'packages/core/tests/test_engine_redact.py',
@@ -557,26 +551,26 @@ test('runner workspace_finalize reports actual head_sha and detects git checkout
   assert.equal(drifted.head_matches_baseline, false);
 });
 
-test('issue progress renders completed/succeeded without PR as Ended (no pull request) and shows non-default base branch', t => {
-  const store = makeStore(t);
+test('issue progress renders completed/succeeded without PR as Ended (no pull request) and shows non-default base branch', async t => {
+  const store = await makeStore(t);
   const now = new Date().toISOString();
-  const makeTask = (id, status, input, result) => {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,'101','task.request',?,'dev',?,?,5,?,?)",
+  const makeTask = async (id, status, input, result) => {
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,'101','task.request',?,'dev',?,?,5,?,?)",
       id, status, JSON.stringify(input), result ? JSON.stringify(result) : null, now, now,
     );
-    return store.get('SELECT * FROM tasks WHERE id=?', id);
+    return copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
   // Chinese Issue with non-default base branch & completed report (no PR)
-  const zhTask = makeTask(
+  const zhTask = await makeTask(
     'prog-zh',
     'completed',
     { base_branch: 'release/v2', default_branch: 'main', manager: { brief: { goal: '修复发布分支问题' } } },
     { delivery: 'report', summary: '仅需更新配置，无需改动代码（含 secret-token-xyz）。' },
   );
-  startProgress(store, zhTask, { number: 5, title: '发布分支异常', body: '请排查。' }, { baseBranch: 'release/v2', defaultBranch: 'main' });
-  const zhRow = store.get("SELECT * FROM issue_development_progress WHERE task_id='prog-zh'");
+  await startProgress(store, zhTask, { number: 5, title: '发布分支异常', body: '请排查。' }, { baseBranch: 'release/v2', defaultBranch: 'main' });
+  const progress = async id => (await store.pg.sql`SELECT * FROM issue_development_progress WHERE task_id=${id}`)[0];
+  const zhRow = await progress('prog-zh');
   const zhRedactor = new Redactor();
   zhRedactor.add('secret-token-xyz');
   const zhBody = renderProgress(zhRow, zhTask, zhRedactor);
@@ -587,20 +581,20 @@ test('issue progress renders completed/succeeded without PR as Ended (no pull re
   assert.doesNotMatch(zhBody, /点「重试」/);
 
   // m.stopped.reason takes priority over result.summary
-  reportMilestone(store, 'prog-zh', { milestone: 'stopped', reason: '需要维护者确认是否合入主干。', human_action: '请确认目标分支。' });
-  const zhWithStopped = renderProgress(store.get("SELECT * FROM issue_development_progress WHERE task_id='prog-zh'"), zhTask);
+  await reportMilestone(store, 'prog-zh', { milestone: 'stopped', reason: '需要维护者确认是否合入主干。', human_action: '请确认目标分支。' });
+  const zhWithStopped = renderProgress(await progress('prog-zh'), zhTask);
   assert.match(zhWithStopped, /\*\*原因\*\*：需要维护者确认是否合入主干。/);
   assert.match(zhWithStopped, /\*\*需要人做的\*\*：请确认目标分支。/);
 
   // English Issue on default branch ('main') with succeeded & no summary
-  const enTask = makeTask(
+  const enTask = await makeTask(
     'prog-en',
     'succeeded',
     { base_branch: 'main', default_branch: 'main', manager: { brief: { goal: 'Investigate build issue' } } },
     {},
   );
-  startProgress(store, enTask, { number: 5, title: 'Build issue', body: 'Please investigate.' }, { baseBranch: 'main', defaultBranch: 'main' });
-  const enRow = store.get("SELECT * FROM issue_development_progress WHERE task_id='prog-en'");
+  await startProgress(store, enTask, { number: 5, title: 'Build issue', body: 'Please investigate.' }, { baseBranch: 'main', defaultBranch: 'main' });
+  const enRow = await progress('prog-en');
   const enBody = renderProgress(enRow, enTask);
   assert.match(enBody, /\*\*Status\*\*: Ended \(no pull request\)/);
   assert.doesNotMatch(enBody, /\*\*Base branch\*\*/);

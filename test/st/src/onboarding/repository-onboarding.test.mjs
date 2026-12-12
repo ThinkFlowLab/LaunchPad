@@ -18,9 +18,11 @@ import { onboardingItems } from '../../../../dist/management/onboarding-apply.js
 import { developedLabel, developingIssueLabel } from '../../../../dist/review/labels.js';
 import { readResource } from '../../../../dist/agent/exploration.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 test('standalone onboarding endpoints and legacy onboarding conversations return 410 repository_onboarding_merged (#1133)', async t => {
   const f = await identityFixture(t, { github: true }), { h, state } = f;
-  installed(f, '103'); state.accessible = ['103'];
+  await installed(f, '103'); state.accessible = ['103'];
   const repoAdmin = await person(f, 42, 'admin');
 
   for (const [path, method] of [
@@ -43,7 +45,7 @@ test('standalone onboarding endpoints and legacy onboarding conversations return
 
   // Legacy onboarding conversations remain invisible in the list and answer 410 when read or addressed.
   const legacyId = 'deadbeef00001133';
-  h.store.run("INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at) VALUES(?,?,'github.com:10','onboarding:103',?)",
+  await seed(h.store, "INSERT INTO management_conversations(id,principal_id,tenant_id,scope,created_at) VALUES(?,?,'github.com:10','onboarding:103',?)",
     legacyId, repoAdmin.principal, new Date().toISOString());
   assert.ok(!(await repoAdmin('/api/management/conversations')).value.conversations.some(row => row.id === legacyId));
   assert.deepEqual([(await repoAdmin(`/api/management/conversations/${legacyId}/events`)).status, (await repoAdmin(`/api/management/conversations/${legacyId}/events`)).value.error],
@@ -55,7 +57,7 @@ test('standalone onboarding endpoints and legacy onboarding conversations return
 
 test('an administrator with zero started projects analyzes an unstarted repository in the management assistant; reads only and blocks writes (#930, #1133)', async t => {
   const f = await identityFixture(t, { github: true }), { h, admin, state } = f;
-  installed(f, '103');
+  await installed(f, '103');
   // Neither person has access to started project 101: only unstarted installed repository 103 is in their GitHub list.
   state.accessible = ['103'];
   repositoryRoutes(f);
@@ -131,7 +133,7 @@ test('an administrator with zero started projects analyzes an unstarted reposito
   assert.deepEqual(github.filter(r => r.method !== 'GET').map(r => [r.method, r.path]), [['POST', '/app/installations/77/access_tokens'], ['DELETE', '/installation/token']]);
   assert.equal(github.find(r => r.method === 'DELETE').authorization, 'Bearer ' + readToken);
   assert.ok(!JSON.stringify(model.requests).includes(readToken));
-  assert.ok(!JSON.stringify(h.store.all('SELECT data FROM management_events')).includes(readToken));
+  assert.ok(!JSON.stringify(copyAll(h.store, 'SELECT data FROM management_events')).includes(readToken));
 
   // github_write is blocked on an unstarted repository without minting any write token.
   const beforeWrite = state.requests.length;
@@ -141,8 +143,8 @@ test('an administrator with zero started projects analyzes an unstarted reposito
   assert.deepEqual(state.requests.slice(beforeWrite).filter(r => r.path.includes('/labels') && r.method === 'POST'), []);
 
   // Still unstarted, usage billed to management-assistant.
-  assert.equal(h.store.get("SELECT 1 FROM repositories WHERE id='103'"), undefined);
-  const usage = h.store.all('SELECT repository_id,service_role_id FROM model_requests WHERE conversation_id=?', conversation);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='103'"), undefined);
+  const usage = copyAll(h.store, 'SELECT repository_id,service_role_id FROM model_requests WHERE conversation_id=?', conversation);
   assert.ok(usage.length >= 4 && usage.every(row => row.repository_id === null && row.service_role_id === 'management-assistant'));
 });
 
@@ -157,7 +159,7 @@ test('an administrator with zero started projects mounts their personal computer
   await until(() => service.reconciled);
   await service.close();
 
-  installed(f, '103');
+  await installed(f, '103');
   state.accessible = ['103'];
   repositoryRoutes(f);
 
@@ -189,12 +191,12 @@ test('an administrator with zero started projects mounts their personal computer
   const second = await say(repoAdmin, conversation, '读取笔记');
   const readResult = second.history.events.find(e => e.message_id === second.id && e.type === 'tool_result' && e.data.name === 'read_file').data.result;
   assert.equal(readResult.content, 'draft for 103');
-  assert.equal(h.store.get('SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 1);
-  assert.deepEqual(h.store.all('SELECT * FROM assistant_home_sealed WHERE owner=?', owner), []);
+  assert.equal(copyGet(h.store, 'SELECT generation FROM assistant_homes WHERE owner=?', owner).generation, 1);
+  assert.deepEqual(copyAll(h.store, 'SELECT * FROM assistant_home_sealed WHERE owner=?', owner), []);
 
   // Losing repository 103 revokes authority: sweep removes the idle computer immediately.
-  h.store.run("UPDATE scoped_grants SET revoked_at=? WHERE principal_id=?", Date.now(), repoAdmin.principal);
-  invalidate(h.store, repoAdmin.principal, 'test_revoked');
+  await seed(h.store, "UPDATE scoped_grants SET revoked_at=? WHERE principal_id=?", Date.now(), repoAdmin.principal);
+  await invalidate(h.store, repoAdmin.principal, 'test_revoked');
   await service.sweep();
   await Promise.all([...assistant.computers.removing.values()]);
   assert.ok(!assistant.computers.leases.has(owner));

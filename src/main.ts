@@ -2,6 +2,8 @@ import { modelCatalog } from './models/catalog.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Store } from './storage/database.js';
+import { Database, databaseConfigFromEnv } from './db/database.js';
+import { loadMigrations, migrate, migrationsDir } from './db/migrate.js';
 import { createControlPlane } from './server.js';
 import { ManagerClient, ProjectService, startProjectRuntime } from './projects/service.js';
 import { DEFAULT_PROJECT_TOOLS_ROOT, ProjectToolsService } from './projects/tools.js';
@@ -22,11 +24,9 @@ import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
 import { deploymentBoardOrigin, deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
 import { StallMonitor } from './core/stalls.js';
-import { PayloadMigration } from './storage/migration.js';
 import { WorkspaceCleanup } from './projects/workspace-cleanup.js';
 import { StorageReport } from './app/storage.js';
 import { RetentionCleanup } from './storage/retention.js';
-import { compactDatabase, IncrementalVacuum } from '../manager/compaction.mjs';
 import { commandTimeoutLimit } from './agent/command.js';
 import { AgentToolManager, AgentToolsAutoInstaller, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { agentToolsRetainCount } from './app/agent-tools.js';
@@ -39,6 +39,7 @@ import { SyncTokenService } from './sync/index.js';
 import { safeShutdown } from './maintenance/safe-shutdown.js';
 import { configureGithubPacing, DEFAULT_GITHUB_PACING } from './github/pacer.js';
 import { configureReviewPacing, DEFAULT_REVIEW_PACING } from './review/pacing.js';
+import { engineInstance } from './tasks/repo/claims.js';
 
 process.umask(0o077);
 commandTimeoutLimit();
@@ -49,15 +50,14 @@ const databasePath = process.env.BOT_DATABASE_PATH || '/data/control.sqlite';
 const publicOrigin = deploymentOrigin(process.env, message => console.warn(message));
 // Optional dedicated public-board origin; must use a distinct hostname from publicOrigin for strict cross-origin isolation.
 const publicBoardOrigin = deploymentBoardOrigin(process.env, publicOrigin);
-// Once, before the control plane serves (#671): when free pages are most of control.sqlite and the disk has room for a
-// copy, the file is rewritten without them. The only rewrite of a large database at start; it logs its progress.
-const compaction = await compactDatabase(databasePath, { log: line => console.log('[compaction] ' + line) });
-const store = new Store(databasePath, readFileSync(keyFile));
-store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', 'compaction', JSON.stringify(compaction));
-// Afterwards the pages later cleanups free go back to the disk in small steps.
-const vacuum = new IncrementalVacuum(store.db);
+// PostgreSQL first: its migrations run before anything reads it, under an advisory lock (src/db/migrate.ts).
+const database = new Database(databaseConfigFromEnv('BOT'));
+await migrate(database.pool, loadMigrations(migrationsDir('control')), line => console.log(line));
+const store = await Store.open(databasePath, readFileSync(keyFile), { database });
+// The owner lock protects all open trajectory files, including those from assistants and dispatch.
+await engineInstance(store).start(database);
 // Safe shutdown (#1463): this process starts unpaused and reads pause requests from the deploy's CLI and the admin API.
-safeShutdown.attach(store);
+await safeShutdown.attach(store);
 const githubLogin = new GitHubLogin(store, {
   defaultOrigin: publicOrigin, apiUrl: process.env.BOT_GITHUB_API_URL,
   environment: () => process.env.BOT_GITHUB_OAUTH_CLIENT_ID ? {
@@ -150,7 +150,7 @@ const boards = new PublicBoards(store, resolve(dirname(databasePath), 'public-bo
   reconcileMs: publicBoardReconcileMs,
   manager,
   gitCache,
-}); boards.start();
+}); void boards.start();
 engine.boards = boards;
 const integrations = new IntegrationChecker(store, process.env.BOT_GITHUB_API_URL || undefined);
 const releases = new ReleaseService(store, process.env.BOT_GITHUB_API_URL); releases.start();
@@ -180,8 +180,8 @@ if (skillStoreRoot) {
   try { ensureServiceSkillScope(skillStoreRoot); }
   catch (error) { console.error('[skill-store] initializing service scope failed:', error); }
 }
-const migration = new PayloadMigration(store), storage = new StorageReport(store, manager, { git_cache: gitCache.root, public_boards: resolve(dirname(databasePath), 'public-boards'),
-  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, vacuum, retention, workspaces, stalls);
+const storage = new StorageReport(store, manager, { git_cache: gitCache.root, public_boards: resolve(dirname(databasePath), 'public-boards'),
+  homes: process.env.BOT_ASSISTANT_HOMES || '/assistant-homes', tools: '/opt/agent-tools', project_tools: projectToolsRoot, ...(skillStoreRoot ? { skill_store: skillStoreRoot } : {}), machine: process.env.BOT_HOST_STORAGE_DIR }, retention, workspaces, stalls);
 const agentTools = new AgentToolManager({
   volumeRoot: process.env.BOT_AGENT_TOOLS_DIR || DEFAULT_AGENT_TOOLS_ROOT,
   protectedVersions: cli => activeCliVersions(store, cli),
@@ -235,10 +235,10 @@ if (modelGatewayServer) {
 server.on('error', () => { console.error('listener failed'); process.exit(1); });
 server.listen(8791, '0.0.0.0', () => {
   console.log('listening on 8791');
-  // Background work that never delays readiness: close the trajectory files a stopped process left open, then move
-  // payloads written before #436 out of their rows, slice by slice.
+  // Background work that never delays readiness: close the trajectory files a stopped process left open.
   const seal = () => store.trajectories.seal().catch(error => console.error('[trajectories] sealing failed:', error));
-  void seal().then(() => { if (!stopping) migration.start(); }); setInterval(seal, 10 * 60_000).unref();
+  void seal(); setInterval(seal, 10 * 60_000).unref();
+  store.trajectories.sweepResults();
   runTrajectorySweep('first orphan sweep');
   let migrationAttempts = 0;
   const runLegacyMemoryMigration = () => migrateLegacyProjectMemories(store, manager).then(res => {
@@ -246,24 +246,8 @@ server.listen(8791, '0.0.0.0', () => {
     if (res.failed && !stopping && ++migrationAttempts < 10) setTimeout(() => { if (!stopping) void runLegacyMemoryMigration(); }, 30_000).unref();
   }).catch(error => console.error('[memory] legacy migration failed:', error));
   void runLegacyMemoryMigration();
-  storage.start();modelCatalog(store).start();vacuum.start();retention.start();agentToolsAuto.start();projectTools.start();
-  // Bounded SQLite planner statistics maintenance (#1402): runs on the single writer at safe idle intervals.
-  const runOptimize = () => {
-    if (stopping) return;
-    const outcome = store.optimize(400);
-    if (!outcome.ok && outcome.error !== 'busy_or_closed') console.warn('[sqlite] PRAGMA optimize failed:', outcome.error);
-  };
-  optimizeFirst = setTimeout(() => {
-    runOptimize();
-    if (!stopping) {
-      optimizeTimer = setInterval(runOptimize, 6 * 3600_000);
-      optimizeTimer.unref?.();
-    }
-  }, 15 * 60_000);
-  optimizeFirst.unref?.();
+  storage.start();modelCatalog(store).start();retention.start();agentToolsAuto.start();projectTools.start();
 });
-let optimizeFirst: ReturnType<typeof setTimeout> | undefined;
-let optimizeTimer: ReturnType<typeof setInterval> | undefined;
 // Bound HTTP draining and shutdown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
 // A plain stop first pauses running work at its safe points (#1463) for at most stopPauseMs, then shuts down as before;
 // a pause the deploy already ran is not repeated.
@@ -278,16 +262,17 @@ for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => {
   void paused.then(() => shutdown(forceExit));
 });
 function shutdown(forceExit: ReturnType<typeof setTimeout>) {
-  safeShutdown.close();
-  clearTimeout(optimizeFirst); clearInterval(optimizeTimer);
+  // The last pause status still being written finishes before the database closes.
+  const pauseSaved = safeShutdown.close();
   clearInterval(timer); clearInterval(syncTimer); clearInterval(trajectorySweep); void store.trajectories.stopSweep(); clearInterval(reclaimTimer); stalls.stop(); workspaces.close(); engine.obsolete.close();
   const forceConnections = setTimeout(() => server.closeAllConnections?.(), shutdownDrainMs);
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), prMetricsBackfill.close(), migration.stop(), vacuum.stop(), retention.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), prMetricsBackfill.close(), pauseSaved, retention.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
+    try { await database.close(); } catch (error) { console.error("[bot] database close failed:", error); }
     clearTimeout(forceExit);
     process.exit(0);
   });

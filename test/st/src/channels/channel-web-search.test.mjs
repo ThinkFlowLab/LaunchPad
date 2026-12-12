@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { channelFixture, repositoryAssistant, boundGroup, inGroup, post, until } from '../../../fixtures/channel-fixture.mjs';
-import { serviceBindingStorage } from '../../../../dist/channels/service-bindings.js';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 // Web search for the assistants (#1533): the control plane queries the deployment's SearXNG (BOT_SEARXNG_URL); a group
 // binding can turn it off; an unavailable service is a tool error, never a failed turn.
@@ -13,7 +13,7 @@ const call = (res, name, args = {}) => answer(res, { role: 'assistant', content:
 const offered = body => body.tools.map(t => t.function.name);
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 const sent = f => f.wire.sent.map(s => JSON.stringify(s.content));
-const row = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const row = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
 
 // A page quoting a token: search results lose credential shapes before the model reads them.
@@ -40,9 +40,9 @@ function searchUrl(t, value) {
   t.after(() => { if (previous === undefined) delete process.env.BOT_SEARXNG_URL; else process.env.BOT_SEARXNG_URL = previous; });
 }
 async function group(t) { const f = await channelFixture(t); await repositoryAssistant(f); f.chat = await boundGroup(f); return f; }
-const binding = f => f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
-const configure = (f, extra) => f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
-  scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: binding(f).revision, ...extra });
+const binding = async f => (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id));
+const configure = async (f, extra) => f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
+  scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: (await binding(f)).revision, ...extra });
 /** One @-message whose turn calls web_search once and then answers. */
 async function searchTurn(f, text, args = { query: 'codex cli', category: 'it' }) {
   const bodies = [];
@@ -65,15 +65,15 @@ test('a group assistant searches through the bundled service by default; the gro
   assert.deepEqual(found.results, [{ title: 'Codex CLI', url: 'https://example.test/codex', snippet: 'A terminal coding agent. Leaked: [REDACTED]', engines: ['github'] }]);
   assert.deepEqual(found.unresponsive_engines, ['google: CAPTCHA']);
   assert.deepEqual(Object.fromEntries(search.requests[0].searchParams), { q: 'codex cli', format: 'json', categories: 'it', pageno: '1', safesearch: '0' });
-  const turn = f.h.store.get('SELECT id FROM channel_service_turns ORDER BY created_at DESC LIMIT 1');
-  assert.deepEqual(f.h.store.all("SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE 'tool_%'", turn.id).map(e => [e.type, e.name]),
+  const turn = (await channelGet(f.h.store, 'SELECT id FROM channel_service_turns ORDER BY created_at DESC LIMIT 1'));
+  assert.deepEqual((await channelAll(f.h.store, "SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE 'tool_%'", turn.id)).map(e => [e.type, e.name]),
     [['tool_call', 'web_search'], ['tool_result', 'web_search']]);
   await until(() => sent(f).some(s => s.includes('查到了：对比一下 Codex CLI')));
 
   // Off: a new binding revision; the tool is no longer offered and a call is refused without reaching the service.
-  const revision = binding(f).revision;
+  const revision = (await binding(f)).revision;
   const off = await configure(f, { web_search: false });
-  assert.equal(off.status, 200); assert.equal(off.value.web_search, false); assert.equal(binding(f).revision, revision + 1);
+  assert.equal(off.status, 200); assert.equal(off.value.web_search, false); assert.equal((await binding(f)).revision, revision + 1);
   const quiet = await searchTurn(f, '再搜一次');
   assert.ok(!offered(quiet[0]).includes('web_search'));
   assert.deepEqual(toolResults(quiet[1]), [{ error: 'tool_not_allowed' }]);
@@ -93,7 +93,7 @@ test('an unavailable search service gives the model a tool error and the turn st
   const [failed] = toolResults(bodies[1]);
   assert.equal(failed.error, 'web_search_unavailable'); assert.match(failed.detail, /Answer without web search/);
   await until(() => sent(f).some(s => s.includes('查到了：搜不到也要回答')));
-  assert.equal(f.h.store.get("SELECT count(*) n FROM channel_service_turns WHERE state='completed'").n, 1);
+  assert.equal((await channelGet(f.h.store, "SELECT count(*) n FROM channel_service_turns WHERE state='completed'")).n, 1);
 });
 
 test('without a search service in the deployment no assistant offers web_search (#1533)', async t => {
@@ -131,17 +131,4 @@ test('the management assistant offers web_search whenever the deployment has the
   const off = await ask('再搜一下');
   assert.ok(!offered(off[0]).includes('web_search'));
   assert.equal(search.requests.length, 1);
-});
-
-test('upgrading adds web search switched on to every binding without changing its revision or fence (#1533)', async t => {
-  searchUrl(t, undefined);
-  const f = await group(t);
-  const before = binding(f), fence = f.service.serviceBindings.fence(f.chat.id);
-  // A database from before #1533: the column does not exist yet.
-  f.h.store.db.exec('ALTER TABLE channel_service_bindings DROP COLUMN web_search');
-  serviceBindingStorage(f.h.store);
-  const after = binding(f);
-  assert.equal(after.web_search, 1);
-  assert.equal(after.revision, before.revision);
-  assert.equal(f.service.serviceBindings.fence(f.chat.id), fence);
 });

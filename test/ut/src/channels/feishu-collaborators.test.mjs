@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { githubChannelFixture, scriptedModel } from '../../../fixtures/channel-fixture.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const contract = { goal: 'Fix the flaky sign-in test', scope: ['test/'], criteria: ['The sign-in test passes ten times in a row'], endpoint: 'reviewable_pull_request' };
 // The management assistant lists the project's tasks, reads the project's revision, then creates a development task.
@@ -20,13 +21,13 @@ test('a Write collaborator lists tasks and creates a development task from a pri
   assert.equal((await f.admin('/api/repositories/101/policy', 'PATCH', { development_enabled: true })).status, 200);
   Object.assign(f.github.state, { owner: false, permission: 'write' }); await f.person(60, 'writer', 'ou_writer');
   scriptedModel(f, createSteps);
-  const before = h.store.get('SELECT count(*) n FROM tasks').n;
+  const before = copyGet(h.store, 'SELECT count(*) n FROM tasks').n;
   const written = await f.privately('ou_writer', '看看 101 的任务，然后建一个修复登录测试的开发任务');
   assert.equal(written.state, 'completed', written.error);
   await f.sent('已创建开发任务');
-  const created = h.store.get('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 1');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, before + 1); assert.equal(created.repository_id, '101');
-  assert.equal(h.store.get("SELECT state FROM management_commands WHERE operation='task.create' ORDER BY rowid DESC LIMIT 1").state, 'succeeded');
+  const created = copyGet(h.store, 'SELECT * FROM tasks ORDER BY rowid DESC LIMIT 1');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, before + 1); assert.equal(created.repository_id, '101');
+  assert.equal(copyGet(h.store, "SELECT state FROM management_commands WHERE operation='task.create' ORDER BY rowid DESC LIMIT 1").state, 'succeeded');
 
   // A Read collaborator sees the same tasks, and the same request is refused before anything is created.
   Object.assign(f.github.state, { permission: 'read' }); await f.person(61, 'reader', 'ou_reader');
@@ -35,11 +36,11 @@ test('a Write collaborator lists tasks and creates a development task from a pri
   const read = await f.privately('ou_reader', '看看 101 的任务，然后建一个修复登录测试的开发任务');
   // The refusal comes back to the assistant, which tells the person (maintainers' decision on #1256); the turn completes.
   assert.equal(read.state, 'completed', read.error);
-  const message = h.store.get('SELECT * FROM management_messages WHERE id=?', read.message_id);
+  const message = copyGet(h.store, 'SELECT * FROM management_messages WHERE id=?', read.message_id);
   assert.equal(message.state, 'completed');
-  assert.equal(h.store.all("SELECT 1 FROM management_events WHERE message_id=? AND type='tool_result'", message.id).length, 2, 'listing tasks and reading the project worked');
+  assert.equal(copyAll(h.store, "SELECT 1 FROM management_events WHERE message_id=? AND type='tool_result'", message.id).length, 2, 'listing tasks and reading the project worked');
   assert.match(String(refused?.error), /forbidden|not_allowed/);
   await f.sent('只有读权限，不能创建开发任务');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, before + 1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, before + 1);
   assert.ok(!JSON.stringify(f.wire.sent).includes('当前账户没有可访问的项目'));
 });

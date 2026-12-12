@@ -1,10 +1,15 @@
+import { lockProjectConfiguration, readPolicy, writePolicy } from '../projects/repo/configuration.js';
 import type { Store, Row } from '../storage/database.js';
-import { fail, randomId } from '../core/security.js';
+import { fail } from '../core/security.js';
 import { stop } from '../agent/common.js';
+import { insertTaskLog } from '../storage/payloads.js';
 import { covers, projectCeiling, ceilingMessage, ceilingTitles, writeLevel, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { githubWriteTier, type RolePermissions } from '../roles/permissions.js';
 import { sourceTiers } from './management.js';
 import { pullRequestRefusal } from './pull-request.js';
+import { appendHistory } from './repo/history.js';
+import { readTask, updateTask } from './repo/tasks.js';
+import { oldRows } from './repo/shape.js';
 
 /**
  * Granted writes (#814, #1122). Every task created by the Manager, Feishu, or the console is one generic task
@@ -33,30 +38,16 @@ const isRoleGrantable = (write: string) => grantCatalog.find(grant => grant.id =
 export const toolGrant = (tool: string) =>
   tool === 'push_bot_branch' ? 'pull_request' : grantCatalog.find(grant => grant.tool === tool)?.id;
 
-export function grantStorage(store: Store) {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS task_write_grants(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    writes TEXT NOT NULL,revision INTEGER NOT NULL,updated_at TEXT NOT NULL)`);
-  // A delivery waiting for a write it was granted (#1540); a review's row stays until it is published or reviewed again.
-  store.db.exec(`CREATE TABLE IF NOT EXISTS task_permission_waits(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    write TEXT NOT NULL,missing TEXT NOT NULL,created_at TEXT NOT NULL,resumed_at TEXT);
-    CREATE TRIGGER IF NOT EXISTS task_permission_waits_end AFTER UPDATE OF status ON tasks
-      WHEN NEW.status IN ('succeeded','pr_opened','completed','cancelled','superseded','failed') BEGIN
-        DELETE FROM task_permission_waits WHERE task_id=NEW.id; END;`);
-  if (!store.all('PRAGMA table_info(policies)').some(column => column.name === 'delivery_gates'))
-    store.db.exec("ALTER TABLE policies ADD COLUMN delivery_gates TEXT NOT NULL DEFAULT '{}'");
-}
-
-const policyOf = (store: Store, repositoryId: string) => store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
 
 /** The writes granted to a task, or null for a task created before grants (it keeps its old path). */
-export function grantedWrites(store: Store, taskId: string): string[] | null {
-  const row = taskId ? store.get('SELECT writes FROM task_write_grants WHERE task_id=?', taskId) : undefined;
-  if (!row) return null;
-  try { const writes = JSON.parse(String(row.writes)); return Array.isArray(writes) ? grantIds.filter(id => writes.includes(id)) : []; } catch { return []; }
+export async function grantedWrites(store: Store, taskId: string): Promise<string[] | null> {
+  const [row] = taskId ? await store.pg.sql`SELECT writes FROM task_write_grants WHERE task_id=${taskId}` : [];
+  return row ? grantList(row.writes) : null;
 }
+const grantList = (writes: unknown): string[] => Array.isArray(writes) ? grantIds.filter(id => writes.includes(id)) : [];
 
 /** Why the project refuses a write now (null when it allows it): project disabled or below `capability_ceiling`. */
-export function projectRefusal(store: Store, repositoryId: string, write: string, policy = policyOf(store, repositoryId)): { code: string; message: string; needed?: Ceiling; ceiling?: Ceiling } | null {
+export function projectRefusal(store: Store, repositoryId: string, write: string, policy: Row | undefined): { code: string; message: string; needed?: Ceiling; ceiling?: Ceiling } | null {
   const grant = grantCatalog.find(entry => entry.id === write);
   if (!grant) return { code: 'invalid_task_writes', message: `未知的写入 ${write}；可用：${grantIds.join('、')}。` };
   if (!policy?.enabled) return { code: 'task_software_disabled', message: '项目已停用。' };
@@ -65,9 +56,17 @@ export function projectRefusal(store: Store, repositoryId: string, write: string
   return null;
 }
 
-/** The writes the project lets a generic task hold now. */
-export const projectGrantLimit = (store: Store, repositoryId: string, policy = policyOf(store, repositoryId)) =>
+/** The writes a policy row lets a generic task hold. */
+export const projectGrantLimit = (store: Store, repositoryId: string, policy: Row | undefined) =>
   grantIds.filter(write => !projectRefusal(store, repositoryId, write, policy));
+/** Why the project refuses a write now, from the policy PostgreSQL has. */
+export async function currentProjectRefusal(store: Store, repositoryId: string, write: string) {
+  return projectRefusal(store, repositoryId, write, await readPolicy(store, repositoryId));
+}
+/** The writes the project lets a generic task hold now, from the policy PostgreSQL has. */
+export async function currentGrantLimit(store: Store, repositoryId: string): Promise<string[]> {
+  return projectGrantLimit(store, repositoryId, await readPolicy(store, repositoryId));
+}
 
 /**
  * Why the sources' tiers do not cover a write (null when they do): review needs comment, actions_rerun issue, pull_request
@@ -95,12 +94,12 @@ export function sourceRefusal(tiers: WriteTier[], write: string): { code: string
  * Why a task does not hold a write now (null when it does), one rule for every delivery tool of the write: never granted,
  * above the project's ceiling, or above a source's tier (cause). Each is delivery_not_granted to the tool's caller.
  */
-export function heldWriteRefusal(store: Store, task: Row, write: string): { code: 'delivery_not_granted'; cause: string; message: string; missing: string } | null {
-  if (!(grantedWrites(store, String(task.id)) ?? []).includes(write))
+export async function heldWriteRefusal(store: Store, task: Row, write: string): Promise<{ code: 'delivery_not_granted'; cause: string; message: string; missing: string } | null> {
+  if (!((await grantedWrites(store, String(task.id))) ?? []).includes(write))
     return { code: 'delivery_not_granted', cause: 'not_granted', missing: 'grant:' + write, message: `This task does not hold the ${write} write now. Ask the Manager to grant it (grant_writes), or report what is missing.` };
-  const project = projectRefusal(store, String(task.repository_id), write);
+  const project = projectRefusal(store, String(task.repository_id), write, await readPolicy(store, String(task.repository_id)) ?? {});
   if (project) return { code: 'delivery_not_granted', cause: project.code, missing: project.needed ? 'capability_ceiling:' + project.needed : 'project', message: project.message };
-  const source = sourceRefusal(sourceTiers(store, task), write);
+  const source = sourceRefusal(await sourceTiers(store, task), write);
   return source ? { code: 'delivery_not_granted', cause: source.code, missing: 'source:' + write, message: source.message } : null;
 }
 
@@ -112,28 +111,29 @@ export const waitsForPermission = (cause: string) => cause === 'capability_ceili
 // The stop code of such a wait: the card says the task goes on by itself, unlike delivery_not_granted, which needs a grant.
 export const permissionWaitCode = 'granted_write_lowered';
 const history = (store: Store, task: Row, type: string, data: unknown) =>
-  store.run('INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES(?,?,?,?,?)', task.id, type, JSON.stringify(data), new Date().toISOString(), 'framework');
+  appendHistory(store, String(task.id), type, JSON.stringify(data), { actor: 'framework', repositoryId: task.repository_id == null ? null : String(task.repository_id) });
 /**
  * Stops a delivery the task was granted but may not make now (its ceiling or a source's tier is lower, #1540): the task waits
  * in waiting_permission instead of ending as a report, and resumePermissionWaits queues it again once the write is held.
  * One small row per task: the engine checks these rows every tick, so it never scans tasks (whose rows carry the input) or
- * task_history (no task_id+type index), and only tasks that waited under this rule go on by themselves, never older ones.
+ * task_history, and only tasks that waited under this rule go on by themselves, never older ones.
  * target: what a review was written for (its object and head), kept in the task history.
  */
-export function waitForPermission(store: Store, task: Row, write: string, why: { cause: string; missing: string; message: string }, target?: { number: number; head_sha: string | null }): never {
-  store.run(`INSERT INTO task_permission_waits(task_id,write,missing,created_at,resumed_at) VALUES(?,?,?,?,NULL)
-    ON CONFLICT(task_id) DO UPDATE SET write=excluded.write,missing=excluded.missing,created_at=excluded.created_at,resumed_at=NULL`,
-    task.id, write, why.missing, new Date().toISOString());
-  history(store, task, 'permission_wait', { write, cause: why.cause, missing: why.missing, ...(target ? { target } : {}) });
+export async function waitForPermission(store: Store, task: Row, write: string, why: { cause: string; missing: string; message: string }, target?: { number: number; head_sha: string | null }): Promise<never> {
+  await store.pg.transaction(async sql => {
+    await sql`INSERT INTO task_permission_waits (task_id, write, missing, created_at, resumed_at) VALUES (${String(task.id)}, ${write}, ${why.missing}, now(), NULL)
+      ON CONFLICT (task_id) DO UPDATE SET write = excluded.write, missing = excluded.missing, created_at = excluded.created_at, resumed_at = NULL`;
+    await history(store, task, 'permission_wait', { write, cause: why.cause, missing: why.missing, ...(target ? { target } : {}) });
+  });
   return stop(permissionWaitCode, 'waiting_permission', why.message + '任务停在这里，什么都没写；这项写入重新够到后自动继续，不用点「重试」。');
 }
 /**
  * Ends the wait of a saved review that waited for its permission (#1540), and says whether there was one. The review path
  * asks this when the reviewed head moved before publication: a review that waited may be long out of date, so it is
- * reviewed again on the new head instead of being published. A finished task's wait is removed by task_permission_waits_end.
+ * reviewed again on the new head instead of being published. A finished task's wait is removed with the task's change of state.
  */
-export function endReviewWait(store: Store, task: Row): boolean {
-  return store.run("DELETE FROM task_permission_waits WHERE task_id=? AND write='review'", task.id).changes > 0;
+export async function endReviewWait(store: Store, task: Row): Promise<boolean> {
+  return (await store.pg.sql`DELETE FROM task_permission_waits WHERE task_id = ${String(task.id)} AND write = 'review'`).count > 0;
 }
 // Tasks whose wait could not be checked, logged once per process instead of on every tick.
 const faultedWaits = new Set<string>();
@@ -141,24 +141,21 @@ const faultedWaits = new Set<string>();
  * Queues again the tasks waiting for a write they hold now (#1540): a raised ceiling or a source's tier. Each engine tick
  * checks them, so no person has to press retry; a task that still lacks the write keeps waiting.
  */
-export function resumePermissionWaits(store: Store, active: (id: string) => boolean): void {
-  if (!store.hasTable('task_permission_waits')) return;
-  // status and repository_id come before the task input, so this reads only each waiting task's first page.
-  for (const wait of store.all(`SELECT w.task_id id,w.write,t.repository_id FROM task_permission_waits w JOIN tasks t ON t.id=w.task_id
-    WHERE w.resumed_at IS NULL AND t.status='waiting_permission' AND t.error_code=?`, permissionWaitCode)) {
+export async function resumePermissionWaits(store: Store, active: (id: string) => boolean): Promise<void> {
+  for (const wait of await store.pg.sql`SELECT w.task_id AS id, w.write, t.repository_id FROM task_permission_waits w JOIN tasks t ON t.id = w.task_id
+    WHERE w.resumed_at IS NULL AND t.status = 'waiting_permission' AND t.error_code = ${permissionWaitCode}`) {
     const id = String(wait.id), task = { id, repository_id: wait.repository_id }, write = String(wait.write);
     if (active(id)) continue;
     try {
-      if (heldWriteRefusal(store, task, write)) continue;
-      store.transaction(() => {
+      if (await heldWriteRefusal(store, task, write)) continue;
+      await store.pg.transaction(async sql => {
         const now = new Date().toISOString();
-        if (!store.run("UPDATE tasks SET status='queued',error_code=NULL,next_run_at=0,updated_at=? WHERE id=? AND status='waiting_permission'", now, id).changes) return;
+        if (!await updateTask(store, id, { status: 'queued', error_code: null, next_run_at: 0, updated_at: now }, sql => sql`status = 'waiting_permission'`)) return;
         // A review keeps its row until it is published (see endReviewWait); any other write needs nothing more from the wait.
-        if (write === 'review') store.run('UPDATE task_permission_waits SET resumed_at=? WHERE task_id=?', now, id);
-        else store.run('DELETE FROM task_permission_waits WHERE task_id=?', id);
-        history(store, task, 'permission_resumed', { write, code: permissionWaitCode });
-        store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', randomId(), id,
-          JSON.stringify({ type: 'queued', code: permissionWaitCode, detail: `「${write}」写入的权限已经补上，任务自动续上。` }), now);
+        if (write === 'review') await sql`UPDATE task_permission_waits SET resumed_at = ${now} WHERE task_id = ${id}`;
+        else await sql`DELETE FROM task_permission_waits WHERE task_id = ${id}`;
+        await history(store, task, 'permission_resumed', { write, code: permissionWaitCode });
+        await insertTaskLog(store, task, JSON.stringify({ type: 'queued', code: permissionWaitCode, detail: `「${write}」写入的权限已经补上，任务自动续上。` }), now);
       });
     } catch (error) {
       // One task whose sources cannot be read (a damaged origin chain) keeps waiting; it never stops the others' resumption.
@@ -168,9 +165,10 @@ export function resumePermissionWaits(store: Store, active: (id: string) => bool
 }
 
 /** The granted writes that both ceilings allow now; a narrowed project or source takes effect at once. */
-export function effectiveWrites(store: Store, task: Row, sources: WriteTier[] = sourceTiers(store, task)): string[] {
-  const limit = projectGrantLimit(store, String(task.repository_id));
-  return (grantedWrites(store, String(task.id)) ?? []).filter(write => limit.includes(write) && !sourceRefusal(sources, write));
+export async function effectiveWrites(store: Store, task: Row, sources?: WriteTier[]): Promise<string[]> {
+  sources ??= await sourceTiers(store, task);
+  const limit = projectGrantLimit(store, String(task.repository_id), await readPolicy(store, String(task.repository_id)) ?? {});
+  return ((await grantedWrites(store, String(task.id))) ?? []).filter(write => limit.includes(write) && !sourceRefusal(sources, write));
 }
 
 /** The writes a create call asks for: its explicit list, plus defaults from `intent` or `endpoint`. */
@@ -189,34 +187,42 @@ export function requestedWrites(input: { writes?: unknown; intent?: unknown; end
 }
 
 /** Refuses (403, nothing written) a write either ceiling does not allow. */
-export function assertGrantable(store: Store, repositoryId: string, writes: string[], sources: WriteTier[]) {
+export async function assertGrantable(store: Store, repositoryId: string, writes: string[], sources: WriteTier[]) {
+  if (!writes.length) return;
+  const policy = await readPolicy(store, repositoryId) ?? {};
   for (const write of writes) {
-    const refusal = projectRefusal(store, repositoryId, write) ?? sourceRefusal(sources, write);
+    const refusal = projectRefusal(store, repositoryId, write, policy) ?? sourceRefusal(sources, write);
     if (refusal) fail(refusal.code === 'invalid_task_writes' ? 400 : 403, refusal.code, 'writes', { write, ...refusal });
   }
 }
 
 /** Records a task's grant (the first one, or a change) with its history entry and audit. */
-export function setGrant(store: Store, task: Row, writes: string[], actor: string, reason: string | null) {
-  const before = grantedWrites(store, String(task.id)), now = new Date().toISOString(), ordered = grantIds.filter(id => writes.includes(id));
-  if (before && JSON.stringify(before) === JSON.stringify(ordered)) return { writes: ordered, changed: false };
-  const revision = Number(store.get('SELECT revision FROM task_write_grants WHERE task_id=?', task.id)?.revision ?? 0) + 1;
-  store.run(`INSERT INTO task_write_grants VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET writes=excluded.writes,revision=excluded.revision,updated_at=excluded.updated_at`,
-    task.id, JSON.stringify(ordered), revision, now);
-  const added = ordered.filter(write => !before?.includes(write)), removed = (before ?? []).filter(write => !ordered.includes(write));
-  store.run('INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES(?,?,?,?,?)', task.id, before ? 'writes_granted' : 'writes_initial',
-    JSON.stringify({ writes: ordered, added, removed, revision, actor, reason }), now, actor);
-  if (before) store.audit(actor, 'task.grant_writes', `${task.id}: ${(before).join(',') || '-'} -> ${ordered.join(',') || '-'}${reason ? ' (' + reason.slice(0, 200) + ')' : ''}`, String(task.repository_id));
-  return { writes: ordered, changed: true, revision, added, removed };
+export async function setGrant(store: Store, task: Row, writes: string[], actor: string, reason: string | null) {
+  const id = String(task.id), ordered = grantIds.filter(grant => writes.includes(grant));
+  return store.pg.transaction(async sql => {
+    // The grant row is locked while the next revision is decided, so two grants of one task never share a revision.
+    const [current] = await sql`SELECT writes, revision FROM task_write_grants WHERE task_id = ${id} FOR UPDATE`;
+    const before = current ? grantList(current.writes) : null, now = new Date().toISOString();
+    if (before && JSON.stringify(before) === JSON.stringify(ordered)) return { writes: ordered, changed: false };
+    const revision = Number(current?.revision ?? 0) + 1;
+    await sql`INSERT INTO task_write_grants (task_id, writes, revision, updated_at) VALUES (${id}, ${JSON.stringify(ordered)}::text::jsonb, ${revision}, ${now})
+      ON CONFLICT (task_id) DO UPDATE SET writes = excluded.writes, revision = excluded.revision, updated_at = excluded.updated_at`;
+    const added = ordered.filter(write => !before?.includes(write)), removed = (before ?? []).filter(write => !ordered.includes(write));
+    await appendHistory(store, id, before ? 'writes_granted' : 'writes_initial', JSON.stringify({ writes: ordered, added, removed, revision, actor, reason }),
+      { actor, createdAt: now, repositoryId: task.repository_id == null ? null : String(task.repository_id) });
+    // The audit names the task in its text (the grant's change), not as the resource: it stays an audit row only.
+    if (before) store.audit(actor, 'task.grant_writes', `${id}: ${(before).join(',') || '-'} -> ${ordered.join(',') || '-'}${reason ? ' (' + reason.slice(0, 200) + ')' : ''}`, String(task.repository_id));
+    return { writes: ordered, changed: true, revision, added, removed };
+  });
 }
 
-export function grantTaskWrites(store: Store, task: Row, input: { writes?: unknown; reason?: unknown }, actor: string, granter: RolePermissions[]) {
+export async function grantTaskWrites(store: Store, task: Row, input: { writes?: unknown; reason?: unknown }, actor: string, granter: RolePermissions[]) {
   const granterTiers = granter.map(permissions => githubWriteTier(permissions));
-  if (!grantedWrites(store, String(task.id))) fail(409, 'task_writes_not_grantable', 'task_id', { message: '这个任务创建于交付工具之前，按原来的流程完成，不能再授予写入。' });
+  if (!await grantedWrites(store, String(task.id))) fail(409, 'task_writes_not_grantable', 'task_id', { message: '这个任务创建于交付工具之前，按原来的流程完成，不能再授予写入。' });
   if (['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded'].includes(String(task.status))) fail(409, 'task_already_delivered');
   if (typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 2000) fail(400, 'invalid_grant_reason', 'reason');
   const writes = requestedWrites({ writes: input.writes ?? null, intent: null });
-  const before = grantedWrites(store, String(task.id))!, added = writes.filter(write => !before.includes(write));
+  const before = (await grantedWrites(store, String(task.id)))!, added = writes.filter(write => !before.includes(write));
   if (granter.length > 0) {
     const blocked = added.find(write => !isRoleGrantable(write));
     if (blocked) {
@@ -226,54 +232,60 @@ export function grantTaskWrites(store: Store, task: Row, input: { writes?: unkno
       });
     }
   }
-  return store.transaction(() => {
-    assertGrantable(store, String(task.repository_id), added, [...sourceTiers(store, task), ...granterTiers]);
-    const result = setGrant(store, task, writes, actor, String(input.reason).trim());
+  return store.pg.transaction(async () => {
+    await assertGrantable(store, String(task.repository_id), added, [...await sourceTiers(store, task), ...granterTiers]);
+    const result = await setGrant(store, task, writes, actor, String(input.reason).trim());
     if (added.includes('pull_request')) {
-      const refusal = pullRequestRefusal(store, store.get('SELECT * FROM tasks WHERE id=?', task.id)!);
+      // The grant above is not committed yet: the refusal reads the task and its grant in this transaction.
+      const refusal = await pullRequestRefusal(store, (await readTask(store, String(task.id)))!);
       if (refusal) fail(403, refusal.code, 'writes', { write: 'pull_request', ...refusal });
     }
-    return { task_id: String(task.id), ...result, effective: effectiveWrites(store, task) };
+    return { task_id: String(task.id), ...result, effective: await effectiveWrites(store, task) };
   });
 }
 
-export function pullRequestQaGate(store: Store, repositoryId: string, policy = policyOf(store, repositoryId)): boolean {
+export function pullRequestQaGate(_store: Store, _repositoryId: string, policy: Row | undefined): boolean {
   try { return JSON.parse(String(policy?.delivery_gates ?? '{}'))?.pull_request_qa !== false; } catch { return true; }
 }
 
-export function pullRequestQaRequired(store: Store, repositoryId: string, policy = policyOf(store, repositoryId)): boolean {
-  return pullRequestQaGate(store, repositoryId, policy);
+/** Whether a bot PR of the project needs independent QA now, from the policy PostgreSQL has. */
+export async function pullRequestQaRequired(store: Store, repositoryId: string): Promise<boolean> {
+  return pullRequestQaGate(store, repositoryId, await readPolicy(store, repositoryId));
 }
 
-export function setDeliveryGates(store: Store, repositoryId: string, value: unknown, actor: string) {
+export async function setDeliveryGates(store: Store, repositoryId: string, value: unknown, actor: string) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => key !== 'pull_request_qa') || typeof (value as any).pull_request_qa !== 'boolean')
     fail(400, 'invalid_delivery_gates', 'delivery_gates');
-  const before = pullRequestQaGate(store, repositoryId), after = (value as any).pull_request_qa as boolean;
-  store.run('UPDATE policies SET delivery_gates=? WHERE repository_id=?', JSON.stringify({ pull_request_qa: after }), repositoryId);
-  if (before !== after) store.audit(actor, 'policy.delivery_gates', `pull_request_qa: ${before} -> ${after}`, repositoryId);
+  await store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const before = pullRequestQaGate(store, repositoryId, await readPolicy(store, repositoryId)), after = (value as any).pull_request_qa as boolean;
+    await writePolicy(store, sql, repositoryId, { delivery_gates: JSON.stringify({ pull_request_qa: after }) });
+    if (before !== after) store.audit(actor, 'policy.delivery_gates', `pull_request_qa: ${before} -> ${after}`, repositoryId);
+  });
 }
 
 /** What a task holds and could be granted; granter: the permissions of the role that would grant more (the Manager). */
-export function grantView(store: Store, task: Row, granter: RolePermissions[] = []) {
-  const granted = grantedWrites(store, String(task.id));
+export async function grantView(store: Store, task: Row, granter: RolePermissions[] = []) {
+  const granted = await grantedWrites(store, String(task.id));
   if (!granted) return null;
-  const sources = sourceTiers(store, task), granterTiers = granter.map(permissions => githubWriteTier(permissions));
-  const effective = effectiveWrites(store, task, sources);
-  const limit = projectGrantLimit(store, String(task.repository_id)).filter(write =>
+  const sources = await sourceTiers(store, task), granterTiers = granter.map(permissions => githubWriteTier(permissions));
+  const effective = await effectiveWrites(store, task, sources);
+  const limit = (await currentGrantLimit(store, String(task.repository_id))).filter(write =>
     (granter.length === 0 || isRoleGrantable(write)) && !sourceRefusal([...sources, ...granterTiers], write));
   return {
     granted,
     effective,
     grantable: limit,
-    revision: Number(store.get('SELECT revision FROM task_write_grants WHERE task_id=?', task.id)?.revision ?? 0),
+    revision: Number((await store.pg.sql`SELECT revision FROM task_write_grants WHERE task_id = ${String(task.id)}`)[0]?.revision ?? 0),
     tools: ['submit_report', ...grantCatalog.filter(grant => effective.includes(grant.id)).map(grant => grant.tool)],
-    pull_request_qa: pullRequestQaRequired(store, String(task.repository_id)),
+    pull_request_qa: await pullRequestQaRequired(store, String(task.repository_id)),
   };
 }
 
-export function taskWritesDetail(store: Store, task: Row) {
-  const view = grantView(store, task);
+export async function taskWritesDetail(store: Store, task: Row) {
+  const view = await grantView(store, task);
   if (!view) return null;
-  const rows = (type: string) => store.all('SELECT data,created_at FROM task_history WHERE task_id=? AND type=? ORDER BY id DESC LIMIT 20', task.id, type).map(row => ({ ...JSON.parse(String(row.data)), at: row.created_at }));
-  return { ...view, changes: [...rows('writes_granted'), ...rows('writes_initial').map(change => ({ ...change, initial: true }))], runs: rows('delivery_tools') };
+  const rows = async (type: string) => oldRows(await store.pg.sql`SELECT data, created_at FROM task_history WHERE task_id = ${String(task.id)} AND type = ${type} ORDER BY id DESC LIMIT 20`)
+    .map(row => ({ ...JSON.parse(String(row.data)), at: row.created_at }));
+  return { ...view, changes: [...await rows('writes_granted'), ...(await rows('writes_initial')).map(change => ({ ...change, initial: true }))], runs: await rows('delivery_tools') };
 }

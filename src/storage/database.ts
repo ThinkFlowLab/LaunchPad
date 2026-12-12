@@ -1,132 +1,104 @@
+import { failInterruptedOwnTasks } from '../service-roles/repo.js';
+import { loadBuiltinSkillCatalog, syncBuiltinSkills } from '../roles/skill-library.js';
 import { configuredRedactor } from '../core/redaction.js';
-import { modelCatalogStorage } from '../models/catalog.js';
-import { sharedModelStorage } from '../models/sharing.js';
-import { providerStorage } from '../models/providers.js';
-import { childTaskStorage } from '../tasks/children.js';
-import { eventSubscriptionStorage } from '../tasks/event-subscriptions.js';
-import { workflowDispatchStorage } from '../tasks/workflow-dispatch.js';
-import { boardTaskDataStorage } from '../public-board/task-data.js';
-import { eventTriggerStorage } from '../triggers/storage.js';
-import {longExecutionStorage} from '../roles/long-execution.js';
-import {priorityStorage} from '../tasks/priority.js';
-import {coordinationStorage} from '../tasks/coordination.js';
-import { integrationStorage } from '../tasks/integration.js';
-import { roleStorage } from '../roles/storage.js';
-import { memoryMigrationStorage } from '../memory/migration.js';
-import { traceStorage } from '../tasks/trace.js';
-import { taskStorage } from '../tasks/storage.js';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { modelCatalog } from '../models/catalog.js';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { Trajectories, trajectoryStorage } from './trajectories.js';
-import { webhookBodyStorage } from './webhook-bodies.js';
-import { webhookInboxStorage } from '../app/webhook-processor.js';
+import { Trajectories } from './trajectories.js';
+import { releaseIdleDrafts } from '../releases/storage.js';
+import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
+import { guardStates } from '../tasks/guard-state.js';
 import { DiskGuard } from './disk.js';
 import { SecretBox, randomId } from '../core/security.js';
-import { externalStorage } from '../external/storage.js';
-import { boardStorage } from '../board/storage.js';
-import { metricsStorage } from '../metrics/storage.js';
-import { rateLimitStorage } from '../github/rate-limits.js';
-import { actionsStorage } from '../actions/storage.js';
-import { actionsScheduleGuardStorage } from '../actions/schedule-guard-storage.js';
-import { managerStorage } from '../dispatch/settings.js';
-import { ceilingStorage } from '../projects/ceiling.js';
-import { migrateRetireWorkTypes } from '../dispatch/migration.js';
-import { grantStorage } from '../tasks/grants.js';
-import { basisStorage } from '../dispatch/basis.js';
-import { progressStorage } from '../review/progress.js';
-import { botPrWakeStorage } from '../review/bot-pr-wake.js';
-import { dispatchStorage } from '../dispatch/store.js';
-import { githubWriteStorage } from '../github/write.js';
-import { hostedMediaStorage } from '../github/hosted-pr-media.js';
-import { installationStorage } from '../installations/storage.js';
-import { identityStorage } from '../identity/storage.js';
+import { retireLegacyTasks } from '../dispatch/migration.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { managementStorage } from '../management/storage.js';
-import { agentTokenStorage } from '../agent-api/tokens.js';
-import { channelStorage } from '../channels/storage.js';
-import { scheduleStorage } from '../schedules/storage.js';
-import { trustedOrganizationStorage } from '../app/trusted-organizations.js';
-import { taskManagementStorage } from '../tasks/management.js';
-import { conversationStorage } from '../roles/conversation-storage.js';
-import { serviceRoleStorage } from '../service-roles/roles.js';
-import { serviceBindingStorage } from '../channels/service-bindings.js';
-import { migrateNativeToPi, pinAssistantsToPi, retireContainerAcpRoles, retireNativeProjectRoles, retireNativeServiceAssistants, retireProcessRoles } from '../roles/native-to-pi.js';
-import { workspaceStorage } from '../projects/workspace-cleanup.js';
-import { worktreeStorage } from '../projects/worktrees.js';
-import { projectToolsStorage } from '../projects/tools.js';
-import { projectSecretsStorage } from '../projects/secrets.js';
-import { feedbackStorage } from '../feedback/storage.js';
-import { caretakingStorage } from '../caretaking/storage.js';
-import { prMetricsStorage } from '../pr-metrics/storage.js';
-import { evalStorage } from '../eval/storage.js';
-import { syncStorage } from '../sync/storage.js';
-import { clusterStorage } from '../cluster/storage.js';
-import { SlowSqlTracker, sqlFingerprint, type ReadStore, type Row, type SlowSqlOp, type SlowSqlSample } from './sql-telemetry.js';
-import { SqliteReadPool, type ReadPoolStatus } from './read-pool.js';
+import { settleManagementState } from '../management/storage.js';
+import { repairLegacySchedules } from '../schedules/storage.js';
+import { prepareServiceRoles } from '../service-roles/roles.js';
+import { serviceRoleDirectory } from '../service-roles/view.js';
+import { clusterView } from '../cluster/view.js';
+import { sshTargetView } from '../projects/ssh-view.js';
+import { migrateLegacyServiceBindings, migrateModelGrants } from '../channels/service-bindings.js';
+import { loadChannelCredentials } from '../channels/repo.js';
+import { pinGroupBindingsToPi } from '../roles/native-to-pi.js';
+import { skillCandidateEvalsStorage } from '../roles/skill-candidate-evals.js';
+import { failInterruptedEvalRuns } from '../eval/run-storage.js';
+import { ensureLocalComputeNode } from '../cluster/repo.js';
+import type { Database, TransactionSql } from '../db/database.js';
+import { Notifications } from '../db/notify.js';
+import { PlatformSettings } from '../app/platform-settings.js';
+import { TableChanges } from '../db/changes.js';
+import { IdentityDirectory } from '../identity/directory.js';
+import { credentialTables, credentialView } from '../core/credential-view.js';
 
-export { sqlFingerprint, type ReadStore, type Row, type SlowSqlOp, type SlowSqlSample, type SlowSqlSummary } from './sql-telemetry.js';
-export type { ReadPoolStatus } from './read-pool.js';
+/** A row as a query returns it. */
+export type Row = Record<string, any>;
+interface AuditRow { id: string; user_id: string; repository_id: string | null; action: string; resource_id: string; created_at: Date }
 export interface StoreOptions {
-  slowSqlMs?: number;
-  log?: (line: string) => void;
+  /** The PostgreSQL database of the control plane; the store does not own the pool and leaves closing it to whoever opened it. */
+  database: Database;
   now?: () => number;
   wallClock?: () => number;
-  readWorkers?: number;
-  readWorkerScript?: URL;
 }
-// WAL files keep the largest size they ever reached; after a checkpoint resets the log, SQLite truncates it to this.
-// The manager's ledger uses the same limit (manager/projects.mjs).
-export const walSizeLimit = 512 * 1024 * 1024;
-export const walAutoCheckpointPages = 4000;
-export const defaultCacheSizeKiB = 65536;
-export function sqliteSynchronousMode(raw = process.env.BOT_SQLITE_SYNCHRONOUS): 'NORMAL' | 'FULL' {
-  return String(raw || '').trim().toUpperCase() === 'FULL' ? 'FULL' : 'NORMAL';
-}
-export class Store implements ReadStore {
-  readonly db: DatabaseSync;
+export class Store {
+  readonly pg: Database;
+  readonly notifications: Notifications;
+  /** Platform settings from PostgreSQL, readable once `ready()` resolved (see `Store.open`). */
+  readonly settings: PlatformSettings;
+  /** The tables this process's writers changed, for the in-memory views that follow them (src/db/changes.ts). */
+  readonly changes = new TableChanges();
+  /** What authorization reads, in memory (src/identity/directory.ts). */
+  readonly directory: IdentityDirectory;
   readonly secrets: SecretBox;
-  /** Database file path, or ':memory:'. Evidence directories live beside a file store. */
+  /**
+   * Where the control plane keeps its files: the directories below sit beside this path (the SQLite file of the releases
+   * before PostgreSQL, which the import reads once), or in a temporary directory for ':memory:'.
+   */
   readonly path: string;
-  // Bodies of agent work (model requests, tool calls, large logs) in per-run JSONL files next to the database.
+  // Bodies of agent work (model requests, tool calls, large logs) in per-run JSONL files beside `path`.
   readonly trajectories: Trajectories;
-  // Encrypted Feishu attachment bytes beside the database (temp dir inside trajectories root for :memory: stores).
+  // Encrypted Feishu attachment bytes beside `path` (temp dir inside trajectories root for :memory: stores).
   readonly channelResourcesDir: string;
-  // Encrypted Feishu interactive card specs beside the database (temp dir inside trajectories root for :memory: stores).
+  // Encrypted Feishu interactive card specs beside `path` (temp dir inside trajectories root for :memory: stores).
   readonly channelCardsDir: string;
-  // Plaintext gzipped role feedback payloads beside the database (temp dir inside trajectories root for :memory: stores).
+  // Plaintext gzipped role feedback payloads beside `path` (temp dir inside trajectories root for :memory: stores).
   readonly feedbackDir: string;
-  // Immutable versioned repository overview & caretaking JSON snapshots beside the database.
+  // Immutable versioned repository overview & caretaking JSON snapshots beside `path`.
   readonly caretakingDir: string;
-  // Content-addressed file sync staging & read-through cache beside the database (separate from trajectory_blobs refcounting).
+  // Content-addressed file sync staging & read-through cache beside `path` (separate from trajectory_blobs refcounting).
   readonly syncBlobsDir: string;
-  // Bodies of accepted webhook deliveries, one file each beside the database (#1403; temp dir inside trajectories root for :memory: stores).
+  // Bodies of accepted webhook deliveries, one file each beside `path` (#1403; temp dir inside trajectories root for :memory: stores).
   readonly webhookBodiesDir: string;
   // Content-addressed materialized skill sets (/skill-store in Compose, temp dir inside trajectories root for :memory: stores).
   readonly skillStoreDir: string;
-  // Free space of the disk the database is on (#671); null for an in-memory store.
+  // Free space of the disk the data directory is on (#671); null for an in-memory store.
   readonly disk: DiskGuard | null;
-  // Rolling per-hour slow SQL summaries covering both main-thread queries and read-only worker queries (#1402).
-  readonly slowSql: SlowSqlTracker;
-  // Strictly read-only SQLite worker pool for heavy WAL reads; null for ':memory:' stores or when disabled (#1402).
-  readonly readPool: SqliteReadPool | null;
-  private readonly authorizationGuard = new AsyncLocalStorage<() => void>();
-  private transactionDepth = 0;
-  private readOnlyTransaction = false;
-  private transactionStatements = 0;
-  private transactionSlowReported = false;
-  private commitHooks: (() => void)[][] = [];
+  private readonly authorizationGuard = new AsyncLocalStorage<{ check: () => void; principal?: string }>();
   private closed = false;
-  private lastOptimizeAt: string | null = null;
-  constructor(path: string, key: Buffer, private readonly options: StoreOptions = {}) {
+  private stopConfigurationListener?: () => Promise<void>;
+  private drained: Promise<void> | undefined;
+  private readonly auditWrites = new Set<Promise<void>>();
+  /** Audit rows recorded outside a transaction before `ready` finished; null once it did. */
+  private earlyAudit: AuditRow[] | null = [];
+  /** Opens the store and waits until what it reads from PostgreSQL is loaded. */
+  static async open(path: string, key: Buffer, options: StoreOptions): Promise<Store> {
+    const store = new Store(path, key, options);
+    try { await store.ready(); }
+    catch (error) { await store.closeAsync(); throw error; }
+    return store;
+  }
+  constructor(path: string, key: Buffer, private readonly options: StoreOptions) {
     this.path = path;
-    this.slowSql = new SlowSqlTracker({ thresholdMs: options.slowSqlMs ?? 100 });
+    this.pg = options.database;
+    this.notifications = new Notifications(this.pg);
+    this.settings = new PlatformSettings(this.pg, this.notifications);
+    this.directory = new IdentityDirectory(this.pg, this.notifications);
+    this.pg.onBegin(sql => this.fenceAuthorization(sql));
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(path);
-    const empty = !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' LIMIT 1").get();
-    if (path !== ':memory:') chmodSync(path, 0o600);
     this.secrets = new SecretBox(key);
-    this.trajectories = new Trajectories(this.db, path === ':memory:' ? null : join(dirname(path), 'trajectories'), undefined, value => configuredRedactor(this).clean(value));
+    // The files a process opens name its engine instance, so another process's sealer leaves them alone while it lives.
+    this.trajectories = new Trajectories(this.pg, { id: () => engineInstance(this).id, orphaned: owners => orphanedOwners(this, owners) },
+      path === ':memory:' ? null : join(dirname(path), 'trajectories'), undefined, value => configuredRedactor(this).clean(value));
     this.channelResourcesDir = path === ':memory:' ? join(this.trajectories.root, '.channel-resources') : join(dirname(path), 'channel-resources');
     this.channelCardsDir = path === ':memory:' ? join(this.trajectories.root, '.channel-cards') : join(dirname(path), 'channel-cards');
     this.feedbackDir = path === ':memory:' ? join(this.trajectories.root, '.feedback') : join(dirname(path), 'feedback');
@@ -144,745 +116,146 @@ export class Store implements ReadStore {
       console.error('[cleanup] files of ' + resource + ' left behind:', error);
     };
     this.disk = path === ':memory:' ? null : new DiskGuard(dirname(path));
-    const synchronous = sqliteSynchronousMode();
-    const filePragmas = path === ':memory:'
-      ? ''
-      : ` PRAGMA cache_size=-${defaultCacheSizeKiB}; PRAGMA wal_autocheckpoint=${walAutoCheckpointPages};`;
-    this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=${synchronous}; PRAGMA busy_timeout=5000; PRAGMA journal_size_limit=${walSizeLimit};${filePragmas}`);
-    // A new schema needs one durable commit, not a disk sync for each CREATE/ALTER. Existing upgrades can toggle
-    // foreign_keys while rebuilding tables, so retain their individual transaction boundaries.
-    if (empty) {
-      try { this.transaction(() => this.initialize()); }
-      catch (error) { this.trajectories.dispose(); this.db.close(); throw error; }
-    } else this.initialize();
-    this.trajectories.results.migrateLegacy();
-    this.trajectories.results.sweep();
-    this.readPool = path !== ':memory:' && options.readWorkers !== 0
-      ? new SqliteReadPool({
-          dbPath: path,
-          size: options.readWorkers ?? 2,
-          slowSqlMs: options.slowSqlMs ?? 100,
-          workerScript: options.readWorkerScript,
-          onSlowSql: sample => this.recordWorkerSlowSql(sample),
-        })
-      : null;
-  }
-  private initialize(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-        password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('super_admin','project_admin')), active INTEGER NOT NULL DEFAULT 1);
-      CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), csrf TEXT NOT NULL, expires_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('github_app','bot_account')),
-        app_id TEXT, credentials TEXT NOT NULL, created_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id), secret TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS repositories(id TEXT PRIMARY KEY, full_name TEXT NOT NULL COLLATE NOCASE UNIQUE, owner_id TEXT NOT NULL,
-        account_id TEXT NOT NULL REFERENCES accounts(id));
-      CREATE TABLE IF NOT EXISTS ssh_targets(
-        id TEXT PRIMARY KEY, owner_project TEXT REFERENCES repositories(id) ON DELETE CASCADE,
-        alias TEXT NOT NULL COLLATE NOCASE, host TEXT NOT NULL, port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
-        username TEXT NOT NULL, host_key_sha256 TEXT NOT NULL, auth TEXT NOT NULL CHECK(auth IN ('key','password')),
-        sealed TEXT NOT NULL, route TEXT NOT NULL DEFAULT 'tunnel' CHECK(route IN ('direct','proxy_jump','tunnel')),
-        jump_id TEXT REFERENCES ssh_targets(id), allowed_roles TEXT NOT NULL DEFAULT '[]',
-        allow_untrusted_pr INTEGER NOT NULL DEFAULT 0 CHECK(allow_untrusted_pr IN (0,1)), public_key TEXT, relay_node TEXT,
-        jump_host TEXT, jump_port INTEGER CHECK(jump_port IS NULL OR jump_port BETWEEN 1 AND 65535),
-        jump_username TEXT, jump_host_key_sha256 TEXT,
-        verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)), verified_at TEXT,
-        CHECK((route='proxy_jump')=(jump_id IS NOT NULL)), CHECK((auth='key')=(public_key IS NOT NULL)),
-        CHECK(relay_node IS NULL OR route='tunnel'));
-      CREATE UNIQUE INDEX IF NOT EXISTS ssh_target_alias ON ssh_targets(COALESCE(owner_project,''),alias);
-      CREATE UNIQUE INDEX IF NOT EXISTS ssh_target_public_key ON ssh_targets(public_key) WHERE public_key IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS ssh_target_projects(
-        repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-        target_id TEXT NOT NULL REFERENCES ssh_targets(id) ON DELETE CASCADE, PRIMARY KEY(repository_id,target_id));
-      CREATE TABLE IF NOT EXISTS project_admin_assignments(user_id TEXT NOT NULL REFERENCES users(id), repository_id TEXT NOT NULL,
-        PRIMARY KEY(user_id,repository_id));
-      CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, repository_id TEXT REFERENCES repositories(id), api_url TEXT NOT NULL, model_name TEXT NOT NULL,
-        api_key TEXT, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS model_projects(model_id TEXT NOT NULL REFERENCES models(id), repository_id TEXT NOT NULL REFERENCES repositories(id),
-        PRIMARY KEY(model_id,repository_id));
-      CREATE TABLE IF NOT EXISTS policies(repository_id TEXT PRIMARY KEY REFERENCES repositories(id), model_id TEXT REFERENCES models(id),
-        review_enabled INTEGER NOT NULL DEFAULT 0, development_enabled INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS deliveries(id TEXT PRIMARY KEY, account_id TEXT, endpoint_id TEXT, repository_id TEXT REFERENCES repositories(id),
-        delivery_id TEXT NOT NULL, event TEXT NOT NULL, route TEXT NOT NULL, status TEXT NOT NULL, duplicate INTEGER NOT NULL,
-        received_at TEXT NOT NULL, http_status INTEGER NOT NULL, request_headers TEXT NOT NULL, payload BLOB NOT NULL,
-        body_complete INTEGER NOT NULL, response TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS delivery_repo_time ON deliveries(repository_id,received_at);
-      -- The console lists the latest deliveries; without this the list sorted every archived payload (30k rows, ~700 MB).
-      CREATE INDEX IF NOT EXISTS delivery_time ON deliveries(received_at,id);
-      -- Refused deliveries are pruned by status and age on every rejection; without this the prune scans every accepted row.
-      CREATE INDEX IF NOT EXISTS delivery_status_time ON deliveries(status,received_at);
-      CREATE TABLE IF NOT EXISTS processed_deliveries(account_id TEXT NOT NULL, endpoint_id TEXT NOT NULL, delivery_id TEXT NOT NULL,
-        PRIMARY KEY(account_id,endpoint_id,delivery_id));
-      CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, repository_id TEXT NOT NULL REFERENCES repositories(id), kind TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS task_logs(id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), content TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, repository_id TEXT,
-        action TEXT NOT NULL, resource_id TEXT NOT NULL, created_at TEXT NOT NULL);
-      PRAGMA user_version=1;
-    `);
-    // The audit outlives the users and repositories it names: deleting either must neither fail on nor remove its records.
-    if (this.all('PRAGMA foreign_key_list(audit)').length) this.transaction(() => this.db.exec(`
-      CREATE TABLE audit_records(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, repository_id TEXT, action TEXT NOT NULL, resource_id TEXT NOT NULL, created_at TEXT NOT NULL);
-      INSERT INTO audit_records SELECT id,user_id,repository_id,action,resource_id,created_at FROM audit;
-      DROP TABLE audit; ALTER TABLE audit_records RENAME TO audit;`));
-    // A repository grant may name an installed repository before it is enabled (the project keeps the installation's id),
-    // so grants no longer reference repositories; older databases drop that foreign key once.
-    if (this.all('PRAGMA foreign_key_list(project_admin_assignments)').some(row => row.table === 'repositories')) this.transaction(() => this.db.exec(`
-      CREATE TABLE project_admin_grants(user_id TEXT NOT NULL REFERENCES users(id), repository_id TEXT NOT NULL, PRIMARY KEY(user_id,repository_id));
-      INSERT INTO project_admin_grants SELECT user_id,repository_id FROM project_admin_assignments;
-      DROP TABLE project_admin_assignments; ALTER TABLE project_admin_grants RENAME TO project_admin_assignments;`));
-    // A whole organization granted to a project administrator: every project with this owner_id, including ones enabled later.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS project_admin_organizations(user_id TEXT NOT NULL REFERENCES users(id), owner_id TEXT NOT NULL,
-      PRIMARY KEY(user_id,owner_id));`);
-    if (!this.all('PRAGMA table_info(policies)').some(row => row.name === 'enabled')) this.db.exec('ALTER TABLE policies ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1');
-    this.db.exec(`CREATE TABLE IF NOT EXISTS project_environments(repository_id TEXT PRIMARY KEY REFERENCES repositories(id),
-      generation INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'provisioning',desired TEXT NOT NULL DEFAULT 'ready',error TEXT,started_at TEXT);
-      CREATE TABLE IF NOT EXISTS environment_operations(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL REFERENCES repositories(id),
-      action TEXT NOT NULL,input TEXT NOT NULL,state TEXT NOT NULL,result TEXT);
-      PRAGMA user_version=2;`);
-    if (!this.all('PRAGMA table_info(project_environments)').some(row => row.name === 'revision')) this.db.exec('ALTER TABLE project_environments ADD COLUMN revision INTEGER NOT NULL DEFAULT 0');
-    if (!this.all('PRAGMA table_info(project_environments)').some(row => row.name === 'toolchain_pending')) this.db.exec('ALTER TABLE project_environments ADD COLUMN toolchain_pending INTEGER NOT NULL DEFAULT 0');
-    const extend = (table: string, columns: Record<string, string>) => {
-      const names = this.all(`PRAGMA table_info(${table})`).map(row => row.name);
-      for (const [name, type] of Object.entries(columns)) if (!names.includes(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
-    };
-    // Organization-scoped GitHub App isolation: NULL scope_owner_id means platform-shared; non-NULL pins the account to one GitHub owner_id.
-    extend('accounts', { scope_owner_id: 'TEXT', created_by: 'TEXT' });
-    this.db.exec('CREATE INDEX IF NOT EXISTS accounts_scope_owner ON accounts(scope_owner_id)');
-    // Direct jump host fields and mandatory pre-save verification gate (#1434).
-    extend('ssh_targets', {
-      jump_host: 'TEXT',
-      jump_port: 'INTEGER',
-      jump_username: 'TEXT',
-      jump_host_key_sha256: 'TEXT',
-      verified: 'INTEGER NOT NULL DEFAULT 0',
-      verified_at: 'TEXT',
+    this.changes.observe(tables => this.directory.changed(tables));
+    // The redactor's credentials follow the writes of their tables (src/core/credential-view.ts).
+    this.changes.observe(async tables => {
+      for (const part of new Set(tables.map(table => credentialTables[table]).filter(part => part !== undefined))) await credentialView(this).changedAll(part);
     });
-    this.migrateSshTargets();
-    extend('policies', { test_command: "TEXT NOT NULL DEFAULT ''", base_branch:"TEXT NOT NULL DEFAULT ''", max_revisions: 'INTEGER NOT NULL DEFAULT 3', review_label: "TEXT NOT NULL DEFAULT ''",
-      automation: "TEXT NOT NULL DEFAULT '{}'", auto_merge_policy: "TEXT NOT NULL DEFAULT 'disallow'", direct_branch_writes: 'INTEGER NOT NULL DEFAULT 0' });
-    extend('tasks', { unique_key: 'TEXT', input: "TEXT NOT NULL DEFAULT '{}'", result: 'TEXT', phase: "TEXT NOT NULL DEFAULT 'prepare'",
-      object_number: 'INTEGER', head_sha: 'TEXT', source_task_id: 'TEXT', source_delivery_id: 'TEXT', generation: 'INTEGER',
-      workspace_id: 'TEXT', messages: 'TEXT', claim_token: 'TEXT', error_code: 'TEXT', attempt: 'INTEGER NOT NULL DEFAULT 1',
-      next_run_at: 'INTEGER NOT NULL DEFAULT 0',retry_count:'INTEGER NOT NULL DEFAULT 0',retry_error_code:'TEXT',retry_cycle_started_at:'INTEGER',
-      created_at: "TEXT NOT NULL DEFAULT ''", updated_at: "TEXT NOT NULL DEFAULT ''" });
-    // A running task holds its own claim; a repository may hold several, up to its concurrency. The earlier
-    // one-row-per-repository lock table is replaced (claims never survive a restart, so nothing is migrated).
-    // The tasks a delivery created (deliveryResult, for every row of the console's event list), read from this index
-    // alone: a tasks row stores the task input (about 1 MB on average in production) before these columns, so without it
-    // each event row scanned every task through its input's overflow pages, ~1 s per row and ~55 s per page.
-    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS task_unique_key ON tasks(unique_key);
-      CREATE INDEX IF NOT EXISTS task_source_delivery ON tasks(source_delivery_id,created_at,id,kind,object_number,status);
-      CREATE INDEX IF NOT EXISTS tasks_repo_created ON tasks(repository_id,created_at DESC,id DESC);
-      DROP TABLE IF EXISTS task_locks;
-      CREATE TABLE IF NOT EXISTS task_claims(task_id TEXT PRIMARY KEY REFERENCES tasks(id),repository_id TEXT NOT NULL,token TEXT NOT NULL,claimed_at TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS task_claims_repository ON task_claims(repository_id);
-      CREATE TABLE IF NOT EXISTS task_tools(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),request TEXT NOT NULL,result TEXT,state TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS github_effects(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),kind TEXT NOT NULL,request TEXT NOT NULL,
-        state TEXT NOT NULL,response TEXT,marker TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS development_candidates(task_id TEXT PRIMARY KEY REFERENCES tasks(id),data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS bot_branches(repository_id TEXT NOT NULL,branch TEXT NOT NULL,task_id TEXT NOT NULL,PRIMARY KEY(repository_id,branch));
-      -- The GitHub account each configured account acts as (#1104), as the client last identified it; webhooks use it to recognize pull requests the bot opened.
-      CREATE TABLE IF NOT EXISTS github_actors(account_id TEXT PRIMARY KEY,actor_id TEXT NOT NULL,login TEXT NOT NULL,updated_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS bot_pull_requests(repository_id TEXT NOT NULL,number INTEGER NOT NULL,pr_id TEXT NOT NULL,author_id TEXT NOT NULL,
-        head_repository_id TEXT NOT NULL,branch TEXT NOT NULL,sha TEXT NOT NULL,source_task_id TEXT NOT NULL,revisions INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY(repository_id,number));
-      -- Requests on a bot pull request that a review took on: done once a revision was queued for them (each comment only once,
-      -- another review bot only once per pull request), pending while another revision was running, for the next review.
-      CREATE TABLE IF NOT EXISTS bot_pr_requests(repository_id TEXT NOT NULL,number INTEGER NOT NULL,source_type TEXT NOT NULL,source_id TEXT NOT NULL,
-        author TEXT NOT NULL,author_id TEXT NOT NULL,author_type TEXT NOT NULL,url TEXT NOT NULL,state TEXT NOT NULL,task_id TEXT,created_at TEXT NOT NULL,
-        PRIMARY KEY(repository_id,number,source_type,source_id));
-      CREATE TABLE IF NOT EXISTS automation_runs(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL REFERENCES repositories(id),
-        delivery_id TEXT,event TEXT NOT NULL,route TEXT NOT NULL,dry_run INTEGER NOT NULL,actions TEXT NOT NULL,notes TEXT NOT NULL,created_at TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS automation_repo_time ON automation_runs(repository_id,created_at);
-      PRAGMA user_version=4;`);
-    extend('task_logs', { created_at: "TEXT NOT NULL DEFAULT ''" });
-    // A task's logs are read by task: on each phase start, snapshot and fault a running task writes, in restart recovery,
-    // the console's log pages, and per row of the task lists (the fault detail). Without this index every such read
-    // scanned the whole table (1.04M rows in production, ~0.35 s each, about a tenth of the control plane's thread).
-    // Building it reads task_logs once at the next start (~0.5 GB in production, a few seconds).
-    this.db.exec('CREATE INDEX IF NOT EXISTS task_logs_task ON task_logs(task_id)');
-    this.db.exec(`CREATE INDEX IF NOT EXISTS github_effects_task_kind ON github_effects(task_id,kind);
-      CREATE INDEX IF NOT EXISTS bot_pull_requests_source_task ON bot_pull_requests(source_task_id);`);
-    // Review rules: which events start a review, the comment language and the administrator's project-specific guidance.
-    extend('policies', { review_issues: 'INTEGER NOT NULL DEFAULT 1', review_pull_requests: 'INTEGER NOT NULL DEFAULT 1', review_pr_updates: 'INTEGER NOT NULL DEFAULT 1',
-      review_issue_updates: 'INTEGER NOT NULL DEFAULT 1', review_pr_discussion: 'INTEGER NOT NULL DEFAULT 1',
-      review_language: "TEXT NOT NULL DEFAULT 'auto'", review_instructions: "TEXT NOT NULL DEFAULT ''", rule_overrides: "TEXT NOT NULL DEFAULT '{}'" });
-    // How many tasks the project computer runs at once; NULL follows the global default in settings.
-    extend('policies', { task_concurrency: 'INTEGER', task_models: "TEXT NOT NULL DEFAULT '{}'" });
-    // Per-role concurrency limits (#228): {"<role_id>": 1..32 | null}. An empty object means no role limit is set.
-    extend('policies', { role_concurrency: "TEXT NOT NULL DEFAULT '{}'", command_timeout_seconds: 'INTEGER' });
-    // Repositories each account can see on GitHub. Seeing a repository does not register or enable it.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS installed_repositories(account_id TEXT NOT NULL REFERENCES accounts(id),repository_id TEXT NOT NULL,
-        installation_id TEXT,full_name TEXT NOT NULL,owner_id TEXT NOT NULL,owner_login TEXT NOT NULL DEFAULT '',private INTEGER NOT NULL DEFAULT 0,
-        installed INTEGER NOT NULL DEFAULT 1,synced_at TEXT NOT NULL,PRIMARY KEY(account_id,repository_id));
-      CREATE TABLE IF NOT EXISTS installation_syncs(account_id TEXT PRIMARY KEY REFERENCES accounts(id),synced_at TEXT,error TEXT,repositories INTEGER);`);
-    // What GitHub granted on the repository as last read: the installation's permissions for an App, the account's role
-    // flags for a bot account. NULL until a sync or permission check has read it.
-    extend('installed_repositories', { permissions: 'TEXT', events: 'TEXT', permissions_at: 'TEXT', hidden: 'INTEGER NOT NULL DEFAULT 0' });
-    installationStorage(this);
-    // Public exports are independent of review/development activation. Private publication requires local consent.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS public_board_consents(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL,PRIMARY KEY(account_id,repository_id));
-      CREATE TABLE IF NOT EXISTS public_board_jobs(account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,repository_id TEXT NOT NULL,
-      generation INTEGER NOT NULL DEFAULT 1,collected_generation INTEGER NOT NULL DEFAULT 0,active_path TEXT,
-      attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,last_error TEXT,PRIMARY KEY(account_id,repository_id));`);
-    extend('public_board_jobs', { last_collected_at: 'INTEGER NOT NULL DEFAULT 0', dirty_scopes: "TEXT NOT NULL DEFAULT ''", redaction_fingerprint: 'TEXT' });
-    this.db.exec(`CREATE TABLE IF NOT EXISTS public_board_settings(repository_id TEXT PRIMARY KEY,
-      enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
-      INSERT OR IGNORE INTO public_board_settings(repository_id,enabled)
-        SELECT DISTINCT repository_id,1 FROM public_board_consents;`);
-    // Project-level public board customization (#1541): existing rows keep enabled_explicit=1 so saved visibility overrides persist.
-    extend('public_board_settings', {
-      enabled_explicit: 'INTEGER NOT NULL DEFAULT 1 CHECK(enabled_explicit IN (0,1))',
-      config_json: "TEXT NOT NULL DEFAULT '{}'",
-      revision: 'INTEGER NOT NULL DEFAULT 1',
-      updated_at: 'TEXT',
-      updated_by: 'TEXT',
-    });
-    // Custom static-site public-board tabs and deterministic build run history.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS public_board_extensions(
-        id TEXT PRIMARY KEY,
-        repository_id TEXT NOT NULL,
-        slug TEXT NOT NULL,
-        title TEXT NOT NULL,
-        sort_order INTEGER NOT NULL DEFAULT 100,
-        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-        command TEXT NOT NULL DEFAULT '',
-        output_dir TEXT,
-        routing_mode TEXT NOT NULL DEFAULT 'static' CHECK(routing_mode IN ('static','spa')),
-        revision INTEGER NOT NULL DEFAULT 1,
-        triggers_json TEXT NOT NULL DEFAULT '{}',
-        runtime_json TEXT NOT NULL DEFAULT '{}',
-        next_scheduled_at INTEGER,
-        pending_trigger_json TEXT,
-        pending_trigger_at INTEGER,
-        last_collected_at INTEGER,
-        last_status TEXT,
-        last_error TEXT,
-        created_by TEXT NOT NULL,
-        updated_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE(repository_id, slug)
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_repo
-        ON public_board_extensions(repository_id, sort_order, slug);
-      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_schedule
-        ON public_board_extensions(enabled, next_scheduled_at);
-      CREATE INDEX IF NOT EXISTS idx_public_board_extensions_pending
-        ON public_board_extensions(enabled, pending_trigger_at);
-      CREATE TABLE IF NOT EXISTS public_board_extension_runs(
-        id TEXT PRIMARY KEY,
-        extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
-        repository_id TEXT NOT NULL,
-        mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest','task_board_data')),
-        trigger_ref TEXT,
-        status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
-        started_at INTEGER,
-        finished_at INTEGER,
-        duration_ms INTEGER,
-        output_bytes INTEGER NOT NULL DEFAULT 0,
-        output_files INTEGER NOT NULL DEFAULT 0,
-        log_excerpt TEXT,
-        preview_json TEXT,
-        error_code TEXT,
-        error_message TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_ext
-        ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
-        ON public_board_extension_runs(repository_id, status, started_at DESC);
-      CREATE TABLE IF NOT EXISTS public_board_oidc_rules(
-        id TEXT PRIMARY KEY,
-        repository_id TEXT NOT NULL,
-        name TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-        workflow TEXT NOT NULL,
-        refs_json TEXT NOT NULL,
-        events_json TEXT NOT NULL,
-        environment TEXT,
-        path_prefix TEXT NOT NULL DEFAULT '',
-        allow_overwrite INTEGER NOT NULL DEFAULT 1 CHECK(allow_overwrite IN (0,1)),
-        trigger_extensions_json TEXT NOT NULL DEFAULT '[]',
-        max_file_bytes INTEGER NOT NULL DEFAULT 10485760,
-        last_used_at INTEGER,
-        created_by TEXT NOT NULL,
-        updated_by TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_board_oidc_rules_repo
-        ON public_board_oidc_rules(repository_id, enabled, created_at);
-      CREATE TABLE IF NOT EXISTS public_board_oidc_uploads(
-        id TEXT PRIMARY KEY,
-        repository_id TEXT NOT NULL,
-        rule_id TEXT NOT NULL,
-        rule_name TEXT NOT NULL,
-        paths_json TEXT NOT NULL,
-        file_count INTEGER NOT NULL,
-        total_bytes INTEGER NOT NULL,
-        sha256 TEXT NOT NULL,
-        workflow_ref TEXT NOT NULL,
-        git_ref TEXT NOT NULL,
-        commit_sha TEXT,
-        event_name TEXT NOT NULL,
-        run_id TEXT,
-        run_attempt TEXT,
-        actor TEXT,
-        triggered_extensions_json TEXT NOT NULL DEFAULT '[]',
-        created_at_ms INTEGER NOT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_public_board_oidc_uploads_repo
-        ON public_board_oidc_uploads(repository_id, created_at_ms DESC);`);
-    // Smooth migration for databases created with legacy declarative/versioned board extension tables
-    // or earlier public_board_extension_runs schemas without the `oidc_ingest` trigger_kind value.
-    const extCols = new Set(this.all('PRAGMA table_info(public_board_extensions)').map(c => String(c.name)));
-    const runCols = new Set(this.all('PRAGMA table_info(public_board_extension_runs)').map(c => String(c.name)));
-    const runsTableSql = String(this.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='public_board_extension_runs'")?.sql || '');
-    const hasLegacyVersions = this.hasTable('public_board_extension_versions');
-    const hasLegacyExt = extCols.has('render_mode') || extCols.has('active_version') || !extCols.has('command') || !extCols.has('routing_mode');
-    const hasLegacyRuns = runCols.has('version') || !runsTableSql.includes("'task_board_data'");
-    if (hasLegacyExt || hasLegacyVersions || hasLegacyRuns) {
-      this.db.exec('PRAGMA foreign_keys = OFF;');
-      try {
-        this.transaction(() => {
-          if (hasLegacyExt) {
-            const commandExpr = hasLegacyVersions && extCols.has('active_version')
-              ? `COALESCE((SELECT v.entry_command FROM public_board_extension_versions v WHERE v.extension_id = e.id AND v.version = e.active_version), '')`
-              : (extCols.has('command') ? 'e.command' : "''");
-            const outputDirExpr = extCols.has('output_dir') ? 'e.output_dir' : 'NULL';
-            const routingModeExpr = extCols.has('routing_mode')
-              ? `CASE WHEN e.routing_mode IN ('static','spa') THEN e.routing_mode ELSE 'static' END`
-              : `'static'`;
-            this.db.exec(`CREATE TABLE public_board_extensions_migrated(
-                id TEXT PRIMARY KEY,
-                repository_id TEXT NOT NULL,
-                slug TEXT NOT NULL,
-                title TEXT NOT NULL,
-                sort_order INTEGER NOT NULL DEFAULT 100,
-                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-                command TEXT NOT NULL DEFAULT '',
-                output_dir TEXT,
-                routing_mode TEXT NOT NULL DEFAULT 'static' CHECK(routing_mode IN ('static','spa')),
-                revision INTEGER NOT NULL DEFAULT 1,
-                triggers_json TEXT NOT NULL DEFAULT '{}',
-                runtime_json TEXT NOT NULL DEFAULT '{}',
-                next_scheduled_at INTEGER,
-                pending_trigger_json TEXT,
-                pending_trigger_at INTEGER,
-                last_collected_at INTEGER,
-                last_status TEXT,
-                last_error TEXT,
-                created_by TEXT NOT NULL,
-                updated_by TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                UNIQUE(repository_id, slug)
-              );
-              INSERT INTO public_board_extensions_migrated
-                (id, repository_id, slug, title, sort_order, enabled, command, output_dir, routing_mode, revision,
-                 triggers_json, runtime_json, next_scheduled_at, pending_trigger_json, pending_trigger_at,
-                 last_collected_at, last_status, last_error, created_by, updated_by, created_at, updated_at)
-              SELECT e.id, e.repository_id, e.slug, e.title, e.sort_order, e.enabled, ${commandExpr}, ${outputDirExpr}, ${routingModeExpr}, e.revision,
-                     e.triggers_json, e.runtime_json, e.next_scheduled_at, e.pending_trigger_json, e.pending_trigger_at,
-                     e.last_collected_at, e.last_status, e.last_error, e.created_by, e.updated_by, e.created_at, e.updated_at
-                FROM public_board_extensions e;
-              DROP TABLE public_board_extensions;
-              ALTER TABLE public_board_extensions_migrated RENAME TO public_board_extensions;
-              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_repo
-                ON public_board_extensions(repository_id, sort_order, slug);
-              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_schedule
-                ON public_board_extensions(enabled, next_scheduled_at);
-              CREATE INDEX IF NOT EXISTS idx_public_board_extensions_pending
-                ON public_board_extensions(enabled, pending_trigger_at);`);
-          }
-          if (hasLegacyVersions) {
-            this.db.exec('DROP TABLE IF EXISTS public_board_extension_versions;');
-          }
-          if (hasLegacyRuns) {
-            this.db.exec(`CREATE TABLE public_board_extension_runs_migrated(
-                id TEXT PRIMARY KEY,
-                extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
-                repository_id TEXT NOT NULL,
-                mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-                trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant','oidc_ingest','task_board_data')),
-                trigger_ref TEXT,
-                status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
-                started_at INTEGER,
-                finished_at INTEGER,
-                duration_ms INTEGER,
-                output_bytes INTEGER NOT NULL DEFAULT 0,
-                output_files INTEGER NOT NULL DEFAULT 0,
-                log_excerpt TEXT,
-                preview_json TEXT,
-                error_code TEXT,
-                error_message TEXT,
-                created_at TEXT NOT NULL
-              );
-              INSERT INTO public_board_extension_runs_migrated
-                (id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, finished_at,
-                 duration_ms, output_bytes, output_files, log_excerpt, preview_json, error_code, error_message, created_at)
-              SELECT id, extension_id, repository_id, mode, trigger_kind, trigger_ref, status, started_at, finished_at,
-                     duration_ms, output_bytes, output_files, log_excerpt, preview_json, error_code, error_message, created_at
-                FROM public_board_extension_runs
-               WHERE extension_id IN (SELECT id FROM public_board_extensions);
-              DROP TABLE public_board_extension_runs;
-              ALTER TABLE public_board_extension_runs_migrated RENAME TO public_board_extension_runs;
-              CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_ext
-                ON public_board_extension_runs(extension_id, started_at DESC, id DESC);
-              CREATE INDEX IF NOT EXISTS idx_public_board_ext_runs_repo
-                ON public_board_extension_runs(repository_id, status, started_at DESC);`);
-          }
-        });
-      } finally {
-        this.db.exec('PRAGMA foreign_keys = ON;');
-      }
-    }
-    // Gate/dashboard connection status per repository.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS repo_integrations(repository_id TEXT PRIMARY KEY,
-        gate_state TEXT NOT NULL DEFAULT 'unknown',gate_detail TEXT NOT NULL DEFAULT '',
-        dashboard_state TEXT NOT NULL DEFAULT 'unknown',dashboard_detail TEXT NOT NULL DEFAULT '',checked_at TEXT NOT NULL);
-      PRAGMA user_version=5;`);
-    // wait_count: how many times in a row the task stopped for the same reason, so each automatic wait lasts longer.
-    extend('tasks', { wait_count: 'INTEGER NOT NULL DEFAULT 0' });
-    // rate_limit_bucket: the GitHub window (github_rate_limits.bucket) that refused the task's last request, while it waits.
-    extend('tasks', { rate_limit_bucket: 'TEXT' });
-    extend('tasks', { review_update_cursor: 'INTEGER NOT NULL DEFAULT 0', model_started: 'INTEGER NOT NULL DEFAULT 0', publication_started: 'INTEGER NOT NULL DEFAULT 0' });
-    this.db.exec(`CREATE TABLE IF NOT EXISTS review_updates(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL REFERENCES tasks(id),event_key TEXT NOT NULL UNIQUE,data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS review_updates_task ON review_updates(task_id,id);
-      CREATE TABLE IF NOT EXISTS review_objects(repository_id TEXT NOT NULL REFERENCES repositories(id),kind TEXT NOT NULL,object_number INTEGER NOT NULL,closed_at INTEGER,
-        PRIMARY KEY(repository_id,kind,object_number));
-      -- Copies of review conversations before Pi kept its own session files (#1040); nothing reads them any more.
-      DROP TABLE IF EXISTS review_sessions;`);
-    // The bot's summary comment on an Issue or PR, which every later review of it edits instead of adding another comment.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS review_summaries(repository_id TEXT NOT NULL REFERENCES repositories(id),object_number INTEGER NOT NULL,
-      comment_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(repository_id,object_number))`);
-    // Per-object review publish hash & 60-minute publish timestamps for no-op edit suppression and review cadence guardrails.
-    this.db.exec(`CREATE TABLE IF NOT EXISTS review_publish_state(repository_id TEXT NOT NULL REFERENCES repositories(id),object_number INTEGER NOT NULL,
-      content_sha TEXT,last_published_at INTEGER NOT NULL DEFAULT 0,recent_publishes TEXT NOT NULL DEFAULT '[]',updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id,object_number))`);
-    // Body columns of deliveries before the board and schedule triggers that read them (#1403).
-    webhookBodyStorage(this);
-    // Durable async processing queue for accepted GitHub webhooks (#1402).
-    webhookInboxStorage(this);
-    actionsStorage(this);
-    actionsScheduleGuardStorage(this);
-    rateLimitStorage(this);
-    externalStorage(this);
-    boardStorage(this);
-    metricsStorage(this);
-    modelCatalogStorage(this);
-    // Shared models serve every project unless restricted (#850).
-    sharedModelStorage(this);
-    // Providers are named models of one scope (#1332); unnamed ones keep their address groups.
-    providerStorage(this);
-    // Ref columns on task_tools, model_requests and task_logs; the trace triggers below record them.
-    trajectoryStorage(this.db);
-    managerStorage(this);
-    dispatchStorage(this);
-    githubWriteStorage(this);
-    taskStorage(this);
-    priorityStorage(this);
-    // Reopening workers replace trace triggers too; DROP and CREATE must be one writer transaction.
-    this.transaction(() => traceStorage(this));
-    memoryMigrationStorage(this);
-    integrationStorage(this);
-    coordinationStorage(this);
-    childTaskStorage(this);
-    eventSubscriptionStorage(this);
-    workflowDispatchStorage(this);
-    boardTaskDataStorage(this);
-    eventTriggerStorage(this);
-    longExecutionStorage(this);
-    roleStorage(this);
-    // Task origin inheritance must remain available while another worker reopens this database.
-    this.transaction(() => taskManagementStorage(this));
-    // Writes granted to generic tasks and the project's delivery gates (#814).
-    grantStorage(this);
-    // Why a development was allowed to start (#815).
-    basisStorage(this);
-    // What an Issue development shows on the Issue: its developing label and status comment (#1047).
-    progressStorage(this);
-    hostedMediaStorage(this);
-    // Open/draft/mergeable state tracking for PRs recorded in bot_pull_requests (#1167).
-    botPrWakeStorage(this);
-    identityStorage(this);
-    managementStorage(this);
-    agentTokenStorage(this);
-    channelStorage(this);
-    conversationStorage(this);
-    serviceRoleStorage(this);
-    // Group bindings reference service roles and migrate legacy group employees once (#312).
-    serviceBindingStorage(this);
-    // Native service roles, group bindings and project roles move to Pi once (#1255), after all three tables exist. Native is
-    // gone (#1257): a service assistant left on it moves at every start; project roles, frozen task configurations and role
-    // instances move once. Roles saved on the removed Process (#1338) and generic container ACP (#1339) backends move once to
-    // Pi, and so do the assistants, Manager and QA from any other backend (#1337).
-    migrateNativeToPi(this);
-    retireNativeServiceAssistants(this);
-    retireNativeProjectRoles(this);
-    retireProcessRoles(this);
-    retireContainerAcpRoles(this);
-    pinAssistantsToPi(this);
-    scheduleStorage(this);
-    // GitHub owners whose repository administrators start their own repositories (#848).
-    trustedOrganizationStorage(this);
-    // Which task uses which workspace on the project computers, for their scheduled removal (#444).
-    workspaceStorage(this);
-    // The computers' shared git worktrees and which task held each when (#769).
-    worktreeStorage(this);
-    // Per-project isolated read-only tool volume revisions (#1322).
-    projectToolsStorage(this);
-    // Per-project environment variable groups and sealed secrets (#1464).
-    projectSecretsStorage(this);
-    // Platform-wide append-only role feedback box lightweight index (bodies live in store.feedbackDir).
-    feedbackStorage(this);
-    // Repository overview & daily caretaking lightweight indexes (immutable JSON bodies live in store.caretakingDir).
-    caretakingStorage(this);
-    // PR delivery velocity, quality outcome attribution, nightly regression & main CI health ledger.
-    prMetricsStorage(this);
-    // Evaluation task bank for RSI candidates: fixed splits and benchmark-private expected answers.
-    evalStorage(this);
-    // Unified FileSyncEngine conflict audit & scope revision tracking (#1377).
-    syncStorage(this);
-    // Distributed Linux Docker compute nodes, project bindings & assistant single-writer placements (#1380).
-    clusterStorage(this);
-    // One capability ceiling per project (#850), derived once from the switches and writes it replaces.
-    ceilingStorage(this);
-    // One-time #1122 migration retiring work_settings, task_models and legacy work-type sections.
-    migrateRetireWorkTypes(this);
-  }
-  private migrateSshTargets(): void {
-    const pending = this.all(`SELECT id,jump_id FROM ssh_targets
-      WHERE jump_id IS NOT NULL OR route!='tunnel' OR (auth!='key' AND (verified!=0 OR verified_at IS NOT NULL))`);
-    if (!pending.length) return;
-    const allRows = pending.some(row => row.jump_id != null)
-      ? new Map(this.all('SELECT id,host,port,username,host_key_sha256,auth,sealed,jump_id,jump_host,jump_port,jump_username,jump_host_key_sha256 FROM ssh_targets').map(row => [String(row.id), row]))
-      : null;
-    this.transaction(() => {
-      if (allRows) {
-        for (const row of allRows.values()) {
-          if (row.jump_id == null) continue;
-          const jump = allRows.get(String(row.jump_id));
-          const jumpHost = row.jump_host ?? jump?.host ?? null;
-          const jumpPort = row.jump_port ?? jump?.port ?? null;
-          const jumpUsername = row.jump_username ?? jump?.username ?? null;
-          const jumpPin = row.jump_host_key_sha256 ?? jump?.host_key_sha256 ?? null;
-          let sealed = row.sealed;
-          if (jump && jump.jump_id == null && row.jump_host == null && row.auth === 'key' && jump.auth === 'key') {
-            try {
-              const rowCred = this.secrets.open(String(row.sealed), 'ssh-target:' + row.id);
-              const jumpCred = this.secrets.open(String(jump.sealed), 'ssh-target:' + jump.id);
-              if (typeof rowCred?.private_key === 'string' && typeof jumpCred?.private_key === 'string' && jumpCred.private_key !== rowCred.private_key) {
-                sealed = this.secrets.seal({ ...rowCred, jump_private_key: jumpCred.private_key }, 'ssh-target:' + row.id);
-              }
-            } catch { /* Isolate corrupt sealed rows; target stays unverified until re-saved. */ }
-          }
-          this.db.prepare(`UPDATE ssh_targets
-            SET route='tunnel',jump_id=NULL,jump_host=?,jump_port=?,jump_username=?,jump_host_key_sha256=?,sealed=?,verified=0,verified_at=NULL
-            WHERE id=?`).run(jumpHost, jumpPort, jumpUsername, jumpPin, sealed, row.id);
-        }
-      }
-      this.db.exec("UPDATE ssh_targets SET route='tunnel' WHERE route!='tunnel' AND jump_id IS NULL;");
-      this.db.exec("UPDATE ssh_targets SET verified=0,verified_at=NULL WHERE auth!='key' AND (verified!=0 OR verified_at IS NOT NULL);");
+    this.changes.observe(async tables => {
+      if (tables.includes('policies') || tables.includes('role_config_heads'))
+        await this.pg.afterCommit(() => guardStates(this).invalidateProjects());
     });
   }
-  private get now() { return this.options.now ?? (() => performance.now()); }
-  private get wallClock() { return this.options.wallClock ?? Date.now; }
-  private recordWorkerSlowSql(sample: SlowSqlSample): void {
-    this.slowSql.record({ ...sample, source: 'worker', at: Number.isFinite(sample.at) ? sample.at : this.wallClock() });
-    (this.options.log ?? console.warn)(`[slow-sql] ${Math.round(sample.ms)} ms [worker] ${sample.op} ${sample.fingerprint}`);
+  /** Loads what the store serves from PostgreSQL; `Store.open` calls it. */
+  async ready(): Promise<void> {
+    await this.settings.start();
+    // A SQLite file of the releases before PostgreSQL is read by the import only; a start on top of one that was never
+    // imported would fill PostgreSQL and so stop the import (it fills only an empty database) from ever taking it.
+    if (this.path !== ':memory:' && existsSync(this.path) && this.settings.get('sqlite_import') === undefined)
+      throw new Error(`${this.path} was never imported into PostgreSQL: run node dist/db/import/main.js ${this.path} before starting the control plane`);
+    // Before anything that may write a trace: the redactor reads the credentials from this view, and the models' keys
+    // from the model catalog's (which every model request and the role checks read too).
+    await credentialView(this).follow(this.notifications);
+    await loadChannelCredentials(this);
+    await modelCatalog(this).follow();
+    // The defaults read the built-in skills from memory; syncBuiltinSkills below reads them again once registered.
+    await loadBuiltinSkillCatalog(this);
+    await prepareServiceRoles(this);
+    // Group bindings left on Native move to Pi at every start (#1257).
+    await pinGroupBindingsToPi(this);
+    await repairLegacySchedules(this);
+    // What the node hub, the SSH grants, the redactor and the management assistant read synchronously (W11e3), loaded
+    // before the steps below write what they follow.
+    await clusterView(this).follow(this.notifications);
+    await sshTargetView(this).follow(this.notifications);
+    await serviceRoleDirectory(this).follow(this.notifications);
+    // The built-in compute node is there from the start.
+    await ensureLocalComputeNode(this);
+    await migrateLegacyServiceBindings(this);
+    await syncBuiltinSkills(this, { strict: false });
+    await settleManagementState(this);
+    await failInterruptedOwnTasks(this);
+    await failInterruptedEvalRuns(this);
+    await skillCandidateEvalsStorage(this);
+    await releaseIdleDrafts(this.pg.sql, null, Date.now());
+    await retireLegacyTasks(this);
+    await this.directory.start();
+    await this.listenForProjectConfiguration();
+    // Upgrades of rows that read who may see what.
+    await migrateModelGrants(this);
+    // When collecting run time and usage began (the costs page); tasks older than that have runtime_complete false.
+    await this.settings.setIfAbsent('task_metrics_v1', new Date().toISOString());
+    // The start went through: what was audited before it may reach PostgreSQL now.
+    const early = this.earlyAudit ?? [];
+    this.earlyAudit = null;
+    if (early.length) this.auditInBackground(early);
   }
-  private logSlow(ms: number, op: SlowSqlOp, detail: string | (() => string)) {
-    if (ms < (this.options.slowSqlMs ?? 100)) return false;
-    const text = typeof detail === 'function' ? detail() : detail;
-    this.slowSql.record({ source: 'main', op, ms, fingerprint: text, at: this.wallClock() });
-    (this.options.log ?? console.warn)(`[slow-sql] ${Math.round(ms)} ms ${op} ${text}`);
-    return true;
+  /** What is kept per project follows another process's change of a project's configuration, or a lost connection. */
+  private async listenForProjectConfiguration(): Promise<void> {
+    this.stopConfigurationListener = await this.notifications.listen('project_configuration', () => {
+      if (!this.closed) guardStates(this).invalidateProjects();
+    }, () => guardStates(this).invalidateProjects());
   }
-  private measure<T>(op: 'get' | 'all' | 'run', sql: string, fn: () => T): T {
-    if (this.transactionDepth) this.transactionStatements++;
-    const started = this.now();
-    try { return fn(); }
-    finally {
-      if (this.logSlow(this.now() - started, op, () => sqlFingerprint(sql)) && this.transactionDepth) this.transactionSlowReported = true;
-    }
-  }
-  /** True once `close()` or `closeAsync()` has closed the underlying SQLite connection. */
+  /** True once `close()` or `closeAsync()` has closed the store. */
   get isClosed(): boolean { return this.closed; }
-  /** True when read-only worker offloading is active, safe outside open main-thread transactions, and not test-spied. */
-  canUseReadPool(): boolean {
-    return Boolean(
-      this.readPool
-      && !this.closed
-      && !this.readPool.isClosed
-      && this.transactionDepth === 0
-      && !Object.hasOwn(this, 'all')
-      && !Object.hasOwn(this, 'get'),
-    );
-  }
-  readPoolStatus(): ReadPoolStatus & { last_optimize_at: string | null } {
-    if (!this.readPool) {
-      return {
-        enabled: false,
-        mode: 'main_thread_fallback',
-        pool_size: 0,
-        spawned_workers: 0,
-        active_jobs: 0,
-        queued_jobs: 0,
-        completed_jobs: 0,
-        failed_jobs: 0,
-        restarts: 0,
-        last_optimize_at: this.lastOptimizeAt,
-      };
-    }
-    return { ...this.readPool.status(), last_optimize_at: this.lastOptimizeAt };
-  }
   /**
-   * Consistent read-only snapshot (`BEGIN DEFERRED`) without acquiring SQLite's database-wide write lock.
-   * Inside an existing main-thread write transaction, simply runs within that transaction's snapshot.
+   * Runs `fn` with `guard` checked before each PostgreSQL transaction that may write. With `principal`, such a
+   * transaction first locks the principal's row FOR SHARE, so a revocation cannot commit between the check and the writes
+   * (it waits for them), and reloads the identity directory if the row is newer than the directory (another process
+   * revoked, its notification not yet heard).
    */
-  readTransaction<T>(fn: () => T): T {
-    if (this.transactionDepth > 0) return fn();
-    const txStarted = this.now();
-    this.db.exec('BEGIN DEFERRED');
-    this.transactionDepth = 1;
-    this.readOnlyTransaction = true;
-    this.transactionStatements = 0;
-    this.transactionSlowReported = false;
-    this.commitHooks = [];
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch {}
-      throw error;
-    } finally {
-      const statements = this.transactionStatements, childReported = this.transactionSlowReported;
-      this.transactionDepth = 0;
-      this.readOnlyTransaction = false;
-      this.transactionStatements = 0;
-      this.transactionSlowReported = false;
-      this.commitHooks = [];
-      if (!childReported) this.logSlow(this.now() - txStarted, 'transaction', () => `(${statements ? `${statements} statements, ` : ''}read snapshot)`);
-    }
-  }
-  /**
-   * Bounded single-writer statistics maintenance (`PRAGMA analysis_limit` + `PRAGMA optimize`) to prevent query planner
-   * index regression without scanning massive tables. Safe to call periodically on idle timers.
-   */
-  optimize(analysisLimit = 400): { ok: boolean; duration_ms: number; at: string; error?: string } {
-    const at = new Date(this.wallClock()).toISOString();
-    if (this.closed || this.transactionDepth > 0) return { ok: false, duration_ms: 0, at, error: 'busy_or_closed' };
-    const limit = Math.max(100, Math.min(2000, Math.floor(analysisLimit)));
-    const started = this.now();
-    try {
-      this.db.exec(`PRAGMA analysis_limit=${limit}; PRAGMA optimize; PRAGMA analysis_limit=0;`);
-      const durationMs = this.now() - started;
-      this.logSlow(durationMs, 'optimize', 'PRAGMA optimize');
-      this.lastOptimizeAt = at;
-      return { ok: true, duration_ms: Math.round(durationMs), at };
-    } catch (error) {
-      try { this.db.exec('PRAGMA analysis_limit=0;'); } catch {}
-      return { ok: false, duration_ms: Math.round(this.now() - started), at, error: error instanceof Error ? error.message : String(error) };
-    }
-  }
-  get(sql: string, ...args: SQLInputValue[]): Row | undefined { return this.measure('get', sql, () => this.db.prepare(sql).get(...args)); }
-  all(sql: string, ...args: SQLInputValue[]): Row[] { return this.measure('all', sql, () => this.db.prepare(sql).all(...args)); }
-  run(sql: string, ...args: SQLInputValue[]) {
-    if (this.readOnlyTransaction) throw new Error('Store.run() cannot be called inside readTransaction()');
-    if (!this.transactionDepth) this.authorizationGuard.getStore()?.();
-    return this.measure('run', sql, () => this.db.prepare(sql).run(...args));
-  }
-  withAuthorizationGuard<T>(guard: () => void, fn: () => T): T { return this.authorizationGuard.run(guard, fn); }
+  withAuthorizationGuard<T>(guard: () => void, fn: () => T, principal?: string): T { return this.authorizationGuard.run({ check: guard, principal }, fn); }
   withoutAuthorizationGuard<T>(fn: () => T): T { return this.authorizationGuard.exit(fn); }
-  checkAuthorization(): void { this.authorizationGuard.getStore()?.(); }
-  /** Runs a side effect (such as unlinking deleted files) immediately, or once the outermost transaction commits. */
-  afterCommit(fn: () => void): void {
-    if (this.readOnlyTransaction) throw new Error('Store.afterCommit() cannot be called inside readTransaction()');
-    if (!this.transactionDepth) { fn(); return; }
-    this.commitHooks.at(-1)!.push(fn);
-  }
-  transaction<T>(fn: () => T): T {
-    if (this.readOnlyTransaction) throw new Error('Store.transaction() cannot be nested inside readTransaction()');
-    if (this.transactionDepth) {
-      const savepoint = 'nested_' + randomId(); this.db.exec('SAVEPOINT ' + savepoint);
-      const hooks: (() => void)[] = [];
-      this.commitHooks.push(hooks);
-      try {
-        const result = fn();
-        this.db.exec('RELEASE ' + savepoint);
-        this.commitHooks.pop();
-        this.commitHooks.at(-1)!.push(...hooks);
-        return result;
-      } catch (error) {
-        this.commitHooks.pop();
-        this.db.exec('ROLLBACK TO ' + savepoint);
-        this.db.exec('RELEASE ' + savepoint);
-        throw error;
-      }
+  checkAuthorization(): void { this.authorizationGuard.getStore()?.check(); }
+  private async fenceAuthorization(sql: TransactionSql): Promise<void> {
+    const guard = this.authorizationGuard.getStore();
+    if (!guard) return;
+    if (guard.principal) {
+      const [row] = await sql`SELECT authorization_revision, active FROM principals WHERE id = ${guard.principal} FOR SHARE`;
+      const known = this.directory.principal(guard.principal);
+      if (!row || !known || Number(row.authorization_revision) !== known.authorization_revision || row.active !== known.active) await this.directory.refresh();
     }
-    this.authorizationGuard.getStore()?.();
-    const txStarted = this.now();
-    this.db.exec('BEGIN IMMEDIATE');
-    let reported = this.logSlow(this.now() - txStarted, 'begin', 'BEGIN IMMEDIATE');
-    this.transactionDepth = 1;
-    this.transactionStatements = 0;
-    this.transactionSlowReported = false;
-    this.commitHooks = [[]];
-    let commitMs = 0, committed = false;
-    let hooks: (() => void)[] = [];
-    try {
-      const result = fn();
-      const commitStarted = this.now();
-      this.db.exec('COMMIT');
-      commitMs = this.now() - commitStarted;
-      committed = true;
-      hooks = this.commitHooks.pop() ?? [];
-      if (this.logSlow(commitMs, 'commit', 'COMMIT')) reported = true;
-      return result;
-    } catch (error) {
-      this.commitHooks = [];
-      this.db.exec('ROLLBACK');
-      throw error;
-    } finally {
-      const statements = this.transactionStatements, childReported = this.transactionSlowReported;
-      this.transactionDepth = 0;
-      this.transactionStatements = 0;
-      this.transactionSlowReported = false;
-      this.commitHooks = [];
-      const totalMs = this.now() - txStarted;
-      if (!reported && !childReported) this.logSlow(totalMs, 'transaction', () => `(${statements ? `${statements} statements, ` : ''}${committed ? `commit ${Math.round(commitMs)} ms` : 'rolled back'})`);
-      for (const hook of hooks) {
-        try { hook(); } catch (error) { console.error('[store] afterCommit hook failed:', error); }
-      }
-    }
+    guard.check();
   }
-  // Some tables belong to services that create them on construction; deletions skip the ones this process has not made.
-  hasTable(name: string): boolean { return !!this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name); }
+  /**
+   * Records who did what (`audit`, PostgreSQL). Inside a transaction that may write, the row is queued and written just
+   * before that transaction commits (Database.beforeCommit), so it commits or rolls back with the change it records.
+   * Outside one it is written in the background: a failure is logged, and readers in this process wait for the writes
+   * still under way (`auditWritten`). Rows recorded outside a transaction before the start finished (`ready`) wait for it,
+   * so a start that is refused leaves none of them in PostgreSQL.
+   */
   audit(user: string, action: string, resource: string, repo: string | null = null): void {
-    this.run('INSERT INTO audit VALUES(?,?,?,?,?,?)', randomId(), user, repo, action, resource, new Date().toISOString());
+    const row: AuditRow = { id: randomId(), user_id: user, repository_id: repo, action, resource_id: resource, created_at: new Date() };
+    if (this.pg.canQueue && !this.earlyAudit) { this.pg.beforeCommit(this.writeAudit, row); return; }
+    const recorded = () => { if (this.earlyAudit) this.earlyAudit.push(row); else this.auditInBackground([row]); };
+    if (this.pg.canQueue) void this.pg.afterCommit(recorded).catch(error => console.error('[audit] row not recorded:', row.action, error));
+    else recorded();
+  }
+  /**
+   * Audits a change that already committed. Kept apart from `audit` for its callers' intent: the acting request's
+   * authorization guard is not asked again, as the change may have ended the actor's own authority (deleting or
+   * disabling yourself, revoking your own identity); an audit write never checks the guard.
+   */
+  auditCommitted(user: string, action: string, resource: string, repo: string | null = null): void {
+    this.audit(user, action, resource, repo);
+  }
+  /** Resolves once the audit rows this process wrote outside a transaction are written (or failed and were logged). */
+  async auditWritten(): Promise<void> {
+    while (this.auditWrites.size) await Promise.all([...this.auditWrites]);
+  }
+  private readonly writeAudit = async (rows: AuditRow[]): Promise<void> => {
+    const sql = this.pg.sql;
+    await sql`INSERT INTO audit ${sql(rows)}`;
+  };
+  private auditInBackground(rows: AuditRow[]): void {
+    const write: Promise<void> = this.pg.outside(() => this.writeAudit(rows))
+      .catch(error => console.error('[audit] rows not written:', rows.map(row => `${row.action} ${row.resource_id}`).join(', '), error))
+      .finally(() => this.auditWrites.delete(write));
+    this.auditWrites.add(write);
   }
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.readPool?.closeSync();
-    this.trajectories.dispose();
-    this.db.close();
+    for (const view of [clusterView(this), sshTargetView(this), serviceRoleDirectory(this), credentialView(this)]) view.stop().catch(error => console.error('[store] view listener did not stop:', error));
+    this.stopConfigurationListener?.().catch(error => console.error('[store] project configuration listener did not stop:', error));
+    this.settings.stop().catch(error => console.error('[store] settings listener did not stop:', error));
+    modelCatalog(this).stopFollowing().catch(error => console.error('[store] model catalog listener did not stop:', error));
+    this.directory.stop().catch(error => console.error('[store] identity listener did not stop:', error));
+    // The index writes still in flight need the pool, which whoever opened it closes after closeAsync().
+    this.drained = Promise.all([this.auditWritten(), this.trajectories.drain()]).then(() => {}, error => console.error('[store] trajectory index writes did not finish:', error))
+      .finally(() => { this.trajectories.dispose(); return engineInstance(this).stop(); });
   }
   async closeAsync(): Promise<void> {
-    if (this.closed) {
-      await this.readPool?.close();
-      return;
-    }
+    if (this.closed) { await this.drained; return; }
     this.closed = true;
-    await this.readPool?.close();
+    await this.auditWritten();
+    await this.trajectories.drain().catch(error => console.error('[store] trajectory index writes did not finish:', error));
+    for (const view of [clusterView(this), sshTargetView(this), serviceRoleDirectory(this), credentialView(this)]) await view.stop().catch(error => console.error('[store] view listener did not stop:', error));
+    await this.stopConfigurationListener?.().catch(error => console.error('[store] project configuration listener did not stop:', error));
+    await this.settings.stop().catch(error => console.error('[store] settings listener did not stop:', error));
+    await modelCatalog(this).stopFollowing().catch(error => console.error('[store] model catalog listener did not stop:', error));
+    await this.directory.stop().catch(error => console.error('[store] identity listener did not stop:', error));
+    await engineInstance(this).stop();
     this.trajectories.dispose();
-    this.db.close();
   }
 }

@@ -61,40 +61,40 @@ export async function evalApi(store: Store, user: Actor, method: string, url: UR
   if (path === '/api/eval/sets') {
     if (method === 'GET') {
       const repositoryId = url.searchParams.get('repository_id') ?? undefined;
-      const result = listEvalSets(store, {
+      const result = await listEvalSets(store, {
         repositoryId,
         offset: page(url.searchParams.get('offset'), 0, 1_000_000),
         limit: page(url.searchParams.get('limit'), 50, 100),
       });
       return result as unknown as Json;
     }
-    if (method === 'POST') return createEvalSet(store, input, user.id) as unknown as Json;
+    if (method === 'POST') return await createEvalSet(store, input, user.id) as unknown as Json;
     return fail(405, 'method_not_allowed');
   }
 
   const tasks = setTasksRoute.exec(path);
   if (tasks) {
     if (method === 'GET') {
-      return listEvalTasks(store, tasks[1]!, {
+      return await listEvalTasks(store, tasks[1]!, {
         split: splitParam(url.searchParams.get('split')),
         status: statusParam(url.searchParams.get('status')),
         offset: page(url.searchParams.get('offset'), 0, 1_000_000),
         limit: page(url.searchParams.get('limit'), 50, 200),
       }) as unknown as Json;
     }
-    if (method === 'POST') return createEvalTask(store, tasks[1]!, input, user.id) as unknown as Json;
+    if (method === 'POST') return await createEvalTask(store, tasks[1]!, input, user.id) as unknown as Json;
     return fail(405, 'method_not_allowed');
   }
 
   const set = setRoute.exec(path);
   if (set) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getEvalSet(store, set[1]!) as unknown as Json;
+    return await getEvalSet(store, set[1]!) as unknown as Json;
   }
 
   if (path === '/api/eval/tasks/import') {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
-    return importEvalTaskFromHistory(store, input, user.id) as unknown as Json;
+    return await importEvalTaskFromHistory(store, input, user.id) as unknown as Json;
   }
 
   if (path === '/api/eval/outcome-mining/import') {
@@ -105,26 +105,26 @@ export async function evalApi(store: Store, user: Actor, method: string, url: UR
   const retire = taskRetireRoute.exec(path);
   if (retire) {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
-    return { task: retireEvalTask(store, retire[1]!, user.id) } as unknown as Json;
+    return { task: await retireEvalTask(store, retire[1]!, user.id) } as unknown as Json;
   }
 
   const task = taskRoute.exec(path);
   if (task) {
-    if (method === 'GET') return getEvalTask(store, task[1]!) as unknown as Json;
-    if (method === 'PATCH') return updateEvalTask(store, task[1]!, input as Record<string, unknown>, user.id) as unknown as Json;
+    if (method === 'GET') return await getEvalTask(store, task[1]!) as unknown as Json;
+    if (method === 'PATCH') return await updateEvalTask(store, task[1]!, input as Record<string, unknown>, user.id) as unknown as Json;
     return fail(405, 'method_not_allowed');
   }
 
   if (path === '/api/eval/runs') {
     if (method === 'GET') {
-      return listEvalRuns(store, {
+      return await listEvalRuns(store, {
         repositoryId: url.searchParams.get('repository_id') ?? undefined,
         setId: url.searchParams.get('set_id') ?? undefined,
         offset: page(url.searchParams.get('offset'), 0, 1_000_000),
         limit: page(url.searchParams.get('limit'), 50, 100),
       }) as unknown as Json;
     }
-    if (method === 'POST') return createEvalRun(store, input, user.id) as unknown as Json;
+    if (method === 'POST') return await createEvalRun(store, input, user.id) as unknown as Json;
     return fail(405, 'method_not_allowed');
   }
 
@@ -137,25 +137,25 @@ export async function evalApi(store: Store, user: Actor, method: string, url: UR
   const cancel = runCancelRoute.exec(path);
   if (cancel) {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
-    return cancelEvalRun(store, cancel[1]!, user.id) as unknown as Json;
+    return await cancelEvalRun(store, cancel[1]!, user.id) as unknown as Json;
   }
 
   const report = runReportRoute.exec(path);
   if (report) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getEvalRunReport(store, report[1]!) as unknown as Json;
+    return await getEvalRunReport(store, report[1]!) as unknown as Json;
   }
 
   const run = runRoute.exec(path);
   if (run) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getEvalRun(store, run[1]!) as unknown as Json;
+    return await getEvalRun(store, run[1]!) as unknown as Json;
   }
 
   const result = runResultRoute.exec(path);
   if (result) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getEvalRunResult(store, result[1]!) as unknown as Json;
+    return await getEvalRunResult(store, result[1]!) as unknown as Json;
   }
 
   return fail(404, 'not_found');

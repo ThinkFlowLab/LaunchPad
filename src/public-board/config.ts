@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { fail, fields, type Json } from '../core/security.js';
 
 export const BUILTIN_BOARD_TABS = ['overview', 'issues', 'prs', 'ci'] as const;
@@ -434,12 +435,19 @@ export function parseProjectBoardConfigInput(input: Json, existing: ProjectBoard
   };
 }
 
+/** The settings row of a project, in its old shape (ISO time), or undefined. */
+export async function readBoardSettingsRow(store: Store, repositoryId: string): Promise<Row | undefined> {
+  return await oldSql(store.pg).get(`SELECT repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by
+    FROM public_board_settings WHERE repository_id=?`, repositoryId) as Row | undefined;
+}
+
 /** Read a project's stored board settings (config + revision + visibility override). */
-export function readProjectBoardSettings(store: Store, repositoryId: string, fullName?: string): StoredProjectBoardSettings {
-  const row = store.get(
-    'SELECT repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by FROM public_board_settings WHERE repository_id=?',
-    repositoryId,
-  );
+export async function readProjectBoardSettings(store: Store, repositoryId: string, fullName?: string): Promise<StoredProjectBoardSettings> {
+  return projectBoardSettings(repositoryId, fullName, await readBoardSettingsRow(store, repositoryId));
+}
+
+/** A project's board settings from its settings row (none: the defaults). */
+export function projectBoardSettings(repositoryId: string, fullName: string | undefined, row: Row | undefined): StoredProjectBoardSettings {
   const { config, internalContributorsExplicit } = normalizeStoredBoardConfig(row?.config_json, fullName);
   const explicit = row ? Number(row.enabled_explicit ?? 1) === 1 : false;
   return {
@@ -451,5 +459,28 @@ export function readProjectBoardSettings(store: Store, repositoryId: string, ful
     updated_by: typeof row?.updated_by === 'string' ? row.updated_by : null,
     config,
     internal_contributors_explicit: internalContributorsExplicit,
+  };
+}
+
+/** The project, its newest installation row, its newest collection job and its board settings, in one read. */
+export async function readProjectBoardRows(store: Store, repositoryId: string) {
+  const [row] = await oldSql(store.pg).all(`SELECT r.full_name, i.installed, i.private, j.last_collected_at, j.last_error,
+      s.repository_id AS s_repository_id, s.enabled AS s_enabled, s.enabled_explicit AS s_enabled_explicit, s.config_json AS s_config_json,
+      s.revision AS s_revision, s.updated_at AS s_updated_at, s.updated_by AS s_updated_by
+    FROM repositories r
+    LEFT JOIN LATERAL (SELECT installed, private FROM installed_repositories WHERE repository_id=r.id
+      ORDER BY installed DESC, synced_at DESC LIMIT 1) i ON true
+    LEFT JOIN LATERAL (SELECT last_collected_at, last_error FROM public_board_jobs WHERE repository_id=r.id
+      ORDER BY last_collected_at DESC, generation DESC LIMIT 1) j ON true
+    LEFT JOIN public_board_settings s ON s.repository_id=r.id
+    WHERE r.id=?`, repositoryId);
+  if (!row) return undefined;
+  const settingsRow = row.s_repository_id == null ? undefined : Object.fromEntries(Object.entries(row)
+    .filter(([key]) => key.startsWith('s_')).map(([key, value]) => [key.slice(2), value])) as Row;
+  return {
+    fullName: String(row.full_name),
+    installed: row.installed == null ? undefined : { installed: row.installed, private: row.private },
+    job: { last_collected_at: row.last_collected_at, last_error: row.last_error },
+    settings: projectBoardSettings(repositoryId, String(row.full_name), settingsRow),
   };
 }

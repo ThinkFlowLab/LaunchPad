@@ -1,4 +1,5 @@
 import { createPublicKey, createHash } from 'node:crypto';
+import { onboardingObject } from '../onboarding/settings.js';
 import { createRemoteJWKSet, customFetch, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { type Store, type Row } from '../storage/database.js';
 import { digest, fail, text, fields, type Json } from '../core/security.js';
@@ -29,21 +30,22 @@ export function audienceUrl(value:unknown):string{
 // `/external/` somewhere else must save the explicit address. The derivation still lets a project
 // administrator finish the laptop exchange while the audience stays a super-admin decision (#90).
 function verifiedPublicAudience(store:Store):string|undefined{
-  const saved=store.get("SELECT value FROM settings WHERE key='onboarding.public'")?.value;
+  const saved=onboardingObject(store,'public');
   if(!saved)return undefined;
   try{
-    const origin:unknown=JSON.parse(saved)?.origin;
+    const origin:unknown=saved.origin;
     const url=new URL(String(origin));
     if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.pathname!=='/')return undefined;
     return url.origin+'/external/token';
   }catch{return undefined;}
 }
+const audienceSetting=(store:Store)=>{const value=store.settings.get('external_token_audience');return typeof value==='string'&&value?value:undefined;};
 export function tokenAudience(store:Store):string|undefined{
-  return store.get("SELECT value FROM settings WHERE key='external_token_audience'")?.value||verifiedPublicAudience(store);
+  return audienceSetting(store)||verifiedPublicAudience(store);
 }
 // Which of the two sources answered: the admin page says so instead of implying the setting is unset.
 export function audienceSource(store:Store):'setting'|'onboarding'|null{
-  if(store.get("SELECT value FROM settings WHERE key='external_token_audience'")?.value)return 'setting';
+  if(audienceSetting(store))return 'setting';
   return verifiedPublicAudience(store)?'onboarding':null;
 }
 export function trustConfig(value: unknown): Json {

@@ -14,7 +14,9 @@ import {
 } from '../../../../manager/storage-schedule.mjs';
 import { Projects } from '../../../../manager/projects.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore } from '../../../fixtures/store.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { auditGet } from '../../../fixtures/identity-copies.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { harness, setup } from '../../../fixtures/helpers.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
@@ -100,48 +102,50 @@ test('control plane and manager hydrate persisted footprints and docker usage ac
   const dir = mkdtempSync(join(tmpdir(), 'storage-persist-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1. Control plane StorageReport persists storage_footprint in control.sqlite.
+  // 1. Control plane StorageReport persists storage_footprint in its platform settings.
   const dbPath = join(dir, 'control.sqlite');
-  const store1 = new Store(dbPath, Buffer.alloc(32, 7));
+  const store1 = await openStore(dbPath, Buffer.alloc(32, 7));
   const day1 = Date.parse('2026-12-07T15:00:00+08:00');
   const report1 = new StorageReport(store1, undefined, { git_cache: join(dir, 'git-cache') });
   await report1.refresh({ now: day1 });
-  const persistedControl = JSON.parse(store1.get("SELECT value FROM settings WHERE key='storage_footprint'")?.value ?? 'null');
+  const persistedControl = store1.settings.get('storage_footprint') ?? null;
   assert.ok(persistedControl?.measured_at, 'control plane persists storage_footprint');
   assert.equal(persistedControl.measured_at, new Date(day1).toISOString());
   store1.close();
 
   // Simulated daytime restart on the same DB: hydrated footprint prevents a daytime re-scan.
-  const store2 = new Store(dbPath, Buffer.alloc(32, 7));
+  const store2 = await openStore(dbPath, Buffer.alloc(32, 7));
   t.after(() => store2.close());
   const report2 = new StorageReport(store2, undefined, { git_cache: join(dir, 'git-cache') });
   const laterSameDay = Date.parse('2026-12-07T18:00:00+08:00');
   await report2.refresh({ now: laterSameDay });
-  const afterRestart = JSON.parse(store2.get("SELECT value FROM settings WHERE key='storage_footprint'")?.value ?? 'null');
+  const afterRestart = store2.settings.get('storage_footprint') ?? null;
   assert.equal(afterRestart.measured_at, new Date(day1).toISOString(), 'daytime restart keeps persisted footprint without rescanning');
 
   // Next morning at 04:00 Asia/Shanghai: triggers a fresh footprint measurement.
   const nextMorning = Date.parse('2026-12-08T04:00:00+08:00');
   await report2.refresh({ now: nextMorning });
-  const after0400 = JSON.parse(store2.get("SELECT value FROM settings WHERE key='storage_footprint'")?.value ?? 'null');
+  const after0400 = store2.settings.get('storage_footprint') ?? null;
   assert.equal(after0400.measured_at, new Date(nextMorning).toISOString(), 'next 04:00 Asia/Shanghai refreshes footprint');
 
-  // 2. Manager Projects persists docker_usage, storage_footprint, and storage_scan_schedule in manager.sqlite.
-  const managerDb = join(dir, 'manager.sqlite');
+  // 2. Manager Projects persists docker_usage, storage_footprint, and storage_scan_schedule in its database.
+  const managerDb = await managerDatabase(t), managerData = join(dir, 'manager');
   const docker1 = new FakeDocker();
   docker1.df = { LayersSize: 1000, Images: [{ Size: 1000, Containers: 1 }], Containers: [{ SizeRw: 50 }], Volumes: [], BuildCache: [] };
-  const p1 = new Projects({ database: managerDb, docker: docker1, deployment: 'persist', image: 'bot-project-computer:test' });
-  p1.setScanSchedule({ time: '03:30', timezone: 'Asia/Shanghai' });
+  const p1 = new Projects({ db: managerDb, data: managerData, docker: docker1, deployment: 'persist', image: 'bot-project-computer:test' });
+  await p1.setScanSchedule({ time: '03:30', timezone: 'Asia/Shanghai' });
   await p1.readDockerUsage(day1);
   await p1.refreshFootprint(day1);
   assert.equal(docker1.calls.filter(c => c.startsWith('GET /system/df')).length, 3);
   assert.equal(p1.footprint.measured_at, new Date(day1).toISOString());
-  p1.db.close();
+  // A manager restart: the first process's trajectory writes end before the second starts on the same database.
+  p1.trajectories.closeAll(); await p1.trajectories.settle();
 
   const docker2 = new FakeDocker();
   docker2.df = docker1.df;
-  const p2 = new Projects({ database: managerDb, docker: docker2, deployment: 'persist', image: 'bot-project-computer:test' });
-  t.after(() => p2.db.close());
+  const p2 = new Projects({ db: managerDb, data: managerData, docker: docker2, deployment: 'persist', image: 'bot-project-computer:test' });
+  managerDb.beforeClose(() => p2.trajectories.settle());
+  await p2.loadScanState();
   assert.deepEqual(p2.getScanSchedule(), { time: '03:30', timezone: 'Asia/Shanghai' });
   await p2.readDockerUsage(laterSameDay);
   await p2.refreshFootprint(laterSameDay);
@@ -204,7 +208,7 @@ test('GET/PUT /api/storage/scan-schedule enforces super_admin, validates, audits
   assert.equal(updated.value.timezone, 'Asia/Tokyo');
   assert.equal(updated.value.manager_synced, true);
   assert.deepEqual(remoteSchedule, { time: '02:30', timezone: 'Asia/Tokyo' });
-  assert.equal(h.store.get("SELECT count(*) AS n FROM audit WHERE action='storage.scan_schedule.updated'").n, 1);
+  assert.equal((await auditGet(h.store, "SELECT count(*) AS n FROM audit WHERE action='storage.scan_schedule.updated'")).n, 1);
 
   // GET /api/storage exposes the updated schedule for both super_admin and project_admin.
   const storageView = await admin('/api/storage');
@@ -225,9 +229,9 @@ test('GET/PUT /api/storage/scan-schedule enforces super_admin, validates, audits
 test('manager HTTP API serves PUT /v1/storage/scan-schedule and exposes scan_schedule in GET /v1/storage', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'manager-scan-schedule-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const docker = new FakeDocker();
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'http-sched', image: 'approved' });
-  t.after(() => projects.db.close());
+  const docker = new FakeDocker(), db = await managerDatabase(t);
+  const projects = new Projects({ db, data: dir, docker, deployment: 'http-sched', image: 'approved' });
+  db.beforeClose(() => projects.trajectories.settle());
   const token = Buffer.from('manager-secret-token');
   const { server, recovered } = createManagerServer({ projects, token });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

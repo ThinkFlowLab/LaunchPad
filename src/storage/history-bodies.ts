@@ -1,6 +1,6 @@
 import type { Store } from './database.js';
 import { taskCandidateBlobs } from './task-payload-blobs.js';
-import { atomic, TrajectoryError } from './trajectories.js';
+import { TrajectoryError } from './trajectories.js';
 
 export const historyBodyTypes = ['candidate', 'role_input', 'tool_observation', 'acceptance_evidence', 'role_run_event', 'artifact_content'] as const;
 export const historyBodyTypesSql = historyBodyTypes.map(type => "'" + type + "'").join(',');
@@ -29,7 +29,7 @@ function field(value: any, key: string): Field {
   return item === undefined ? null : JSON.stringify(item);
 }
 
-/** The same SQLite filter works while older rows still hold inline data. It never reads a referenced body. */
+/** A filterable field of a timeline body, inline or a header's; it never reads a referenced body (task_history_field in SQL). */
 export function historyBodyField(raw: unknown, key: unknown): string | number | null {
   if (typeof raw !== 'string' || typeof key !== 'string') return null;
   const stored = header(raw);
@@ -37,10 +37,11 @@ export function historyBodyField(raw: unknown, key: unknown): string | number | 
   return typeof value === 'boolean' ? Number(value) : value;
 }
 
+// SQL fragments over task_history.data, in PostgreSQL.
 const historyBodyReferenceSql = "substr(data,1," + prefix.length + ")='" + prefix + "'";
 /** Count the original characters without reading the body from a blob. */
 export const historyBodyCharactersSql =
-  "CASE WHEN " + historyBodyReferenceSql + " THEN json_extract(data,'$.characters') ELSE length(data) END";
+  "CASE WHEN " + historyBodyReferenceSql + " THEN (task_history_json(data) ->> 'characters')::bigint ELSE length(data) END";
 
 /** Preview the same rows before and after migration without opening files for a list. */
 export const historyBodyNeedsSourceSql = historyBodyReferenceSql
@@ -56,7 +57,7 @@ export function historyBody(store: Store, raw: string): string {
   return text;
 }
 
-export function storeHistoryBody(store: Store, repository: string, type: string, raw: string) {
+export async function storeHistoryBody(store: Store, repository: string, type: string, raw: string) {
   if (!repository || !types.has(type) || Buffer.byteLength(raw) <= inlineHistoryBytes || header(raw)) return { data: raw };
   const value = parse(raw);
   const keys = type === 'candidate' ? ['id', 'candidate_id', 'revision']
@@ -71,15 +72,6 @@ export function storeHistoryBody(store: Store, repository: string, type: string,
   // The trace list used this estimate to skip loading large nested file lists. Keep it after wrapping the row.
   if (refs?.hashes.length) size.candidateRefSize = raw.length + refs.bytes;
   // Evidence digests bind to the exact serialized row text, including key order and whitespace.
-  const hash = store.trajectories.putBlob(raw, repository).$blob;
+  const hash = (await store.trajectories.putBlob(raw, repository)).$blob;
   return { data: JSON.stringify({ $historyBody: hash, ...size, fields }), hash };
-}
-
-export function writeHistoryBody<T>(
-  store: Store, taskId: string, type: string, raw: string, write: (data: string) => T, repository?: string,
-): T {
-  if (!types.has(type) || Buffer.byteLength(raw) <= inlineHistoryBytes) return write(raw);
-  const owner = repository ?? store.get('SELECT repository_id FROM tasks WHERE id=?', taskId)?.repository_id;
-  if (!owner) return write(raw);
-  return atomic(store.db, () => write(storeHistoryBody(store, owner, type, raw).data));
 }

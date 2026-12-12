@@ -1,7 +1,10 @@
+import { oldSql } from '../db/old-sql.js';
 import type { Store, Row } from '../storage/database.js';
+import { onboardingObject } from '../onboarding/settings.js';
 import { fail } from '../core/security.js';
-import { installationExecutionDenied } from '../installations/archive.js';
+import { executionDenials } from '../installations/archive.js';
 import { sameOriginHostname, savedBoardOriginRecord } from '../onboarding/public-url.js';
+import { setRepositoryPrivacy } from '../installations/repositories.js';
 
 export const DEFAULT_BOARD_COOLDOWN_MS = 5 * 60_000;
 export const DEFAULT_BOARD_RECONCILE_MS = 24 * 60 * 60_000;
@@ -137,9 +140,7 @@ export function boardLocation(origin: string, full: string) {
   return { key, url: `${origin.replace(/\/$/, '')}/boards/${key}/` };
 }
 export function publicOrigin(store: Store): string {
-  const row = store.get("SELECT value FROM settings WHERE key='onboarding.public'");
-  if (!row) return '';
-  try { return String(JSON.parse(row.value).origin || ''); } catch { return ''; }
+  return String(onboardingObject(store, 'public')?.origin || '');
 }
 /** All configured console origins for this store (verified wizard origin plus deployment BOT_PUBLIC_ORIGIN). */
 export function consoleOriginCandidates(store: Store): string[] {
@@ -187,19 +188,24 @@ export function effectiveBoardOrigin(store: Store): string {
   return independentBoardOrigin(store) || '';
 }
 /** Saved publication choices persist; only repositories without an explicit visibility choice use visibility defaults. */
-export function publishedRepositories(store: Store): Row[] {
-  const rows = store.all(`SELECT i.*,j.active_path,j.generation,j.collected_generation,j.redaction_fingerprint,
+export async function publishedRepositories(store: Store, repositoryId?: string): Promise<Row[]> {
+  // One read of PostgreSQL per call: the collector's tick, a public page and the console each ask once; a caller about one
+  // repository (a webhook, a status) reads only its installation rows.
+  const listed = (await oldSql(store.pg).all(`SELECT i.*,j.active_path,j.generation,j.collected_generation,j.redaction_fingerprint,
       s.config_json AS board_config_json, COALESCE(s.revision, 1) AS board_config_revision,
       CASE WHEN r.account_id=i.account_id THEN 0 ELSE 1 END AS registered_account_rank
     FROM installed_repositories i
     LEFT JOIN repositories r ON r.id=i.repository_id
     LEFT JOIN public_board_jobs j ON j.account_id=i.account_id AND j.repository_id=i.repository_id
     LEFT JOIN public_board_settings s ON s.repository_id=i.repository_id
-    WHERE i.installed=1 AND (
+    WHERE i.installed${repositoryId === undefined ? '' : ' AND i.repository_id=?'} AND (
       (s.repository_id IS NOT NULL AND s.enabled_explicit=1 AND s.enabled=1)
-      OR ((s.repository_id IS NULL OR s.enabled_explicit=0) AND i.private=0)
+      OR ((s.repository_id IS NULL OR s.enabled_explicit=0) AND NOT i.private)
     )
-    ORDER BY registered_account_rank,i.full_name,i.account_id`).filter(row => validRepository(String(row.full_name)) && !installationExecutionDenied(store, String(row.account_id), String(row.repository_id)));
+    ORDER BY registered_account_rank,i.full_name,i.account_id`, ...repositoryId === undefined ? [] : [repositoryId]) as Row[]);
+  // Every listing's installation in one more read.
+  const denied = await executionDenials(store, listed.map(row => ({ account_id: String(row.account_id), repository_id: String(row.repository_id) })));
+  const rows = listed.filter(row => validRepository(String(row.full_name)) && !denied.has(`${row.account_id}\n${row.repository_id}`));
   // Multiple App accounts can cover the same GitHub repository; publish one dataset per repository, preferring the
   // account the registered project is currently bound to.
   const picked = new Map<string, Row>();
@@ -209,9 +215,8 @@ export function publishedRepositories(store: Store): Row[] {
   }
   return [...picked.values()].sort((a, b) => String(a.full_name).localeCompare(String(b.full_name)) || String(a.account_id).localeCompare(String(b.account_id)));
 }
-/** Live publication state, independent of project activation and cached integration checks. */
-export function boardStatus(store: Store, repositoryId: string) {
-  const row = publishedRepositories(store).find(repo => String(repo.repository_id) === repositoryId);
+export interface BoardStatus { enabled: boolean; state: 'off' | 'origin_required' | 'published' | 'collecting'; url: string | null }
+function statusOf(store: Store, row: Row | undefined): BoardStatus {
   const origin = independentBoardOrigin(store);
   return {
     enabled: !!row,
@@ -219,90 +224,107 @@ export function boardStatus(store: Store, repositoryId: string) {
     url: row && origin ? boardLocation(origin, String(row.full_name)).url : null,
   };
 }
+/** Live publication state, independent of project activation and cached integration checks. */
+export async function boardStatus(store: Store, repositoryId: string): Promise<BoardStatus> {
+  return statusOf(store, (await publishedRepositories(store, repositoryId)).find(repo => String(repo.repository_id) === repositoryId));
+}
+/** boardStatus of each of `repositoryIds`, from one read. */
+export async function boardStatuses(store: Store, repositoryIds: readonly string[]): Promise<Map<string, BoardStatus>> {
+  const published = new Map<string, Row>();
+  for (const row of await publishedRepositories(store)) published.set(String(row.repository_id), row);
+  return new Map(repositoryIds.map(id => [id, statusOf(store, published.get(id))]));
+}
 /**
  * Atomically updates a repository's explicit public-board visibility choice (`enabled_explicit = 1`),
  * enforces installation scope and independent board-origin presence when enabling, queues immediate
  * collection on enable, and writes a `repository.board.updated` audit entry.
  */
-export function setRepositoryBoardVisibility(
+export async function setRepositoryBoardVisibility(
   store: Store,
   repositoryId: string,
   enabled: boolean,
   actorId: string,
-): ReturnType<typeof boardStatus> {
-  return store.transaction(() => {
-    const installed = store.all(
-      'SELECT 1 FROM installed_repositories WHERE repository_id=? AND installed=1 LIMIT 1',
-      repositoryId,
-    );
+): Promise<BoardStatus> {
+  if (enabled && !independentBoardOrigin(store)) return fail(409, 'board_origin_required');
+  await store.pg.transaction(async sql => {
+    // The installation is checked where the choice is saved; FOR SHARE holds off its concurrent removal.
+    const installed = await sql`SELECT 1 FROM installed_repositories WHERE repository_id=${repositoryId} AND installed LIMIT 1 FOR SHARE`;
     if (!installed.length) return fail(404, 'repository_not_installed');
-    if (enabled && !independentBoardOrigin(store)) return fail(409, 'board_origin_required');
-    const now = new Date().toISOString();
-    store.run(
-      `INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,updated_at,updated_by) VALUES(?,?,1,?,?)
+    await sql`INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,updated_at,updated_by)
+       VALUES(${repositoryId},${Number(enabled)},1,${new Date()},${actorId})
        ON CONFLICT(repository_id) DO UPDATE SET
          enabled=excluded.enabled,
          enabled_explicit=1,
          updated_at=excluded.updated_at,
-         updated_by=excluded.updated_by`,
-      repositoryId, Number(enabled), now, actorId,
-    );
-    if (enabled) {
-      const source = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
-      if (source) queueBoard(store, String(source.account_id), repositoryId, { immediate: true, scopes: ['all'] });
-    }
+         updated_by=excluded.updated_by`;
     store.audit(actorId, 'repository.board.updated', repositoryId, repositoryId);
-    return boardStatus(store, repositoryId);
   });
+  // Once the choice is saved, an enabled board is collected at once.
+  if (enabled) {
+    const source = (await publishedRepositories(store, repositoryId)).find(row => String(row.repository_id) === repositoryId);
+    if (source) await queueBoard(store, String(source.account_id), repositoryId, { immediate: true, scopes: ['all'] });
+  }
+  return boardStatus(store, repositoryId);
 }
-export function queueBoard(store: Store, accountId: string, repositoryId: string, options: QueueBoardOptions = {}): void {
+/**
+ * Asks for a collection: a new job, or the next generation of the job with `options.scopes` merged into the scopes not
+ * collected yet. The job row is locked, so webhooks of one repository merge one after the other and a collection that
+ * completes meanwhile keeps the scopes of the generations it did not collect.
+ */
+export async function queueBoard(store: Store, accountId: string, repositoryId: string, options: QueueBoardOptions = {}): Promise<void> {
   const cooldownMs = resolveBoardCooldownMs(store, options.cooldownMs);
   const now = resolveBoardNow(store, options.now);
-  const existing = store.get(
-    `SELECT generation,collected_generation,active_path,next_attempt,last_collected_at,last_error,dirty_scopes
-     FROM public_board_jobs WHERE account_id=? AND repository_id=?`,
-    accountId, repositoryId,
-  );
-  if (!existing) {
-    const scopes = mergeBoardScopes('', options.scopes, false);
-    store.run(
-      `INSERT INTO public_board_jobs(account_id,repository_id,generation,next_attempt,dirty_scopes) VALUES(?,?,1,0,?)`,
-      accountId, repositoryId, scopes,
-    );
-    return;
-  }
-  const pending = Number(existing.generation) > Number(existing.collected_generation);
-  const scopes = mergeBoardScopes(existing.dirty_scopes, options.scopes, pending);
-  let nextAttempt = 0;
-  if (!options.immediate && cooldownMs > 0) {
-    const existingNext = Number(existing.next_attempt) || 0;
-    if (!existing.active_path) {
-      // First collection runs immediately unless it already failed and is waiting in backoff.
-      nextAttempt = existing.last_error && existingNext > now ? existingNext : 0;
-    } else {
-      const lastCollected = Number(existing.last_collected_at) || 0;
-      const cooldownUntil = lastCollected > 0 ? lastCollected + cooldownMs : 0;
-      const candidate = Math.max(cooldownUntil, existingNext > now ? existingNext : 0);
-      nextAttempt = candidate > now ? candidate : 0;
+  await store.pg.transaction(async sql => {
+    const created = await sql`INSERT INTO public_board_jobs(account_id,repository_id,generation,next_attempt,dirty_scopes)
+      VALUES(${accountId},${repositoryId},1,0,${mergeBoardScopes('', options.scopes, false)}) ON CONFLICT DO NOTHING RETURNING account_id`;
+    if (created.length) return;
+    const [existing] = await sql`SELECT generation,collected_generation,active_path,next_attempt,last_collected_at,last_error,dirty_scopes
+      FROM public_board_jobs WHERE account_id=${accountId} AND repository_id=${repositoryId} FOR UPDATE`;
+    if (!existing) return;
+    const pending = Number(existing.generation) > Number(existing.collected_generation);
+    const scopes = mergeBoardScopes(String(existing.dirty_scopes), options.scopes, pending);
+    let nextAttempt = 0;
+    if (!options.immediate && cooldownMs > 0) {
+      const existingNext = Number(existing.next_attempt) || 0;
+      if (!existing.active_path) {
+        // First collection runs immediately unless it already failed and is waiting in backoff.
+        nextAttempt = existing.last_error && existingNext > now ? existingNext : 0;
+      } else {
+        const lastCollected = Number(existing.last_collected_at) || 0;
+        const cooldownUntil = lastCollected > 0 ? lastCollected + cooldownMs : 0;
+        const candidate = Math.max(cooldownUntil, existingNext > now ? existingNext : 0);
+        nextAttempt = candidate > now ? candidate : 0;
+      }
     }
-  }
-  store.run(
-    `UPDATE public_board_jobs SET generation=generation+1,next_attempt=?,dirty_scopes=? WHERE account_id=? AND repository_id=?`,
-    nextAttempt, scopes, accountId, repositoryId,
-  );
+    await sql`UPDATE public_board_jobs SET generation=generation+1,next_attempt=${nextAttempt},dirty_scopes=${scopes}
+      WHERE account_id=${accountId} AND repository_id=${repositoryId}`;
+  });
 }
-/** Called inside the verified delivery's transaction, including for installed but inactive repositories. */
-export function boardWebhook(store: Store, accountId: string, event: string, payload: Record<string, any>, options: QueueBoardOptions = {}): void {
+/**
+ * Called before the verified delivery's transaction: records the visibility the event reports for a repository the
+ * account sees, so it takes effect before a response or a new public read can see the old snapshot. Returns whether the
+ * repository was private until now (undefined when the event says nothing about it), for `boardWebhook`.
+ */
+export async function boardVisibility(store: Store, accountId: string, event: string, payload: Record<string, any>): Promise<boolean | undefined> {
+  const repo = payload.repository;
+  if (!repo || event === 'ping' || typeof repo.private !== 'boolean') return undefined;
+  const [installed] = await store.pg.sql`SELECT private FROM installed_repositories
+    WHERE account_id=${accountId} AND repository_id=${String(repo.id || '')} AND installed`;
+  if (!installed) return undefined;
+  await setRepositoryPrivacy(store, String(repo.id), repo.private);
+  return Boolean(installed.private);
+}
+/** Called for a verified delivery, including for installed but inactive repositories; a retried delivery queues again harmlessly. */
+export async function boardWebhook(store: Store, accountId: string, event: string, payload: Record<string, any>, options: QueueBoardOptions = {}, wasPrivate?: boolean): Promise<void> {
   const repo = payload.repository;
   if (!repo || event === 'ping') return;
-  const installed = store.get('SELECT * FROM installed_repositories WHERE account_id=? AND repository_id=? AND installed=1', accountId, String(repo.id || ''));
+  const [installed] = await store.pg.sql`SELECT repository_id FROM installed_repositories
+    WHERE account_id=${accountId} AND repository_id=${String(repo.id || '')} AND installed`;
   if (!installed) return;
-  // Visibility changes take effect before a response or a new public read can see the old snapshot.
-  const becamePublic = typeof repo.private === 'boolean' && Boolean(installed.private) && !repo.private;
-  if (typeof repo.private === 'boolean') store.run('UPDATE installed_repositories SET private=? WHERE repository_id=?', Number(repo.private), installed.repository_id);
+  const becamePublic = typeof repo.private === 'boolean' && wasPrivate === true && !repo.private;
   const scopes = classifyBoardWebhook(event, payload) ?? (becamePublic ? ['all'] : null);
   if (!scopes) return;
-  if (independentBoardOrigin(store) && publishedRepositories(store).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
-    queueBoard(store, accountId, String(installed.repository_id), { ...options, scopes });
+  if (independentBoardOrigin(store) && (await publishedRepositories(store, String(installed.repository_id))).some(row => row.account_id === accountId && row.repository_id === installed.repository_id)) {
+    await queueBoard(store, accountId, String(installed.repository_id), { ...options, scopes });
   }
 }

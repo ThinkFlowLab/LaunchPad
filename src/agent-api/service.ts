@@ -5,6 +5,7 @@ import { defaultLimits } from '../schedules/types.js';
 import type { ManagementService } from '../management/service.js';
 import { validate } from '../management/catalog.js';
 import { sameRepositoryName } from '../management/repository-name.js';
+import { registeredNames } from '../projects/registry.js';
 import {
   AGENT_TOOL_CATALOG,
   AGENT_TOOL_MAP,
@@ -36,11 +37,7 @@ export class AgentApiService {
     const allIds = effectiveRepositories(this.store, auth.actor);
     const allowedSet = auth.token.project_ids ? new Set(auth.token.project_ids) : null;
     const filteredIds = allowedSet ? allIds.filter(id => allowedSet.has(id)) : allIds;
-    if (!filteredIds.length) return [];
-    const marks = filteredIds.map(() => '?').join(',');
-    return this.store
-      .all(`SELECT id, full_name FROM repositories WHERE id IN (${marks}) ORDER BY full_name`, ...filteredIds)
-      .map(row => ({ id: String(row.id), full_name: String(row.full_name) }));
+    return registeredNames(this.store, filteredIds);
   }
 
   /**
@@ -62,12 +59,7 @@ export class AgentApiService {
     if (auth.token.project_ids) {
       const ownerAll = effectiveRepositories(this.store, auth.actor);
       if (ownerAll.includes(selector)) return fail(403, 'token_project_forbidden', 'project');
-      const byName = ownerAll.length
-        ? this.store.all(
-            `SELECT id, full_name FROM repositories WHERE id IN (${ownerAll.map(() => '?').join(',')})`,
-            ...ownerAll,
-          )
-        : [];
+      const byName = registeredNames(this.store, ownerAll);
       if (byName.some(row => sameRepositoryName(String(row.full_name), selector))) {
         return fail(403, 'token_project_forbidden', 'project');
       }
@@ -82,7 +74,7 @@ export class AgentApiService {
     args: Json,
     options: { expectedRevision?: string; idempotencyKey?: string },
   ): Promise<Json> {
-    const expectedRevision = options.expectedRevision || this.management.revision(target);
+    const expectedRevision = options.expectedRevision || await this.management.revision(target);
     const idempotencyKey = options.idempotencyKey || `agent:${auth.token.id}:${randomId()}`;
     const receipt = await this.management.submit(auth.actor, {
       operation,
@@ -104,7 +96,7 @@ export class AgentApiService {
         ...(detail !== undefined ? { detail } : {}),
       });
     }
-    const nextRevision = this.management.revision(target);
+    const nextRevision = await this.management.revision(target);
     const payload = receipt.result && typeof receipt.result === 'object' && !Array.isArray(receipt.result)
       ? (receipt.result as Json)
       : { value: receipt.result ?? null };
@@ -223,13 +215,9 @@ export class AgentApiService {
         if (auth.token.project_ids) {
           const allowed = this.accessibleProjects(auth).map(p => p.id);
           if (!allowed.length) return { tasks: [], next_offset: null };
-          const marks = allowed.map(() => '?').join(',');
-          const rows = this.store.all(
-            `SELECT id, repository_id FROM tasks WHERE repository_id IN (${marks}) ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
-            ...allowed,
-            limit + 1,
-            offset,
-          );
+          // Tasks live in PostgreSQL.
+          const rows = [...await this.store.pg.sql`SELECT id, repository_id FROM tasks WHERE repository_id = ANY(${allowed}::text[])
+            ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT ${limit + 1} OFFSET ${offset}`];
           const more = rows.length > limit;
           rows.splice(limit);
           const tasks = await Promise.all(

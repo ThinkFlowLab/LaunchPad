@@ -22,10 +22,12 @@ import { git } from '../../../fixtures/git-server.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { workspace as runWorkspace } from '../../../../runner/workspace.mjs';
 import { call, TINY_PNG, createRealGitHubFixture } from '../../../fixtures/controlled-git-push-pr-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('Plan B1 end-to-end: native git commit without manual config, push_bot_branch real git push (0 POST /git/trees), scoped github_write PR creation with hosted media + auto-registration, QA reuse, and bot PR close state sync', { timeout: 240000 }, async t => {
   const fx = await createRealGitHubFixture(t);
-  fx.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test' }));
+  await fx.store.settings.set('onboarding.public', { origin: 'https://bot.example.test' });
 
   let qaCalls = 0;
   let localCommittedSha = null;
@@ -118,32 +120,32 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   await once(model, 'listening');
   t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
 
-  fx.store.run(
+  await seed(fx.store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
     fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
   );
-  fx.store.run("UPDATE policies SET model_id='m' WHERE repository_id='101'");
+  await seed(fx.store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
 
   const engine = new TaskEngine(fx.store, fx.computer, fx.apiUrl, fx.gitCache);
   t.after(() => engine.close());
 
   const commands = new TaskCommands(fx.store);
   const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
-  const id = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+  const id = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
     repository_id: '101',
     request: 'Fix Issue #7',
     target: { type: 'issue', number: 7 },
     writes: ['pull_request'],
     contract: { goal: 'Fix add(2, 3) === 5', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
-  }).id;
-  fx.store.run("UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
-  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
-  authorizeKnowledgeTask(fx.store, id);
+  })).id;
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim' WHERE id=?", id);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", id);
+  await authorizeKnowledgeTask(fx.store, id);
 
   await engine.run(id, 'claim');
 
-  const task = fx.store.get('SELECT * FROM tasks WHERE id=?', id);
+  const task = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', id);
   assert.equal(task.status, 'pr_opened', JSON.stringify({ status: task.status, error: task.error_code, detail: task.error_detail }));
   const result = JSON.parse(task.result);
   assert.equal(result.pr_number, 10);
@@ -157,7 +159,7 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   // Untracked .tmp/proof.png was NOT committed into the pushed tree AND NOT listed in the settled code candidate artifact
   const pushedFiles = git(fx.bareDir, 'ls-tree', '-r', '--name-only', localCommittedSha).split('\n').filter(Boolean).sort();
   assert.ok(!pushedFiles.includes('.tmp/proof.png'), 'untracked screenshot must not pollute pushed git commit');
-  const settledCodeArtifact = new TaskRecords(fx.store).get(id).candidate?.artifacts?.find(a => a.kind === 'code');
+  const settledCodeArtifact = (await new TaskRecords(fx.store).get(id)).candidate?.artifacts?.find(a => a.kind === 'code');
   assert.ok(settledCodeArtifact, 'settled candidate must include code artifact');
   assert.deepEqual(
     (settledCodeArtifact.content.files || []).map(f => f.path).sort(),
@@ -180,12 +182,12 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   assert.match(fx.state.prs[0].body, /https:\/\/bot\.example\.test\/pr-media\//);
 
   // bot_pull_requests & bot_pr_states were automatically registered and synced by github_write
-  const botPr = fx.store.get("SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=10");
+  const botPr = copyGet(fx.store, "SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=10");
   assert.ok(botPr, 'github_write POST /pulls must auto-register bot_pull_requests');
   assert.equal(botPr.source_task_id, id);
   assert.equal(botPr.branch, 'bot/issue-7');
   assert.equal(botPr.sha, localCommittedSha);
-  const prState = fx.store.get("SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=10");
+  const prState = copyGet(fx.store, "SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=10");
   assert.equal(prState?.state, 'open');
   assert.equal(prState?.head_sha, localCommittedSha);
 
@@ -198,7 +200,7 @@ test('Plan B1 end-to-end: native git commit without manual config, push_bot_bran
   const gw = grantedTaskWrite(fx.store, task, new Redactor(), async () => {}, fx.apiUrl);
   const closed = await gw('github_write', { method: 'PATCH', path: '/pulls/10', body: { state: 'closed' }, key: 'close-bot-pr-10' });
   assert.equal(closed.state, 'closed', JSON.stringify(closed));
-  assert.equal(fx.store.get("SELECT state FROM bot_pr_states WHERE repository_id='101' AND number=10")?.state, 'closed');
+  assert.equal(copyGet(fx.store, "SELECT state FROM bot_pr_states WHERE repository_id='101' AND number=10")?.state, 'closed');
 });
 
 test('push_bot_branch enforces force_with_lease, stale lease, dirty tree, branch ownership, HEAD drift, commit-range secret/dirty/key/conflict scans, and on-demand workflows:write permission', { timeout: 240000 }, async t => {
@@ -212,29 +214,29 @@ test('push_bot_branch enforces force_with_lease, stale lease, dirty tree, branch
 
   const commands = new TaskCommands(fx.store);
   const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
-  const taskId = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+  const taskId = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
     repository_id: '101',
     request: 'Test security boundaries',
     target: { type: 'issue', number: 20 },
     writes: ['pull_request'],
     contract: { goal: 'Security boundary checks', scope: ['calc.mjs'], criteria: ['pass'], endpoint: 'reviewable_pull_request' },
-  }).id;
-  const task = fx.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  })).id;
+  const task = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   const env = await fx.computer.call('PUT', '/v1/projects/101');
   const workspaceId = randomBytes(24).toString('hex');
-  fx.store.run("UPDATE tasks SET status='running',claim_token='claim',generation=?,workspace_id=?,head_sha=? WHERE id=?", env.generation, workspaceId, fx.mainSha, taskId);
-  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", taskId);
-  Object.assign(task, fx.store.get('SELECT * FROM tasks WHERE id=?', taskId));
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim',generation=?,workspace_id=?,head_sha=? WHERE id=?", env.generation, workspaceId, fx.mainSha, taskId);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", taskId);
+  Object.assign(task, copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', taskId));
 
   const workspace = new Workspace(fx.store, fx.computer, task, redactor, async () => {}, () => {});
-  const github = new GitHub(fx.store, fx.store.get("SELECT * FROM repositories WHERE id='101'"), redactor, async () => {}, fx.apiUrl);
+  const github = new GitHub(fx.store, copyGet(fx.store, "SELECT * FROM repositories WHERE id='101'"), redactor, async () => {}, fx.apiUrl);
   await github.connect(false, undefined, { contents: 'read' });
   const mirror = await fx.gitCache.open('101', { url: fx.cloneUrl, token: github.token, commits: [fx.mainSha], refs: ['refs/heads/main'] });
   const snap = await workspace.bind(github, fx.mainSha, mirror, [], 'write');
   await github.revokeTokens('test');
   assert.ok(snap, 'workspace bound as git worktree');
   const taskInput = { ...JSON.parse(task.input || '{}'), target: { type: 'issue', number: 20 }, base_branch: 'main', default_branch: 'main', snapshot_sha: fx.mainSha, workspace_base_head_sha: fx.mainSha, snapshot_files: snap.files };
-  fx.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify(taskInput), taskId);
+  await seed(fx.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify(taskInput), taskId);
   task.input = JSON.stringify(taskInput);
 
   const runCmd = cmd => workspace.call('cmd:' + randomBytes(6).toString('hex'), { type: 'workspace_command', command: cmd });
@@ -364,37 +366,37 @@ test('push_bot_branch ignores legacy policies.test_command and blocks push on QA
   await once(model, 'listening');
   t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
 
-  fx.store.run(
+  await seed(fx.store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture',
     fx.store.secrets.seal({ value: 'model-key' }, 'model:m'), 'now',
   );
-  fx.store.run("UPDATE policies SET model_id='m' WHERE repository_id='101'");
+  await seed(fx.store, "UPDATE policies SET model_id='m' WHERE repository_id='101'");
 
   const commands = new TaskCommands(fx.store);
   const operator = { id: 'op', role: 'project_admin', repositories: ['101'] };
-  const taskId = commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
+  const taskId = (await commands.api(operator, 'POST', new URL('http://local/api/tasks'), {
     repository_id: '101',
     request: 'Gate checks',
     target: { type: 'issue', number: 30 },
     writes: ['pull_request'],
     contract: { goal: 'Fix calc.mjs', scope: ['calc.mjs'], criteria: ['node --test passes'], endpoint: 'reviewable_pull_request' },
-  }).id;
-  const task = fx.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  })).id;
+  const task = copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   const env = await fx.computer.call('PUT', '/v1/projects/101');
   const workspaceId = randomBytes(24).toString('hex');
-  fx.store.run("UPDATE tasks SET status='running',claim_token='claim',generation=?,workspace_id=?,head_sha=? WHERE id=?", env.generation, workspaceId, fx.mainSha, taskId);
-  fx.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", taskId);
-  Object.assign(task, fx.store.get('SELECT * FROM tasks WHERE id=?', taskId));
+  await seed(fx.store, "UPDATE tasks SET status='running',claim_token='claim',generation=?,workspace_id=?,head_sha=? WHERE id=?", env.generation, workspaceId, fx.mainSha, taskId);
+  await seed(fx.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim','now')", taskId);
+  Object.assign(task, copyGet(fx.store, 'SELECT * FROM tasks WHERE id=?', taskId));
 
   const redactor = new Redactor();
   const workspace = new Workspace(fx.store, fx.computer, task, redactor, async () => {}, () => {});
-  const github = new GitHub(fx.store, fx.store.get("SELECT * FROM repositories WHERE id='101'"), redactor, async () => {}, fx.apiUrl);
+  const github = new GitHub(fx.store, copyGet(fx.store, "SELECT * FROM repositories WHERE id='101'"), redactor, async () => {}, fx.apiUrl);
   await github.connect(true);
   const mirror = await fx.gitCache.open('101', { url: fx.cloneUrl, token: github.token, commits: [fx.mainSha], refs: ['refs/heads/main'] });
   const snap = await workspace.bind(github, fx.mainSha, mirror, [], 'write');
   const taskInput = { ...JSON.parse(task.input || '{}'), target: { type: 'issue', number: 30 }, base_branch: 'main', default_branch: 'main', snapshot_sha: fx.mainSha, workspace_base_head_sha: fx.mainSha, snapshot_files: snap.files };
-  fx.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify(taskInput), taskId);
+  await seed(fx.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify(taskInput), taskId);
   task.input = JSON.stringify(taskInput);
 
   const runCmd = cmd => workspace.call('cmd:' + randomBytes(6).toString('hex'), { type: 'workspace_command', command: cmd });
@@ -417,7 +419,7 @@ test('push_bot_branch ignores legacy policies.test_command and blocks push on QA
 
   // 4. Legacy Publisher.branch with gitCache pushes via real git push with ZERO POST /git/trees calls!
   const legacyBranch = 'bot/issue-31';
-  fx.store.run('INSERT INTO bot_branches VALUES(?,?,?)', '101', legacyBranch, taskId);
+  await seed(fx.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', legacyBranch, taskId);
   const fixedBytes = Buffer.from('export const add = (a, b) => a + b; // legacy-git-push\n');
   const fixedSha = createHash('sha1').update(`blob ${fixedBytes.length}\0`).update(fixedBytes).digest('hex');
   const updatedFiles = snap.files.map(f => f.path === 'calc.mjs' ? { path: 'calc.mjs', mode: '100644', sha: fixedSha, base64: fixedBytes.toString('base64') } : { ...f });

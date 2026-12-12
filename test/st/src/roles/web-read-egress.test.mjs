@@ -36,7 +36,7 @@ test('a project role reads web pages only when its computer has internet egress'
     const names = body.tools.map(tool => tool.function.name), observed = results(body.messages);
     return names.includes('web_read') && !observed.length ? call('web_read', { url: pageUrl }) : call('finish', { tools: names, observed });
   });
-  f.put({ roles: [] });
+  await f.put({ roles: [] });
   const withEgress = await runRole(f.spec, 'dev', undefined, undefined, { prepare: async () => ({ containerOptions: { egress: true } }) });
   assert.ok(withEgress.result.tools.includes('web_read'));
   assert.equal(withEgress.result.observed[0].title, 'Release notes'); assert.equal(withEgress.result.observed[0].content, 'Version 2 is out.');
@@ -51,7 +51,7 @@ test('the Manager\'s event dispatch without a computer of its own has no egress 
   readerEnv(t, 'http://127.0.0.1:9');
   const f = await dispatchFixture(t);
   f.state.message = () => toolCall('ignore_event', { reason: 'fixture' }, 'c1');
-  assert.equal(queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'web-read-dispatch'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'web-read-dispatch'), 1);
   await f.run();
   const names = f.requests[0].tools.map(tool => tool.function.name);
   assert.ok(names.includes('ignore_event')); assert.ok(!names.includes('web_read'), names.join(','));

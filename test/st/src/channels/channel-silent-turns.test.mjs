@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channelFixture, privateChat, boundGroup, repositoryAssistant, inGroup, envelope, post, until, finished } from '../../../fixtures/channel-fixture.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 // Ending a turn without an answer (#489): turns that may stay silent offer stay_silent, and calling it sends nothing, even
 // when the model also writes a placeholder such as "（无需回复）". Turns that must answer never end silently.
@@ -11,17 +13,19 @@ const offered = body => body.tools.map(t => t.function.name);
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 // Every delivered message, whether posted to the chat or as a reply to one of its messages.
 const sent = f => f.wire.sent.map(s => JSON.stringify(s.content));
-const row = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const row = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
 const ambient = (content, actor = 'ou_bob') => { const message = inGroup(content, actor); message.event.message.mentions = []; return message; };
 const placeholder = '（这条消息是在闲聊午饭，与仓库无关，我就不插话了。）';
 async function group(t, participation = 'all') {
   const f = await channelFixture(t); await repositoryAssistant(f); f.chat = await boundGroup(f);
-  const binding = f.service.serviceBindings.get(f.chat.id);
+  const binding = (await f.service.serviceBindings.get(f.chat.id));
   assert.equal((await f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, participation, enabled: true, expected_revision: binding.revision })).status, 200);
   return f;
 }
+// Create gates before the fixture: t.after hooks run in the order they were added, so a release then runs before the
+// fixture's teardown, which would otherwise wait forever for the work a held gate blocks after a failed assertion.
 function gate(t) { let release; const wait = new Promise(r => { release = r; }); t.after(() => release()); return { wait, release }; }
 
 test('a group message without an @ ends silently through stay_silent: the text written with it is never posted (#489)', async t => {
@@ -32,11 +36,11 @@ test('a group message without an @ ends silently through stay_silent: the text w
   // One model request: the tool ends the turn at once, with nothing queued for the group.
   assert.equal(bodies.length, 1); assert.ok(offered(bodies[0]).includes('stay_silent'));
   assert.match(bodies[0].messages[0].content, /did not mention you/); assert.match(bodies[0].messages[0].content, /call stay_silent: it ends this turn and nothing is sent/);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_outbox WHERE source_event=?', lunch.value.operation_id).n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_outbox WHERE source_event=?', lunch.value.operation_id)).n, 0);
   await f.service.tick(); assert.deepEqual(sent(f).filter(s => s.includes('闲聊')), []);
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns');
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns'));
   assert.equal(turn.state, 'completed');
-  assert.deepEqual(f.h.store.all('SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%').map(e => [e.type, e.name]),
+  assert.deepEqual((await channelAll(f.h.store, 'SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%')).map(e => [e.type, e.name]),
     [['tool_call', 'stay_silent'], ['tool_result', 'stay_silent']]);
   // The console says the assistant stayed silent on purpose and why; the reason is never sent.
   const view = (await f.admin(`/api/channels/chats/${f.chat.id}/timeline`)).value.conversation.turns[0];
@@ -52,7 +56,7 @@ test('a group message without an @ ends silently through stay_silent: the text w
 });
 
 test('stay_silent is refused once a merged message mentions the assistant, and the turn answers it (#489)', async t => {
-  const f = await group(t), held = gate(t); let executing = false; const bodies = [];
+  const held = gate(t), f = await group(t); let executing = false; const bodies = [];
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '没有相关内容' }; };
   f.modelState.respond = async (body, res) => {
     bodies.push(body);
@@ -62,7 +66,7 @@ test('stay_silent is refused once a merged message mentions the assistant, and t
   };
   const chat = await post(f.h, f.id, ambient('今天天气怎么样'));
   await until(() => executing);
-  const mention = await post(f.h, f.id, inGroup('最近一次失败是什么？', 'ou_alice')); assert.equal(row(f, mention).state, 'merged');
+  const mention = await post(f.h, f.id, inGroup('最近一次失败是什么？', 'ou_alice')); assert.equal((await row(f, mention)).state, 'merged');
   held.release(); await done(f, chat); await done(f, mention);
   assert.equal(bodies.length, 3);
   // The refused submission comes back as an observation with the reason, as on Pi.
@@ -79,7 +83,7 @@ test('a group timer with nothing to report ends silently through stay_silent; it
   f.modelState.respond = async (body, res) => { bodies.push(body); return call(res, 'stay_silent', { reason: '今天没有新的失败' }, '（今天没有需要报告的内容）'); };
   const schedule = (await f.admin(`/api/channels/chats/${f.chat.id}/schedules`, 'POST', { name: '巡检', prompt: '有新的失败才报告，没有就保持安静。', timezone: 'UTC', interval_minutes: 5 })).value.schedule;
   await f.admin(`/api/channels/schedules/${schedule.id}/run`, 'POST', {});
-  const run = await until(() => f.h.store.get('SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id), r => r && r.state !== 'running');
+  const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running');
   assert.equal(run.state, 'silent', run.error); assert.equal(run.outbox_id, null);
   assert.equal(bodies.length, 1); assert.ok(offered(bodies[0]).includes('stay_silent'));
   assert.match(JSON.parse(bodies[0].messages[1].content).request, /请调用 stay_silent 结束，不要回复任何文字/);
@@ -92,11 +96,11 @@ test('only a private timer may end silently; a message from the person is always
   f.modelState.respond = async (body, res) => { bodies.push(body); return call(res, 'stay_silent', { reason: '没有失败的任务' }, '（无需通知）'); };
   const schedule = (await f.admin(`/api/channels/chats/${chat.id}/schedules`, 'POST', { name: '每日汇总', prompt: '有失败的任务才告诉我。', timezone: 'UTC', interval_minutes: 60 })).value.schedule;
   await f.admin(`/api/channels/schedules/${schedule.id}/run`, 'POST', {});
-  const run = await until(() => f.h.store.get('SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id), r => r && r.state !== 'running');
+  const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running');
   assert.equal(run.state, 'silent', run.error);
   assert.equal(bodies.length, 1); assert.ok(offered(bodies[0]).includes('stay_silent'));
   assert.match(bodies[0].messages[0].content, /sent by one of the user's timers/); assert.match(bodies[0].messages[0].content, /call stay_silent/);
-  const reply = JSON.parse(f.h.store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply'", run.message_id).data);
+  const reply = JSON.parse(copyGet(f.h.store, "SELECT data FROM management_events WHERE message_id=? AND type='reply'", run.message_id).data);
   assert.equal(reply.text, ''); assert.equal(reply.silent, true); assert.equal(reply.reason, '没有失败的任务');
   await f.service.tick(); assert.deepEqual(sent(f).filter(s => s.includes('每日汇总') || s.includes('无需通知')), []);
   // The person's own message: no stay_silent offered, a call is refused as an unknown tool and the assistant answers.

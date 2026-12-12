@@ -11,7 +11,7 @@ import { managementFixture, settled as managementSettled } from '../../../fixtur
 import { channelFixture, repositoryAssistant, boundGroup, inGroup, post, until } from '../../../fixtures/channel-fixture.mjs';
 import { fixture as dispatchFixture, toolCall as dispatchToolCall, alice, head } from '../dispatch/dispatch-fixture.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { configureDispatch } from '../../../../dist/dispatch/worker.js';
@@ -32,6 +32,8 @@ import {
 import { SUBMIT_FEEDBACK_TOOL_NAME } from '../../../../dist/feedback/tool.js';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../../dist/channels/repo.js';
 
 const fnTool = name => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: true } } });
 const mkCall = (name, args, id = 'call-' + name + '-' + Math.random().toString(36).slice(2, 6)) => ({
@@ -61,12 +63,12 @@ function assertNoReadFeedbackTools(tools) {
 }
 
 test('Entry 1 (project_role): runRole injects submit_feedback, captures authoritative role/env snapshot and untrusted_context, respects toggle', async t => {
-  const s = new Store(':memory:', Buffer.alloc(32, 3));
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
-  scriptedRoles(s, 'r');
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','Review external PR',?,1,1)", JSON.stringify({ target: { type: 'pr', number: 12 } }));
-  new TaskRecords(s).contract('t', { goal: 'Review external PR', scope: ['fixture'], criteria: ['Done'], endpoint: 'artifact' });
+  const s = await openStore(':memory:', Buffer.alloc(32, 3));
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
+  await scriptedRoles(s, 'r');
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','Review external PR',?,1,1)", JSON.stringify({ target: { type: 'pr', number: 12 } }));
+  await new TaskRecords(s).contract('t', { goal: 'Review external PR', scope: ['fixture'], criteria: ['Done'], endpoint: 'artifact' });
 
   const seenToolNames = [];
   let turn = 0;
@@ -85,21 +87,21 @@ test('Entry 1 (project_role): runRole injects submit_feedback, captures authorit
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  s.run(
+  await seed(s,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', 'r', `http://127.0.0.1:${server.address().port}/v1`, 'fixture-dev',
     s.secrets.seal({ value: 'sk-project-role-secret-123456' }, 'model:m'), 'now',
   );
-  s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('r','m',1,1)");
+  await seed(s, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('r','m',1,1)");
   t.after(() => new Promise(resolve => { s.close(); server.close(resolve); server.closeAllConnections(); }));
 
-  const task = s.get("SELECT * FROM tasks WHERE id='t'");
+  const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");
   const spec = { store: s, task, redactor: new Redactor(), guard: async () => {}, system: 'Task execution', prompt: '{}', tools: [fnTool('read_task_record'), fnTool('finish')], finish: { name: 'finish', validate: v => v }, maxTurns: 8 };
   const result = await runRole(spec, 'dev');
   assert.equal(result.result.summary, 'completed normally');
   assert.ok(seenToolNames[0].includes(SUBMIT_FEEDBACK_TOOL_NAME));
 
-  const listed = listFeedbackEntries(s);
+  const listed = (await listFeedbackEntries(s));
   assert.equal(listed.entries.length, 1);
   const entry = listed.entries[0];
   assert.equal(entry.source_kind, 'project_role');
@@ -127,7 +129,7 @@ test('Entry 1 (project_role): runRole injects submit_feedback, captures authorit
   assert.ok(!JSON.stringify(payload).includes('sk-project-role-secret-123456'));
 
   // When globally disabled, submit_feedback is NOT offered to the model
-  saveFeedbackSettings(s, 'admin', { enabled: false });
+  await saveFeedbackSettings(s, 'admin', { enabled: false });
   seenToolNames.length = 0;
   turn = 2; // jump straight to finish on turn 3
   await runRole(spec, 'dev');
@@ -147,7 +149,7 @@ test('Entry 2 (dispatch_manager): object Manager can submit_feedback on PR event
     }
     return dispatchToolCall('ignore_event', { reason: 'no work needed' }, 'ignore-call');
   };
-  queueWebhook(f.h.store, '101', 'pull_request', {
+  await queueWebhook(f.h.store, '101', 'pull_request', {
     action: 'opened',
     sender: alice,
     repository: { id: 101, full_name: 'fixture/project-101' },
@@ -160,7 +162,7 @@ test('Entry 2 (dispatch_manager): object Manager can submit_feedback on PR event
   }, 'pr-fb');
   await f.run();
 
-  const entries = listFeedbackEntries(f.h.store).entries;
+  const entries = (await listFeedbackEntries(f.h.store)).entries;
   assert.equal(entries.length, 1);
   assert.equal(entries[0].source_kind, 'dispatch_manager');
   assert.equal(entries[0].untrusted_context, true);
@@ -172,7 +174,7 @@ test('Entry 2 (dispatch_manager): object Manager can submit_feedback on PR event
 });
 
 test('Entry 3 (role_conversation): RoleConversations exposes submit_feedback and attaches conversation/turn snapshot', async t => {
-  const store = new Store(':memory:', Buffer.alloc(32, 8));
+  const store = await openStore(':memory:', Buffer.alloc(32, 8));
   const root = mkdtempSync(join(tmpdir(), 'fb-role-conv-'));
   const manager = new LocalManager('101', root);
   let turn = 0;
@@ -197,16 +199,16 @@ test('Entry 3 (role_conversation): RoleConversations exposes submit_feedback and
     store.close();
     rmSync(root, { recursive: true, force: true });
   });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')", `http://127.0.0.1:${server.address().port}/v1`, store.secrets.seal({ value: 'secret-conv-key-1234' }, 'model:m'));
-  store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m')");
-  roleApi(store, { id: 'operator', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','101',?,'fixture',?,'now')", `http://127.0.0.1:${server.address().port}/v1`, store.secrets.seal({ value: 'secret-conv-key-1234' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m')");
+  await roleApi(store, { id: 'operator', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), {
     expected_revision: 0, enabled: false,
     roles: [{ role_id: 'reviewer', harness_ref: { id: 'scripted' }, permissions: { task_management: 'none', conversation_history: 'read' } }],
   });
-  const actor = knowledgeActor(store, 'reader', '101', ['tasks.read', 'knowledge.read']);
-  const caller = roleTaskCaller(store, '101', 'reviewer', { actor, conversation_id: 'conv-fb-1', source_message: 'msg-1', guard() {} });
+  const actor = await knowledgeActor(store, 'reader', '101', ['tasks.read', 'knowledge.read']);
+  const caller = (await roleTaskCaller(store, '101', 'reviewer', { actor, conversation_id: 'conv-fb-1', source_message: 'msg-1', guard() {} }));
   const conversations = new RoleConversations(store, new TaskCommands(store), manager);
   const res = await conversations.run({
     id: 'conv-fb-1', source_message: 'msg-1', caller, request: 'Check status', guard() {}, fence: () => 'v1',
@@ -214,7 +216,7 @@ test('Entry 3 (role_conversation): RoleConversations exposes submit_feedback and
   });
   assert.equal(res.message, 'Conversation answered cleanly');
 
-  const entries = listFeedbackEntries(store).entries;
+  const entries = (await listFeedbackEntries(store)).entries;
   assert.equal(entries.length, 1);
   assert.equal(entries[0].source_kind, 'role_conversation');
   assert.equal(entries[0].conversation_id, 'conv-fb-1');
@@ -253,7 +255,7 @@ test('Entry 4 (management_assistant): personal management assistant and start_ow
   const msg = (await f.admin(`/api/management/conversations/${conv}/messages`, 'POST', { source_message: 'fb-mgmt-1', content: 'Check platform' })).value;
   await managementSettled(f.admin, conv, msg.id);
 
-  const entries = listFeedbackEntries(f.h.store).entries;
+  const entries = (await listFeedbackEntries(f.h.store)).entries;
   assert.equal(entries.length, 2, JSON.stringify(entries));
   assert.ok(entries.every(e => e.source_kind === 'management_assistant'));
   const payloads = entries.map(e => readFeedbackPayload(f.h.store, e.id, e.payload_sha256));
@@ -293,9 +295,9 @@ test('Entry 5 (group_assistant): Feishu group chat assistant and start_own_task 
   };
 
   const receipt = await post(f.h, f.id, inGroup('@bot 排查问题'));
-  await until(() => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id), r => ['completed', 'failed'].includes(r?.state), 30000);
+  await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => ['completed', 'failed'].includes(r?.state), 30000);
 
-  const entries = listFeedbackEntries(f.h.store).entries;
+  const entries = (await listFeedbackEntries(f.h.store)).entries;
   assert.equal(entries.length, 2, JSON.stringify(entries));
   assert.ok(entries.every(e => e.source_kind === 'group_assistant'));
   const payloads = entries.map(e => readFeedbackPayload(f.h.store, e.id, e.payload_sha256));
@@ -337,23 +339,23 @@ test('Entry 6 (memory_consolidation): all three scopes (project, group, personal
     provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'shared-nightly', api_key: 'sk-shared-key-123456',
   })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id });
-  const roleRow = h.store.get("SELECT revision FROM service_roles WHERE id='management-assistant'");
+  const roleRow = copyGet(h.store, "SELECT revision FROM service_roles WHERE id='management-assistant'");
   await admin('/api/service-roles/management-assistant', 'PATCH', {
     name: '管理助手', responsibility: 'test', prompt: '', model_id: shared.id, expected_revision: roleRow.revision,
   });
 
   // Seed one Feishu group binding so all 3 tracks run
-  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const adminPrincipal = copyGet(h.store, "SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
   const connId = 'a'.repeat(48), credId = 'b'.repeat(48), chatId = 'c'.repeat(48), bindingId = 'd'.repeat(48);
   const now = Date.now();
-  h.store.run('INSERT INTO channel_credentials VALUES(?,?)', credId, h.store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
-  h.store.run("INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by) VALUES(?,'feishu','cli_app','tenant_1','ou_bot','enterprise','websocket',?,1,1,?,'',?)", connId, credId, now, adminPrincipal);
-  h.store.run("INSERT INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at) VALUES(?,?,'feishu','cli_app','tenant_1','oc_group_1','group','active','研发群',1,1,0,?,?)", chatId, connId, now, now);
-  h.store.run("INSERT INTO principals(id,kind,active,authorization_revision,maintenance) VALUES('p-grp-fb','service',1,1,?)", 'channel-binding:' + chatId);
-  const tenantId = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'")?.tenant_id || 't1';
-  h.store.run("INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at) VALUES(?,?,'group-assistant','repositories','p-grp-fb',?,?,'mentions',?,?,?,'pi',1,1,?,?)",
+  await seed(h.store, 'INSERT INTO channel_credentials VALUES(?,?)', credId, h.store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
+  await seed(h.store, "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by) VALUES(?,'feishu','cli_app','tenant_1','ou_bot','enterprise','websocket',?,1,1,?,'',?)", connId, credId, now, adminPrincipal);
+  await seed(h.store, "INSERT INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at) VALUES(?,?,'feishu','cli_app','tenant_1','oc_group_1','group','active','研发群',1,1,0,?,?)", chatId, connId, now, now);
+  await seed(h.store, "INSERT INTO principals(id,kind,active,authorization_revision,maintenance) VALUES('p-grp-fb','service',1,1,?)", 'channel-binding:' + chatId);
+  const tenantId = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'")?.tenant_id || 't1';
+  await seed(h.store, "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at) VALUES(?,?,'group-assistant','repositories','p-grp-fb',?,?,'mentions',?,?,?,'pi',1,1,?,?)",
     bindingId, chatId, adminPrincipal, adminPrincipal, JSON.stringify({ project_memory: 'read', project_tasks: 'read' }), shared.id, '', now, now);
-  h.store.run("INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-fb','p-grp-fb',?,'101','project','service',?,'explicit_delegation',?,'channel_service_binding',?,?)",
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-fb','p-grp-fb',?,'101','project','service',?,'explicit_delegation',?,'channel_service_binding',?,?)",
     tenantId, JSON.stringify(['tasks.read', 'knowledge.read']), adminPrincipal, 'channel:' + chatId, now);
 
   await admin('/api/memory/consolidation/settings', 'PUT', { max_concurrency: 4 });
@@ -361,7 +363,7 @@ test('Entry 6 (memory_consolidation): all three scopes (project, group, personal
   assert.equal(tick.launched, 3);
   await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
 
-  const entries = listFeedbackEntries(h.store).entries;
+  const entries = (await listFeedbackEntries(h.store)).entries;
   assert.equal(entries.length, 3);
   assert.ok(entries.every(e => e.source_kind === 'memory_consolidation'));
   const scopes = entries.map(e => readFeedbackPayload(h.store, e.id, e.payload_sha256).environment_snapshot.execution.consolidation_scope_kind).sort();
@@ -384,22 +386,22 @@ test('Super-admin API CRUD, filters, audit, 409 corrupt recovery, project_admin 
 
   // Seed 2 entries via executeSubmitFeedback
   const { executeSubmitFeedback } = await import('../../../../dist/feedback/tool.js');
-  const f1 = executeSubmitFeedback({
+  const f1 = (await executeSubmitFeedback({
     store: h.store,
     idempotencyScope: 'api:1',
     snapshot: () => ({
       source_kind: 'project_role', untrusted_context: true, repository_id: '101', repository_full_name: 'fixture/project-101',
       role: { role_id: 'reviewer', system_prompt: 'sys', offered_tools: ['submit_feedback'] }, harness: { id: 'pi' }, model: { name: 'm1' },
     }),
-  }, fbArgs('Untrusted PR skill gap', { category: 'skill', severity: 'high', target_ref: 'review-skill' }));
-  const f2 = executeSubmitFeedback({
+  }, fbArgs('Untrusted PR skill gap', { category: 'skill', severity: 'high', target_ref: 'review-skill' })));
+  const f2 = (await executeSubmitFeedback({
     store: h.store,
     idempotencyScope: 'api:2',
     snapshot: () => ({
       source_kind: 'management_assistant', untrusted_context: false, repository_id: null,
       role: { role_id: 'management-assistant', system_prompt: 'sys', offered_tools: ['submit_feedback'] }, harness: { id: 'pi' }, model: { name: 'm2' },
     }),
-  }, fbArgs('Management assistant tool friction', { category: 'tool', severity: 'low' }));
+  }, fbArgs('Management assistant tool friction', { category: 'tool', severity: 'low' })));
   assert.equal(f1.accepted, true);
   assert.equal(f2.accepted, true);
 
@@ -434,22 +436,22 @@ test('Super-admin API CRUD, filters, audit, 409 corrupt recovery, project_admin 
   assert.equal(triaged.status, 200);
   assert.equal(triaged.value.entry.status, 'triaged');
   assert.equal(triaged.value.entry.triage_note, 'Tracked in backlog');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='feedback.triaged' AND resource_id=?", f1.feedback_id));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='feedback.triaged' AND resource_id=?", f1.feedback_id)));
 
   // Settings GET/PUT (audited)
   const settingsPut = await admin('/api/feedback/settings', 'PUT', { enabled: true, max_per_run: 5 });
   assert.equal(settingsPut.status, 200);
   assert.deepEqual(settingsPut.value.settings, { enabled: true, max_per_run: 5 });
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='feedback.settings.updated'"));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='feedback.settings.updated'")));
 
   // StorageReport includes feedback directory bytes
   const report = new StorageReport(h.store, undefined, { automatic: false });
   await report.refresh();
-  const snap = report.view({ role: 'super_admin', repositories: [] });
+  const snap = await report.view({ role: 'super_admin', repositories: [] });
   assert.ok(snap.host.known.feedback > 0, `expected host.known.feedback > 0, got ${snap.host.known.feedback}`);
 
   // Corrupt payload returns 409 feedback_payload_corrupt, and DELETE still removes index row cleanly
-  const row2 = getFeedbackEntry(h.store, f2.feedback_id);
+  const row2 = (await getFeedbackEntry(h.store, f2.feedback_id));
   writeFileSync(join(h.store.feedbackDir, row2.payload_relpath), Buffer.from('corrupted-bytes'));
   const corruptRes = await admin(`/api/feedback/${f2.feedback_id}`);
   assert.equal(corruptRes.status, 409);
@@ -457,5 +459,5 @@ test('Super-admin API CRUD, filters, audit, 409 corrupt recovery, project_admin 
   const delCorrupt = await admin(`/api/feedback/${f2.feedback_id}`, 'DELETE', {});
   assert.equal(delCorrupt.status, 200);
   assert.equal(existsSync(join(h.store.feedbackDir, row2.payload_relpath)), false);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='feedback.deleted' AND resource_id=?", f2.feedback_id));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='feedback.deleted' AND resource_id=?", f2.feedback_id)));
 });

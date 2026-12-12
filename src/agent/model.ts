@@ -1,7 +1,9 @@
 import { readToolResult } from './tool-results.js';
-import { modelCapabilities, modelProtocol } from '../models/catalog.js';
+import { modelCapabilities, modelCatalog, modelProtocol } from '../models/catalog.js';
 import { commandTool } from './command.js';
-import { type Store } from '../storage/database.js';
+import { type Row, type Store } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
+import { oldRow } from '../tasks/repo/shape.js';
 import { stop } from './common.js';
 import { loopbackHostname } from '../core/security.js';
 import { pricingFor } from '../metrics/accounting.js';
@@ -10,25 +12,36 @@ import { pullRequestLabelsSchema } from '../github/pull-request-labels.js';
 import { pullRequestMediaSchema } from '../github/pull-request-media.js';
 import { reviewConclusions } from '../review/findings.js';
 // Model resolution uses the project default model; role-specific overrides live on RoleDefinitionV2.model_profile_ref (#1122).
-export function selectedModel(store: Store, repositoryId: string, roleId?: string) {
+// One PostgreSQL read: the role's pinned model (from the project's saved role configuration) or the project default, and
+// only when the project may use it.
+export async function selectedModel(store: Store, repositoryId: string, roleId?: string, policy?: Row | Record<string, never>): Promise<RuntimeModel> {
+  const sql = store.pg.sql;
   let roleModelId: string | undefined;
-  if (roleId) {
+  const [found] = await sql`SELECT ${roleId ? sql`(SELECT config FROM role_config_heads WHERE repository_id=${repositoryId})` : sql`NULL`} AS roles,
+    ${policy ? sql`NULL` : sql`(SELECT model_id FROM policies WHERE repository_id=${repositoryId})`} AS policy_model`;
+  if (found?.roles) {
     try {
-      const saved = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + repositoryId);
-      const roles = saved ? JSON.parse(String(saved.value))?.roles : null;
-      const found = Array.isArray(roles) ? roles.find((r: any) => r?.role_id === roleId) : null;
-      if (typeof found?.model_profile_ref?.model_id === 'string') roleModelId = found.model_profile_ref.model_id;
+      const roles = JSON.parse(String(found.roles))?.roles;
+      const role = Array.isArray(roles) ? roles.find((r: any) => r?.role_id === roleId) : null;
+      if (typeof role?.model_profile_ref?.model_id === 'string') roleModelId = role.model_profile_ref.model_id;
     } catch { /* ignore */ }
   }
-  const policy = store.get('SELECT model_id FROM policies WHERE repository_id=?', repositoryId);
-  const modelId = roleModelId ?? policy?.model_id;
-  const row = modelId ? visibleModel(store, repositoryId, modelId) : undefined;
+  const modelId = roleModelId ?? (policy ? policy.model_id : found?.policy_model) ?? undefined;
+  const row = modelId ? await readVisibleModel(store, repositoryId, String(modelId)) : undefined;
   if (!row?.api_key) return stop('model_not_configured','waiting_configuration',`仓库 ${repositoryId} 未配置可用默认模型或模型凭据；不会自动切换到其他模型。`);
   return openModel(store, row);
 }
-/** A model this project may use: its own, or a shared one granted to it. Returns the row without opening its key. */
-export const visibleModel = (store: Store, repositoryId: string, modelId: string) => store.get(`SELECT m.* FROM models m WHERE m.id=? AND
-    (m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?))))`, modelId, repositoryId, repositoryId);
+/** The PostgreSQL condition that model `m` serves the project: its own, or a shared one not restricted or granted to it. */
+export const servesProject = (sql: Queryable, repositoryId: string) => sql`(m.repository_id=${repositoryId} OR (m.repository_id IS NULL
+  AND (NOT m.restricted OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=${repositoryId}))))`;
+/** A model this project may use, in its old SQLite shape, read from PostgreSQL; the key is not opened. */
+export async function readVisibleModel(store: Store, repositoryId: string, modelId: string): Promise<Row | undefined> {
+  const sql = store.pg.sql;
+  const [row] = await sql`SELECT m.* FROM models m WHERE m.id=${modelId} AND ${servesProject(sql, repositoryId)}`;
+  return row ? oldRow(row) as Row : undefined;
+}
+/** A model this project may use, from the catalog view (synchronous checks); the row is returned without opening its key. */
+export const visibleModel = (store: Store, repositoryId: string, modelId: string) => modelCatalog(store).visible(repositoryId, modelId);
 /** The run-time model of a visible row; the key is opened here and never stored with a role snapshot. */
 export interface RuntimeModel {
   id: string; version: number; url: string; key: string; model: string;

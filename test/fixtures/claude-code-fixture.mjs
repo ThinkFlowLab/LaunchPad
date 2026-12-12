@@ -11,6 +11,8 @@ import { claudeCodeRuntime } from '../../dist/harness/claude-code-protocol.js';
 import { claudeBinary } from '../../dist/harness/claude-code.js';
 import { fixtureStore } from './database-fixture.mjs';
 import { scriptedRoles } from './scripted-roles.mjs';
+import { seed } from './store.mjs';
+import { copyGet } from './identity-copies.mjs';
 
 export const tool = name => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: {}, additionalProperties: true } } });
 export const model = 'claude-sonnet-4-5-20250929';
@@ -25,15 +27,15 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   chmodSync(sessionsDir, 0o700);
 
-  const s = fixtureStore(join(root, 'db'), randomBytes(32), { readWorkers: 0 });
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
-  scriptedRoles(s, 'r');
-  s.run("INSERT INTO repositories VALUES('other','private/other','o','a')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t','r','task.request','running','Claude protocol fixture','{}',1)");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('o','other','task.request','running','Secret other task','{}')");
+  const s = await fixtureStore(join(root, 'db'), randomBytes(32), { readWorkers: 0 });
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
+  await scriptedRoles(s, 'r');
+  await seed(s, "INSERT INTO repositories VALUES('other','private/other','o','a')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t','r','task.request','running','Claude protocol fixture','{}',1)");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('o','other','task.request','running','Secret other task','{}')");
   const records = new TaskRecords(s);
-  records.contract('t', { goal: 'read a random fact ' + randomBytes(16).toString('hex'), scope: ['fixture'], criteria: ['Read via broker'], endpoint: 'report' });
+  await records.contract('t', { goal: 'read a random fact ' + randomBytes(16).toString('hex'), scope: ['fixture'], criteria: ['Read via broker'], endpoint: 'report' });
 
   let modelCalls = 0;
   const server = createServer(async (req, res) => {
@@ -84,7 +86,7 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
 
   const spec = {
     store: s,
-    task: s.get("SELECT * FROM tasks WHERE id='t'"),
+    task: copyGet(s, "SELECT * FROM tasks WHERE id='t'"),
     redactor: new Redactor(),
     guard: async () => {},
     system: 'Execute only the assigned protocol probe.',
@@ -109,7 +111,7 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
     cliHome,
     get modelCalls() { return modelCalls; },
     state(role = 'dev') {
-      const row = s.get('SELECT harness_state FROM role_instances WHERE role=?', role);
+      const row = copyGet(s, 'SELECT harness_state FROM role_instances WHERE role=?', role);
       return row?.harness_state ? JSON.parse(row.harness_state) : {};
     },
   };

@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import {
   CARETAKING_DIMENSION_KEYS,
   CARETAKING_RUN_SCHEMA,
@@ -38,17 +39,17 @@ import {
   writeRunPayload,
 } from '../../../../dist/caretaking/index.js';
 
-function createStoreFixture(t, { memory = false } = {}) {
+async function createStoreFixture(t, { memory = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'bot-caretaking-ut-'));
   const dbPath = memory ? ':memory:' : join(dir, 'control.sqlite');
-  const store = new Store(dbPath, Buffer.alloc(32, 7));
+  const store = await openStore(dbPath, Buffer.alloc(32, 7));
   t.after(async () => {
     await store.closeAsync();
     rmSync(dir, { recursive: true, force: true });
   });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
   return { store, dir };
 }
 
@@ -276,25 +277,25 @@ test('validateCaretakingSubmission enforces 6-dim completeness, evidence, exclud
   );
 });
 
-test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink refusal, optimistic locks, and active/paused unique fingerprint index', t => {
-  const { store } = createStoreFixture(t);
+test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink refusal, optimistic locks, and active/paused unique fingerprint index', async t => {
+  const { store } = await createStoreFixture(t);
   const secretValue = 'super-secret-model-key-1234567890';
-  store.run(
+  await seed(store,
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101','https://api.example.com/v1','gpt-test',?,'2026-01-01T00:00:00Z')",
     store.secrets.seal({ value: secretValue }, 'model:m1'),
   );
 
   // 1. Settings optimistic locking
-  const defaultSettings = getCaretakingSettings(store, '101');
+  const defaultSettings = (await getCaretakingSettings(store, '101'));
   assert.equal(defaultSettings.revision, 0);
   assert.equal(defaultSettings.target_scores.docs, 80);
-  const savedSettings = saveCaretakingSettings(store, '101', 'user:1', {
+  const savedSettings = (await saveCaretakingSettings(store, '101', 'user:1', {
     target_scores: { docs: 90, testing: 85 },
     expected_revision: 0,
-  });
+  }));
   assert.equal(savedSettings.revision, 1);
   assert.equal(savedSettings.target_scores.docs, 90);
-  assert.throws(
+  await assert.rejects(
     () => saveCaretakingSettings(store, '101', 'user:1', { target_scores: { docs: 70 }, expected_revision: 0 }),
     err => err.code === 'caretaking_settings_revision_conflict',
   );
@@ -348,7 +349,7 @@ test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink r
   );
 
   // 3. Goal versioned immutable write (r1.json -> r2.json, old removed after commit, status update never touches file)
-  const created = createCaretakingGoal(store, '101', 'user:1', {
+  const created = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'improvement',
     title: '补充热点单测',
     description: `围绕 ${secretValue} 校验脱敏`,
@@ -357,7 +358,7 @@ test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink r
     finding_fingerprint: 'testing:hotspot:src/tasks/request.ts',
     source_run_id: 'cr_run00001',
     source_evidence: [{ kind: 'file', ref: 'src/tasks/request.ts', note: '热点' }],
-  });
+  }));
   assert.equal(created.created, true);
   assert.equal(created.goal.revision, 1);
   assert.equal(created.goal.payload_path, `101/goals/${created.goal.id}/r1.json`);
@@ -366,39 +367,39 @@ test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink r
   assert.equal(existsSync(r1Path), true);
 
   // Idempotent adoption while active
-  const again = createCaretakingGoal(store, '101', 'user:1', {
+  const again = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'improvement',
     title: '重复采纳同一不足项',
     finding_fingerprint: 'testing:hotspot:src/tasks/request.ts',
-  });
+  }));
   assert.equal(again.created, false);
   assert.equal(again.goal.id, created.goal.id);
 
   // Pause goal: status change updates SQLite ONLY (does NOT rewrite JSON file or bump revision)
-  const paused = updateCaretakingGoalStatus(store, '101', created.goal.id, 'user:1', 'paused', 1);
+  const paused = (await updateCaretakingGoalStatus(store, '101', created.goal.id, 'user:1', 'paused', 1));
   assert.equal(paused.status, 'paused');
   assert.equal(paused.revision, 1);
   assert.equal(paused.payload_path, created.goal.payload_path);
 
   // While paused, unique fingerprint index still protects the fingerprint (idempotent return, no duplicate row!)
-  const whilePaused = createCaretakingGoal(store, '101', 'user:1', {
+  const whilePaused = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'improvement',
     title: '暂停期间再次采纳',
     finding_fingerprint: 'testing:hotspot:src/tasks/request.ts',
-  });
+  }));
   assert.equal(whilePaused.created, false);
   assert.equal(whilePaused.goal.id, created.goal.id);
 
   // Resume back to active succeeds with zero unique conflict
-  const resumed = updateCaretakingGoalStatus(store, '101', created.goal.id, 'user:1', 'active', 1);
+  const resumed = (await updateCaretakingGoalStatus(store, '101', created.goal.id, 'user:1', 'active', 1));
   assert.equal(resumed.status, 'active');
 
   // Update definition writes r2.json, switches pointer, removes r1.json after commit
-  const updated = updateCaretakingGoalDefinition(store, '101', created.goal.id, 'user:1', {
+  const updated = (await updateCaretakingGoalDefinition(store, '101', created.goal.id, 'user:1', {
     title: '补充核心热点边界单测（更新）',
     criteria: ['覆盖边界路径', '单测稳定通过'],
     expected_revision: 1,
-  });
+  }));
   assert.equal(updated.goal.revision, 2);
   assert.equal(updated.goal.payload_path, `101/goals/${created.goal.id}/r2.json`);
   assert.equal(existsSync(r1Path), false, 'superseded r1.json is removed after commit');
@@ -406,7 +407,7 @@ test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink r
   assert.equal(readGoalDefinitionPayload(store, updated.goal.payload_path, updated.goal.payload_sha256).title, '补充核心热点边界单测（更新）');
 
   // Stale expected_revision fails with 409 without creating leftover r3.json
-  assert.throws(
+  await assert.rejects(
     () => updateCaretakingGoalDefinition(store, '101', created.goal.id, 'user:1', { title: 'stale', expected_revision: 1 }),
     err => err.code === 'caretaking_goal_revision_conflict',
   );
@@ -414,38 +415,38 @@ test('immutable versioned JSON storage: redaction, sha256 fail-closed, symlink r
 });
 
 test('commitCaretakingRunSucceeded syncs links/findings, retention preserves protected runs, StorageReport measures caretaking, and deleteProjectRecords cleans up', async t => {
-  const { store } = createStoreFixture(t);
+  const { store } = await createStoreFixture(t);
 
   // Create a milestone goal with one manual link and one excluded link
-  const goalRes = createCaretakingGoal(store, '101', 'user:1', {
+  const goalRes = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'milestone',
     title: '完成仓库概览 MVP',
     criteria: ['落地引擎与存储', '完成控制台展示'],
     pinned_links: [{ object_type: 'issue', object_ref: '1564', relation_note: '追踪主 Issue' }],
-  });
-  mutateCaretakingGoalLink(store, '101', goalRes.goal.id, 'user:1', {
+  }));
+  (await mutateCaretakingGoalLink(store, '101', goalRes.goal.id, 'user:1', {
     action: 'exclude',
     object_type: 'pr',
     object_ref: '999',
-  });
+  }));
 
   // Pre-seed a dismissed finding and an active snoozed finding
-  updateCaretakingFindingState(store, '101', 'docs:known-dismissed:docs/old.md', 'user:1', {
+  (await updateCaretakingFindingState(store, '101', 'docs:known-dismissed:docs/old.md', 'user:1', {
     state: 'dismissed',
     dismiss_reason: '计划整体迁移，暂不修旧文档',
     primary_ref: 'docs/old.md',
     dimension_key: 'docs',
-  });
-  updateCaretakingFindingState(store, '101', 'dx:known-snoozed:Makefile', 'user:1', {
+  }));
+  (await updateCaretakingFindingState(store, '101', 'dx:known-snoozed:Makefile', 'user:1', {
     state: 'snoozed',
     snoozed_until: '2099-01-01T00:00:00.000Z',
     primary_ref: 'Makefile',
     dimension_key: 'dx',
-  });
+  }));
 
   // Run 1: commits snapshot with dismissed (not escalated), snoozed (escalated!), and new open finding
-  const run1Row = ensureRunForTask(store, '101', 'task_r1', { triggerSource: 'manual', status: 'running', baseBranch: 'main', headSha: '1'.repeat(40) });
-  store.run("UPDATE project_caretaking_runs SET created_at='2026-01-01T00:00:00.000Z' WHERE id=?", run1Row.id);
+  const run1Row = (await ensureRunForTask(store, '101', 'task_r1', { triggerSource: 'manual', status: 'running', baseBranch: 'main', headSha: '1'.repeat(40) }));
+  await seed(store, "UPDATE project_caretaking_runs SET created_at='2026-01-01T00:00:00.000Z' WHERE id=?", run1Row.id);
   const run1Snap = {
     schema: CARETAKING_RUN_SCHEMA,
     run_id: run1Row.id,
@@ -516,39 +517,39 @@ test('commitCaretakingRunSucceeded syncs links/findings, retention preserves pro
     ],
   };
 
-  const committed1 = commitCaretakingRunSucceeded(store, '101', run1Row.id, run1Snap, {
+  const committed1 = (await commitCaretakingRunSucceeded(store, '101', run1Row.id, run1Snap, {
     goalExcludedLinks: { [goalRes.goal.id]: [{ object_type: 'pr', object_ref: '999' }] },
-  });
+  }));
   // dismissed stays suppressed, escalated snoozed reopens, open-gap is open => 2 open findings
   assert.equal(committed1.run.findings_open_count, 2);
 
-  const statesAfter1 = Object.fromEntries(listCaretakingFindingStates(store, '101').map(r => [r.fingerprint, r]));
+  const statesAfter1 = Object.fromEntries((await listCaretakingFindingStates(store, '101')).map(r => [r.fingerprint, r]));
   assert.equal(statesAfter1['docs:known-dismissed:docs/old.md'].state, 'dismissed');
   assert.equal(statesAfter1['dx:known-snoozed:Makefile'].state, 'open');
   assert.equal(statesAfter1['testing:open-gap:src/a.ts'].state, 'open');
 
   // Verify links: manual #1564 preserved, agent_detected #1570 added, excluded #999 NOT added
-  const links1 = listGoalLinks(store, '101', goalRes.goal.id);
+  const links1 = (await listGoalLinks(store, '101', goalRes.goal.id));
   assert.deepEqual(
     links1.map(l => `${l.object_type}:${l.object_ref}:${l.source}`).sort(),
     ['issue:1564:manual', 'pr:1570:agent_detected'],
   );
-  assert.equal(listGoalSnapshots(store, goalRes.goal.id).length, 1);
+  assert.equal((await listGoalSnapshots(store, goalRes.goal.id)).length, 1);
 
   // Adopt testing:open-gap referencing run1 as source_run_id (makes run1 protected from pruning!)
-  const adoptedGoal = createCaretakingGoal(store, '101', 'user:1', {
+  const adoptedGoal = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'improvement',
     title: '补齐 src/a.ts 单测',
     dimension_key: 'testing',
     finding_fingerprint: 'testing:open-gap:src/a.ts',
     source_run_id: run1Row.id,
-  });
+  }));
   assert.equal(adoptedGoal.created, true);
 
   // Run 2 & Run 3 to test pruning & resolved finding transition
-  const run2Row = ensureRunForTask(store, '101', 'task_r2', { triggerSource: 'schedule', status: 'running', baseBranch: 'main', headSha: '2'.repeat(40) });
-  store.run("UPDATE project_caretaking_runs SET created_at='2026-01-02T00:00:00.000Z' WHERE id=?", run2Row.id);
-  commitCaretakingRunSucceeded(store, '101', run2Row.id, {
+  const run2Row = (await ensureRunForTask(store, '101', 'task_r2', { triggerSource: 'schedule', status: 'running', baseBranch: 'main', headSha: '2'.repeat(40) }));
+  await seed(store, "UPDATE project_caretaking_runs SET created_at='2026-01-02T00:00:00.000Z' WHERE id=?", run2Row.id);
+  (await commitCaretakingRunSucceeded(store, '101', run2Row.id, {
     ...run1Snap,
     run_id: run2Row.id,
     task_id: 'task_r2',
@@ -556,15 +557,15 @@ test('commitCaretakingRunSucceeded syncs links/findings, retention preserves pro
     evaluated_at: '2026-01-02T00:00:00.000Z',
     findings: [],
     goal_assessments: [],
-  });
+  }));
   // Previously open dx:known-snoozed:Makefile is no longer reported -> becomes resolved; adopted stays adopted!
-  const statesAfter2 = Object.fromEntries(listCaretakingFindingStates(store, '101').map(r => [r.fingerprint, r]));
+  const statesAfter2 = Object.fromEntries((await listCaretakingFindingStates(store, '101')).map(r => [r.fingerprint, r]));
   assert.equal(statesAfter2['dx:known-snoozed:Makefile'].state, 'resolved');
   assert.equal(statesAfter2['testing:open-gap:src/a.ts'].state, 'adopted');
 
-  const run3Row = ensureRunForTask(store, '101', 'task_r3', { triggerSource: 'schedule', status: 'running', baseBranch: 'main', headSha: '3'.repeat(40) });
-  store.run("UPDATE project_caretaking_runs SET created_at='2026-01-03T00:00:00.000Z' WHERE id=?", run3Row.id);
-  commitCaretakingRunSucceeded(store, '101', run3Row.id, {
+  const run3Row = (await ensureRunForTask(store, '101', 'task_r3', { triggerSource: 'schedule', status: 'running', baseBranch: 'main', headSha: '3'.repeat(40) }));
+  await seed(store, "UPDATE project_caretaking_runs SET created_at='2026-01-03T00:00:00.000Z' WHERE id=?", run3Row.id);
+  (await commitCaretakingRunSucceeded(store, '101', run3Row.id, {
     ...run1Snap,
     run_id: run3Row.id,
     task_id: 'task_r3',
@@ -572,14 +573,14 @@ test('commitCaretakingRunSucceeded syncs links/findings, retention preserves pro
     evaluated_at: '2026-01-03T00:00:00.000Z',
     findings: [],
     goal_assessments: [],
-  });
+  }));
 
   // Prune with keepLatest=1 & beforeIso far in future: run3 (latest succeeded) and run1 (active goal source_run_id) MUST survive; run2 is pruned!
-  const pruned = pruneCaretakingRuns(store, { keepLatest: 1, beforeIso: '2026-06-01T00:00:00.000Z' });
+  const pruned = (await pruneCaretakingRuns(store, { keepLatest: 1, beforeIso: '2026-06-01T00:00:00.000Z' }));
   assert.equal(pruned.count, 1);
-  assert.ok(getCaretakingRun(store, '101', run1Row.id), 'active goal source_run_id must be preserved');
-  assert.equal(getCaretakingRun(store, '101', run2Row.id), null, 'unprotected old run2 is pruned');
-  assert.ok(getCaretakingRun(store, '101', run3Row.id), 'latest succeeded run3 must be preserved');
+  assert.ok((await getCaretakingRun(store, '101', run1Row.id)), 'active goal source_run_id must be preserved');
+  assert.equal((await getCaretakingRun(store, '101', run2Row.id)), null, 'unprotected old run2 is pruned');
+  assert.ok((await getCaretakingRun(store, '101', run3Row.id)), 'latest succeeded run3 must be preserved');
 
   // Orphan sweep removes stale unreferenced files and leaves referenced ones intact
   const orphanRunPath = join(store.caretakingDir, '101', 'runs', 'cr_orphan0001.json.gz');
@@ -589,35 +590,32 @@ test('commitCaretakingRunSucceeded syncs links/findings, retention preserves pro
   const twoHoursAgo = new Date(Date.now() - 2 * 3600_000);
   utimesSync(orphanRunPath, twoHoursAgo, twoHoursAgo);
   utimesSync(orphanTmpPath, twoHoursAgo, twoHoursAgo);
-  const swept = sweepOrphanCaretakingFiles(store, Date.now(), 3600_000);
+  const swept = (await sweepOrphanCaretakingFiles(store, Date.now(), 3600_000));
   assert.equal(swept.count, 2);
   assert.equal(existsSync(orphanRunPath), false);
   assert.equal(existsSync(orphanTmpPath), false);
-  assert.equal(existsSync(join(store.caretakingDir, getCaretakingGoal(store, '101', goalRes.goal.id).payload_path)), true);
+  assert.equal(existsSync(join(store.caretakingDir, (await getCaretakingGoal(store, '101', goalRes.goal.id)).payload_path)), true);
 
   // StorageReport measures caretaking directory bytes
   const report = new StorageReport(store);
   await report.refresh();
-  const view = report.view({ id: 'admin', role: 'super_admin', repositories: [] });
+  const view = await report.view({ id: 'admin', role: 'super_admin', repositories: [] });
   assert.ok(typeof view.host.known.caretaking === 'number' && view.host.known.caretaking > 0, 'StorageReport must account for caretakingDir bytes');
 
   // deleteGoal removes goal directory and reopens linked finding
-  deleteCaretakingGoal(store, '101', adoptedGoal.goal.id, 'user:1');
-  assert.equal(listCaretakingGoals(store, '101').length, 1);
+  (await deleteCaretakingGoal(store, '101', adoptedGoal.goal.id, 'user:1'));
+  assert.equal((await listCaretakingGoals(store, '101')).length, 1);
   assert.equal(existsSync(join(store.caretakingDir, '101', 'goals', adoptedGoal.goal.id)), false);
 
-  // deleteProjectRecords({ files: false }) inside savepoint leaves files intact; { files: true } cleans all 6 tables + disk dir
-  store.db.exec('SAVEPOINT dry_del');
-  try {
-    deleteProjectRecords(store, '101', { files: false });
-    assert.equal(store.get("SELECT count(*) n FROM project_caretaking_runs WHERE repository_id='101'").n, 0);
-    assert.equal(store.get("SELECT count(*) n FROM project_caretaking_goals WHERE repository_id='101'").n, 0);
-  } finally {
-    store.db.exec('ROLLBACK TO dry_del; RELEASE dry_del');
-  }
+  const rollback = new Error('rollback project removal');
+  await assert.rejects(store.pg.transaction(async sql => {
+    await removeProjectRecords(store, '101', { files: true });
+    assert.equal((await sql`SELECT count(*) AS n FROM project_caretaking_runs WHERE repository_id='101'`)[0].n, 0);
+    throw rollback;
+  }), rollback);
   assert.equal(existsSync(join(store.caretakingDir, '101')), true);
 
-  deleteProjectRecords(store, '101', { files: true });
+  await removeProjectRecords(store, '101', { files: true });
   for (const table of [
     'project_caretaking_settings',
     'project_caretaking_runs',
@@ -626,13 +624,13 @@ test('commitCaretakingRunSucceeded syncs links/findings, retention preserves pro
     'project_caretaking_goal_links',
     'project_caretaking_findings',
   ]) {
-    assert.equal(store.get(`SELECT count(*) n FROM ${table}`).n, 0, `${table} must be emptied on project deletion`);
+    assert.equal((await store.pg.sql`SELECT count(*)::int AS n FROM ${store.pg.sql(table)}`)[0].n, 0, `${table} must be emptied on project deletion`);
   }
   assert.equal(existsSync(join(store.caretakingDir, '101')), false, 'project caretaking directory must be deleted');
   void readFileSync;
 });
 
-test('F3: canonical object_ref normalization handles #N, pr#N, issue#N, and GitHub URLs across pin/exclude/validation', t => {
+test('F3: canonical object_ref normalization handles #N, pr#N, issue#N, and GitHub URLs across pin/exclude/validation', async t => {
   assert.equal(normalizeCaretakingObjectRef('pr', '1562'), '1562');
   assert.equal(normalizeCaretakingObjectRef('pr', '#1562'), '1562');
   assert.equal(normalizeCaretakingObjectRef('pr', 'pr#1562'), '1562');
@@ -644,27 +642,27 @@ test('F3: canonical object_ref normalization handles #N, pr#N, issue#N, and GitH
   assert.throws(() => normalizeCaretakingObjectRef('pr', 'issue#42'), err => err.status === 400 && err.code === 'caretaking_goal_link_invalid');
   assert.throws(() => normalizeCaretakingObjectRef('pr', 'not-a-number'), err => err.status === 400 && err.code === 'caretaking_goal_link_invalid');
 
-  const { store } = createStoreFixture(t);
-  const { goal } = createCaretakingGoal(store, '101', 'user:1', {
+  const { store } = await createStoreFixture(t);
+  const { goal } = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'milestone',
     title: '规范化目标链接回归测试',
     pinned_links: [{ object_type: 'issue', object_ref: 'https://github.com/acme/repo/issues/1564' }],
-  });
-  const initialLinks = listGoalLinks(store, '101', goal.id);
+  }));
+  const initialLinks = (await listGoalLinks(store, '101', goal.id));
   assert.equal(initialLinks.length, 1);
   assert.equal(initialLinks[0].object_ref, '1564');
 
   // Seed an agent_detected link for PR 1562, then exclude using `#1562` -> must delete the SQLite row and block validation leaks.
-  store.run(
+  await seed(store,
     `INSERT INTO project_caretaking_goal_links(goal_id,repository_id,object_type,object_ref,source,object_state,object_title,relation_note,updated_at)
      VALUES(?,'101','pr','1562','agent_detected','open','unrelated pr','误挂','2026-12-04T00:00:00Z')`,
     goal.id,
   );
-  const excluded = mutateCaretakingGoalLink(store, '101', goal.id, 'user:1', {
+  const excluded = (await mutateCaretakingGoalLink(store, '101', goal.id, 'user:1', {
     action: 'exclude',
     object_type: 'pr',
     object_ref: '#1562',
-  });
+  }));
   assert.equal(excluded.links.some(l => l.object_type === 'pr' && l.object_ref === '1562'), false, '#1562 exclude must remove bare 1562 agent_detected row');
   assert.equal(excluded.definition.excluded_links[0].object_ref, '1562');
   assert.equal(excluded.definition.excluded_links[0].object_number, 1562);

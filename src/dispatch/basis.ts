@@ -5,6 +5,7 @@ import { developmentLabel } from '../rules/service.js';
 import { actionsReport } from '../actions/safety.js';
 import { developmentApproved } from '../review/development.js';
 import { bindingLevel } from '../channels/service-bindings.js';
+import { appendHistory } from '../tasks/repo/history.js';
 
 /**
  * The basis of a development (#815). Starting development of an Issue the bot did not open is the Manager's decision, and
@@ -23,23 +24,22 @@ export type Basis =
 export const basisKinds = ['label', 'maintainer_request', 'project_rule'] as const;
 export interface BasisRefusal { code: string; reason: string }
 
-export function basisStorage(store: Store) {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS task_development_basis(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL,detail TEXT NOT NULL,recorded_at TEXT NOT NULL)`);
-}
 /** Keeps the basis with the task (and in its history), once. */
-export function recordBasis(store: Store, taskId: string, basis: Basis) {
+export async function recordBasis(store: Store, taskId: string, basis: Basis) {
   const now = new Date().toISOString(), detail = JSON.stringify(basis);
-  const inserted = store.run('INSERT OR IGNORE INTO task_development_basis VALUES(?,?,?,?)', taskId, basis.kind, detail, now);
-  if (inserted.changes) store.run('INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES(?,?,?,?,?)', taskId, 'development_basis', detail, now, 'framework');
+  await store.pg.transaction(async sql => {
+    const inserted = await sql`INSERT INTO task_development_basis (task_id, kind, detail, recorded_at) VALUES (${taskId}, ${basis.kind}, ${detail}, ${now})
+      ON CONFLICT DO NOTHING RETURNING task_id`;
+    if (inserted.length) await appendHistory(store, taskId, 'development_basis', detail, { createdAt: now, actor: 'framework' });
+  });
 }
-export function taskBasis(store: Store, taskId: string): Basis | null {
-  const row = store.hasTable('task_development_basis') ? store.get('SELECT detail FROM task_development_basis WHERE task_id=?', taskId) : undefined;
+export async function taskBasis(store: Store, taskId: string): Promise<Basis | null> {
+  const [row] = await store.pg.sql`SELECT detail FROM task_development_basis WHERE task_id=${taskId}`;
   try { return row ? JSON.parse(String(row.detail)) as Basis : null; } catch { return null; }
 }
 /** An Issue the bot filed itself (from an Actions failure): developing it changes nobody else's work, so it needs no basis. */
-export const ownIssue = (store: Store, repositoryId: string, number: number): Basis | null =>
-  actionsReport(store, repositoryId, number) ? { kind: 'own_issue', reason: 'Actions 失败提报的 Issue' } : null;
+export const ownIssue = async (store: Store, repositoryId: string, number: number): Promise<Basis | null> =>
+  await actionsReport(store, repositoryId, number) ? { kind: 'own_issue', reason: 'Actions 失败提报的 Issue' } : null;
 
 const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
 // Permissions GitHub reports that count as a maintainer: triage or higher.
@@ -52,7 +52,7 @@ const maintainer = new Set(['triage', 'write', 'maintain', 'admin']);
  */
 export async function verifyBasis(store: Store, repositoryId: string, number: number, value: any, github: () => Promise<GitHub>,
   prompt: { content: string; revision: string }, checked?: { label?: unknown; labeled_by?: unknown } | null): Promise<Basis | BasisRefusal> {
-  const own = ownIssue(store, repositoryId, number);
+  const own = await ownIssue(store, repositoryId, number);
   if (own) return own;
   const refused = (code: string, reason: string): BasisRefusal => ({ code, reason });
   if (!value || typeof value !== 'object' || !basisKinds.includes(value.kind))
@@ -68,7 +68,7 @@ export async function verifyBasis(store: Store, repositoryId: string, number: nu
   if (value.kind === 'label' && checked?.label && checked.labeled_by !== undefined) return { kind: 'label', label: String(checked.label), labeled_by: String(checked.labeled_by) };
   const client = await github();
   if (value.kind === 'label') {
-    const label = developmentLabel(store, repositoryId);
+    const label = await developmentLabel(store, repositoryId);
     const approved = await developmentApproved({ store, label: () => label, owned: () => { throw new Error('unused'); } }, client, { repository_id: repositoryId, kind: 'development.issue', object_number: number } as Row);
     return approved ? { kind: 'label', label, labeled_by: approved.labeled_by } : refused('development_basis_invalid', `Issue 上没有人加的「${label}」开发标签（App 加的不算）。`);
   }
@@ -85,8 +85,8 @@ export async function verifyBasis(store: Store, repositoryId: string, number: nu
 }
 export const isRefusal = (value: Basis | BasisRefusal): value is BasisRefusal => 'code' in value;
 /** The revision of the Manager's dispatch prompt a project_rule basis was checked against. */
-export function promptRevision(store: Store, repositoryId: string, content: string) {
-  const saved = store.get('SELECT revision FROM manager_dispatch_prompts WHERE repository_id=? ORDER BY revision DESC LIMIT 1', repositoryId);
+export async function promptRevision(store: Store, repositoryId: string, content: string) {
+  const [saved] = await store.pg.sql`SELECT revision FROM manager_dispatch_prompts WHERE repository_id=${repositoryId} ORDER BY revision DESC LIMIT 1`;
   return saved ? 'revision:' + saved.revision : 'builtin:' + sha(content).slice(0, 16);
 }
 
@@ -94,9 +94,9 @@ export function promptRevision(store: Store, repositoryId: string, content: stri
  * The basis of a task created outside dispatch that delivers a PR: a Feishu group acts with the grant its binding holds (the
  * speaker is never checked); anyone else acts on their own authority, which creation already checked.
  */
-export function requestBasis(store: Store, principal: string | null | undefined): Basis | null {
+export async function requestBasis(store: Store, principal: string | null | undefined): Promise<Basis | null> {
   if (!principal) return null;
-  const binding = store.hasTable('channel_service_bindings') ? store.get('SELECT chat_id,configured_by,permissions FROM channel_service_bindings WHERE principal_id=?', principal) : undefined;
+  const [binding] = await store.pg.sql`SELECT chat_id,configured_by,permissions FROM channel_service_bindings WHERE principal_id=${principal}`;
   if (!binding) return { kind: 'requester', principal };
   let level = 'custom';
   try { level = bindingLevel(JSON.parse(String(binding.permissions || '{}'))); } catch { level = 'custom'; }

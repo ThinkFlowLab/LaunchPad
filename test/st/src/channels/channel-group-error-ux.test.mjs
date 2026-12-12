@@ -13,6 +13,9 @@ import {
   GROUP_FAILURE_NOTICE_COOLDOWN_MS,
   MAINTAINER_FAILURE_ALERT_COOLDOWN_MS,
 } from '../../../../dist/channels/service.js';
+import { channelGet } from '../../../../dist/channels/repo.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const say = (res, content) => {
   res.setHeader('Content-Type', 'application/json');
@@ -29,10 +32,10 @@ const fail422 = (res, msg = 'model not found: deepseek-flash') => {
   res.writeHead(422, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: { message: msg } }));
 };
-const row = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const row = (f, receipt) => channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
 const indicator = (f, receipt, state) => until(
-  () => f.h.store.get('SELECT state FROM channel_reactions WHERE source_event=?', receipt.value.operation_id),
+  () => channelGet(f.h.store, 'SELECT state FROM channel_reactions WHERE source_event=?', receipt.value.operation_id),
   r => r?.state === state,
 );
 const ambient = (content, actor = 'ou_bob') => {
@@ -52,7 +55,7 @@ async function setupGroup(t, { participation = 'all', withMaintainerDm = true } 
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   f.chat = await boundGroup(f);
-  const binding = f.service.serviceBindings.get(f.chat.id);
+  const binding = await f.service.serviceBindings.get(f.chat.id);
   const saved = await f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] },
     participation,
@@ -73,7 +76,7 @@ test('non-direct group failures stay silent in the group while recording console
   const inbox = await done(f, msg);
   assert.deepEqual([inbox.state, inbox.error], ['failed', 'model_http_422']);
 
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns WHERE source_message=?', msg.value.operation_id);
+  const turn = await channelGet(f.h.store, 'SELECT * FROM channel_service_turns WHERE source_message=?', msg.value.operation_id);
   assert.equal(turn.state, 'failed');
   assert.equal(turn.error, 'model_http_422');
   assert.match(turn.error_detail, /返回 HTTP 422：model not found: deepseek-flash \(\[REDACTED\]\)/);
@@ -92,7 +95,7 @@ test('non-direct group failures stay silent in the group while recording console
   // Group chat receives zero error cards for non-direct triggers.
   await f.service.tick();
   assert.equal(sentTo(f, 'oc_group').length, 0);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:business-error'").n, 0);
+  assert.equal((await channelGet(f.h.store, "SELECT count(*) n FROM channel_outbox WHERE idempotency_key LIKE '%:business-error'")).n, 0);
 });
 
 test('direct @ failures send one minimal notice per cooldown window, reset cooldown on recovery, and throttle maintainer DM alerts', async t => {
@@ -119,7 +122,7 @@ test('direct @ failures send one minimal notice per cooldown window, reset coold
   await f.service.tick();
   assert.equal(sentTo(f, 'oc_group').length, 1, 'second failure within 5 min must not spam the group');
   assert.equal(sentTo(f, 'oc_owner_dm').length, 1, 'second failure within 15 min must not spam maintainer DM');
-  assert.equal(f.h.store.get("SELECT count(*) n FROM channel_service_turns WHERE state='failed' AND error='model_http_422'").n, 2);
+  assert.equal((await channelGet(f.h.store, "SELECT count(*) n FROM channel_service_turns WHERE state='failed' AND error='model_http_422'")).n, 2);
 
   // 3rd direct @ failure after 5-minute group cooldown expires (still inside 15-minute DM cooldown): group gets 2nd minimal notice, DM still 1.
   now += GROUP_FAILURE_NOTICE_COOLDOWN_MS + 1_000;
@@ -162,7 +165,7 @@ test('maintainer without a bound private chat degrades cleanly to console + audi
   await until(() => sentTo(f, 'oc_group').length === 1);
   assert.match(sentTo(f, 'oc_group')[0], /暂时遇到服务异常未能回复，请稍后再试或联系维护人处理。/);
   assert.equal(f.wire.sent.length, 1, 'no private-chat alert should be sent when maintainer has no bound DM');
-  const audit = f.h.store.get("SELECT * FROM audit WHERE action='channel.group_failure_alert.skipped' AND resource_id LIKE ?", `${f.chat.id}:%`);
+  const audit = await auditGet(f.h.store, "SELECT * FROM audit WHERE action='channel.group_failure_alert.skipped' AND resource_id LIKE ?", `${f.chat.id}:%`);
   assert.ok(audit, 'skipped maintainer alert should be audited');
   assert.equal(audit.repository_id, null);
   assert.match(String(audit.resource_id ?? ''), /model_http_422:no_personal_chat/);
@@ -186,7 +189,7 @@ test('an ambient turn that merges a direct @ message sends at most one minimal g
   const background = await post(f.h, f.id, ambient('后台讨论消息'));
   await until(() => executing);
   const directFollowup = await post(f.h, f.id, inGroup('顺便帮我查下这个问题', 'ou_bob'));
-  assert.equal(row(f, directFollowup).state, 'merged');
+  assert.equal((await row(f, directFollowup)).state, 'merged');
   held.release();
 
   assert.equal((await done(f, background)).state, 'failed');
@@ -212,7 +215,7 @@ test('a failing group schedule sends no error card to the group and alerts the m
   await f.admin(`/api/channels/schedules/${created.value.schedule.id}/run`, 'POST', {});
 
   const run = await until(
-    () => f.h.store.get('SELECT * FROM channel_schedule_runs WHERE schedule_id=?', created.value.schedule.id),
+    () => channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', created.value.schedule.id),
     r => r && r.state !== 'running',
   );
   assert.equal(run.state, 'failed');
@@ -230,14 +233,15 @@ test('queued group_failure_alert is refused at delivery if the maintainer accoun
 
   const asked = await post(f.h, f.id, inGroup('停用维护人前触发故障', 'ou_bob'));
   await f.service.tick();
-  await until(() => row(f, asked)?.state === 'failed');
-  const alertRow = f.h.store.get("SELECT * FROM channel_outbox WHERE idempotency_key LIKE 'group-failure-alert:%'");
+  await until(() => row(f, asked), r => r?.state === 'failed');
+  // The inbox row fails before the maintainer alert is queued.
+  const alertRow = await until(() => channelGet(f.h.store, "SELECT * FROM channel_outbox WHERE idempotency_key LIKE 'group-failure-alert:%'"));
   assert.ok(alertRow, 'maintainer alert should be queued in outbox');
 
   // Deactivate the maintainer before delivery executes -> guard must block delivery.
-  f.h.store.run('UPDATE users SET active=0 WHERE id=?', f.principal);
+  await seed(f.h.store, 'UPDATE users SET active=0 WHERE id=?', f.principal);
   await f.service.tick();
-  const after = f.h.store.get('SELECT state,last_error FROM channel_outbox WHERE id=?', alertRow.id);
+  const after = await channelGet(f.h.store, 'SELECT state,last_error FROM channel_outbox WHERE id=?', alertRow.id);
   assert.equal(after.state, 'failed');
   assert.equal(after.last_error, 'principal_inactive');
   assert.equal(sentTo(f, 'oc_owner_dm').length, 0);

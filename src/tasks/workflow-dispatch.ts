@@ -1,9 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
+import type { OldRow } from '../db/old-sql.js';
 import { fail, randomId, type Json } from '../core/security.js';
 import { Redactor, stop, TaskError } from '../agent/common.js';
 import { registeredRedactor } from '../core/redaction.js';
 import { GitHub } from '../github/client.js';
+import { resolveBotIdentity } from '../github/identity.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
 import { resolveWorkflowJobMetadata } from '../triggers/storage.js';
 import { taskInput } from '../storage/payloads.js';
@@ -74,47 +77,6 @@ export const dispatchWorkflowTool = {
 };
 
 export type BotWorkflowDispatchSource = 'task' | 'github_write' | 'schedule_guard';
-
-export function workflowDispatchStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS bot_workflow_dispatches(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      task_id TEXT,
-      trigger_id TEXT,
-      source TEXT NOT NULL DEFAULT 'task' CHECK(source IN ('task','github_write','schedule_guard')),
-      dispatch_key TEXT NOT NULL,
-      workflow TEXT NOT NULL,
-      workflow_basename TEXT NOT NULL,
-      ref TEXT NOT NULL,
-      inputs_digest TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL CHECK(state IN ('inflight','sent','failed','unknown')),
-      run_id INTEGER,
-      html_url TEXT,
-      dispatched_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_bot_workflow_dispatches_repo_run
-      ON bot_workflow_dispatches(repository_id, run_id);
-    CREATE INDEX IF NOT EXISTS idx_bot_workflow_dispatches_repo_match
-      ON bot_workflow_dispatches(repository_id, workflow_basename, ref, dispatched_at_ms DESC);
-    CREATE INDEX IF NOT EXISTS idx_bot_workflow_dispatches_task
-      ON bot_workflow_dispatches(task_id, state);
-  `);
-  const cols = new Set(store.all('PRAGMA table_info(bot_workflow_dispatches)').map(r => String(r.name)));
-  if (!cols.has('source')) {
-    store.db.exec("ALTER TABLE bot_workflow_dispatches ADD COLUMN source TEXT NOT NULL DEFAULT 'task'");
-  }
-  store.db.exec(`
-    UPDATE bot_workflow_dispatches
-       SET source='schedule_guard'
-     WHERE source='task' AND dispatch_key LIKE 'schedule_guard:%';
-    UPDATE bot_workflow_dispatches
-       SET source='github_write'
-     WHERE source='task' AND dispatch_key LIKE 'github_write:%';
-  `);
-}
 
 function basenameOfWorkflow(workflow: string): string {
   const clean = workflow.trim();
@@ -239,8 +201,7 @@ function isScheduleGuardDispatchRow(row: Row): boolean {
  * Task/github_write dispatches feed `exclude_bot_dispatched: true` anti-self-recursion, while `schedule_guard`
  * fallback dispatches keep `run_id` claim isolation without suppressing downstream event triggers.
  */
-export function recordBotWorkflowDispatch(store: Store, input: RecordBotWorkflowDispatchInput): string {
-  if (!store.hasTable('bot_workflow_dispatches')) return '';
+export async function recordBotWorkflowDispatch(store: Store, input: RecordBotWorkflowDispatchInput): Promise<string> {
   const id = `bwd_${randomId().slice(0, 16)}`;
   const nowIso = new Date(input.dispatchedAtMs).toISOString();
   const source = resolveDispatchSource(input);
@@ -250,7 +211,7 @@ export function recordBotWorkflowDispatch(store: Store, input: RecordBotWorkflow
       ? input.workflow
       : `.github/workflows/${input.workflow}`;
   const cleanRef = input.ref.replace(/^refs\/heads\//, '');
-  store.run(
+  await oldSql(store.pg).run(
     `INSERT INTO bot_workflow_dispatches
       (id, repository_id, task_id, trigger_id, source, dispatch_key, workflow, workflow_basename, ref,
        inputs_digest, state, run_id, html_url, dispatched_at_ms, created_at, updated_at)
@@ -290,15 +251,15 @@ export interface BotDispatchMatch {
  * Backfills `run_id` onto an unmatched dispatch row when correlated tightly so subsequent
  * `workflow_job` or redelivered webhooks match directly by `run_id`.
  */
-export function matchBotDispatchedWebhook(
+export async function matchBotDispatchedWebhook(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   nowMs = Date.now(),
-): BotDispatchMatch | null {
-  if (!store.hasTable('bot_workflow_dispatches')) return null;
+): Promise<BotDispatchMatch | null> {
   if (event !== 'workflow_run' && event !== 'workflow_job') return null;
+  const db = oldSql(store.pg);
   const p = payload as any;
   const runObj = event === 'workflow_run' ? p?.workflow_run : null;
   const jobObj = event === 'workflow_job' ? p?.workflow_job : null;
@@ -307,7 +268,7 @@ export function matchBotDispatchedWebhook(
 
   // 1. Exact run_id match against recorded dispatches.
   if (runId !== null) {
-    const exact = store.get(
+    const exact = await db.get(
       `SELECT id, task_id, trigger_id, source, dispatch_key
          FROM bot_workflow_dispatches
         WHERE repository_id=? AND run_id=? AND state IN ('inflight','sent','unknown')
@@ -325,8 +286,7 @@ export function matchBotDispatchedWebhook(
       };
     }
     if (
-      store.hasTable('actions_schedule_guard_dispatches')
-      && store.get(
+      await db.get(
         `SELECT 1 FROM actions_schedule_guard_dispatches
           WHERE repository_id=? AND dispatch_run_id=? AND state IN ('inflight','dispatched','unknown')
           LIMIT 1`,
@@ -346,7 +306,7 @@ export function matchBotDispatchedWebhook(
   }
 
   const resolvedJobMeta = event === 'workflow_job'
-    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
     : null;
   // For workflow_job with known trigger_event from cached workflow_run metadata, skip non-workflow_dispatch runs.
   if (event === 'workflow_job' && resolvedJobMeta?.trigger_event && resolvedJobMeta.trigger_event !== 'workflow_dispatch') {
@@ -371,13 +331,14 @@ export function matchBotDispatchedWebhook(
   // (excluding schedule_guard fallback rows so delayed-schedule fallbacks are never suppressed).
   const windowMin = runCreatedMs - 10 * 60_000;
   const windowMax = runCreatedMs + 60_000;
-  const candidates = store.all(
+  // ILIKE: SQLite's LIKE ignored the case of ASCII letters.
+  const candidates = await db.all(
     `SELECT id, task_id, trigger_id, workflow, workflow_basename, ref, run_id, dispatched_at_ms
        FROM bot_workflow_dispatches
       WHERE repository_id=?
         AND run_id IS NULL
         AND source <> 'schedule_guard'
-        AND dispatch_key NOT LIKE 'schedule_guard:%'
+        AND dispatch_key NOT ILIKE 'schedule_guard:%'
         AND state IN ('inflight','sent','unknown')
         AND dispatched_at_ms BETWEEN ? AND ?
       ORDER BY dispatched_at_ms DESC
@@ -388,10 +349,8 @@ export function matchBotDispatchedWebhook(
   );
   if (!candidates.length) return null;
 
-  const repoRow = store.get('SELECT account_id FROM repositories WHERE id=?', repositoryId);
-  const botActorId = repoRow && store.hasTable('github_actors')
-    ? store.get('SELECT actor_id FROM github_actors WHERE account_id=?', repoRow.account_id)?.actor_id
-    : null;
+  // The bot's actor id is known once GitHub reported it (null until then: no comparison).
+  const botActorId = (await resolveBotIdentity(store, repositoryId)).bot_actor_id;
   const webhookActorId = runObj?.triggering_actor?.id ?? runObj?.actor?.id ?? p?.sender?.id ?? null;
   // If we know BOTH the repository's bot actor_id AND the webhook's triggering actor_id and they differ,
   // this workflow_dispatch was started by a human or another account — do not treat it as bot-dispatched.
@@ -408,12 +367,14 @@ export function matchBotDispatchedWebhook(
   if (!matched) return null;
 
   if (runId !== null) {
-    store.run(
+    const claimed = await db.run(
       'UPDATE bot_workflow_dispatches SET run_id=?, updated_at=? WHERE id=? AND run_id IS NULL',
       runId,
       new Date(nowMs).toISOString(),
-      matched.id,
+      String(matched.id),
     );
+    // Another run's delivery may have claimed the candidate while the bot identity was read.
+    if (!claimed.changes && Number((await db.get('SELECT run_id FROM bot_workflow_dispatches WHERE id=?', String(matched.id)))?.run_id) !== runId) return null;
   }
   return {
     dispatch_id: String(matched.id),
@@ -467,12 +428,6 @@ async function lookupDispatchedRunBestEffort(
   dispatchedAtMs: number,
   lookupDelayMs: number,
 ): Promise<{ runId: number; htmlUrl: string | null } | null> {
-  const claimedIds = new Set(
-    store.all(
-      'SELECT run_id FROM bot_workflow_dispatches WHERE repository_id=? AND run_id IS NOT NULL',
-      repositoryId,
-    ).map(r => Number(r.run_id)),
-  );
   const attempts = lookupDelayMs > 0 ? 2 : 1;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt > 0 && lookupDelayMs > 0) {
@@ -490,6 +445,12 @@ async function lookupDispatchedRunBestEffort(
       return null;
     }
     const runs = Array.isArray(listing?.workflow_runs) ? listing.workflow_runs : [];
+    // The listed runs another dispatch already claimed, looked up by run rather than reading every claimed run id.
+    const listedIds = runs.map((r: any) => Number(r?.id)).filter((id: number) => Number.isSafeInteger(id) && id > 0);
+    const claimedIds = new Set(listedIds.length
+      ? (await store.pg.sql`SELECT run_id FROM bot_workflow_dispatches
+          WHERE repository_id=${repositoryId} AND run_id = ANY(${listedIds.map(String)}::bigint[])`).map(r => Number(r.run_id))
+      : []);
     const matching = runs
       .filter((r: any) => {
         const id = Number(r?.id);
@@ -537,10 +498,10 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
   const repoId = String(task.repository_id);
   const taskId = String(task.id);
 
-  if (!effectiveWrites(store, task).includes('workflow_dispatch')) {
-    const why = heldWriteRefusal(store, task, 'workflow_dispatch');
+  if (!(await effectiveWrites(store, task)).includes('workflow_dispatch')) {
+    const why = await heldWriteRefusal(store, task, 'workflow_dispatch');
     if (why && waitsForPermission(why.cause)) {
-      waitForPermission(store, task, 'workflow_dispatch', why);
+      await waitForPermission(store, task, 'workflow_dispatch', why);
     }
     return {
       error: 'delivery_not_granted',
@@ -605,53 +566,75 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
     return { error: sanitizedInputs.error, detail: sanitizedInputs.detail };
   }
 
-  // Idempotency replay check by (task_id, dispatch_key).
-  const existing = store.get(
-    'SELECT * FROM bot_workflow_dispatches WHERE task_id=? AND dispatch_key=? ORDER BY rowid DESC LIMIT 1',
-    taskId,
-    key,
-  );
-  if (existing) {
-    const usedCount = Number(
-      store.get("SELECT COUNT(*) AS count FROM bot_workflow_dispatches WHERE task_id=? AND state IN ('inflight','sent','unknown')", taskId)?.count ?? 0,
+  const workflowBasename = basenameOfWorkflow(normalizedWorkflow);
+  const triggerId = typeof parsedTaskInput?.event_trigger_id === 'string' ? parsedTaskInput.event_trigger_id : null;
+  const nowMs = opts.now ? opts.now() : Date.now();
+  const db = oldSql(store.pg);
+  // The replay check, the budget count and the in-flight row commit together, one call of the task at a time: two calls
+  // with one key, or for the last unit of the budget, never both dispatch. GitHub is called after the commit.
+  const claim: { existing?: OldRow; used: number; dispatchId?: string } = await store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'bot_workflow_dispatches:task:' + taskId}, 0))`;
+    // At most one row of a key is not failed (a call adds one only after the last one failed), and it is the newest one,
+    // which SQLite found by rowid.
+    const existing = await db.get(
+      "SELECT * FROM bot_workflow_dispatches WHERE task_id=? AND dispatch_key=? ORDER BY state = 'failed', dispatched_at_ms DESC LIMIT 1",
+      taskId,
+      key,
     );
-    if (existing.state === 'sent') {
-      const dispatchedIso = new Date(Number(existing.dispatched_at_ms)).toISOString();
-      const runId = existing.run_id != null ? Number(existing.run_id) : null;
-      return {
-        ok: true,
-        replayed: true,
-        dispatch_id: String(existing.id),
-        workflow: String(existing.workflow),
-        ref: String(existing.ref),
-        key,
-        dispatched_at: dispatchedIso,
-        dispatched_at_ms: Number(existing.dispatched_at_ms),
-        run_id: runId,
-        html_url: existing.html_url ? String(existing.html_url) : null,
-        remaining_dispatches: Math.max(0, policy.max_dispatches - usedCount),
-        subscribe_hint: {
-          events: ['workflow_run'],
-          workflow: String(existing.workflow_basename),
-          branch: String(existing.ref),
-          trigger_event: 'workflow_dispatch',
-          ...(runId ? { run_id: runId } : { created_after: dispatchedIso }),
-        },
-      };
-    }
-    if (existing.state === 'inflight' || existing.state === 'unknown') {
-      return {
-        error: 'workflow_dispatch_status_unknown',
-        dispatch_id: String(existing.id),
-        detail: 'A previous dispatch with this key is still in flight or has unknown GitHub confirmation. Inspect GitHub via github_read before dispatching with a new key.',
-      };
-    }
+    const used = Number(
+      (await db.get("SELECT COUNT(*) AS count FROM bot_workflow_dispatches WHERE task_id=? AND state IN ('inflight','sent','unknown')", taskId))?.count ?? 0,
+    );
+    if (existing && existing.state !== 'failed') return { existing, used };
+    if (used >= policy.max_dispatches) return { used };
+    const dispatchId = await recordBotWorkflowDispatch(store, {
+      repositoryId: repoId,
+      taskId,
+      triggerId,
+      source: 'task',
+      dispatchKey: key,
+      workflow: normalizedWorkflow,
+      ref: cleanRef,
+      inputsDigest: sanitizedInputs.digest,
+      state: 'inflight',
+      dispatchedAtMs: nowMs,
+    });
+    return { dispatchId, used };
+  });
+  const existing = claim.existing;
+  if (existing?.state === 'sent') {
+    const dispatchedIso = new Date(Number(existing.dispatched_at_ms)).toISOString();
+    const runId = existing.run_id != null ? Number(existing.run_id) : null;
+    return {
+      ok: true,
+      replayed: true,
+      dispatch_id: String(existing.id),
+      workflow: String(existing.workflow),
+      ref: String(existing.ref),
+      key,
+      dispatched_at: dispatchedIso,
+      dispatched_at_ms: Number(existing.dispatched_at_ms),
+      run_id: runId,
+      html_url: existing.html_url ? String(existing.html_url) : null,
+      remaining_dispatches: Math.max(0, policy.max_dispatches - claim.used),
+      subscribe_hint: {
+        events: ['workflow_run'],
+        workflow: String(existing.workflow_basename),
+        branch: String(existing.ref),
+        trigger_event: 'workflow_dispatch',
+        ...(runId ? { run_id: runId } : { created_after: dispatchedIso }),
+      },
+    };
   }
-
-  const usedBefore = Number(
-    store.get("SELECT COUNT(*) AS count FROM bot_workflow_dispatches WHERE task_id=? AND state IN ('inflight','sent','unknown')", taskId)?.count ?? 0,
-  );
-  if (usedBefore >= policy.max_dispatches) {
+  if (existing) {
+    return {
+      error: 'workflow_dispatch_status_unknown',
+      dispatch_id: String(existing.id),
+      detail: 'A previous dispatch with this key is still in flight or has unknown GitHub confirmation. Inspect GitHub via github_read before dispatching with a new key.',
+    };
+  }
+  const usedBefore = claim.used;
+  const dispatchId = claim.dispatchId;
+  if (dispatchId === undefined) {
     return {
       error: 'workflow_dispatch_budget_exhausted',
       used: usedBefore,
@@ -660,32 +643,16 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
     };
   }
 
-  const workflowBasename = basenameOfWorkflow(normalizedWorkflow);
-  const triggerId = typeof parsedTaskInput?.event_trigger_id === 'string' ? parsedTaskInput.event_trigger_id : null;
-  const nowMs = opts.now ? opts.now() : Date.now();
-  const dispatchId = recordBotWorkflowDispatch(store, {
-    repositoryId: repoId,
-    taskId,
-    triggerId,
-    source: 'task',
-    dispatchKey: key,
-    workflow: normalizedWorkflow,
-    ref: cleanRef,
-    inputsDigest: sanitizedInputs.digest,
-    state: 'inflight',
-    dispatchedAtMs: nowMs,
-  });
-
   const github = new GitHub(store, repository, redactor, guard, apiUrl);
   github.purpose = 'workflow_dispatch';
   try {
     await github.connect(true, undefined, { actions: 'write' });
     await guard();
     // Re-check live write permission right before sending.
-    if (!effectiveWrites(store, task).includes('workflow_dispatch')) {
-      store.run("UPDATE bot_workflow_dispatches SET state='failed', updated_at=? WHERE id=?", new Date().toISOString(), dispatchId);
-      const why = heldWriteRefusal(store, task, 'workflow_dispatch');
-      if (why && waitsForPermission(why.cause)) waitForPermission(store, task, 'workflow_dispatch', why);
+    if (!(await effectiveWrites(store, task)).includes('workflow_dispatch')) {
+      await db.run("UPDATE bot_workflow_dispatches SET state='failed', updated_at=? WHERE id=?", new Date().toISOString(), dispatchId);
+      const why = await heldWriteRefusal(store, task, 'workflow_dispatch');
+      if (why && waitsForPermission(why.cause)) await waitForPermission(store, task, 'workflow_dispatch', why);
       stop('delivery_not_granted', 'waiting_permission');
     }
 
@@ -726,19 +693,23 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
     }
 
     const dispatchedIso = new Date(nowMs).toISOString();
-    store.run(
-      "UPDATE bot_workflow_dispatches SET state='sent', run_id=?, html_url=?, updated_at=? WHERE id=?",
-      runId,
-      htmlUrl,
-      new Date().toISOString(),
-      dispatchId,
-    );
-    store.audit(
-      'role:' + taskActingRole(store, task),
-      'actions.workflow_dispatch',
-      `${normalizedWorkflow}@${cleanRef}${runId ? ` #${runId}` : ''} (${reason.slice(0, 120)})`,
-      repoId,
-    );
+    const actingRole = await taskActingRole(store, task);
+    // The audit commits with the receipt it reports.
+    await store.pg.transaction(async () => {
+      await db.run(
+        "UPDATE bot_workflow_dispatches SET state='sent', run_id=?, html_url=?, updated_at=? WHERE id=?",
+        runId,
+        htmlUrl,
+        new Date().toISOString(),
+        dispatchId,
+      );
+      store.audit(
+        'role:' + actingRole,
+        'actions.workflow_dispatch',
+        `${normalizedWorkflow}@${cleanRef}${runId ? ` #${runId}` : ''} (${reason.slice(0, 120)})`,
+        repoId,
+      );
+    });
 
     const usedAfter = usedBefore + 1;
     return {
@@ -763,7 +734,7 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
   } catch (error) {
     if (error instanceof TaskError) {
       const unknown = error.code === 'github_response_unknown';
-      store.run(
+      await db.run(
         'UPDATE bot_workflow_dispatches SET state=?, updated_at=? WHERE id=?',
         unknown ? 'unknown' : 'failed',
         new Date().toISOString(),
@@ -778,7 +749,7 @@ export async function executeTaskWorkflowDispatch(opts: ExecuteTaskWorkflowDispa
         ...(unknown ? { instruction: 'The dispatch may have reached GitHub. Inspect GitHub via github_read before dispatching again.' } : {}),
       };
     }
-    store.run("UPDATE bot_workflow_dispatches SET state='failed', updated_at=? WHERE id=?", new Date().toISOString(), dispatchId);
+    await db.run("UPDATE bot_workflow_dispatches SET state='failed', updated_at=? WHERE id=?", new Date().toISOString(), dispatchId);
     throw error;
   } finally {
     await github.revokeTokens('workflow_dispatch');

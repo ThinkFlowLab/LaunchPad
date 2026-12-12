@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -17,6 +17,7 @@ import { runTeam } from '../../../../dist/roles/team.js';
 import { roleWorkspaces } from '../../../../dist/roles/workspace.js';
 import { roleApi } from '../../../../dist/roles/api.js';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const call = (name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id: 'call_' + randomBytes(6).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 const receipts = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(typeof m.content === 'string' ? m.content : m.content.map(c => c.text ?? '').join('')));
@@ -24,7 +25,7 @@ const parameter = (body, tool, name) => body.tools.find(t => t.function.name ===
 const devText = '## What changed\n\nThe fixture file now says delivered.\n\n## Verification\n\n`printf ok` printed ok.\n\n## Risk\n\nNone known.';
 
 async function fixture(t, respond, options = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-delivery-text-')), store = new Store(':memory:', randomBytes(32)), manager = new LocalManager('101', root), bodies = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-delivery-text-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root), bodies = [];
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw); bodies.push(body);
@@ -32,15 +33,15 @@ async function fixture(t, respond, options = {}) {
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/text','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/text','o','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'text fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'Say delivered', scope: ['fixture.txt'], criteria: ['The file says delivered'], endpoint: 'reviewable_pull_request' });
-  roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })) });
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+  await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'text fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'Say delivered', scope: ['fixture.txt'], criteria: ['The file says delivered'], endpoint: 'reviewable_pull_request' });
+  await roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })) });
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
   const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
   await workspace.call('init', { type: 'workspace_init' });
   await workspace.write('seed-write', 'fixture.txt', Buffer.from('baseline\n'));
@@ -123,6 +124,6 @@ test('Manager can complete a tiny delivery directly without delegating and recor
   });
   await f.run();
   assert.deepEqual(f.published.map(c => [c.summary, c.change_title]), [[devText, 'Tiny direct edit']]);
-  assert.equal(f.store.get("SELECT count(*) n FROM task_runs WHERE task_id='t' AND role='dev'").n, 0);
-  assert.equal(f.store.get("SELECT count(*) n FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").n, 1);
+  assert.equal(copyGet(f.store, "SELECT count(*) n FROM task_runs WHERE task_id='t' AND role='dev'").n, 0);
+  assert.equal(copyGet(f.store, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").n, 1);
 });

@@ -3,6 +3,8 @@ import type { ChannelService } from './service.js';
 import type { Json } from '../core/security.js';
 import { configuredRedactor, publicText } from '../core/redaction.js';
 import type { Store } from '../storage/database.js';
+import { channelRun } from './repo.js';
+import { channelAll, channelGet } from './repo.js';
 type Connection = Pick<WSClient, 'start' | 'close' | 'getConnectionStatus'>;
 /** A terminal long connection retries at 1s, 2s, 4s … capped at five minutes: every attempt logs in to Feishu. */
 const maxRebuildDelayMs = 5 * 60 * 1000;
@@ -27,8 +29,13 @@ export class ChannelConnections {
   // Terminal failures are remembered per connector so a bad app secret does not rebuild (and re-authenticate) every tick.
   private readonly rebuilds = new Map<string, { attempts: number; revision: number; nextAttempt: number }>();
   constructor(readonly service: ChannelService, private readonly create: (options: ConstructorParameters<typeof WSClient>[0]) => Connection = options => new WSClient(options)) {}
-  reconcile(now = Date.now()): void {
-    const store = this.service.store, rows = store.all("SELECT * FROM channel_connectors WHERE enabled=1 AND transport='websocket' AND application_type='enterprise'");
+  private reconciling: Promise<void> = Promise.resolve();
+  /** One pass at a time: a pass awaits its writes, and two interleaved passes would both open a missing socket. */
+  reconcile(now = Date.now()): Promise<void> {
+    return this.reconciling = this.reconciling.catch(() => {}).then(() => this.reconcileOnce(now));
+  }
+  private async reconcileOnce(now: number): Promise<void> {
+    const store = this.service.store, rows = (await channelAll(store, "SELECT * FROM channel_connectors WHERE enabled=1 AND transport='websocket' AND application_type='enterprise'"));
     // A socket the SDK already gave up on is rebuilt on a later tick, after one tick that keeps `failed` visible.
     const retry = new Set<string>();
     for (const [id, socket] of this.sockets) {
@@ -36,7 +43,7 @@ export class ChannelConnections {
         socket.client.close({ force: true }); this.sockets.delete(id);
         // A disabled connector or a new credential revision starts over with a clean retry schedule.
         this.rebuilds.delete(id);
-        store.run("UPDATE channel_connectors SET connection_state='idle' WHERE id=?", id);
+        await channelRun(store, "UPDATE channel_connectors SET connection_state='idle' WHERE id=?", id);
       } else {
         const state = socket.client.getConnectionStatus().state;
         if (state === 'failed') {
@@ -46,7 +53,7 @@ export class ChannelConnections {
           // only re-saving the credentials brings the channel back. `failed`/`last_error` stay for the console, and
           // the next tick builds a fresh client instead of rebuilding inside this one.
           socket.client.close({ force: true }); this.sockets.delete(id);
-          store.run("UPDATE channel_connectors SET last_error='channel_connection_failed',connection_state='failed' WHERE id=?", id);
+          await channelRun(store, "UPDATE channel_connectors SET last_error='channel_connection_failed',connection_state='failed' WHERE id=?", id);
           this.scheduleRebuild(id, socket.revision, now);
           retry.add(id); continue;
         }
@@ -54,11 +61,11 @@ export class ChannelConnections {
           // A healthy socket (including one that recovered by itself) forgets earlier terminal attempts.
           this.rebuilds.delete(id);
           if (socket.state !== state) {
-            for (const chat of store.all("SELECT id FROM channel_chats WHERE connector_id=? AND state='active'", id)) this.service.ledger.resync(chat.id);
+            for (const chat of (await channelAll(store, "SELECT id FROM channel_chats WHERE connector_id=? AND state='active'", id))) await this.service.ledger.resync(chat.id);
           }
         }
         socket.state = state;
-        store.run('UPDATE channel_connectors SET connection_state=? WHERE id=? AND connection_state<>?', state, id, state);
+        await channelRun(store, 'UPDATE channel_connectors SET connection_state=? WHERE id=? AND connection_state<>?', state, id, state);
       }
     }
     for (const c of rows) {
@@ -66,7 +73,7 @@ export class ChannelConnections {
       const wait = this.rebuilds.get(c.id);
       if (wait && wait.revision !== c.revision) this.rebuilds.delete(c.id);
       else if (wait && now < wait.nextAttempt) continue;
-      const ref = store.get('SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref);
+      const ref = (await channelGet(store, 'SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref));
       if (!ref) continue;
       const secret = store.secrets.open(ref.sealed, 'channel-credential:' + c.credential_ref);
       // SDK diagnostics may include request configuration: the console keeps only our stable health codes, the log redacted text.
@@ -81,8 +88,8 @@ export class ChannelConnections {
       }]));
       const dispatcher = new EventDispatcher({ logger }).register(handlers);
       this.sockets.set(c.id, { revision: c.revision, client });
-      store.run("UPDATE channel_connectors SET connection_state='connecting' WHERE id=?", c.id);
-      void client.start({ eventDispatcher: dispatcher }).catch(() => {
+      await channelRun(store, "UPDATE channel_connectors SET connection_state='connecting' WHERE id=?", c.id);
+      void client.start({ eventDispatcher: dispatcher }).catch(async () => {
         // Defense in depth: the pinned SDK resolves start() for connection failures, so this path is not the one that
         // recovers #533; if a future version does reject, release the client before dropping it like the failed-state
         // path above does.
@@ -91,7 +98,7 @@ export class ChannelConnections {
         // A rejected start is the same terminal outcome, so it shares the retry schedule (wall clock, since the
         // rejection arrives after the reconcile tick that created the client).
         this.scheduleRebuild(c.id, c.revision, Date.now());
-        store.run("UPDATE channel_connectors SET last_error='channel_connection_failed',connection_state='failed' WHERE id=?", c.id);
+        await channelRun(store, "UPDATE channel_connectors SET last_error='channel_connection_failed',connection_state='failed' WHERE id=?", c.id);
       });
     }
   }

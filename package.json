@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && npm run build --workspace=bot-public-dashboard",
-    "check": "tsc -p tsconfig.json --noEmit && node scripts/check-runtime.mjs",
+    "check": "tsc -p tsconfig.json --noEmit && node scripts/check-runtime.mjs && node scripts/check-floating-promises.mjs",
     "start": "node dist/main.js",
     "test": "npm run build && node test/framework/test-sets.mjs",
     "test:e2e": "npm run build && playwright test -c test/e2e/playwright.config.mjs",
@@ -35,6 +35,7 @@
     "dompurify": "3.4.17",
     "jose": "^6.2.13",
     "marked": "18.2.0",
+    "postgres": "4.2.0",
     "ssh2": "1.17.0",
     "yaml": "2.9.0"
   },

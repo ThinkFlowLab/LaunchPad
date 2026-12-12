@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { commandTimeoutLimit, commandTool, resolveCommandTimeout, retimeCommandTool, runCommand } from '../../../../dist/agent/command.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed as seedTable } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -20,6 +20,7 @@ import { runRequest } from '../../../../dist/tasks/request.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function runCommandTeam(workspace, { finishName = 'submit_delivery', devDefault = 180, observerDefault = 120, milestone } = {}) {
   const { store, task, redactor, guard } = workspace;
@@ -56,7 +57,7 @@ const commandArgs = [{ command: 'printf default' }, { command: 'printf explicit'
 const receipts = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(typeof m.content === 'string' ? m.content : m.content.map(c => c.text ?? '').join('')));
 
 async function fixture(t, backend, kind, respond) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-command-policy-')), store = new Store(':memory:', randomBytes(32)), manager = new LocalManager('101', root), commands = [], bodies = [], logs = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-command-policy-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root), commands = [], bodies = [], logs = [];
   const original = manager.call.bind(manager);
   manager.call = async (method, path, input, timeout) => { if (input?.request?.type === 'workspace_command') commands.push(input.request); return original(method, path, input, timeout); };
   const model = createServer(async (req, res) => {
@@ -67,16 +68,16 @@ async function fixture(t, backend, kind, respond) {
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', kind, 'running', 'command fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', kind, 'running', 'command fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
   const records = new TaskRecords(store);
-  records.contract('t', { goal: 'Observe commands', scope: ['fixture'], criteria: ['Use actual observations'], endpoint: 'report' });
-  roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, controller: { entries: { review: true, development: true, request: true } }, roles: ['manager', 'dev', 'qa', 'reviewer'].map(role_id => ({ role_id, harness_ref: { id: role_id === 'manager' ? 'scripted' : backend } })) });
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, log => logs.push(log));
+  await records.contract('t', { goal: 'Observe commands', scope: ['fixture'], criteria: ['Use actual observations'], endpoint: 'report' });
+  await roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, controller: { entries: { review: true, development: true, request: true } }, roles: ['manager', 'dev', 'qa', 'reviewer'].map(role_id => ({ role_id, harness_ref: { id: role_id === 'manager' ? 'scripted' : backend } })) });
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, log => logs.push(log));
   await workspace.call('init', { type: 'workspace_init' });
   await workspace.write('seed-write', 'fixture.txt', Buffer.from('baseline'));
   const seed = await workspace.call('seed-commit', { type: 'workspace_command', command: 'git init -q && git add fixture.txt && git -c user.name=Fixture -c user.email=fixture@example.test commit -qm baseline', timeout_ms: 10000 });
@@ -126,7 +127,7 @@ test('command timeouts validate configuration and explicit values, clamp with a 
 for (const backend of ['scripted', 'pi']) {
   test(`independent QA forwards timeout and background options (${backend})`, { skip: backend === 'pi' && skipPi, timeout: 90000 }, async t => {
     const f = await fixture(t, backend, 'task.request', body => nextCommand(body) ?? call('submit_acceptance', pass));
-    f.records.submit('t', [{ kind: 'report', reference: 'report.md', version: 'v1', content: 'observed' }], [], {});
+    await f.records.submit('t', [{ kind: 'report', reference: 'report.md', version: 'v1', content: 'observed' }], [], {});
     assert.equal((await evaluateDelivery(f.store, f.task, f.workspace, f.redactor, f.guard)).outcome, 'pass');
     assertCommands(f, 120);
   });
@@ -159,14 +160,14 @@ test('request execution forwards timeout and background options (scripted driver
   t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections(); }));
   const url = 'http://127.0.0.1:' + github.address().port;
   await fetch(url + '/fixture/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ github_token: 'fixture-github-token' }) });
-  f.store.run("UPDATE accounts SET type='bot_account',credentials=? WHERE id='a'", f.store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
-  f.store.run("UPDATE repositories SET full_name='fixture/project-101',owner_id='10' WHERE id='101'");
+  await seedTable(f.store, "UPDATE accounts SET type='bot_account',credentials=? WHERE id='a'", f.store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
+  await seedTable(f.store, "UPDATE repositories SET full_name='fixture/project-101',owner_id='10' WHERE id='101'");
   const input = JSON.stringify({ request: 'Observe commands', contract: { goal: 'Observe commands', scope: ['report'], criteria: ['Observed'], endpoint: 'report' } });
-  f.store.run("UPDATE tasks SET input=?,claim_token='claim',head_sha=? WHERE id='t'", input, 'a'.repeat(40));
-  f.store.run("INSERT INTO task_claims VALUES('t','101','claim','now')");
-  f.task = f.store.get("SELECT * FROM tasks WHERE id='t'");
+  await seedTable(f.store, "UPDATE tasks SET input=?,claim_token='claim',head_sha=? WHERE id='t'", input, 'a'.repeat(40));
+  await seedTable(f.store, "INSERT INTO task_claims VALUES('t','101','claim','now')");
+  f.task = copyGet(f.store, "SELECT * FROM tasks WHERE id='t'");
   await runRequest(f.store, f.manager, f.task, f.redactor, f.guard, () => {}, url + '/github');
-  assert.equal(f.store.get("SELECT status FROM tasks WHERE id='t'").status, 'completed');
+  assert.equal(copyGet(f.store, "SELECT status FROM tasks WHERE id='t'").status, 'completed');
   assertCommands(f, 180);
 });
 test('observer delegation forwards timeout and background options (scripted driver)', { timeout: 90000 }, async t => {
@@ -205,7 +206,7 @@ for(const backend of ['scripted','pi'])test(`QA consumes a complete large comman
     return call('submit_acceptance',pass);
   });
 
-  f.records.submit('t',[{kind:'report',reference:'report.md',version:'v1',content:'observed'}],[],{});
+  await f.records.submit('t',[{kind:'report',reference:'report.md',version:'v1',content:'observed'}],[],{});
   try{assert.equal((await evaluateDelivery(f.store,f.task,f.workspace,f.redactor,f.guard)).outcome,'pass');}catch(error){t.diagnostic(JSON.stringify(f.bodies.slice(1,3).map(b=>receipts(b).slice(-3).map(r=>({keys:Object.keys(r),error:r.error,file:r.file,position:r.position,eof:r.eof,exit_code:r.exit_code})))));throw error;}assert.ok(observed?.file);
   assert.equal(f.commands.filter(c=>c.command.includes('800000')).length,1,'paging must not repeat the command');
 });
@@ -250,8 +251,8 @@ test('#1121 configurable project and role command_timeout_seconds budgets overri
   });
   const actor = { id: 'owner', role: 'project_admin', repositories: ['101'] };
   await management(f.store, actor, 'PATCH', new URL('http://local/api/repositories/101/policy'), { command_timeout_seconds: 900 });
-  const currentRoles = roleApi(f.store, actor, 'GET', new URL('http://local/api/repositories/101/roles'), {}).configuration;
-  roleApi(f.store, actor, 'PUT', new URL('http://local/api/repositories/101/roles'), {
+  const currentRoles = (await roleApi(f.store, actor, 'GET', new URL('http://local/api/repositories/101/roles'), {})).configuration;
+  await roleApi(f.store, actor, 'PUT', new URL('http://local/api/repositories/101/roles'), {
     expected_revision: currentRoles.revision,
     roles: [{ role_id: 'reviewer', harness_ref: { id: 'scripted' }, budget_policy_ref: { id: 'bounded', command_timeout_seconds: 1200 } }],
   });
@@ -281,22 +282,22 @@ test('#1121 review: a configured timeout keeps the entry description of QA, requ
 // #1320 review: the transport bound counts the JSON-encoded request, so escaping (quotes, newlines) counts again on top
 // of the command's own byte length. A command inside the declared 64 KiB could therefore be refused by the manager as
 // runner_request_too_large while the turn only saw execution_interrupted and restarted. These tests pin the named answer.
-function transportWorkspace(t, call) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-command-transport-')), store = new Store(':memory:', randomBytes(32));
+async function transportWorkspace(t, call) {
+  const root = mkdtempSync(join(tmpdir(), 'bot-command-transport-')), store = await openStore(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)',
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/commands','o','a')");
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)',
     't', '101', 'task.request', 'running', 'transport fixture', '{}', 1, 1, randomBytes(24).toString('hex'));
   const manager = { call };
-  const workspace = new Workspace(store, manager, store.get("SELECT * FROM tasks WHERE id='t'"), new Redactor(), async () => {}, () => {});
+  const workspace = new Workspace(store, manager, copyGet(store, "SELECT * FROM tasks WHERE id='t'"), new Redactor(), async () => {}, () => {});
   return { store, manager, workspace };
 }
 
 test('a dense-escaped 65 KiB command now fits transport, while a request over the 8 MiB transport limit is refused by name', async t => {
   const { runnerRequestLimit } = await import('../../../../dist/agent/command.js');
   const forwarded = [];
-  const f = transportWorkspace(t, async (_method, _path, body) => {
+  const f = await transportWorkspace(t, async (_method, _path, body) => {
     forwarded.push(body);
     return { ok: true, result: { exit_code: 0, output: 'ok' } };
   });
@@ -310,7 +311,7 @@ test('a dense-escaped 65 KiB command now fits transport, while a request over th
   assert.equal(forwarded.length, 2);
 
   // Requests exceeding the 8 MiB transport bound are refused locally before calling the manager.
-  const guarded = transportWorkspace(t, async () => { throw new Error('the manager must not be asked to carry a request that cannot arrive'); });
+  const guarded = await transportWorkspace(t, async () => { throw new Error('the manager must not be asked to carry a request that cannot arrive'); });
   const oversized = '"'.repeat(Math.floor(runnerRequestLimit / 2) + 1024);
   const result = await guarded.workspace.call('transport-over', { type: 'workspace_command', command: oversized, timeout_ms: 10000 });
   assert.equal(result.error, 'runner_request_too_large');
@@ -321,7 +322,7 @@ test('a dense-escaped 65 KiB command now fits transport, while a request over th
 
 test('a runner answer that names the command limit keeps its limit and length in the tool result', async t => {
   const answer = { ok: false, error: 'command_too_long', limit: 65536, length: 70000, detail: 'The command is 70000 bytes; the limit is 65536 bytes.' };
-  const f = transportWorkspace(t, async () => answer);
+  const f = await transportWorkspace(t, async () => answer);
   const result = await f.workspace.call('over', { type: 'workspace_command', command: 'x'.repeat(70000), timeout_ms: 10000 });
   assert.deepEqual([result.error, result.limit, result.length], ['command_too_long', 65536, 70000]);
 });

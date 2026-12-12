@@ -5,21 +5,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
 import { AssistantComputers, abandonAfterMs, assistantDefaults, maxHoldersPerOwner } from '../../../../manager/assistant-computers.mjs';
 import { Projects } from '../../../../manager/projects.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { ManagerError } from '../../../../manager/docker.mjs';
 import { ManagerClient } from '../../../../dist/projects/service.js';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
 
 const hex = n => randomBytes(n).toString('hex'), opId = () => hex(24);
 const fence = 'f'.repeat(64);
-function fixture(t, extra = {}) {
+async function fixture(t, extra = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'assistant-computers-')), homes = join(directory, 'homes'); mkdirSync(homes);
   const docker = new FakeDocker(); docker.homesMount = homes; docker.info = { NCPU: 8, MemTotal: 32 * 1024 ** 3 };
-  const db = new DatabaseSync(':memory:'), computers = new AssistantComputers({ docker, db, deployment: 'fixture', image: 'approved', homes, ...extra });
-  t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const db = await managerDatabase(t), computers = new AssistantComputers({ docker, db, deployment: 'fixture', image: 'approved', homes, ...extra });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   // The control plane creates an owner's generation directory before it asks for the computer.
   const home = (owner, generation = 1) => mkdirSync(join(homes, owner, 'home-' + generation), { recursive: true });
   const owner = (generation = 1) => { const id = hex(16); home(id, generation); return id; };
@@ -28,7 +28,7 @@ function fixture(t, extra = {}) {
 }
 
 test('an assistant computer is a hardened container with isolated egress by default whose only persistent mount is its owner HOME generation', async t => {
-  const f = fixture(t), id = f.owner(), turn = opId();
+  const f = await fixture(t), id = f.owner(), turn = opId();
   const ready = await f.acquire(id, turn);
   assert.deepEqual([ready.state, ready.reused, ready.computer.state, ready.computer.turn, ready.computer.egress], ['ready', false, 'busy', turn, true]);
   const created = f.docker.containers.get(f.computers.name(id)), host = created.HostConfig;
@@ -71,7 +71,7 @@ test('an assistant computer is a hardened container with isolated egress by defa
 });
 
 test('ensureNetwork validates Internal and enable_icc on reuse and recreates misconfigured assistant networks', async t => {
-  const f = fixture(t), id = f.owner(), networkName = f.computers.networkName();
+  const f = await fixture(t), id = f.owner(), networkName = f.computers.networkName();
   // A misconfigured network (ICC not disabled) with our deployment labels is recreated with ICC disabled.
   f.docker.networks.set(networkName, { Labels: f.computers.networkLabels(), Internal: false, Options: { 'com.docker.network.bridge.enable_icc': 'true' } });
   await f.acquire(id, 'turn-recreate');
@@ -93,7 +93,7 @@ test('ensureNetwork validates Internal and enable_icc on reuse and recreates mis
 });
 
 test('a later turn reuses the idle container; a changed fence, HOME generation or mode replaces it', async t => {
-  const f = fixture(t), id = f.owner();
+  const f = await fixture(t), id = f.owner();
   await f.acquire(id, 'turn-1');
   assert.deepEqual(await f.computers.release(id, { turn: 'turn-1' }), { state: 'idle', released: true });
   assert.deepEqual(f.docker.runs.slice(-2).map(r => r.type), ['reap', 'journal_clear'], 'the turn\'s processes end and its journal is cleared');
@@ -120,7 +120,7 @@ test('a later turn reuses the idle container; a changed fence, HOME generation o
 });
 
 test('operations need the turn holding the computer and an allowlisted runner type', async t => {
-  const f = fixture(t), id = f.owner();
+  const f = await fixture(t), id = f.owner();
   await f.acquire(id, 'turn-1');
   const ran = await f.computers.execute(id, { turn: 'turn-1', operation_id: opId(), request: { type: 'command', command: 'true', timeout_ms: 5000 } });
   assert.equal(ran.ok, true);
@@ -146,7 +146,7 @@ test('operations need the turn holding the computer and an allowlisted runner ty
 });
 
 test('idle, lifetime and abandoned computers are removed; a busy one is never cut short', async t => {
-  const f = fixture(t), idle = f.owner(), busy = f.owner(), running = f.owner();
+  const f = await fixture(t), idle = f.owner(), busy = f.owner(), running = f.owner();
   for (const [id, turn] of [[idle, 'a'], [busy, 'b'], [running, 'c']]) await f.acquire(id, turn);
   await f.computers.release(idle, { turn: 'a' });
   assert.equal(await f.computers.check(), 0);
@@ -173,7 +173,7 @@ test('idle, lifetime and abandoned computers are removed; a busy one is never cu
 
 test('same-owner concurrent turns share one container with scoped reap, per-holder timeout/reconcile, and concurrency cap (#1491)', async t => {
   const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
-  const f = fixture(t, { maxHoldersPerOwner: 3, globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) }), id = f.owner();
+  const f = await fixture(t, { maxHoldersPerOwner: 3, globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) }), id = f.owner();
   const wsConsole = opId(), wsFeishu = opId(), wsTimer = opId();
   assert.equal(maxHoldersPerOwner, 8);
 
@@ -294,7 +294,7 @@ test('same-owner concurrent turns share one container with scoped reap, per-hold
 });
 
 test('at capacity the idle computer used longest ago gives way; otherwise owners wait in arrival order', async t => {
-  const f = fixture(t), [a, b, c, d] = [f.owner(), f.owner(), f.owner(), f.owner()];
+  const f = await fixture(t), [a, b, c, d] = [f.owner(), f.owner(), f.owner(), f.owner()];
   await f.computers.setSettings({ max_containers: 2 });
   await f.acquire(a, 'ta'); await f.acquire(b, 'tb');
   assert.deepEqual(await f.acquire(c, 'tc'), { state: 'queued', reason: 'capacity', position: 1 });
@@ -313,7 +313,7 @@ test('at capacity the idle computer used longest ago gives way; otherwise owners
 });
 
 test('reconcile keeps only the computers of turns the control plane still runs; a restart removes leftovers', async t => {
-  const f = fixture(t), [a, b, c] = [f.owner(), f.owner(), f.owner()];
+  const f = await fixture(t), [a, b, c] = [f.owner(), f.owner(), f.owner()];
   await f.acquire(a, 'ta'); await f.acquire(b, 'tb'); await f.acquire(c, 'tc'); await f.computers.release(c, { turn: 'tc' });
   assert.deepEqual(await f.computers.reconcile({ turns: ['ta'] }), { removed: 2 });
   assert.deepEqual([...f.computers.leases.keys()], [a]);
@@ -329,7 +329,7 @@ test('reconcile keeps only the computers of turns the control plane still runs; 
 });
 
 test('removing a computer that is still going away waits for that removal instead of failing', async t => {
-  const f = fixture(t), id = f.owner();
+  const f = await fixture(t), id = f.owner();
   await f.acquire(id, 'turn'); await f.computers.release(id, { turn: 'turn' });
   // Docker answers a second DELETE of a container whose removal is still in progress with HTTP 409.
   const request = f.docker.request.bind(f.docker); let open, deleting = false; const gate = new Promise(resolve => { open = resolve; });
@@ -347,7 +347,7 @@ test('removing a computer that is still going away waits for that removal instea
 });
 
 test('creation fails clearly and leaves nothing behind', async t => {
-  const f = fixture(t), id = f.owner(), missing = hex(16);
+  const f = await fixture(t), id = f.owner(), missing = hex(16);
   await assert.rejects(f.acquire(missing, 't'), /assistant_home_missing/);
   // An owner directory replaced by a symlink is refused, not followed.
   const linked = hex(16); mkdirSync(join(f.homes, 'target', 'home-1'), { recursive: true }); symlinkSync(join(f.homes, 'target'), join(f.homes, linked));
@@ -365,12 +365,12 @@ test('creation fails clearly and leaves nothing behind', async t => {
   await assert.rejects(f.acquire(id, 't'), /runner_not_ready/);
   await new Promise(resolve => setImmediate(resolve)); await Promise.all([...f.computers.removing.values()]);
   assert.deepEqual([f.computers.leases.size, f.docker.containers.size], [0, 0]);
-  const noVolume = fixture(t); noVolume.docker.homesMount = '/elsewhere';
+  const noVolume = await fixture(t); noVolume.docker.homesMount = '/elsewhere';
   await assert.rejects(noVolume.acquire(noVolume.owner(), 't'), /assistant_homes_unavailable/);
 });
 
 test('an idle computer stays half an hour; a stored old default follows the new one, a chosen value stays (#1254)', async t => {
-  const f = fixture(t), id = f.owner();
+  const f = await fixture(t), id = f.owner();
   assert.equal(assistantDefaults.idle_minutes, 30);
   await f.acquire(id, 'a'); await f.computers.release(id, { turn: 'a' });
   // Twenty idle minutes, past the old five-minute default: the next turn still reuses the container.
@@ -381,46 +381,32 @@ test('an idle computer stays half an hour; a stored old default follows the new 
   await f.computers.release(id, { turn: 'b' });
   f.computers.leases.get(id).used -= 30 * 60_000;
   assert.equal(await f.computers.check(), 1);
-  // Earlier versions stored every value on any save, defaults included: their idle 5 minutes follows the new 30m default,
-  // and #1555 migrates legacy per-assistant baseline keys (cpus/memory_mb/pids/egress) out so assistant computers inherit unified global defaults.
-  const db = new DatabaseSync(':memory:'); t.after(() => db.close());
-  db.exec('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
-  db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ ...assistantDefaults, idle_minutes: 5, memory_mb: 1024, tmp_mb: 4096 }));
-  const start = () => new AssistantComputers({ docker: f.docker, db, deployment: 'fixture', image: 'approved', homes: f.homes });
-  assert.deepEqual([start().settings().idle_minutes, start().settings().memory_mb, start().settings().tmp_mb], [30, 16384, 4096]);
-  assert.equal(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_idle_default'").get().value).replaced, 5, 'the replaced value is kept');
-  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_unified_computer_defaults'").get().value).migrated_overrides, { cpus: 2, memory_mb: 1024, pids: 1024, egress: true });
-  // A value saved from now on is kept across restarts, five minutes included, and only assistant-unique keys are persisted.
+  // A value saved is kept across restarts, five minutes included; only the keys saved are stored. (The settings of an
+  // earlier SQLite manager are converted once by its import: test/st/src/db/import-manager.test.mjs.)
+  const start = () => new AssistantComputers({ docker: f.docker, db: f.db, deployment: 'fixture', image: 'approved', homes: f.homes });
   await start().setSettings({ idle_minutes: 5 });
-  assert.equal(start().settings().idle_minutes, 5);
-  assert.deepEqual(JSON.parse(db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value), { idle_minutes: 5, max_containers: 20, max_lifetime_minutes: 240, tmp_mb: 4096, workspace_mb: 20480 });
-  const fresh = fixture(t);
-  await fresh.computers.setSettings({ max_containers: 30 });
-  assert.deepEqual(JSON.parse(fresh.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value), { max_containers: 30 });
-  // A stored value other than the old default was a choice.
-  const chosen = new DatabaseSync(':memory:'); t.after(() => chosen.close());
-  chosen.exec('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
-  chosen.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ idle_minutes: 7 }));
-  assert.equal(new AssistantComputers({ docker: f.docker, db: chosen, deployment: 'fixture', image: 'approved', homes: f.homes }).settings().idle_minutes, 7);
+  assert.equal((await start().settings()).idle_minutes, 5);
+  await start().setSettings({ max_containers: 30 });
+  assert.deepEqual((await f.db.sql`SELECT value FROM settings WHERE key = 'assistant_computers'`)[0].value, { idle_minutes: 5, max_containers: 30 });
   // The settings view tells whether this manager has the HOME volume, without which no computer can be created.
   assert.equal((await f.computers.settingsView()).homes, true);
-  const noVolume = fixture(t); noVolume.docker.homesMount = '/elsewhere';
+  const noVolume = await fixture(t); noVolume.docker.homesMount = '/elsewhere';
   assert.equal((await noVolume.computers.settingsView()).homes, false);
 });
 
 test('settings are bounded and unified global defaults + scratch limits apply from the next turn; removal during creation removes the new container', async t => {
   const globalBaseline = { cpus: 2, memory_mb: 16384, pids: 1024, egress: true };
-  const f = fixture(t, { globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) });
+  const f = await fixture(t, { globalEnvironment: () => ({ image: 'approved', env: {}, defaults: { ...globalBaseline } }) });
   const view = await f.computers.settingsView();
   assert.deepEqual([view.settings, view.host, view.inherited_from_global], [assistantDefaults, { cpus: 8, memory_mb: 32768 }, ['cpus', 'memory_mb', 'pids', 'egress']]);
   for (const bad of [{}, { idle_minutes: 0 }, { max_containers: 1.5 }, { max_lifetime_minutes: 5 }, { cpus: 2 }, { memory_mb: 4096 }, { pids: 512 }, { egress: false },
     { tmp_mb: 1.5 }, { workspace_mb: 70000 }, { runtime: 'runc' }, { other: 1 }])
     await assert.rejects(f.computers.setSettings(bad), /invalid_assistant_settings/, JSON.stringify(bad));
   // A runtime or legacy baseline key saved by an earlier version is dropped: every computer runs on Docker's default runtime and unified baseline.
-  f.db.prepare("INSERT INTO settings VALUES('assistant_computers',?)").run(JSON.stringify({ idle_minutes: 7, runtime: 'io.containerd.runc.v2', cpus: 1 }));
-  assert.deepEqual(f.computers.settings(), { ...assistantDefaults, idle_minutes: 7 });
+  await f.db.sql`INSERT INTO settings VALUES ('assistant_computers', ${JSON.stringify({ idle_minutes: 7, runtime: 'io.containerd.runc.v2', cpus: 1 })}::text::jsonb)`;
+  assert.deepEqual(await f.computers.settings(), { ...assistantDefaults, idle_minutes: 7 });
   assert.equal((await f.computers.setSettings({ idle_minutes: 10 })).settings.idle_minutes, 10);
-  const storedAfterSave = JSON.parse(f.db.prepare("SELECT value FROM settings WHERE key='assistant_computers'").get().value);
+  const storedAfterSave = (await f.db.sql`SELECT value FROM settings WHERE key = 'assistant_computers'`)[0].value;
   assert.equal(storedAfterSave.runtime, undefined);
   assert.equal(storedAfterSave.cpus, undefined);
   // New global baseline resources/egress + assistant scratch limits: the running turn keeps its computer; the owner's next turn replaces the idle one with the new limits.
@@ -463,9 +449,10 @@ test('settings are bounded and unified global defaults + scratch limits apply fr
 });
 
 test('the manager API serves assistant computers to the control plane', async t => {
-  const f = fixture(t), directory = mkdtempSync(join(tmpdir(), 'assistant-api-'));
-  const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker: f.docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => { projects.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  const f = await fixture(t), directory = mkdtempSync(join(tmpdir(), 'assistant-api-'));
+  const projects = new Projects({ db: f.db, data: directory, docker: f.docker, deployment: 'fixture', image: 'approved' });
+  f.db.beforeClose(() => projects.trajectories.settle());
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const token = randomBytes(32), created = createManagerServer({ projects, token, assistants: f.computers });
   created.server.listen(0, '127.0.0.1'); await new Promise(r => created.server.once('listening', r)); await created.recovered;
   t.after(() => created.server.close());

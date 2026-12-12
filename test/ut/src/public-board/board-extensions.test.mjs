@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import {
   BOARD_EXTENSION_LIMITS,
   createBoardExtension,
@@ -41,8 +41,8 @@ import {
   unpackBoardBundlePartToDir,
 } from '../../../../dist/public-board/extension-runner.js';
 
-function memStore(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+async function memStore(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
   return store;
 }
@@ -80,9 +80,9 @@ test('validateBoardExtensionSlug, command, output_dir, and routing_mode enforce 
 });
 
 test('independent board scripts store enforces path safety, case-conflict, symlinks, size, fail-closed secrets, and revision tracking', async t => {
-  const store = memStore(t);
-  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
-  store.run(`INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
+  const store = await memStore(t);
+  await seed(store, `INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','App','github_app','1','{}','2026-01-01T00:00:00Z')`);
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
   const boardDir = mkdtempSync(join(tmpdir(), 'board-scripts-ut-'));
   t.after(() => rmSync(boardDir, { recursive: true, force: true }));
 
@@ -251,7 +251,7 @@ test('LPBB1 bundle pack/unpack round-trips multi-part static sites, encodes exec
   );
 });
 
-test('webhook matching (including push paths glob), cooldown coalescing, and cron skip-misfire scheduling work deterministically', t => {
+test('webhook matching (including push paths glob), cooldown coalescing, and cron skip-misfire scheduling work deterministically', async t => {
   assert.equal(matchesBranchPattern('release/1.2', 'release/*'), true);
   assert.equal(matchesBranchPattern('release/v1.0', 'release/v1.*'), true);
   assert.equal(matchesBranchPattern('release/v1x0', 'release/v1.*'), false);
@@ -298,14 +298,14 @@ test('webhook matching (including push paths glob), cooldown coalescing, and cro
   assert.equal(pushMiss, null);
 
   // Full store test for cooldown coalescing + Cron skip misfire.
-  const store = memStore(t);
-  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
-  store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  const store = await memStore(t);
+  await seed(store, `INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','App','github_app','1','{}','2026-01-01T00:00:00Z')`);
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES('acc1','101','1','octo/hello','10','octo',0,1,'2026-01-01T00:00:00Z')`);
 
   // Without an independent public board origin, enabling a static tab fails with 409 board_origin_required,
   // while saving a disabled draft succeeds and webhook/schedule triggers stay inert.
-  assert.throws(
+  await assert.rejects(
     () => createBoardExtension(store, '101', {
       slug: 'e2e',
       title: 'E2E',
@@ -314,28 +314,25 @@ test('webhook matching (including push paths glob), cooldown coalescing, and cro
     }, 'u1'),
     err => err?.status === 409 && err?.code === 'board_origin_required',
   );
-  const draftWithoutOrigin = createBoardExtension(store, '101', {
+  const draftWithoutOrigin = await createBoardExtension(store, '101', {
     slug: 'draft-only',
     title: 'Draft Only',
     enabled: false,
     command: 'node build.mjs',
   }, 'u1');
   assert.equal(draftWithoutOrigin.enabled, false);
-  assert.equal(boardExtensionWebhook(store, 'acc1', 'push', {
+  assert.equal((await boardExtensionWebhook(store, 'acc1', 'push', {
     ref: 'refs/heads/main',
     after: 'b'.repeat(40),
     repository: { id: 101 },
     commits: [{ added: ['docs/index.md'], modified: [], removed: [] }],
-  }, { now: 100_000 }).length, 0);
-  assert.equal(claimDueExtensionTriggers(store, 200_000).length, 0);
+  }, { now: 100_000 })).length, 0);
+  assert.equal((await claimDueExtensionTriggers(store, 200_000)).length, 0);
 
   // Configure independent board origin to unlock enabled static tabs and triggers.
-  store.run(
-    "INSERT INTO settings(key, value) VALUES('public_board.origin', ?)",
-    JSON.stringify({ origin: 'https://boards.example.com', checked_at: '2026-01-01T00:00:00Z' }),
-  );
+  await store.settings.set('public_board.origin', { origin: 'https://boards.example.com', checked_at: '2026-01-01T00:00:00Z' });
 
-  const created = createBoardExtension(store, '101', {
+  const created = await createBoardExtension(store, '101', {
     slug: 'docs',
     title: 'Docs',
     command: 'npm run build',
@@ -348,8 +345,8 @@ test('webhook matching (including push paths glob), cooldown coalescing, and cro
     },
   }, 'u1');
 
-  store.run('UPDATE public_board_extensions SET last_collected_at=100000, next_scheduled_at=9999999999999 WHERE id=?', created.id);
-  const matched = boardExtensionWebhook(store, 'acc1', 'push', {
+  await seed(store, 'UPDATE public_board_extensions SET last_collected_at=100000, next_scheduled_at=9999999999999 WHERE id=?', created.id);
+  const matched = await boardExtensionWebhook(store, 'acc1', 'push', {
     ref: 'refs/heads/main',
     after: 'b'.repeat(40),
     repository: { id: 101 },
@@ -357,8 +354,8 @@ test('webhook matching (including push paths glob), cooldown coalescing, and cro
   }, { now: 110_000 });
   assert.deepEqual(matched, [created.id]);
 
-  assert.equal(claimDueExtensionTriggers(store, 120_000).length, 0);
-  const claimed1 = claimDueExtensionTriggers(store, 160_000);
+  assert.equal((await claimDueExtensionTriggers(store, 120_000)).length, 0);
+  const claimed1 = await claimDueExtensionTriggers(store, 160_000);
   assert.equal(claimed1.length, 1);
   assert.equal(claimed1[0].triggerKind, 'webhook');
   assert.equal(claimed1[0].triggerRef, 'push:' + 'b'.repeat(12));
@@ -367,15 +364,15 @@ test('webhook matching (including push paths glob), cooldown coalescing, and cro
   const oneAm = Date.UTC(2026, 11, 3, 1, 0, 0);
   const nineThirty = Date.UTC(2026, 11, 3, 9, 30, 0);
   const tenAm = Date.UTC(2026, 11, 3, 10, 0, 0);
-  store.run('UPDATE public_board_extensions SET next_scheduled_at=?, last_collected_at=NULL WHERE id=?', oneAm, created.id);
-  const claimedCron = claimDueExtensionTriggers(store, nineThirty);
+  await seed(store, 'UPDATE public_board_extensions SET next_scheduled_at=?, last_collected_at=NULL WHERE id=?', oneAm, created.id);
+  const claimedCron = await claimDueExtensionTriggers(store, nineThirty);
   assert.equal(claimedCron.length, 1);
   assert.equal(claimedCron[0].triggerKind, 'schedule');
-  assert.equal(Number(store.get('SELECT next_scheduled_at FROM public_board_extensions WHERE id=?', created.id).next_scheduled_at), tenAm);
-  assert.equal(claimDueExtensionTriggers(store, nineThirty + 1000).length, 0);
+  assert.equal(Number(copyGet(store, 'SELECT next_scheduled_at FROM public_board_extensions WHERE id=?', created.id).next_scheduled_at), tenAm);
+  assert.equal((await claimDueExtensionTriggers(store, nineThirty + 1000)).length, 0);
 });
 
-test('runtime input enforces 50 MiB project-admin / 200 MiB super-admin ceilings and independent origin gate on enable', t => {
+test('runtime input enforces 50 MiB project-admin / 200 MiB super-admin ceilings and independent origin gate on enable', async t => {
   assert.equal(parseBoardExtensionRuntimeInput({ max_output_bytes: 50 * 1024 * 1024 }, undefined, { isSuperAdmin: false }).max_output_bytes, 50 * 1024 * 1024);
   assert.throws(
     () => parseBoardExtensionRuntimeInput({ max_output_bytes: 80 * 1024 * 1024 }, undefined, { isSuperAdmin: false }),
@@ -393,119 +390,20 @@ test('runtime input enforces 50 MiB project-admin / 200 MiB super-admin ceilings
   );
 
   // Creating enabled tab without independent origin fails with 409 board_origin_required; disabled draft succeeds.
-  const store = memStore(t);
-  store.run(`INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')`);
-  store.run(`INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
+  const store = await memStore(t);
+  await seed(store, `INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','App','github_app','1','{}','2026-01-01T00:00:00Z')`);
+  await seed(store, `INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','octo/hello','10','acc1')`);
 
-  assert.throws(
+  await assert.rejects(
     () => createBoardExtension(store, '101', { slug: 'docs', title: 'Docs', command: 'npm run build', enabled: true }, 'u1'),
     err => err?.status === 409 && err?.code === 'board_origin_required',
   );
-  const draft = createBoardExtension(store, '101', { slug: 'docs', title: 'Docs', command: 'npm run build', enabled: false }, 'u1');
+  const draft = await createBoardExtension(store, '101', { slug: 'docs', title: 'Docs', command: 'npm run build', enabled: false }, 'u1');
   assert.equal(draft.enabled, false);
   assert.equal(draft.command, 'npm run build');
 
-  assert.throws(
+  await assert.rejects(
     () => updateBoardExtension(store, '101', 'docs', { expected_revision: 1, enabled: true }, 'u1'),
     err => err?.status === 409 && err?.code === 'board_origin_required',
   );
-});
-
-test('SQLite startup migration smoothly converts legacy declarative/versioned tables to single static-site mode idempotently', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-migrate-ut-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'legacy.sqlite');
-
-  // Seed a legacy SQLite DB with old render_mode / active_version / public_board_extension_versions / runs.version schema.
-  const raw = new DatabaseSync(dbPath);
-  raw.exec(`
-    CREATE TABLE public_board_extensions(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL,
-      slug TEXT NOT NULL,
-      title TEXT NOT NULL,
-      sort_order INTEGER NOT NULL DEFAULT 100,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      render_mode TEXT NOT NULL DEFAULT 'declarative',
-      active_version INTEGER NOT NULL DEFAULT 1,
-      latest_version INTEGER NOT NULL DEFAULT 1,
-      revision INTEGER NOT NULL DEFAULT 1,
-      triggers_json TEXT NOT NULL DEFAULT '{}',
-      runtime_json TEXT NOT NULL DEFAULT '{}',
-      next_scheduled_at INTEGER,
-      pending_trigger_json TEXT,
-      pending_trigger_at INTEGER,
-      last_collected_at INTEGER,
-      last_status TEXT,
-      last_error TEXT,
-      created_by TEXT NOT NULL,
-      updated_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(repository_id, slug)
-    );
-    CREATE TABLE public_board_extension_versions(
-      extension_id TEXT NOT NULL,
-      version INTEGER NOT NULL,
-      content_hash TEXT NOT NULL,
-      entry_command TEXT NOT NULL,
-      files_json TEXT NOT NULL,
-      file_count INTEGER NOT NULL DEFAULT 0,
-      total_bytes INTEGER NOT NULL DEFAULT 0,
-      summary TEXT NOT NULL DEFAULT '',
-      created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      PRIMARY KEY(extension_id, version)
-    );
-    CREATE TABLE public_board_extension_runs(
-      id TEXT PRIMARY KEY,
-      extension_id TEXT NOT NULL,
-      repository_id TEXT NOT NULL,
-      version INTEGER NOT NULL,
-      mode TEXT NOT NULL,
-      trigger_kind TEXT NOT NULL,
-      trigger_ref TEXT,
-      status TEXT NOT NULL,
-      started_at INTEGER,
-      finished_at INTEGER,
-      duration_ms INTEGER,
-      output_bytes INTEGER NOT NULL DEFAULT 0,
-      output_files INTEGER NOT NULL DEFAULT 0,
-      log_excerpt TEXT,
-      preview_json TEXT,
-      error_code TEXT,
-      error_message TEXT,
-      created_at TEXT NOT NULL
-    );
-  `);
-  raw.prepare(`INSERT INTO public_board_extensions(id,repository_id,slug,title,sort_order,enabled,render_mode,active_version,latest_version,revision,triggers_json,runtime_json,created_by,updated_by,created_at,updated_at)
-    VALUES('ext-legacy','101','e2e','Legacy E2E',10,1,'custom_app',2,2,3,'{}','{"timeout_seconds":120,"checkout_default_branch":true}','u1','u1','2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')`).run();
-  raw.prepare(`INSERT INTO public_board_extension_versions(extension_id,version,content_hash,entry_command,files_json,file_count,total_bytes,summary,created_by,created_at)
-    VALUES('ext-legacy',1,'h1','python3 v1.py','[]',1,10,'v1','u1','2026-01-01T00:00:00Z')`).run();
-  raw.prepare(`INSERT INTO public_board_extension_versions(extension_id,version,content_hash,entry_command,files_json,file_count,total_bytes,summary,created_by,created_at)
-    VALUES('ext-legacy',2,'h2','bash "$BOARD_SCRIPTS_DIR/v2.sh"','[]',1,12,'v2','u1','2026-01-02T00:00:00Z')`).run();
-  raw.prepare(`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,version,mode,trigger_kind,status,output_bytes,output_files,created_at)
-    VALUES('run-1','ext-legacy','101',2,'publish','manual','succeeded',2048,4,'2026-01-02T01:00:00Z')`).run();
-  raw.close();
-
-  // First open migrates smoothly.
-  const store1 = new Store(dbPath, Buffer.alloc(32, 8));
-  assert.equal(store1.hasTable('public_board_extension_versions'), false);
-  const extRow = store1.get('SELECT * FROM public_board_extensions WHERE id=?', 'ext-legacy');
-  assert.equal(extRow.command, 'bash "$BOARD_SCRIPTS_DIR/v2.sh"');
-  assert.equal(extRow.routing_mode, 'static');
-  assert.equal(extRow.output_dir, null);
-  assert.equal('render_mode' in extRow, false);
-  assert.equal('active_version' in extRow, false);
-  const runRow = store1.get('SELECT * FROM public_board_extension_runs WHERE id=?', 'run-1');
-  assert.equal(runRow.status, 'succeeded');
-  assert.equal(runRow.output_bytes, 2048);
-  assert.equal('version' in runRow, false);
-  store1.close();
-
-  // Second open is completely idempotent.
-  const store2 = new Store(dbPath, Buffer.alloc(32, 8));
-  t.after(() => store2.close());
-  assert.equal(store2.hasTable('public_board_extension_versions'), false);
-  assert.equal(store2.get('SELECT command FROM public_board_extensions WHERE id=?', 'ext-legacy').command, 'bash "$BOARD_SCRIPTS_DIR/v2.sh"');
 });

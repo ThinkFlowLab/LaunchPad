@@ -6,6 +6,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, testPassword, fixtureClient } from '../../../fixtures/helpers.mjs';
 import { InstallationSync } from '../../../../dist/app/installations.js';
+import { seed } from '../../../fixtures/store.mjs';
 
 function makePem() {
   return generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
@@ -39,7 +40,7 @@ test('GET /api/github/connections aggregates Bot -> Organization -> Repository t
       webhook_secret: webhookSecret,
       token: undefined,
     });
-    h.store.run("UPDATE accounts SET scope_owner_id='5001' WHERE id=?", appB.id);
+    await seed(h.store, "UPDATE accounts SET scope_owner_id='5001' WHERE id=?", appB.id);
 
     // 3) Token bot account covering org beta (owner_id 5002, 1 repo) plus a bound project not yet synced into installed_repositories.
     const botC = await account(admin, {
@@ -51,46 +52,39 @@ test('GET /api/github/connections aggregates Bot -> Organization -> Repository t
 
     const now = '2026-12-05T06:00:00.000Z';
     // Trusted org acme (5001)
-    h.store.run(
-      'INSERT INTO trusted_organizations(owner_id,owner_login,model_id,capability_ceiling,trusted_by,trusted_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+    await seed(h.store, 'INSERT INTO trusted_organizations(owner_id,owner_login,model_id,capability_ceiling,trusted_by,trusted_at,updated_at) VALUES(?,?,?,?,?,?,?)',
       '5001', 'acme', null, 'issue', 'administrator', now, now,
     );
 
     // Authoritative installation archives for appA: active acme (701), zero-repo active empty-org (702), deleted old-org (703)
-    h.store.run(
-      `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
+    await seed(h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
        VALUES('github.com/1001/701','github.com','1001','701',?,'5001','Organization','acme','selected','{"contents":"write","issues":"write","pull_requests":"write","statuses":"write","actions":"write","checks":"write","metadata":"read"}','["issues","pull_request","issue_comment","pull_request_review","pull_request_review_comment","check_run","check_suite","status","workflow_run","push","release"]','active','complete',3,2,1,?,?)`,
       appA.id, now, now,
     );
-    h.store.run(
-      `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
+    await seed(h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
        VALUES('github.com/1001/702','github.com','1001','702',?,'5003','Organization','empty-org','selected','{"contents":"read"}','[]','active','complete',1,1,1,?,?)`,
       appA.id, now, now,
     );
-    h.store.run(
-      `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
+    await seed(h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
        VALUES('github.com/1001/703','github.com','1001','703',?,'5004','Organization','old-org','all','{}','[]','deleted','complete',2,2,1,?,?)`,
       appA.id, now, now,
     );
 
     // Orphan archive installation whose App (9999) is no longer registered.
-    h.store.run(
-      `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
+    await seed(h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,repository_selection,permissions,events,status,completeness,revision,scope_version,permissions_version,last_success_at,updated_at)
        VALUES('github.com/9999/801','github.com','9999','801','deleted-account','5099','Organization','orphan-org','selected','{}','[]','suspended','stale',1,1,1,NULL,?)`,
       now,
     );
 
     // Archive repositories for appA / 701
-    h.store.run(
-      `INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    await seed(h.store, `INSERT INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
        VALUES('github.com/1001/701','101','acme/alpha','5001','acme',1,1,?),
              ('github.com/1001/701','102','acme/beta','5001','acme',0,1,?)`,
       now, now,
     );
 
     // Installed repositories for appA, appB (without github_installations archive row), and botC
-    h.store.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?,'101','701','acme/alpha','5001','acme',1,1,?,'{"contents":"write"}','["issues"]',?),
              (?,'102','701','acme/beta','5001','acme',0,1,?,'{"contents":"write"}','["issues"]',?),
              (?,'101','750','acme/alpha','5001','acme',1,1,?,'{"contents":"write"}','["issues"]',?),
@@ -102,8 +96,8 @@ test('GET /api/github/connections aggregates Bot -> Organization -> Repository t
     );
 
     // Register projects: 101 enabled on appA, 202 disabled on botC (not in installed_repositories yet!)
-    h.store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/alpha','5001',?),('202','delta/unsynced','5005',?)", appA.id, botC.id);
-    h.store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1),('202',0)");
+    await seed(h.store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/alpha','5001',?),('202','delta/unsynced','5005',?)", appA.id, botC.id);
+    await seed(h.store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1),('202',0)");
 
     // Non-super-admin must be rejected with 403.
     const memberPw = testPassword();

@@ -26,6 +26,9 @@ import {
 } from '../../../../dist/projects/ssh-access.js';
 import { SshAgentBroker } from '../../../../runner/ssh-agent.mjs';
 import { publicKeyLine, renderSshConfig } from '../../../../runner/ssh-config.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../../dist/channels/repo.js';
 
 const runnerCode = fileURLToPath(new URL('../../../../runner', import.meta.url));
 const sftpServerPath = ['/usr/lib/openssh/sftp-server', '/usr/lib/sftp-server', '/usr/libexec/openssh/sftp-server'].find(p => existsSync(p));
@@ -39,7 +42,7 @@ function generatedKey(type, options) {
 const ed25519Key = () => generatedKey('ed25519').private;
 const rsaKey = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ format: 'pem', type: 'pkcs1' });
 
-function seedVerifiedSshTarget(store, {
+async function seedVerifiedSshTarget(store, {
   id = randomBytes(24).toString('hex'),
   ownerProject = null,
   alias,
@@ -63,7 +66,7 @@ function seedVerifiedSshTarget(store, {
       : { password: 'legacy-password' },
     'ssh-target:' + id,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,relay_node,jump_host,jump_port,jump_username,jump_host_key_sha256,verified,verified_at)
      VALUES(?,?,?,?,?,?,?,?,?,'tunnel',NULL,'[]',0,?,NULL,?,?,?,?,?,?)`,
     id, ownerProject, alias, host, port, username, hostKeySha256, auth, sealed, publicKey,
@@ -72,8 +75,8 @@ function seedVerifiedSshTarget(store, {
   return { id, alias, privateKey, publicKey };
 }
 
-function bindGlobalTarget(store, targetId, repositoryId) {
-  store.run('INSERT OR IGNORE INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', repositoryId, targetId);
+async function bindGlobalTarget(store, targetId, repositoryId) {
+  await seed(store, 'INSERT OR IGNORE INTO ssh_target_projects(repository_id,target_id) VALUES(?,?)', repositoryId, targetId);
 }
 
 function sshServer({ hostKey = ed25519Key(), users, workdir, allowTcpip = false, allowForwardIn = false }) {
@@ -261,19 +264,19 @@ test('assistant SSH alias prefixing avoids collisions across global and multiple
   const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
   await repository(admin, acc.id, '101');
   await repository(admin, acc.id, '102');
-  h.store.run("UPDATE repositories SET full_name='Acme-Org/Web_App' WHERE id='101'");
-  h.store.run("UPDATE repositories SET full_name='Beta/Web_App' WHERE id='102'");
+  await seed(h.store, "UPDATE repositories SET full_name='Acme-Org/Web_App' WHERE id='101'");
+  await seed(h.store, "UPDATE repositories SET full_name='Beta/Web_App' WHERE id='102'");
 
   assert.equal(normalizeAssistantSshProjectPrefix('Acme-Org/Web_App', '101'), 'acme-org__web_app');
   assert.equal(normalizeAssistantSshProjectPrefix('Org/Repo.Name', '102'), 'org__repo.name');
 
-  const globalShared = seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: null });
-  const globalUnbound = seedVerifiedSshTarget(h.store, { alias: 'ops-bastion', ownerProject: null });
-  const proj101 = seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: '101', jumpHost: '198.51.100.2', jumpPort: 22, jumpUsername: 'jump', jumpHostKeySha256: 'SHA256:' + 'J'.repeat(43) });
-  const proj102 = seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: '102' });
-  seedVerifiedSshTarget(h.store, { alias: 'unverified-box', ownerProject: '101', verified: 0 });
-  seedVerifiedSshTarget(h.store, { alias: 'legacy-pass', ownerProject: '101', auth: 'password', verified: 0 });
-  bindGlobalTarget(h.store, globalShared.id, '101');
+  const globalShared = await seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: null });
+  const globalUnbound = await seedVerifiedSshTarget(h.store, { alias: 'ops-bastion', ownerProject: null });
+  const proj101 = await seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: '101', jumpHost: '198.51.100.2', jumpPort: 22, jumpUsername: 'jump', jumpHostKeySha256: 'SHA256:' + 'J'.repeat(43) });
+  const proj102 = await seedVerifiedSshTarget(h.store, { alias: 'prod-1', ownerProject: '102' });
+  await seedVerifiedSshTarget(h.store, { alias: 'unverified-box', ownerProject: '101', verified: 0 });
+  await seedVerifiedSshTarget(h.store, { alias: 'legacy-pass', ownerProject: '101', auth: 'password', verified: 0 });
+  await bindGlobalTarget(h.store, globalShared.id, '101');
 
   // Unconfined super admin sees both global hosts (raw alias) + both project-owned hosts (prefixed), zero collisions.
   const all = resolveAssistantSshTargets(h.store, { projectIds: ['101', '102'], includeAllGlobal: true });
@@ -298,15 +301,15 @@ test('assistant SSH alias prefixing avoids collisions across global and multiple
 
 test('management assistant gates SSH by config.write, scopes global hosts to unconfined super admin, revokes before completed, and inherits into start_own_task', async t => {
   const f = await assistantChannelFixture(t);
-  f.h.store.run("UPDATE repositories SET full_name='Acme/Alpha' WHERE id='101'");
-  f.h.store.run("UPDATE repositories SET full_name='Acme/Beta' WHERE id='102'");
+  await seed(f.h.store, "UPDATE repositories SET full_name='Acme/Alpha' WHERE id='101'");
+  await seed(f.h.store, "UPDATE repositories SET full_name='Acme/Beta' WHERE id='102'");
 
-  const globalBound101 = seedVerifiedSshTarget(f.h.store, { alias: 'shared-lab', ownerProject: null });
-  const globalUnbound = seedVerifiedSshTarget(f.h.store, { alias: 'platform-bastion', ownerProject: null });
-  const proj101Host = seedVerifiedSshTarget(f.h.store, { alias: 'app-box', ownerProject: '101' });
-  const proj102Host = seedVerifiedSshTarget(f.h.store, { alias: 'app-box', ownerProject: '102' });
-  seedVerifiedSshTarget(f.h.store, { alias: 'unverified-host', ownerProject: '101', verified: 0 });
-  bindGlobalTarget(f.h.store, globalBound101.id, '101');
+  const globalBound101 = await seedVerifiedSshTarget(f.h.store, { alias: 'shared-lab', ownerProject: null });
+  const globalUnbound = await seedVerifiedSshTarget(f.h.store, { alias: 'platform-bastion', ownerProject: null });
+  const proj101Host = await seedVerifiedSshTarget(f.h.store, { alias: 'app-box', ownerProject: '101' });
+  const proj102Host = await seedVerifiedSshTarget(f.h.store, { alias: 'app-box', ownerProject: '102' });
+  await seedVerifiedSshTarget(f.h.store, { alias: 'unverified-host', ownerProject: '101', verified: 0 });
+  await bindGlobalTarget(f.h.store, globalBound101.id, '101');
 
   // Local HTTP server exposing global sshAccess so we can verify grant liveness/revocation live.
   const sshSrv = createHttpServer((req, res) => { if (!sshAccess.request(req, res)) { res.statusCode = 404; res.end(); } });
@@ -364,7 +367,7 @@ test('management assistant gates SSH by config.write, scopes global hosts to unc
 
   // 3) Project admin with config.write on 101 ONLY (and tasks.write on 102 without config.write): gets ONLY 101's hosts!
   const projAdmin = await f.member('ssh-proj-admin', { repository_ids: ['101'] });
-  knowledgeActor(f.h.store, projAdmin.id, '102', ['tasks.read', 'tasks.write']);
+  await knowledgeActor(f.h.store, projAdmin.id, '102', ['tasks.read', 'tasks.write']);
   seenPrompts.length = 0;
   f.modelState.respond = async (body, res) => {
     const sys = body.messages[0].content;
@@ -380,7 +383,7 @@ test('management assistant gates SSH by config.write, scopes global hosts to unc
 
   // 4) Collaborator with ONLY tasks.write (no config.write): gets assistant computer, but ZERO SSH targets and NO SSH grant!
   const collab = await f.member('ssh-collab', { repository_ids: [] });
-  knowledgeActor(f.h.store, collab.id, '101', ['tasks.read', 'tasks.write']);
+  await knowledgeActor(f.h.store, collab.id, '101', ['tasks.read', 'tasks.write']);
   const runsBeforeCollab = f.assistant.docker.runs.length;
   seenPrompts.length = 0;
   f.modelState.respond = async (body, res) => {
@@ -427,17 +430,17 @@ test('management assistant gates SSH by config.write, scopes global hosts to unc
 
 test('Feishu group bindings enforce SSH toggle (default off), strict allowlist validation, upgrade fence preservation, and live revocation', async t => {
   const f = await assistantChannelFixture(t);
-  f.h.store.run("UPDATE repositories SET full_name='Acme/One' WHERE id='101'");
-  f.h.store.run("UPDATE repositories SET full_name='Acme/Two' WHERE id='102'");
+  await seed(f.h.store, "UPDATE repositories SET full_name='Acme/One' WHERE id='101'");
+  await seed(f.h.store, "UPDATE repositories SET full_name='Acme/Two' WHERE id='102'");
 
-  const globalBound101 = seedVerifiedSshTarget(f.h.store, { alias: 'shared-box', ownerProject: null, host: '198.51.100.77', port: 2299 });
-  const globalUnbound = seedVerifiedSshTarget(f.h.store, { alias: 'secret-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
-  const proj101 = seedVerifiedSshTarget(f.h.store, { alias: 'web-1', ownerProject: '101', host: '198.51.100.11', port: 2211 });
-  const proj102 = seedVerifiedSshTarget(f.h.store, {
+  const globalBound101 = await seedVerifiedSshTarget(f.h.store, { alias: 'shared-box', ownerProject: null, host: '198.51.100.77', port: 2299 });
+  const globalUnbound = await seedVerifiedSshTarget(f.h.store, { alias: 'secret-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
+  const proj101 = await seedVerifiedSshTarget(f.h.store, { alias: 'web-1', ownerProject: '101', host: '198.51.100.11', port: 2211 });
+  const proj102 = await seedVerifiedSshTarget(f.h.store, {
     id: '2222'.padEnd(48, 'a'), alias: 'web-1', ownerProject: '102', host: '198.51.100.22', port: 2222,
   });
-  const unverified101 = seedVerifiedSshTarget(f.h.store, { alias: 'unverified-1', ownerProject: '101', verified: 0 });
-  bindGlobalTarget(f.h.store, globalBound101.id, '101');
+  const unverified101 = await seedVerifiedSshTarget(f.h.store, { alias: 'unverified-1', ownerProject: '101', verified: 0 });
+  await bindGlobalTarget(f.h.store, globalBound101.id, '101');
 
   // Create group chat and bind with defaults (no ssh fields).
   const chat = await boundGroup(f, ['101', '102'], 'oc_ssh_group');
@@ -487,17 +490,17 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   ]);
 
   // Verify upgrade fence byte-compatibility using an independent pre-#1436 digest computed from raw SQLite rows.
-  const rawChat = f.h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat.id);
-  const rawBinding = f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id);
-  const rawPrincipalRev = f.h.store.get('SELECT authorization_revision FROM principals WHERE id=?', rawBinding.principal_id)?.authorization_revision;
-  const rawGrants = f.h.store.all("SELECT id,grantor_id FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", rawBinding.principal_id);
+  const rawChat = (await channelGet(f.h.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat.id));
+  const rawBinding = (await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat.id));
+  const rawPrincipalRev = copyGet(f.h.store, 'SELECT authorization_revision FROM principals WHERE id=?', rawBinding.principal_id)?.authorization_revision;
+  const rawGrants = copyAll(f.h.store, "SELECT id,grantor_id FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", rawBinding.principal_id);
   const expectedPreUpgradeFence = createHash('sha256').update(JSON.stringify({
     context: rawChat.context_revision,
     binding: [rawBinding.id, rawBinding.revision, rawBinding.enabled, rawPrincipalRev],
     role: [rawBinding.service_role_id, 1, rawBinding.permissions],
-    grants: rawGrants.map(g => [g.id, f.h.store.get('SELECT authorization_revision FROM principals WHERE id=?', g.grantor_id)?.authorization_revision]),
+    grants: rawGrants.map(g => [g.id, copyGet(f.h.store, 'SELECT authorization_revision FROM principals WHERE id=?', g.grantor_id)?.authorization_revision]),
   })).digest('hex');
-  assert.equal(f.h.channels.serviceBindings.fence(chat.id), expectedPreUpgradeFence);
+  assert.equal((await f.h.channels.serviceBindings.fence(chat.id)), expectedPreUpgradeFence);
 
   // Validation checks on PUT /api/channels/chats/:id/service-binding:
   const saveBinding = (patch, rev, client = f.admin) => client(`/api/channels/chats/${chat.id}/service-binding`, 'PUT', {
@@ -543,14 +546,14 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   // Enable SSH and explicitly allowlist [globalBound101, proj101] (leaving proj102 unchecked!).
   const enabledRes = await saveBinding({ ssh_enabled: true, ssh_target_ids: [globalBound101.id, proj101.id] }, initialBinding.revision);
   assert.equal(enabledRes.status, 200, JSON.stringify(enabledRes.value));
-  scriptedGroup(f.h.store, chat.id);
+  await scriptedGroup(f.h.store, chat.id);
   assert.equal(enabledRes.value.ssh_enabled, true);
   assert.deepEqual(enabledRes.value.ssh_targets.map(item => item.effective_alias), ['acme__one--web-1', 'shared-box']);
 
   // Omitting ssh_enabled / ssh_target_ids on a subsequent edit preserves them (and prunes targets outside narrowed scope).
   const editPromptRes = await saveBinding({ prompt: '更新提示词但不改 SSH' }, enabledRes.value.revision);
   assert.equal(editPromptRes.status, 200);
-  scriptedGroup(f.h.store, chat.id);
+  await scriptedGroup(f.h.store, chat.id);
   assert.equal(editPromptRes.value.ssh_enabled, true);
   assert.deepEqual(editPromptRes.value.ssh_target_ids.sort(), [globalBound101.id, proj101.id].sort());
 
@@ -621,13 +624,13 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   // Demoting a project_admin grantor from config.write to read-only collaborator (tasks.read only) immediately revokes
   // group SSH via reconcile(), rejects check with 403, and marks the host unavailable in GET /api/channels/service-bindings.
   const paGrantor = await f.member('group_pa_grantor', { repository_ids: ['102'] });
-  bindFixture(f.h, f.id, paGrantor.id, 'ou_pa_grantor');
+  await bindFixture(f.h, f.id, paGrantor.id, 'ou_pa_grantor');
   f.wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_pa_grantor', tenant_key: 'actor-tenant' });
   const seedMsg = inGroup('初始化群聊', 'ou_pa_grantor');
   seedMsg.event.message.chat_id = 'oc_ssh_pa_demote';
   seedMsg.event.message.mentions = [];
   await post(f.h, f.id, seedMsg);
-  const paChat = f.h.store.get("SELECT id FROM channel_chats WHERE chat_id='oc_ssh_pa_demote'");
+  const paChat = (await channelGet(f.h.store, "SELECT id FROM channel_chats WHERE chat_id='oc_ssh_pa_demote'"));
   assert.ok(paChat);
   const paSaved = await paGrantor.client(`/api/channels/chats/${paChat.id}/service-binding`, 'PUT', {
     scope: { kind: 'repositories', repositories: ['102'] },
@@ -639,13 +642,14 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
     expected_revision: 0,
   });
   assert.equal(paSaved.status, 200, JSON.stringify(paSaved.value));
-  const paBindingRow = f.h.channels.serviceBindings.get(paChat.id);
+  const paBindingRow = (await f.h.channels.serviceBindings.get(paChat.id));
   const paGrant = sshAccess.issueAssistant({
     store: f.h.store,
     computerKey: 'assistant:pa-demote-test',
     subject: 'channel:pa-demote',
     repository: '102',
-    resolve: () => f.h.channels.serviceBindings.sshTargets(f.h.channels.serviceBindings.get(paChat.id)),
+    // The binding row stays as saved; demotion changes the grantor's grants, which sshTargets re-reads through reach().
+    resolve: () => f.h.channels.serviceBindings.sshTargets(paBindingRow),
     live: () => true,
   });
   assert.ok(paGrant);
@@ -655,14 +659,13 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   assert.equal(paTunnel.status, 101);
   const paClosed = new Promise(resolve => paTunnel.socket.once('close', () => resolve(true)));
   // Demote paGrantor: remove project_admin assignment & revoke grant, leaving only read-only tasks.read collaborator grant (no config.write).
-  f.h.store.run('DELETE FROM project_admin_assignments WHERE user_id=?', paGrantor.id);
-  f.h.store.run('UPDATE scoped_grants SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL', Date.now(), paGrantor.id);
-  f.h.store.run(
-    `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
+  await seed(f.h.store, 'DELETE FROM project_admin_assignments WHERE user_id=?', paGrantor.id);
+  await seed(f.h.store, 'UPDATE scoped_grants SET revoked_at=? WHERE principal_id=? AND revoked_at IS NULL', Date.now(), paGrantor.id);
+  await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
      VALUES(?,?,(SELECT tenant_id FROM identity_projects WHERE project_id='102'),'102','project','collaborator',?,'explicit_delegation',?,'independent','test',?)`,
     randomBytes(16).toString('hex'), paGrantor.id, JSON.stringify(['tasks.read']), paBindingRow.owner_id, Date.now(),
   );
-  f.h.store.run('UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', paGrantor.id);
+  await seed(f.h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', paGrantor.id);
   sshAccess.reconcile();
   assert.equal(await Promise.race([paClosed, new Promise(resolve => setTimeout(() => resolve(false), 1500))]), true,
     'demoting grantor from config.write to tasks.read must immediately close active group SSH tunnel');
@@ -686,7 +689,7 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
 test('real OpenSSH ssh/scp/rsync/-L/-R and jump host work with prefixed assistant aliases, hide real addresses, revoke live tunnels, and leave zero residue', { timeout: 120_000 }, async t => {
   const h = await harness(t), { admin } = await setup(h), acc = await account(admin);
   await repository(admin, acc.id, '101');
-  h.store.run("UPDATE repositories SET full_name='Acme/Web' WHERE id='101'");
+  await seed(h.store, "UPDATE repositories SET full_name='Acme/Web' WHERE id='101'");
 
   const remoteDir = mkdtempSync(join(tmpdir(), 'ac-ssh-remote-'));
   const localDir = mkdtempSync(join(tmpdir(), 'ac-ssh-local-'));
@@ -740,7 +743,7 @@ test('real OpenSSH ssh/scp/rsync/-L/-R and jump host work with prefixed assistan
   const targetPort = targetSrv.server.address().port;
   const jumpPort = jumpSrv.server.address().port;
 
-  const globalRow = seedVerifiedSshTarget(h.store, {
+  const globalRow = await seedVerifiedSshTarget(h.store, {
     alias: 'shared-lab',
     ownerProject: null,
     host: '127.0.0.1',
@@ -749,8 +752,8 @@ test('real OpenSSH ssh/scp/rsync/-L/-R and jump host work with prefixed assistan
     privateKey: keys.globalDirect,
     hostKeySha256: targetSrv.fingerprint,
   });
-  bindGlobalTarget(h.store, globalRow.id, '101');
-  const projRow = seedVerifiedSshTarget(h.store, {
+  await bindGlobalTarget(h.store, globalRow.id, '101');
+  const projRow = await seedVerifiedSshTarget(h.store, {
     alias: 'prod-box',
     ownerProject: '101',
     host: '127.0.0.1',

@@ -5,6 +5,8 @@ import { scriptedGroup } from '../../fixtures/scripted-roles.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { login } from '../helpers/channel-console-login.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
 for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
   test(`local chat history, connector filter, explicit resync and retention in Feishu conversations at ${viewport.width}px (#1228)`, async ({ page }) => {
     test.setTimeout(90000);
@@ -13,7 +15,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
     service.historySync.close();
     try {
       wire.state.appName = '研发协作助手'; wire.state.tenantName = '示例企业';
-      h.store.run("UPDATE channel_connectors SET app_name='研发协作助手',tenant_name='示例企业' WHERE id=?", id);
+      await seed(h.store, "UPDATE channel_connectors SET app_name='研发协作助手',tenant_name='示例企业' WHERE id=?", id);
       for (let i = 0; i < 125; i++) {
         const e = envelope(`discussion ${String(i).padStart(3, '0')}`, { sender: { sender_id: { open_id: 'user-' + i % 3 } },
           message: { chat_id: 'oc_continuous', chat_type: 'group', thread_id: i % 2 ? 'omt_fixture' : '', create_time: String(Date.now() - (130 - i) * 86400000) } });
@@ -22,7 +24,7 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       }
       const secret = envelope('确认绑定 fixture-private-confirmation', { message: { chat_id: 'oc_continuous', chat_type: 'group' } });
       await post(h, id, secret);
-      const chat = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_continuous'");
+      const chat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_continuous'"));
       expect(chat).toBeTruthy();
 
       // Step 1: Feishu app detail page no longer embeds the large local-history form; it links to #/conversations?connector=<id>.
@@ -96,16 +98,16 @@ for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844
       await expect(retentionFold.getByRole('status')).toContainText('已清理');
       await expect(retentionFold.getByRole('status')).toContainText('保留策略：30 天');
       await expect(retentionFold.getByRole('status')).not.toContainText('undefined');
-      expect(h.store.get('SELECT count(*) n FROM channel_messages WHERE chat_id=?', chat.id).n).toBeLessThan(126);
-      expect(h.store.get('SELECT retained_after FROM channel_chats WHERE id=?', chat.id).retained_after).toBeGreaterThan(0);
+      expect((await channelGet(h.store, 'SELECT count(*) n FROM channel_messages WHERE chat_id=?', chat.id)).n).toBeLessThan(126);
+      expect((await channelGet(h.store, 'SELECT retained_after FROM channel_chats WHERE id=?', chat.id)).retained_after).toBeGreaterThan(0);
       expect(wire.state.historyRequests).toHaveLength(0);
       expect(wire.sent).toHaveLength(0);
 
       // Step 6: Non-super-admin personal chat owner sees local search & resync, but NEVER sees super-admin retention/cleanup.
       const ordinary = await f.member('conv-owner-e2e', { repository_ids: ['101'] });
-      bindFixture(h, id, ordinary.id, 'ou_e2e_owner');
+      await bindFixture(h, id, ordinary.id, 'ou_e2e_owner');
       await post(h, id, envelope('my private message', { sender: { sender_id: { open_id: 'ou_e2e_owner' } }, message: { chat_id: 'oc_e2e_owner', chat_type: 'p2p' } }));
-      const p2pChat = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_e2e_owner'");
+      const p2pChat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_e2e_owner'"));
       await page.evaluate(() => api('/api/auth/logout', 'POST', {}));
       await page.goto(h.admin + '/#/conversations/' + p2pChat.id);
       await page.reload();
@@ -131,18 +133,18 @@ test.describe('channel-conversation', () => {
     try {
       await shareAssistantModel(f);
       const quiet = inGroup('', 'ou_alice'); quiet.event.message.mentions = []; quiet.event.message.content = JSON.stringify({ text: '未 @ 的共同决定：先核对本地证据' }); await post(f.h, f.id, quiet);
-      const chat = f.h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_group'");
+      const chat = (await channelGet(f.h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_group'"));
       expect((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { model_id: f.assistantModel.id, scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: 0 })).status).toBe(200);
       // The scripted test driver: the fixture model answers in process (#1256).
-      scriptedGroup(f.h.store, chat.id);
+      await scriptedGroup(f.h.store, chat.id);
       f.modelState.respond = async (body, res) => {
         const content = body.tools.some(t => t.function.name === 'management_command') ? '你好！可按项目名称管理任务，私信沿用同一会话。' : '本群可用 admin-fixture-101，已按本地记录回答。';
         res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content } }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
       };
       const receipt = await post(f.h, f.id, inGroup('我们刚才的决定是什么？', 'ou_bob'));
-      await until(() => f.h.store.get('SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id), r => r?.state === 'completed');
+      await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id)), r => r?.state === 'completed');
       const privateReceipt = await post(f.h, f.id, envelope('你好'));
-      await until(() => f.h.store.get('SELECT state FROM channel_inbox WHERE id=?', privateReceipt.value.operation_id), r => r?.state === 'completed');
+      await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', privateReceipt.value.operation_id)), r => r?.state === 'completed');
       await page.setViewportSize({ width, height: 900 }); await page.goto(f.h.admin + '/#/identity/feishu');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -193,7 +195,7 @@ test.describe('silent-turns', () => {
     page.on('pageerror', error => errors.push(error.message));
     try {
       await repositoryAssistant(f); const chat = await boundGroup(f);
-      const binding = f.service.serviceBindings.get(chat.id);
+      const binding = (await f.service.serviceBindings.get(chat.id));
       expect((await f.admin(`/api/channels/chats/${chat.id}/service-binding`, 'PUT', {
         scope: { kind: 'repositories', repositories: ['101'] }, participation: 'all', enabled: true, expected_revision: binding.revision })).status).toBe(200);
       f.modelState.respond = async (_body, res) => {
@@ -203,7 +205,7 @@ test.describe('silent-turns', () => {
       };
       const lunch = inGroup('大家中午吃什么？', 'ou_bob'); lunch.event.message.mentions = [];
       const receipt = await post(f.h, f.id, lunch);
-      await until(() => f.h.store.get('SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id)?.state === 'completed');
+      await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id))?.state === 'completed');
       expect(f.wire.sent.filter(s => JSON.stringify(s.content).includes('无需回复'))).toEqual([]);
       // The binding links to its chat history, where the turn says it stayed quiet and why.
       await page.setViewportSize({ width: 1440, height: 1000 }); await login(page, f, '#/identity/feishu/groups');
@@ -235,15 +237,15 @@ test.describe('step-timing', () => {
       scriptedModel(f, [['list_projects', {}], ['list_projects', {}], '两次范围都核对完了。']);
       const receipt = await post(f.h, f.id, inGroup('连续核对两次项目范围。', 'ou_bob'));
       expect((await finished(f.h, receipt.value.operation_id)).state).toBe('completed');
-      const turn = f.h.store.get('SELECT * FROM channel_service_turns WHERE chat_id=?', group.id);
+      const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns WHERE chat_id=?', group.id));
       const at = Date.now();
       // A step recorded before the timing columns existed: no call id, no clock readings.
-      f.h.store.run("INSERT INTO channel_service_events(turn_id,type,name,created_at) VALUES(?,'tool_call','list_projects',?)", turn.id, at);
+      await seed(f.h.store, "INSERT INTO channel_service_events(turn_id,type,name,created_at) VALUES(?,'tool_call','list_projects',?)", turn.id, at);
       // A call whose result never arrives (an edited turn restarts the session), followed by another call of the same tool:
       // pairing by name or by the nearest later result would hand it the second call's end, so it must stay unrecorded.
-      f.h.store.run("INSERT INTO channel_service_events(turn_id,type,name,call_id,started_at,created_at) VALUES(?,'tool_call','list_projects','orphan',?,?)", turn.id, at, at);
-      f.h.store.run("INSERT INTO channel_service_events(turn_id,type,name,call_id,started_at,created_at) VALUES(?,'tool_call','list_projects','later',?,?)", turn.id, at + 10, at + 10);
-      f.h.store.run("INSERT INTO channel_service_events(turn_id,type,name,call_id,ended_at,created_at) VALUES(?,'tool_result','list_projects','later',?,?)", turn.id, at + 30, at + 30);
+      await seed(f.h.store, "INSERT INTO channel_service_events(turn_id,type,name,call_id,started_at,created_at) VALUES(?,'tool_call','list_projects','orphan',?,?)", turn.id, at, at);
+      await seed(f.h.store, "INSERT INTO channel_service_events(turn_id,type,name,call_id,started_at,created_at) VALUES(?,'tool_call','list_projects','later',?,?)", turn.id, at + 10, at + 10);
+      await seed(f.h.store, "INSERT INTO channel_service_events(turn_id,type,name,call_id,ended_at,created_at) VALUES(?,'tool_result','list_projects','later',?,?)", turn.id, at + 30, at + 30);
       await page.setViewportSize({ width: 1440, height: 1000 });
       await login(page, f, '#/conversations/' + group.id);
       await page.getByText('查看执行过程', { exact: true }).click();

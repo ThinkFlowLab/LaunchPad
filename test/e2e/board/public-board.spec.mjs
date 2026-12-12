@@ -155,10 +155,7 @@ test('independent public board origin redirects console board routes and isolate
     await f.boards.drain();
     const port = new URL(f.h.webhook).port;
     const boardOrigin = `http://localhost:${port}`;
-    f.h.store.run(
-      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-      JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
-    );
+    await f.h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: new Date().toISOString() });
 
     // Log in on the console origin (127.0.0.1) so the browser holds a live console session cookie.
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -199,10 +196,7 @@ test('console manages project board scripts and custom static-site tabs end-to-e
     const activated = await f.admin('/api/installations/101/activate', 'POST', { account_id: f.owner.id });
     expect(activated.status).toBe(201);
     const port = new URL(f.h.webhook).port;
-    f.h.store.run(
-      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-      JSON.stringify({ origin: `http://localhost:${port}`, checked_at: new Date().toISOString() }),
-    );
+    await f.h.store.settings.set('public_board.origin', { origin: `http://localhost:${port}`, checked_at: new Date().toISOString() });
     await f.hook('console-static-tabs-init');
     await f.boards.drain();
 
@@ -277,10 +271,7 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     expect(activated.status).toBe(201);
     const port = new URL(f.h.webhook).port;
     const boardOrigin = `http://localhost:${port}`;
-    f.h.store.run(
-      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-      JSON.stringify({ origin: boardOrigin, checked_at: new Date().toISOString() }),
-    );
+    await f.h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: new Date().toISOString() });
     await f.hook('static-tabs-e2e-init');
     await f.boards.drain();
 
@@ -306,7 +297,7 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     expect(spaCreated.status).toBe(201);
 
     // 2. Seed published static sites under board/apps/<slug>/ in the active snapshot.
-    const activeJob = f.h.store.get('SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
+    const activeJob = copyGet(f.h.store, 'SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
     const plainDir = join(String(activeJob.active_path), 'board/apps/plain-docs');
     const spaDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
     await mkdir(join(plainDir, 'guide'), { recursive: true });
@@ -477,7 +468,7 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     await expect(page.locator('#app-title')).toHaveText('生产实时监控');
 
     // 7. Clearing the independent board origin immediately returns 404 across ALL board routes (zero single-domain fallback).
-    f.h.store.run("DELETE FROM settings WHERE key='public_board.origin'");
+    await f.h.store.settings.remove('public_board.origin');
     const clearedBoardRes = await page.goto(`${f.h.webhook}/boards/octo/hello/#prod-metrics`);
     expect(clearedBoardRes?.status()).toBe(404);
     expect((await fetch(`${boardOrigin}/boards/octo/hello/`)).status).toBe(404);

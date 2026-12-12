@@ -6,6 +6,8 @@
 // This verifies the CLI and the client, not any model's behaviour. Exit code 1 means a check failed.
 import assert from 'node:assert/strict';import {createServer} from 'node:http';import {mkdirSync,writeFileSync,rmSync,readdirSync} from 'node:fs';import {join,resolve} from 'node:path';import {randomBytes} from 'node:crypto';
 import {Store} from '../../../dist/storage/database.js';import {TaskRecords} from '../../../dist/tasks/service.js';import {runRole} from '../../../dist/roles/run.js';import {Redactor} from '../../../dist/agent/common.js';import {instanceUsage} from '../../../dist/roles/role-run.js';
+import { openStore, seed } from '../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 const [dir,...slugs]=process.argv.slice(2),work=resolve(dir??'.tmp/codex-scripted-probe'),models=slugs.length?slugs:['gpt-6.1-sol','gpt-5.1-codex'];
 const report=[];let failed=false;
 for(const model of models){
@@ -32,24 +34,24 @@ for(const model of models){
  writeFileSync(join(root,'home','config.toml'),`model_provider = "scripted"\nmodel = "${model}"\n[model_providers.scripted]\nname = "scripted"\nbase_url = "http://127.0.0.1:${server.address().port}/v1"\nwire_api = "responses"\n`);
  writeFileSync(join(root,'codex.json'),JSON.stringify({command:'codex',args:['app-server'],env:{CODEX_HOME:join(root,'home')},stateDirectory:join(root,'sessions'),version:'0.166.0',timeoutMs:120000,cancelGraceMs:3000}));
  process.env.BOT_CODEX_CONFIG=join(root,'codex.json');
- const store=new Store(join(root,'control.sqlite'),randomBytes(32));
- store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('probe','probe','github_app','1','{}','now')");store.run("INSERT INTO repositories VALUES('probe','fixture/codex-probe','fixture','probe')");
- store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('probe','probe','task.request','running','Scripted Codex probe','{}')");
- new TaskRecords(store).contract('probe',{goal:'Probe fact: '+fact,scope:['scripted probe'],criteria:['Submit the fact read through the task tools'],endpoint:'report'});
+ const store=await openStore(join(root,'control.sqlite'),randomBytes(32));
+ await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('probe','probe','github_app','1','{}','now')");await seed(store, "INSERT INTO repositories VALUES('probe','fixture/codex-probe','fixture','probe')");
+ await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('probe','probe','task.request','running','Scripted Codex probe','{}')");
+ await new TaskRecords(store).contract('probe',{goal:'Probe fact: '+fact,scope:['scripted probe'],criteria:['Submit the fact read through the task tools'],endpoint:'report'});
  const fn=(name,properties)=>({type:'function',function:{name,description:name,parameters:{type:'object',properties,required:Object.keys(properties),additionalProperties:false}}});
  let output=null,error=null;
- try{output=await runRole({store,task:store.get("SELECT * FROM tasks WHERE id='probe'"),redactor:new Redactor(),guard:async()=>{},system:'Scripted probe role.',prompt:'Read task:probe and submit its fact.',
+ try{output=await runRole({store,task:copyGet(store, "SELECT * FROM tasks WHERE id='probe'"),redactor:new Redactor(),guard:async()=>{},system:'Scripted probe role.',prompt:'Read task:probe and submit its fact.',
   tools:[fn('read_task_record',{ref:{type:'string'}}),fn('submit_role_result',{fact:{type:'string'}})],execute:async()=>({error:'not_used'}),finish:{name:'submit_role_result',validate:v=>{assert.equal(v.fact,fact);return v;}}},'dev',undefined,'codex');}
  catch(e){error={code:e.code??String(e),detail:e.detail??null};}
  server.close();
- const events=store.all("SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r=>JSON.parse(r.data));
+ const events=copyAll(store, "SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r=>JSON.parse(r.data));
  // The tools the CLI actually offered the model in its first request, including tools nested in a code-mode exec.
  const offered=[];const walk=(t,p)=>{if(Array.isArray(t.tools))for(const x of t.tools)walk(x,p+t.name+'/');else offered.push(p+t.name);};
  for(const t of requests[0]?.tools??[])walk(t,'');for(const i of requests[0]?.input??[])if(i.type==='additional_tools')for(const t of i.tools)walk(t,'');
  const nested=[...new Set([...JSON.stringify(requests[0]??{}).matchAll(/### `([^`]+)`/g)].map(m=>m[1]))];
  const result={model,error,result:!!output,offered,nested,
   items:events.filter(e=>e.type==='tool').map(e=>`${e.itemType}:${e.phase}:${e.status}`),permissions:events.filter(e=>e.type==='permission').map(e=>`${e.method}:${e.decision}`),
-  usage:events.filter(e=>e.type==='usage').length,unknown:instanceUsage(store,store.get("SELECT id FROM role_instances WHERE role='dev'").id).unknown_requests,patched:files(join(root,'sessions')).some(f=>f.endsWith('probe.txt'))};
+  usage:events.filter(e=>e.type==='usage').length,unknown:(await instanceUsage(store,copyGet(store, "SELECT id FROM role_instances WHERE role='dev'").id)).unknown_requests,patched:files(join(root,'sessions')).some(f=>f.endsWith('probe.txt'))};
  store.close();report.push(result);
  const checks=[[!error&&output,'role result submitted through the Bot task tools'],[!offered.concat(nested).some(n=>/(^|\/)(exec_command|write_stdin|view_image|shell)$/.test(n)),'no host shell or image tool offered'],
   [!result.items.some(i=>i.startsWith('commandExecution')),'no host command ran'],[!result.patched&&!result.items.some(i=>i==='fileChange:completed:completed'),'patch not applied'],[result.usage>0&&result.unknown===0,'usage reported per response']];

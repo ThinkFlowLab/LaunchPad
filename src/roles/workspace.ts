@@ -1,7 +1,6 @@
-import { latestRoleCandidate } from './schedule.js';
+import { taskWorktree } from '../projects/worktrees.js';
+import { latestDevCompletion, latestRoleCandidate } from './schedule.js';
 import { roundHistoryFloor } from './nomination.js';
-import { eventHistory, historyOrder } from './role-run.js';
-import { historyData } from '../storage/payloads.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {Workspace} from '../agent/workspace.js';
 import {randomId} from '../core/security.js';
@@ -11,13 +10,13 @@ import {stop} from '../agent/common.js';
 import type {Row} from '../storage/database.js';
 import type {PiConversation} from '../agent/pi.js';
 import type {RoleRunOptions} from './run.js';
+import { updateTaskRoleInstance } from './repo/runtime.js';
 
 async function observerSnapshot(workspace:Workspace) {
- const pinned=latestRoleCandidate(workspace.store,workspace.task.id);
+ const pinned=await latestRoleCandidate(workspace.store,workspace.task.id);
  if(pinned?.kind==='code')return {local_sha:pinned.commit_sha,tree_sha:pinned.tree_hash};
- const floor=roundHistoryFloor(workspace.store,workspace.task);
- const row=workspace.store.get(`SELECT h.data FROM role_run_events e JOIN task_runs r ON r.id=e.run_id JOIN task_history h ON ${eventHistory} WHERE e.task_id=? AND h.id>? AND e.type='ended' AND e.category='completed' AND r.role='dev' AND r.revision=(SELECT revision FROM task_records WHERE task_id=e.task_id) ORDER BY ${historyOrder} DESC LIMIT 1`,workspace.task.id,floor);
- const snapshot=row?JSON.parse(historyData(workspace.store, row)).data.source_snapshot:null;if(snapshot)return {local_sha:snapshot.commit_sha,tree_sha:snapshot.tree_hash};
+ const floor=await roundHistoryFloor(workspace.store,workspace.task);
+ const snapshot=(await latestDevCompletion(workspace.store,String(workspace.task.id),floor))?.source_snapshot;if(snapshot)return {local_sha:snapshot.commit_sha,tree_sha:snapshot.tree_hash};
  return workspace.artifact('role-source:'+randomId());
 }
 /**
@@ -28,7 +27,7 @@ export async function candidateCheckout(source:Pick<Workspace,'store'|'manager'|
  const space=new Workspace(source.store,source.manager,{...source.task,workspace_id:randomId()},source.redactor,source.guard,source.log);
  const worktree=await space.observe(source.task,sha,tree);
  if(!worktree){await space.release(false);return null;}
- return {space,worktree_id:worktree.id,release:async()=>{await space.release(false);space.releaseWorktree('reader_finished');}};
+ return {space,worktree_id:worktree.id,release:async()=>{await space.release(false);await space.releaseWorktree('reader_finished');}};
 }
 /**
  * Roles within the same task share `workspace` directly in place so dependencies (`node_modules`), build caches and test
@@ -38,7 +37,7 @@ export function roleWorkspaces(workspace:Workspace,conversation?:PiConversation|
  const context=new AsyncLocalStorage<{space:Workspace;role:string;run_id?:string;observer?:{local_sha:string;tree_sha:string}}>();
  let fallback=workspace;
  const setActive=(space:Workspace)=>{const current=context.getStore();if(current)current.space=space;else fallback=space;};
- const activeWorktree=()=>workspace.store.hasTable('worktree_bindings')?workspace.store.get('SELECT worktree_id FROM worktree_bindings WHERE task_id=? AND workspace_id=? AND released_at IS NULL',workspace.task.id,workspace.task.workspace_id)?.worktree_id??null:null;
+ const activeWorktree=async()=>(await taskWorktree(workspace.store,workspace.task))?.worktree_id??null;
  return {
   get runId(){return context.getStore()?.run_id??workspace.task.trace_run_id;},
   bindRun:(id:string)=>{const current=context.getStore();if(current)current.run_id=id;},
@@ -50,8 +49,8 @@ export function roleWorkspaces(workspace:Workspace,conversation?:PiConversation|
   async prepare(role:string){
    setActive(workspace);
    const snapshot=role==='dev'?await workspace.artifact('role-source:'+randomId()):(context.getStore()?.observer??await observerSnapshot(workspace));
-   const worktreeId=activeWorktree();
-   traceEvent(workspace.store,workspace.task.id,'role_candidate',{role,version:snapshot.tree_sha,sha:snapshot.local_sha,workspace_id:workspace.task.workspace_id,...(worktreeId?{worktree_id:worktreeId}:{})},workspace.task.trace_run_id);
+   const worktreeId=await activeWorktree();
+   await traceEvent(workspace.store,workspace.task.id,'role_candidate',{role,version:snapshot.tree_sha,sha:snapshot.local_sha,workspace_id:workspace.task.workspace_id,...(worktreeId?{worktree_id:worktreeId}:{})},workspace.task.trace_run_id);
    return undefined;
   },
   controller:roleBackendWorkspace(workspace,conversation),
@@ -61,7 +60,11 @@ export function roleWorkspaces(workspace:Workspace,conversation?:PiConversation|
 
 /** The runner's view of a Pi session in one workspace; null when that workspace or session no longer exists. */
 async function piState(space:Workspace){try{const state=typeof (space as any).deliver==='function'?await space.deliver({type:'workspace_agent_poll',offset:0}):await space.call(`roles:probe:${randomId()}`,{type:'workspace_agent_poll',offset:0});return state.error?null:state;}catch{return null;}}
-const report=(space:Workspace,instance:Row,expected:string,recovery:string)=>(runtime:any)=>traceEvent(space.store,space.task.id,'harness_started',{harness:'pi',package:runtime.package,version:runtime.version,expected_version:expected,node:runtime.node,instance_id:instance.id,role:instance.role,workspace_id:space.task.workspace_id,recovery},space.task.trace_run_id);
+// The runtime report is a synchronous callback: its write is returned for a caller that waits on it, and marked handled
+// so that one that does not never sees an unhandled rejection.
+const report=(space:Workspace,instance:Row,expected:string,recovery:string)=>(runtime:any)=>{
+ const recorded=traceEvent(space.store,space.task.id,'harness_started',{harness:'pi',package:runtime.package,version:runtime.version,expected_version:expected,node:runtime.node,instance_id:instance.id,role:instance.role,workspace_id:space.task.workspace_id,recovery},space.task.trace_run_id);
+ recorded.catch(()=>{});return recorded;};
 const computerEgress=(environment:any)=>typeof environment?.computer?.egress==='boolean'?environment.computer.egress:environment?.computer?.network_policy==='internet egress';
 /**
  * A Pi session lives in a separate empty workspace. Backends with native task tools start in the active checkout.
@@ -78,7 +81,7 @@ export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)
   }
   if(resolved.snapshot.harness.id!=='pi')return;
   const {store,task}=workspace,runtime=instance.runtime?JSON.parse(instance.runtime):null;
-  const last=store.get('SELECT status FROM task_runs WHERE role_instance_id=? ORDER BY rowid DESC LIMIT 1',instance.id);
+  const [last]=await store.pg.sql`SELECT status FROM task_runs WHERE role_instance_id=${String(instance.id)} ORDER BY seq DESC LIMIT 1`;
   let space:Workspace|undefined,resume=false;
   if(runtime?.guidance_retired&&runtime.workspace_id){
    // Retiring a protocol also retires its live runner, which may otherwise wait forever on an obsolete mailbox.
@@ -96,7 +99,8 @@ export function roleBackendWorkspace(workspaceOrGetter:Workspace|(()=>Workspace)
   if(!space){
    space=new Workspace(store,workspace.manager,{...task,workspace_id:randomId()},workspace.redactor,workspace.guard,workspace.log);
    const ready=await space.call('backend:init:'+space.task.workspace_id,{type:'workspace_init'});if(ready.error)stop('controller_workspace_unavailable','waiting_environment','无法在项目电脑上准备 Agent 后端会话工作区。');
-   store.run('UPDATE role_instances SET runtime=? WHERE id=?',JSON.stringify({workspace_id:space.task.workspace_id,generation:task.generation,created_at:new Date().toISOString()}),instance.id);
+   await updateTaskRoleInstance(store,task,instance.id,
+    {runtime:JSON.stringify({workspace_id:space.task.workspace_id,generation:task.generation,created_at:new Date().toISOString()})},instance.sequence);
   }
   const live=space;
   const liveConversation=typeof conversation==='function'?conversation():conversation;

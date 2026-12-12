@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import type { Queryable, TransactionSql } from '../db/database.js';
+import { oldShape } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -16,9 +18,9 @@ import {
 } from './skill-library.js';
 
 // Experimental skill candidates (RSI evolution step 3, docs/design/evaluation-and-rsi.md): a
-// proposal to add one new version on top of an existing skill library entry. This stage ships the
+// proposal to add one new version on top of an existing skill library entry. This knife ships the
 // entity, the three-level scope enforcement and the fail-closed API; evaluation hooks and the
-// promotion gate are later stages and have no trigger path here.
+// promotion gate are later knives and have no trigger path here.
 //
 // Red lines pinned by tests (test/ut/src/roles/skill-candidates.test.mjs,
 // test/st/src/roles/skill-candidates-api.test.mjs):
@@ -216,46 +218,6 @@ export function validateSkillCandidateProposal(
   };
 }
 
-/** Ensures the `skill_candidates` and `skill_candidate_events` tables exist (idempotent startup migration). */
-export function skillCandidatesStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS skill_candidates (
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL,
-      skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
-      slug TEXT NOT NULL,
-      base_version_id TEXT NOT NULL,
-      base_version INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      files TEXT NOT NULL,
-      file_count INTEGER NOT NULL,
-      total_bytes INTEGER NOT NULL,
-      content_hash TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','evaluating','promoted','rejected')),
-      rejection_reason TEXT,
-      created_at TEXT NOT NULL,
-      created_by TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      updated_by TEXT,
-      CHECK(base_version >= 1)
-    );
-    CREATE INDEX IF NOT EXISTS skill_candidates_skill ON skill_candidates(skill_id, status);
-    CREATE INDEX IF NOT EXISTS skill_candidates_repository ON skill_candidates(repository_id, status);
-    CREATE TABLE IF NOT EXISTS skill_candidate_events (
-      id TEXT PRIMARY KEY,
-      candidate_id TEXT NOT NULL REFERENCES skill_candidates(id) ON DELETE CASCADE,
-      event TEXT NOT NULL,
-      from_status TEXT,
-      to_status TEXT NOT NULL,
-      detail TEXT NOT NULL DEFAULT '{}',
-      actor TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS skill_candidate_events_candidate ON skill_candidate_events(candidate_id);
-  `);
-}
-
 function toCandidate(row: Row, options: { includeContent?: boolean } = {}): SkillCandidateDetail {
   const files = parseStoredFiles(row.files);
   return {
@@ -281,38 +243,25 @@ function toCandidate(row: Row, options: { includeContent?: boolean } = {}): Skil
   };
 }
 
-function recordEvent(
-  store: Store,
+async function recordEvent(
+  sql: TransactionSql,
   candidateId: string,
   event: string,
   fromStatus: SkillCandidateStatus | null,
   toStatus: SkillCandidateStatus,
   detail: Json,
   actor: string,
-): void {
-  const key = fromStatus ? `${fromStatus}:${toStatus}` : toStatus;
-  if (fromStatus && !TERMINAL_TRANSITIONS.has(key)) fail(409, 'skill_candidate_transition_forbidden', 'status');
-  store.run(
-    `INSERT INTO skill_candidate_events(id,candidate_id,event,from_status,to_status,detail,actor,created_at)
-     VALUES(?,?,?,?,?,?,?,?)`,
-    randomId(), candidateId, event, fromStatus, toStatus, JSON.stringify(detail), actor, nowIso(),
-  );
+): Promise<void> {
+  if (fromStatus && !TERMINAL_TRANSITIONS.has(`${fromStatus}:${toStatus}`))
+    fail(409, 'skill_candidate_transition_forbidden', 'status');
+  await sql`INSERT INTO skill_candidate_events (id,candidate_id,event,from_status,to_status,detail,actor,created_at)
+    VALUES (${randomId()},${candidateId},${event},${fromStatus},${toStatus},${JSON.stringify(detail)},${actor},${nowIso()})`;
 }
 
-/**
- * Appends a non-transition audit event to a candidate's trail (from_status stays null, so no
- * state-machine rule applies): the paired-evaluation run records `eval_completed` summaries this
- * way — the results are written back onto the candidate entity itself.
- */
-export function recordSkillCandidateEvent(
-  store: Store,
-  candidateId: string,
-  event: string,
-  toStatus: SkillCandidateStatus,
-  detail: Json,
-  actor: string,
-): void {
-  recordEvent(store, candidateId, event, null, toStatus, detail, actor);
+export async function recordSkillCandidateEvent(
+  store: Store, candidateId: string, event: string, toStatus: SkillCandidateStatus, detail: Json, actor: string,
+): Promise<void> {
+  await store.pg.transaction(sql => recordEvent(sql, candidateId, event, null, toStatus, detail, actor));
 }
 
 /**
@@ -320,7 +269,7 @@ export function recordSkillCandidateEvent(
  * promotion gate writes `promoted` / `rejected` out of `evaluating` this way. The caller owns the
  * status UPDATE — this only appends the guarded event row.
  */
-export function recordSkillCandidateTransition(
+export async function recordSkillCandidateTransition(
   store: Store,
   candidateId: string,
   event: string,
@@ -328,45 +277,35 @@ export function recordSkillCandidateTransition(
   toStatus: SkillCandidateStatus,
   detail: Json,
   actor: string,
-): void {
-  recordEvent(store, candidateId, event, fromStatus, toStatus, detail, actor);
+): Promise<void> {
+  await store.pg.transaction(sql => recordEvent(sql, candidateId, event, fromStatus, toStatus, detail, actor));
 }
 
-/**
- * Moves a draft candidate into `evaluating` for one paired evaluation: the only transition
- * pairing activates. Refuses anything not in `draft` (409 skill_candidate_not_draft) and
- * records the `eval_started` event with the evaluation's identity in `detail`.
- */
-export function beginSkillCandidateEvaluation(
-  store: Store,
-  repositoryId: string,
-  skillId: string,
-  candidateId: string,
-  detail: Json,
-  actor: string,
-): SkillCandidateDetail {
-  return store.transaction(() => {
-    const row = candidateRow(store, repositoryId, skillId, candidateId);
-    if (String(row.status) !== 'draft') fail(409, 'skill_candidate_not_draft', 'status');
-    const now = nowIso();
-    store.run(
-      'UPDATE skill_candidates SET status=?, updated_at=?, updated_by=? WHERE id=?',
-      'evaluating', now, actor, candidateId,
-    );
-    recordEvent(store, candidateId, 'eval_started', 'draft', 'evaluating', detail, actor);
+
+export async function beginSkillCandidateEvaluation(
+  store: Store, repositoryId: string, skillId: string, candidateId: string, detail: Json, actor: string,
+): Promise<SkillCandidateDetail> {
+  return store.pg.transaction(async sql => {
+    // Pin the same row that version changes and deletion lock before checking the freeze.
+    const [skill] = await sql`SELECT latest_version FROM skills WHERE id=${skillId} FOR UPDATE`;
+    const row = await candidateRow(sql, repositoryId, skillId, candidateId, true);
+    if (row.status !== 'draft') fail(409, 'skill_candidate_not_draft', 'status');
+    if (Number(skill?.latest_version) !== Number(row.base_version))
+      fail(409, 'skill_candidate_base_stale', 'base_version', { base_version: row.base_version, latest_version: skill?.latest_version });
+    const [updated] = await sql`UPDATE skill_candidates SET status='evaluating', updated_at=${nowIso()}, updated_by=${actor}
+      WHERE id=${candidateId} RETURNING *`;
+    await recordEvent(sql, candidateId, 'eval_started', 'draft', 'evaluating', detail, actor);
     store.audit(actor, 'skill_candidate.evaluation_started', candidateId, repositoryId);
-    return toCandidate(store.get(
-      'SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id WHERE c.id=?', candidateId,
-    )!);
+    return toCandidate({ ...oldShape([updated!])[0], skill_origin: row.skill_origin });
   });
 }
 
-function candidateRow(store: Store, repositoryId: string, skillId: string, candidateId: string): Row {
+async function candidateRow(sql: Queryable, repositoryId: string, skillId: string, candidateId: string, lock = false): Promise<Row> {
   if (typeof candidateId !== 'string' || !candidateId) fail(400, 'invalid_skill_candidate_id', 'candidate_id');
-  const row = store.get(
-    'SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id WHERE c.id=? AND c.repository_id=? AND c.skill_id=?',
-    candidateId, repositoryId, skillId,
-  );
+  const rows = await sql`SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id
+    WHERE c.id=${candidateId} AND c.repository_id=${repositoryId} AND c.skill_id=${skillId}
+    ${lock ? sql`FOR UPDATE OF c` : sql``}`;
+  const [row] = oldShape(rows);
   if (!row) fail(404, 'skill_candidate_not_found', 'candidate_id');
   return row!;
 }
@@ -376,16 +315,16 @@ function candidateRow(store: Store, repositoryId: string, skillId: string, candi
  * `latest_version` (snapshotted as `base_version_id`). The proposal must stay inside the skill's
  * own `.agents/skills/<slug>/` directory; out-of-scope attempts are rejected and audited.
  */
-export function createSkillCandidate(
+export async function createSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   input: { files?: unknown },
   actor: string,
-): SkillCandidateDetail {
+): Promise<SkillCandidateDetail> {
   if (typeof skillId !== 'string' || !SKILL_ID_PATTERN.test(skillId)) fail(400, 'invalid_skill_id', 'skill_id');
   // The target must be a library entry visible from this project (builtin or the project's own).
-  const skill = getSkill(store, repositoryId, skillId, { include_content: false }).skill;
+  const { skill } = await getSkill(store, repositoryId, skillId, { include_content: false });
   const slug = skill.slug;
   let proposal: SkillCandidateProposal;
   try {
@@ -399,74 +338,64 @@ export function createSkillCandidate(
   const id = randomId();
   const now = nowIso();
   const baseVersion = skill.latest_version;
-  return store.transaction(() => {
-    store.run(
-      `INSERT INTO skill_candidates(id,repository_id,skill_id,slug,base_version_id,base_version,name,description,files,file_count,total_bytes,content_hash,status,created_at,created_by,updated_at,updated_by)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      id, repositoryId, skillId, slug, `${skillId}@${baseVersion}`, baseVersion,
-      proposal.name, proposal.description, JSON.stringify(proposal.files),
-      proposal.file_count, proposal.total_bytes, proposal.content_hash, 'draft', now, actor, now, actor,
-    );
-    recordEvent(store, id, 'created', null, 'draft', { skill_id: skillId, base_version: baseVersion }, actor);
+  return store.pg.transaction(async sql => {
+    await sql`INSERT INTO skill_candidates
+      (id,repository_id,skill_id,slug,base_version_id,base_version,name,description,files,file_count,total_bytes,content_hash,created_at,created_by,updated_at,updated_by)
+      VALUES (${id},${repositoryId},${skillId},${slug},${skillId + '@' + baseVersion},
+        ${baseVersion},${proposal.name},${proposal.description},${JSON.stringify(proposal.files)},${proposal.file_count},
+        ${proposal.total_bytes},${proposal.content_hash},${now},${actor},${now},${actor})`;
+    await recordEvent(sql, id, 'created', null, 'draft', { skill_id: skillId, base_version: baseVersion }, actor);
     store.audit(actor, 'skill_candidate.created', id, repositoryId);
-    return toCandidate(store.get(
-      'SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id WHERE c.id=?', id,
-    )!);
+    return toCandidate(await candidateRow(sql, repositoryId, skillId, id));
   });
 }
 
 /** Lists one skill's candidates, newest first, optionally filtered by status. */
-export function listSkillCandidates(
+export async function listSkillCandidates(
   store: Store,
   repositoryId: string,
   skillId: string,
   options: { status?: unknown; offset?: number; limit?: number } = {},
-): { skill_id: string; candidates: SkillCandidateSummary[]; total: number; next_offset: number | null } {
-  const where = ['c.repository_id=?', 'c.skill_id=?'];
-  const args: (string | number)[] = [repositoryId, skillId];
-  // The target skill must be visible from this project, mirroring the skill library API: a skill
-  // of another project answers 404 instead of an empty list, so nothing about it leaks.
-  getSkill(store, repositoryId, skillId, { include_content: false });
-  if (options.status !== undefined && options.status !== null && options.status !== '') {
-    if (typeof options.status !== 'string' || !(SKILL_CANDIDATE_STATUSES as readonly string[]).includes(options.status)) {
+): Promise<{ skill_id: string; candidates: SkillCandidateSummary[]; total: number; next_offset: number | null }> {
+  return store.pg.transaction(async sql => {
+    // A skill of another project answers 404 instead of an empty list.
+    await getSkill(store, repositoryId, skillId, { include_content: false });
+    const { status } = options;
+    const filtered = status !== undefined && status !== null && status !== '';
+    if (filtered && (typeof status !== 'string' || !(SKILL_CANDIDATE_STATUSES as readonly string[]).includes(status)))
       fail(400, 'invalid_skill_candidate_status', 'status');
-    }
-    const status = options.status as string;
-    where.push('c.status=?');
-    args.push(status);
-  }
-  const total = Number(store.get(`SELECT count(*) n FROM skill_candidates c WHERE ${where.join(' AND ')}`, ...args)?.n ?? 0);
-  const offset = Math.max(0, options.offset ?? 0);
-  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const rows = store.all(
-    `SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id
-     WHERE ${where.join(' AND ')}
-     ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
-    ...args, limit, offset,
-  );
-  const candidates = rows.map(row => toCandidate(row, { includeContent: false }));
-  return { skill_id: skillId, candidates, total, next_offset: offset + candidates.length < total ? offset + candidates.length : null };
+
+    const where = sql`c.repository_id=${repositoryId} AND c.skill_id=${skillId}
+      ${filtered ? sql`AND c.status=${status as string}` : sql``}`;
+    const offset = Math.max(0, options.offset ?? 0);
+    const limit = Math.min(100, Math.max(1, options.limit ?? 50));
+    const [count] = await sql`SELECT count(*) AS n FROM skill_candidates c WHERE ${where}`;
+    const total = Number(count?.n ?? 0);
+    const rows = await sql`SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id
+      WHERE ${where} ORDER BY c.created_at DESC, c.id DESC LIMIT ${limit} OFFSET ${offset}`;
+    const candidates = oldShape(rows).map(row => toCandidate(row, { includeContent: false }));
+    return { skill_id: skillId, candidates, total, next_offset: offset + candidates.length < total ? offset + candidates.length : null };
+  }, { isolation: 'repeatable read', readOnly: true });
 }
 
-/** Reads one candidate; file contents ride along only when `includeContent` is not false. */
-export function getSkillCandidate(
+/** Reads one candidate, optionally omitting its file contents. */
+export async function getSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   options: { includeContent?: boolean } = {},
-): SkillCandidateDetail {
-  return toCandidate(candidateRow(store, repositoryId, skillId, candidateId), options);
+): Promise<SkillCandidateDetail> {
+  return toCandidate(await candidateRow(store.pg.sql, repositoryId, skillId, candidateId), options);
 }
 
 /** Events of one candidate, oldest first: the per-candidate audit trail of every transition. */
-export function listSkillCandidateEvents(store: Store, repositoryId: string, skillId: string, candidateId: string): SkillCandidateEvent[] {
-  candidateRow(store, repositoryId, skillId, candidateId);
-  // `created_at` has millisecond precision: two trail events committed within the same millisecond
-  // would otherwise be ordered by the random hex `id`, which is not insertion-ordered and would
-  // scramble them; tie-break on `rowid` (insertion order), as elsewhere.
-  return store.all('SELECT * FROM skill_candidate_events WHERE candidate_id=? ORDER BY created_at ASC, rowid ASC', candidateId)
-    .map(row => ({
+export async function listSkillCandidateEvents(store: Store, repositoryId: string, skillId: string, candidateId: string): Promise<SkillCandidateEvent[]> {
+  return store.pg.transaction(async sql => {
+    await candidateRow(sql, repositoryId, skillId, candidateId);
+    // `created_at` has millisecond precision: tie-break on insertion-ordered `seq`, not random hex `id`.
+    const rows = await sql`SELECT * FROM skill_candidate_events WHERE candidate_id=${candidateId} ORDER BY created_at, seq`;
+    return oldShape(rows).map(row => ({
       id: String(row.id),
       candidate_id: String(row.candidate_id),
       event: String(row.event),
@@ -476,39 +405,35 @@ export function listSkillCandidateEvents(store: Store, repositoryId: string, ski
       actor: String(row.actor),
       created_at: String(row.created_at),
     }));
+  }, { isolation: 'repeatable read', readOnly: true });
 }
 
 /**
- * Withdraws a draft candidate with a reason (`draft -> rejected`). An `evaluating` candidate is
- * frozen with its baseline until the promotion gate resolves it, so withdrawal refuses
- * everything that is not in `draft`.
+ * Withdraws a draft candidate with a reason: the only transition this knife exposes
+ * (`draft -> rejected`). `evaluating` and `promoted` are reserved status bits without any API path.
  */
-export function withdrawSkillCandidate(
+export async function withdrawSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   input: { reason?: unknown },
   actor: string,
-): SkillCandidateDetail {
+): Promise<SkillCandidateDetail> {
   const reason = input?.reason;
   if (typeof reason !== 'string' || !reason.trim() || reason.length > SKILL_CANDIDATE_REASON_MAX || reason.includes('\0')) {
     fail(400, 'invalid_skill_candidate_reason', 'reason');
   }
-  const withdrawalReason = reason as string;
-  return store.transaction(() => {
-    const row = candidateRow(store, repositoryId, skillId, candidateId);
-    if (String(row.status) !== 'draft') fail(409, 'skill_candidate_not_draft', 'status');
-    const now = nowIso();
-    store.run(
-      'UPDATE skill_candidates SET status=?, rejection_reason=?, updated_at=?, updated_by=? WHERE id=?',
-      'rejected', withdrawalReason.trim(), now, actor, candidateId,
-    );
-    recordEvent(store, candidateId, 'withdrawn', 'draft', 'rejected', { reason: withdrawalReason.trim() }, actor);
+  const withdrawalReason = (reason as string).trim();
+  return store.pg.transaction(async sql => {
+    const row = await candidateRow(sql, repositoryId, skillId, candidateId, true);
+    if (row.status !== 'draft') fail(409, 'skill_candidate_not_draft', 'status');
+    const [updated] = await sql`UPDATE skill_candidates
+      SET status='rejected', rejection_reason=${withdrawalReason}, updated_at=${nowIso()}, updated_by=${actor}
+      WHERE id=${candidateId} RETURNING *`;
+    await recordEvent(sql, candidateId, 'withdrawn', 'draft', 'rejected', { reason: withdrawalReason }, actor);
     store.audit(actor, 'skill_candidate.withdrawn', candidateId, repositoryId);
-    return toCandidate(store.get(
-      'SELECT c.*, s.origin AS skill_origin FROM skill_candidates c JOIN skills s ON s.id = c.skill_id WHERE c.id=?', candidateId,
-    )!);
+    return toCandidate({ ...oldShape([updated!])[0], skill_origin: row.skill_origin });
   });
 }
 
@@ -538,7 +463,7 @@ function candidatePage(url: URL) {
  * feature), then the `eval.skill_candidates_ui` switch — while it is off every endpoint fails
  * closed with 409 `skill_candidates_disabled`, so an upgraded deployment behaves exactly as before.
  */
-export function skillCandidatesApi(store: Store, user: Actor, method: string, url: URL, input: Json): Json | undefined {
+export async function skillCandidatesApi(store: Store, user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
   const match = candidateRoute.exec(url.pathname);
   if (!match) return undefined;
   superAdmin(user);
@@ -557,11 +482,11 @@ export function skillCandidatesApi(store: Store, user: Actor, method: string, ur
   if (!candidateId) {
     if (method === 'GET') {
       const { offset, limit } = candidatePage(url);
-      return listSkillCandidates(store, repo, skillId, { status: url.searchParams.get('status') ?? undefined, offset, limit }) as unknown as Json;
+      return await listSkillCandidates(store, repo, skillId, { status: url.searchParams.get('status') ?? undefined, offset, limit }) as unknown as Json;
     }
     if (method === 'POST') {
       if (Object.keys(input).some(key => key !== 'files')) fail(400, 'unknown_field');
-      return createSkillCandidate(store, repo, skillId, { files: input.files }, user.id) as unknown as Json;
+      return await createSkillCandidate(store, repo, skillId, { files: input.files }, user.id) as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
   }
@@ -569,13 +494,13 @@ export function skillCandidatesApi(store: Store, user: Actor, method: string, ur
   if (action === 'withdraw') {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
     if (Object.keys(input).some(key => key !== 'reason')) fail(400, 'unknown_field');
-    return withdrawSkillCandidate(store, repo, skillId, candidateId, { reason: input.reason }, user.id) as unknown as Json;
+    return await withdrawSkillCandidate(store, repo, skillId, candidateId, { reason: input.reason }, user.id) as unknown as Json;
   }
   if (action === 'events') {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return { candidate_id: candidateId, events: listSkillCandidateEvents(store, repo, skillId, candidateId) } as unknown as Json;
+    return { candidate_id: candidateId, events: await listSkillCandidateEvents(store, repo, skillId, candidateId) } as unknown as Json;
   }
   if (action) return fail(404, 'not_found');
-  if (method === 'GET') return getSkillCandidate(store, repo, skillId, candidateId) as unknown as Json;
+  if (method === 'GET') return await getSkillCandidate(store, repo, skillId, candidateId) as unknown as Json;
   return fail(405, 'method_not_allowed');
 }

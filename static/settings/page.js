@@ -60,17 +60,11 @@ const settingsCards = {
   },
   // Storage (#436, #671): what each project keeps in trajectory files, records and blobs and on its project computer, read
   // from counters kept when files close and a background snapshot; platform administrators also see the data disk with
-  // everything known on it and "other", what can be reclaimed, the databases, the migration, the removal of the manager's
-  // copies and an alert for a disk below its reserve.
+  // everything known on it and "other", what can be reclaimed, the databases, the removal of the manager's copies and an
+  // alert for a disk below its reserve.
   async storage(request, _id, retained, { personal = !isSuperAdminUser() } = {}) {
     const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
     const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, scan_schedule: raw.scan_schedule ?? null, projects: raw.projects ?? [] } : raw;
-    const reasons = { disk_space: '剩余空间不够放下一份实际数据', few_free_pages: '空闲页不多，不需要', incremental: '已压缩，由后台增量回收', database_busy: '数据库正被占用', wal_not_empty: 'WAL 没能并入数据库',
-      integrity_check: '新文件没通过完整性检查，旧文件保留', error: '出错，数据库保持原样', no_database: '还没有数据库' };
-    const compacted = state => !state ? '尚未记录' : state.action === 'compacted' ? `${time(state.at)} 由 ${size(state.before?.bytes)} 压缩到 ${size(state.after_bytes)}，用时 ${Math.round(state.duration_ms / 1000)} 秒`
-      : `${time(state.at)} ${state.action === 'not_needed' ? '未压缩' : state.action === 'skipped' ? '跳过，下次启动再试' : '失败，下次启动再试'}：${reasons[state.reason] ?? state.reason}`
-        + (state.reason === 'disk_space' ? `（需要 ${size(state.required_bytes)}，剩余 ${size(state.disk_free_bytes)}）` : '');
-    const vacuumed = state => !state ? '读不到' : state.auto_vacuum !== 2 ? '未启用（压缩后启用）' : state.last ? `最近 ${time(state.last.finished_at)} 归还 ${size(state.last.bytes)}` : '已启用，暂无可归还的页';
     const expiry = state => !state ? '读不到' : `保留 ${state.window_days} 天；` + (state.last_pass ? `最近一次 ${timeText(state.last_pass.finished_at)} 删除 ${count(state.last_pass.files)} 个文件（${size(state.last_pass.bytes)}）` : '尚未运行')
       + (state.last_error ? `；最近一个错误：${state.last_error}` : '');
     const time = value => value ? timeText(value) : '—', row = (table, cells) => { const tr = document.createElement('tr'); for (const text of cells) tr.append(element('td', text)); table.body.append(tr); };
@@ -155,17 +149,15 @@ const settingsCards = {
     if (view.host) {
       const host = settingsCard('采集明细', 'h2'), known = view.host.known ?? {};
       const table = costTable(['占用', '大小']);
-      for (const [key, label] of [['control_database', '控制面数据库 control.sqlite（含 WAL）'], ['control_trajectories', '控制面轨迹文件与 blob'], ['git_cache', 'git 缓存 git-cache'], ['public_boards', '公开看板 public-boards'], ['browser_evidence', '浏览器截图证据 browser-evidence'], ['channel_resources', '飞书附件存储 channel-resources'], ['channel_cards', '飞书交互卡片 channel-cards'], ['feedback', '角色意见箱 feedback'], ['caretaking', '仓库概览与看护 caretaking'], ['sync_blobs', '文件同步对象缓存 sync-blobs'], ['webhook_bodies', 'Webhook 正文 webhook-bodies'],
+      for (const [key, label] of [['control_database', '控制面数据库 bot（PostgreSQL）'], ['control_trajectories', '控制面轨迹文件与 blob'], ['git_cache', 'git 缓存 git-cache'], ['public_boards', '公开看板 public-boards'], ['browser_evidence', '浏览器截图证据 browser-evidence'], ['channel_resources', '飞书附件存储 channel-resources'], ['channel_cards', '飞书交互卡片 channel-cards'], ['feedback', '角色意见箱 feedback'], ['caretaking', '仓库概览与看护 caretaking'], ['sync_blobs', '文件同步对象缓存 sync-blobs'], ['webhook_bodies', 'Webhook 正文 webhook-bodies'],
         ...(Object.hasOwn(known, 'project_tools') ? [['project_tools', '项目工具卷 project-tools']] : []),
-        ['manager_database', 'manager 账本 manager.sqlite（含 WAL）'], ['manager_trajectories', 'manager 轨迹文件'], ['computers', '项目电脑工作卷'], ['docker_images', 'Docker 镜像'], ['docker_containers', 'Docker 容器可写层'], ['docker_build_cache', 'Docker 构建缓存'],
+        ['manager_database', 'manager 数据库 bot_manager（PostgreSQL）'], ['manager_trajectories', 'manager 轨迹文件'], ['computers', '项目电脑工作卷'], ['docker_images', 'Docker 镜像'], ['docker_containers', 'Docker 容器可写层'], ['docker_build_cache', 'Docker 构建缓存'],
         ['docker_volumes', 'Docker 卷（未被计入的部分）'], ['assistant_homes', '助手电脑 HOME（assistant-homes 卷）']])
         row(table, [label, known[key] === null || known[key] === undefined ? '尚未测量' : size(known[key]) + ((view.host.unmeasured ?? []).includes(key) ? '（部分电脑未扫完）' : '')]);
       host.append(table.wrap, note('各项取自控制面、manager、项目卷或 Docker，各自的采集范围和时间不同。Docker 数字覆盖整个引擎。'));
       cards.push(host);
       const reclaim = settingsCard('可回收与最近清理', 'h2'), list = costTable(['类别', '可回收', '怎么回收']);
-      // A database already compacted returns its free pages in the background; one not yet compacted at its next start.
-      const pages = database => database?.auto_vacuum === 2 ? '后台逐步归还磁盘' : '下次启动时压缩（空闲页超过 30% 且超过 1 GB、剩余空间够时）';
-      const how = { control_free_pages: ['control.sqlite 空闲页', pages(view.totals?.control?.database)], manager_free_pages: ['manager.sqlite 空闲页', pages(view.totals?.manager?.database)],
+      const how = {
         expiring_workspaces: ['待删除的任务工作区', '后台按任务工作区保留规则到期删除'], docker_build_cache: ['Docker 构建缓存（未使用）', '在主机上执行 docker builder prune'],
         docker_unused_images: ['没有容器使用的 Docker 镜像', '在主机上确认后执行 docker image prune'] };
       for (const item of view.reclaimable ?? []) row(list, [how[item.key]?.[0] ?? item.key, item.bytes === null ? '尚未测量' : size(item.bytes) + (Number.isFinite(item.count) ? `（${count(item.count)} 个）` : ''), how[item.key]?.[1] ?? '']);
@@ -176,30 +168,28 @@ const settingsCards = {
       cards.push(reclaim);
     }
     if (view.totals) {
-      const totals = settingsCard('数据库与磁盘', 'h2'), side = value => value ? `文件 ${size(value.bytes)}：实际数据 ${size(value.bytes - value.free_bytes)}，空闲页 ${count(value.free_pages)}（${size(value.free_bytes)}）；WAL ${size(value.wal_bytes)}` : '读不到';
-      totals.append(facts([['控制面数据库 control.sqlite', side(view.totals.control?.database)], ['manager 账本 manager.sqlite', side(view.totals.manager?.database)],
-        ['控制面所在磁盘剩余', view.totals.control?.disk ? `${size(view.totals.control.disk.free_bytes)} / ${size(view.totals.control.disk.total_bytes)}` : '读不到'],
+      const totals = settingsCard('数据库与磁盘', 'h2'), control = view.totals.control;
+      const db = control?.database, connections = db?.connections;
+      totals.append(facts([['控制面数据库 bot（PostgreSQL）', db ? size(db.bytes) : '读不到'],
+        ['manager 数据库 bot_manager（PostgreSQL）', view.totals.manager?.database ? size(view.totals.manager.database.bytes) : '读不到'],
+        ['控制面所在磁盘剩余', control?.disk ? `${size(control.disk.free_bytes)} / ${size(control.disk.total_bytes)}` : '读不到'],
         ['manager 所在磁盘剩余', view.totals.manager?.disk ? `${size(view.totals.manager.disk.free_bytes)} / ${size(view.totals.manager.disk.total_bytes)}` : '读不到'],
-        ['control.sqlite 启动时压缩', compacted(view.totals.control?.compaction)], ['manager.sqlite 启动时压缩', compacted(view.totals.manager?.compaction)],
-        ['数据库增量回收', [['控制面', view.totals.control?.vacuum], ['manager', view.totals.manager?.vacuum]].map(([where, state]) => `${where}：${vacuumed(state)}`).join('；')],
+        ['PostgreSQL 版本', db?.server_version ?? '读不到'],
+        ['连接数（控制面 / 整个实例 / 上限）', connections ? [connections.database, connections.server, connections.max].map(count).join(' / ') : '读不到'],
+        ['控制面缓存命中率', Number.isFinite(db?.cache_hit_ratio) ? (db.cache_hit_ratio * 100).toFixed(1) + '%' : '读不到'],
+        ['临时文件', db ? `${count(db.temp_files)} 个 · ${size(db.temp_bytes)}` : '读不到'],
+        ['死锁', count(db?.deadlocks)],
+        ['统计重置时间', time(db?.stats_reset)],
         ['manager 重复正文清理', expiry(view.totals.manager?.expiry)]]));
-      totals.append(note('清空正文后数据库文件不会自己变小，空出的页会留给新数据复用。空闲页超过 30% 且超过 1 GB、磁盘剩余足够放下一份实际数据时，服务在下次启动、开始服务之前把数据库重写一遍（压缩），校验通过后才删除旧文件；压缩后的数据库会在后台把之后清理出的空间逐步还给磁盘。'));
+      if (control?.database_error) totals.append(note(`本次读取控制面数据库失败（${control.database_error}）。`));
+      if (db?.tables?.length) {
+        const tables = costTable(['表', '总大小', '索引', 'TOAST', '待回收行数（估算）', '最近自动清理']);
+        for (const item of db.tables) row(tables, [item.name, size(item.total_bytes), size(item.index_bytes),
+          size(item.toast_bytes), count(item.dead_rows), time(item.last_autovacuum)]);
+        totals.append(tables.wrap, note('列出最大的表和待回收行最多的表。PostgreSQL 的 autovacuum 会回收行空间供数据库复用。'));
+      }
       totals.append(note('manager 的轨迹文件只在同一操作重复调用时用来重放结果，控制面另存了同样的请求和结果。关闭超过保留天数、且其中没有仍在运行的调用的文件会在后台删除；之后重复这些调用会得到明确的「结果已过期」，不会重新执行或返回别的结果。'));
       cards.push(totals);
-      const migration = settingsCard('历史数据迁移', 'h2'), table = costTable(['位置', '表', '已迁移', '跳过', '失败', '已搬出', '待检查（估计）', '完成时间']);
-      for (const [where, state] of [['控制面', view.totals.control?.migration], ['manager', view.totals.manager?.migration]]) {
-        for (const [name, phase] of Object.entries(state?.phases ?? {})) {
-          const row = document.createElement('tr');
-          for (const text of [where, name, count(phase.migrated), count(phase.skipped), count(phase.failed), size(phase.bytes), count(state.remaining?.[name]),
-            phase.finished_at ? timeText(phase.finished_at) : state.paused ? '磁盘空间不足，已暂停' : '进行中'])
-            row.append(element('td', text));
-          table.body.append(row);
-        }
-      }
-      migration.append(table.wrap);
-      const rates = [['控制面', view.totals.control?.migration], ['manager', view.totals.manager?.migration]].map(([where, state]) => `${where} ${state?.rate ?? 0} 条/秒`).join('，');
-      migration.append(note(`当前速度：${rates}。` + [view.totals.control?.migration, view.totals.manager?.migration].flatMap(state => Object.values(state?.phases ?? {}).map(phase => phase.last_error).filter(Boolean)).slice(0, 1).map(error => `最近一个错误：${error}`).join('')));
-      cards.push(migration);
     }
     const projects = settingsCard('按项目', 'h2'), table = costTable(['项目', '轨迹文件', '模型请求/响应', '工具调用/结果', '日志', ['文件块', 'blob'], ['管理过程记录', 'manager 轨迹'], '写入中的文件']);
     table.wrap.classList.add('storage-projects');

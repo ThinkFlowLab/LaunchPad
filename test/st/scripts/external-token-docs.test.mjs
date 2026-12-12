@@ -4,6 +4,7 @@ import {readFileSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {spawn} from 'node:child_process';
 import {externalFixture} from '../../fixtures/external-helpers.mjs';
+import {copyGet} from '../../fixtures/identity-copies.mjs';
 
 test('documented OpenSSL and curl client signs, exchanges, comments and revokes without the Node helper',async t=>{
   const h=await externalFixture(t),client=await h.client(),key=join(h.directory,'bot-client.pem');
@@ -27,6 +28,6 @@ test('documented OpenSSL and curl client signs, exchanges, comments and revokes 
   const code=await new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',resolve);});
   assert.equal(code,0,error);assert.equal(h.github.grants.length,1);assert.equal(h.github.comments.length,1);
   assert.equal(h.github.comments[0].body,'检视完成：请在这里填写结论。');
-  assert.equal(h.store.get('SELECT state FROM external_grants').state,'revoked');
+  assert.equal(copyGet(h.store, 'SELECT state FROM external_grants').state,'revoked');
   for(const [token,state]of h.github.tokens){assert.equal(state.revoked,true);assert.ok(!output.includes(token));}
 });

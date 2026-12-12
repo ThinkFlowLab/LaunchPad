@@ -10,8 +10,10 @@ import {automaticState,classifiedCodes,explainFailure,failureCause} from '../../
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {loadConsole} from '../../../fixtures/console-page.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const sources=dir=>readdirSync(dir,{withFileTypes:true}).flatMap(entry=>entry.isDirectory()?sources(join(dir,entry.name)):entry.name.endsWith('.ts')?[join(dir,entry.name)]:[]);
-const faults=h=>h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content)).filter(log=>log.type==='fault');
+const faults=h=>copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content)).filter(log=>log.type==='fault');
 
 test('every stop code in the source has an explicit cause, and only engine-polled states continue on their own',()=>{
   const codes=new Set();
@@ -24,7 +26,7 @@ test('every stop code in the source has an explicit cause, and only engine-polle
   // Prefixes followed by a status are classified by family; everything else must be listed by name.
   const missing=[...codes].filter(code=>!classifiedCodes.has(code)&&code!=='task_runtime_failure');
   assert.deepEqual(missing,[]);
-  const polled=/status IN \(([^)]*)\) AND next_run_at<=\?/.exec(readFileSync('src/agent/engine.ts','utf8'))[1].match(/'([a-z_]+)'/g).map(s=>s.slice(1,-1)).filter(s=>s!=='queued');
+  const polled=/status IN \(([^)]*)\) AND next_run_at<=/.exec(readFileSync('src/agent/engine.ts','utf8'))[1].match(/'([a-z_]+)'/g).map(s=>s.slice(1,-1)).filter(s=>s!=='queued');
   for(const state of ['retry_wait','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','waiting_pr_head','needs_replan','failed'])
     assert.equal(explainFailure('github_unavailable',state).automatic,polled.includes(state),state);
 });
@@ -128,7 +130,7 @@ test('a write GitHub answered with 500 pauses as unconfirmed, and 重试 sends i
   let task=await h.run();assert.deepEqual([task.status,task.error_code],['retry_wait','github_response_unknown']);
   let detail=(await h.admin('/api/tasks/'+h.taskId)).value.task;
   assert.deepEqual([detail.error_cause.cause,detail.error_cause.label,detail.error_cause.automatic,detail.retry_count],['external','外部服务或网络波动',true,1]);
-  h.due();task=await h.run();assert.deepEqual([task.status,task.error_code,h.comments.length],['waiting_publication','github_publication_unknown',0]);
+  await h.due();task=await h.run();assert.deepEqual([task.status,task.error_code,h.comments.length],['waiting_publication','github_publication_unknown',0]);
   detail=(await h.admin('/api/tasks/'+h.taskId)).value.task;
   assert.deepEqual([detail.error_cause.cause,detail.error_cause.automatic],['publication',false]);
   assert.match(detail.error_detail,/^GitHub 发布操作 discussion（comment）上次请求没有得到确定结果（状态=unknown），在 GitHub 上也没找到这次写入/);
@@ -136,9 +138,9 @@ test('a write GitHub answered with 500 pauses as unconfirmed, and 重试 sends i
   const logs=(await h.admin('/api/tasks/'+h.taskId+'/logs')).value.logs.filter(log=>log.cause);
   assert.deepEqual(logs.map(log=>log.cause.cause),['external','publication']);
   assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);
-  await Promise.all(h.engine.active.values());task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+  await Promise.all(h.engine.active.values());task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
   assert.deepEqual([task.status,h.comments.length],['succeeded',1]);
-  assert.equal(h.store.get("SELECT state FROM github_effects WHERE task_id=? AND kind='comment'",h.taskId).state,'sent');
+  assert.equal(copyGet(h.store, "SELECT state FROM github_effects WHERE task_id=? AND kind='comment'",h.taskId).state,'sent');
 });
 
 test('a write that shows up on GitHub only after the pause is found by 重试 and not sent again',async t=>{
@@ -151,10 +153,10 @@ test('a write that shows up on GitHub only after the pause is found by 重试 an
     fail=false;h.comments.push({id:1,body:body.body,user:{id:999},html_url:'https://github.invalid/comment/1'});send({message:'Server Error'},500);return true;
   }});h.setBranch('ready');
   assert.equal((await h.run()).status,'retry_wait');
-  h.due();let task=await h.run();assert.deepEqual([task.status,task.error_code,h.comments.length],['waiting_publication','github_publication_unknown',1]);
+  await h.due();let task=await h.run();assert.deepEqual([task.status,task.error_code,h.comments.length],['waiting_publication','github_publication_unknown',1]);
   hidden=false;
   assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);
-  await Promise.all(h.engine.active.values());task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+  await Promise.all(h.engine.active.values());task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
   assert.deepEqual([task.status,h.comments.length],['succeeded',1]);
 });
 
@@ -166,17 +168,17 @@ test('a write that landed despite a 500 is found on retry and never sent twice',
     fail=false;h.comments.push({id:1,body:body.body,user:{id:999},html_url:'https://github.invalid/comment/1'});send({message:'Server Error'},500);return true;
   }});h.setBranch('ready');
   assert.equal((await h.run()).status,'retry_wait');
-  h.due();const task=await h.run();assert.deepEqual([task.status,h.comments.length],['succeeded',1]);
+  await h.due();const task=await h.run();assert.deepEqual([task.status,h.comments.length],['succeeded',1]);
 });
 
 test('automatic retries back off, then keep one opportunity every eight hours with a distinct fault explanation',async t=>{
   const h=await emptyRepositoryFixture(t,{github(path,send){if(path!=='/user')return false;send({message:'Server Error'},502);return true;}});
   for(let attempt=1;attempt<=5;attempt++){
-    h.due();const before=Date.now(),task=await h.run(),after=Date.now();
+    await h.due();const before=Date.now(),task=await h.run(),after=Date.now();
     // Automatic retries back off: 5 s, 15 s, 45 s, 135 s.
     const delay=attempt===5?8*60*60*1000:5000*3**(attempt-1);assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=after+delay,`attempt ${attempt}`);
   }
-  const task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);assert.deepEqual([task.status,task.error_code,task.retry_count],['retry_wait','github_http_502',5]);
+  const task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);assert.deepEqual([task.status,task.error_code,task.retry_count],['retry_wait','github_http_502',5]);
   assert.deepEqual(faults(h).map(log=>log.state),['retry_wait','retry_wait']);
   assert.equal(faults(h)[1].retry_cycle_started_at,task.retry_cycle_started_at);
   assert.equal(faults(h)[1].detail,'GitHub 请求 GET /user 返回 HTTP 502：Server Error');
@@ -200,7 +202,7 @@ test('model failures name the model, its host and the provider explanation witho
   reply={status:400,body:{error:{message:"This model's maximum context length is 8192 tokens; key fixture-key was rejected"}}};
   let task=await h.run();assert.deepEqual([task.status,task.error_code],['failed','model_http_400']);
   assert.equal(faults(h).at(-1).detail,`模型 fixture-model（${host}）返回 HTTP 400：This model's maximum context length is 8192 tokens; key [REDACTED] was rejected`);
-  reply={status:401,body:{error:'invalid api key'}};h.store.run("UPDATE tasks SET status='queued',next_run_at=0,phase='prepare' WHERE id=?",h.taskId);
+  reply={status:401,body:{error:'invalid api key'}};await seed(h.store, "UPDATE tasks SET status='queued',next_run_at=0,phase='prepare' WHERE id=?",h.taskId);
   task=await h.run();assert.deepEqual([task.status,task.error_code],['waiting_configuration','model_authentication_failed']);
   assert.equal(faults(h).at(-1).detail,`模型 fixture-model（${host}）拒绝认证或访问，HTTP 401：invalid api key。请检查模型 API Key 和权限。`);
 });
@@ -209,16 +211,16 @@ test('a needs_replan retry starts over only while nothing was written to GitHub'
   const h=await emptyRepositoryFixture(t);
   const retry=async()=>{
     // Hold the repository's only slot so the retried task stays queued and its reset can be read.
-    h.store.run("INSERT OR REPLACE INTO tasks(id,repository_id,kind,status,summary) VALUES('busy','101','task.request','queued','busy')");
+    await seed(h.store, "INSERT OR REPLACE INTO tasks(id,repository_id,kind,status,summary) VALUES('busy','101','task.request','queued','busy')");
     const run=h.engine.run.bind(h.engine);let release;h.engine.run=async(id,token)=>id==='busy'?new Promise(resolve=>{release=resolve;}):run(id,token);
-    h.engine.tick();
-    try{assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);return h.store.get('SELECT phase,attempt,status FROM tasks WHERE id=?',h.taskId);}
-    finally{release();await Promise.all(h.engine.active.values());h.engine.run=run;h.store.run("DELETE FROM tasks WHERE id='busy'");}
+    await h.engine.tick();
+    try{assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);return copyGet(h.store, 'SELECT phase,attempt,status FROM tasks WHERE id=?',h.taskId);}
+    finally{release();await Promise.all(h.engine.active.values());h.engine.run=run;await seed(h.store, "DELETE FROM tasks WHERE id='busy'");}
   };
-  h.store.run("UPDATE tasks SET status='needs_replan',phase='publish',error_code='development_not_approved',next_run_at=9999999999999 WHERE id=?",h.taskId);
+  await seed(h.store, "UPDATE tasks SET status='needs_replan',phase='publish',error_code='development_not_approved',next_run_at=9999999999999 WHERE id=?",h.taskId);
   assert.deepEqual({...await retry()},{phase:'prepare',attempt:2,status:'queued'});
-  h.store.run("UPDATE tasks SET status='needs_replan',phase='publish',error_code='development_not_approved',next_run_at=9999999999999 WHERE id=?",h.taskId);
-  h.store.run("INSERT INTO github_effects VALUES('pushed',?,'branch','{}','sent','{}','marker')",h.taskId);
+  await seed(h.store, "UPDATE tasks SET status='needs_replan',phase='publish',error_code='development_not_approved',next_run_at=9999999999999 WHERE id=?",h.taskId);
+  await seed(h.store, "INSERT INTO github_effects VALUES('pushed',?,'branch','{}','sent','{}','marker')",h.taskId);
   assert.deepEqual({...await retry()},{phase:'publish',attempt:2,status:'queued'});
 });
 

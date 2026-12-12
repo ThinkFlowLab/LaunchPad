@@ -12,15 +12,19 @@ import { getCaretakingSettings } from '../caretaking/storage.js';
 export const scheduledCheck = 'manager.check';
 
 /** A due plan runs while the project is enabled (#1122: work-type switches are retired). */
-export function scheduleGateOpen(store: Store, projectId: string, _plan?: string) {
-  return !!store.get('SELECT 1 FROM policies WHERE repository_id=? AND enabled=1', projectId);
+export async function scheduleGateOpen(store: Store, projectId: string, _plan?: string) {
+  return (await store.pg.sql`SELECT 1 FROM policies WHERE repository_id=${projectId} AND enabled=1`).length > 0;
 }
 
+/**
+ * A due check is a dispatch event the project's Manager decides on. The event commits with its occurrence, in the
+ * occurrence's PostgreSQL transaction (W7): a check that commits has its event, one that rolls back has none.
+ */
 export function registerScheduledChecks(schedules: ScheduleService) {
   registerCaretakingDispatchHook();
   schedules.register(scheduledCheck, {
     capability: 'tasks.write',
-    dispatch(trigger, actor, guard) {
+    async dispatch(trigger, actor, guard) {
       guard();
       const params = (trigger.parameters ?? {}) as Record<string, unknown>;
       const mode = params.mode === 'overview_caretaking' ? 'overview_caretaking' : 'default';
@@ -29,12 +33,12 @@ export function registerScheduledChecks(schedules: ScheduleService) {
 
       if (mode === 'overview_caretaking') {
         registerCaretakingDispatchHook();
-        if (!getCaretakingSettings(schedules.store, trigger.project_id).enabled) {
+        if (!(await getCaretakingSettings(schedules.store, trigger.project_id)).enabled) {
           return { run_id: trigger.run_id, state: 'cancelled' };
         }
         // Pure local short transaction: zero remote GitHub requests; deduplicate if an active run is already queued/running.
-        const active = activeCaretakingTask(schedules.store, trigger.project_id);
-        recordEvent(schedules.store, {
+        const active = await activeCaretakingTask(schedules.store, trigger.project_id);
+        await recordEvent(schedules.store, {
           repositoryId: trigger.project_id,
           key: `${trigger.project_id}:schedule.due:${trigger.occurrence_id}`,
           type: 'schedule.due',
@@ -79,11 +83,11 @@ export function registerScheduledChecks(schedules: ScheduleService) {
               },
             },
           ],
-        });
+        }, true);
         return { run_id: trigger.run_id, state: 'succeeded' };
       }
 
-      recordEvent(schedules.store, {
+      await recordEvent(schedules.store, {
         repositoryId: trigger.project_id,
         key: `${trigger.project_id}:schedule.due:${trigger.occurrence_id}`,
         type: 'schedule.due',
@@ -111,7 +115,7 @@ export function registerScheduledChecks(schedules: ScheduleService) {
             },
           },
         ],
-      });
+      }, true);
       return { run_id: trigger.run_id, state: 'succeeded' };
     },
   });

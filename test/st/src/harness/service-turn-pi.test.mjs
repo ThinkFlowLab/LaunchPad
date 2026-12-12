@@ -1,3 +1,4 @@
+import { copyAll } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -6,7 +7,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Redactor } from '../../../../dist/agent/common.js';
@@ -55,21 +56,22 @@ function arrivals() {
       return { content: { incoming_during_turn: true, messages }, direct: messages.some(m => m.direct) }; } };
 }
 async function piService(t, respond) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-service-turn-pi-')), store = new Store(':memory:', randomBytes(32)), manager = new LocalManager('101', root), bodies = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-service-turn-pi-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root), bodies = [];
   const model = createServer(async (req, res) => { let raw = ''; for await (const part of req) raw += part; const body = JSON.parse(raw); bodies.push(body); await respond(body, res, bodies.length); });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); model.closeAllConnections(); await new Promise(r => model.close(r)); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture',?,'now')", 'http://127.0.0.1:' + model.address().port + '/v1', store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
-  saveModelMetadata(store, 'm', { interface_type: 'openai-chat-completions' });
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m',NULL,?,'fixture',?,'now')", 'http://127.0.0.1:' + model.address().port + '/v1', store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await saveModelMetadata(store, 'm', { interface_type: 'openai-chat-completions' });
   const before = serviceRole(store, managementAssistant);
-  updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
-  const role = serviceRole(store, managementAssistant); await manager.call('PUT', '/v1/projects/101');
+  await updateServiceRole(store, 'admin', managementAssistant, { expected_revision: before.revision, harness: 'pi', model_id: 'm' });
+  const role = serviceRole(store, managementAssistant);
+  const runtimeModel = await serviceRoleModel(store, role.id); await manager.call('PUT', '/v1/projects/101');
   const computer = { async sessionWorkspace(task, workspaceId, redactor, log) {
     const workspace = new Workspace(store, manager, { ...task, repository_id: '101', workspace_id: workspaceId, generation: 1 }, redactor, async () => {}, log, 'service_role_operations');
     await workspace.call('init', { type: 'workspace_init' }); return workspace; } };
   const run = (spec, control) => {
     const full = { store, task: { id: randomBytes(24).toString('hex'), kind: 'management.agent', repository_id: null, service_role_id: role.id, conversation_id: 'pi-turn', source_message: 'one' },
-      redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: serviceRoleModel(store, role.id), ...spec };
+      redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: runtimeModel, ...spec };
     return runAgent({ ...full, adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:' + randomBytes(4).toString('hex'), undefined, control) });
   };
   return { store, bodies, run, computer };
@@ -141,7 +143,7 @@ test('over the unified passthrough gateway a Pi service turn streams its answer 
   assert.equal(deltas.join(''), '透传回答');
   assert.equal(retries.length, 1); assert.equal(retries[0].retry, 1); assert.equal(retries[0].code, 'model_unavailable');
   // Streamed text reaches the conversation only; the session log keeps the model event that holds all of it.
-  const logged = JSON.stringify(f.store.all('SELECT * FROM service_harness_events'));
+  const logged = JSON.stringify(copyAll(f.store, 'SELECT * FROM service_harness_events'));
   assert.ok(!logged.includes('text_delta'));
 });
 
@@ -173,9 +175,9 @@ test('a Pi service turn paused at its next model request continues its session w
   const f = await piService(t, async (_body, res, n) => n === 1 ? call(res, 'lookup', { q: 'status' }) : stream(res, ['CI 是绿的。']));
   const role = serviceRole(f.store, managementAssistant), computer = f.computer;
   let lookups = 0;
-  const turn = control => {
+  const turn = async control => {
     const full = { store: f.store, task: { id: randomBytes(24).toString('hex'), kind: 'management.agent', repository_id: null, service_role_id: role.id, conversation_id: 'pi-pause', source_message: 'one' },
-      redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: serviceRoleModel(f.store, role.id), prompt: 'Is CI green?', tools: [lookup],
+      redactor: new Redactor(), guard: async () => {}, system: 'Answer the service conversation.', model: await serviceRoleModel(f.store, role.id), prompt: 'Is CI green?', tools: [lookup],
       execute: async name => { lookups++; safeShutdown.begin({ waitMs: 60_000, by: 'test' }); return { name, fact: 'green' }; } };
     return runAgent({ ...full, adapter: services => serviceHarnessTurn(full, services, role, computer, 'owner:pause', undefined, control) });
   };

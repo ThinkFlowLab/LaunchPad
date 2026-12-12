@@ -1,23 +1,37 @@
+import { clearBindingModels } from '../service-roles/roles.js';
+import { deleteOnboarding } from '../management/storage.js';
+import { clearPolicyModels, lockProjectConfiguration, patchPolicy } from './repo/configuration.js';
+import { changedModelRequests, changedModels } from '../models/repo.js';
+import { clearServiceRoleModels } from '../service-roles/repo.js';
 import { type Store } from '../storage/database.js';
 import { removeProjectDeliveryBodies } from '../storage/webhook-bodies.js';
 import { type Actor, superAdmin } from '../app/auth.js';
 import { fail, fields, type Json } from '../core/security.js';
 import { type InstallationSync } from '../app/installations.js';
 import { dropUninstalledIntegrations } from './integrations.js';
+import { markRemoving, unmarkRemoving, unregisterRepository } from './registry.js';
+import { engineInstance } from '../tasks/repo/claims.js';
+import { readRepository } from '../tasks/repo/reads.js';
+import { forgetInstalledRepository } from '../installations/repositories.js';
+import { forgetRepositoryDelegations } from '../identity/records.js';
+import { forgetRepositoryMemberCache } from '../identity/storage.js';
 import { type ProjectService } from './service.js';
 import { type ProjectToolsService } from './tools.js';
 import { removeBrowserEvidence } from '../browser/evidence.js';
 import { removeProjectSkillStore, resolveSkillStoreRoot } from '../roles/skill-store.js';
-import { deleteConsolidationScope, releaseConsolidationModels } from '../memory/consolidation-storage.js';
+import { clearConsolidationModels, deleteConsolidationScope, releaseConsolidationModels } from '../memory/consolidation-storage.js';
 import { deleteProjectSyncData, sweepUnreferencedSyncBlobs } from '../sync/storage.js';
 import { removeProjectCaretakingFiles } from '../caretaking/storage.js';
 import { sshAccess } from './ssh-access.js';
+import { updateTasks } from '../tasks/repo/tasks.js';
 import { secretAccess } from './secret-access.js';
+import { clusterSql } from '../cluster/repo.js';
+import { serviceRolesChanged } from '../service-roles/view.js';
 
 // The task engine's running work on a repository's computer; a deletion waits for it before removing task rows.
 export interface RunningTasks { working(repositoryId: string): Promise<unknown>[] }
 export interface RunningConsolidations {
-  stopScope(scopeKind: 'project', scopeId: string): unknown;
+  stopScope(scopeKind: 'project', scopeId: string): Promise<unknown>;
   workingForProject(repositoryId: string): Promise<unknown>[];
 }
 export interface RunningWebhooks {
@@ -27,108 +41,112 @@ export interface RunningBoards {
   workingForProject(repositoryId: string): Promise<unknown>[];
   removeProject?(repositoryId: string): Promise<void>;
 }
-const finished = "('succeeded','pr_opened','completed','cancelled','superseded','failed')";
+const finished = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 
-// Removes everything that belongs only to this repository, children before parents (no foreign key cascades on delete).
-// The audit stays: it names repositories without a foreign key. `files: false` deletes only rows, so a read-only check
-// can run this inside a savepoint and roll it back without touching the trajectory files or blobs on disk.
-export function deleteProjectRecords(store: Store, id: string, options: { files?: boolean } = {}): void {
-  const taskIds = options.files === true ? store.all('SELECT id FROM tasks WHERE repository_id=?', id).map(row => String(row.id)) : [];
-  const clients = 'SELECT id FROM external_clients WHERE repository_id=?', subscriptions = `SELECT id FROM external_subscriptions WHERE repository_id=? OR client_id IN (${clients})`;
-  const deliveries = 'SELECT id FROM deliveries WHERE repository_id=?', tasks = 'SELECT id FROM tasks WHERE repository_id=?', models = 'SELECT id FROM models WHERE repository_id=?';
-  const schedules = 'SELECT id FROM schedules WHERE project_id=?', notifications = 'SELECT id FROM notification_outbox WHERE project_id=?';
-  const notificationSubscriptions = 'SELECT id FROM notification_subscriptions WHERE project_id=?';
-  const statements: [string, number][] = [
-    // Delete delivery/run children and their scoped accounting before their project-owned parents.
-    [`DELETE FROM notification_attempts WHERE outbox_id IN (${notifications})`, 1],
-    [`DELETE FROM schedule_business_runs WHERE occurrence_id IN (SELECT id FROM schedule_occurrences WHERE project_id=?)`, 1],
-    ...['schedule_usage', 'schedule_notification_slots', 'schedule_budgets'].map((table): [string, number] => [
-      `DELETE FROM ${table} WHERE (scope='project' AND scope_id=?) OR (scope='schedule' AND (scope_id IN (${schedules}) OR scope_id IN (${notificationSubscriptions})))`, 3]),
-    ...['notification_outbox', 'schedule_occurrences', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations']
-      .map((table): [string, number] => [`DELETE FROM ${table} WHERE project_id=?`, 1]),
-    [`DELETE FROM external_event_cursors WHERE client_id IN (${clients})`, 1], [`DELETE FROM external_grants WHERE client_id IN (${clients})`, 1],
-    [`DELETE FROM external_deliveries WHERE repository_id=? OR subscription_id IN (${subscriptions}) OR source_id IN (${deliveries})`, 4],
-    [`DELETE FROM external_subscriptions WHERE repository_id=? OR client_id IN (${clients})`, 2], ['DELETE FROM external_clients WHERE repository_id=?', 1],
-    [`DELETE FROM external_events WHERE repository_id=? OR source_id IN (${deliveries})`, 2],
-    ['DELETE FROM board_values WHERE repository_id=?', 1], ['DELETE FROM board_issue_tasks WHERE repository_id=?', 1], ['DELETE FROM board_pr_tasks WHERE repository_id=?', 1], ['DELETE FROM board_objects WHERE repository_id=?', 1], ['DELETE FROM commit_checks WHERE repository_id=?', 1],
-['DELETE FROM task_workspaces WHERE repository_id=?', 1], ['DELETE FROM worktree_bindings WHERE repository_id=?', 1], ['DELETE FROM worktree_plans WHERE repository_id=?', 1], ['DELETE FROM worktrees WHERE repository_id=?', 1], ['DELETE FROM review_objects WHERE repository_id=?', 1], ['DELETE FROM review_summaries WHERE repository_id=?', 1], ['DELETE FROM review_publish_state WHERE repository_id=?', 1],
-    ...['actions_failure_reports', 'actions_failure_issues', 'actions_failure_attempts', 'actions_failure_runs', 'actions_failure_scans'].map((table): [string, number] => [`DELETE FROM ${table} WHERE repository_id=?`, 1]),
-    ...['actions_schedule_guard_cancels', 'actions_schedule_guard_dispatches', 'actions_schedule_guard_workflows', 'actions_schedule_guard_state', 'actions_schedule_guard_settings'].map((table): [string, number] => [`DELETE FROM ${table} WHERE repository_id=?`, 1]),
-    ...['role_assignments', 'role_instances', 'review_updates', 'task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics'].map((table): [string, number] => [`DELETE FROM ${table} WHERE task_id IN (${tasks})`, 1]),
-    [`DELETE FROM model_requests WHERE repository_id=? OR task_id IN (${tasks})`, 2],
-    ['DELETE FROM task_claims WHERE repository_id=?', 1], ['DELETE FROM event_subscriptions WHERE repository_id=?', 1], ['DELETE FROM bot_branches WHERE repository_id=?', 1], ['DELETE FROM bot_pr_states WHERE repository_id=?', 1], ['DELETE FROM bot_pull_requests WHERE repository_id=?', 1], ['DELETE FROM bot_pr_requests WHERE repository_id=?', 1],
-    ['DELETE FROM tasks WHERE repository_id=?', 1], ['DELETE FROM automation_runs WHERE repository_id=?', 1],
-    [`DELETE FROM webhook_inbox WHERE repository_id=? OR delivery_record_id IN (${deliveries})`, 2],
-    ['DELETE FROM deliveries WHERE repository_id=?', 1],
-    ['DELETE FROM environment_operations WHERE repository_id=?', 1], ['DELETE FROM project_environments WHERE repository_id=?', 1],
-    ['DELETE FROM repository_node_bindings WHERE repository_id=?', 1], ['DELETE FROM repository_node_volumes WHERE repository_id=?', 1],
-    ['DELETE FROM project_tool_revisions WHERE repository_id=?', 1], ['DELETE FROM project_tool_state WHERE repository_id=?', 1],
-    ['DELETE FROM project_secret_variables WHERE repository_id=?', 1], ['DELETE FROM project_secret_environments WHERE repository_id=?', 1],
-    // Role configuration revisions, versioned project skills, pinned skill bundles and run snapshots belong to the project.
-    ['DELETE FROM role_snapshots WHERE repository_id=?', 1], ['DELETE FROM skill_bundle_revisions WHERE repository_id=?', 1], ['DELETE FROM role_config_revisions WHERE repository_id=?', 1],
-    ['DELETE FROM skill_versions WHERE skill_id IN (SELECT id FROM skills WHERE repository_id=?)', 1], ['DELETE FROM skills WHERE repository_id=?', 1],
-    ["DELETE FROM settings WHERE key IN ('roles:'||?,'rules:trusted_sha:'||?)", 2],
-    ['DELETE FROM computer_console_specs WHERE repository_id=?', 1], ['DELETE FROM manager_dispatch_prompts WHERE repository_id=?', 1], ['DELETE FROM manager_revisions WHERE repository_id=?', 1], ['DELETE FROM manager_rules WHERE repository_id=?', 1], ['DELETE FROM manager_migrations WHERE repository_id=?', 1], ['DELETE FROM dispatch_threads WHERE repository_id=?', 1], ['DELETE FROM dispatch_events WHERE repository_id=?', 1], ['DELETE FROM repository_rule_sources WHERE repository_id=?', 1], ['DELETE FROM project_labels WHERE repository_id=?', 1], ['DELETE FROM rule_imports WHERE repository_id=?', 1],
-    // Models only this repository may use, with their prices and grants; a shared model only loses its grant to this repository.
-    // Any legacy service role pointing at this project's own model loses that model reference so it stops cleanly.
-    [`UPDATE service_roles SET model_id=NULL WHERE model_id IN (${models})`, 1],
-    ['DELETE FROM service_roles WHERE project_id=? AND id NOT IN (SELECT service_role_id FROM channel_service_bindings)', 1], ['UPDATE service_roles SET enabled=0 WHERE project_id=?', 1],
-    [`UPDATE policies SET model_id=NULL WHERE model_id IN (${models})`, 1], [`DELETE FROM model_pricing WHERE model_id IN (${models})`, 1],
-    [`DELETE FROM model_projects WHERE repository_id=? OR model_id IN (${models})`, 2], ['DELETE FROM policies WHERE repository_id=?', 1], ['DELETE FROM models WHERE repository_id=?', 1],
-    // Onboarding start requests, receipts, applications, plan drafts and sessions (#930, #932, #933); their conversations stay with the people who held them.
-    ['DELETE FROM onboarding_requests WHERE repository_id=?', 1], ['DELETE FROM onboarding_receipts WHERE application_id IN (SELECT id FROM onboarding_applications WHERE repository_id=?)', 1],
-    ['DELETE FROM onboarding_applications WHERE repository_id=?', 1], ['DELETE FROM onboarding_plans WHERE repository_id=?', 1], ['DELETE FROM onboarding_sessions WHERE repository_id=?', 1],
-    ['DELETE FROM project_memory_migrations WHERE repository_id=?', 1],
-    ['DELETE FROM project_memory_versions WHERE memory_id IN (SELECT id FROM project_memories WHERE repository_id=?)', 1],
-    ['DELETE FROM project_memories WHERE repository_id=?', 1],
-    ['DELETE FROM project_admin_assignments WHERE repository_id=?', 1], ['DELETE FROM repo_integrations WHERE repository_id=?', 1],
-    ['DELETE FROM github_repository_collaborators WHERE repository_id=?', 1], ['DELETE FROM github_repository_assignees WHERE repository_id=?', 1], ['DELETE FROM github_repository_member_cache WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_task_data_writes WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_task_data_rules WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_oidc_uploads WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_oidc_rules WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_extension_runs WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_extensions WHERE repository_id=?', 1],
-    ['DELETE FROM project_event_trigger_runs WHERE project_id=?', 1],
-    ['DELETE FROM project_event_triggers WHERE project_id=?', 1],
-    ['DELETE FROM workflow_run_metadata WHERE repository_id=?', 1],
-    ['DELETE FROM bot_workflow_dispatches WHERE repository_id=?', 1],
-    ['DELETE FROM public_board_settings WHERE repository_id=?', 1], ['DELETE FROM public_board_consents WHERE repository_id=?', 1], ['DELETE FROM public_board_jobs WHERE repository_id=?', 1],
-    ["DELETE FROM settings WHERE key IN ('board_scripts_rev:'||?,'board_data_rev:'||?)", 2],
-    ...['project_caretaking_goal_snapshots', 'project_caretaking_goal_links', 'project_caretaking_findings', 'project_caretaking_goals', 'project_caretaking_runs', 'project_caretaking_settings'].map((table): [string, number] => [`DELETE FROM ${table} WHERE repository_id=?`, 1]),
-    ['DELETE FROM installed_repositories WHERE repository_id=?', 1], ['DELETE FROM repositories WHERE id=?', 1]];
-  // Clear group bindings pointing at this project's own models before deleting models, bumping revision and auditing just like releaseModel().
-  if (store.hasTable('channel_service_bindings') && store.hasTable('models') && store.all('PRAGMA table_info(channel_service_bindings)').some(c => c.name === 'model_id')) {
-    const affected = store.all(`SELECT id FROM channel_service_bindings WHERE model_id IN (${models})`, id);
-    if (affected.length) {
-      const time = Date.now();
-      for (const row of affected) {
-        store.run('UPDATE channel_service_bindings SET model_id=NULL,revision=revision+1,updated_at=? WHERE id=?', time, row.id);
-        store.audit('system', 'channel.service_binding.model_cleared', row.id);
-      }
+/** Removes the registration and its data. The audit survives, and the caller cleans up evidence after commit. */
+async function releaseRepository(store: Store, id: string, audit?: () => void): Promise<string[]> {
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, id);
+    audit?.();
+    // A role a group binding still names stays (disabled below).
+    const removedRoles = await sql`DELETE FROM service_roles WHERE project_id=${id}
+      AND id NOT IN (SELECT service_role_id FROM channel_service_bindings) RETURNING id`;
+    const disabledRoles = await sql`UPDATE service_roles SET enabled=0 WHERE project_id=${id} AND enabled<>0 RETURNING id`;
+    await serviceRolesChanged(store, [...removedRoles, ...disabledRoles].map(row => row.id));
+    for (const table of ['role_config_heads', 'role_config_revisions', 'role_snapshots', 'skill_bundle_revisions',
+      'manager_revisions', 'manager_dispatch_prompts', 'manager_rules', 'manager_migrations', 'policies'])
+      await sql`DELETE FROM ${sql(table)} WHERE repository_id=${id}`;
+    await sql`DELETE FROM settings WHERE key = ${'roles:' + id}`;
+    await store.changes.changed('role_config_heads', 'policies');
+    await sql`DELETE FROM skill_versions WHERE skill_id IN (SELECT id FROM skills WHERE repository_id=${id})`;
+    await sql`DELETE FROM skills WHERE repository_id=${id}`;
+
+    for (const table of ['bot_pull_requests', 'bot_pr_states']) await sql`DELETE FROM ${sql(table)} WHERE repository_id=${id}`;
+    // Review tables without a copy (W11d); a development's progress also goes with its task.
+    await sql`DELETE FROM review_objects WHERE repository_id=${id}`;
+    await sql`DELETE FROM issue_development_progress WHERE repository_id=${id}`;
+    await sql`DELETE FROM review_summaries WHERE repository_id=${id}`;
+    await deleteOnboarding(sql, id);
+    await sql`DELETE FROM bot_pr_requests WHERE repository_id=${id}`;
+    await sql`DELETE FROM bot_branches WHERE repository_id=${id}`;
+    // Project configuration (W9a) cascades from the registration (`unregisterRepository`); what an installation checked of
+    // the repository's integrations does not reference it.
+    await sql`DELETE FROM repo_integrations WHERE repository_id=${id}`;
+    // Event intake (W5): the project's external clients take their grants, subscriptions, cursors and forwards with them,
+    // its deliveries their inbox rows and event feed (foreign keys cascade).
+    await sql`DELETE FROM external_clients WHERE repository_id=${id}`;
+    await sql`DELETE FROM external_deliveries WHERE repository_id=${id}`;
+    await sql`DELETE FROM external_events WHERE repository_id=${id}`;
+    await sql`DELETE FROM event_subscriptions WHERE repository_id=${id}`;
+    await sql`DELETE FROM webhook_inbox WHERE repository_id=${id}`;
+    await sql`DELETE FROM deliveries WHERE repository_id=${id}`;
+    await sql`DELETE FROM dispatch_events WHERE repository_id=${id}`;
+    await sql`DELETE FROM dispatch_threads WHERE repository_id=${id}`;
+    // Its model requests and the models only it could use (their prices, grants and catalog choices cascade); a shared
+    // model only loses its grant. A reference to one of its models elsewhere is cleared as a model deletion clears it.
+    await changedModelRequests(store, (await sql`DELETE FROM model_requests WHERE repository_id=${id}
+      OR task_id IN (SELECT t.id FROM tasks t WHERE t.repository_id=${id}) RETURNING id`).map(row => row.id));
+    const models = (await sql`DELETE FROM models WHERE repository_id=${id} RETURNING id`).map(row => String(row.id));
+    await sql`DELETE FROM model_projects WHERE repository_id=${id}`;
+    await clearPolicyModels(store, models);
+    await clearServiceRoleModels(store, models);
+    await clearBindingModels(store, models, 'system');
+    await clearConsolidationModels(store, models);
+    await releaseConsolidationModels(store, models, 'system');
+    await deleteConsolidationScope(store, 'project', id);
+    // What the legacy memory migration recorded of the project, and the revisions of its board scripts and board data.
+    await sql`DELETE FROM project_memory_migrations WHERE repository_id=${id}`;
+    await sql`DELETE FROM project_memories WHERE repository_id=${id}`;
+    await store.settings.removeIds('board_scripts_rev:', [id]);
+    await store.settings.removeIds('board_data_rev:', [id]);
+    await changedModels(store);
+    // The file sync's rows of the project's scopes (W9b); its blobs go with the files (`removeProjectRecords`).
+    await deleteProjectSyncData(store, id, { files: false });
+    // The retired Kanban's values and the public board's settings, extensions (their runs cascade), consents and jobs.
+    await sql`DELETE FROM board_values WHERE repository_id=${id}`;
+    for (const table of ['public_board_extensions', 'public_board_settings', 'public_board_consents', 'public_board_jobs'] as const) {
+      await sql`DELETE FROM ${sql(table)} WHERE repository_id=${id}`;
     }
-  }
-  // Clear consolidation model references pointing at this project's own models, and remove the project's consolidation state/runs.
-  if (store.hasTable('models')) {
-    const projectModels = store.all('SELECT id FROM models WHERE repository_id=?', id).map(row => String(row.id));
-    releaseConsolidationModels(store, projectModels, 'system');
-  }
-  deleteConsolidationScope(store, 'project', id);
-  deleteProjectSyncData(store, id, { files: false });
-  for (const [sql, count] of statements) {
-    const table = /^(?:DELETE FROM|UPDATE) (\w+)/.exec(sql)![1]!;
-    if (store.hasTable(table)) store.run(sql, ...Array<string>(count).fill(id));
-  }
-  // The project's trajectory files (its runs' model requests, tool calls and logs) are removed only when the caller asks
-  // for it, after the transaction committed: the default keeps the files, so a dry run or an interrupted caller cannot
-  // destroy evidence the rows still point at (#771).
-  if (options.files === true) {
-    store.trajectories.remove({ repository_id: id });
+    // Schedules and notifications (W7), children and scoped accounting before the plans and subscriptions they name.
+    await sql`DELETE FROM notification_attempts WHERE outbox_id IN (SELECT id FROM notification_outbox WHERE project_id=${id})`;
+    await sql`DELETE FROM schedule_business_runs WHERE occurrence_id IN (SELECT id FROM schedule_occurrences WHERE project_id=${id})`;
+    for (const table of ['schedule_usage', 'schedule_notification_slots', 'schedule_budgets'] as const)
+      await sql`DELETE FROM ${sql(table)} WHERE (scope='project' AND scope_id=${id}) OR (scope='schedule' AND (scope_id IN (SELECT id FROM schedules WHERE project_id=${id})
+        OR scope_id IN (SELECT id FROM notification_subscriptions WHERE project_id=${id})))`;
+    await sql`DELETE FROM schedule_occurrences WHERE project_id=${id}`;
+    for (const table of ['notification_outbox', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations'] as const)
+      await sql`DELETE FROM ${sql(table)} WHERE project_id=${id}`;
+    // The project computer, its operations, node binding and volumes, its own SSH targets and the bindings of shared
+    // ones (W9c), by name so the in-memory views of the bindings and SSH targets forget them.
+    for (const statement of [
+      'DELETE FROM environment_operation_nodes WHERE operation_id IN (SELECT id FROM environment_operations WHERE repository_id=?)',
+      'DELETE FROM environment_operations WHERE repository_id=?', 'DELETE FROM project_environments WHERE repository_id=?',
+      'DELETE FROM repository_node_bindings WHERE repository_id=?', 'DELETE FROM repository_node_volumes WHERE repository_id=?',
+      'DELETE FROM ssh_target_projects WHERE repository_id=? OR target_id IN (SELECT id FROM ssh_targets WHERE owner_project=?)',
+      'DELETE FROM ssh_targets WHERE owner_project=?',
+    ]) await clusterSql.run(store, statement, ...Array<string>((statement.match(/\?/g) ?? []).length).fill(id));
+    const tasks = (await sql`DELETE FROM tasks WHERE repository_id=${id} RETURNING id`).map(row => String(row.id));
+    await sql`DELETE FROM task_workspaces WHERE repository_id=${id}`;
+    // Configuration, trigger, evaluation and board data keyed by the registration cascade from it.
+    await unregisterRepository(store, id);
+    await store.changes.changed('project_secret_variables');
+    await forgetInstalledRepository(store, id);
+    await forgetRepositoryDelegations(store, id);
+    await forgetRepositoryMemberCache(store, id);
+    return tasks;
+  });
+}
+
+/** Deletes a project's rows before removing any files they used. */
+export async function removeProjectRecords(store: Store, id: string, options: { files?: boolean } = {}): Promise<void> {
+  const taskIds = await releaseRepository(store, id);
+  if (options.files === true) await store.pg.afterCommit(async () => {
     removeProjectDeliveryBodies(store, id);
-    removeBrowserEvidence(store, taskIds);
     removeProjectCaretakingFiles(store, id);
-    sweepUnreferencedSyncBlobs(store);
-  }
+    removeBrowserEvidence(store, taskIds);
+    await sweepUnreferencedSyncBlobs(store);
+    await store.trajectories.remove({ repository_id: id });
+  });
 }
 
 // Both project-removal endpoints share environment and record cleanup. Off-installation removal first checks GitHub.
@@ -141,8 +159,8 @@ export class ProjectRemoval {
     if (local && method === 'DELETE') {
       superAdmin(user); fields(input, ['confirm']);
       const id = local[1]!;
-      if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', id)) fail(404, 'repository_not_found');
-      if (this.store.get("SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", id)) fail(409, 'project_account_pending');
+      if (!await readRepository(this.store, id)) fail(404, 'repository_not_found');
+      if (await clusterSql.get(this.store, "SELECT 1 FROM environment_operations WHERE repository_id=? AND state='pending'", id)) fail(409, 'project_account_pending');
       await this.removeRegistered(user, id); return { deleted: true };
     }
     // The console's GitHub-checked project deletion. Plain DELETE /api/installations/:id only hides a list row.
@@ -152,8 +170,9 @@ export class ProjectRemoval {
     return this.remove(user, match[1]!);
   }
   private async remove(user: Actor, id: string): Promise<Json> {
-    const registered = this.store.get('SELECT * FROM repositories WHERE id=?', id);
-    const listed = this.store.all('SELECT DISTINCT account_id FROM installed_repositories WHERE repository_id=?', id).map(row => String(row.account_id));
+    const registered = await readRepository(this.store, id);
+    const listed = (await this.store.pg.sql`SELECT account_id FROM installed_repositories WHERE repository_id=${id}
+      ORDER BY account_id COLLATE "C"`).map(row => String(row.account_id));
     if (!registered && !listed.length) return fail(404, 'repository_not_found');
     if (!this.installations) return fail(503, 'sync_not_configured');
     // The project's own account decides; a repository never started needs every account that lists it to have lost it.
@@ -162,24 +181,20 @@ export class ProjectRemoval {
       if (access.state !== 'gone') fail(409, access.state === 'limited' ? 'repository_permissions_insufficient' : 'repository_still_accessible');
     }
     if (!registered) {
-      const removed = this.store.transaction(() => {
-        if (this.store.get('SELECT 1 FROM repositories WHERE id=?', id)) fail(409, 'repository_started');
-        for (const [table, sql] of [
-          ['onboarding_requests', 'DELETE FROM onboarding_requests WHERE repository_id=?'],
-          ['onboarding_receipts', 'DELETE FROM onboarding_receipts WHERE application_id IN (SELECT id FROM onboarding_applications WHERE repository_id=?)'],
-          ['onboarding_applications', 'DELETE FROM onboarding_applications WHERE repository_id=?'],
-          ['onboarding_plans', 'DELETE FROM onboarding_plans WHERE repository_id=?'],
-          ['onboarding_sessions', 'DELETE FROM onboarding_sessions WHERE repository_id=?'],
-          ['github_repository_collaborators', 'DELETE FROM github_repository_collaborators WHERE repository_id=?'],
-          ['github_repository_assignees', 'DELETE FROM github_repository_assignees WHERE repository_id=?'],
-          ['github_repository_member_cache', 'DELETE FROM github_repository_member_cache WHERE repository_id=?'],
-        ] as const) if (this.store.hasTable(table)) this.store.run(sql, id);
-        this.store.run('DELETE FROM installed_repositories WHERE repository_id=?', id); dropUninstalledIntegrations(this.store);
-        // A grant made before the repository was enabled goes with it, as a project's grants go with the project.
-        this.store.run('DELETE FROM project_admin_assignments WHERE repository_id=?', id);
+      if (await readRepository(this.store, id)) fail(409, 'repository_started');
+      // The onboarding rows go first (PostgreSQL): removing them again finds nothing, should the rest fail.
+      await deleteOnboarding(this.store.pg.sql, id);
+      // Audited with the removal of what the accounts saw of the repository; a start that registered it meanwhile wins.
+      await this.store.pg.transaction(async sql => {
+        if ((await sql`SELECT 1 FROM repositories WHERE id=${id}`).length) fail(409, 'repository_started');
+        await forgetInstalledRepository(this.store, id);
         this.store.audit(user.id, 'repository.removed', id, id);
-        return { deleted: true, repository_id: id, registered: false };
       });
+      const removed = { deleted: true, repository_id: id, registered: false };
+      await dropUninstalledIntegrations(this.store.pg.sql);
+      // A grant made before the repository was enabled goes with it, as a project's grants go with the project.
+      await forgetRepositoryDelegations(this.store, id);
+      await forgetRepositoryMemberCache(this.store, id);
       sshAccess.reconcile();
       secretAccess.reconcile();
       return removed;
@@ -187,34 +202,29 @@ export class ProjectRemoval {
     return this.removeRegistered(user, id);
   }
   private async removeRegistered(user: Actor, id: string): Promise<Json> {
+    // The removal fence (src/projects/registry.ts): from the mark on, no process claims a task, queues a computer
+    // operation or binds the computer for this project, and whatever did before has committed. A second removal of the
+    // same project, in any process, is refused while this one runs.
+    const owner = engineInstance(this.store).id;
+    await markRemoving(this.store, id, owner);
+    this.projects?.beginRemoval(id);
+    let removedRows = false;
     try {
-      // No new work, and every unfinished task is cancelled: a running one stops at its next checkpoint and can no longer
-      // write its own status back.
-      this.store.transaction(() => {
-        this.store.run('UPDATE policies SET enabled=0 WHERE repository_id=?', id);
-        this.store.run(`UPDATE tasks SET status='cancelled',error_code='repository_deleted',claim_token=NULL,updated_at=? WHERE repository_id=? AND status NOT IN ${finished}`,
-          new Date().toISOString(), id);
-        this.store.audit(user.id, 'repository.deleting', id, id);
-      });
-      this.consolidation?.stopScope('project', id);
+      // Every unfinished task is cancelled: a running one stops at its next checkpoint and can no longer write its own
+      // status back. The project is also disabled, so it stays without work should this removal not finish.
+      await patchPolicy(this.store, id, { enabled: 0 });
+      this.store.audit(user.id, 'repository.deleting', id, id);
+      await updateTasks(this.store, sql => sql`repository_id=${id} AND status<>ALL(${finished})`,
+        { status: 'cancelled', error_code: 'repository_deleted', claim_token: null, updated_at: new Date().toISOString() });
+      await this.consolidation?.stopScope('project', id);
       // Stopping the computer also interrupts the command a running task is waiting for.
       await this.projects?.removeEnvironment(id, this.settleMs);
-      if (!await this.settled(id)) fail(409, 'tasks_still_stopping');
-      // Check child ordering, constraints and deletion triggers before committing the real transaction. Roll back this
-      // dry run: a refusal here must leave the project records, the notes volume and the evidence intact for retry.
-      this.store.db.exec('SAVEPOINT project_removal_check');
-      try { deleteProjectRecords(this.store, id, { files: false }); this.store.audit(user.id, 'repository.deleted', id, id); }
-      finally { this.store.db.exec('ROLLBACK TO project_removal_check; RELEASE project_removal_check'); }
-      // A deletion still refused at this point (a task that started again, or one the engine reported as working before
-      // the settle wait finished) must fail while the project, its notes and its evidence are all still there.
-      if (this.working(id).length) fail(409, 'tasks_still_stopping');
-      const taskIds = this.store.all('SELECT id FROM tasks WHERE repository_id=?', id).map(row => String(row.id));
-      const removed = this.store.transaction(() => {
+      if (!await this.settled(id) || this.working(id).length) fail(409, 'tasks_still_stopping');
+      const taskIds = await releaseRepository(this.store, id, () => {
         if (this.working(id).length) fail(409, 'tasks_still_stopping');
-        deleteProjectRecords(this.store, id, { files: false });
         this.store.audit(user.id, 'repository.deleted', id, id);
-        return { deleted: true, repository_id: id, registered: true };
       });
+      removedRows = true;
       sshAccess.reconcile();
       secretAccess.reconcile();
       // The notes volume goes only once the rows are committed: a refusal before or inside the transaction leaves the
@@ -224,10 +234,11 @@ export class ProjectRemoval {
       catch { this.store.audit(user.id, 'repository.notes_removal_failed', id, id); }
       // The evidence files go only once the rows are committed: a refused commit keeps the trajectory files and blobs on
       // disk, so what a failed deletion leaves behind still explains itself. A cleanup that fails is recorded, not
-      // reported as the deletion having been rolled back.
+      // reported as the deletion having been rolled back (trajectories.remove audits through the store's cleanup hook).
       try {
-        this.store.trajectories.remove({ repository_id: id });
+        await this.store.trajectories.remove({ repository_id: id });
         removeProjectDeliveryBodies(this.store, id);
+        removeProjectCaretakingFiles(this.store, id);
         removeBrowserEvidence(this.store, taskIds);
       }
       catch { this.store.audit(user.id, 'repository.evidence_removal_failed', id, id); }
@@ -238,12 +249,17 @@ export class ProjectRemoval {
         if (skillRoot) removeProjectSkillStore(skillRoot, id);
       }
       catch { this.store.audit(user.id, 'repository.skill_store_removal_failed', id, id); }
-      try { sweepUnreferencedSyncBlobs(this.store); }
+      try { await sweepUnreferencedSyncBlobs(this.store); }
       catch { this.store.audit(user.id, 'repository.sync_blobs_removal_failed', id, id); }
       try { await this.boards?.removeProject?.(id); }
       catch { this.store.audit(user.id, 'repository.public_board_removal_failed', id, id); }
-      return removed;
-    } finally { this.projects?.endRemoval(id); }
+      return { deleted: true, repository_id: id, registered: true };
+    } finally {
+      this.projects?.endRemoval(id);
+      // A removal that stopped short lets the project's work start again once re-enabled; a finished one took the mark
+      // with the row.
+      if (!removedRows) await unmarkRemoving(this.store, id, owner).catch(error => console.error('[projects] removal mark not cleared:', id, error));
+    }
   }
   private working(id: string): Promise<unknown>[] {
     return [...(this.engine?.working(id) || []), ...(this.consolidation?.workingForProject(id) || []), ...(this.webhooks?.workingForProject(id) || []), ...(this.boards?.workingForProject(id) || [])];

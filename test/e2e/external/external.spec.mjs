@@ -4,6 +4,8 @@ import { rmSync } from 'node:fs';
 import {generateKeyPairSync} from 'node:crypto';
 import {externalFixture} from '../../fixtures/external-helpers.mjs';
 import {testPassword} from '../../fixtures/helpers.mjs';
+import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 async function login(page,h,username='administrator',password=h.password){
   await page.goto(h.adminBase);await page.getByLabel('用户名',{exact:true}).fill(username);
@@ -27,9 +29,9 @@ test('read-only project access keeps client records readable without offering co
   try{
     const client=await h.client(),password=testPassword();
     await h.admin('/api/repositories/101/external/subscriptions','POST',{client_id:client.client.id,name:'Read-only forward',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}});
-    await h.hook(h.a.path,h.a.secret,'reader-forward',{repository:{id:101},action:'opened',issue:{number:1}});h.store.run("UPDATE external_deliveries SET state='failed'");
+    await h.hook(h.a.path,h.a.secret,'reader-forward',{repository:{id:101},action:'opened',issue:{number:1}});await seed(h.store, "UPDATE external_deliveries SET state='failed'");
     const created=await h.admin('/api/users','POST',{username:'external-reader-ui',password,repository_ids:[]});
-    const principal=h.store.get('SELECT id FROM principals WHERE user_id=?',created.value.user.id).id,tenant=h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+    const principal=copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?',created.value.user.id).id,tenant=copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
     expect((await h.admin('/api/identity/grants','POST',{principal_id:principal,tenant_id:tenant,project_id:'101',capabilities:['tasks.read']})).status).toBe(201);
     await login(page,h,'external-reader-ui',password);await project(page,h);
     const panel=page.locator('#project-page'),mutations=()=>panel.getByRole('button',{name:/^(新增客户端|新增转发订阅|编辑|编辑权限|停用|启用|更换公钥|登记公钥|删除|重试)$/});
@@ -38,7 +40,7 @@ test('read-only project access keeps client records readable without offering co
     await expect(panel.locator('.external-client-detail')).toContainText(client.client.id);await expect(mutations()).toHaveCount(0);
     for(const width of [390,1440]){await page.setViewportSize({width,height:900});await noOverflow(page);}
     const refused=await page.evaluate(async id=>{try{await api('/api/external/clients/'+id,'PATCH',{enabled:false});return 200;}catch(error){return error.status;}},client.client.id);
-    expect(refused).toBe(403);expect(h.store.get('SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(1);
+    expect(refused).toBe(403);expect(copyGet(h.store, 'SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(1);
     await page.goto(h.adminBase+'/#/external');await expect(page.locator('#settings-panel')).toContainText(client.client.name);
     await expect(page.locator('#settings-panel').getByRole('button',{name:'删除',exact:true})).toHaveCount(0);
     await expect(page.locator('#settings-panel').getByRole('link',{name:'查看客户端 '+client.client.name+' 的认证与活动详情',exact:true})).toBeVisible();expect(errors).toEqual([]);
@@ -55,7 +57,7 @@ test('client details keep their own identity and bounded records across refresh,
       await h.admin('/api/repositories/101/external/subscriptions','POST',{client_id:client.client.id,name:client.client.name,url:'https://receiver.invalid/events',filters:{events:['issues'],actions:['opened'],exclude_drafts:false}});
     }
     await h.hook(h.a.path,h.a.secret,'detail-event',{repository:{id:101},action:'opened',issue:{number:1}});
-    const otherDelivery=h.store.get('SELECT d.id FROM external_deliveries d JOIN external_subscriptions s ON s.id=d.subscription_id WHERE s.client_id=?',other.client.id).id;
+    const otherDelivery=copyGet(h.store, 'SELECT d.id FROM external_deliveries d JOIN external_subscriptions s ON s.id=d.subscription_id WHERE s.client_id=?',other.client.id).id;
     await login(page,h);await project(page,h);
     await page.getByRole('link',{name:'查看客户端 Focused workstation 的认证与活动详情',exact:true}).click();
     const detail=page.locator('.external-client-detail');await expect(detail.getByRole('heading',{name:'Focused workstation',exact:true})).toBeVisible();
@@ -81,15 +83,15 @@ test('grant-only activity and mixed timestamp ordering stay accurate, and deleti
   const h=await externalFixture();
   try{
     const client=await h.client(),grant=await h.exchange(client.client.id,client.privateKey);expect(grant.status).toBe(200);
-    const grantTime=h.store.get('SELECT created_at FROM external_grants WHERE id=?',grant.value.grant_id).created_at;expect(typeof grantTime).toBe('number');
+    const grantTime=copyGet(h.store, 'SELECT created_at FROM external_grants WHERE id=?',grant.value.grant_id).created_at;expect(typeof grantTime).toBe('number');
     await login(page,h);await page.goto(h.adminBase+'/#/projects/101/external/'+client.client.id);
     const detail=page.locator('.external-client-detail'),latest=detail.getByText(/^已读取范围内最新记录：/);
     await expect(latest).toContainText('临时授权');await expect(detail).not.toContainText('当前已读取记录中暂无活动');
     const sub=await h.admin('/api/repositories/101/external/subscriptions','POST',{client_id:client.client.id,name:'Older forward',url:'https://receiver.invalid/events',filters:{events:['issues'],actions:['opened'],exclude_drafts:false}});
     await h.hook(h.a.path,h.a.secret,'mixed-time-event',{repository:{id:101},action:'opened',issue:{number:1}});
-    h.store.run('UPDATE external_deliveries SET created_at=? WHERE subscription_id=?',new Date(grantTime-60000).toISOString(),sub.value.subscription.id);
+    await seed(h.store, 'UPDATE external_deliveries SET created_at=? WHERE subscription_id=?',new Date(grantTime-60000).toISOString(),sub.value.subscription.id);
     await page.reload();await expect(latest).toContainText('临时授权');
-    h.store.run('UPDATE external_grants SET created_at=? WHERE id=?',grantTime-120000,grant.value.grant_id);
+    await seed(h.store, 'UPDATE external_grants SET created_at=? WHERE id=?',grantTime-120000,grant.value.grant_id);
     await page.reload();await expect(latest).toContainText('转发');
     await detail.getByRole('button',{name:'删除',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'删除',exact:true}).click();
     await expect(page).toHaveURL(/\/projects\/101\/integrations\?tab=external$/);await expect(page.getByRole('heading',{name:'客户端详情',exact:true})).toHaveCount(0);
@@ -104,9 +106,9 @@ test('disabling a client explains new grants and pending forwards without claimi
     await login(page,h);await page.goto(h.adminBase+'/#/projects/101/external/'+client.client.id);
     const detail=page.locator('.external-client-detail');await detail.getByRole('button',{name:'停用',exact:true}).click();
     const confirm=page.getByRole('dialog');await expect(confirm).toContainText('已签发的 GitHub 令牌仍按原到期时间有效');
-    await confirm.getByRole('button',{name:'取消',exact:true}).click();expect(h.store.get('SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(1);
+    await confirm.getByRole('button',{name:'取消',exact:true}).click();expect(copyGet(h.store, 'SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(1);
     await detail.getByRole('button',{name:'停用',exact:true}).click();await confirm.getByRole('button',{name:'停用',exact:true}).click();
-    await expect(detail).toContainText('已停用');expect(h.store.get('SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(0);
+    await expect(detail).toContainText('已停用');expect(copyGet(h.store, 'SELECT enabled FROM external_clients WHERE id=?',client.client.id).enabled).toBe(0);
     const stillValid=await fetch(h.github.url+'/repositories/101',{headers:{Authorization:'Bearer '+grant.value.token}});expect(stillValid.status).toBe(200);
   }finally{await cleanup(h);}
 });
@@ -125,7 +127,7 @@ test('a cancelled subscription response cannot reopen its secret in another proj
     await page.evaluate(()=>{location.hash='#/projects/202/external';});await expect(page.locator('.project-head h1')).toHaveText('接入与对外');await expect(page.locator('.project-head .project-head-scope')).toHaveText('fixture / project-202');await expect(page.getByRole('button',{name:'新增转发订阅',exact:true})).toBeVisible();
     release();await page.unrouteAll({behavior:'wait'});
     await expect(page.getByRole('dialog',{name:'一次性凭据'})).not.toBeVisible();await expect(page.locator('#external-secret')).toHaveValue('');
-    expect(await page.content()).not.toContain(secret);expect(h.store.get("SELECT count(*) n FROM external_subscriptions WHERE name='Late secret'").n).toBe(1);
+    expect(await page.content()).not.toContain(secret);expect(copyGet(h.store, "SELECT count(*) n FROM external_subscriptions WHERE name='Late secret'").n).toBe(1);
     await page.getByRole('button',{name:'新增转发订阅',exact:true}).click();await page.getByLabel('订阅名称',{exact:true}).fill('Visible once');await page.getByLabel('接收 URL',{exact:true}).fill('https://receiver.invalid/once');await save(page);
     await expect(page.getByRole('dialog',{name:'一次性凭据'})).toBeVisible();await expect(page.locator('#external-secret')).not.toHaveValue('');
     await page.evaluate(()=>{location.hash='#/projects/101/external';});await expect(page.locator('#external-secret')).toHaveValue('');await expect(page.getByRole('dialog',{name:'一次性凭据'})).not.toBeVisible();
@@ -212,7 +214,7 @@ test('全局仅一套说明，选择客户端复制含轮询的指令；地址�
     await expect(page.locator('#project-page .external-guide')).toHaveCount(1);
     await expect(page.locator('#project-page .external-guide').getByRole('button',{name:'复制给我的 AI agent',exact:true})).toBeVisible();
     await consoleNavigate(page,'外部执行端');await expect(guide).toHaveCount(1);
-    h.store.run("DELETE FROM settings WHERE key='external_token_audience'");await page.getByRole('button',{name:'刷新',exact:true}).click();
+    await h.store.settings.remove('external_token_audience');await page.getByRole('button',{name:'刷新',exact:true}).click();
     await expect(panel).toContainText('尚未配置，个人电脑客户端暂不能兑换');
     await guide.locator(':scope > summary').click();await select.selectOption(a.client.id);await guide.getByRole('button',{name:'复制给我的 AI agent',exact:true}).click();
     const missing=await page.evaluate(()=>navigator.clipboard.readText());expect(missing).toContain('兑换地址尚未配置');expect(missing).toContain('不要猜测或编造 URL');expect(missing).not.toContain(h.audience);expect(missing).not.toContain('curl --fail-with-body');expect(missing).not.toContain('https://bot.invalid/external/events');
@@ -228,8 +230,8 @@ test('项目内登记与更换公钥、创建和编辑 Webhook，只展示当前
     await h.admin('/api/repositories/202/external/subscriptions','POST',{client_id:foreign.client.id,name:'Foreign subscription',url:'https://foreign.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}});
     const foreignGrant=await h.exchange(foreign.client.id,foreign.privateKey);expect(foreignGrant.status).toBe(200);
     await h.hook(h.a.path,h.a.secret,'foreign-delivery',{repository:{id:202},action:'opened',issue:{number:1}});
-    const foreignDelivery=h.store.get('SELECT id FROM external_deliveries').id;
-    h.store.run("UPDATE external_clients SET auth_type='client_secret',secret_hash='retired',public_key=NULL WHERE id=?",legacy.client.id);await h.restart();
+    const foreignDelivery=copyGet(h.store, 'SELECT id FROM external_deliveries').id;
+    await seed(h.store, "UPDATE external_clients SET public_key=NULL,version=version+1 WHERE id=?",legacy.client.id);await h.restart();
     await login(page,h);await project(page,h);const panel=page.locator('#project-page');
     for(const text of ['Foreign client','Foreign subscription',foreign.client.id,foreignGrant.value.grant_id,foreignDelivery])await expect(panel).not.toContainText(text);
     await expect(panel).toContainText('待登记公钥');await panel.getByRole('button',{name:'登记公钥',exact:true}).click();
@@ -302,7 +304,7 @@ test('项目说明原页展开收起并复制当前项目客户端，刷新读�
     await guide.locator(':scope > summary').press('Enter');await expect(copy).toBeVisible();await copy.click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toContain(b.client.id);
     const updated='https://updated.invalid/external/token';await h.admin('/api/external/settings','PUT',{token_audience:updated});await page.reload();
     await expect(guide).toContainText(updated);await copy.click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toContain(updated);
-    h.store.run("DELETE FROM settings WHERE key='external_token_audience'");await page.reload();
+    await h.store.settings.remove('external_token_audience');await page.reload();
     await expect(guide).toContainText('兑换地址尚未配置');await copy.click();const missing=await page.evaluate(()=>navigator.clipboard.readText());expect(missing).toContain('兑换地址尚未配置');expect(missing).not.toContain(updated);
     await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw new Error('unavailable');}}}));
     await copy.click();await expect(guide.getByLabel('可手动复制的接入指令')).toHaveValue(missing);await expect(page).toHaveURL(/\/projects\/101\/integrations\?tab=external$/);
@@ -316,7 +318,7 @@ test('每个客户端单独配置令牌权限：新建只读与 Actions 读写�
     await context.grantPermissions(['clipboard-read','clipboard-write'],{origin:h.adminBase});
     await page.setViewportSize({width:1440,height:900});await login(page,h);await project(page,h);
     const panel=page.locator('#project-page'),form=page.locator('#external-fields'),permission=name=>form.getByRole('combobox',{name,exact:true});
-    const row=name=>panel.locator('.row',{hasText:name}),stored=name=>JSON.parse(h.store.get('SELECT permissions FROM external_clients WHERE name=?',name).permissions);
+    const row=name=>panel.locator('.row',{hasText:name}),stored=name=>JSON.parse(copyGet(h.store, 'SELECT permissions FROM external_clients WHERE name=?',name).permissions);
     // A new client starts from the old fixed set; this one is narrowed to reads.
     await panel.getByRole('button',{name:'新增客户端',exact:true}).click();
     await expect(permission('Contents（代码）')).toHaveValue('read');await expect(permission('Issues')).toHaveValue('write');await expect(permission('Actions')).toHaveValue('none');
@@ -329,7 +331,7 @@ test('每个客户端单独配置令牌权限：新建只读与 Actions 读写�
     await page.getByLabel('客户端名称',{exact:true}).fill('Actions runner');await page.getByLabel('RSA 公钥（PEM）',{exact:true}).fill(key);
     await permission('Actions').selectOption('write');await permission('Contents（代码）').selectOption('write');
     await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await noOverflow(page);await save(page);
-    await expect(page.locator('#external-error')).toContainText('可开 PR');expect(h.store.get("SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
+    await expect(page.locator('#external-error')).toContainText('可开 PR');expect(copyGet(h.store, "SELECT count(*) n FROM external_clients WHERE name='Actions runner'").n).toBe(0);
     await permission('Contents（代码）').selectOption('read');await save(page);
     const runner=row('Actions runner');await expect(runner).toContainText('令牌权限：contents: read、issues: write、pull_requests: write、actions: write');
     await expect(runner.locator('.external-permission-warning')).toContainText('GitHub App 安装缺少 actions: write（当前无）');await noOverflow(page);
@@ -338,11 +340,11 @@ test('每个客户端单独配置令牌权限：新建只读与 Actions 读写�
     await expect(editor).toContainText('已签发的令牌在撤销或到期（最长 1 小时）之前保持原权限');await expect(permission('Actions')).toHaveValue('write');
     await permission('Issues').selectOption('none');await permission('Checks').selectOption('read');await visibleButton(page,page.locator('#external-form').getByRole('button',{name:'保存',exact:true}));await save(page);
     await expect(editor).not.toBeVisible();await expect(runner).toContainText('令牌权限：contents: read、pull_requests: write、actions: write、checks: read');
-    expect(stored('Actions runner')).toEqual({contents:'read',pull_requests:'write',actions:'write',checks:'read'});expect(h.store.get("SELECT version FROM external_clients WHERE name='Actions runner'").version).toBe(2);
+    expect(stored('Actions runner')).toEqual({contents:'read',pull_requests:'write',actions:'write',checks:'read'});expect(copyGet(h.store, "SELECT version FROM external_clients WHERE name='Actions runner'").version).toBe(2);
     await noOverflow(page);
     // The guide and the copied agent instructions show the selected client's own permissions.
     const guide=panel.locator('.external-guide'),select=guide.getByRole('combobox',{name:'复制指令所用客户端',exact:true}),copy=guide.getByRole('button',{name:'复制给我的 AI agent',exact:true});
-    const ids=Object.fromEntries(h.store.all('SELECT name,id FROM external_clients').map(c=>[c.name,c.id]));
+    const ids=Object.fromEntries(copyAll(h.store, 'SELECT name,id FROM external_clients').map(c=>[c.name,c.id]));
     for(const width of [1440,390]){
       await page.setViewportSize({width,height:900});
       await select.selectOption(ids['Actions runner']);await expect(guide.locator('.external-happy-path')).toContainText('这个客户端的令牌权限：contents: read、pull_requests: write、actions: write、checks: read');

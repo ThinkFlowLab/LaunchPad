@@ -4,7 +4,9 @@ import { generateKeyPairSync } from 'node:crypto';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
 import { harness, setup, account, testPassword } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
-import { recordAccountActor } from '../../../dist/github/mentions.js';
+import { recordAccountActor } from '../../../dist/app/accounts.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function localLogin(page, origin, password) {
   await page.goto(origin); await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -16,7 +18,7 @@ test('独立 OAuth App 登录指引与仓库 App 分开，桌面和手机都能�
   const h = await harness(), { password } = await setup(h), errors=[];
   page.on('pageerror', error=>errors.push(error.message));
   try {
-    h.store.run("INSERT INTO settings VALUES('onboarding.app',?)",JSON.stringify({account_id:'legacy',app_id:'123',slug:'repository-app'}));
+    await h.store.settings.set('onboarding.app', {account_id:'legacy',app_id:'123',slug:'repository-app'});
     await localLogin(page,h.admin,password);await page.goto(h.admin+'/#/settings/onboarding/2');
     const panel=page.locator('#onboarding-panel'),guide=panel.locator('.login-guide');
     await expect(guide.locator(':scope > li > strong')).toHaveText(['创建独立 OAuth App','复制这个 OAuth App 的登录凭据','保存并启用登录']);
@@ -43,7 +45,7 @@ test('独立 OAuth App 登录指引与仓库 App 分开，桌面和手机都能�
 test('旧 GitHub App 未关联账号登录提示重新关联或切换，保存新 OAuth 凭据后切换，不复用旧 secret',async({page})=>{
   const h=await harness(),{password}=await setup(h);
   try{
-    h.store.run("INSERT INTO settings VALUES('identity.github_login',?)",h.store.secrets.seal({enabled:true,client_id:'Iv1.legacy',client_secret:testPassword(),admin_origin:h.admin,account_id:'repository-app'},'identity.github_login'));
+    await h.store.settings.set('identity.github_login',h.store.secrets.seal({enabled:true,client_id:'Iv1.legacy',client_secret:testPassword(),admin_origin:h.admin,account_id:'repository-app'},'identity.github_login'));
     await localLogin(page,h.admin,password);await page.goto(h.admin+'/#/settings/onboarding/2');
     await expect(page.locator('#onboarding-panel')).toContainText('当前登录仍使用历史遗留的 GitHub App 凭据');
     await expect(page.getByLabel('Client ID',{exact:true})).toHaveValue('');await expect(page.getByLabel('启用 GitHub 账号登录',{exact:true})).toBeChecked();
@@ -63,17 +65,18 @@ test('可随时在现有工作 GitHub App 与自定义独立 OAuth App 间互切
     const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
     const appSecret = testPassword();
     // Enrich f.a as a manifest-created platform-shared App with saved OAuth credentials & settings URL.
-    const baseCreds = f.h.store.secrets.open(f.h.store.get('SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
-    f.h.store.run('UPDATE accounts SET name=?,credentials=? WHERE id=?',
+    const baseCreds = f.h.store.secrets.open(copyGet(f.h.store, 'SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
+    await seed(f.h.store, 'UPDATE accounts SET name=?,credentials=? WHERE id=?',
       'Platform Work App',
       f.h.store.secrets.seal({ ...baseCreds, oauth_client_id: 'Iv1.platform-work', oauth_client_secret: appSecret }, `account:${f.a.id}`),
       f.a.id);
-    recordAccountActor(f.h.store, f.a.id, 'platform-work-app[bot]');
-    f.h.store.run('INSERT OR REPLACE INTO settings VALUES(?,?)', `github_app.settings:${f.a.id}`,
-      JSON.stringify({ slug: 'platform-work-app', html_url: 'https://github.com/apps/platform-work-app', owner: { login: 'fixture', type: 'Organization' } }));
+    await recordAccountActor(f.h.store, f.a.id, 'platform-work-app[bot]');
+    // The App's settings page, a platform setting in PostgreSQL.
+    await f.h.store.settings.set(`github_app.settings:${f.a.id}`,
+      { slug: 'platform-work-app', html_url: 'https://github.com/apps/platform-work-app', owner: { login: 'fixture', type: 'Organization' } });
     // Add a manual platform-shared App (no OAuth credentials yet) and an org-scoped App (must stay hidden).
     const manualApp = await account(f.admin, { name: 'Manual Work App', type: 'github_app', app_id: '456', token: undefined, private_key: pem });
-    f.h.store.run(
+    await seed(f.h.store,
       "INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id) VALUES('org-app-1','Org Private App','github_app','789',?,?,'10')",
       f.h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.org-private', oauth_client_secret: testPassword() }, 'account:org-app-1'),
       new Date().toISOString(),
@@ -169,7 +172,7 @@ test('切换或新建仓库 App 不会改动独立 OAuth 登录配置',async({pa
   const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});let onboarding;
   const h=await harness(undefined,undefined,store=>({onboarding:onboarding=new Onboarding(store,{fetcher:async()=>new Response(JSON.stringify({id:123,slug:'new-repository-app',pem,webhook_secret:testPassword(),client_id:'Iv1.repository',client_secret:testPassword()}))})}));
   try{
-    const{admin,password}=await setup(h);onboarding.save('public',{origin:'https://bot.invalid'});
+    const{admin,password}=await setup(h);await onboarding.save('public',{origin:'https://bot.invalid'});
     expect((await admin('/api/onboarding/github-login','PUT',{enabled:true,client_id:'Ov23.existing-login',client_secret:testPassword()})).status).toBe(200);
     const manifest=await admin('/api/onboarding/manifest','POST',{organization:'fixture',name:'new-repository-app'});
     expect(manifest.value.manifest.callback_urls).toBeUndefined();

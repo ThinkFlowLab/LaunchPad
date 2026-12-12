@@ -6,7 +6,7 @@ import { randomBytes, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -16,6 +16,7 @@ import { runRequest } from '../../../../dist/tasks/request.js';
 import { createManagedTask, eventTaskCaller } from '../../../../dist/tasks/management.js';
 import { server as github } from '../../../fixtures/agent-server.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #1072: a project scheduled task (a report request whose contract names the schedule) starts a workflow on time. The run
 // link GitHub returns lands in the task record, and the task's context carries the late-schedule recommendation.
@@ -29,7 +30,7 @@ const contract = { goal: 'Start Nightly on main', scope: ['Start nightly.yml on 
 // A project computer, a scripted model, the GitHub fixture and the project's roles; `respond(body)` answers each model call.
 const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 async function fixture(t, respond, app = false) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-scheduled-dispatch-')), store = new Store(':memory:', randomBytes(32)), manager = new LocalManager('101', root);
+  const root = mkdtempSync(join(tmpdir(), 'bot-scheduled-dispatch-')), store = await openStore(':memory:', randomBytes(32)), manager = new LocalManager('101', root);
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: respond(JSON.parse(raw)) }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
@@ -46,24 +47,25 @@ async function fixture(t, respond, app = false) {
   // The GitHub fixture lives for the whole file: count only what this test starts.
   const before = (await (await fetch(url + '/fixture/state')).json()).workflowRuns.length;
   // Read tokens are minted only for a GitHub App installation; a bot account writes with its own token.
-  if (app) store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','123',?,'now')", store.secrets.seal({ private_key: key }, 'account:a'));
-  else store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
+  if (app) await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','123',?,'now')", store.secrets.seal({ private_key: key }, 'account:a'));
+  else await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'fixture-model-key' }, 'model:m'), 'now');
   // Starting a workflow needs the develop ceiling (#1540).
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling) VALUES('101','m',1,'develop')");
-  roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true,
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling) VALUES('101','m',1,'develop')");
+  await roleApi(store, { id: 'owner', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true,
     controller: { entries: { review: true, development: true, request: true } }, roles: ['manager', 'dev', 'qa'].map(role_id => ({ role_id, harness_ref: { id: 'scripted' } })) });
   const environment = await manager.call('PUT', '/v1/projects/101');
-  const insert = () => {
-    store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Start Nightly',
+  const insert = async () => {
+    await seed(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id,claim_token,head_sha) VALUES(?,?,?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'Start Nightly',
       JSON.stringify({ request: 'Start nightly.yml on main; first check that no run of it is queued or in progress.', contract }), 1, environment.generation, randomBytes(24).toString('hex'), 'claim', 'a'.repeat(40));
-    store.run("INSERT INTO task_claims VALUES('t','101','claim','now')");
-    new TaskRecords(store).contract('t', contract);
+    await new TaskRecords(store).contract('t', contract);
     return 't';
   };
+  // Held by this run, so the engine leaves it alone. After the task commits: the claim's SQLite copy refers to the task's.
+  const claim = () => seed(store, "INSERT INTO task_claims VALUES('t','101','claim','now')");
   const run = async () => {
-    const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+    const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
     const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
     await workspace.call('init', { type: 'workspace_init' });
     await workspace.write('seed-write', 'README.md', Buffer.from('fixture'));
@@ -72,16 +74,16 @@ async function fixture(t, respond, app = false) {
     const state = await (await fetch(url + '/fixture/state')).json();
     return { ...state, started: state.workflowRuns.slice(before), first: before };
   };
-  return { store, insert, run };
+  return { store, insert, claim, run };
 }
 // The run GitHub started is in the task's execution evidence and in the write ledger, written as the Manager.
 function assertRecorded(store, state) {
-  assert.equal(store.get("SELECT status FROM tasks WHERE id='t'").status, 'completed');
+  assert.equal(copyGet(store, "SELECT status FROM tasks WHERE id='t'").status, 'completed');
   assert.deepEqual(state.started.map(run => [run.repository_id, run.workflow, run.body]), [[101, 'nightly.yml', { ref: 'main', return_run_details: true }]]);
   const link = 'https://github.com/fixture/project-101/actions/runs/' + (9000 + state.first);
-  const evidence = store.all("SELECT data FROM task_history WHERE task_id='t' AND type='execution_evidence'").map(row => JSON.parse(row.data)).find(e => e.name === 'github_write');
+  const evidence = copyAll(store, "SELECT data FROM task_history WHERE task_id='t' AND type='execution_evidence'").map(row => JSON.parse(row.data)).find(e => e.name === 'github_write');
   assert.equal(evidence.result.html_url, link); assert.equal(evidence.result.status, 200);
-  const ledger = store.get("SELECT * FROM github_writes WHERE scope LIKE 'task:%'");
+  const ledger = copyGet(store, "SELECT * FROM github_writes WHERE scope LIKE 'task:%'");
   assert.deepEqual([ledger.state, ledger.html_url, JSON.parse(ledger.actor).role], ['sent', link, 'manager']);
 }
 
@@ -96,8 +98,9 @@ test('a due check the Manager executes reads the workflow runs first, starts the
       : call('submit_delivery', { summary: 'Started Nightly on main: ' + started.html_url, artifacts: [], evidence: [], unknowns: [] });
   }, true);
   // As dispatch creates a due check (src/dispatch/store.ts): an event caller of the Manager, which then executes it.
-  assert.equal(createManagedTask(f.store, eventTaskCaller(f.store, '101', 'e1'), undefined, f.insert), 't');
-  assert.equal(f.store.get("SELECT executor_role FROM task_origins WHERE task_id='t'").executor_role, 'manager');
+  assert.equal(await createManagedTask(f.store, (await eventTaskCaller(f.store, '101', 'e1')), undefined, f.insert), 't');
+  await f.claim();
+  assert.equal(copyGet(f.store, "SELECT executor_role FROM task_origins WHERE task_id='t'").executor_role, 'manager');
   const state = await f.run();
   // The Manager reads GitHub with a read-only token before writing, and its context carries the late-schedule guide.
   assert.ok(offers(bodies[0], 'github_read') && offers(bodies[0], 'read_job_log') && offers(bodies[0], 'github_write'));
@@ -123,7 +126,7 @@ test('a report request the project team runs keeps the Manager\'s github_write; 
       : call('submit_delivery', { summary: 'Started Nightly on main', artifacts: [{ path: 'report.md', description: 'The started run' }], evidence: [], unknowns: [] });
   });
   // Without an executor role (an operator's request, for example) the request entry runs the team.
-  f.insert();
+  await f.insert(); await f.claim();
   const state = await f.run();
   assert.ok(offers(bodies.manager[0], 'github_write'));
   assert.match(JSON.stringify(bodies.manager[0].messages), /late_scheduled_runs.*Late scheduled workflow runs/);

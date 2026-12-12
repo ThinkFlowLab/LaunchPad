@@ -22,10 +22,11 @@ import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { piRuntime } from '../../../../dist/agent/pi.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { dispatchContext } from '../../../../dist/dispatch/store.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { listWorkspaces, workspaceTool } from '../../../../dist/agent/workspace-tools.js';
 import { versionTool } from '../../../../dist/tasks/versions.js';
 import { checkpoint } from '../../../../dist/tasks/checkpoint.js';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const token = 'ghs_' + 'f'.repeat(36);
 // A task gets its worktree when it first needs one (#769). The fixture's agent reads a repository file before anything
@@ -185,22 +186,22 @@ test('review tasks on one commit share the mirror and the computer store: the se
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   for (const number of [1, 2]) await h.hook(a.path, a.secret, 'issue-' + number, { repository: { id: 101 }, action: 'opened', issue: { number, title: 'Review', body: 'Please review.' } });
-  const run = async () => { pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values()); };
+  const run = async () => { await pinLegacyTaskConfiguration(h.store); await engine.tick(); await Promise.all(engine.active.values()); };
   await run(); const fetched = u.server.requests.length; await run();
-  const tasks = h.store.all('SELECT * FROM tasks ORDER BY object_number');
+  const tasks = copyAll(h.store, 'SELECT * FROM tasks ORDER BY object_number');
   assert.deepEqual(tasks.map(task => task.status), ['succeeded', 'succeeded']); assert.ok(fetched > 0); assert.equal(u.server.requests.length, fetched);
   assert.deepEqual(rest.filter(path => /\/git\/(?:blobs|trees|commits)\//.test(path)), []);
-  const snapshots = tasks.map(task => JSON.parse(h.store.get("SELECT content FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='snapshot'", task.id).content));
+  const snapshots = tasks.map(task => JSON.parse(copyGet(h.store, "SELECT content FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='snapshot'", task.id).content));
   // The store got the history once.
   assert.deepEqual(snapshots.map(log => [log.source, log.cache, log.files, log.pack_bytes > 0]), [['git_worktree', 'fetched', 3, true], ['git_worktree', 'hit', 3, false]]);
   // #769: the second review took over the worktree the first made, which had ended, instead of checking out another copy.
   // Neither agent chose, so the system's choice applied when each first read a repository file.
-  const bound = tasks.map(task => JSON.parse(h.store.get("SELECT data FROM task_history WHERE task_id=? AND type='workspace_bound'", task.id).data));
+  const bound = tasks.map(task => JSON.parse(copyGet(h.store, "SELECT data FROM task_history WHERE task_id=? AND type='workspace_bound'", task.id).data));
   assert.deepEqual(bound.map(entry => [entry.mode, entry.reused, entry.head_sha, entry.decided_by]), [['read', false, u.second, 'system'], ['read', true, u.second, 'system']]);
   assert.deepEqual([...asked.values()].map(entry => Object.keys(JSON.parse(entry.reply))), [['worktree'], ['worktree']]);
-  assert.deepEqual(tasks.map(task => ({ ...h.store.get('SELECT state,decided_by FROM worktree_plans WHERE task_id=?', task.id) })), [{ state: 'bound', decided_by: 'system' }, { state: 'bound', decided_by: 'system' }]);
+  assert.deepEqual(tasks.map(task => ({ ...copyGet(h.store, 'SELECT state,decided_by FROM worktree_plans WHERE task_id=?', task.id) })), [{ state: 'bound', decided_by: 'system' }, { state: 'bound', decided_by: 'system' }]);
   assert.equal(bound[1].worktree_id, bound[0].worktree_id); assert.deepEqual(readdirSync(join(u.root, 'worktrees')), [bound[0].worktree_id]);
-  assert.deepEqual(h.store.all('SELECT task_id,release_reason FROM worktree_bindings ORDER BY id').map(row => [row.task_id, row.release_reason]), [[tasks[0].id, 'task_ended'], [tasks[1].id, 'task_ended']]);
+  assert.deepEqual(copyAll(h.store, 'SELECT task_id,release_reason FROM worktree_bindings ORDER BY id').map(row => [row.task_id, row.release_reason]), [[tasks[0].id, 'task_ended'], [tasks[1].id, 'task_ended']]);
   for (const task of tasks) {
     const repo = join(u.root, 'tasks', task.workspace_id, 'repo');
     assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), 'second\n'); assert.equal(git(repo, 'rev-parse', 'HEAD'), u.second);
@@ -208,7 +209,7 @@ test('review tasks on one commit share the mirror and the computer store: the se
     assert.equal(git(repo, 'rev-list', '--count', 'HEAD'), '2');
     assert.equal(JSON.parse(readFileSync(join(u.root, 'tasks', task.workspace_id, 'context', 'object.json'), 'utf8')).title, 'Review');
   }
-  assert.ok(!JSON.stringify(h.store.all('SELECT content FROM task_logs')).includes(token));
+  assert.ok(!JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs')).includes(token));
 });
 
 test('#769 the unified Manager review is offered the workspace choice; a review that never needs the files makes no worktree', async t => {
@@ -247,8 +248,8 @@ test('#769 the unified Manager review is offered the workspace choice; a review 
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   await h.hook(a.path, a.secret, 'issue-1', { repository: { id: 101 }, action: 'opened', issue: { number: 1, title: 'Release', body: 'How do releases work?' } });
-  pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values());
-  const task = h.store.get('SELECT * FROM tasks');
+  await pinLegacyTaskConfiguration(h.store); await engine.tick(); await Promise.all(engine.active.values());
+  const task = copyGet(h.store, 'SELECT * FROM tasks');
   assert.equal(task.status, 'succeeded', task.error_code);
   // The Manager was offered the three workspace tools as control-plane tools, with its commit in prompt.workspace.
   const config = JSON.parse(Object.values(configs).at(-1));
@@ -257,10 +258,10 @@ test('#769 the unified Manager review is offered the workspace choice; a review 
   assert.deepEqual([promptWorkspace.commit, promptWorkspace.mode, promptWorkspace.worktree], [u.second, 'read', 'not_bound']);
   assert.match(promptWorkspace.instruction, /list_workspaces|use_workspace|create_workspace/);
   // The task worked in its task directory alone: no worktree was made or taken, and the plan was never carried out.
-  assert.deepEqual([exists(join(u.root, 'worktrees')), exists(join(u.root, 'tasks', task.workspace_id, 'repo')), h.store.get('SELECT count(*) n FROM worktree_bindings').n], [false, false, 0]);
-  assert.deepEqual({ ...h.store.get('SELECT state,decided_by FROM worktree_plans WHERE task_id=?', task.id) }, { state: 'planned', decided_by: null });
+  assert.deepEqual([exists(join(u.root, 'worktrees')), exists(join(u.root, 'tasks', task.workspace_id, 'repo')), copyGet(h.store, 'SELECT count(*) n FROM worktree_bindings').n], [false, false, 0]);
+  assert.deepEqual({ ...copyGet(h.store, 'SELECT state,decided_by FROM worktree_plans WHERE task_id=?', task.id) }, { state: 'planned', decided_by: null });
   assert.ok(published.some(entry => entry.path.endsWith('/issues/1/comments')));
-  const logs = h.store.all('SELECT content FROM task_logs WHERE task_id=?', task.id).map(row => JSON.parse(row.content));
+  const logs = copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', task.id).map(row => JSON.parse(row.content));
   assert.deepEqual(logs.filter(log => log.type === 'workspace_chosen'), []);
 });
 
@@ -268,44 +269,44 @@ test('#769 the unified Manager review is offered the workspace choice; a review 
 // the control plane's records of the computer's worktrees in one store per computer (#769). `kind` decides nothing here:
 // the caller passes the mode to bind().
 const computers = new Map();
-function computerStore(root) {
-  if (!computers.has(root)) { const store = new Store(':memory:', Buffer.alloc(32, 9));
-    store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}',?)", new Date().toISOString()); store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); computers.set(root, store); }
+async function computerStore(root) {
+  if (!computers.has(root)) { const store = await openStore(':memory:', Buffer.alloc(32, 9));
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}',?)", new Date().toISOString()); await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')"); computers.set(root, store); }
   return computers.get(root);
 }
-function computerTask(root, kind = 'development.issue') {
-  const id = randomBytes(24).toString('hex'), logs = [], redactor = new Redactor(), store = computerStore(root); redactor.add(token);
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt,workspace_id) VALUES(?,'101',?,'running','',1,1,?)", 'task-' + id, kind, id);
+async function computerTask(root, kind = 'development.issue') {
+  const id = randomBytes(24).toString('hex'), logs = [], redactor = new Redactor(), store = await computerStore(root); redactor.add(token);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt,workspace_id) VALUES(?,'101',?,'running','',1,1,?)", 'task-' + id, kind, id);
   const workspace = new Workspace(store, null, { id: 'task-' + id, repository_id: '101', kind, attempt: 1, generation: 1, workspace_id: id }, redactor, async () => {}, value => logs.push(value));
   const run = request => (request.type.startsWith('git_') ? storeOperation(request, join(root, 'store')) : runnerWorkspace({ ...request, workspace_id: id }, join(root, 'tasks'), join(root, 'store'), undefined, join(root, 'worktrees')))
     .catch(error => ({ error: 'runner_operation_failed', detail: error.message }));
   workspace.call = (_key, request) => run(request); workspace.deliver = request => run(request);
   return { id, logs, workspace, run, store, github: { authorEmail: () => '999+fixture-bot@users.noreply.github.com' }, root: join(root, 'tasks', id), repo: join(root, 'tasks', id, 'repo'),
-    snapshot: () => logs.find(entry => entry.type === 'snapshot'), finish: () => store.run("UPDATE tasks SET status='succeeded' WHERE id=?", 'task-' + id) };
+    snapshot: () => logs.find(entry => entry.type === 'snapshot'), finish: async () => await seed(store, "UPDATE tasks SET status='succeeded' WHERE id=?", 'task-' + id) };
 }
 
 // The same task with the control plane's own calls (#769): operations are recorded, and a call that needs the files binds
 // the task's worktree first.
-function plannedTask(root, kind = 'review.pr') {
-  const id = randomBytes(24).toString('hex'), logs = [], calls = [], redactor = new Redactor(), store = computerStore(root); redactor.add(token);
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt,workspace_id) VALUES(?,'101',?,'running','',1,1,?)", 'task-' + id, kind, id);
+async function plannedTask(root, kind = 'review.pr') {
+  const id = randomBytes(24).toString('hex'), logs = [], calls = [], redactor = new Redactor(), store = await computerStore(root); redactor.add(token);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt,workspace_id) VALUES(?,'101',?,'running','',1,1,?)", 'task-' + id, kind, id);
   const run = request => request.type.startsWith('git_') ? storeOperation(request, join(root, 'store')) : runnerWorkspace(request, join(root, 'tasks'), join(root, 'store'), undefined, join(root, 'worktrees'));
   const manager = { call: async (_method, _path, body) => { calls.push(body.request.type); return run(body.request).then(result => ({ ok: true, result }), error => ({ ok: false, error: 'runner_operation_failed', detail: error.message })); } };
   const workspace = new Workspace(store, manager, { id: 'task-' + id, repository_id: '101', kind, attempt: 1, generation: 1, workspace_id: id }, redactor, async () => {}, value => logs.push(value));
   return { id, logs, calls, workspace, store, github: { authorEmail: () => '999+fixture-bot@users.noreply.github.com' }, repo: join(root, 'tasks', id, 'repo'), context: join(root, 'tasks', id, 'context'),
     plan: (sha, mirror, mode = kind.startsWith('review.') ? 'read' : 'write') => workspace.plan({ authorEmail: () => '999+fixture-bot@users.noreply.github.com' }, sha, mirror, [], mode),
-    history: type => store.all('SELECT data FROM task_history WHERE task_id=? AND type=? ORDER BY id', 'task-' + id, type).map(row => JSON.parse(row.data)),
-    finish: () => store.run("UPDATE tasks SET status='succeeded' WHERE id=?", 'task-' + id) };
+    history: type => copyAll(store, 'SELECT data FROM task_history WHERE task_id=? AND type=? ORDER BY id', 'task-' + id, type).map(row => JSON.parse(row.data)),
+    finish: async () => await seed(store, "UPDATE tasks SET status='succeeded' WHERE id=?", 'task-' + id) };
 }
 const exists = path => !!lstatSync(path, { throwIfNoEntry: false });
 
 test('#769 a planned task holds no worktree until a call needs its files; then the system\'s choice applies once', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, u.second] });
-  const a = plannedTask(u.root), planned = await a.plan(u.second, mirror);
+  const a = await plannedTask(u.root), planned = await a.plan(u.second, mirror);
   assert.equal(planned.worktree, null); assert.equal(planned.tree_sha, git(u.bare, 'rev-parse', u.second + '^{tree}'));
   assert.deepEqual(planned.files.map(f => f.path).sort(), ['README.md', 'link.md', 'src/run.sh']); assert.equal(planned.history, true);
   assert.match(a.logs.find(entry => entry.type === 'snapshot').detail, /worktree 在第一次用到文件时建立/);
-  assert.deepEqual({ ...a.workspace.plannedWorktree(), created_at: undefined }, { task_id: 'task-' + a.id, workspace_id: a.id, repository_id: '101', head_sha: u.second, tree_sha: planned.tree_sha, mode: 'read',
+  assert.deepEqual({ ...(await a.workspace.plannedWorktree()), created_at: undefined }, { task_id: 'task-' + a.id, workspace_id: a.id, repository_id: '101', head_sha: u.second, tree_sha: planned.tree_sha, mode: 'read',
     author_email: '999+fixture-bot@users.noreply.github.com', state: 'planned', decided_by: null, reason: null, created_at: undefined, decided_at: null });
   // The task context needs no worktree.
   await a.workspace.context({ 'object.json': '{"title":"Fix"}' });
@@ -318,23 +319,23 @@ test('#769 a planned task holds no worktree until a call needs its files; then t
   const [first] = a.history('workspace_bound');
   assert.deepEqual([first.mode, first.reused, first.head_sha, first.decided_by], ['read', false, u.second, 'system']);
   assert.deepEqual(a.logs.filter(entry => entry.type === 'workspace_chosen').map(entry => [entry.decided_by, entry.choice, entry.mode]), [['system', 'create', 'read']]);
-  assert.equal(a.workspace.plannedWorktree().state, 'bound');
+  assert.equal((await a.workspace.plannedWorktree()).state, 'bound');
   // The next reader of the commit takes it over once a ended; a writer always gets its own.
-  a.finish(); const b = plannedTask(u.root); await b.plan(u.second, mirror);
+  await a.finish(); const b = await plannedTask(u.root); await b.plan(u.second, mirror);
   assert.deepEqual([(await b.workspace.ensure()).worktree.reused, realpathSync(b.repo)], [true, realpathSync(a.repo)]);
-  b.finish(); const c = plannedTask(u.root, 'development.issue'); await c.plan(u.second, mirror);
+  await b.finish(); const c = await plannedTask(u.root, 'development.issue'); await c.plan(u.second, mirror);
   assert.equal((await c.workspace.ensure()).worktree.reused, false); assert.notEqual(realpathSync(c.repo), realpathSync(a.repo));
   // A review whose pull request moves before it read anything follows the new head by its plan alone.
-  const d = plannedTask(u.root); await d.plan(u.first, mirror);
+  const d = await plannedTask(u.root); await d.plan(u.first, mirror);
   const moved = await d.workspace.advance(u.second, mirror, [], '1');
-  assert.deepEqual([moved.previous_sha, moved.saved, moved.tree_sha, d.workspace.plannedWorktree().head_sha, exists(d.repo)], [u.first, null, planned.tree_sha, u.second, false]);
+  assert.deepEqual([moved.previous_sha, moved.saved, moved.tree_sha, (await d.workspace.plannedWorktree()).head_sha, exists(d.repo)], [u.first, null, planned.tree_sha, u.second, false]);
 });
 
 test('#769 the task\'s own choice: share a reader\'s worktree, take a changed one only with reset or keep_changes, make one, or none', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, u.second] });
-  const a = plannedTask(u.root); await a.plan(u.second, mirror); const held = (await a.workspace.ensure()).worktree, path = join(u.root, 'worktrees', held.id);
+  const a = await plannedTask(u.root); await a.plan(u.second, mirror); const held = (await a.workspace.ensure()).worktree, path = join(u.root, 'worktrees', held.id);
   // The system would not give a running reader's worktree to another task; the task itself may share it for reading.
-  const b = plannedTask(u.root); await b.plan(u.second, mirror);
+  const b = await plannedTask(u.root); await b.plan(u.second, mirror);
   const listed = await listWorkspaces(b.workspace);
   assert.deepEqual(listed.task, { commit: u.second, tree_sha: held && git(u.bare, 'rev-parse', u.second + '^{tree}'), mode: 'read', holds: null, system_choice: { action: 'create', mode: 'read' } });
   assert.deepEqual(listed.worktrees.map(w => [w.worktree_id, w.head, w.at_task_commit, w.made_for, w.changed_count, w.holders.map(h => [h.task_id, h.kind, h.mode, h.running])]),
@@ -345,14 +346,14 @@ test('#769 the task\'s own choice: share a reader\'s worktree, take a changed on
   // Once bound, the task keeps its worktree for the attempt.
   assert.equal((await workspaceTool(b.workspace, 'create_workspace', {}, 'agent')).error, 'workspace_already_bound');
   // A writer: never read-only, and only a worktree nobody holds.
-  const c = plannedTask(u.root, 'development.issue'); await c.plan(u.second, mirror);
+  const c = await plannedTask(u.root, 'development.issue'); await c.plan(u.second, mirror);
   assert.deepEqual(await Promise.all([{ worktree_id: held.id }, { worktree_id: held.id, mode: 'read' }].map(args => workspaceTool(c.workspace, 'use_workspace', args, 'agent').then(r => r.error))), ['workspace_busy', 'workspace_mode_not_allowed']);
   assert.equal((await workspaceTool(c.workspace, 'use_workspace', { worktree_id: 'x' }, 'agent')).error, 'invalid_arguments');
   // With the readers done, a reader's leftover change is taken only with on_changes; a refused choice changes nothing.
-  a.finish(); b.finish(); writeFileSync(join(path, 'README.md'), 'changed by a reader\n');
+  await a.finish(); await b.finish(); writeFileSync(join(path, 'README.md'), 'changed by a reader\n');
   const dirty = await workspaceTool(c.workspace, 'use_workspace', { worktree_id: held.id }, 'agent');
   assert.deepEqual([dirty.error, dirty.changed_count, dirty.changed], ['workspace_dirty', 1, ['README.md']]); assert.match(dirty.message, /on_changes reset/);
-  assert.deepEqual([{ ...c.store.get('SELECT state FROM worktrees WHERE id=?', held.id) }, exists(c.repo), readFileSync(join(path, 'README.md'), 'utf8')], [{ state: 'ready' }, false, 'changed by a reader\n']);
+  assert.deepEqual([{ ...copyGet(c.store, 'SELECT state FROM worktrees WHERE id=?', held.id) }, exists(c.repo), readFileSync(join(path, 'README.md'), 'utf8')], [{ state: 'ready' }, false, 'changed by a reader\n']);
   const reset = await workspaceTool(c.workspace, 'use_workspace', { worktree_id: held.id, on_changes: 'reset' }, 'manager');
   assert.deepEqual([reset.worktree_id, reset.mode, reset.changed_count, reset.saved_changes.count], [held.id, 'write', 0, 1]);
   assert.match(readFileSync(join(c.context, reset.saved_changes.path.slice('../context/'.length)), 'utf8'), /\+changed by a reader/);
@@ -360,12 +361,12 @@ test('#769 the task\'s own choice: share a reader\'s worktree, take a changed on
   assert.deepEqual(c.logs.filter(entry => entry.type === 'workspace_chosen').map(entry => [entry.decided_by, entry.choice, entry.mode, entry.on_changes]), [['manager', 'use', 'write', 'reset']]);
   assert.match(c.logs.find(entry => entry.type === 'workspace_chosen').detail, /^主控 manager 选用 worktree .*，先还原，原有改动（1 个文件）已保存到 \.\.\/context\/saved-changes-/);
   // keep_changes: the next writer works on top of the changes the last one left, at the task's commit.
-  c.finish(); writeFileSync(join(path, 'README.md'), 'work in progress\n');
-  const e = plannedTask(u.root, 'development.issue'); await e.plan(u.second, mirror);
+  await c.finish(); writeFileSync(join(path, 'README.md'), 'work in progress\n');
+  const e = await plannedTask(u.root, 'development.issue'); await e.plan(u.second, mirror);
   const kept = await workspaceTool(e.workspace, 'use_workspace', { worktree_id: held.id, on_changes: 'keep_changes' }, 'agent');
   assert.deepEqual([kept.changed_count, (await e.workspace.call('read', { type: 'workspace_read', path: 'README.md' })).content], [1, 'work in progress\n']);
   // A reader may make a worktree of its own instead of the system's choice.
-  const f = plannedTask(u.root); await f.plan(u.second, mirror);
+  const f = await plannedTask(u.root); await f.plan(u.second, mirror);
   const made = await workspaceTool(f.workspace, 'create_workspace', {}, 'agent');
   assert.deepEqual([made.created, made.mode, (await f.workspace.call('read2', { type: 'workspace_read', path: 'README.md' })).content], [true, 'read', 'second\n']);
   assert.notEqual(made.worktree_id, held.id);
@@ -373,7 +374,7 @@ test('#769 the task\'s own choice: share a reader\'s worktree, take a changed on
 
 test('#769 reading the versions binds no worktree; a bound review that moves keeps its plan on the new commit', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, u.second] });
-  const a = plannedTask(u.root), planned = await a.plan(u.first, mirror), row = () => a.store.get('SELECT * FROM tasks WHERE id=?', 'task-' + a.id);
+  const a = await plannedTask(u.root), planned = await a.plan(u.first, mirror), row = () => copyGet(a.store, 'SELECT * FROM tasks WHERE id=?', 'task-' + a.id);
   // A controller reads the versions before it chooses: the planned commit instead of HEAD, and no runner call.
   const sent = a.calls.length, unbound = await versionTool(a.store, row(), a.workspace, 'read_version_context', {});
   assert.deepEqual([unbound.workspace_head_ref, unbound.workspace, a.calls.length, exists(a.repo)], [null, { worktree: 'not_bound', commit: u.first, tree_sha: planned.tree_sha }, sent, false]);
@@ -385,14 +386,14 @@ test('#769 reading the versions binds no worktree; a bound review that moves kee
   // The pull request moves on while the review holds its worktree: the worktree moves in place, and the plan with it, so
   // list_workspaces compares with the commit the task now works on.
   await a.workspace.advance(u.second, mirror, [], '1');
-  const listed = await listWorkspaces(a.workspace), held = a.store.get('SELECT worktree_id FROM worktree_bindings WHERE task_id=?', 'task-' + a.id).worktree_id;
-  assert.deepEqual([a.workspace.plannedWorktree().head_sha, listed.task.commit, listed.task.holds.worktree_id], [u.second, u.second, held]);
+  const listed = await listWorkspaces(a.workspace), held = copyGet(a.store, 'SELECT worktree_id FROM worktree_bindings WHERE task_id=?', 'task-' + a.id).worktree_id;
+  assert.deepEqual([(await a.workspace.plannedWorktree()).head_sha, listed.task.commit, listed.task.holds.worktree_id], [u.second, u.second, held]);
   assert.deepEqual(listed.worktrees.map(w => [w.worktree_id, w.head, w.at_task_commit]), [[held, u.second, true]]);
 });
 
 test('a task checks out a git worktree with the history; the computer store receives only the commits it lacks', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second, u.first] });
-  const a = computerTask(u.root), snapshot = await a.workspace.bind(a.github, u.second, mirror, [u.first], 'write');
+  const a = await computerTask(u.root), snapshot = await a.workspace.bind(a.github, u.second, mirror, [u.first], 'write');
   assert.equal(snapshot.history, true); assert.equal(snapshot.tree_sha, git(u.bare, 'rev-parse', u.second + '^{tree}'));
   assert.deepEqual(snapshot.files.map(f => f.path).sort(), ['README.md', 'link.md', 'src/run.sh']); assert.deepEqual(snapshot.skipped_files.map(f => f.path), ['vendor/module']);
   // The files are the commit's, with modes and links; the history and a pull request's base are there for git.
@@ -400,13 +401,13 @@ test('a task checks out a git worktree with the history; the computer store rece
   assert.equal(git(a.repo, 'rev-list', '--count', 'HEAD'), '2'); assert.match(git(a.repo, 'diff', '--stat', `${u.first}...${u.second}`), /README\.md/);
   assert.ok(a.snapshot().pack_bytes > 0); assert.equal(a.snapshot().source, 'git_worktree');
   // Another task that writes on the same commit gets its own worktree and nothing travels.
-  const b = computerTask(u.root); await b.workspace.bind(b.github, u.second, mirror, [], 'write');
+  const b = await computerTask(u.root); await b.workspace.bind(b.github, u.second, mirror, [], 'write');
   assert.notEqual(realpathSync(b.repo), realpathSync(a.repo));
   assert.equal(b.snapshot().pack_bytes, 0); assert.equal(git(b.repo, 'rev-parse', 'HEAD'), u.second);
   // A new upstream commit: only it is sent.
   writeFileSync(join(u.work, 'README.md'), 'third\n'); git(u.work, 'add', 'README.md'); git(u.work, 'commit', '-qm', 'third');
   const third = git(u.work, 'rev-parse', 'HEAD'); git(u.work, 'push', '-q', u.bare, `${third}:refs/heads/main`);
-  const next = await u.cache.open('101', { url: u.url, token, commits: [third] }), c = computerTask(u.root); await c.workspace.bind(c.github, third, next, [], 'write');
+  const next = await u.cache.open('101', { url: u.url, token, commits: [third] }), c = await computerTask(u.root); await c.workspace.bind(c.github, third, next, [], 'write');
   assert.ok(c.snapshot().pack_bytes > 0 && c.snapshot().pack_bytes < a.snapshot().pack_bytes, String(c.snapshot().pack_bytes));
   // Task context sits next to the checkout and is read as ../context/<path>; paths inside /workspace are shared while container rootfs escapes fail (#1121).
   await a.workspace.context({ 'object.json': '{"title":"Fix"}', 'skills/ci/SKILL.md': '# CI\nRun the checks.\n' });
@@ -426,32 +427,32 @@ test('a task checks out a git worktree with the history; the computer store rece
 
 test('#769 a reader takes a free, unchanged worktree of its commit; writers and changed or held worktrees are never handed over', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, u.second] });
-  const a = computerTask(u.root, 'review.pr'), first = await a.workspace.bind(a.github, u.second, mirror, [], 'read');
+  const a = await computerTask(u.root, 'review.pr'), first = await a.workspace.bind(a.github, u.second, mirror, [], 'read');
   assert.deepEqual([first.worktree.mode, first.worktree.reused], ['read', false]);
   // While its task runs, the worktree is held: another reader gets its own.
-  const b = computerTask(u.root, 'review.pr'), held = await b.workspace.bind(b.github, u.second, mirror, [], 'read');
+  const b = await computerTask(u.root, 'review.pr'), held = await b.workspace.bind(b.github, u.second, mirror, [], 'read');
   assert.equal(held.worktree.reused, false); assert.notEqual(held.worktree.id, first.worktree.id);
   // Once its task ended, the next reader takes it over.
-  a.finish();
-  const c = computerTask(u.root, 'review.pr'), reused = await c.workspace.bind(c.github, u.second, mirror, [], 'read');
+  await a.finish();
+  const c = await computerTask(u.root, 'review.pr'), reused = await c.workspace.bind(c.github, u.second, mirror, [], 'read');
   assert.deepEqual([reused.worktree.id, reused.worktree.reused], [first.worktree.id, true]); assert.equal(realpathSync(c.repo), realpathSync(a.repo));
   assert.match(c.snapshot().detail, /已复用 worktree/);
   // A writer never gets a reader's worktree, and a reader never gets a writer's.
-  c.finish(); const d = computerTask(u.root), written = await d.workspace.bind(d.github, u.second, mirror, [], 'write');
-  assert.notEqual(written.worktree.id, first.worktree.id); d.finish();
-  const e = computerTask(u.root, 'review.pr'), notWriters = await e.workspace.bind(e.github, u.second, mirror, [], 'read');
-  assert.equal(notWriters.worktree.id, first.worktree.id); e.finish();
+  await c.finish(); const d = await computerTask(u.root), written = await d.workspace.bind(d.github, u.second, mirror, [], 'write');
+  assert.notEqual(written.worktree.id, first.worktree.id); await d.finish();
+  const e = await computerTask(u.root, 'review.pr'), notWriters = await e.workspace.bind(e.github, u.second, mirror, [], 'read');
+  assert.equal(notWriters.worktree.id, first.worktree.id); await e.finish();
   // A reader that changed a tracked file leaves a worktree that fails the check: the next reader gets a new one, and the
   // changed worktree is not offered again.
   writeFileSync(join(e.repo, 'README.md'), 'changed by a reader\n');
-  const f = computerTask(u.root, 'review.pr'), fresh = await f.workspace.bind(f.github, u.second, mirror, [], 'read');
+  const f = await computerTask(u.root, 'review.pr'), fresh = await f.workspace.bind(f.github, u.second, mirror, [], 'read');
   assert.notEqual(fresh.worktree.id, first.worktree.id);
   assert.deepEqual(f.logs.filter(entry => entry.worktree_refused).map(entry => [entry.type, entry.worktree_refused.worktree_id, entry.worktree_refused.reason, entry.worktree_refused.changed_count]),
     [['snapshot_progress', first.worktree.id, 'workspace_dirty', 1]]);
-  assert.deepEqual([a.store.get('SELECT state,state_reason FROM worktrees WHERE id=?', first.worktree.id)].map(row => [row.state, row.state_reason]), [['refused', 'workspace_dirty']]);
+  assert.deepEqual([copyGet(a.store, 'SELECT state,state_reason FROM worktrees WHERE id=?', first.worktree.id)].map(row => [row.state, row.state_reason]), [['refused', 'workspace_dirty']]);
   assert.equal(readFileSync(join(u.root, 'worktrees', first.worktree.id, 'README.md'), 'utf8'), 'changed by a reader\n', 'nothing was discarded');
   // Another commit is another worktree.
-  f.finish(); const g = computerTask(u.root, 'review.pr'), older = await g.workspace.bind(g.github, u.first, mirror, [], 'read');
+  await f.finish(); const g = await computerTask(u.root, 'review.pr'), older = await g.workspace.bind(g.github, u.first, mirror, [], 'read');
   assert.equal(older.worktree.reused, false); assert.equal(git(g.repo, 'rev-parse', 'HEAD'), u.first);
   // The same workspace preparing again (a retry of the same attempt) takes its own worktree back after the check; asked
   // for another commit, it lets go of it without marking it, and another reader can take it.
@@ -459,23 +460,23 @@ test('#769 a reader takes a free, unchanged worktree of its commit; writers and 
   assert.deepEqual([again.worktree.id, again.worktree.reused], [older.worktree.id, true]);
   const moved = await g.workspace.bind(g.github, u.second, mirror, [], 'read');
   assert.notEqual(moved.worktree.id, older.worktree.id); assert.equal(git(g.repo, 'rev-parse', 'HEAD'), u.second);
-  assert.deepEqual([a.store.get('SELECT state FROM worktrees WHERE id=?', older.worktree.id).state,
-    a.store.get('SELECT release_reason FROM worktree_bindings WHERE worktree_id=? ORDER BY id DESC LIMIT 1', older.worktree.id).release_reason], ['ready', 'task_commit_changed']);
-  g.finish(); const h = computerTask(u.root, 'review.pr');
+  assert.deepEqual([copyGet(a.store, 'SELECT state FROM worktrees WHERE id=?', older.worktree.id).state,
+    copyGet(a.store, 'SELECT release_reason FROM worktree_bindings WHERE worktree_id=? ORDER BY id DESC LIMIT 1', older.worktree.id).release_reason], ['ready', 'task_commit_changed']);
+  await g.finish(); const h = await computerTask(u.root, 'review.pr');
   assert.equal((await h.workspace.bind(h.github, u.first, mirror, [], 'read')).worktree.id, older.worktree.id);
   // Every binding is recorded with its task, mode and commit, and the cleanup knows each task used the worktree.
-  assert.deepEqual(a.store.all("SELECT task_id FROM task_workspaces WHERE workspace_id=? AND kind='worktree' ORDER BY task_id", first.worktree.id).map(row => row.task_id).sort(),
+  assert.deepEqual(copyAll(a.store, "SELECT task_id FROM task_workspaces WHERE workspace_id=? AND kind='worktree' ORDER BY task_id", first.worktree.id).map(row => row.task_id).sort(),
     ['task-' + a.id, 'task-' + c.id, 'task-' + e.id, 'task-' + f.id].sort());
 });
 
 test('#769/#1121 same-task roles share the task workspace in-place, while explicit candidateCheckout allocates on-demand read worktrees', async t => {
   const { roleWorkspaces, candidateCheckout } = await import('../../../../dist/roles/workspace.js');
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second] });
-  const a = plannedTask(u.root, 'development.issue'); await a.plan(u.second, mirror);
+  const a = await plannedTask(u.root, 'development.issue'); await a.plan(u.second, mirror);
   await a.workspace.call('context', { type: 'workspace_context', path: 'issue.json', base64: Buffer.from('{"number":7}').toString('base64'), offset: 0 });
   await a.workspace.write('edit', 'README.md', Buffer.from('changed by dev\n'));
   writeFileSync(join(u.root, 'tasks', a.id, 'repo', 'build-cache.tmp'), 'cached-artifact\n');
-  const writerBinding = () => ({ ...a.store.get("SELECT worktree_id,released_at FROM worktree_bindings WHERE task_id=? AND workspace_id=? AND mode='write'", 'task-' + a.id, a.id) });
+  const writerBinding = () => ({ ...copyGet(a.store, "SELECT worktree_id,released_at FROM worktree_bindings WHERE task_id=? AND workspace_id=? AND mode='write'", 'task-' + a.id, a.id) });
   const writer = writerBinding().worktree_id;
   // Same-task reviewer/test share the task workspace directly in-place (preserving node_modules and build caches, zero extra worktree/clone).
   const spaces = roleWorkspaces(a.workspace), done = await spaces.prepare('reviewer'), reviewer = spaces.current;
@@ -494,7 +495,7 @@ test('#769/#1121 same-task roles share the task workspace in-place, while explic
   assert.deepEqual(writerBinding(), { worktree_id: writer, released_at: null });
   assert.equal(readFileSync(join(u.root, 'tasks', qa.space.task.workspace_id, 'repo', 'README.md'), 'utf8'), 'changed by dev\n');
   await qa.release();
-  assert.equal(a.store.get('SELECT release_reason FROM worktree_bindings WHERE workspace_id=?', qa.space.task.workspace_id).release_reason, 'reader_finished');
+  assert.equal(copyGet(a.store, 'SELECT release_reason FROM worktree_bindings WHERE workspace_id=?', qa.space.task.workspace_id).release_reason, 'reader_finished');
   const next = await candidateCheckout(a.workspace, candidate.sha, candidate.version, 'qa-again');
   assert.equal(next.worktree_id, qa.worktree_id);
   assert.equal(a.history('workspace_bound').at(-1).reused, true); assert.equal(a.history('workspace_bound').at(-1).mode, 'read');
@@ -507,14 +508,14 @@ test('a repository file holding a task credential stops the checkout before anyt
   const u = await upstream(t);
   writeFileSync(join(u.work, 'leak.txt'), `token=${token}\n`); git(u.work, 'add', 'leak.txt'); git(u.work, 'commit', '-qm', 'leak');
   const leaked = git(u.work, 'rev-parse', 'HEAD'); git(u.work, 'push', '-q', u.bare, `${leaked}:refs/heads/main`);
-  const mirror = await u.cache.open('101', { url: u.url, token, commits: [leaked] }), a = computerTask(u.root);
+  const mirror = await u.cache.open('101', { url: u.url, token, commits: [leaked] }), a = await computerTask(u.root);
   await assert.rejects(a.workspace.bind(a.github, leaked, mirror, [], 'read'), { code: 'credential_in_repository', detail: 'Credential found in repository file: leak.txt' });
   assert.deepEqual((await a.run({ type: 'git_have' })).commits, []);
 });
 
 test('removing a task directory removes its worktree registration too; a directory active since the listing stays', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second] });
-  const old = computerTask(u.root), recent = computerTask(u.root), tasks = join(u.root, 'tasks'), store = join(u.root, 'store');
+  const old = await computerTask(u.root), recent = await computerTask(u.root), tasks = join(u.root, 'tasks'), store = join(u.root, 'store');
   // Each has a checkout of its own in its directory, as workspace_checkout makes it (an isolated run environment); the
   // first bind only brings the commit into the computer's store.
   const tree = git(u.bare, 'rev-parse', u.second + '^{tree}'); await old.workspace.bind(old.github, u.second, mirror, [], 'write');
@@ -536,12 +537,12 @@ test('a credential inside a binary file stops the checkout too', async t => {
   const u = await upstream(t);
   writeFileSync(join(u.work, 'build.bin'), Buffer.concat([Buffer.from([0, 1, 2, 0]), Buffer.from(token), Buffer.from([0])])); git(u.work, 'add', 'build.bin'); git(u.work, 'commit', '-qm', 'binary');
   const sha = git(u.work, 'rev-parse', 'HEAD'); git(u.work, 'push', '-q', u.bare, `${sha}:refs/heads/main`);
-  const mirror = await u.cache.open('101', { url: u.url, token, commits: [sha] }), a = computerTask(u.root);
+  const mirror = await u.cache.open('101', { url: u.url, token, commits: [sha] }), a = await computerTask(u.root);
   await assert.rejects(a.workspace.bind(a.github, sha, mirror, [], 'read'), { code: 'credential_in_repository', detail: 'Credential found in repository file: build.bin' });
 });
 
 test('a workspace holding an earlier file copy of the same tree is replaced by a worktree with the history', async t => {
-  const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second] }), a = computerTask(u.root);
+  const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second] }), a = await computerTask(u.root);
   // The copy keeps the tree but is its own one-commit repository.
   await a.workspace.prepare(a.github, u.second, mirror);
   assert.equal(git(a.repo, 'rev-list', '--count', 'HEAD'), '1'); assert.notEqual(git(a.repo, 'rev-parse', 'HEAD'), u.second);
@@ -553,8 +554,8 @@ test('a workspace holding an earlier file copy of the same tree is replaced by a
 test('checkouts in two workspaces of one task attempt are separate operations, and import and checkout wait as long as they run', async t => {
   const u = await upstream(t), mirror = await u.cache.open('101', { url: u.url, token, commits: [u.second] });
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt) VALUES('keys','101','review.issue','running','',1,1)");
-  const task = { ...h.store.get("SELECT * FROM tasks WHERE id='keys'"), workspace_id: randomBytes(24).toString('hex') }, waits = {};
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,attempt) VALUES('keys','101','review.issue','running','',1,1)");
+  const task = { ...copyGet(h.store, "SELECT * FROM tasks WHERE id='keys'"), workspace_id: randomBytes(24).toString('hex') }, waits = {};
   // The real control-plane calls, recorded per task, with the runner operations behind a stand-in manager.
   const manager = { call: async (_method, _path, input, wait) => {
     const request = input.request; waits[request.type] = wait;
@@ -588,7 +589,7 @@ test('a worktree moves to a new head in place: untracked files stay, and changes
   // A third commit adds a file the task already has, untracked.
   writeFileSync(join(u.work, 'NEW.md'), 'upstream\n'); git(u.work, 'add', 'NEW.md'); git(u.work, 'commit', '-qm', 'third');
   const third = git(u.work, 'rev-parse', 'HEAD'); git(u.work, 'push', '-q', u.bare, `${third}:refs/heads/main`);
-  const mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, third] }), a = computerTask(u.root);
+  const mirror = await u.cache.open('101', { url: u.url, token, commits: [u.first, third] }), a = await computerTask(u.root);
   await a.workspace.bind(a.github, u.first, mirror, [], 'read');
   writeFileSync(join(a.repo, 'README.md'), 'edited by the agent\n'); writeFileSync(join(a.repo, 'NEW.md'), 'mine\n');
   mkdirSync(join(a.repo, 'build')); writeFileSync(join(a.repo, 'build', 'out.txt'), 'kept\n');
@@ -601,7 +602,7 @@ test('a worktree moves to a new head in place: untracked files stay, and changes
   assert.match(patch, /^\+edited by the agent$/m); assert.match(patch, /^\+mine$/m);
   // At the commit already there is nothing to move or save; a file copy has no worktree to move.
   assert.equal((await a.workspace.advance(third, mirror, [], '2')).saved, null);
-  const copy = computerTask(u.root); await copy.workspace.prepare(copy.github, u.first, mirror);
+  const copy = await computerTask(u.root); await copy.workspace.prepare(copy.github, u.first, mirror);
   assert.equal(await copy.workspace.advance(third, mirror, [], '1'), null);
 });
 
@@ -627,8 +628,8 @@ test('a push while a review runs joins it: the worktree moves to the new head an
     if (polls === 2) {
       // The author pushes while the agent works. The push joins this review instead of starting another one.
       pr = { ...pr, head: { ...pr.head, sha: u.second } };
-      joined = queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'synchronize', before: u.first, pull_request: pr, sender: user }, 'push');
-      context = dispatchContext(h.store, h.store.get("SELECT * FROM dispatch_events WHERE type='pull_request.synchronize'"));
+      joined = await queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'synchronize', before: u.first, pull_request: pr, sender: user }, 'push');
+      context = await dispatchContext(h.store, copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='pull_request.synchronize'"));
       return { ok: true, result: { state: 'running', boundary: { id: '2'.repeat(48), stage: 'turn' } } };
     }
     return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
@@ -654,17 +655,17 @@ test('a push while a review runs joins it: the worktree moves to the new head an
   const { admin } = await setup(h), a = await account(admin, { token }); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'opened', pull_request: pr, sender: user }, 'opened'), 1);
-  pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values());
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'opened', pull_request: pr, sender: user }, 'opened'), 1);
+  await pinLegacyTaskConfiguration(h.store); await engine.tick(); await Promise.all(engine.active.values());
 
-  const task = h.store.get('SELECT * FROM tasks');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 1); assert.equal(joined, 0);
+  const task = copyGet(h.store, 'SELECT * FROM tasks');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 1); assert.equal(joined, 0);
   // While a review can take the push, a second review of the PR is not even offered.
   assert.deepEqual([context.continuations.map(option => option.task_id), context.options.some(option => option.id === 'review')], [[task.id], false]);
   assert.deepEqual([task.status, task.head_sha], ['succeeded', u.second]);
   assert.equal(git(join(u.root, 'tasks', task.workspace_id, 'repo'), 'rev-parse', 'HEAD'), u.second);
   // The worktree's record names the new head, so the next review of it can take this worktree over (#769).
-  const worktree = h.store.get('SELECT w.* FROM worktrees w JOIN worktree_bindings b ON b.worktree_id=w.id WHERE b.task_id=?', task.id);
+  const worktree = copyGet(h.store, 'SELECT w.* FROM worktrees w JOIN worktree_bindings b ON b.worktree_id=w.id WHERE b.task_id=?', task.id);
   assert.deepEqual([worktree.head_sha, worktree.tree_sha, worktree.state], [u.second, git(u.bare, 'rev-parse', u.second + '^{tree}'), 'ready']);
   const result = JSON.parse(task.result);
   assert.deepEqual([result.reviewed_sha, result.reviewed_heads], [u.second, [u.first, u.second]]);
@@ -680,7 +681,7 @@ test('a push while a review runs joins it: the worktree moves to the new head an
   // The published summary is of the new head and names the head the review read before it.
   const summary = published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body;
   assert.match(summary, new RegExp(`Reviewed commit: ${u.second}\nEarlier heads this review also read: ${u.first}\n`));
-  const logs = h.store.all('SELECT content FROM task_logs WHERE task_id=?', task.id).map(row => JSON.parse(row.content));
+  const logs = copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', task.id).map(row => JSON.parse(row.content));
   assert.ok(logs.some(log => log.type === 'head_moved' && log.current_head === u.second));
   assert.deepEqual(logs.filter(log => log.type === 'fault'), []);
 });
@@ -705,7 +706,7 @@ for (const lowered of ['after acceptance', 'before post_review']) test(`a review
     if (request.type.startsWith('git_')) return answer(storeOperation(request, join(u.root, 'store')));
     if (request.type !== 'workspace_agent_poll') return { ok: true, result: {} };
     // Before post_review: the ceiling goes below comment as the agent submits, so its finish validation waits.
-    if (lowered === 'before post_review' && lower) { lower = false; h.store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); }
+    if (lowered === 'before post_review' && lower) { lower = false; await seed(h.store, "UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); }
     return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } } } };
   } };
   const github = createServer(async (req, res) => {
@@ -725,25 +726,25 @@ for (const lowered of ['after acceptance', 'before post_review']) test(`a review
   });
   github.listen(0, '127.0.0.1'); await once(github, 'listening'); t.after(() => new Promise(resolve => github.close(resolve)));
   // After acceptance: the ceiling goes below comment once the review was accepted, before it is published.
-  const evaluate = async (store, task) => { const verdict = await acceptanceFixture(store, task); if (lowered === 'after acceptance' && lower) { lower = false; store.run("UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); } return verdict; };
+  const evaluate = async (store, task) => { const verdict = await acceptanceFixture(store, task); if (lowered === 'after acceptance' && lower) { lower = false; await seed(store, "UPDATE policies SET capability_ceiling='read' WHERE repository_id='101'"); } return verdict; };
   h = await harness(t, manager, store => ({ engine: engine = new TaskEngine(store, manager, 'http://127.0.0.1:' + github.address().port, u.cache, evaluate) }));
   t.after(() => engine.close());
   const { admin } = await setup(h), a = await account(admin, { token }); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'opened', pull_request: pr, sender: user }, 'opened'), 1);
-  const run = async () => { pinLegacyTaskConfiguration(h.store); engine.tick(); await Promise.all(engine.active.values()); return h.store.get('SELECT * FROM tasks'); };
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', { repository: { id: 101 }, action: 'opened', pull_request: pr, sender: user }, 'opened'), 1);
+  const run = async () => { await pinLegacyTaskConfiguration(h.store); await engine.tick(); await Promise.all(engine.active.values()); return copyGet(h.store, 'SELECT * FROM tasks'); };
   let task = await run();
   assert.deepEqual([task.kind, task.status, task.error_code, task.phase, task.head_sha], ['task.request', 'waiting_permission', 'granted_write_lowered', lowered === 'after acceptance' ? 'publish' : 'model', u.first]);
   assert.deepEqual(published, []);
   // The author pushes while the review waits; then the ceiling is raised again and the engine's tick queues the task.
   pr = { ...pr, head: { ...pr.head, sha: u.second } };
-  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
   task = await run();
   assert.deepEqual([task.status, task.error_code, task.phase, task.head_sha, task.result], ['queued', 'pull_request_head_changed', 'prepare', u.second, null]);
   assert.deepEqual(published, [], 'the review of the old head is not published on the new one');
   // The next run reviews the new head and publishes that.
-  h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', task.id);
+  await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', task.id);
   task = await run();
   assert.deepEqual([task.status, task.head_sha, JSON.parse(task.result).reviewed_sha], ['succeeded', u.second, u.second]);
   assert.match(published.find(entry => entry.path.endsWith('/issues/7/comments')).body.body, new RegExp(`Reviewed commit: ${u.second}\n`));

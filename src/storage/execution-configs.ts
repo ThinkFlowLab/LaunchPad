@@ -21,7 +21,7 @@ export function resolveExecutionConfig(store: BlobReader, snapshot: any, request
 }
 
 /** The rule override text inside the frozen policy may include rules imported from an older snapshot. */
-export function storeExecutionConfig(store: Store, repositoryId: string, config: any) {
+export async function storeExecutionConfig(store: Store, repositoryId: string, config: any) {
   if (!config || typeof config !== 'object' || Array.isArray(config)) return { snapshot: JSON.stringify(config), blobs: [] };
   const compact = { ...config };
   if (compact.policy && typeof compact.policy === 'object') compact.policy = { ...compact.policy };
@@ -29,7 +29,7 @@ export function storeExecutionConfig(store: Store, repositoryId: string, config:
   for (const key of sections) {
     const owner = key === 'rule_overrides' ? compact.policy : compact;
     if (!owner || owner[key] == null || (key === 'rule_overrides' && ['', '{}'].includes(owner[key]))) continue;
-    const { $blob } = store.trajectories.putBlob(owner[key], repositoryId);
+    const { $blob } = await store.trajectories.putBlob(owner[key], repositoryId);
     owner[key + '_ref'] = $blob;
     delete owner[key];
     blobs.add($blob);

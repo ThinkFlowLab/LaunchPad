@@ -1,3 +1,4 @@
+import { withConversationTurn } from './repo/conversations.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Store, Row } from '../storage/database.js';
 import { TaskError, stop, executionBaseline } from '../agent/common.js';
@@ -7,37 +8,36 @@ import { roleRunProtocol, validateRunContext, validateEvent, validateCandidateRe
 import type { RoleSnapshot } from './definition.js';
 import { roleCapacity } from './board.js';
 import { historyData, resolvedTaskCandidate } from '../storage/payloads.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { guardChanged } from '../tasks/guard-state.js';
 /**
  * Control-plane side of the RoleRun protocol. The rows it adds hang off the existing task_runs (one row per execution
  * attempt), role_instances and role_assignments; nothing here queues or completes tasks.
  *   role_run_leases   the current lease of each assignment scope: which run holds it under which epoch
  *   role_run_tokens   short-lived capability tokens (only their hash) bound to tenant, project, task, run and epoch
  *   role_run_events   sequence index of the normalized event stream; event bodies live in task_history
+ * All three live in PostgreSQL (db/migrations/control/0007_tasks.sql) with task_runs; task_runs keeps a SQLite copy.
  */
-const now = () => new Date().toISOString();
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-export function roleRunStorage(s: Store) {
-  s.db.exec(`CREATE TABLE IF NOT EXISTS role_run_leases(scope TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,epoch INTEGER NOT NULL,run_id TEXT NOT NULL,claim_token TEXT,updated_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS role_run_tokens(id TEXT PRIMARY KEY,token_hash TEXT NOT NULL UNIQUE,tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-      run_id TEXT NOT NULL,lease_epoch INTEGER NOT NULL,role TEXT,capabilities TEXT NOT NULL,issued_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,revoked_at INTEGER,revoke_reason TEXT);
-    CREATE INDEX IF NOT EXISTS role_run_tokens_run ON role_run_tokens(run_id);
-    CREATE TABLE IF NOT EXISTS role_run_events(run_id TEXT NOT NULL,seq INTEGER NOT NULL,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,lease_epoch INTEGER NOT NULL,type TEXT NOT NULL,
-      category TEXT NOT NULL,operation_id TEXT,source_version TEXT NOT NULL,digest TEXT NOT NULL,history_ref TEXT NOT NULL,created_at TEXT NOT NULL,PRIMARY KEY(run_id,seq));
-    CREATE UNIQUE INDEX IF NOT EXISTS role_run_event_operation ON role_run_events(run_id,type,operation_id) WHERE operation_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS role_run_event_task ON role_run_events(task_id,type,category);`);
-  const tokenColumns = new Set(s.all('PRAGMA table_info(role_run_tokens)').map(r => r.name));
-  if (!tokenColumns.has('role')) {
-    s.db.exec('ALTER TABLE role_run_tokens ADD COLUMN role TEXT');
-    s.db.exec('UPDATE role_run_tokens SET role=(SELECT r.role FROM task_runs r WHERE r.id=role_run_tokens.run_id) WHERE role IS NULL');
-  }
-  const existing = new Set(s.all('PRAGMA table_info(task_runs)').map(r => r.name));
-  for (const [name, type] of Object.entries({ lease_scope: 'TEXT', lease_epoch: 'INTEGER', resume_from_run_id: 'TEXT', run_context: 'TEXT', admission: 'TEXT', protocol_recovery: 'TEXT', operation_id: 'TEXT', cli_version: 'TEXT' }))
-    if (!existing.has(name)) s.db.exec(`ALTER TABLE task_runs ADD COLUMN ${name} ${type}`);
-  s.db.exec(`CREATE INDEX IF NOT EXISTS task_run_operation ON task_runs(operation_id);
-    CREATE INDEX IF NOT EXISTS task_run_lease_scope ON task_runs(lease_scope,status);`);
-  // A restart ends every run that was still running (interruptRuns); their tokens must not outlive them.
-  s.run("UPDATE role_run_tokens SET revoked_at=?,revoke_reason='run_not_running' WHERE revoked_at IS NULL AND NOT EXISTS(SELECT 1 FROM task_runs r WHERE r.id=role_run_tokens.run_id AND r.status='running')", Date.now());
+/** Sets columns of a run (`task_runs` in PostgreSQL). */
+export async function updateRun(s: Store, runId: string, set: Record<string, string | number | null>) {
+  const sql = s.pg.sql;
+  await sql`UPDATE task_runs SET ${sql(set)} WHERE id = ${runId}`;
 }
+/**
+ * Records that synchronous callbacks ask for (a harness event, a refused tool, a usage report), written one after another
+ * in the order asked and outside any transaction of the caller. `flush` waits for those asked so far and throws the first
+ * that failed; `settle` only waits.
+ */
+export function callbackWrites(s: Store) {
+  let tail: Promise<void> = Promise.resolve(), failure: { error: unknown } | null = null;
+  return {
+    write(work: () => Promise<unknown>): void { tail = tail.then(() => s.pg.outside(work)).then(() => {}, (error: unknown) => { failure ??= { error }; }); },
+    async flush(): Promise<void> { await tail; if (failure) { const { error } = failure; failure = null; throw error; } },
+    async settle(): Promise<void> { await tail; },
+  };
+}
+export type CallbackWrites = ReturnType<typeof callbackWrites>;
 
 // ---------------------------------------------------------------- leases
 /**
@@ -47,101 +47,128 @@ export function roleRunStorage(s: Store) {
  * task claim the caller executes under (an engine execution); a run outside the task claim passes null and is not ended
  * by the task being claimed again.
  */
-export function allocateLease(s: Store, taskId: string, scope: string, runId: string, claim: string | null = null) {
-  return s.transaction(() => {
-    const epoch = Number(s.get('SELECT max(coalesce((SELECT max(lease_epoch) FROM task_runs WHERE task_id=?),0),coalesce((SELECT max(epoch) FROM role_run_leases WHERE task_id=?),0)) n', taskId, taskId)!.n) + 1;
-    const previous = s.get('SELECT run_id,epoch FROM role_run_leases WHERE scope=?', scope);
-    s.run('INSERT INTO role_run_leases VALUES(?,?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch,run_id=excluded.run_id,claim_token=excluded.claim_token,updated_at=excluded.updated_at', scope, taskId, epoch, runId, claim, now());
-    s.run('UPDATE task_runs SET lease_scope=?,lease_epoch=? WHERE id=?', scope, epoch, runId);
-    if (previous && previous.run_id !== runId) revokeRunTokens(s, String(previous.run_id), 'lease_taken_over');
+export async function allocateLease(s: Store, taskId: string, scope: string, runId: string, claim: string | null = null) {
+  return s.pg.transaction(async sql => {
+    // Epochs are numbered per task: allocations for one task take turns, so two runs never draw the same epoch.
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'role_run_lease:' + taskId}, 0))`;
+    const [last] = await sql`SELECT greatest(coalesce((SELECT max(lease_epoch) FROM task_runs WHERE task_id = ${taskId}), 0),
+      coalesce((SELECT max(epoch) FROM role_run_leases WHERE task_id = ${taskId}), 0)) AS n`;
+    const epoch = Number(last!.n) + 1;
+    const [previous] = await sql`SELECT run_id, epoch FROM role_run_leases WHERE scope = ${scope} FOR UPDATE`;
+    await sql`INSERT INTO role_run_leases (scope, task_id, epoch, run_id, claim_token, updated_at) VALUES (${scope}, ${taskId}, ${epoch}, ${runId}, ${claim}, now())
+      ON CONFLICT (scope) DO UPDATE SET epoch = excluded.epoch, run_id = excluded.run_id, claim_token = excluded.claim_token, updated_at = excluded.updated_at`;
+    await updateRun(s, runId, { lease_scope: scope, lease_epoch: epoch });
+    if (previous && previous.run_id !== runId) await revokeRunTokens(s, String(previous.run_id), 'lease_taken_over');
+    await guardChanged(s, [taskId]);
     return { epoch, previous_run_id: previous?.run_id as string | undefined, previous_epoch: previous?.epoch as number | undefined };
   });
 }
-/** A run holds its lease while it is the scope's current run under that epoch and the task claim it was started under stands. */
-export function leaseCurrent(s: Store, runId: string, epoch: number): boolean {
-  const run = s.get('SELECT task_id,lease_scope,lease_epoch FROM task_runs WHERE id=?', runId);
+/**
+ * A run holds its lease while it is the scope's current run under that epoch and the task claim it was started under stands.
+ * With `lock`, in the caller's transaction, the lease and the claim stay as read until it commits: a write that the check
+ * allowed cannot follow a takeover.
+ */
+export async function leaseCurrent(s: Store, runId: string, epoch: number, lock = false): Promise<boolean> {
+  const sql = s.pg.sql, share = lock ? sql`FOR SHARE` : sql``;
+  const [run] = await sql`SELECT task_id, lease_scope, lease_epoch FROM task_runs WHERE id = ${runId}`;
   if (!run || run.lease_epoch !== epoch || !run.lease_scope) return false;
-  const lease = s.get('SELECT run_id,epoch,claim_token FROM role_run_leases WHERE scope=?', run.lease_scope);
+  const [lease] = await sql`SELECT run_id, epoch, claim_token FROM role_run_leases WHERE scope = ${run.lease_scope} ${share}`;
   if (!lease || lease.run_id !== runId || lease.epoch !== epoch) return false;
-  return lease.claim_token === null || s.get('SELECT claim_token FROM tasks WHERE id=?', run.task_id)?.claim_token === lease.claim_token;
+  if (lease.claim_token === null) return true;
+  const [task] = await sql`SELECT claim_token FROM tasks WHERE id = ${run.task_id} ${share}`;
+  return task?.claim_token === lease.claim_token;
 }
-export function assertLease(s: Store, runId: string, epoch: number) {
-  if (!leaseCurrent(s, runId, epoch)) stop('lease_epoch_stale', 'cancelled', `运行 ${runId} 的租约 epoch ${epoch} 已被接管或撤销，结果不再被接受。`);
+export async function assertLease(s: Store, runId: string, epoch: number, lock = false) {
+  if (!await leaseCurrent(s, runId, epoch, lock)) stop('lease_epoch_stale', 'cancelled', `运行 ${runId} 的租约 epoch ${epoch} 已被接管或撤销，结果不再被接受。`);
 }
 
 // ---------------------------------------------------------------- capability tokens
 export interface RunBinding { tenant_id: string; project_id: string; task_id: string; run_id: string; lease_epoch: number; role?: string }
 const tokenPattern = /^rrt_([A-Za-z0-9_-]{12})\.([A-Za-z0-9_-]{43})$/;
 /** Issues a token for one run. Only its hash is stored; the value goes to the adapter and into the run's redactor. */
-export function issueRunToken(s: Store, binding: RunBinding, capabilities: string[], ttlMs = 15 * 60_000, at = Date.now()) {
+export async function issueRunToken(s: Store, binding: RunBinding, capabilities: string[], ttlMs = 15 * 60_000, at = Date.now()) {
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > 60 * 60_000) throw new TaskError('run_token_ttl_invalid', 'failed');
   const id = randomBytes(9).toString('base64url'), secret = randomBytes(32).toString('base64url');
-  s.run('INSERT INTO role_run_tokens(id,token_hash,tenant_id,project_id,task_id,run_id,lease_epoch,role,capabilities,issued_at,expires_at,revoked_at,revoke_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)',
-    id, digest(secret), binding.tenant_id, binding.project_id, binding.task_id, binding.run_id, binding.lease_epoch, binding.role ?? null, JSON.stringify([...new Set(capabilities)].sort()), at, at + ttlMs);
+  await s.pg.sql`INSERT INTO role_run_tokens (id, token_hash, tenant_id, project_id, task_id, run_id, lease_epoch, role, capabilities, issued_at, expires_at)
+    VALUES (${id}, ${digest(secret)}, ${binding.tenant_id}, ${binding.project_id}, ${binding.task_id}, ${binding.run_id}, ${binding.lease_epoch}, ${binding.role ?? null},
+      ${JSON.stringify([...new Set(capabilities)].sort())}::text::jsonb, ${new Date(at)}, ${new Date(at + ttlMs)})`;
   return { token: `rrt_${id}.${secret}`, id, expires_at: at + ttlMs };
 }
+// A process that starts finds the runs an earlier one left behind ended (interruptRuns); their tokens must not outlive them.
+// The first verification of a process revokes them, before it accepts any token.
+const stoppedRunTokens = new WeakMap<Store, Promise<unknown>>();
+export function revokeStoppedRunTokens(s: Store): Promise<unknown> {
+  let revoked = stoppedRunTokens.get(s);
+  if (!revoked) {
+    stoppedRunTokens.set(s, revoked = s.pg.independentSql`UPDATE role_run_tokens t SET revoked_at = now(), revoke_reason = 'run_not_running'
+      WHERE revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM task_runs r WHERE r.id = t.run_id AND r.status = 'running')`.execute());
+    // A failed attempt is made again by the next verification.
+    revoked.catch(() => { if (stoppedRunTokens.get(s) === revoked) stoppedRunTokens.delete(s); });
+  }
+  return revoked;
+}
 /** Throws a TaskError whose code names the refusal: invalid, expired, revoked, another scope, a stale lease or a missing capability. */
-export function verifyRunToken(s: Store, token: unknown, expect: Partial<RunBinding>, capability?: string, at = Date.now()) {
+export async function verifyRunToken(s: Store, token: unknown, expect: Partial<RunBinding>, capability?: string, at = Date.now()) {
   const deny = (code: string): never => { throw new TaskError(code, 'failed'); };
   const match = tokenPattern.exec(typeof token === 'string' ? token : '');
   if (!match) return deny('run_token_invalid');
-  const row = s.get('SELECT * FROM role_run_tokens WHERE id=?', match[1]!);
+  await revokeStoppedRunTokens(s);
+  const [found] = await s.pg.sql`SELECT * FROM role_run_tokens WHERE id = ${match[1]!}`, row = found ? oldRow(found) : undefined;
   if (!row || !timingSafeEqual(Buffer.from(String(row.token_hash), 'hex'), Buffer.from(digest(match[2]!), 'hex'))) return deny('run_token_invalid');
   if (row.revoked_at !== null) deny('run_token_revoked');
   if (Number(row.expires_at) <= at) deny('run_token_expired');
   for (const [key, value] of Object.entries(expect)) if (value !== undefined && String(row[key] ?? '') !== String(value)) deny('run_token_scope_mismatch');
-  if (!leaseCurrent(s, String(row.run_id), Number(row.lease_epoch))) deny('lease_epoch_stale');
+  if (!await leaseCurrent(s, String(row.run_id), Number(row.lease_epoch))) deny('lease_epoch_stale');
   const granted: string[] = JSON.parse(String(row.capabilities));
   if (capability && !granted.includes(capability)) deny('run_token_capability_denied');
   return { id: String(row.id), tenant_id: String(row.tenant_id), project_id: String(row.project_id), task_id: String(row.task_id), run_id: String(row.run_id), lease_epoch: Number(row.lease_epoch), role: row.role !== null && row.role !== undefined ? String(row.role) : null, capabilities: granted, expires_at: Number(row.expires_at) };
 }
+export type RunTokenBinding = Awaited<ReturnType<typeof verifyRunToken>>;
 /**
  * Sliding expiry: a token stays valid only while its run keeps passing control-plane guards.
  * Revocation and expiry are checked on every call; the database row is rewritten only once at least
  * minExtendMs of the TTL window has elapsed (default: 30 s, bounded to half of ttlMs for short TTLs).
  */
-export function touchRunToken(s: Store, id: string, ttlMs = 15 * 60_000, at = Date.now(), minExtendMs = Math.min(30_000, Math.floor(ttlMs / 2))) {
-  const row = s.get('SELECT revoked_at,expires_at FROM role_run_tokens WHERE id=?', id);
+export async function touchRunToken(s: Store, id: string, ttlMs = 15 * 60_000, at = Date.now(), minExtendMs = Math.min(30_000, Math.floor(ttlMs / 2))) {
+  const [found] = await s.pg.sql`SELECT revoked_at, expires_at FROM role_run_tokens WHERE id = ${id}`, row = found ? oldRow(found) : undefined;
   if (!row || row.revoked_at !== null || Number(row.expires_at) <= at) return false;
   if (at + ttlMs - Number(row.expires_at) < minExtendMs) return true;
-  return Number(s.run('UPDATE role_run_tokens SET expires_at=? WHERE id=? AND revoked_at IS NULL AND expires_at>?', at + ttlMs, id, at).changes) > 0;
+  return (await s.pg.sql`UPDATE role_run_tokens SET expires_at = ${new Date(at + ttlMs)} WHERE id = ${id} AND revoked_at IS NULL AND expires_at > ${new Date(at)}`).count > 0;
 }
-export function revokeRunTokens(s: Store, runId: string, reason: string, at = Date.now()) {
-  return Number(s.run('UPDATE role_run_tokens SET revoked_at=?,revoke_reason=? WHERE run_id=? AND revoked_at IS NULL', at, reason, runId).changes);
+export async function revokeRunTokens(s: Store, runId: string, reason: string, at = Date.now()) {
+  const revoked = await s.pg.sql`UPDATE role_run_tokens SET revoked_at = ${new Date(at)}, revoke_reason = ${reason} WHERE run_id = ${runId} AND revoked_at IS NULL RETURNING task_id`;
+  await guardChanged(s, [...new Set(revoked.map(row => String(row.task_id)))]);
+  return revoked.count;
 }
 
 /** Records the exact CLI binary version selected from /opt/agent-tools for this run (#705). */
-export function recordRunCliVersion(s: Store, runId: string, cliVersion: string) {
+export async function recordRunCliVersion(s: Store, runId: string, cliVersion: string) {
   if (typeof cliVersion !== 'string' || !cliVersion.trim() || cliVersion.length > 64) {
     throw new TaskError('role_run_protocol_invalid', 'failed', 'cli_version');
   }
-  s.run('UPDATE task_runs SET cli_version=? WHERE id=?', cliVersion.trim(), runId);
+  await updateRun(s, runId, { cli_version: cliVersion.trim() });
 }
 
 /** Records the exact CLI binary version selected from /opt/agent-tools for a role conversation turn (#705). */
-export function recordConversationCliVersion(s: Store, turnId: string, harness: string, cliVersion: string) {
+export async function recordConversationCliVersion(s: Store, turnId: string, harness: string, cliVersion: string) {
   if (typeof cliVersion !== 'string' || !cliVersion.trim() || cliVersion.length > 64) {
     throw new TaskError('role_run_protocol_invalid', 'failed', 'cli_version');
   }
-  if (!s.hasTable('role_conversation_turns')) return;
-  s.run('UPDATE role_conversation_turns SET harness=coalesce(harness,?),cli_version=? WHERE id=?', harness, cliVersion.trim(), turnId);
+  await withConversationTurn(s,turnId,undefined,async()=>{
+    await s.pg.sql`UPDATE role_conversation_turns SET harness=coalesce(harness,${harness}),cli_version=${cliVersion.trim()} WHERE id=${turnId}`;
+  });
 }
 
 /** Returns CLI versions currently bound to active running task_runs or leased role_conversation_turns so tool pruning never removes an in-use binary (#705). */
-export function activeCliVersions(s: Store, cli?: string): string[] {
-  const versions = new Set<string>();
-  const runRows = cli
-    ? s.all("SELECT DISTINCT cli_version FROM task_runs WHERE status='running' AND harness=? AND cli_version IS NOT NULL", cli)
-    : s.all("SELECT DISTINCT cli_version FROM task_runs WHERE status='running' AND cli_version IS NOT NULL");
-  for (const r of runRows) if (r.cli_version) versions.add(String(r.cli_version));
-  if (s.hasTable('role_conversation_turns') && s.hasTable('role_conversations')) {
-    const at = Date.now();
-    const convRows = cli
-      ? s.all("SELECT DISTINCT t.cli_version FROM role_conversation_turns t JOIN role_conversations c ON c.id=t.conversation_id WHERE t.state='running' AND c.lease_until>? AND t.harness=? AND t.cli_version IS NOT NULL", at, cli)
-      : s.all("SELECT DISTINCT t.cli_version FROM role_conversation_turns t JOIN role_conversations c ON c.id=t.conversation_id WHERE t.state='running' AND c.lease_until>? AND t.cli_version IS NOT NULL", at);
-    for (const r of convRows) if (r.cli_version) versions.add(String(r.cli_version));
-  }
-  return [...versions];
+export async function activeCliVersions(s: Store, cli?: string): Promise<string[]> {
+  const sql=s.pg.sql, harness=cli ? sql`AND harness=${cli}` : sql``, at=Date.now();
+  const rows=await sql`SELECT version FROM (
+    SELECT cli_version AS version FROM task_runs WHERE status='running' ${harness}
+    UNION
+    SELECT cli_version AS version FROM role_conversation_turns t JOIN role_conversations c ON c.id=t.conversation_id
+      WHERE t.state='running' AND c.lease_until>${at} ${harness}
+  ) active WHERE version IS NOT NULL`;
+  return rows.map(row=>String(row.version));
 }
 
 // ---------------------------------------------------------------- normalized events
@@ -150,56 +177,73 @@ export function activeCliVersions(s: Store, cli?: string): string[] {
  * seq, and a repeated seq with the same content is acknowledged as a duplicate. A gap, an older seq, conflicting content,
  * an event after the run's end or under a stale epoch is refused and the refusal itself is recorded.
  */
-export function appendRunEvent(s: Store, input: { run_id: string; lease_epoch: number; seq?: number; type: RunEvent['type']; category: RunEvent['category']; operation_id?: string | null; source_version?: string; data?: Record<string, unknown> }) {
-  const run = s.get('SELECT task_id,lease_epoch,ended_at,harness,harness_version FROM task_runs WHERE id=?', input.run_id);
+export async function appendRunEvent(s: Store, input: { run_id: string; lease_epoch: number; seq?: number; type: RunEvent['type']; category: RunEvent['category']; operation_id?: string | null; source_version?: string; data?: Record<string, unknown> }) {
+  const [run] = await s.pg.sql`SELECT task_id, lease_epoch, ended_at, harness, harness_version FROM task_runs WHERE id = ${input.run_id}`;
   if (!run) return { accepted: false as const, reason: 'role_run_unknown' };
-  const refuse = (reason: string) => { traceEvent(s, String(run.task_id), 'role_run_event_rejected', { run_id: input.run_id, seq: input.seq ?? null, lease_epoch: input.lease_epoch, type: input.type, operation_id: input.operation_id ?? null, reason }, input.run_id, 'framework'); return { accepted: false as const, reason }; };
-  return s.transaction(() => {
-    const last = Number(s.get('SELECT coalesce(max(seq),0) n FROM role_run_events WHERE run_id=?', input.run_id)!.n), seq = input.seq ?? last + 1;
+  const refuse = async (reason: string) => { await traceEvent(s, String(run.task_id), 'role_run_event_rejected', { run_id: input.run_id, seq: input.seq ?? null, lease_epoch: input.lease_epoch, type: input.type, operation_id: input.operation_id ?? null, reason }, input.run_id, 'framework'); return { accepted: false as const, reason }; };
+  return s.pg.transaction(async sql => {
+    // The task row first, as every task runtime change locks it (a collect or a stop decision holds it FOR UPDATE and
+    // then appends its own event): taking the run's event lock first would let the two wait on each other.
+    await sql`SELECT 1 FROM tasks WHERE id = ${String(run.task_id)} FOR SHARE`;
+    // A run's events are numbered one at a time; the lease check below holds the lease until the event commits.
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'role_run_events:' + input.run_id}, 0))`;
+    const [counted] = await sql`SELECT coalesce(max(seq), 0) AS n FROM role_run_events WHERE run_id = ${input.run_id}`;
+    const last = Number(counted!.n), seq = input.seq ?? last + 1;
     let event: RunEvent;
     try { event = validateEvent({ run_id: input.run_id, seq, lease_epoch: input.lease_epoch, type: input.type, category: input.category, operation_id: input.operation_id ?? null, source_version: input.source_version ?? `${run.harness ?? 'unknown'}@${run.harness_version ?? 'unknown'}`, data: traceClean(input.data ?? {}) }); }
     catch (error) { return refuse((error as TaskError).detail ?? 'event_invalid'); }
     const body = contentHash({ type: event.type, category: event.category, operation_id: event.operation_id, data: event.data });
-    const existing = s.get('SELECT digest,history_ref FROM role_run_events WHERE run_id=? AND seq=?', input.run_id, seq);
+    const [existing] = await sql`SELECT digest, history_ref FROM role_run_events WHERE run_id = ${input.run_id} AND seq = ${seq}`;
     if (existing) return existing.digest === body ? { accepted: false as const, duplicate: true, seq, ref: String(existing.history_ref) } : refuse('event_conflict');
-    if (input.lease_epoch !== run.lease_epoch || !leaseCurrent(s, input.run_id, input.lease_epoch)) return refuse('lease_epoch_stale');
-    if (s.get("SELECT 1 FROM role_run_events WHERE run_id=? AND type='ended'", input.run_id)) return refuse('event_after_end');
+    if (input.lease_epoch !== run.lease_epoch || !await leaseCurrent(s, input.run_id, input.lease_epoch, true)) return refuse('lease_epoch_stale');
+    if ((await sql`SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = 'ended'`).length) return refuse('event_after_end');
     if (seq !== last + 1) return refuse(seq <= last ? 'event_out_of_order' : 'event_sequence_gap');
-    if (event.operation_id && s.get('SELECT 1 FROM role_run_events WHERE run_id=? AND type=? AND operation_id=?', input.run_id, event.type, event.operation_id)) return refuse('event_operation_repeated');
-    const ref = traceEvent(s, String(run.task_id), 'role_run_event', { protocol: roleRunProtocol.id, ...event }, input.run_id, 'harness');
-    s.run('INSERT INTO role_run_events VALUES(?,?,?,?,?,?,?,?,?,?,?)', input.run_id, seq, run.task_id, event.lease_epoch, event.type, event.category, event.operation_id, event.source_version, body, ref, now());
+    if (event.operation_id && (await sql`SELECT 1 FROM role_run_events WHERE run_id = ${input.run_id} AND type = ${event.type} AND operation_id = ${event.operation_id}`).length) return refuse('event_operation_repeated');
+    const ref = await traceEvent(s, String(run.task_id), 'role_run_event', { protocol: roleRunProtocol.id, ...event }, input.run_id, 'harness');
+    await sql`INSERT INTO role_run_events (run_id, seq, task_id, lease_epoch, type, category, operation_id, source_version, digest, history_ref)
+      VALUES (${input.run_id}, ${seq}, ${String(run.task_id)}, ${event.lease_epoch}, ${event.type}, ${event.category}, ${event.operation_id}, ${event.source_version}, ${body}, ${ref})`;
     return { accepted: true as const, seq, ref };
   });
 }
-// An event's history record by primary key. Matching on 'task_history:'||h.id cannot use the key: SQLite then scanned the
-// whole task_history table (100k+ rows) on every lookup, and the engine's task guard runs one several times a second.
-// The string comparison stays as a check. Order such queries by historyOrder, which belongs to the event row.
-export const eventHistory = "h.id=CAST(substr(e.history_ref,14) AS INTEGER) AND e.history_ref='task_history:'||h.id";
-export const historyOrder = 'CAST(substr(e.history_ref,14) AS INTEGER)';
+// An event's history record by primary key (task_history.id), with the string comparison kept as a check: matching on
+// 'task_history:'||h.id alone cannot use the key and scans the timeline on every lookup, and the engine's task guard runs
+// one several times a second. Order such queries by historyOrder, which belongs to the event row. Both are constant
+// PostgreSQL fragments: embed them with sql.unsafe().
+export const eventHistory = "h.id=CAST(substr(e.history_ref,14) AS bigint) AND e.history_ref='task_history:'||h.id";
+export const historyOrder = 'CAST(substr(e.history_ref,14) AS bigint)';
 /** A bounded page of a run's events after a cursor. Reading again after a broken connection continues the same run. */
-export function runEvents(s: Store, runId: string, after = 0, limit = 100) {
+export async function runEvents(s: Store, runId: string, after = 0, limit = 100) {
   if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) throw new TaskError('role_run_cursor_invalid', 'failed');
-  const rows = s.all(`SELECT e.seq,e.history_ref,h.data FROM role_run_events e JOIN task_history h ON h.task_id=e.task_id AND ${eventHistory} WHERE e.run_id=? AND e.seq>? ORDER BY e.seq LIMIT ?`, runId, after, Math.min(limit, 500));
-  const events = rows.map(r => ({ ...JSON.parse(historyData(s, r)), ref: r.history_ref }));
-  const last = Number(s.get('SELECT coalesce(max(seq),0) n FROM role_run_events WHERE run_id=?', runId)!.n);
-  return { run_id: runId, events, next_cursor: events.length ? events.at(-1)!.seq : after, more: (events.at(-1)?.seq ?? after) < last, ended: !!s.get("SELECT 1 FROM role_run_events WHERE run_id=? AND type='ended'", runId) };
+  const sql = s.pg.sql;
+  const rows = oldRows(await sql`SELECT e.seq, e.history_ref, h.data FROM role_run_events e JOIN task_history h ON h.task_id = e.task_id AND ${sql.unsafe(eventHistory)}
+    WHERE e.run_id = ${runId} AND e.seq > ${after} ORDER BY e.seq LIMIT ${Math.min(limit, 500)}`);
+  const events: any[] = [];
+  for (const r of rows) events.push({ ...JSON.parse(await historyData(s, r)), ref: r.history_ref });
+  const [counted] = await sql`SELECT coalesce(max(seq), 0) AS n FROM role_run_events WHERE run_id = ${runId}`, last = Number(counted!.n);
+  const ended = (await sql`SELECT 1 FROM role_run_events WHERE run_id = ${runId} AND type = 'ended'`).length > 0;
+  return { run_id: runId, events, next_cursor: events.length ? events.at(-1)!.seq : after, more: (events.at(-1)?.seq ?? after) < last, ended };
 }
 
 // ---------------------------------------------------------------- run context
-/** The tenant of a project: its identity tenant, or before identity migration the owning account. */
+/** The tenant of a project: its identity tenant, or, for a project whose owner is no tenant, the owning account. */
 export function tenantOf(s: Store, repositoryId: string) {
-  const tenant = s.hasTable('identity_projects') ? s.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', repositoryId)?.tenant_id : null;
-  return tenant ? String(tenant) : 'account:' + String(s.get('SELECT account_id FROM repositories WHERE id=?', repositoryId)?.account_id ?? 'unknown');
+  const tenant = s.directory.project(repositoryId)?.tenant_id;
+  return tenant ? String(tenant) : 'account:' + String(s.directory.project(String(repositoryId))?.account_id ?? 'unknown');
 }
 /** Who the run acts for: the person who requested the task, or the GitHub App installation that delivered its event. */
-export function principalOf(s: Store, task: Row) {
-  const authorized = s.hasTable('task_authorizations') ? s.get('SELECT principal_id FROM task_authorizations WHERE task_id=?', task.id) : null;
-  return authorized ? 'principal:' + authorized.principal_id : 'installation:' + String(s.get('SELECT account_id FROM repositories WHERE id=?', task.repository_id)?.account_id ?? 'unknown');
+export async function principalOf(s: Store, task: Row) {
+  const [authorized] = await s.pg.sql`SELECT principal_id FROM task_authorizations WHERE task_id=${String(task.id)}`;
+  return authorized ? 'principal:' + authorized.principal_id : 'installation:' + String(s.directory.project(String(task.repository_id))?.account_id ?? 'unknown');
+}
+/** The task's contract revision, 0 without a record. */
+export async function contractRevision(s: Store, taskId: string): Promise<number> {
+  const [record] = await s.pg.sql`SELECT revision FROM task_records WHERE task_id=${taskId}`;
+  return Number(record?.revision ?? 0);
 }
 /** A fixed source: the execution baseline commit, otherwise the immutable contract revision. Never a moving branch. */
-export function sourceRef(s: Store, task: Row) {
+export async function sourceRef(s: Store, task: Row) {
   const base = executionBaseline(task);
-  return base && /^[a-f0-9]{40}$/.test(base) ? 'commit:' + base : 'contract:revision:' + Number(s.get('SELECT revision FROM task_records WHERE task_id=?', task.id)?.revision ?? 0);
+  return base && /^[a-f0-9]{40}$/.test(base) ? 'commit:' + base : 'contract:revision:' + await contractRevision(s, String(task.id));
 }
 /** The candidate a record describes: code with commit and tree, otherwise the content hash of its artifacts. */
 export function candidateFromRecord(candidate: any, resolve: (candidate: any) => any = value => value): CandidateRef | null {
@@ -216,15 +260,17 @@ export function candidateFromRecord(candidate: any, resolve: (candidate: any) =>
  * The fixed input of a run. Observers read the exact snapshot their checkout was made from (role_candidate); QA reads the
  * submitted candidate; a writer continues from the current candidate, or from its source when none exists yet.
  */
-export function inputCandidate(s: Store, task: Row, role: string, kind: string): { ref: CandidateRef | null; evidence: string | null } {
+export async function inputCandidate(s: Store, task: Row, role: string, kind: string): Promise<{ ref: CandidateRef | null; evidence: string | null }> {
+  const sql = s.pg.sql, taskId = String(task.id);
   if (kind === 'observer') {
-    const row = s.get("SELECT id,data FROM task_history WHERE task_id=? AND type='role_candidate' AND json_extract(data,'$.role')=? ORDER BY id DESC LIMIT 1", task.id, role);
+    const [row] = await sql`SELECT id, data FROM task_history WHERE task_id = ${taskId} AND type = 'role_candidate' AND task_history_field(data, 'role') = ${role} ORDER BY id DESC LIMIT 1`;
     const data = row ? JSON.parse(String(row.data)) : null;
     if (data && /^[a-f0-9]{40}$/.test(data.sha ?? '') && /^[a-f0-9]{40}$/.test(data.version ?? '')) return { ref: { kind: 'code', ref: 'task_history:' + row!.id, commit_sha: data.sha, tree_hash: data.version }, evidence: 'task_history:' + row!.id };
   }
-  const record = s.get('SELECT candidate FROM task_records WHERE task_id=?', task.id), candidate = record?.candidate ? JSON.parse(String(record.candidate)) : null, ref = candidateFromRecord(candidate, value => resolvedTaskCandidate(s, value));
+  const [record] = await sql`SELECT candidate FROM task_records WHERE task_id = ${taskId}`, candidate = record?.candidate ? JSON.parse(String(record.candidate)) : null, ref = candidateFromRecord(candidate, value => resolvedTaskCandidate(s, value));
   if (kind === 'evaluator' && ref?.kind === 'code') {
-    const started = s.get("SELECT id FROM task_history WHERE task_id=? AND type='acceptance_started' AND json_extract(data,'$.candidate_id')=? AND json_extract(data,'$.source_tree')=? ORDER BY id DESC LIMIT 1", task.id, candidate.id, ref.tree_hash);
+    const [started] = await sql`SELECT id FROM task_history WHERE task_id = ${taskId} AND type = 'acceptance_started' AND task_history_field(data, 'candidate_id') = ${String(candidate.id)}
+      AND task_history_field(data, 'source_tree') = ${ref.tree_hash} ORDER BY id DESC LIMIT 1`;
     return { ref, evidence: started ? 'task_history:' + started.id : null };
   }
   return { ref, evidence: null };
@@ -245,12 +291,12 @@ export function runBudget(snapshot: RoleSnapshot): Budget {
   return { policy_ref: `${b.id}@${b.version}`, accounting: b.id === 'metered' ? 'role_instance' : 'per_run', max_turns: n(b.max_turns), max_output_tokens: n(b.max_output_tokens), max_total_tokens: n(b.max_total_tokens), max_model_requests: n(b.max_model_requests),
     max_tool_calls: n(b.max_tool_calls), max_wall_ms: n(b.max_wall_seconds) ? b.max_wall_seconds * 1000 : null, max_concurrency: 1 };
 }
-export function buildRunContext(s: Store, input: { task: Row; scope: string; run_id: string; lease_epoch: number; resume_from_run_id?: string; instance: Row; role: string; snapshot: RoleSnapshot; snapshot_id: string; candidate: CandidateRef | null; skill_set_hash?: string }): RunContext {
+export async function buildRunContext(s: Store, input: { task: Row; scope: string; run_id: string; lease_epoch: number; resume_from_run_id?: string; instance: Row; role: string; snapshot: RoleSnapshot; snapshot_id: string; candidate: CandidateRef | null; skill_set_hash?: string }): Promise<RunContext> {
   const { task, snapshot } = input;
   const conversation=task.kind==='role.conversation'&&!!task.conversation_id;
   const ctx: RunContext = { protocol: roleRunProtocol.id, task_id:conversation?null:String(task.id),...(conversation?{conversation_id:String(task.conversation_id)}:{}),assignment_id: input.scope, run_id: input.run_id, tenant_id: tenantOf(s, String(task.repository_id)), project_id: String(task.repository_id),
-    principal_ref:conversation?'principal:'+task.principal_id:principalOf(s, task),source_ref:conversation?'conversation_message:'+task.source_message:sourceRef(s, task), candidate_ref: input.candidate, configuration_snapshot_ref: 'role_snapshots:' + input.snapshot_id, lease_epoch: input.lease_epoch,
-    ...(input.resume_from_run_id ? { resume_from_run_id: input.resume_from_run_id } : {}), contract_revision: Number(s.get('SELECT revision FROM task_records WHERE task_id=?', task.id)?.revision ?? 0),
+    principal_ref:conversation?'principal:'+task.principal_id:await principalOf(s, task),source_ref:conversation?'conversation_message:'+task.source_message:await sourceRef(s, task), candidate_ref: input.candidate, configuration_snapshot_ref: 'role_snapshots:' + input.snapshot_id, lease_epoch: input.lease_epoch,
+    ...(input.resume_from_run_id ? { resume_from_run_id: input.resume_from_run_id } : {}), contract_revision: await contractRevision(s, String(task.id)),
     policy_revision: `${snapshot.capability.id}@${snapshot.capability.version}`, role_revision: `${input.role}@${snapshot.role_revision}:config:${snapshot.config_revision}`, harness_revision: `${snapshot.harness.id}@${snapshot.harness.version}`,
     skill_revisions: snapshot.skills ? [`${snapshot.skills.id}@${snapshot.skills.revision}:${snapshot.skills.content_hash}`] : [], ...(input.skill_set_hash ? { skill_set_hash: input.skill_set_hash } : {}), model_revision: modelRevision(snapshot), budget: runBudget(snapshot),
     execution_context: { role_instance_id: String(input.instance.id), role: input.role, kind: snapshot.kind, environment_profile: `${snapshot.environment.id}@${snapshot.environment.version}` } };
@@ -263,65 +309,84 @@ export function buildRunContext(s: Store, input: { task: Row; scope: string; run
  * unknown_requests and never as zero. Cached input is part of input, so it is not added again. Costs are the price
  * snapshot's estimate, not the provider's bill.
  */
-export function scopeUsage(s: Store, scope: string, at = Date.now()) { return usageOf(s, 'lease_scope', scope, at); }
+export async function scopeUsage(s: Store, scope: string, at = Date.now()) { return usageOf(s, 'lease_scope', scope, at); }
 /** Usage of every run of one role instance (the role within its task): what a cumulative budget counts. */
-export function instanceUsage(s: Store, instanceId: string, at = Date.now()) {
-  const instance=s.get('SELECT * FROM role_instances WHERE id=?',instanceId);
+export async function instanceUsage(s: Store, instanceId: string, at = Date.now()) {
+  const [instance]=oldRows(await s.pg.sql`SELECT * FROM role_instances WHERE id=${instanceId}`);
   return instance?.conversation_id?conversationUsage(s,instance,undefined,at):usageOf(s, 'role_instance_id', instanceId, at);
 }
 /** The same cumulative role budget, including non-task turns; clearing private transcripts keeps usage counters. */
-export function conversationUsage(s:Store,instance:Row,sourceMessage?:string,at=Date.now()){
-  const args=[instance.conversation_id,instance.project_id,instance.role,...(sourceMessage?[sourceMessage]:[])],
-    modelWhere='task_id IS NULL AND conversation_id=? AND repository_id=? AND role_id=?'+(sourceMessage?' AND source_message=?':''),
-    turnWhere='conversation_id=? AND project_id=? AND role_id=?'+(sourceMessage?' AND source_message=?':'');
-  const m=s.get(`SELECT count(*) n,coalesce(sum(input_tokens),0) i,coalesce(sum(output_tokens),0) o,
-    sum(CASE WHEN finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) unknown,sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) unpriced FROM model_requests WHERE ${modelWhere}`,...args)!;
-  const t=s.get(`SELECT count(*) n,coalesce(sum(tool_calls),0) tools,coalesce(min(usage_complete),1) complete,
-    coalesce(sum(max(0,CASE WHEN state='running' THEN ? ELSE updated_at END-created_at)),0) wall FROM role_conversation_turns WHERE ${turnWhere}`,at,...args)!;
-  const cost=s.all(`SELECT currency,sum(cost) amount FROM model_requests WHERE ${modelWhere} AND cost IS NOT NULL GROUP BY currency`,...args).map(r=>({currency:String(r.currency),amount:Number(r.amount)}));
-  return {runs:Number(t.n),model_requests:Number(m.n),input_tokens:Number(m.i),output_tokens:Number(m.o),total_tokens:Number(m.i)+Number(m.o),
-    unknown_requests:Number(m.unknown??0),tool_calls:Number(t.tools),wall_ms:Number(t.wall),cost,unpriced_requests:Number(m.unpriced??0),
-    tool_usage_complete:!!t.complete,semantics:m.unknown||!t.complete?'lower_bound' as const:'exact' as const};
+export async function conversationUsage(s:Store,instance:Row,sourceMessage?:string,at=Date.now()){
+  const sql=s.pg.sql;
+  // `model_conversation_scope` leads with the conversation and the role.
+  const requests=sql`model_requests WHERE task_id IS NULL AND conversation_id=${String(instance.conversation_id)} AND repository_id=${String(instance.project_id)}
+    AND role_id=${String(instance.role)} ${sourceMessage?sql`AND source_message=${sourceMessage}`:sql``}`;
+  const [m]=await sql`SELECT count(*)::int n,coalesce(sum(input_tokens),0)::bigint i,coalesce(sum(output_tokens),0)::bigint o,
+    count(*) FILTER (WHERE finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL)::int unknown,count(*) FILTER (WHERE cost IS NULL)::int unpriced FROM ${requests}`;
+  const [t]=oldRows(await sql`SELECT count(*) n,coalesce(sum(tool_calls),0) tools,coalesce(min(usage_complete),1) complete,
+    coalesce(sum(greatest(0,(CASE WHEN state='running' THEN ${at}::bigint ELSE updated_at END)-created_at)),0) wall
+    FROM role_conversation_turns WHERE conversation_id=${String(instance.conversation_id)} AND project_id=${String(instance.project_id)} AND role_id=${String(instance.role)}
+      ${sourceMessage?sql`AND source_message=${sourceMessage}`:sql``}`);
+  const cost=(await sql`SELECT currency,sum(cost) amount FROM ${requests} AND cost IS NOT NULL GROUP BY currency ORDER BY currency COLLATE "C"`).map(r=>({currency:String(r.currency),amount:Number(r.amount)}));
+  return {runs:Number(t!.n),model_requests:Number(m!.n),input_tokens:Number(m!.i),output_tokens:Number(m!.o),total_tokens:Number(m!.i)+Number(m!.o),
+    unknown_requests:Number(m!.unknown??0),tool_calls:Number(t!.tools),wall_ms:Number(t!.wall),cost,unpriced_requests:Number(m!.unpriced??0),
+    tool_usage_complete:!!t!.complete,semantics:m!.unknown||!t!.complete?'lower_bound' as const:'exact' as const};
 }
-function usageOf(s: Store, column: 'lease_scope' | 'role_instance_id', value: string, at: number) {
-  const runs = s.all(`SELECT id,started_at,ended_at FROM task_runs WHERE ${column}=?`, value), ids = runs.map(r => String(r.id));
+async function usageOf(s: Store, column: 'lease_scope' | 'role_instance_id', value: string, at: number) {
+  const sql = s.pg.sql;
+  const runs = oldRows(await sql`SELECT id, started_at, ended_at FROM task_runs WHERE ${sql(column)} = ${value}`), ids = runs.map(r => String(r.id));
   if (!ids.length) return { runs: 0, model_requests: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, unknown_requests: 0, tool_calls: 0, wall_ms: 0, cost: [] as { currency: string; amount: number }[], unpriced_requests: 0, semantics: 'exact' as 'exact' | 'lower_bound' };
-  const marks = ids.map(() => '?').join(',');
   // Provider/Codex receipt rows also feed the common invoice ledger. Their original run events below remain the
-  // budget authority, including legacy/recovered events without a projected row; never count both copies.
-  const m = s.get(`SELECT count(*) n,coalesce(sum(input_tokens),0) i,coalesce(sum(output_tokens),0) o,sum(CASE WHEN input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) unknown,sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) unpriced FROM model_requests WHERE run_id IN (${marks}) AND accounting_source NOT IN ('provider_requests','codex_events')`, ...ids)!;
-  const costs = s.all(`SELECT currency,sum(cost) amount FROM model_requests WHERE run_id IN (${marks}) AND cost IS NOT NULL GROUP BY currency`, ...ids).map(r => ({ currency: String(r.currency), amount: Number(r.amount) }));
-  const tools = Number(s.get(`SELECT count(*) n FROM task_history WHERE run_id IN (${marks}) AND type='tool_observation'`, ...ids)!.n);
+  // budget authority, including legacy/recovered events without a projected row; never count both copies. One read of
+  // the runs' ledger rows (`model_request_run`): the platform's own requests, the runs they belong to, and the priced receipts.
+  const [m] = await sql`SELECT count(*) FILTER (WHERE native)::int n,coalesce(sum(input_tokens) FILTER (WHERE native),0)::bigint i,
+      coalesce(sum(output_tokens) FILTER (WHERE native),0)::bigint o,count(*) FILTER (WHERE native AND (input_tokens IS NULL OR output_tokens IS NULL))::int unknown,
+      count(*) FILTER (WHERE native AND cost IS NULL)::int unpriced,count(*) FILTER (WHERE NOT native AND cost IS NOT NULL)::int priced_external,
+      coalesce(array_agg(DISTINCT run_id) FILTER (WHERE native),'{}') managed
+    FROM (SELECT run_id,input_tokens,output_tokens,cost,accounting_source NOT IN ('provider_requests','codex_events') AS native FROM model_requests WHERE run_id=ANY(${ids})) r`;
+  const costs = (await sql`SELECT currency,sum(cost) amount FROM model_requests WHERE run_id=ANY(${ids}) AND cost IS NOT NULL GROUP BY currency ORDER BY currency COLLATE "C"`)
+    .map(r => ({ currency: String(r.currency), amount: Number(r.amount) }));
+  const [counted] = await sql`SELECT count(*) AS n FROM task_history WHERE run_id = ANY(${ids}) AND type = 'tool_observation'`, tools = Number(counted!.n);
   // An external agent without gateway-managed model_requests rows reports usage per model response as thread-total deltas;
   // when a run's requests go through the platform model relay (accounting_source='gateway'), model_requests above is already
-  // authoritative, so reported/unreported only cover runs without gateway rows (never counting both).
-  const gatewayManaged = (runExpr: string) => `EXISTS (SELECT 1 FROM model_requests mr WHERE mr.run_id=${runExpr} AND mr.accounting_source NOT IN ('provider_requests','codex_events'))`;
-  const reported = s.get(`SELECT count(*) n,coalesce(sum(json_extract(h.data,'$.delta.input_tokens')),0) i,coalesce(sum(json_extract(h.data,'$.delta.output_tokens')),0) o FROM task_history h WHERE h.run_id IN (${marks}) AND NOT ${gatewayManaged('h.run_id')} AND h.type='harness_event' AND json_extract(h.data,'$.type')='usage'`, ...ids)!;
+  // authoritative, so reported/unreported only cover runs without gateway rows (never counting both). The model ledger is
+  // read above: the runs without gateway rows are found first.
+  const managed = new Set((m!.managed as string[]).map(String));
+  const unmanaged = ids.filter(id => !managed.has(id));
+  // A token count of a usage report; one that is not a JSON number counts as nothing, as SQLite's sum read it.
+  const reportedTokens = (path: 'input_tokens' | 'output_tokens') => sql`coalesce(sum(CASE WHEN jsonb_typeof(task_history_json(h.data) -> 'delta' -> ${path}) = 'number'
+    THEN (task_history_json(h.data) -> 'delta' ->> ${path})::numeric END), 0)::float8`;
+  const [reported = { n: 0, i: 0, o: 0 }] = await sql`SELECT count(*) AS n, ${reportedTokens('input_tokens')} AS i, ${reportedTokens('output_tokens')} AS o FROM task_history h
+    WHERE h.run_id = ANY(${unmanaged}) AND h.type = 'harness_event' AND task_history_field(h.data, 'type') = 'usage'`;
   // One unknown request per turn id (whatever records name it: started, answered, an unanswered start with its id), unless a
   // usage report for that id exists in any run of the scope; a started turn counts once it or its run ended. An unanswered
   // start without any id cannot be matched and counts by itself.
-  const turnEvent = (alias: string, phases: string) => `${alias}.run_id IN (${marks}) AND NOT ${gatewayManaged(`${alias}.run_id`)} AND ${alias}.type='harness_event' AND json_extract(${alias}.data,'$.type')='turn' AND json_extract(${alias}.data,'$.phase') IN (${phases})`;
-  const unreported = Number(s.get(`SELECT
-      (SELECT count(DISTINCT json_extract(t.data,'$.turnId')) FROM task_history t JOIN task_runs r ON r.id=t.run_id
-        WHERE ${turnEvent('t', "'started','answered','start_unconfirmed'")} AND json_extract(t.data,'$.turnId') IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM task_history u WHERE u.run_id IN (${marks}) AND u.type='harness_event' AND json_extract(u.data,'$.type')='usage' AND json_extract(u.data,'$.turnId')=json_extract(t.data,'$.turnId'))
-        AND (json_extract(t.data,'$.phase')<>'started' OR r.ended_at IS NOT NULL
-          OR EXISTS (SELECT 1 FROM task_history e WHERE e.run_id=t.run_id AND e.type='harness_event' AND json_extract(e.data,'$.type')='turn' AND json_extract(e.data,'$.phase')='ended' AND json_extract(e.data,'$.turnId')=json_extract(t.data,'$.turnId'))))
-      + (SELECT count(*) FROM task_history t WHERE ${turnEvent('t', "'start_unconfirmed'")} AND json_extract(t.data,'$.turnId') IS NULL) n`, ...ids, ...ids, ...ids)!.n);
+  const [turns] = await sql`SELECT
+      (SELECT count(DISTINCT task_history_field(t.data, 'turnId')) FROM task_history t JOIN task_runs r ON r.id = t.run_id
+        WHERE t.run_id = ANY(${unmanaged}) AND t.type = 'harness_event' AND task_history_field(t.data, 'type') = 'turn'
+          AND task_history_field(t.data, 'phase') IN ('started', 'answered', 'start_unconfirmed') AND task_history_field(t.data, 'turnId') IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM task_history u WHERE u.run_id = ANY(${ids}) AND u.type = 'harness_event' AND task_history_field(u.data, 'type') = 'usage'
+            AND task_history_field(u.data, 'turnId') = task_history_field(t.data, 'turnId'))
+          AND (task_history_field(t.data, 'phase') <> 'started' OR r.ended_at IS NOT NULL
+            OR EXISTS (SELECT 1 FROM task_history e WHERE e.run_id = t.run_id AND e.type = 'harness_event' AND task_history_field(e.data, 'type') = 'turn'
+              AND task_history_field(e.data, 'phase') = 'ended' AND task_history_field(e.data, 'turnId') = task_history_field(t.data, 'turnId'))))
+      + (SELECT count(*) FROM task_history t WHERE t.run_id = ANY(${unmanaged}) AND t.type = 'harness_event' AND task_history_field(t.data, 'type') = 'turn'
+          AND task_history_field(t.data, 'phase') = 'start_unconfirmed' AND task_history_field(t.data, 'turnId') IS NULL) AS n`;
+  const unreported = Number(turns!.n);
   const wall = runs.reduce((sum, r) => sum + Math.max(0, (r.ended_at ? Date.parse(String(r.ended_at)) : at) - Date.parse(String(r.started_at))), 0);
   // External drivers report a monotonically updated per-run snapshot. Never invent native model_requests or count
   // every snapshot as another request; interrupted runs may retain only a lower bound, with unknown use explicit.
-  const external = s.all(`SELECT h.data FROM task_history h WHERE h.run_id IN (${marks}) AND h.type='external_model_usage'
-    AND h.id=(SELECT max(x.id) FROM task_history x WHERE x.run_id=h.run_id AND x.type='external_model_usage')`, ...ids).map(r => JSON.parse(String(r.data)));
+  const external = (await sql`SELECT h.data FROM task_history h WHERE h.run_id = ANY(${ids}) AND h.type = 'external_model_usage'
+    AND h.id = (SELECT max(x.id) FROM task_history x WHERE x.run_id = h.run_id AND x.type = 'external_model_usage')`).map(r => JSON.parse(String(r.data)));
   const sum = (key: string) => external.reduce((n, u) => n + Number(u[key] ?? 0), 0);
   // Codex usage events are per model response (counted above); snapshots and events never describe the same run.
   const codex = Number(reported.n) + unreported;
-  const pricedExternal=Number(s.get(`SELECT count(*) n FROM model_requests WHERE run_id IN (${marks}) AND accounting_source IN ('provider_requests','codex_events') AND cost IS NOT NULL`,...ids)!.n);
-  const unknown = Number(m.unknown ?? 0) + sum('unknown_requests') + unreported, input = Number(m.i) + sum('input_tokens') + Number(reported.i), output = Number(m.o) + sum('output_tokens') + Number(reported.o);
-  return { runs: ids.length, model_requests: Number(m.n) + sum('model_requests') + codex, input_tokens: input, output_tokens: output, total_tokens: input + output, unknown_requests: unknown, tool_calls: tools, wall_ms: wall, cost: costs, unpriced_requests: Number(m.unpriced ?? 0) + Math.max(0,sum('model_requests') + codex-pricedExternal), semantics: unknown || external.some(u => u.semantics === 'lower_bound') ? 'lower_bound' as const : 'exact' as const };
+  const pricedExternal=Number(m!.priced_external);
+  const unknown = Number(m!.unknown ?? 0) + sum('unknown_requests') + unreported, input = Number(m!.i) + sum('input_tokens') + Number(reported.i), output = Number(m!.o) + sum('output_tokens') + Number(reported.o);
+  return { runs: ids.length, model_requests: Number(m!.n) + sum('model_requests') + codex, input_tokens: input, output_tokens: output, total_tokens: input + output, unknown_requests: unknown, tool_calls: tools, wall_ms: wall, cost: costs, unpriced_requests: Number(m!.unpriced ?? 0) + Math.max(0,sum('model_requests') + codex-pricedExternal), semantics: unknown || external.some(u => u.semantics === 'lower_bound') ? 'lower_bound' as const : 'exact' as const };
 }
 /** The first budget limit the scope's usage reached, or null. With unknown usage the known part is a lower bound. */
-export function budgetExceeded(budget: Budget, usage: ReturnType<typeof scopeUsage>, pending: { tool_calls?: number } = {}): string | null {
+export function budgetExceeded(budget: Budget, usage: Pick<Awaited<ReturnType<typeof scopeUsage>>, 'model_requests' | 'total_tokens' | 'tool_calls' | 'wall_ms'>, pending: { tool_calls?: number } = {}): string | null {
   if (budget.max_model_requests !== null && usage.model_requests >= budget.max_model_requests) return 'max_model_requests';
   if (budget.max_total_tokens !== null && usage.total_tokens >= budget.max_total_tokens) return 'max_total_tokens';
   if (budget.max_tool_calls !== null && usage.tool_calls + (pending.tool_calls ?? 0) > budget.max_tool_calls) return 'max_tool_calls';
@@ -350,7 +415,7 @@ export class UnsupportedCapabilityError extends TaskError {
   }
 }
 
-export function admitRun(s: Store, input: { task: Row; role: string; kind: string; harness: { id: string; version: string; capabilities?: HarnessCapabilities }; environment: { id: string } | null;
+export async function admitRun(s: Store, input: { task: Row; role: string; kind: string; harness: { id: string; version: string; capabilities?: HarnessCapabilities }; environment: { id: string } | null;
   environmentFacts?: EnvironmentFacts | null; candidate: { ref: CandidateRef | null; evidence: string | null }; source_ref: string; fresh: boolean; validated: boolean; snapshot_id: string; record?: boolean; required?: CapabilityName[] }) {
   const c = input.harness.capabilities ?? {}, provided: Record<string, { ok: boolean; basis: string; evidence?: string | null }> = {};
   provided.cancel = { ok: c.cancel === 'abort_signal' || c.cancel === 'protocol_then_kill', basis: `harness:${c.cancel ?? 'undeclared'}` };
@@ -366,10 +431,10 @@ export function admitRun(s: Store, input: { task: Row; role: string; kind: strin
   // A project that configured a per-role limit gets it read here. A project that did not set one still reads the policy
   // and settings rows to find that out, but counts no run rows, and its admission record stays exactly the shape it had
   // before admission existed.
-  const capacity = roleCapacity(s, String(input.task.repository_id), input.role, input.kind);
+  const capacity = await roleCapacity(s, String(input.task.repository_id), input.role, input.kind);
   const admission = { protocol: roleRunProtocol.id, role: input.role, kind: input.kind, harness: `${input.harness.id}@${input.harness.version}`, environment: input.environment?.id ?? null, required, missing, provided: Object.fromEntries(required.map(name => [name, provided[name]])), admitted: !missing.length, ...(capacity ? { capacity } : {}) };
   const available=Object.keys(provided).filter(name=>provided[name]!.ok);
-  const admissionRef=input.record !== false?traceEvent(s, String(input.task.id), 'role_run_admission', missing.length?{...admission,started:false,available,provided}:admission, input.task.trace_run_id, 'framework'):null;
+  const admissionRef=input.record !== false?await traceEvent(s, String(input.task.id), 'role_run_admission', missing.length?{...admission,started:false,available,provided}:admission, input.task.trace_run_id, 'framework'):null;
   if (missing.length) throw new UnsupportedCapabilityError(`${input.role}（${input.harness.id}）缺少能力：${missing.join('、')}；未启动运行，也不会换用其他执行后端。`,{
     started:false,role:input.role,harness:`${input.harness.id}@${input.harness.version}`,environment:input.environment?.id??null,required,missing,
     available,provided,admission_ref:admissionRef,
@@ -386,8 +451,8 @@ export function admitRun(s: Store, input: { task: Row; role: string; kind: strin
 // status, the last turn known to exist, and the thread's cumulative usage, so a resume can check ownership and version,
 // reconcile an unconfirmed turn and not count a restated total twice.
 const retainedState = ['sessionId', 'previousSessionId', 'recoveryMode', 'agentInfo', 'version', 'configurationHash', 'cwd', 'scope', 'inputHash', 'run_id', 'lease_epoch', 'raw_cursor', 'protocol', 'model', 'modelProvider', 'cliVersion', 'lastTurnId', 'lastTurnStatus', 'knownTurnId', 'usage', 'stateWorkspaceId', 'sessionKey'];
-export function sessionReference(s: Store, instanceId: string) {
-  const row = s.get('SELECT session,harness_state,runtime FROM role_instances WHERE id=?', instanceId);
+export async function sessionReference(s: Store, instanceId: string) {
+  const [row] = await s.pg.sql`SELECT session,harness_state,runtime FROM role_instances WHERE id=${instanceId}`;
   if (!row) return null;
   const messages = JSON.parse(String(row.session ?? '[]')), state = JSON.parse(String(row.harness_state ?? '{}'));
   const kept = Object.fromEntries(Object.entries(state).filter(([key]) => retainedState.includes(key)));
@@ -398,41 +463,48 @@ export function sessionReference(s: Store, instanceId: string) {
     workspace_session: row.runtime ? JSON.parse(String(row.runtime)) : null, refused };
 }
 /** Tool receipts of a run: observations the control plane recorded, and calls that started without a recorded result. */
-export function toolReceipts(s: Store, runId: string) {
-  const observed = s.all("SELECT id,caused_by,task_history_field(data,'name') name FROM task_history WHERE run_id=? AND type='tool_observation' ORDER BY id", runId);
-  const answered = new Set(observed.flatMap(r => JSON.parse(String(r.caused_by ?? '[]'))));
-  const started = s.all("SELECT id,json_extract(data,'$.name') name,json_extract(data,'$.call_id') call_id FROM task_history WHERE run_id=? AND type='tool_started' ORDER BY id", runId);
+export async function toolReceipts(s: Store, runId: string) {
+  const sql = s.pg.sql;
+  const observed = await sql`SELECT id, caused_by, task_history_field(data, 'name') AS name FROM task_history WHERE run_id = ${runId} AND type = 'tool_observation' ORDER BY id`;
+  const answered = new Set(observed.flatMap(r => (r.caused_by ?? []) as string[]));
+  const started = await sql`SELECT id, task_history_field(data, 'name') AS name, task_history_field(data, 'call_id') AS call_id FROM task_history WHERE run_id = ${runId} AND type = 'tool_started' ORDER BY id`;
   return { confirmed: observed.map(r => ({ ref: 'task_history:' + r.id, name: r.name })), unconfirmed: started.filter(r => !answered.has('task_history:' + r.id)).map(r => ({ ref: 'task_history:' + r.id, name: r.name, call_id: r.call_id ?? null })) };
 }
-export function recordCheckpoint(s: Store, input: { run_id: string; lease_epoch: number; instance_id: string; reason: string; workspace?: { tree_sha?: string; sha?: string; local_sha?: string } | null }) {
-  const run = s.get('SELECT task_id FROM task_runs WHERE id=?', input.run_id);
-  if (!run) return stop('role_run_unknown', 'failed');
-  assertLease(s, input.run_id, input.lease_epoch);
-  const session = sessionReference(s, input.instance_id), receipts = toolReceipts(s, input.run_id);
-  const workspace = input.workspace && /^[a-f0-9]{40}$/.test(input.workspace.tree_sha ?? '') ? { tree_sha: input.workspace.tree_sha, commit_sha: input.workspace.local_sha ?? input.workspace.sha ?? null } : null;
-  const body = { protocol: roleRunProtocol.id, run_id: input.run_id, lease_epoch: input.lease_epoch, reason: input.reason, session, receipts, workspace };
-  assertSecretFree(body, 'checkpoint');
-  const ref = traceEvent(s, String(run.task_id), 'role_run_checkpoint', body, input.run_id, 'framework');
-  appendRunEvent(s, { run_id: input.run_id, lease_epoch: input.lease_epoch, type: 'checkpoint', category: 'checkpoint', operation_id: 'checkpoint:' + ref, data: { checkpoint_ref: ref, reason: input.reason, confirmed: receipts.confirmed.length, unconfirmed: receipts.unconfirmed.length, workspace } });
-  return { checkpoint_ref: ref, ...body };
+export async function recordCheckpoint(s: Store, input: { run_id: string; lease_epoch: number; instance_id: string; reason: string; workspace?: { tree_sha?: string; sha?: string; local_sha?: string } | null }) {
+  // The lease is held (shared) until the checkpoint and its run event commit, so a newer run cannot take over in between.
+  return s.pg.transaction(async sql => {
+    const [run] = await sql`SELECT task_id FROM task_runs WHERE id = ${input.run_id}`;
+    if (!run) return stop('role_run_unknown', 'failed');
+    await assertLease(s, input.run_id, input.lease_epoch, true);
+    const session = await sessionReference(s, input.instance_id), receipts = await toolReceipts(s, input.run_id);
+    const workspace = input.workspace && /^[a-f0-9]{40}$/.test(input.workspace.tree_sha ?? '') ? { tree_sha: input.workspace.tree_sha, commit_sha: input.workspace.local_sha ?? input.workspace.sha ?? null } : null;
+    const body = { protocol: roleRunProtocol.id, run_id: input.run_id, lease_epoch: input.lease_epoch, reason: input.reason, session, receipts, workspace };
+    assertSecretFree(body, 'checkpoint');
+    const ref = await traceEvent(s, String(run.task_id), 'role_run_checkpoint', body, input.run_id, 'framework');
+    await appendRunEvent(s, { run_id: input.run_id, lease_epoch: input.lease_epoch, type: 'checkpoint', category: 'checkpoint', operation_id: 'checkpoint:' + ref, data: { checkpoint_ref: ref, reason: input.reason, confirmed: receipts.confirmed.length, unconfirmed: receipts.unconfirmed.length, workspace } });
+    return { checkpoint_ref: ref, ...body };
+  });
 }
 /**
  * Decides how a new run of the same scope continues an earlier one. The model may not change silently: a different model
  * revision refuses the recovery. The mode says what is really restored; a rebuild names what is lost, and calls that
  * started without a recorded result are listed for verification before anything is retried.
  */
-export function planRecovery(s: Store, input: { previous_run_id: string; checkpoint_ref?: string | null; capabilities: HarnessCapabilities; model_revision: string; role_revision: string; session_kind: string; resumable_session: boolean }) {
-  const previous = s.get('SELECT task_id,run_context FROM task_runs WHERE id=?', input.previous_run_id);
+export async function planRecovery(s: Store, input: { previous_run_id: string; checkpoint_ref?: string | null; capabilities: HarnessCapabilities; model_revision: string; role_revision: string; session_kind: string; resumable_session: boolean }) {
+  const sql = s.pg.sql;
+  const [previous] = await sql`SELECT task_id, run_context FROM task_runs WHERE id = ${input.previous_run_id}`;
   if (!previous) return stop('role_run_unknown', 'failed');
   const earlier = previous.run_context ? JSON.parse(String(previous.run_context)) as RunContext : null;
   // An explicitly applied role revision may bring another model; the same revision resolving to another model (a changed
   // project or workflow default, a replaced profile) would be a silent switch.
   if (earlier && earlier.model_revision !== input.model_revision && earlier.role_revision === input.role_revision) stop('model_revision_changed', 'waiting_configuration', `恢复运行的模型 ${input.model_revision} 与原运行 ${earlier.model_revision} 不同；不会静默换模型继续。`);
-  const checkpoint = input.checkpoint_ref ? s.get("SELECT id,data,run_id FROM task_history WHERE task_id=? AND 'task_history:'||id=? AND type='role_run_checkpoint'", previous.task_id, input.checkpoint_ref)
-    : s.get("SELECT id,data,run_id FROM task_history WHERE run_id=? AND type='role_run_checkpoint' ORDER BY id DESC LIMIT 1", input.previous_run_id);
+  // A reference is 'task_history:<id>'; anything else names no checkpoint.
+  const checkpointId = /^task_history:(\d+)$/.exec(input.checkpoint_ref ?? '')?.[1];
+  const [checkpoint] = input.checkpoint_ref ? (checkpointId ? await sql`SELECT id, data, run_id FROM task_history WHERE task_id = ${previous.task_id} AND id = ${checkpointId}::bigint AND type = 'role_run_checkpoint'` : [])
+    : await sql`SELECT id, data, run_id FROM task_history WHERE run_id = ${input.previous_run_id} AND type = 'role_run_checkpoint' ORDER BY id DESC LIMIT 1`;
   if (input.checkpoint_ref && (!checkpoint || checkpoint.run_id !== input.previous_run_id)) stop('role_checkpoint_not_found', 'failed', '检查点不属于被恢复的运行。');
   const data = checkpoint ? JSON.parse(String(checkpoint.data)) : null, supported = new Set(input.capabilities.recovery ?? []);
-  const receipts = toolReceipts(s, input.previous_run_id);
+  const receipts = await toolReceipts(s, input.previous_run_id);
   let mode: RecoveryMode, basis: string, lost: string | null;
   if (supported.has('native_resume') && input.resumable_session) { mode = 'native_resume'; basis = input.session_kind; lost = null; }
   else if (supported.has('checkpoint_restore') && (data?.session?.transcript || input.session_kind === 'checkpoint_transcript')) { mode = 'checkpoint_restore'; basis = data ? 'task_history:' + checkpoint!.id : 'role_instance_transcript'; lost = 'tool calls without a recorded result'; }

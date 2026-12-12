@@ -2,6 +2,7 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { clickAccountMenuEntry, openAccountMenu } from '../helpers/console-navigation.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 async function login(page, h, password, hash = '#/projects') {
   await page.goto(h.admin + '/' + hash);
@@ -17,11 +18,11 @@ test('the shared shell groups projects by organization and keeps the selected pr
     await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
     // Two owners can install repositories with the same name; the picker has to show which organization a project came from.
     for (const [id, full, owner] of [['101', 'alpha/project-101', 'alpha'], ['102', 'beta/project-102', 'beta']]) {
-      h.store.run('UPDATE repositories SET full_name=? WHERE id=?', full, id);
-      h.store.run('UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', full, owner, id);
+      await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', full, id);
+      await seed(h.store, 'UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', full, owner, id);
     }
     // A bot account with read-only role has real access gaps, and the installation snapshot the console already reads reports them.
-    h.store.run('UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, h, password, '#/projects/101/overview');
     // The searchable list keeps the organization grouping without reading permission snapshots per option.
@@ -95,11 +96,11 @@ test('a background permission check reaches the scope bar without a fresh projec
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run('UPDATE repositories SET full_name=? WHERE id=?', 'alpha/project-101', '101');
-    h.store.run('UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', 'alpha/project-101', 'alpha', '101');
-    h.store.run('UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
+    await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', 'alpha/project-101', '101');
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', 'alpha/project-101', 'alpha', '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     // Grants older than the freshness window make the list run the background check by itself when it opens.
-    h.store.run('UPDATE installed_repositories SET permissions_at=? WHERE repository_id=?', '2020-01-01T00:00:00.000Z', '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions_at=? WHERE repository_id=?', '2020-01-01T00:00:00.000Z', '101');
     await page.route('**/api/installations/permissions/check', route => route.fulfill({
       status: 200, contentType: 'application/json',
       body: JSON.stringify({ repositories: [{ id: '101', full_name: 'alpha/project-101', owner_login: 'alpha', access_gaps: [] }] })
@@ -125,9 +126,9 @@ test('a sync that answers after a project was opened still reaches the scope bar
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run('UPDATE repositories SET full_name=? WHERE id=?', 'alpha/project-101', '101');
-    h.store.run('UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', 'alpha/project-101', 'alpha', '101');
-    h.store.run('UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
+    await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', 'alpha/project-101', '101');
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=?, owner_login=? WHERE repository_id=?', 'alpha/project-101', 'alpha', '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     // The GitHub round trip is modelled here: the snapshot only loses its gap once the sync has answered.
     let synced = false;
     await page.route('**/api/installations/sync', async route => {

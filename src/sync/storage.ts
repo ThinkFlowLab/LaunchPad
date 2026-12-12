@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, rmdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Store } from '../storage/database.js';
+import { oldShape } from '../db/old-sql.js';
 import { digest, fail, randomId } from '../core/security.js';
 import { isSyncNamespaceName } from './namespaces.js';
 import { assertSha256, sanitizeActorTag } from './paths.js';
@@ -21,75 +22,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HEX64_RE = /^[a-f0-9]{64}$/;
 const HEX64_TMP_RE = /^[a-f0-9]{64}\.tmp-/;
 
-export function syncStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS sync_conflicts(
-      id TEXT PRIMARY KEY,
-      namespace TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      path TEXT NOT NULL,
-      mode TEXT NOT NULL,
-      resolution TEXT NOT NULL,
-      actor TEXT NOT NULL,
-      base_revision INTEGER NOT NULL,
-      current_revision INTEGER NOT NULL,
-      base_sha256 TEXT,
-      current_sha256 TEXT,
-      local_sha256 TEXT,
-      conflict_path TEXT,
-      reason TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS sync_conflicts_ns_scope ON sync_conflicts(namespace, scope, created_at DESC);
+// FileSyncEngine's rows (conflicts, scope revisions and entries, blob references and tokens) live in PostgreSQL
+// (db/migrations/control/0020_project_operations.sql); the blobs stay files under store.syncBlobsDir.
 
-    CREATE TABLE IF NOT EXISTS sync_scope_revisions(
-      namespace TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      digest TEXT NOT NULL,
-      revision INTEGER NOT NULL,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(namespace, scope)
-    );
-
-    CREATE TABLE IF NOT EXISTS sync_scope_entries(
-      namespace TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      path TEXT NOT NULL,
-      fingerprint TEXT NOT NULL,
-      scope_rev INTEGER NOT NULL,
-      PRIMARY KEY(namespace, scope, path)
-    );
-    CREATE INDEX IF NOT EXISTS sync_scope_entries_rev ON sync_scope_entries(namespace, scope, scope_rev);
-
-    CREATE TABLE IF NOT EXISTS sync_blob_refs(
-      namespace TEXT NOT NULL,
-      scope TEXT NOT NULL,
-      sha256 TEXT NOT NULL,
-      bytes INTEGER NOT NULL,
-      staged INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(namespace, scope, sha256)
-    );
-    CREATE INDEX IF NOT EXISTS sync_blob_refs_sha ON sync_blob_refs(sha256);
-    CREATE INDEX IF NOT EXISTS sync_blob_refs_staged ON sync_blob_refs(staged, updated_at);
-
-    CREATE TABLE IF NOT EXISTS sync_tokens(
-      id TEXT PRIMARY KEY,
-      secret_hash TEXT NOT NULL,
-      actor TEXT NOT NULL,
-      actor_tag TEXT NOT NULL,
-      grants TEXT NOT NULL,
-      expires_at INTEGER NOT NULL,
-      revoked_at INTEGER,
-      created_at TEXT NOT NULL,
-      created_by TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS sync_tokens_expires ON sync_tokens(expires_at);
-    CREATE INDEX IF NOT EXISTS sync_tokens_actor ON sync_tokens(actor);
-  `);
-}
-
-export function registerSyncBlobRef(
+export async function registerSyncBlobRef(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
@@ -97,86 +33,57 @@ export function registerSyncBlobRef(
   bytes: number,
   staged: boolean,
   now = Date.now(),
-): void {
+): Promise<void> {
   const clean = assertSha256(sha256);
-  const ts = new Date(now).toISOString();
-  store.run(
-    `INSERT INTO sync_blob_refs(namespace,scope,sha256,bytes,staged,updated_at) VALUES(?,?,?,?,?,?)
-     ON CONFLICT(namespace,scope,sha256) DO UPDATE SET
-       bytes=excluded.bytes,
-       staged=CASE WHEN sync_blob_refs.staged=0 THEN 0 ELSE excluded.staged END,
-       updated_at=excluded.updated_at`,
-    namespace,
-    scope,
-    clean,
-    Math.max(0, Math.trunc(bytes)),
-    staged ? 1 : 0,
-    ts,
-  );
+  await store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock_shared(hashtextextended(${blobLock}, 0))`;
+    await sql`INSERT INTO sync_blob_refs (namespace,scope,sha256,bytes,staged,updated_at)
+    VALUES (${namespace},${scope},${clean},${Math.max(0, Math.trunc(bytes))},${staged ? 1 : 0},${new Date(now).toISOString()})
+    ON CONFLICT (namespace,scope,sha256) DO UPDATE SET
+      bytes=excluded.bytes,
+      staged=CASE WHEN sync_blob_refs.staged=0 THEN 0 ELSE excluded.staged END,
+      updated_at=excluded.updated_at`;
+  });
 }
 
-export function removeStagedSyncBlobRef(
+export async function removeStagedSyncBlobRef(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
   sha256: string,
-): void {
+): Promise<void> {
   const clean = assertSha256(sha256);
-  store.run(
-    'DELETE FROM sync_blob_refs WHERE namespace=? AND scope=? AND sha256=? AND staged=1',
-    namespace,
-    scope,
-    clean,
-  );
+  await store.pg.sql`DELETE FROM sync_blob_refs WHERE namespace=${namespace} AND scope=${scope} AND sha256=${clean} AND staged=1`;
 }
 
-export function hasSyncBlobRef(
+export async function hasSyncBlobRef(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
   sha256: string,
-): boolean {
+): Promise<boolean> {
   const clean = assertSha256(sha256);
-  if (!store.hasTable('sync_blob_refs')) return false;
-  return Boolean(
-    store.get(
-      'SELECT 1 FROM sync_blob_refs WHERE namespace=? AND scope=? AND sha256=?',
-      namespace,
-      scope,
-      clean,
-    ),
-  );
+  return (await store.pg.sql`SELECT 1 FROM sync_blob_refs WHERE namespace=${namespace} AND scope=${scope} AND sha256=${clean}`).length > 0;
 }
 
-export function touchSyncBlobRef(
+export async function touchSyncBlobRef(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
   sha256: string,
   now = Date.now(),
-): void {
-  if (!store.hasTable('sync_blob_refs')) return;
+): Promise<void> {
   const clean = assertSha256(sha256);
-  store.run(
-    'UPDATE sync_blob_refs SET updated_at=? WHERE namespace=? AND scope=? AND sha256=?',
-    new Date(now).toISOString(),
-    namespace,
-    scope,
-    clean,
-  );
+  await store.pg.sql`UPDATE sync_blob_refs SET updated_at=${new Date(now).toISOString()}
+    WHERE namespace=${namespace} AND scope=${scope} AND sha256=${clean}`;
 }
 
-export function hasPersistedSyncScope(
+export async function hasPersistedSyncScope(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
-): boolean {
-  if (!store.hasTable('sync_scope_revisions')) return false;
-  const row = store.get(
-    'SELECT revision FROM sync_scope_revisions WHERE namespace=? AND scope=?',
-    namespace,
-    scope,
-  );
+): Promise<boolean> {
+  const [row] = await store.pg.sql`SELECT revision FROM sync_scope_revisions WHERE namespace=${namespace} AND scope=${scope}`;
   return row !== undefined && Number(row.revision) > 0;
 }
 
@@ -191,28 +98,35 @@ export interface SyncCleanupSummary {
  * and stale `.tmp-*` upload files from `<blobRoot>/blobs/sha256/`.
  * Fails closed on unreadable roots without deleting any files.
  */
-export function sweepUnreferencedSyncBlobs(
+export async function sweepUnreferencedSyncBlobs(
   store: Store,
   blobRoot: string = store.syncBlobsDir,
   now = Date.now(),
   tmpGraceMs = 3600_000,
-): SyncCleanupSummary {
+): Promise<SyncCleanupSummary> {
   const result: SyncCleanupSummary = { count: 0, bytes: 0, failed: 0 };
-  if (!blobRoot || !store.hasTable('sync_blob_refs')) return result;
+  if (!blobRoot) return result;
   const shaRoot = join(blobRoot, 'blobs', 'sha256');
   if (!existsSync(shaRoot)) return result;
+  // The sweep holds the blob lock while it reads the references and removes the files (synchronously), and a blob's
+  // reference is registered under the same lock, shared: a reference committed before the sweep took the lock is read,
+  // and one registered after waits for the sweep, so its upload writes the file again instead of finding one about to go.
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${blobLock}, 0))`;
+    const referenced = new Set<string>((await sql`SELECT DISTINCT sha256 FROM sync_blob_refs`).map(row => String(row.sha256)));
+    return sweepBlobFiles(shaRoot, referenced, now - tmpGraceMs, result);
+  });
+}
 
+const blobLock = 'sync-blobs';
+
+function sweepBlobFiles(shaRoot: string, referenced: ReadonlySet<string>, tmpCutoff: number, result: SyncCleanupSummary): SyncCleanupSummary {
   let firstLevels: string[];
   try {
     firstLevels = readdirSync(shaRoot);
   } catch {
     return { count: 0, bytes: 0, failed: 1 };
   }
-
-  const referenced = new Set<string>(
-    store.all('SELECT DISTINCT sha256 FROM sync_blob_refs').map(row => String(row.sha256)),
-  );
-  const tmpCutoff = now - tmpGraceMs;
 
   for (const aa of firstLevels) {
     if (!/^[a-f0-9]{2}$/.test(aa)) continue;
@@ -277,38 +191,25 @@ export function sweepUnreferencedSyncBlobs(
   return result;
 }
 
+const syncTables = ['sync_conflicts', 'sync_scope_revisions', 'sync_scope_entries', 'sync_blob_refs'] as const;
+
 /**
  * Deletes all FileSyncEngine metadata rows owned by a deleted project repository.
  * When `options.files === true` (post-commit), also sweeps unreferenced blob files from `sync-blobs/`.
  */
-export function deleteProjectSyncData(
+export async function deleteProjectSyncData(
   store: Store,
   repositoryId: string,
   options: { files?: boolean; blobRoot?: string } = {},
-): SyncCleanupSummary {
-  const tables = ['sync_conflicts', 'sync_scope_revisions', 'sync_scope_entries', 'sync_blob_refs'] as const;
-  const projectToolsLike = `${repositoryId}@rev-%`;
-  const skillScope = `projects/${repositoryId}`;
-  const skillSetsLike = `projects/${repositoryId}/sets/%`;
-  const toolResultsScope = `project_${repositoryId}`;
-
-  for (const table of tables) {
-    if (!store.hasTable(table)) continue;
-    store.run(
-      `DELETE FROM ${table}
-       WHERE (namespace='project-notes' AND scope=?)
-          OR (namespace='project-tools' AND (scope=? OR scope LIKE ?))
-          OR (namespace='skill-store' AND (scope=? OR scope LIKE ?))
-          OR (namespace='tool-results' AND scope=?)`,
-      repositoryId,
-      repositoryId,
-      projectToolsLike,
-      skillScope,
-      skillSetsLike,
-      toolResultsScope,
-    );
+): Promise<SyncCleanupSummary> {
+  const sql = store.pg.sql;
+  for (const table of syncTables) {
+    await sql`DELETE FROM ${sql(table)}
+      WHERE (namespace='project-notes' AND scope=${repositoryId})
+         OR (namespace='project-tools' AND (scope=${repositoryId} OR scope LIKE ${`${repositoryId}@rev-%`}))
+         OR (namespace='skill-store' AND (scope=${`projects/${repositoryId}`} OR scope LIKE ${`projects/${repositoryId}/sets/%`}))
+         OR (namespace='tool-results' AND scope=${`project_${repositoryId}`})`;
   }
-
   if (options.files === true) {
     return sweepUnreferencedSyncBlobs(store, options.blobRoot ?? store.syncBlobsDir);
   }
@@ -319,28 +220,19 @@ export function deleteProjectSyncData(
  * Deletes FileSyncEngine metadata rows owned by an assistant HOME owner (all generations or one sealed generation).
  * When `options.files !== false`, sweeps unreferenced blob files from `sync-blobs/`.
  */
-export function deleteAssistantSyncData(
+export async function deleteAssistantSyncData(
   store: Store,
   owner: string,
   options: { files?: boolean; blobRoot?: string; generation?: number } = {},
-): SyncCleanupSummary {
-  const tables = ['sync_conflicts', 'sync_scope_revisions', 'sync_scope_entries', 'sync_blob_refs'] as const;
-  for (const table of tables) {
-    if (!store.hasTable(table)) continue;
+): Promise<SyncCleanupSummary> {
+  const sql = store.pg.sql;
+  for (const table of syncTables) {
     if (options.generation !== undefined) {
-      store.run(
-        `DELETE FROM ${table} WHERE namespace='assistant-homes' AND scope=?`,
-        `${owner}:${options.generation}`,
-      );
+      await sql`DELETE FROM ${sql(table)} WHERE namespace='assistant-homes' AND scope=${`${owner}:${options.generation}`}`;
     } else {
-      store.run(
-        `DELETE FROM ${table}
-         WHERE (namespace='assistant-homes' AND (scope=? OR scope LIKE ?))
-            OR (namespace='tool-results' AND scope=?)`,
-        owner,
-        `${owner}:%`,
-        `assistant_${owner}`,
-      );
+      await sql`DELETE FROM ${sql(table)}
+        WHERE (namespace='assistant-homes' AND (scope=${owner} OR scope LIKE ${`${owner}:%`}))
+           OR (namespace='tool-results' AND scope=${`assistant_${owner}`})`;
     }
   }
 
@@ -373,61 +265,28 @@ export interface PruneSyncDataResult extends SyncCleanupSummary {
  * - Prunes expired/revoked `sync_tokens` past `expiredTokenRetentionDays` (default 7d).
  * - Sweeps unreferenced blob objects & stale `.tmp-*` files from `sync-blobs/`.
  */
-export function pruneSyncData(store: Store, options: PruneSyncDataOptions = {}): PruneSyncDataResult {
+export async function pruneSyncData(store: Store, options: PruneSyncDataOptions = {}): Promise<PruneSyncDataResult> {
   const now = options.now ?? Date.now();
   const conflictCutoff = new Date(now - (options.conflictRetentionDays ?? 30) * DAY_MS).toISOString();
   const maxPerScope = Math.max(1, options.maxConflictsPerScope ?? 1000);
   const stagedCutoff = new Date(now - (options.stagedTtlMs ?? DAY_MS)).toISOString();
   const cachedCutoff = new Date(now - (options.cachedTtlDays ?? 30) * DAY_MS).toISOString();
   const tokenCutoffMs = now - (options.expiredTokenRetentionDays ?? 7) * DAY_MS;
+  const sql = store.pg.sql;
 
-  let conflictsPruned = 0;
-  let refsPruned = 0;
-  let tokensPruned = 0;
-
-  if (store.hasTable('sync_conflicts')) {
-    conflictsPruned += Number(store.run('DELETE FROM sync_conflicts WHERE created_at<?', conflictCutoff).changes ?? 0);
-    const overCapScopes = store.all(
-      'SELECT namespace, scope, count(*) AS cnt FROM sync_conflicts GROUP BY namespace, scope HAVING cnt > ?',
-      maxPerScope,
-    );
-    for (const row of overCapScopes) {
-      const removed = store.run(
-        `DELETE FROM sync_conflicts
-         WHERE id IN (
-           SELECT id FROM sync_conflicts
-           WHERE namespace=? AND scope=?
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT -1 OFFSET ?
-         )`,
-        String(row.namespace),
-        String(row.scope),
-        maxPerScope,
-      );
-      conflictsPruned += Number(removed.changes ?? 0);
-    }
+  let conflictsPruned = (await sql`DELETE FROM sync_conflicts WHERE created_at<${conflictCutoff}`).count;
+  const overCapScopes = await sql`SELECT namespace, scope FROM sync_conflicts GROUP BY namespace, scope HAVING count(*) > ${maxPerScope}`;
+  for (const row of overCapScopes) {
+    conflictsPruned += (await sql`DELETE FROM sync_conflicts WHERE id IN (
+        SELECT id FROM sync_conflicts WHERE namespace=${row.namespace} AND scope=${row.scope}
+        ORDER BY created_at DESC, seq DESC OFFSET ${maxPerScope})`).count;
   }
 
-  if (store.hasTable('sync_blob_refs')) {
-    refsPruned += Number(
-      store.run('DELETE FROM sync_blob_refs WHERE staged=1 AND updated_at<?', stagedCutoff).changes ?? 0,
-    );
-    refsPruned += Number(
-      store.run('DELETE FROM sync_blob_refs WHERE staged=0 AND updated_at<?', cachedCutoff).changes ?? 0,
-    );
-  }
+  const refsPruned = (await sql`DELETE FROM sync_blob_refs WHERE staged=1 AND updated_at<${stagedCutoff}`).count
+    + (await sql`DELETE FROM sync_blob_refs WHERE staged=0 AND updated_at<${cachedCutoff}`).count;
+  const tokensPruned = (await sql`DELETE FROM sync_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<${tokenCutoffMs}) OR expires_at<${tokenCutoffMs}`).count;
 
-  if (store.hasTable('sync_tokens')) {
-    tokensPruned += Number(
-      store.run(
-        'DELETE FROM sync_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<?) OR expires_at<?',
-        tokenCutoffMs,
-        tokenCutoffMs,
-      ).changes ?? 0,
-    );
-  }
-
-  const swept = sweepUnreferencedSyncBlobs(store, options.blobRoot ?? store.syncBlobsDir, now);
+  const swept = await sweepUnreferencedSyncBlobs(store, options.blobRoot ?? store.syncBlobsDir, now);
   return {
     count: swept.count + conflictsPruned + refsPruned + tokensPruned,
     bytes: swept.bytes,
@@ -438,10 +297,10 @@ export function pruneSyncData(store: Store, options: PruneSyncDataOptions = {}):
   };
 }
 
-export function recordSyncConflict(
+export async function recordSyncConflict(
   store: Store,
   record: Omit<SyncConflictRecord, 'id' | 'created_at'> & { id?: string; created_at?: string },
-): SyncConflictRecord {
+): Promise<SyncConflictRecord> {
   const full: SyncConflictRecord = {
     id: record.id ?? randomId().slice(0, 32),
     namespace: record.namespace,
@@ -459,44 +318,24 @@ export function recordSyncConflict(
     reason: record.reason,
     created_at: record.created_at ?? new Date().toISOString(),
   };
-  store.run(
-    `INSERT INTO sync_conflicts(
-       id,namespace,scope,path,mode,resolution,actor,base_revision,current_revision,
-       base_sha256,current_sha256,local_sha256,conflict_path,reason,created_at
-     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    full.id,
-    full.namespace,
-    full.scope,
-    full.path,
-    full.mode,
-    full.resolution,
-    full.actor,
-    full.base_revision,
-    full.current_revision,
-    full.base_sha256,
-    full.current_sha256,
-    full.local_sha256,
-    full.conflict_path,
-    full.reason,
-    full.created_at,
-  );
+  await store.pg.sql`INSERT INTO sync_conflicts (
+      id,namespace,scope,path,mode,resolution,actor,base_revision,current_revision,
+      base_sha256,current_sha256,local_sha256,conflict_path,reason,created_at
+    ) VALUES (${full.id},${full.namespace},${full.scope},${full.path},${full.mode},${full.resolution},${full.actor},
+      ${full.base_revision},${full.current_revision},${full.base_sha256},${full.current_sha256},${full.local_sha256},
+      ${full.conflict_path},${full.reason},${full.created_at})`;
   return full;
 }
 
-export function listSyncConflicts(
+export async function listSyncConflicts(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
   limit = 50,
-): SyncConflictRecord[] {
+): Promise<SyncConflictRecord[]> {
   const safeLimit = Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, 200) : 50;
-  return store
-    .all(
-      `SELECT * FROM sync_conflicts WHERE namespace=? AND scope=? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-      namespace,
-      scope,
-      safeLimit,
-    )
+  return oldShape(await store.pg.sql`SELECT * FROM sync_conflicts WHERE namespace=${namespace} AND scope=${scope}
+      ORDER BY created_at DESC, seq DESC LIMIT ${safeLimit}`)
     .map(row => ({
       id: String(row.id),
       namespace: String(row.namespace) as SyncNamespaceName,
@@ -517,7 +356,7 @@ export function listSyncConflicts(
 }
 
 /**
- * Tracks strictly monotonic scope revisions and per-entry change checkpoints in SQLite so
+ * Tracks strictly monotonic scope revisions and per-entry change checkpoints so
  * `GET /manifest?since_rev=N` works identically and accurately across all 6 namespaces,
  * including out-of-band console/filesystem edits and per-file revisions that advance independently.
  */
@@ -527,7 +366,7 @@ export interface ScopeDeltaResult {
   removedPaths: readonly string[];
 }
 
-export function reconcileScopeManifestDelta(
+export async function reconcileScopeManifestDelta(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
@@ -542,7 +381,7 @@ export function reconcileScopeManifestDelta(
     link_target?: string | null;
   }[],
   forcedRevision?: number,
-): ScopeDeltaResult {
+): Promise<ScopeDeltaResult> {
   const canonical = entries.map(entry => [
     entry.path,
     entry.revision,
@@ -555,37 +394,26 @@ export function reconcileScopeManifestDelta(
   ]);
   const contentDigest = digest(JSON.stringify(canonical));
 
-  return store.transaction(() => {
-    const existingScope = store.get(
-      'SELECT digest,revision FROM sync_scope_revisions WHERE namespace=? AND scope=?',
-      namespace,
-      scope,
-    );
-    const prevEntries = new Map<string, { fingerprint: string; scope_rev: number }>();
-    for (const row of store.all(
-      'SELECT path,fingerprint,scope_rev FROM sync_scope_entries WHERE namespace=? AND scope=?',
-      namespace,
-      scope,
-    )) {
-      prevEntries.set(String(row.path), {
-        fingerprint: String(row.fingerprint),
-        scope_rev: Number(row.scope_rev),
-      });
-    }
-
-    const currentFingerprints = new Map<string, string>();
-    for (let i = 0; i < entries.length; i++) {
-      currentFingerprints.set(entries[i]!.path, JSON.stringify(canonical[i]));
-    }
-
+  // Two manifests of one scope reconcile one at a time (the scope's lock), so each revision is taken once.
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`sync-scope:${namespace}:${scope}`}, 0))`;
+    const [existingScope] = await sql`SELECT digest,revision FROM sync_scope_revisions WHERE namespace=${namespace} AND scope=${scope}`;
     const existingRev = existingScope ? Number(existingScope.revision) : 0;
     const unchanged =
       existingScope !== undefined &&
       String(existingScope.digest) === contentDigest &&
       (forcedRevision === undefined || forcedRevision === existingRev);
-
     if (unchanged) {
       return { revision: existingRev, changedPaths: new Set<string>(), removedPaths: [] };
+    }
+
+    const prevEntries = new Map<string, string>();
+    for (const row of await sql`SELECT path,fingerprint FROM sync_scope_entries WHERE namespace=${namespace} AND scope=${scope}`) {
+      prevEntries.set(String(row.path), String(row.fingerprint));
+    }
+    const currentFingerprints = new Map<string, string>();
+    for (let i = 0; i < entries.length; i++) {
+      currentFingerprints.set(entries[i]!.path, JSON.stringify(canonical[i]));
     }
 
     const nextRev =
@@ -596,65 +424,42 @@ export function reconcileScopeManifestDelta(
           : existingRev + 1;
 
     const changedPaths = new Set<string>();
-    const removedPaths: string[] = [];
-    const now = new Date().toISOString();
-
+    const changedFingerprints: string[] = [];
     for (const [path, fp] of currentFingerprints) {
-      const prev = prevEntries.get(path);
-      if (!prev || prev.fingerprint !== fp) {
+      if (prevEntries.get(path) !== fp) {
         changedPaths.add(path);
-        store.run(
-          `INSERT INTO sync_scope_entries(namespace,scope,path,fingerprint,scope_rev) VALUES(?,?,?,?,?)
-           ON CONFLICT(namespace,scope,path) DO UPDATE SET fingerprint=excluded.fingerprint,scope_rev=excluded.scope_rev`,
-          namespace,
-          scope,
-          path,
-          fp,
-          nextRev,
-        );
+        changedFingerprints.push(fp);
       }
     }
-    for (const oldPath of prevEntries.keys()) {
-      if (!currentFingerprints.has(oldPath)) {
-        removedPaths.push(oldPath);
-        store.run(
-          `UPDATE sync_scope_entries SET fingerprint=?,scope_rev=? WHERE namespace=? AND scope=? AND path=?`,
-          '__removed__',
-          nextRev,
-          namespace,
-          scope,
-          oldPath,
-        );
-      }
+    const removedPaths = [...prevEntries.keys()].filter(path => !currentFingerprints.has(path));
+    // One statement for the changed entries and one for the removed ones, however large the scope is.
+    if (changedPaths.size) {
+      await sql`INSERT INTO sync_scope_entries (namespace,scope,path,fingerprint,scope_rev)
+        SELECT ${namespace}, ${scope}, path, fingerprint, ${nextRev}
+          FROM unnest(${[...changedPaths]}::text[], ${changedFingerprints}::text[]) AS changed(path, fingerprint)
+        ON CONFLICT (namespace,scope,path) DO UPDATE SET fingerprint=excluded.fingerprint, scope_rev=excluded.scope_rev`;
     }
-
-    store.run(
-      `INSERT INTO sync_scope_revisions(namespace,scope,digest,revision,updated_at) VALUES(?,?,?,?,?)
-       ON CONFLICT(namespace,scope) DO UPDATE SET digest=excluded.digest,revision=excluded.revision,updated_at=excluded.updated_at`,
-      namespace,
-      scope,
-      contentDigest,
-      nextRev,
-      now,
-    );
+    if (removedPaths.length) {
+      await sql`UPDATE sync_scope_entries SET fingerprint='__removed__', scope_rev=${nextRev}
+        WHERE namespace=${namespace} AND scope=${scope} AND path = ANY(${removedPaths}::text[])`;
+    }
+    await sql`INSERT INTO sync_scope_revisions (namespace,scope,digest,revision,updated_at)
+      VALUES (${namespace},${scope},${contentDigest},${nextRev},${new Date().toISOString()})
+      ON CONFLICT (namespace,scope) DO UPDATE SET digest=excluded.digest, revision=excluded.revision, updated_at=excluded.updated_at`;
 
     return { revision: nextRev, changedPaths, removedPaths };
   });
 }
 
-export function listScopeEntriesSince(
+export async function listScopeEntriesSince(
   store: Store,
   namespace: SyncNamespaceName,
   scope: string,
   sinceRev: number,
-): Map<string, { scope_rev: number; removed: boolean }> {
+): Promise<Map<string, { scope_rev: number; removed: boolean }>> {
   const result = new Map<string, { scope_rev: number; removed: boolean }>();
-  for (const row of store.all(
-    'SELECT path,fingerprint,scope_rev FROM sync_scope_entries WHERE namespace=? AND scope=? AND scope_rev>?',
-    namespace,
-    scope,
-    sinceRev,
-  )) {
+  for (const row of await store.pg.sql`SELECT path,fingerprint,scope_rev FROM sync_scope_entries
+      WHERE namespace=${namespace} AND scope=${scope} AND scope_rev>${sinceRev}`) {
     result.set(String(row.path), {
       scope_rev: Number(row.scope_rev),
       removed: String(row.fingerprint) === '__removed__',
@@ -707,7 +512,7 @@ export interface SyncTokenSummary {
 /**
  * Control-plane scoped bearer token broker for `/sync/:namespace/:scope/*`.
  * Tokens use the self-identifying `bsync_<id>.<secret>` format (registered in Redactor),
- * persist in SQLite `sync_tokens` (surviving restarts), audit issuance & revocation,
+ * persist in PostgreSQL `sync_tokens` (surviving restarts), audit issuance & revocation,
  * carry explicit `(namespace, scope, mode)` grants, and are validated in constant time.
  */
 export class SyncTokenService {
@@ -716,13 +521,11 @@ export class SyncTokenService {
   constructor(
     private readonly store?: Store,
     private readonly clock: () => number = () => Date.now(),
-  ) {
-    if (this.store) syncStorage(this.store);
-  }
+  ) {}
 
-  private loadFromStore(id: string): StoredToken | null {
+  private async loadFromStore(id: string): Promise<StoredToken | null> {
     if (!this.store) return this.memoryTokens.get(id) ?? null;
-    const row = this.store.get('SELECT * FROM sync_tokens WHERE id=?', id);
+    const [row] = oldShape(await this.store.pg.sql`SELECT * FROM sync_tokens WHERE id=${id}`);
     if (!row) return null;
     let grants: SyncTokenGrant[] = [];
     try {
@@ -744,7 +547,7 @@ export class SyncTokenService {
     };
   }
 
-  issue(options: IssueSyncTokenOptions): IssuedSyncToken {
+  async issue(options: IssueSyncTokenOptions): Promise<IssuedSyncToken> {
     const actor = String(options.actor || '').trim();
     if (!actor || actor.length > 200 || /[\x00-\x1f\x7f]/.test(actor)) fail(400, 'sync_invalid_actor');
     if (!Array.isArray(options.grants) || !options.grants.length || options.grants.length > 64) {
@@ -774,21 +577,10 @@ export class SyncTokenService {
     const secretHashHex = digest(secret);
 
     if (this.store) {
-      this.store.transaction(() => {
-        this.store!.run(
-          `INSERT INTO sync_tokens(id,secret_hash,actor,actor_tag,grants,expires_at,revoked_at,created_at,created_by)
-           VALUES(?,?,?,?,?,?,NULL,?,?)`,
-          id,
-          secretHashHex,
-          actor,
-          actorTag,
-          JSON.stringify(grants),
-          expiresAt,
-          createdAt,
-          createdBy,
-        );
-        this.store!.audit(createdBy, 'sync.token.issued', id);
-      });
+      const store = this.store;
+      await store.pg.sql`INSERT INTO sync_tokens (id,secret_hash,actor,actor_tag,grants,expires_at,revoked_at,created_at,created_by)
+        VALUES (${id},${secretHashHex},${actor},${actorTag},${JSON.stringify(grants)}::jsonb,${expiresAt},NULL,${createdAt},${createdBy})`;
+      store.audit(createdBy, 'sync.token.issued', id);
     } else {
       this.memoryTokens.set(id, {
         id,
@@ -801,7 +593,7 @@ export class SyncTokenService {
         createdAt,
         createdBy,
       });
-      this.sweepExpired();
+      await this.sweepExpired();
     }
 
     return {
@@ -814,19 +606,19 @@ export class SyncTokenService {
     };
   }
 
-  exists(tokenId: string): boolean {
+  async exists(tokenId: string): Promise<boolean> {
     if (!/^[a-f0-9]{12}$/.test(tokenId)) return false;
     if (this.store) {
-      return Boolean(this.store.get('SELECT 1 FROM sync_tokens WHERE id=?', tokenId));
+      return (await this.store.pg.sql`SELECT 1 FROM sync_tokens WHERE id=${tokenId}`).length > 0;
     }
     return this.memoryTokens.has(tokenId);
   }
 
-  list(options: { includeRevoked?: boolean; includeExpired?: boolean } = {}): SyncTokenSummary[] {
+  async list(options: { includeRevoked?: boolean; includeExpired?: boolean } = {}): Promise<SyncTokenSummary[]> {
     const now = this.clock();
     const rows: StoredToken[] = [];
     if (this.store) {
-      for (const row of this.store.all('SELECT * FROM sync_tokens ORDER BY created_at DESC, rowid DESC LIMIT 500')) {
+      for (const row of oldShape(await this.store.pg.sql`SELECT * FROM sync_tokens ORDER BY created_at DESC, seq DESC LIMIT 500`)) {
         let grants: SyncTokenGrant[] = [];
         try {
           const parsed = JSON.parse(String(row.grants));
@@ -869,42 +661,21 @@ export class SyncTokenService {
       }));
   }
 
-  revoke(tokenId: string, actorId = 'system'): boolean {
+  async revoke(tokenId: string, actorId = 'system'): Promise<boolean> {
     if (!/^[a-f0-9]{12}$/.test(tokenId)) return false;
     const now = this.clock();
-    if (this.store) {
-      return this.store.transaction(() => {
-        const res = this.store!.run(
-          'UPDATE sync_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL',
-          now,
-          tokenId,
-        );
-        const changed = Number(res.changes ?? 0) > 0;
-        if (changed) this.store!.audit(actorId, 'sync.token.revoked', tokenId);
-        return changed;
-      });
-    }
+    if (this.store) return (await this.revokeStored([tokenId], now, actorId)) > 0;
     const existing = this.memoryTokens.get(tokenId);
     if (!existing || existing.revokedAt !== null) return false;
     existing.revokedAt = now;
     return true;
   }
 
-  revokeByActor(actor: string, actorId = 'system'): number {
+  async revokeByActor(actor: string, actorId = 'system'): Promise<number> {
     const now = this.clock();
     if (this.store) {
-      return this.store.transaction(() => {
-        const rows = this.store!.all(
-          'SELECT id FROM sync_tokens WHERE actor=? AND revoked_at IS NULL',
-          actor,
-        );
-        for (const row of rows) {
-          const id = String(row.id);
-          this.store!.run('UPDATE sync_tokens SET revoked_at=? WHERE id=?', now, id);
-          this.store!.audit(actorId, 'sync.token.revoked', id);
-        }
-        return rows.length;
-      });
+      const rows = await this.store.pg.sql`SELECT id FROM sync_tokens WHERE actor=${actor} AND revoked_at IS NULL`;
+      return this.revokeStored(rows.map(row => String(row.id)), now, actorId);
     }
     let removed = 0;
     for (const entry of this.memoryTokens.values()) {
@@ -916,38 +687,19 @@ export class SyncTokenService {
     return removed;
   }
 
-  revokeMatchingScope(
+  async revokeMatchingScope(
     actor: string,
     namespace: SyncNamespaceName,
     scope: string,
     actorId = 'system',
-  ): number {
+  ): Promise<number> {
     const now = this.clock();
     const matches = (grants: readonly SyncTokenGrant[]) =>
       grants.some(g => (g.namespace === '*' || g.namespace === namespace) && (g.scope === '*' || g.scope === scope));
     if (this.store) {
-      return this.store.transaction(() => {
-        const rows = this.store!.all(
-          'SELECT id, grants FROM sync_tokens WHERE actor=? AND revoked_at IS NULL',
-          actor,
-        );
-        let revoked = 0;
-        for (const row of rows) {
-          let grants: SyncTokenGrant[] = [];
-          try {
-            const parsed = JSON.parse(String(row.grants));
-            if (Array.isArray(parsed)) grants = parsed;
-          } catch {
-            continue;
-          }
-          if (!matches(grants)) continue;
-          const id = String(row.id);
-          this.store!.run('UPDATE sync_tokens SET revoked_at=? WHERE id=?', now, id);
-          this.store!.audit(actorId, 'sync.token.revoked', id);
-          revoked++;
-        }
-        return revoked;
-      });
+      const rows = await this.store.pg.sql`SELECT id, grants FROM sync_tokens WHERE actor=${actor} AND revoked_at IS NULL`;
+      const ids = rows.filter(row => Array.isArray(row.grants) && matches(row.grants as SyncTokenGrant[])).map(row => String(row.id));
+      return this.revokeStored(ids, now, actorId);
     }
     let removed = 0;
     for (const entry of this.memoryTokens.values()) {
@@ -959,15 +711,20 @@ export class SyncTokenService {
     return removed;
   }
 
-  sweepExpired(): void {
+  /** Revokes the still active tokens among `ids`; one a concurrent revocation took first is neither counted nor audited twice. */
+  private async revokeStored(ids: string[], now: number, actorId: string): Promise<number> {
+    if (!ids.length) return 0;
+    const store = this.store!;
+    const revoked = await store.pg.sql`UPDATE sync_tokens SET revoked_at=${now} WHERE id = ANY(${ids}::text[]) AND revoked_at IS NULL RETURNING id`;
+    for (const row of revoked) store.audit(actorId, 'sync.token.revoked', String(row.id));
+    return revoked.length;
+  }
+
+  async sweepExpired(): Promise<void> {
     const now = this.clock();
     if (this.store) {
       const cutoff = now - 7 * DAY_MS;
-      this.store.run(
-        'DELETE FROM sync_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<?) OR expires_at<?',
-        cutoff,
-        cutoff,
-      );
+      await this.store.pg.sql`DELETE FROM sync_tokens WHERE (revoked_at IS NOT NULL AND revoked_at<${cutoff}) OR expires_at<${cutoff}`;
       return;
     }
     for (const [id, entry] of this.memoryTokens) {
@@ -975,17 +732,17 @@ export class SyncTokenService {
     }
   }
 
-  authenticate(
+  async authenticate(
     authorizationHeader: string | undefined,
     namespace: SyncNamespaceName,
     scope: string,
     requiredMode: SyncMode,
-  ): SyncPrincipal {
+  ): Promise<SyncPrincipal> {
     const raw = typeof authorizationHeader === 'string' ? authorizationHeader.trim() : '';
     const match = /^Bearer\s+(bsync_([a-f0-9]{12})\.([a-f0-9]{48}))$/.exec(raw);
     if (!match) return fail(401, 'sync_unauthorized');
     const [, , id, secret] = match;
-    const stored = this.loadFromStore(id!);
+    const stored = await this.loadFromStore(id!);
     if (!stored || stored.revokedAt !== null || stored.expiresAt <= this.clock()) {
       return fail(401, 'sync_unauthorized');
     }

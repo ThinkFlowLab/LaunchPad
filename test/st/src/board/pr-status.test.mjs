@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 async function fixture(t) {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
@@ -10,9 +12,8 @@ async function fixture(t) {
   return { h, admin, a };
 }
 
-function seedPr(store, repo, number, title, { state = 'open', draft = 0, lastSeen = '2026-11-20T10:00:00.000Z' } = {}) {
-  store.run(
-    `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
+async function seedPr(store, repo, number, title, { state = 'open', draft = 0, lastSeen = '2026-11-20T10:00:00.000Z' } = {}) {
+  await seed(store, `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
      VALUES(?,'pr',?,?,?,?,?,?,?,?)
      ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET title=excluded.title,github_state=excluded.github_state,draft=excluded.draft,last_seen=excluded.last_seen`,
     repo, number, title, state, draft, lastSeen, lastSeen, lastSeen, lastSeen,
@@ -24,55 +25,44 @@ test('board prs projects all 7 statuses including ready_for_human_review, Bot PR
   const store = h.store;
 
   // #10: ready_for_human_review Bot PR with source Issue #1, diff stats, workflows_touched and passing CI
-  seedPr(store, '101', 10, 'Fix cache eviction crash', { lastSeen: '2026-11-20T11:30:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 10, 'Fix cache eviction crash', { lastSeen: '2026-11-20T11:30:00.000Z' });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-iss-1','101','development.issue','pr_opened','开发 Issue #1','{}',?,1,'2026-11-20T09:00:00.000Z','2026-11-20T09:30:00.000Z')`,
     JSON.stringify({ pr_number: 10, pr_url: 'https://github.com/org/repo/pull/10', diff_files_count: 3, workflows_touched: true }),
   );
-  store.run(
-    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',10,'pr-10','999','101','bot/issue-1','1111111111111111111111111111111111111111','t-iss-1',1)`,
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',10,'pr-10','999','101','bot/issue-1','1111111111111111111111111111111111111111','t-iss-1',1)`);
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','1111111111111111111111111111111111111111','ci:unit','unit','completed','success','https://github.com/org/repo/runs/1','2026-11-20T11:25:00.000Z')`,
   );
-  store.run(
-    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','1111111111111111111111111111111111111111','ci:unit','unit','completed','success','https://github.com/org/repo/runs/1','2026-11-20T11:25:00.000Z')`,
-  );
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,created_at,updated_at) VALUES('t-pr-rev-10','101','task.request','succeeded','检视 PR #10',?,?,10,'1111111111111111111111111111111111111111','2026-11-20T11:00:00.000Z','2026-11-20T11:20:00.000Z')`,
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,created_at,updated_at) VALUES('t-pr-rev-10','101','task.request','succeeded','检视 PR #10',?,?,10,'1111111111111111111111111111111111111111','2026-11-20T11:00:00.000Z','2026-11-20T11:20:00.000Z')`,
     JSON.stringify({ target: { type: 'pr', number: 10 }, executor_role: 'reviewer', delivery: 'review' }),
     JSON.stringify({ review_delivery: { conclusion: 'ready_for_development', recommendation: 'LGTM, all checks green.' } }),
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-rev-10', JSON.stringify(['review']), '2026-11-20T11:00:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-rev-10', JSON.stringify(['review']), '2026-11-20T11:00:00.000Z');
 
   // #11: revising (Bot PR actively being revised)
-  seedPr(store, '101', 11, 'Add retry backoff option', { lastSeen: '2026-11-20T11:20:00.000Z' });
-  store.run(
-    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',11,'pr-11','999','101','bot/issue-2','2222222222222222222222222222222222222222','t-iss-2',0)`,
-  );
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('t-pr-dev-11','101','task.request','implementing','跟进修改 PR #11',?,11,'2026-11-20T11:10:00.000Z','2026-11-20T11:20:00.000Z')`,
+  await seedPr(store, '101', 11, 'Add retry backoff option', { lastSeen: '2026-11-20T11:20:00.000Z' });
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',11,'pr-11','999','101','bot/issue-2','2222222222222222222222222222222222222222','t-iss-2',0)`);
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('t-pr-dev-11','101','task.request','implementing','跟进修改 PR #11',?,11,'2026-11-20T11:10:00.000Z','2026-11-20T11:20:00.000Z')`,
     JSON.stringify({ target: { type: 'pr', number: 11 }, executor_role: 'dev', intent: 'development' }),
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-dev-11', JSON.stringify(['pull_request']), '2026-11-20T11:10:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-dev-11', JSON.stringify(['pull_request']), '2026-11-20T11:10:00.000Z');
 
   // #12: reviewing (external PR currently being reviewed)
-  seedPr(store, '101', 12, 'Refactor logging format', { lastSeen: '2026-11-20T11:15:00.000Z' });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-pr-rev-12','101','review.pr','running','检视 PR #12',12,'2026-11-20T11:10:00.000Z','2026-11-20T11:15:00.000Z')`,
+  await seedPr(store, '101', 12, 'Refactor logging format', { lastSeen: '2026-11-20T11:15:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-pr-rev-12','101','review.pr','running','检视 PR #12',12,'2026-11-20T11:10:00.000Z','2026-11-20T11:15:00.000Z')`,
   );
 
   // #13: needs_attention via failed CI on external PR
-  seedPr(store, '101', 13, 'Update dependencies', { lastSeen: '2026-11-20T11:10:00.000Z' });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at) VALUES('t-pr-rev-13','101','review.pr','succeeded','检视 PR #13',?,13,'3333333333333333333333333333333333333333','2026-11-20T11:00:00.000Z','2026-11-20T11:05:00.000Z')`,
+  await seedPr(store, '101', 13, 'Update dependencies', { lastSeen: '2026-11-20T11:10:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at) VALUES('t-pr-rev-13','101','review.pr','succeeded','检视 PR #13',?,13,'3333333333333333333333333333333333333333','2026-11-20T11:00:00.000Z','2026-11-20T11:05:00.000Z')`,
     JSON.stringify({ conclusion: 'ready_for_development', recommendation: 'Code looks fine.' }),
   );
-  store.run(
-    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','3333333333333333333333333333333333333333','ci:e2e','e2e','completed','failure','https://github.com/org/repo/runs/3','2026-11-20T11:10:00.000Z')`,
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','3333333333333333333333333333333333333333','ci:e2e','e2e','completed','failure','https://github.com/org/repo/runs/3','2026-11-20T11:10:00.000Z')`,
   );
 
   // #14: needs_attention via human_decision_required review (and later routine reviewer reply must NOT flip it)
-  seedPr(store, '101', 14, 'Change public API response', { lastSeen: '2026-11-20T11:05:00.000Z' });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-pr-rev-14','101','task.request','succeeded','检视 PR #14',?,?,14,'2026-11-20T10:40:00.000Z','2026-11-20T10:50:00.000Z')`,
+  await seedPr(store, '101', 14, 'Change public API response', { lastSeen: '2026-11-20T11:05:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-pr-rev-14','101','task.request','succeeded','检视 PR #14',?,?,14,'2026-11-20T10:40:00.000Z','2026-11-20T10:50:00.000Z')`,
     JSON.stringify({ target: { type: 'pr', number: 14 }, executor_role: 'reviewer', delivery: 'review' }),
     JSON.stringify({
       conclusion: 'human_decision_required',
@@ -80,32 +70,31 @@ test('board prs projects all 7 statuses including ready_for_human_review, Bot PR
       findings: [{ id: 'F1', format: 'discussion', body: 'Breaks v1', requires_human_decision: true, human_action: '请确认是否保留兼容字段' }],
     }),
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-rev-14', JSON.stringify(['review']), '2026-11-20T10:40:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-pr-reply-14','101','task.request','succeeded','回复 PR 评论',?,?,14,'2026-11-20T11:00:00.000Z','2026-11-20T11:05:00.000Z')`,
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-rev-14', JSON.stringify(['review']), '2026-11-20T10:40:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES('t-pr-reply-14','101','task.request','succeeded','回复 PR 评论',?,?,14,'2026-11-20T11:00:00.000Z','2026-11-20T11:05:00.000Z')`,
     JSON.stringify({ target: { type: 'pr', number: 14 }, executor_role: 'reviewer' }),
     JSON.stringify({ summary: 'Thanks.' }),
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-reply-14', JSON.stringify(['github']), '2026-11-20T11:00:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-pr-reply-14', JSON.stringify(['github']), '2026-11-20T11:00:00.000Z');
 
   // #15: draft PR
-  seedPr(store, '101', 15, 'WIP experimental parser', { draft: 1, lastSeen: '2026-11-20T10:30:00.000Z' });
+  await seedPr(store, '101', 15, 'WIP experimental parser', { draft: 1, lastSeen: '2026-11-20T10:30:00.000Z' });
 
   // #16: pending PR (never reviewed)
-  seedPr(store, '101', 16, 'Add unit test for utils', { lastSeen: '2026-11-20T10:20:00.000Z' });
+  await seedPr(store, '101', 16, 'Add unit test for utils', { lastSeen: '2026-11-20T10:20:00.000Z' });
 
   // #18: reviewed human PR
-  seedPr(store, '101', 18, 'Human docs improvement', { lastSeen: '2026-11-20T10:25:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 18, 'Human docs improvement', { lastSeen: '2026-11-20T10:25:00.000Z' });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES('t-pr-rev-18','101','review.pr','succeeded','检视 PR #18',?,18,'2026-11-20T10:20:00.000Z','2026-11-20T10:25:00.000Z')`,
     JSON.stringify({ conclusion: 'ready_for_development', recommendation: 'Docs look clean and clear.' }),
   );
 
   // #17: closed PR (excluded by default)
-  seedPr(store, '101', 17, 'Merged old PR', { state: 'closed', lastSeen: '2026-11-20T09:00:00.000Z' });
+  await seedPr(store, '101', 17, 'Merged old PR', { state: 'closed', lastSeen: '2026-11-20T09:00:00.000Z' });
 
   // #20 on repo 202
-  seedPr(store, '202', 20, 'Foreign repo PR', { lastSeen: '2026-11-20T10:00:00.000Z' });
+  await seedPr(store, '202', 20, 'Foreign repo PR', { lastSeen: '2026-11-20T10:00:00.000Z' });
 
   const list = await admin('/api/board/prs?repository_id=101');
   assert.equal(list.status, 200);
@@ -182,9 +171,9 @@ test('board prs projects all 7 statuses including ready_for_human_review, Bot PR
   assert.equal((await member('/api/board/prs?repository_id=101')).status, 403);
 
   // Project deletion cleans up board_pr_tasks
-  assert.ok(store.get("SELECT count(*) n FROM board_pr_tasks WHERE repository_id='101'").n > 0);
-  deleteProjectRecords(store, '101', { files: false });
-  assert.equal(store.get("SELECT count(*) n FROM board_pr_tasks WHERE repository_id='101'").n, 0);
+  assert.ok(copyGet(store, "SELECT count(*) n FROM board_pr_tasks WHERE repository_id='101'").n > 0);
+  await removeProjectRecords(store, '101', { files: false });
+  assert.equal(copyGet(store, "SELECT count(*) n FROM board_pr_tasks WHERE repository_id='101'").n, 0);
 });
 
 test('board prs reflects newer completed revision as pending re-review and selects CI checks from the newest head SHA (#1222)', async t => {
@@ -192,30 +181,25 @@ test('board prs reflects newer completed revision as pending re-review and selec
   const store = h.store;
 
   // #30: review finished with human_decision_required at 09:10, then revision task succeeded at 09:40 -> pending re-review
-  seedPr(store, '101', 30, 'Fix race after review feedback', { lastSeen: '2026-11-20T09:40:00.000Z' });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+  await seedPr(store, '101', 30, 'Fix race after review feedback', { lastSeen: '2026-11-20T09:40:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
      VALUES('t-pr-30-rev','101','review.pr','succeeded','检视 PR #30',?,30,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','2026-11-20T09:00:00.000Z','2026-11-20T09:10:00.000Z')`,
     JSON.stringify({ conclusion: 'human_decision_required', recommendation: 'Needs changes.' }),
   );
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,created_at,updated_at)
      VALUES('t-pr-30-dev','101','development.pr','succeeded','修订 PR #30',30,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','2026-11-20T09:20:00.000Z','2026-11-20T09:40:00.000Z')`,
   );
 
   // #31: older development.pr failed CI on head cccc..., newer review.pr succeeded on head dddd... with green CI -> reviewed, passed=1
-  seedPr(store, '101', 31, 'Adopt latest head checks on re-review', { lastSeen: '2026-11-20T10:30:00.000Z' });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,created_at,updated_at)
+  await seedPr(store, '101', 31, 'Adopt latest head checks on re-review', { lastSeen: '2026-11-20T10:30:00.000Z' });
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,created_at,updated_at)
      VALUES('t-pr-31-dev','101','development.pr','succeeded','修订 PR #31',31,'cccccccccccccccccccccccccccccccccccccccc','2026-11-20T10:00:00.000Z','2026-11-20T10:10:00.000Z')`,
   );
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
      VALUES('t-pr-31-rev','101','review.pr','succeeded','检视 PR #31',?,31,'dddddddddddddddddddddddddddddddddddddddd','2026-11-20T10:20:00.000Z','2026-11-20T10:30:00.000Z')`,
     JSON.stringify({ conclusion: 'ready_for_development', recommendation: 'Looks good on latest head.' }),
   );
-  store.run(
-    `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
+  await seed(store, `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
       ('101','cccccccccccccccccccccccccccccccccccccccc','ci:unit','unit','completed','failure','https://github.com/org/repo/runs/10','2026-11-20T10:11:00.000Z'),
       ('101','dddddddddddddddddddddddddddddddddddddddd','ci:unit','unit','completed','success','https://github.com/org/repo/runs/11','2026-11-20T10:31:00.000Z')`,
   );
@@ -242,20 +226,23 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
   const sha2155 = '8'.repeat(40);
 
   // #2152: Bot PR opened by Issue #2142 task.request that is still active (retry_wait / manager_deferred) with 0 board_pr_tasks rows and 3 failed checks
-  seedPr(store, '101', 2152, 'Fix benchmark prompt loader', { lastSeen: '2026-11-20T12:00:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 2152, 'Fix benchmark prompt loader', { lastSeen: '2026-11-20T12:00:00.000Z' });
+  await seed(
+    store,
     `INSERT INTO tasks(id,repository_id,kind,status,error_code,summary,input,result,object_number,created_at,updated_at)
      VALUES('t-iss-2142','101','task.request','retry_wait','manager_deferred','处理 Issue #2142 并跟进 PR #2152',?,?,2142,'2026-11-20T10:00:00.000Z','2026-11-20T12:05:00.000Z')`,
     JSON.stringify({ target: { type: 'issue', number: 2142 }, intent: 'development' }),
     JSON.stringify({ pr_number: 2152, pr_url: 'https://github.com/org/repo/pull/2152' }),
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-iss-2142', JSON.stringify(['pull_request']), '2026-11-20T10:00:00.000Z');
-  store.run(
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-iss-2142', JSON.stringify(['pull_request']), '2026-11-20T10:00:00.000Z');
+  await seed(
+    store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',2152,'pr-2152','999','101','bot/issue-2142',?,'t-iss-2142',0)`,
     sha2152,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES
       ('101',?,'ci:build','build','completed','success','https://github.com/org/repo/runs/100','2026-11-20T12:01:00.000Z'),
       ('101',?,'ci:l1','L1 (static checks)','completed','failure','https://github.com/org/repo/runs/101','2026-11-20T12:01:00.000Z'),
@@ -263,59 +250,69 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
       ('101',?,'ci:main','CI','completed','failure','https://github.com/org/repo/runs/103','2026-11-20T12:01:00.000Z')`,
     sha2152, sha2152, sha2152, sha2152,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO dispatch_threads(thread_key,repository_id,object_type,object_number,messages,summary,active_task_id,updated_at)
      VALUES('101:issue:2142','101','issue',2142,'[]','Issue #2142 与 PR #2152 正在第 2 轮跟进','t-iss-2142','2026-11-20T12:05:00.000Z')`,
   );
 
   // #2153: freshly opened Bot PR (pr_opened, revisions=0, green CI, no review, no filter) -> pending with accurate initial-PR copy
-  seedPr(store, '101', 2153, 'Add telemetry metrics', { lastSeen: '2026-11-20T11:50:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 2153, 'Add telemetry metrics', { lastSeen: '2026-11-20T11:50:00.000Z' });
+  await seed(
+    store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-iss-2143','101','development.issue','pr_opened','开发 Issue #2143',?,2143,'2026-11-20T11:30:00.000Z','2026-11-20T11:50:00.000Z')`,
     JSON.stringify({ pr_number: 2153 }),
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',2153,'pr-2153','999','101','bot/issue-2143',?,'t-iss-2143',0)`,
     sha2153,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:unit','unit','completed','success','https://github.com/org/repo/runs/110','2026-11-20T11:51:00.000Z')`,
     sha2153,
   );
 
   // #2154: freshly opened Bot PR with filtered intake dispatch -> preserves filter reason
-  seedPr(store, '101', 2154, 'Filtered initial bot PR', { lastSeen: '2026-11-20T11:40:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 2154, 'Filtered initial bot PR', { lastSeen: '2026-11-20T11:40:00.000Z' });
+  await seed(
+    store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-iss-2144','101','development.issue','pr_opened','开发 Issue #2144',?,2144,'2026-11-20T11:20:00.000Z','2026-11-20T11:40:00.000Z')`,
     JSON.stringify({ pr_number: 2154 }),
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',2154,'pr-2154','999','101','bot/issue-2144',?,'t-iss-2144',0)`,
     sha2154,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at)
      VALUES('ev-2154','101','k-2154','pull_request.opened','github','pr',2154,'PR #2154 opened','{}','[]','filtered','ignore','规则跳过自动检视','2026-11-20T11:41:00.000Z','2026-11-20T11:41:00.000Z')`,
   );
 
   // #2155: standalone/scheduled Bot PR whose source_task_id is NOT in board_issue_tasks
-  seedPr(store, '101', 2155, 'Nightly dependency bump', { lastSeen: '2026-11-20T11:30:00.000Z' });
-  store.run(
+  await seedPr(store, '101', 2155, 'Nightly dependency bump', { lastSeen: '2026-11-20T11:30:00.000Z' });
+  await seed(
+    store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
      VALUES('t-sched-2155','101','task.request','implementing','定时修复依赖 PR #2155',?,'2026-11-20T11:00:00.000Z','2026-11-20T12:04:00.000Z')`,
     JSON.stringify({ request: 'Nightly fix' }),
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',2155,'pr-2155','999','101','bot/nightly-2155',?,'t-sched-2155',0)`,
     sha2155,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:lint','lint','completed','failure','https://github.com/org/repo/runs/120','2026-11-20T12:02:00.000Z')`,
     sha2155,
@@ -360,7 +357,8 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
   assert.equal(detail2155.value.tasks[0].role_kind, 'development');
 
   // Transition #2152 source task to blocked (needs_help) -> needs_attention with task failure cause (not generic CI fallback)
-  store.run(
+  await seed(
+    store,
     `UPDATE tasks SET status='needs_help', error_code='manager_needs_help', updated_at='2026-11-20T12:10:00.000Z' WHERE id='t-iss-2142'`,
   );
   const list2 = await admin('/api/board/prs?repository_id=101');
@@ -370,10 +368,12 @@ test('board prs links Bot PR source_task_id into status and detail chain and lis
   assert.doesNotMatch(pr2152Blocked.reason, /必需检查存在/);
 
   // Transition #2152 source task back to pr_opened while 4 checks remain failed -> needs_attention naming top 3 checks + "等"
-  store.run(
+  await seed(
+    store,
     `UPDATE tasks SET status='pr_opened', error_code=NULL, updated_at='2026-11-20T12:15:00.000Z' WHERE id='t-iss-2142'`,
   );
-  store.run(
+  await seed(
+    store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:zlint','z-lint','completed','failure','https://github.com/org/repo/runs/104','2026-11-20T12:15:00.000Z')`,
     sha2152,

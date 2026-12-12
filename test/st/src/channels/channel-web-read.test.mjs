@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { channelFixture, repositoryAssistant, boundGroup, inGroup, post, until } from '../../../fixtures/channel-fixture.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 
 // Web page reading for the assistants: the control plane asks the deployment's crawl4ai (BOT_CRAWL4AI_URL, with the token
 // in BOT_CRAWL4AI_TOKEN_FILE); the group's web search switch covers it; refused addresses never reach the reader; an
@@ -16,7 +17,7 @@ const call = (res, name, args = {}) => answer(res, { role: 'assistant', content:
 const offered = body => body.tools.map(t => t.function.name);
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 const sent = f => f.wire.sent.map(s => JSON.stringify(s.content));
-const row = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const row = (f, receipt) => channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state));
 
 // A public address that needs no DNS in the test sandbox, and a page quoting a token.
@@ -46,9 +47,9 @@ function readerEnv(t, url, tokenFile) {
   t.after(() => { set('BOT_CRAWL4AI_URL', previous.url); set('BOT_CRAWL4AI_TOKEN_FILE', previous.token); });
 }
 async function group(t) { const f = await channelFixture(t); await repositoryAssistant(f); f.chat = await boundGroup(f); return f; }
-const binding = f => f.h.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
-const configure = (f, extra) => f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
-  scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: binding(f).revision, ...extra });
+const binding = f => channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', f.chat.id);
+const configure = async (f, extra) => f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
+  scope: { kind: 'repositories', repositories: ['101'] }, enabled: true, expected_revision: (await binding(f)).revision, ...extra });
 /** One @-message whose turn calls web_read once and then answers. */
 async function readTurn(f, text, args = { url: pageUrl }) {
   const bodies = [];
@@ -72,8 +73,8 @@ test('a group assistant reads a public page through the bundled reader; the web 
   assert.equal(reader.requests.length, 1);
   assert.equal(reader.requests[0].path, '/crawl'); assert.equal(reader.requests[0].authorization, 'Bearer fixture-reader-token');
   assert.deepEqual(reader.requests[0].body.urls, [pageUrl]);
-  const turn = f.h.store.get('SELECT id FROM channel_service_turns ORDER BY created_at DESC LIMIT 1');
-  assert.deepEqual(f.h.store.all("SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE 'tool_%'", turn.id).map(e => [e.type, e.name]),
+  const turn = await channelGet(f.h.store, 'SELECT id FROM channel_service_turns ORDER BY created_at DESC LIMIT 1');
+  assert.deepEqual((await channelAll(f.h.store, "SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE 'tool_%' ORDER BY sequence", turn.id)).map(e => [e.type, e.name]),
     [['tool_call', 'web_read'], ['tool_result', 'web_read']]);
   await until(() => sent(f).some(s => s.includes('读到了：看看这个文档')));
 

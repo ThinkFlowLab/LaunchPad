@@ -1,6 +1,8 @@
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { managementFixture, query, command } from '../../fixtures/management-fixture.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 // #355 slice C: the receipt behaviour only the server can prove is pinned here — one idempotency key means one
 // execution however often the same command is submitted, a receipt read that loses its connection is retried instead of
@@ -32,15 +34,15 @@ test('one idempotency key returns the same receipt and executes once, and a diff
     // The replay answers with the receipt already stored: same id, same outcome, nothing executed a second time.
     expect(replay.value.id).toBe(first.value.id);
     expect(replay.value.state).toBe('succeeded');
-    expect(f.h.store.get('SELECT count(*) n FROM management_commands WHERE idempotency_key=?', key).n).toBe(1);
-    expect(f.h.store.get('SELECT state FROM management_commands WHERE id=?', first.value.id).state).toBe('succeeded');
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands WHERE idempotency_key=?', key).n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT state FROM management_commands WHERE id=?', first.value.id).state).toBe('succeeded');
     // The configuration moved once, not twice: the replay did not save the same prompt again.
     expect((await query(f.admin, 'get_effective_config', { project_id: '101' })).value.revision).toBe(first.value.after_revision);
     // The same key with different arguments is a conflict, not a second execution hidden behind the first receipt.
     const changed = await command(f.admin, 'manager.update', target, { prompt: 'Different prompt.' }, key, first.value.after_revision);
     expect(changed.status).toBe(409);
     expect(changed.value.error).toBe('idempotency_conflict');
-    expect(f.h.store.get('SELECT count(*) n FROM management_commands WHERE idempotency_key=?', key).n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands WHERE idempotency_key=?', key).n).toBe(1);
   } finally { await f.close(); }
 });
 
@@ -55,7 +57,7 @@ test('a receipt read that loses its connection is reported, and the re-read show
     const receipt = (await command(f.admin, 'manager.update', target, { prompt: 'Reconnect prompt.' })).value;
     expect(receipt.state).toBe('succeeded');
     // The fixture's own setup already recorded console writes, so the comparison is a before/after snapshot.
-    const recorded = () => f.h.store.get('SELECT count(*) n FROM management_commands').n;
+    const recorded = () => copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
     const commandsBefore = recorded();
     const pattern = '**/api/management/commands/' + receipt.id;
     let dropped = false;
@@ -78,7 +80,7 @@ test('a receipt read that loses its connection is reported, and the re-read show
     // Reading a receipt again is still a read: nothing was submitted and the stored state did not move.
     expect(writes).toEqual([]);
     expect(recorded()).toBe(commandsBefore);
-    expect(f.h.store.get('SELECT state FROM management_commands WHERE id=?', receipt.id).state).toBe('succeeded');
+    expect(copyGet(f.h.store, 'SELECT state FROM management_commands WHERE id=?', receipt.id).state).toBe('succeeded');
   } finally { await page.unrouteAll({ behavior: 'wait' }); await f.close(); }
 });
 
@@ -94,7 +96,7 @@ test('switching the chat to another project and back keeps the submitted receipt
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(feed.getByText('操作 更新 Manager 配置')).toHaveCount(1);
     await expect(feed).toContainText('已执行');
-    const commands = () => f.h.store.get("SELECT count(*) n FROM management_commands WHERE operation='manager.update'").n;
+    const commands = () => copyGet(f.h.store, "SELECT count(*) n FROM management_commands WHERE operation='manager.update'").n;
     expect(commands()).toBe(1);
     // Another project has its own conversation: the receipt of 101 is not carried over.
     await switchConsoleProject(page, '102');
@@ -118,14 +120,14 @@ test('a stale revision is refused instead of overwriting, and the receipt page e
     expect(refused.status).toBe(409);
     expect(refused.value.error).toBe('management_revision_conflict');
     // The stale write is refused before it is recorded: no receipt, no second save, the current value still stands.
-    expect(f.h.store.get('SELECT count(*) n FROM management_commands WHERE idempotency_key=?', 'stale-355-b').n).toBe(0);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands WHERE idempotency_key=?', 'stale-355-b').n).toBe(0);
     const current = (await query(f.admin, 'get_effective_config', { project_id: '101' })).value;
     expect(current.revision).toBe(applied.value.after_revision);
     expect(prompt(current)).toContain('First prompt.');
     expect(prompt(current)).not.toContain('Overwriting prompt.');
     // A revision conflict that happens while a command executes is recorded on its receipt (src/management/service.ts
     // checks the revision again at :249 and :255), and that is the shape the page has to explain in words.
-    f.h.store.run('UPDATE management_commands SET state=?, result=? WHERE id=?', 'failed', JSON.stringify({ error: 'management_revision_conflict', http_status: 409 }), applied.value.id);
+    await seed(f.h.store, 'UPDATE management_commands SET state=?, result=? WHERE id=?', 'failed', JSON.stringify({ error: 'management_revision_conflict', http_status: 409 }), applied.value.id);
     await login(page, f);
     await page.goto(f.h.admin + '/#/management/commands/' + applied.value.id);
     const panel = page.locator('#management-receipt-page'), result = panel.locator('[data-receipt-result]');

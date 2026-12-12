@@ -7,7 +7,9 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { externalFixture } from '../../../fixtures/external-helpers.mjs';
 import { DeliveryBodyError, transientBodyError } from '../../../../dist/storage/webhook-bodies.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore } from '../../../fixtures/store.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -35,7 +37,7 @@ test('a large accepted body lives in its own file and the list, detail, external
   assert.equal((await h.hook(h.a.path, h.a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
   const small = { repository: { id: 101 }, action: 'opened', issue: { number: 7, title: 'small' } };
   assert.equal((await h.hook(h.a.path, h.a.secret, 'small-issue', small)).status, 200);
-  const row = h.store.get("SELECT * FROM deliveries WHERE delivery_id='large-pr'"), inline = h.store.get("SELECT * FROM deliveries WHERE delivery_id='small-issue'");
+  const row = copyGet(h.store, "SELECT * FROM deliveries WHERE delivery_id='large-pr'"), inline = copyGet(h.store, "SELECT * FROM deliveries WHERE delivery_id='small-issue'");
   assert.equal(row.payload.length, 0); assert.equal(row.payload_bytes, Buffer.byteLength(raw)); assert.equal(row.payload_sha256, sha(raw)); assert.equal(row.payload_removed_at, null);
   const file = join(h.store.webhookBodiesDir, row.payload_ref);
   assert.equal(readFileSync(file, 'utf8'), raw); assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -51,17 +53,17 @@ test('a large accepted body lives in its own file and the list, detail, external
   const grant = await h.exchange(client.client.id, client.privateKey);
   const events = await (await fetch(h.webhook + '/external/events', { headers: { Authorization: 'Bearer ' + grant.value.token } })).json();
   assert.deepEqual(events.events.find(event => event.delivery_id === 'large-pr').payload, large);
-  const forward = h.store.get('SELECT * FROM external_deliveries WHERE source_id=?', row.id);
+  const forward = copyGet(h.store, 'SELECT * FROM external_deliveries WHERE source_id=?', row.id);
   await h.external.forwarder.deliver(forward);
-  assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE id=?', forward.id).state, 'succeeded');
+  assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?', forward.id).state, 'succeeded');
   assert.deepEqual(JSON.parse(received[0]).payload, large);
   // A body file that no longer matches its hash is refused: the detail says why, a forward finds no source.
   writeFileSync(file, raw.replace('large change', 'edited change'));
   const corrupt = await h.admin('/api/events/' + row.id);
   assert.equal(corrupt.status, 200); assert.equal(corrupt.value.event.payload, ''); assert.equal(corrupt.value.event.payload_unreadable, 'delivery_body_corrupt');
-  h.store.run("UPDATE external_deliveries SET state='retry' WHERE id=?", forward.id);
-  await h.external.forwarder.deliver(h.store.get('SELECT * FROM external_deliveries WHERE id=?', forward.id));
-  assert.deepEqual({ ...h.store.get('SELECT state,error FROM external_deliveries WHERE id=?', forward.id) }, { state: 'failed', error: 'source_unavailable' });
+  await seed(h.store, "UPDATE external_deliveries SET state='retry' WHERE id=?", forward.id);
+  await h.external.forwarder.deliver(copyGet(h.store, 'SELECT * FROM external_deliveries WHERE id=?', forward.id));
+  assert.deepEqual({ ...copyGet(h.store, 'SELECT state,error FROM external_deliveries WHERE id=?', forward.id) }, { state: 'failed', error: 'source_unavailable' });
   assert.equal(received.length, 1);
   // Another executor polling now gets the other events whole and this one without its body, named from the summary.
   const other = await h.client(), late = await h.exchange(other.client.id, other.privateKey);
@@ -84,9 +86,9 @@ test('only a read that failed for want of descriptors or memory is worth retryin
 test('large bodies still reach the board and the CI events, which read the summary kept in the row', async t => {
   const { h } = await fixture(t);
   const pad = 'L'.repeat(4000), hook = (id, event, body) => h.hook(h.a.path, h.a.secret, id, body, { 'X-GitHub-Event': event });
-  const board = (type, number) => ({ ...h.store.get('SELECT title,github_state,draft FROM board_objects WHERE repository_id=? AND object_type=? AND object_number=?', '101', type, number) });
+  const board = (type, number) => ({ ...copyGet(h.store, 'SELECT title,github_state,draft FROM board_objects WHERE repository_id=? AND object_type=? AND object_number=?', '101', type, number) });
   assert.equal((await hook('issue-opened', 'issues', { action: 'opened', repository: { id: 101 }, issue: { number: 31, title: 'Large issue', state: 'open', body: pad } })).status, 200);
-  assert.ok(h.store.get("SELECT payload_ref FROM deliveries WHERE delivery_id='issue-opened'").payload_ref, 'the body went to its own file');
+  assert.ok(copyGet(h.store, "SELECT payload_ref FROM deliveries WHERE delivery_id='issue-opened'").payload_ref, 'the body went to its own file');
   assert.deepEqual(board('issue', 31), { title: 'Large issue', github_state: 'open', draft: null });
   assert.equal((await hook('issue-closed', 'issues', { action: 'closed', repository: { id: 101 }, issue: { number: 31, title: 'Renamed issue', state: 'closed', body: pad } })).status, 200);
   assert.deepEqual(board('issue', 31), { title: 'Renamed issue', github_state: 'closed', draft: null });
@@ -94,33 +96,27 @@ test('large bodies still reach the board and the CI events, which read the summa
   assert.deepEqual(board('pr', 32), { title: 'Draft change', github_state: 'open', draft: 1 });
   // A check run names the pull requests it ran for.
   assert.equal((await hook('check-pr', 'check_run', { action: 'created', repository: { id: 101 }, check_run: { id: 5, status: 'queued', output: { text: pad }, pull_requests: [{ number: 33, head: { sha: 'd'.repeat(40) } }] } })).status, 200);
-  assert.ok(h.store.get("SELECT 1 FROM board_objects WHERE repository_id='101' AND object_type='pr' AND object_number=33"));
+  assert.ok(copyGet(h.store, "SELECT 1 FROM board_objects WHERE repository_id='101' AND object_type='pr' AND object_number=33"));
   // A failed workflow run opens a CI incident and its success closes it.
   const run = conclusion => ({ action: 'completed', repository: { id: 101 }, workflow_run: { id: 77, status: 'completed', conclusion, name: 'CI', logs: pad } });
   assert.equal((await hook('ci-failed', 'workflow_run', run('failure'))).status, 200);
   assert.equal((await hook('ci-recovered', 'workflow_run', run('success'))).status, 200);
-  assert.deepEqual(h.store.all("SELECT type,incident FROM schedule_events WHERE project_id='101' AND type LIKE 'ci.%' ORDER BY created_at,type").map(row => ({ ...row })),
+  assert.deepEqual(copyAll(h.store, "SELECT type,incident FROM schedule_events WHERE project_id='101' AND type LIKE 'ci.%' ORDER BY created_at,type").map(row => ({ ...row })),
     [{ type: 'ci.failed', incident: 'ci:workflow_run:77' }, { type: 'ci.recovered', incident: 'ci:workflow_run:77' }]);
-  assert.equal(h.store.get("SELECT count(*) n FROM deliveries WHERE delivery_id LIKE 'ci-%' AND payload_ref IS NOT NULL").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM deliveries WHERE delivery_id LIKE 'ci-%' AND payload_ref IS NOT NULL").n, 2);
 });
 
-test('a database written before #1403 gets the triggers that read the summary when it starts', t => {
-  const directory = mkdtempSync(join(tmpdir(), 'webhook-bodies-')), path = join(directory, 'control.sqlite'), key = Buffer.alloc(32, 5);
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  let store = new Store(path, key);
-  // The triggers as they were: reading the row's own payload only.
-  store.db.exec(`DROP TRIGGER board_deliveries_insert; CREATE TRIGGER board_deliveries_insert AFTER INSERT ON deliveries BEGIN SELECT CAST(NEW.payload AS TEXT); END;
-    DROP TRIGGER schedule_ci_event; CREATE TRIGGER schedule_ci_event AFTER INSERT ON deliveries BEGIN SELECT CAST(NEW.payload AS TEXT); END;`);
-  store.close();
-  store = new Store(path, key); t.after(() => store.close());
-  for (const name of ['board_deliveries_insert', 'board_deliveries_update', 'schedule_ci_event'])
-    assert.match(store.get("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", name).sql, /payload_summary/, name);
+test('the PostgreSQL CI trigger reads the bounded payload summary', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 5));
+  t.after(() => store.closeAsync());
+  const [trigger] = await store.pg.sql`SELECT pg_get_functiondef('schedule_ci_delivery'::regproc) AS body`;
+  assert.match(trigger.body, /payload_summary/);
 });
 
 test('deleting a project removes its webhook body files', async t => {
   const { h } = await fixture(t);
   assert.equal((await h.hook(h.a.path, h.a.secret, 'large-pr', raw, { 'X-GitHub-Event': 'pull_request' })).status, 200);
-  const file = join(h.store.webhookBodiesDir, h.store.get("SELECT payload_ref FROM deliveries WHERE delivery_id='large-pr'").payload_ref);
+  const file = join(h.store.webhookBodiesDir, copyGet(h.store, "SELECT payload_ref FROM deliveries WHERE delivery_id='large-pr'").payload_ref);
   assert.equal(existsSync(file), true);
   assert.equal((await h.admin('/api/projects/101', 'DELETE', { confirm: true })).status, 200);
   assert.equal(existsSync(file), false); assert.equal(existsSync(join(h.store.webhookBodiesDir, '101')), false);

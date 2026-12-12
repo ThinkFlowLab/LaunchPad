@@ -10,8 +10,10 @@ import { MemoryConsolidationService } from '../../../../dist/memory/consolidatio
 import { AssistantComputerService } from '../../../../dist/service-roles/assistant-computers.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 const sayJson = (res, payload) => replyChatCompletion(res, { role: 'assistant', content: JSON.stringify(payload) }, { stream: true, usage: { prompt_tokens: 40, completion_tokens: 20 } });
-const seedMsg = (service, chat, id, createdAt, content, overrides = {}) => service.ledger.merge(chat, {
+const seedMsg = async (service, chat, id, createdAt, content, overrides = {}) => await service.ledger.merge(chat, {
   message_id: id,
   sender_id: overrides.sender_id ?? 'ou_alice',
   sender_tenant: overrides.sender_tenant ?? 'actor-tenant',
@@ -32,9 +34,9 @@ test('idle 30-min trigger with no message-count fallback, multi-topic split, noi
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
   // Remove the initial quiet discovery message so we control exact timestamps cleanly.
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
-  f.h.store.run('INSERT OR REPLACE INTO channel_user_names VALUES(?,?,?,?,?)', f.id, 'actor-tenant', 'ou_alice', 'Alice Chen', Date.now());
-  f.h.store.run('INSERT OR REPLACE INTO channel_user_names VALUES(?,?,?,?,?)', f.id, 'actor-tenant', 'ou_bob', 'Bob Lin', Date.now());
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'INSERT OR REPLACE INTO channel_user_names VALUES(?,?,?,?,?)', f.id, 'actor-tenant', 'ou_alice', 'Alice Chen', Date.now());
+  await seed(f.h.store, 'INSERT OR REPLACE INTO channel_user_names VALUES(?,?,?,?,?)', f.id, 'actor-tenant', 'ou_bob', 'Bob Lin', Date.now());
 
   // Use a deterministic daytime clock (2026-06-02 14:00:00 Asia/Shanghai = 2026-06-02T06:00:00Z, outside nightly 02:00-05:00).
   let now = Date.parse('2026-06-02T06:00:00Z');
@@ -44,9 +46,9 @@ test('idle 30-min trigger with no message-count fallback, multi-topic split, noi
   t.after(async () => { summarizer.close(); await summarizer.drain(); });
 
   // Seed 130 recent messages within the last 10 minutes: must NOT trigger early (no message-count fallback!).
-  f.h.store.transaction(() => {
+  await f.h.store.pg.transaction(async () => {
     for (let i = 0; i < 130; i++) {
-      seedMsg(f.service, chat, 'burst-' + String(i).padStart(3, '0'), now - 10 * 60_000 + i * 4000, 'Active chat msg ' + i);
+      await seedMsg(f.service, chat, 'burst-' + String(i).padStart(3, '0'), now - 10 * 60_000 + i * 4000, 'Active chat msg ' + i);
     }
   });
   let modelCalls = 0;
@@ -57,15 +59,15 @@ test('idle 30-min trigger with no message-count fallback, multi-topic split, noi
   assert.equal(modelCalls, 0);
 
   // Replace with two interleaved topics from Day 1 and Day 2, now idle >= 30 minutes.
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
   const tDay1A = Date.parse('2026-06-01T02:00:00Z'); // 2026-06-01 10:00 CST
   const tDay1B = Date.parse('2026-06-01T02:05:00Z');
   const tDay2A = Date.parse('2026-06-02T04:00:00Z'); // 2026-06-02 12:00 CST (2 hours before now)
   const tDay2B = Date.parse('2026-06-02T04:10:00Z');
-  seedMsg(f.service, chat, 'om_a1', tDay1A, 'We should migrate CI runners to arm64.', { sender_id: 'ou_alice' });
-  seedMsg(f.service, chat, 'om_b1', tDay1B, 'Also the billing dashboard query is slow.', { sender_id: 'ou_bob' });
-  seedMsg(f.service, chat, 'om_a2', tDay2A, 'Agreed: start arm64 migration next Monday.', { sender_id: 'ou_bob' });
-  seedMsg(f.service, chat, 'om_b2', tDay2B, 'Added SQLite index for billing dashboard.', { sender_id: 'ou_alice' });
+  await seedMsg(f.service, chat, 'om_a1', tDay1A, 'We should migrate CI runners to arm64.', { sender_id: 'ou_alice' });
+  await seedMsg(f.service, chat, 'om_b1', tDay1B, 'Also the billing dashboard query is slow.', { sender_id: 'ou_bob' });
+  await seedMsg(f.service, chat, 'om_a2', tDay2A, 'Agreed: start arm64 migration next Monday.', { sender_id: 'ou_bob' });
+  await seedMsg(f.service, chat, 'om_b2', tDay2B, 'Added SQLite index for billing dashboard.', { sender_id: 'ou_alice' });
 
   f.modelState.respond = async (_body, res) => {
     modelCalls++;
@@ -96,9 +98,9 @@ test('idle 30-min trigger with no message-count fallback, multi-topic split, noi
   await summarizer.drain();
   assert.equal(modelCalls, 1);
 
-  const fence = f.service.serviceBindings.fence(chat.id);
-  const namer = f.service.members.namer(chat);
-  const all = queryTopicSummaries(f.h.store, chat.id, {}, { fence, namer });
+  const fence = (await f.service.serviceBindings.fence(chat.id));
+  const namer = (await f.service.members.namer(chat));
+  const all = (await queryTopicSummaries(f.h.store, chat.id, {}, { fence, namer }));
   assert.equal(all.state, 'available');
   assert.equal(all.topics.length, 2);
   // Newest end_time first: Billing (tDay2B) then ARM64 (tDay2A).
@@ -113,38 +115,38 @@ test('idle 30-min trigger with no message-count fallback, multi-topic split, noi
   assert.ok(all.topics[1].participants.some(p => p.id === 'ou_alice' && p.name === 'Alice Chen'));
 
   // Filter by keyword, participant (display name & open_id), YYYY-MM-DD, ISO-8601, epoch ms, and cursor pagination.
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { keyword: 'arm64' }, { fence, namer }).topics.length, 1);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { keyword: 'verify docker' }, { fence, namer }).topics.length, 1);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { participant: 'Alice' }, { fence, namer }).topics.length, 2);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { participant: 'ou_bob' }, { fence, namer }).topics.length, 2);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { from: '2026-06-02', to: '2026-06-02' }, { fence, namer }).topics.length, 2);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { from: '2026-05-01', to: '2026-05-31' }, { fence, namer }).topics.length, 0);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { from: new Date(tDay2B).toISOString() }, { fence, namer }).topics.length, 1);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { from: tDay2B, to: tDay2B }, { fence, namer }).topics.length, 1);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { keyword: 'arm64' }, { fence, namer })).topics.length, 1);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { keyword: 'verify docker' }, { fence, namer })).topics.length, 1);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { participant: 'Alice' }, { fence, namer })).topics.length, 2);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { participant: 'ou_bob' }, { fence, namer })).topics.length, 2);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { from: '2026-06-02', to: '2026-06-02' }, { fence, namer })).topics.length, 2);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { from: '2026-05-01', to: '2026-05-31' }, { fence, namer })).topics.length, 0);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { from: new Date(tDay2B).toISOString() }, { fence, namer })).topics.length, 1);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { from: tDay2B, to: tDay2B }, { fence, namer })).topics.length, 1);
 
-  const page1 = queryTopicSummaries(f.h.store, chat.id, { limit: 1 }, { fence, namer });
+  const page1 = (await queryTopicSummaries(f.h.store, chat.id, { limit: 1 }, { fence, namer }));
   assert.equal(page1.topics.length, 1);
   assert.equal(page1.has_more, true);
   assert.ok(page1.next_cursor);
-  const page2 = queryTopicSummaries(f.h.store, chat.id, { limit: 1, cursor: page1.next_cursor }, { fence, namer });
+  const page2 = (await queryTopicSummaries(f.h.store, chat.id, { limit: 1, cursor: page1.next_cursor }, { fence, namer }));
   assert.equal(page2.topics.length, 1);
   assert.equal(page2.has_more, false);
   assert.notEqual(page1.topics[0].id, page2.topics[0].id);
 
   // Invalid bounds or tampered cursor fail cleanly with 400 invalid_pagination.
-  assert.throws(() => queryTopicSummaries(f.h.store, chat.id, { from: '2026-02-31' }, { fence }), { code: 'invalid_pagination' });
-  assert.throws(() => queryTopicSummaries(f.h.store, chat.id, { from: tDay2B, to: tDay1A }, { fence }), { code: 'invalid_pagination' });
-  assert.throws(() => queryTopicSummaries(f.h.store, chat.id, { cursor: 'not-valid' }, { fence }), { code: 'invalid_pagination' });
+  await assert.rejects(async () => queryTopicSummaries(f.h.store, chat.id, { from: '2026-02-31' }, { fence }), { code: 'invalid_pagination' });
+  await assert.rejects(async () => queryTopicSummaries(f.h.store, chat.id, { from: tDay2B, to: tDay1A }, { fence }), { code: 'invalid_pagination' });
+  await assert.rejects(async () => queryTopicSummaries(f.h.store, chat.id, { cursor: 'not-valid' }, { fence }), { code: 'invalid_pagination' });
 
   // Noise-only follow-up window returning topics:[] advances covered_time and does not re-trigger.
   const tNoise = now + 60_000;
-  seedMsg(f.service, chat, 'om_noise', tNoise, 'ok +1');
+  await seedMsg(f.service, chat, 'om_noise', tNoise, 'ok +1');
   now = tNoise + 31 * 60_000;
   f.modelState.respond = async (_body, res) => { modelCalls++; return sayJson(res, { topics: [] }); };
   assert.equal((await summarizer.tick(now)).launched, 1);
   await summarizer.drain();
   assert.equal(modelCalls, 2);
-  assert.equal(f.h.store.get('SELECT covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id).covered_message_id, 'om_noise');
+  assert.equal((await channelGet(f.h.store, 'SELECT covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).covered_message_id, 'om_noise');
   assert.equal((await summarizer.tick(now + 60_000)).launched, 0, 'noise window watermark advanced; must not retry infinitely');
 });
 
@@ -152,15 +154,15 @@ test('recalled shard withholds stale text and prevents search oracle until refre
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
 
   let now = Date.parse('2026-06-02T06:00:00Z');
   const summarizer = new ChannelTopicSummarizer(f.h.store, f.service.ledger, f.service.serviceBindings, f.service.members, { clock: () => now });
   t.after(async () => { summarizer.close(); await summarizer.drain(); });
 
   const t1 = now - 4 * 3600_000;
-  seedMsg(f.service, chat, 'w1_m1', t1, 'Sensitive secret-zebra project plan', { sender_id: 'ou_alice' });
-  seedMsg(f.service, chat, 'w1_m2', t1 + 1000, 'Follow-up on deployment window', { sender_id: 'ou_bob' });
+  await seedMsg(f.service, chat, 'w1_m1', t1, 'Sensitive secret-zebra project plan', { sender_id: 'ou_alice' });
+  await seedMsg(f.service, chat, 'w1_m2', t1 + 1000, 'Follow-up on deployment window', { sender_id: 'ou_bob' });
   f.modelState.respond = async (_body, res) => sayJson(res, {
     topics: [{ title: 'Zebra Plan', summary: 'Alice discussed secret-zebra project plan and deployment window.', key_points: ['secret-zebra'], decisions: [], open_questions: [], message_ids: ['w1_m1', 'w1_m2'] }],
   });
@@ -169,31 +171,31 @@ test('recalled shard withholds stale text and prevents search oracle until refre
 
   // Add second independent window later.
   const t2 = now - 2 * 3600_000;
-  seedMsg(f.service, chat, 'w2_m1', t2, 'Unrelated frontend typography update', { sender_id: 'ou_bob' });
+  await seedMsg(f.service, chat, 'w2_m1', t2, 'Unrelated frontend typography update', { sender_id: 'ou_bob' });
   f.modelState.respond = async (_body, res) => sayJson(res, {
     topics: [{ title: 'Frontend Typography', summary: 'Bob updated frontend typography tokens.', key_points: [], decisions: [], open_questions: [], message_ids: ['w2_m1'] }],
   });
   await summarizer.tick(now);
   await summarizer.drain();
 
-  const fence = f.service.serviceBindings.fence(chat.id);
-  const beforeRows = f.h.store.all('SELECT id,window_id,updated_at FROM channel_topic_summaries WHERE chat_id=? ORDER BY start_time ASC', chat.id);
+  const fence = (await f.service.serviceBindings.fence(chat.id));
+  const beforeRows = (await channelAll(f.h.store, 'SELECT id,window_id,updated_at FROM channel_topic_summaries WHERE chat_id=? ORDER BY start_time ASC', chat.id));
   assert.equal(beforeRows.length, 2);
   const [win1Row, win2Row] = beforeRows;
 
   // Recall w1_m1: marks ONLY Window 1 dirty with refresh_reason='recalled'.
-  seedMsg(f.service, chat, 'w1_m1', t1, '', { deleted: true, updated_at: now, raw_content: '', source: 'live' });
-  assert.deepEqual({ ...f.h.store.get('SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id=?', win1Row.id) }, { needs_refresh: 1, refresh_reason: 'recalled' });
-  assert.deepEqual({ ...f.h.store.get('SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id=?', win2Row.id) }, { needs_refresh: 0, refresh_reason: null });
+  await seedMsg(f.service, chat, 'w1_m1', t1, '', { deleted: true, updated_at: now, raw_content: '', source: 'live' });
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id=?', win1Row.id)) }, { needs_refresh: 1, refresh_reason: 'recalled' });
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id=?', win2Row.id)) }, { needs_refresh: 0, refresh_reason: null });
 
   // Before background refresh: stale text is withheld AND keyword/participant filters return 0 (no search oracle!).
-  const unfiltered = queryTopicSummaries(f.h.store, chat.id, {}, { fence });
+  const unfiltered = (await queryTopicSummaries(f.h.store, chat.id, {}, { fence }));
   assert.ok(!JSON.stringify(unfiltered).includes('secret-zebra'), 'withheld shard must never leak recalled prose');
   assert.equal(unfiltered.topics.find(item => item.id === win1Row.id).withheld, true);
   assert.equal(unfiltered.topics.find(item => item.id === win2Row.id).title, 'Frontend Typography');
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { keyword: 'secret-zebra' }, { fence }).topics.length, 0);
-  assert.equal(queryTopicSummaries(f.h.store, chat.id, { participant: 'ou_alice' }, { fence }).topics.length, 0);
-  const coldIndex = recentTopicSummaryIndex(f.h.store, chat.id, fence);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { keyword: 'secret-zebra' }, { fence })).topics.length, 0);
+  assert.equal((await queryTopicSummaries(f.h.store, chat.id, { participant: 'ou_alice' }, { fence })).topics.length, 0);
+  const coldIndex = (await recentTopicSummaryIndex(f.h.store, chat.id, fence));
   assert.equal(coldIndex.length, 1);
   assert.equal(coldIndex[0].title, 'Frontend Typography');
 
@@ -209,19 +211,19 @@ test('recalled shard withholds stale text and prevents search oracle until refre
   await summarizer.tick(now);
   await summarizer.drain();
   assert.equal(refreshCalls, 1);
-  const afterRows = f.h.store.all('SELECT id,window_id,needs_refresh,updated_at FROM channel_topic_summaries WHERE chat_id=? ORDER BY start_time ASC', chat.id);
+  const afterRows = (await channelAll(f.h.store, 'SELECT id,window_id,needs_refresh,updated_at FROM channel_topic_summaries WHERE chat_id=? ORDER BY start_time ASC', chat.id));
   assert.equal(afterRows.length, 2);
   assert.equal(afterRows[0].needs_refresh, 0);
   assert.equal(afterRows[1].id, win2Row.id, 'untouched Window 2 must remain in place');
   assert.equal(afterRows[1].updated_at, win2Row.updated_at);
 
   // Recall the only remaining message in Window 1 -> refresh deletes Window 1 with ZERO LLM calls!
-  seedMsg(f.service, chat, 'w1_m2', t1 + 1000, '', { deleted: true, updated_at: now + 1, raw_content: '', source: 'live' });
+  await seedMsg(f.service, chat, 'w1_m2', t1 + 1000, '', { deleted: true, updated_at: now + 1, raw_content: '', source: 'live' });
   refreshCalls = 0;
   await summarizer.tick(now + 1000);
   await summarizer.drain();
   assert.equal(refreshCalls, 0, 'window with all messages recalled should be deleted without calling the model');
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n, 1);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id)).n, 1);
 });
 
 test('global concurrency cap (2), running-turn yield, safeShutdown pause, and reasoning_effort HTTP 400 fallback (#1508)', async t => {
@@ -233,15 +235,15 @@ test('global concurrency cap (2), running-turn yield, safeShutdown pause, and re
   const chat4 = await boundGroup(f, ['101'], 'oc_conc_4');
   const now = Date.parse('2026-06-02T06:00:00Z');
   for (const [idx, c] of [chat1, chat2, chat3, chat4].entries()) {
-    f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', c.id);
-    seedMsg(f.service, c, `c${idx}_m1`, now - 2 * 3600_000, `Topic for group ${idx}`);
+    await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', c.id);
+    await seedMsg(f.service, c, `c${idx}_m1`, now - 2 * 3600_000, `Topic for group ${idx}`);
   }
   // Mark chat4 as having an active running group turn -> must yield!
-  f.h.store.run(`INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
+  await seed(f.h.store, `INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
     VALUES('running-turn',?,'b',1,'group-assistant','src','f','running',?,?)`, chat4.id, now, now);
 
   // Enable reasoning capability + high max_output_tokens on the shared model to test overhead guard + 400 fallback.
-  f.h.store.run("INSERT OR REPLACE INTO model_catalog_overrides(model_id,mode,capabilities) VALUES(?,'manual',?)",
+  await seed(f.h.store, "INSERT OR REPLACE INTO model_catalog_overrides(model_id,mode,capabilities) VALUES(?,'manual',?)",
     f.assistantModel.id, JSON.stringify({ reasoning: true, max_output_tokens: 65536 }));
 
   let inFlight = 0, maxInFlight = 0, firstReasoning400Done = false;
@@ -289,10 +291,10 @@ test('global concurrency cap (2), running-turn yield, safeShutdown pause, and re
   const tick2 = await summarizer.tick(now);
   assert.equal(tick2.launched, 1);
   await summarizer.drain();
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat4.id).n, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat4.id)).n, 0);
 
   // Safe shutdown pausing blocks background ticks cleanly.
-  f.h.store.run("UPDATE channel_service_turns SET state='completed' WHERE id='running-turn'");
+  await seed(f.h.store, "UPDATE channel_service_turns SET state='completed' WHERE id='running-turn'");
   const origPausing = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(safeShutdown), 'pausing');
   Object.defineProperty(safeShutdown, 'pausing', { configurable: true, get: () => true });
   t.after(() => { if (origPausing) Object.defineProperty(safeShutdown, 'pausing', origPausing); else delete safeShutdown.pausing; });
@@ -305,12 +307,12 @@ test('nightly fallback catches up continuously active groups and runs upstream o
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
 
   // 03:00 Asia/Shanghai = 2026-06-01T19:00:00Z (inside default 02:00-05:00 nightly window).
   const nightlyNow = Date.parse('2026-06-01T19:00:00Z');
   // Message sent just 5 minutes ago -> NOT idle 30 min, must still be caught up by nightly fallback!
-  seedMsg(f.service, chat, 'active_m1', nightlyNow - 5 * 60_000, 'Deploy freeze starts Friday 18:00.', { sender_id: 'ou_alice' });
+  await seedMsg(f.service, chat, 'active_m1', nightlyNow - 5 * 60_000, 'Deploy freeze starts Friday 18:00.', { sender_id: 'ou_alice' });
 
   let summaryModelCalls = 0;
   f.modelState.respond = async (body, res) => {
@@ -334,12 +336,12 @@ test('nightly fallback catches up continuously active groups and runs upstream o
   assert.equal(tick1.launched, 1);
   await f.service.topicSummaries.drain();
   assert.equal(summaryModelCalls, 1);
-  const state1 = f.h.store.get('SELECT last_trigger,last_nightly_day FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const state1 = (await channelGet(f.h.store, 'SELECT last_trigger,last_nightly_day FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.equal(state1.last_trigger, 'nightly');
   assert.equal(state1.last_nightly_day, '2026-06-02');
 
   // Add another fresh message (still NOT idle 30 min): same-day nightly tick does NOT re-run immediately...
-  seedMsg(f.service, chat, 'active_m2', nightlyNow - 2 * 60_000, 'Hotfixes require two approvals during freeze.', { sender_id: 'ou_bob' });
+  await seedMsg(f.service, chat, 'active_m2', nightlyNow - 2 * 60_000, 'Hotfixes require two approvals during freeze.', { sender_id: 'ou_bob' });
   assert.equal((await f.service.topicSummaries.tick(nightlyNow + 60_000)).launched, 0);
 
   // ...but MemoryConsolidationService.runGroup calls catchUpForNightly upstream so ~/memory/ consolidation reads fresh topics!
@@ -361,7 +363,7 @@ test('nightly fallback catches up continuously active groups and runs upstream o
   });
   t.after(() => consolidation.stop());
 
-  consolidation.triggerManual('group_assistant', chat.id);
+  await consolidation.triggerManual('group_assistant', chat.id);
   await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
   assert.equal(summaryModelCalls, 2, 'upstream catchUpForNightly must summarize active_m2 before ~/memory/ pass');
   assert.equal(overviewCount, 2);
@@ -373,47 +375,47 @@ test('hard boundaries (binding disable, scope reconfigure, connector delete) pur
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  const seedSummary = () => {
-    const fence = f.service.serviceBindings.fence(chat.id);
+  const seedSummary = async () => {
+    const fence = (await f.service.serviceBindings.fence(chat.id));
     const seal = f.h.store.secrets.seal({ title: 'T', summary: 'S', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['m1'] }, 'channel-topic-summary:' + chat.id + ':s1');
-    f.h.store.run(`INSERT OR REPLACE INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+    await seed(f.h.store, `INSERT OR REPLACE INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
       VALUES('s1',?,'w1',?,'2026-06-01',10,20,'m1','m1',10,20,'m1','m1',1,0,1,1,?)`, chat.id, fence, seal);
-    f.h.store.run(`INSERT OR REPLACE INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,updated_at) VALUES(?,?,20,'m1',1)`, chat.id, fence);
+    await seed(f.h.store, `INSERT OR REPLACE INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,updated_at) VALUES(?,?,20,'m1',1)`, chat.id, fence);
   };
-  const counts = () => ({
-    topics: f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n,
-    state: f.h.store.get('SELECT count(*) n FROM channel_topic_summary_state WHERE chat_id=?', chat.id).n,
+  const counts = async () => ({
+    topics: (await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id)).n,
+    state: (await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).n,
   });
 
   // 1. Scope reconfigure purges summaries & state.
-  seedSummary();
-  let rev = f.service.serviceBindings.get(chat.id).revision;
+  await seedSummary();
+  let rev = (await f.service.serviceBindings.get(chat.id)).revision;
   assert.equal((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, participation: 'all', enabled: true, expected_revision: rev,
   })).status, 200);
-  assert.deepEqual(counts(), { topics: 0, state: 0 });
+  assert.deepEqual((await counts()), { topics: 0, state: 0 });
 
   // 2. Disabling group binding purges summaries & state.
-  seedSummary();
-  rev = f.service.serviceBindings.get(chat.id).revision;
+  await seedSummary();
+  rev = (await f.service.serviceBindings.get(chat.id)).revision;
   assert.equal((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { enabled: false, expected_revision: rev })).status, 200);
-  assert.deepEqual(counts(), { topics: 0, state: 0 });
+  assert.deepEqual((await counts()), { topics: 0, state: 0 });
 
   // 3. Deleting connector purges summaries & state.
-  seedSummary();
-  const connRev = f.h.store.get('SELECT revision FROM channel_connectors WHERE id=?', f.id).revision;
+  await seedSummary();
+  const connRev = (await channelGet(f.h.store, 'SELECT revision FROM channel_connectors WHERE id=?', f.id)).revision;
   assert.equal((await f.admin('/api/channels/connectors/' + f.id, 'DELETE', { expected_revision: connRev })).status, 200);
-  assert.deepEqual(counts(), { topics: 0, state: 0 });
+  assert.deepEqual((await counts()), { topics: 0, state: 0 });
 });
 
 test('cancelling a nightly tick run never triggers an unhandled promise rejection (#1508)', async t => {
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
 
   const nightlyNow = Date.parse('2026-06-01T19:00:00Z');
-  seedMsg(f.service, chat, 'night_cancel_1', nightlyNow - 5 * 60_000, 'Nightly active message');
+  await seedMsg(f.service, chat, 'night_cancel_1', nightlyNow - 5 * 60_000, 'Nightly active message');
 
   const unhandled = [];
   const onUnhandled = reason => { unhandled.push(reason); };
@@ -450,28 +452,28 @@ test('backfill gap catch-up paginates >400 messages without silently dropping la
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
 
   const now = Date.parse('2026-06-02T06:00:00Z');
-  const fence = f.service.serviceBindings.fence(chat.id);
+  const fence = (await f.service.serviceBindings.fence(chat.id));
   const tailTime = now - 3600_000;
   // Seed already-covered tail state + one existing window at tailTime.
-  seedMsg(f.service, chat, 'tail_m', tailTime, 'Latest tail message');
+  await seedMsg(f.service, chat, 'tail_m', tailTime, 'Latest tail message');
   const seal = f.h.store.secrets.seal({ title: 'Tail', summary: 'Tail', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['tail_m'] }, 'channel-topic-summary:' + chat.id + ':ts-tail');
-  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(f.h.store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('ts-tail',?,'w-tail',?,'2026-06-02',?,?,'tail_m','tail_m',?,?,'tail_m','tail_m',1,0,?,?,?)`,
     chat.id, fence, tailTime, tailTime, tailTime, tailTime, now, now, seal);
-  f.h.store.run(`INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,updated_at) VALUES(?,?,?,'tail_m',?)`,
+  await seed(f.h.store, `INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,updated_at) VALUES(?,?,?,'tail_m',?)`,
     chat.id, fence, tailTime, now);
 
   // Backfill 460 older messages before tailTime -> records dirty_from..dirty_to outside existing windows.
   const gapBase = tailTime - 10_000_000;
-  f.h.store.transaction(() => {
+  await f.h.store.pg.transaction(async () => {
     for (let i = 0; i < 460; i++) {
-      seedMsg(f.service, chat, 'gap_' + String(i).padStart(3, '0'), gapBase + i * 1000, 'Backfilled topic message ' + i);
+      await seedMsg(f.service, chat, 'gap_' + String(i).padStart(3, '0'), gapBase + i * 1000, 'Backfilled topic message ' + i);
     }
   });
-  const dirtyBefore = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const dirtyBefore = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.equal(dirtyBefore.dirty_from, gapBase);
   assert.equal(dirtyBefore.dirty_to, gapBase + 459 * 1000);
 
@@ -496,7 +498,7 @@ test('backfill gap catch-up paginates >400 messages without silently dropping la
   assert.equal(summarizedIds.size, 460, 'every backfilled message beyond 400 must be summarized without silent drop');
   assert.ok(summarizedIds.has('gap_000'));
   assert.ok(summarizedIds.has('gap_459'));
-  const dirtyAfter = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const dirtyAfter = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.equal(dirtyAfter.dirty_from, null);
   assert.equal(dirtyAfter.dirty_to, null);
 });
@@ -505,7 +507,7 @@ test('corrupt sealed topic summary rows are isolated per row in queryTopicSummar
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  const fence = f.service.serviceBindings.fence(chat.id);
+  const fence = (await f.service.serviceBindings.fence(chat.id));
   const now = Date.now();
   const validPayload = f.h.store.secrets.seal({
     title: 'Healthy Topic',
@@ -516,18 +518,18 @@ test('corrupt sealed topic summary rows are isolated per row in queryTopicSummar
     participants: [{ id: 'ou_alice', tenant: 'actor-tenant' }],
     message_ids: ['m1'],
   }, 'channel-topic-summary:' + chat.id + ':ts-good');
-  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(f.h.store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('ts-bad',?,'w-bad',?,'2026-06-02',200,250,'m2','m2',200,250,'m2','m2',1,0,?,?,'not-valid-sealed-ciphertext'),
           ('ts-good',?,'w-good',?,'2026-06-01',100,150,'m1','m1',100,150,'m1','m1',1,0,?,?,?)`,
     chat.id, fence, now, now,
     chat.id, fence, now, now, validPayload);
 
-  const queried = queryTopicSummaries(f.h.store, chat.id, {}, { fence });
+  const queried = (await queryTopicSummaries(f.h.store, chat.id, {}, { fence }));
   assert.equal(queried.topics.length, 1);
   assert.equal(queried.topics[0].title, 'Healthy Topic');
   assert.equal(queried.coverage.skipped_corrupt, 1);
 
-  const index = recentTopicSummaryIndex(f.h.store, chat.id, fence);
+  const index = (await recentTopicSummaryIndex(f.h.store, chat.id, fence));
   assert.equal(index.length, 1);
   assert.equal(index[0].title, 'Healthy Topic');
 });
@@ -536,10 +538,10 @@ test('app.uninstalled cancels in-flight topic summarization and blocks stale com
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
 
   const now = Date.parse('2026-06-02T06:00:00Z');
-  seedMsg(f.service, chat, 'u1', now - 45 * 60_000, 'Confidential pre-uninstall discussion');
+  await seedMsg(f.service, chat, 'u1', now - 45 * 60_000, 'Confidential pre-uninstall discussion');
 
   // Verify both: (1) ChannelService.topicSummaries is cancelled directly on app.uninstalled, and
   // (2) even a summarizer whose model call finishes after uninstall+reinstall cannot commit past checkHardSync().
@@ -579,19 +581,19 @@ test('app.uninstalled cancels in-flight topic summarization and blocks stale com
     event: {},
   });
   assert.equal(uninstall.status, 200);
-  assert.equal(f.h.store.get('SELECT enabled FROM channel_connectors WHERE id=?', f.id).enabled, 0);
+  assert.equal((await channelGet(f.h.store, 'SELECT enabled FROM channel_connectors WHERE id=?', f.id)).enabled, 0);
 
   // Simulate immediate app reinstall before the in-flight standalone response returns.
-  f.h.store.run('UPDATE channel_connectors SET enabled=1,revision=revision+1 WHERE id=?', f.id);
+  await seed(f.h.store, 'UPDATE channel_connectors SET enabled=1,revision=revision+1 WHERE id=?', f.id);
 
   releaseServiceModel();
   releaseStandaloneModel();
   await f.service.topicSummaries.drain();
   await standalone.drain();
 
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n, 0,
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id)).n, 0,
     'in-flight summarizer runs must never commit rows after app.uninstalled');
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summary_state WHERE chat_id=?', chat.id).n, 0,
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summary_state WHERE chat_id=?', chat.id)).n, 0,
     'state row cleared on app.uninstalled must not be recreated by a stale run');
 });
 
@@ -599,29 +601,29 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
-  const fence = f.service.serviceBindings.fence(chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  const fence = (await f.service.serviceBindings.fence(chat.id));
   const now = Date.parse('2026-06-02T06:00:00Z');
   const tailTime = now - 40 * 60_000;
-  seedMsg(f.service, chat, 'tail_m', tailTime, 'Tail message');
+  await seedMsg(f.service, chat, 'tail_m', tailTime, 'Tail message');
 
   // Establish covered_time past the gap range.
   const coveredPayload = f.h.store.secrets.seal({
     title: 'Tail', summary: 'Tail summary', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['tail_m'],
   }, 'channel-topic-summary:' + chat.id + ':ts-tail-f7');
-  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(f.h.store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('ts-tail-f7',?,'w-tail-f7',?,'2026-06-02',?,?, 'tail_m','tail_m',?,?, 'tail_m','tail_m',1,0,?,?,?)`,
     chat.id, fence, tailTime, tailTime, tailTime, tailTime, now, now, coveredPayload);
-  f.h.store.run(`INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,dirty_from,dirty_to,dirty_revision,last_run_at,updated_at)
+  await seed(f.h.store, `INSERT INTO channel_topic_summary_state(chat_id,authorization_fence,covered_time,covered_message_id,dirty_from,dirty_to,dirty_revision,last_run_at,updated_at)
     VALUES(?,?,?,'tail_m',NULL,NULL,0,?,?)`, chat.id, fence, tailTime, now, now);
 
   // Backfill boundary messages defining dirty_from..dirty_to.
   const tStart = tailTime - 300_000;
   const tMid = tailTime - 200_000;
   const tEnd = tailTime - 100_000;
-  seedMsg(f.service, chat, 'gap_start', tStart, 'Gap start message');
-  seedMsg(f.service, chat, 'gap_end', tEnd, 'Gap end message');
-  const before = f.h.store.get('SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  await seedMsg(f.service, chat, 'gap_start', tStart, 'Gap start message');
+  await seedMsg(f.service, chat, 'gap_end', tEnd, 'Gap end message');
+  const before = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...before }, { dirty_from: tStart, dirty_to: tEnd, dirty_revision: 2 });
 
   // Case 1 (passed-scan backfill): batchMessages=1 commits [gap_start], then during [gap_end]'s LLM call
@@ -634,7 +636,7 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
     batches.push(ids);
     if (!injectedMid && ids.includes('gap_end')) {
       injectedMid = true;
-      seedMsg(f.service, chat, 'gap_mid_concurrent', tMid, 'Backfilled strictly inside dirty interval after scan passed tMid');
+      await seedMsg(f.service, chat, 'gap_mid_concurrent', tMid, 'Backfilled strictly inside dirty interval after scan passed tMid');
     }
     return sayJson(res, {
       topics: [{ title: `Batch ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
@@ -651,7 +653,7 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
   await summarizer.tick(now);
   await summarizer.drain();
   assert.deepEqual(batches, [['gap_start'], ['gap_end']]);
-  const afterFirst = f.h.store.get('SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const afterFirst = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to,dirty_revision FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...afterFirst }, { dirty_from: tStart, dirty_to: tEnd, dirty_revision: 3 },
     'concurrent in-interval backfill must prevent Phase B from clearing dirty_from/dirty_to');
 
@@ -659,13 +661,13 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
   await summarizer.tick(now + 1000);
   await summarizer.drain();
   assert.deepEqual(batches, [['gap_start'], ['gap_end'], ['gap_mid_concurrent']]);
-  const afterSecond = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const afterSecond = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...afterSecond }, { dirty_from: null, dirty_to: null });
 
   // Case 2 (in-window backfill): backfill lands strictly inside an in-flight multi-message window [tA, tC].
   const tA = tailTime - 600_000, tB = tailTime - 550_000, tC = tailTime - 500_000;
-  seedMsg(f.service, chat, 'win_a', tA, 'Window A');
-  seedMsg(f.service, chat, 'win_c', tC, 'Window C');
+  await seedMsg(f.service, chat, 'win_a', tA, 'Window A');
+  await seedMsg(f.service, chat, 'win_c', tC, 'Window C');
   let injectedInWindow = false;
   const winBatches = [];
   f.modelState.respond = async (body, res) => {
@@ -674,7 +676,7 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
     winBatches.push(ids);
     if (!injectedInWindow) {
       injectedInWindow = true;
-      seedMsg(f.service, chat, 'win_b', tB, 'Inserted inside in-flight [win_a, win_c] span');
+      await seedMsg(f.service, chat, 'win_b', tB, 'Inserted inside in-flight [win_a, win_c] span');
     }
     return sayJson(res, {
       topics: [{ title: `Win ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
@@ -693,7 +695,7 @@ test('Phase B dirty_revision prevents silently dropping a concurrent backfill in
   await summarizer2.tick(now + 3000);
   await summarizer2.drain();
   assert.deepEqual(winBatches, [['win_a', 'win_c'], ['win_a', 'win_b', 'win_c']]);
-  const afterThird = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const afterThird = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...afterThird }, { dirty_from: null, dirty_to: null });
 });
 
@@ -701,14 +703,14 @@ test('same-millisecond boundary backfill routes cleanly without duplicate summar
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
   const now = Date.parse('2026-06-02T06:00:00Z');
   const wStart = now - 50 * 60_000;
   const wEnd = now - 40 * 60_000;
 
   // Initial window has exact ID bounds [m_10, m_20] at [wStart, wEnd].
-  seedMsg(f.service, chat, 'm_10', wStart, 'Initial boundary start');
-  seedMsg(f.service, chat, 'm_20', wEnd, 'Initial boundary end');
+  await seedMsg(f.service, chat, 'm_10', wStart, 'Initial boundary start');
+  await seedMsg(f.service, chat, 'm_20', wEnd, 'Initial boundary end');
 
   const batches = [];
   f.modelState.respond = async (body, res) => {
@@ -732,11 +734,11 @@ test('same-millisecond boundary backfill routes cleanly without duplicate summar
   // Backfill two same-millisecond messages strictly outside the stored ID bounds:
   // m_05 at wStart (< m_10) -> must route to dirty_from/dirty_to (Phase B);
   // m_25 at wEnd (> m_20 = covered_message_id) -> must NOT set dirty_to=wEnd; Phase C summarizes it exactly once.
-  seedMsg(f.service, chat, 'm_05', wStart, 'Same-ms earlier ID before window_first_message_id');
-  seedMsg(f.service, chat, 'm_25', wEnd, 'Same-ms later ID after window_last_message_id');
+  await seedMsg(f.service, chat, 'm_05', wStart, 'Same-ms earlier ID before window_first_message_id');
+  await seedMsg(f.service, chat, 'm_25', wEnd, 'Same-ms later ID after window_last_message_id');
 
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=? AND needs_refresh=1', chat.id).n, 0);
-  const dirtyState = f.h.store.get('SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=? AND needs_refresh=1', chat.id)).n, 0);
+  const dirtyState = (await channelGet(f.h.store, 'SELECT dirty_from,dirty_to FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...dirtyState }, { dirty_from: wStart, dirty_to: wStart },
     'm_25 (> covered_message_id at covered_time) must not expand dirty_to');
 
@@ -744,19 +746,19 @@ test('same-millisecond boundary backfill routes cleanly without duplicate summar
   await summarizer.drain();
   assert.deepEqual(batches, [['m_10', 'm_20'], ['m_05'], ['m_25']],
     'each boundary message must be summarized exactly once without Phase B/Phase C duplication');
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id).n, 3);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', chat.id)).n, 3);
 
   // Also test Phase B clamping when a dirty range reaches covered_time while an unsummarized same-ms forward-tail message already exists.
   // Establish a gap at wEnd before m_25: create a later window [m_40, m_50] at tLate so covered=(tLate, m_50), then seed m_35@tLate (dirty) and m_60@tLate (forward tail).
   const tLate = now - 35 * 60_000;
-  seedMsg(f.service, chat, 'm_40', tLate, 'Late start');
-  seedMsg(f.service, chat, 'm_50', tLate, 'Late end');
+  await seedMsg(f.service, chat, 'm_40', tLate, 'Late start');
+  await seedMsg(f.service, chat, 'm_50', tLate, 'Late end');
   await summarizer.tick(now + 2000);
   await summarizer.drain();
   assert.deepEqual(batches.at(-1), ['m_40', 'm_50']);
 
-  seedMsg(f.service, chat, 'm_35', tLate, 'Same-ms before m_40 at covered_time');
-  seedMsg(f.service, chat, 'm_60', tLate, 'Same-ms after m_50 at covered_time');
+  await seedMsg(f.service, chat, 'm_35', tLate, 'Same-ms before m_40 at covered_time');
+  await seedMsg(f.service, chat, 'm_60', tLate, 'Same-ms after m_50 at covered_time');
   await summarizer.tick(now + 3000);
   await summarizer.drain();
   assert.deepEqual(batches.slice(-2), [['m_35'], ['m_60']],
@@ -767,13 +769,13 @@ test('Phase C aborts stale commit when a backfill lands between the captured wat
   const f = await channelFixture(t);
   await repositoryAssistant(f);
   const chat = await boundGroup(f);
-  f.h.store.run('DELETE FROM channel_messages WHERE chat_id=?', chat.id);
+  await seed(f.h.store, 'DELETE FROM channel_messages WHERE chat_id=?', chat.id);
   const now = Date.parse('2026-06-02T06:00:00Z');
   const t1 = now - 50 * 60_000;
   const tGhost = now - 45 * 60_000;
   const tCand = now - 40 * 60_000;
 
-  seedMsg(f.service, chat, 'm_init', t1, 'Initial covered message');
+  await seedMsg(f.service, chat, 'm_init', t1, 'Initial covered message');
   const batches = [];
   let injectedGhost = false;
   f.modelState.respond = async (body, res) => {
@@ -782,7 +784,7 @@ test('Phase C aborts stale commit when a backfill lands between the captured wat
     batches.push(ids);
     if (!injectedGhost && ids.includes('m_candidate')) {
       injectedGhost = true;
-      seedMsg(f.service, chat, 'm_ghost', tGhost, 'Backfilled between covered_time and m_candidate during Phase C LLM call');
+      await seedMsg(f.service, chat, 'm_ghost', tGhost, 'Backfilled between covered_time and m_candidate during Phase C LLM call');
     }
     return sayJson(res, {
       topics: [{ title: `PhaseC ${ids.join(',')}`, summary: 'Summary', key_points: [], decisions: [], open_questions: [], message_ids: ids }],
@@ -800,13 +802,13 @@ test('Phase C aborts stale commit when a backfill lands between the captured wat
   assert.deepEqual(batches, [['m_init']]);
 
   // Seed candidate after watermark; during Pass 2's LLM call, m_ghost arrives strictly between t1 and tCand.
-  seedMsg(f.service, chat, 'm_candidate', tCand, 'Forward candidate message');
+  await seedMsg(f.service, chat, 'm_candidate', tCand, 'Forward candidate message');
   await summarizer.tick(now + 1000);
   await summarizer.drain();
   assert.deepEqual(batches, [['m_init'], ['m_candidate']]);
 
   // Stale commit must have been aborted so covered_time stayed at t1 (not advanced past m_ghost).
-  const stateAfterAbort = f.h.store.get('SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const stateAfterAbort = (await channelGet(f.h.store, 'SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...stateAfterAbort }, { covered_time: t1, covered_message_id: 'm_init' },
     'Phase C must not advance covered_time past a message backfilled between watermark and candidate');
 
@@ -814,6 +816,6 @@ test('Phase C aborts stale commit when a backfill lands between the captured wat
   await summarizer.tick(now + 2000);
   await summarizer.drain();
   assert.deepEqual(batches, [['m_init'], ['m_candidate'], ['m_ghost', 'm_candidate']]);
-  const stateAfterCatchUp = f.h.store.get('SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id);
+  const stateAfterCatchUp = (await channelGet(f.h.store, 'SELECT covered_time,covered_message_id FROM channel_topic_summary_state WHERE chat_id=?', chat.id));
   assert.deepEqual({ ...stateAfterCatchUp }, { covered_time: tCand, covered_message_id: 'm_candidate' });
 });

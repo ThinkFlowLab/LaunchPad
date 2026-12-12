@@ -1,13 +1,10 @@
 import { type Store, type Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
-import { dispatchUpdateData } from '../storage/dispatch-payloads.js';
+import { dispatchUpdateDataPg, readReviewUpdates } from '../storage/dispatch-payloads.js';
+import { oldRow } from '../tasks/repo/shape.js';
 
-/** Whether a reviewed Issue or pull request is closed, and since when; workspace cleanup reads it (src/projects/workspace-cleanup.ts). */
-export function reviewObjectState(store: Store, repository: string, kind: string, number: number, closed: boolean, now = Date.now()) {
-  store.run(`INSERT INTO review_objects VALUES(?,?,?,?) ON CONFLICT(repository_id,kind,object_number)
-    DO UPDATE SET closed_at=CASE WHEN excluded.closed_at IS NULL THEN NULL ELSE coalesce(review_objects.closed_at,excluded.closed_at) END`,
-    repository, kind, number, closed ? now : null);
-}
+export { saveReviewObject as reviewObjectState } from './repo.js';
+
 /** The timeline entry of an update a review took (#770): who, what, a link, and the heads of a push or of a head move. */
 export function reviewUpdateLog(data: any) {
   return { type: 'review_update', actor: data?.actor ?? null, reason: data?.reason ?? null, url: data?.url || data?.comment?.html_url || null,
@@ -16,9 +13,8 @@ export function reviewUpdateLog(data: any) {
     detail: JSON.stringify({ ...data, object: undefined, comment: undefined, review: undefined }) };
 }
 /** The updates the task's review sessions have not been given yet: those after its delivery cursor. */
-export function pendingReviewUpdates(store: Store, task: Row) {
-  const cursor = store.get('SELECT review_update_cursor FROM tasks WHERE id=?', task.id)?.review_update_cursor || 0;
-  return store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id', task.id, cursor);
+export async function pendingReviewUpdates(store: Store, task: Row) {
+  return readReviewUpdates(store, String(task.id), await reviewUpdateCursor(store, String(task.id)));
 }
 
 /*
@@ -30,7 +26,10 @@ export function pendingReviewUpdates(store: Store, task: Row) {
  */
 
 /** The cursor a result made now is stamped with. */
-export const reviewUpdateCursor = (store: Store, taskId: string) => Number(store.get('SELECT review_update_cursor FROM tasks WHERE id=?', taskId)?.review_update_cursor || 0);
+export async function reviewUpdateCursor(store: Store, taskId: string): Promise<number> {
+  const [row] = await store.pg.sql`SELECT review_update_cursor FROM tasks WHERE id=${taskId}`;
+  return Number(row?.review_update_cursor ?? 0);
+}
 
 /**
  * The last update a review result covers: what its session or role had been given, and at least what its round started
@@ -43,19 +42,18 @@ export function resultCoverage(task: Row, result: any): number {
   return Math.max(round, Number.isSafeInteger(stamped) && stamped > 0 ? stamped : 0);
 }
 
-/** The task's updates after `through`, oldest first. */
-const updatesAfter = (store: Store, taskId: string, through: number) =>
-  store.all('SELECT id,data FROM review_updates WHERE task_id=? AND id>? ORDER BY id', taskId, through).map(row => ({ id: Number(row.id), data: dispatchUpdateData(store, row.data) }));
-
-/**
- * The updates after `through` that a next round answers: all of them except a push to a head the review already read
- * (the webhook came after the review moved there itself). `task` needs its `input` and `head_sha`.
- */
-export function roundUpdatesAfter(store: Store, task: Row, through: number) {
+/** Filters out a push to a head the review already read. */
+export function filterKnownHeadUpdates(store: Store, task: Row, updates: { id: number; data: any }[]) {
   let heads: string[] = [];
   try { const input = taskInput(store, task.input); heads = Array.isArray(input.heads) ? input.heads.map(String) : []; } catch { heads = []; }
   if (task.head_sha) heads.push(String(task.head_sha));
-  return updatesAfter(store, String(task.id), through).filter(update => update.data?.reason !== 'pushed' || !heads.includes(String(update.data.after)));
+  return updates.filter(update => update.data?.reason !== 'pushed' || !heads.includes(String(update.data.after)));
+}
+
+export async function roundUpdatesAfter(store: Store, task: Row, through: number) {
+  const rows = await readReviewUpdates(store, String(task.id), through);
+  const updates = await Promise.all(rows.map(async row => ({ id: row.id, data: await dispatchUpdateDataPg(store, row.data) })));
+  return filterKnownHeadUpdates(store, task, updates);
 }
 
 const clip = (value: unknown, limit: number) => { if (value == null || value === '') return null; const text = String(value); return text.length > limit ? text.slice(0, limit) + '…' : text; };
@@ -79,11 +77,13 @@ export function updateFact(update: { id: number; data: any }) {
  * last update that result covers, and every update after it. The platform publishes a QA-approved result whatever came
  * later; the Manager decides whether to have Dev revise first.
  */
-export function reviewUpdateFacts(store: Store, task: Row, limit = 20) {
-  const latest = store.get("SELECT id,data FROM task_history WHERE task_id=? AND type='role_result' AND json_extract(data,'$.role')='dev' ORDER BY id DESC LIMIT 1", task.id);
-  const current = store.get('SELECT id,input,head_sha FROM tasks WHERE id=?', task.id) ?? task;
+export async function reviewUpdateFacts(store: Store, task: Row, limit = 20) {
+  const [latest] = await store.pg.sql`SELECT id,data FROM task_history WHERE task_id=${String(task.id)} AND type='role_result' AND task_history_field(data,'role')='dev' ORDER BY id DESC LIMIT 1`;
+  // Read in the caller's transaction, if any: a round that is starting reads the cursor it has just written.
+  const [row] = await store.pg.sql`SELECT id,input,head_sha FROM tasks WHERE id=${String(task.id)}`;
+  const current = row ? oldRow(row) : task;
   // The same updates a publication would carry to the next round, so the Manager is never told of one that would be skipped.
-  const through = resultCoverage(current, latest ? JSON.parse(latest.data).result : null), updates = roundUpdatesAfter(store, current, through);
+  const through = resultCoverage(current, latest ? JSON.parse(latest.data).result : null), updates = await roundUpdatesAfter(store, current, through);
   const isPrTask = task.kind === 'review.pr' || (() => { try { return taskInput(store, current.input)?.target?.type === 'pr'; } catch { return false; } })();
   return { result_ref: latest ? 'task_history:' + latest.id : null, covered_through: through, uncovered_count: updates.length,
     uncovered: updates.slice(-limit).map(updateFact),

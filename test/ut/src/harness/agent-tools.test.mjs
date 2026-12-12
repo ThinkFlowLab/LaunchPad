@@ -5,10 +5,10 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { beginRun, endRun } from '../../../../dist/tasks/trace.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
-import { activeCliVersions, allocateLease, recordRunCliVersion, roleRunStorage } from '../../../../dist/roles/role-run.js';
+import { activeCliVersions, allocateLease, recordRunCliVersion } from '../../../../dist/roles/role-run.js';
 import { registerRoleHarness } from '../../../../dist/roles/harness.js';
 import { runRole } from '../../../../dist/roles/run.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
@@ -32,6 +32,8 @@ import { Projects } from '../../../../manager/projects.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 
 import { buildTarGz, createMockAcpBuilder, hashes, startMockToolUpstream } from '../../../fixtures/agent-tools-fixture.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { auditAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const hex48 = () => randomBytes(24).toString('hex');
 
@@ -188,12 +190,11 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
   const upstream = await startMockToolUpstream(t, 'x64');
   const tools = new AgentToolManager({ volumeRoot: root, containerRoot: '/opt/agent-tools', arch: 'x64', sources: upstream.sources });
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
   const projAdmin = { id: 'u-proj', role: 'project_admin', repositories: ['r'] };
@@ -213,15 +214,15 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
   assert.equal(pruned.status.retain_count, 2);
 
   // Record actual CLI version on a role run and verify /api/tasks/:id/roles surfaces cli_version.
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
 
-  const rolesView = roleApi(store, projAdmin, 'GET', new URL('http://local/api/tasks/t1/roles'), {});
+  const rolesView = await roleApi(store, projAdmin, 'GET', new URL('http://local/api/tasks/t1/roles'), {});
   assert.equal(rolesView.runs.length, 1);
   assert.equal(rolesView.runs[0].cli_version, '0.166.0');
-  assert.deepEqual(activeCliVersions(store, 'codex'), ['0.166.0']);
+  assert.deepEqual(await activeCliVersions(store, 'codex'), ['0.166.0']);
 
   // While run is active on 0.166.0, installing newer versions with retain_count=1 and calling prune MUST retain 0.166.0!
   await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', {
@@ -250,8 +251,8 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
   assert.deepEqual(outOfRangeInstall.status.clis.codex.incompatible_versions, ['1.0.0']);
 
   // Once the active run finishes, pruning with retain_count=1 removes both 0.166.0 and out-of-range 1.0.0, keeping newest compatible 0.167.0.
-  endRun(store, run, 'completed', null);
-  assert.deepEqual(activeCliVersions(store, 'codex'), []);
+  await endRun(store, run, 'completed', null);
+  assert.deepEqual(await activeCliVersions(store, 'codex'), []);
   const prunedAfterFinish = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/prune', {
     cli: 'codex',
     retain_count: 1,
@@ -284,11 +285,11 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
       return spec.finish.validate({ summary: 'done', findings: [], inspected_scope: ['README.md'], unknowns: [] });
     },
   );
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t2','r','task.request','running','probe','{}',1,1)");
-  new TaskRecords(store).contract('t2', { goal: 'probe', scope: ['README.md'], criteria: ['record cli version'], endpoint: 'artifact' });
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t2','r','task.request','running','probe','{}',1,1)");
+  await new TaskRecords(store).contract('t2', { goal: 'probe', scope: ['README.md'], criteria: ['record cli version'], endpoint: 'artifact' });
   const rolesUrl = new URL('http://local/api/repositories/r/roles');
-  roleApi(store, projAdmin, 'PUT', rolesUrl, {
-    expected_revision: roleApi(store, projAdmin, 'GET', rolesUrl, {}).revision,
+  await roleApi(store, projAdmin, 'PUT', rolesUrl, {
+    expected_revision: (await roleApi(store, projAdmin, 'GET', rolesUrl, {})).revision,
     enabled: true,
     roles: [{ role_id: 'reviewer', harness_ref: { id: 'cli-version-probe-705' } }],
   });
@@ -296,7 +297,7 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
   await runRole(
     {
       store,
-      task: store.get("SELECT * FROM tasks WHERE id='t2'"),
+      task: copyGet(store, "SELECT * FROM tasks WHERE id='t2'"),
       redactor: new Redactor(),
       guard: async () => {},
       system: 'sys',
@@ -307,7 +308,7 @@ test('records selected CLI version on task_runs and serves super-admin /api/agen
     },
     'reviewer',
   );
-  const probeRun = store.get("SELECT cli_version FROM task_runs WHERE task_id='t2' AND role='reviewer'");
+  const probeRun = copyGet(store, "SELECT cli_version FROM task_runs WHERE task_id='t2' AND role='reviewer'");
   assert.equal(probeRun.cli_version, '0.167.0');
 });
 
@@ -316,8 +317,8 @@ test('project computer recreates once to mount /opt/agent-tools read-only and ma
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const docker = new FakeDocker();
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
+  const projects = new Projects({ db: await managerDatabase(t), data: dir, docker, deployment: 'fixture', image: 'approved' });
+  projects.db.beforeClose(() => projects.trajectories.settle());
 
   // 1. Existing project computer created before /opt/agent-tools volume was mounted on manager.
   await projects.register('101');
@@ -365,12 +366,11 @@ const toolApiScaffold = async (t, prefix) => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const tools = new AgentToolManager({ volumeRoot: root, containerRoot: '/opt/agent-tools', arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
   return { root, tools, store, upstream, superUser: { id: 'u-super', role: 'super_admin', repositories: [] } };
 };
 
@@ -383,9 +383,9 @@ test('reinstalling the CLI version an active run is using is refused with 409 an
   writeFileSync(sentinel, 'must survive');
   const manifestBefore = readFileSync(join(versionDir, 'manifest.json'));
 
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
 
   await assert.rejects(
     () => agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', { cli: 'codex', version: '0.166.0', retain_count: 2 }),
@@ -400,7 +400,7 @@ test('reinstalling the CLI version an active run is using is refused with 409 an
   assert.equal(other.installed.version, '0.167.0');
 
   // Once the run finishes the same request is allowed again and really reinstalls.
-  endRun(store, run, 'completed', null);
+  await endRun(store, run, 'completed', null);
   const again = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', { cli: 'codex', version: '0.166.0', retain_count: 2 });
   assert.equal(again.installed.version, '0.166.0');
   assert.equal(existsSync(sentinel), false, 'the reinstall after the run finished replaces the directory');
@@ -415,9 +415,9 @@ test('a claude install that would replace the Node runtime an active claude run 
   writeFileSync(sentinel, 'node must survive');
   const nodeBinBefore = readFileSync(join(nodeDir, 'bin', 'node'));
 
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
-  recordRunCliVersion(store, run.id, '2.1.319');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
+  await recordRunCliVersion(store, run.id, '2.1.319');
 
   // A reusable Node runtime is left alone: another claude version still installs beside the active one.
   const reused = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', { cli: 'claude_code', version: '1.9.0', retain_count: 2 });
@@ -450,11 +450,11 @@ test('a run admitted while the download is in flight still blocks the replacemen
   // Nothing is active when install() starts; the run is admitted while the codex archive is being downloaded, so only
   // the check at the replacement point can see it.
   let admitted = null;
-  upstream.setBeforeCodexDownload(version => {
+  upstream.setBeforeCodexDownload(async version => {
     if (version !== '0.166.0' || admitted) return;
-    admitted = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-    store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", admitted.id);
-    recordRunCliVersion(store, admitted.id, '0.166.0');
+    admitted = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+    await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", admitted.id);
+    await recordRunCliVersion(store, admitted.id, '0.166.0');
   });
 
   await assert.rejects(
@@ -468,7 +468,7 @@ test('a run admitted while the download is in flight still blocks the replacemen
   assert.deepEqual(readFileSync(join(versionDir, 'manifest.json')), manifestBefore, 'the in-use manifest is byte-for-byte unchanged');
   assert.equal(statSync(versionDir).ino, inodeBefore, 'the in-use directory is the same inode, never replaced');
 
-  endRun(store, admitted, 'completed', null);
+  await endRun(store, admitted, 'completed', null);
   const again = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', { cli: 'codex', version: '0.166.0', retain_count: 2 });
   assert.equal(again.installed.version, '0.166.0');
   assert.equal(existsSync(sentinel), false, 'after the run finished the replacement really happens');
@@ -480,19 +480,18 @@ test('prune keeps a protected version whose manifest is no longer readable and r
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   await manager.install({ cli: 'codex', version: '0.166.0' });
   await manager.install({ cli: 'codex', version: '0.167.0' });
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
 
   // The running task executes 0.166.0 while that directory's manifest has become unreadable. The directory is still
   // the one the run executes, so the sweep must keep it and report it, not delete it as a broken leftover.
@@ -508,19 +507,18 @@ test('the directory kept for an active run is cleared by the next prune once tha
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   await manager.install({ cli: 'codex', version: '0.166.0' });
   await manager.install({ cli: 'codex', version: '0.167.0' });
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
   writeFileSync(join(root, 'codex', '0.166.0', 'manifest.json'), '{"schema":');
 
   const kept = await manager.prune({ cli: 'codex', retainCount: 1, protectedVersions: c => activeCliVersions(store, c) });
@@ -528,7 +526,7 @@ test('the directory kept for an active run is cleared by the next prune once tha
   assert.equal(existsSync(join(root, 'codex', '0.166.0')), true);
 
   // Nothing protects the directory once the run is over, so the very next sweep clears it and reports nothing left.
-  endRun(store, run, 'completed', null);
+  await endRun(store, run, 'completed', null);
   const after = await manager.prune({ cli: 'codex', retainCount: 1, protectedVersions: c => activeCliVersions(store, c) });
   assert.deepEqual(after.protected_invalid.codex, []);
   assert.deepEqual(after.pruned.codex, []);
@@ -540,19 +538,18 @@ test('prune keeps the Node runtime a protected claude_code directory can no long
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   // The JS-package claude_code version launches through the bundled Node runtime, named only in its manifest.
   await manager.install({ cli: 'claude_code', version: '2.1.310' });
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '2.1.310');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '2.1.310');
 
   // The run executes 2.1.310 and its manifest has become unreadable, so nothing can say which Node runtime it needs.
   // Keeping the directory but deleting that runtime would still take the binary away from the run.
@@ -563,7 +560,7 @@ test('prune keeps the Node runtime a protected claude_code directory can no long
   assert.equal(existsSync(join(root, 'node', '22.15.0', 'bin', 'node')), true, 'the Node runtime the kept directory executes is kept too');
 
   // With the run over, the directory goes and the runtime it was the last user of goes with it.
-  endRun(store, run, 'completed', null);
+  await endRun(store, run, 'completed', null);
   const after = await manager.prune({ cli: 'claude_code', retainCount: 1, protectedVersions: c => activeCliVersions(store, c) });
   assert.deepEqual(after.protected_invalid.claude_code, []);
   assert.equal(existsSync(join(root, 'claude_code', '2.1.310')), false);
@@ -575,19 +572,18 @@ test('a broken version no run holds is still cleared while the protected one is 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   await manager.install({ cli: 'codex', version: '0.166.0' });
   await manager.install({ cli: 'codex', version: '0.167.0' });
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
 
   // Two directories stopped parsing: one is executed by the run, the other is a broken leftover no run points at.
   writeFileSync(join(root, 'codex', '0.166.0', 'manifest.json'), '{"schema":');
@@ -604,20 +600,19 @@ test('a codex-only prune never reclaims Node runtimes', async t => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   await manager.install({ cli: 'claude_code', version: '2.1.310' });
   await manager.install({ cli: 'codex', version: '0.166.0' });
   await manager.install({ cli: 'codex', version: '0.167.0' });
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '2.1.310');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '2.1.310');
   writeFileSync(join(root, 'claude_code', '2.1.310', 'manifest.json'), '{"schema":');
 
   // Node runtimes are launched by claude_code alone and only its manifests name them, so a codex-only sweep cannot
@@ -635,21 +630,20 @@ test('an unreadable manifest still names the Node runtime to keep', async t => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
+    await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t1','r','task.request','running','test','{}',1,1)");
 
   await manager.install({ cli: 'claude_code', version: '2.1.310' });
   // A second runtime left behind by an earlier claude_code install, which nothing on the volume references any more.
   mkdirSync(join(root, 'node', '23.9.9', 'bin'), { recursive: true });
   writeFileSync(join(root, 'node', '23.9.9', 'bin', 'node'), '');
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
-  allocateLease(store, 't1', 'assign-1', run.id);
-  recordRunCliVersion(store, run.id, '2.1.310');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='claude_code',harness_version='1' WHERE id=?", run.id);
+  await allocateLease(store, 't1', 'assign-1', run.id);
+  await recordRunCliVersion(store, run.id, '2.1.310');
 
   // The manifest stopped parsing, but its text still names the runtime the directory launches. Reading that name out of
   // the raw file keeps exactly one runtime instead of keeping every runtime on the volume for one more sweep.
@@ -665,10 +659,9 @@ test('install verifies optional native_sha256 for claude_code and sweeps leftove
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const manager = new AgentToolManager({ volumeRoot: root, containerRoot: root, arch: 'x64', libc: 'glibc', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
+    const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
 
   // Leftover .staging directory from an interrupted process is swept automatically on install.
   mkdirSync(join(root, '.staging', 'interrupted-claude-run'), { recursive: true });
@@ -813,7 +806,7 @@ test('install saves retain_count only after it succeeds, and a later prune witho
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const upstream = await startMockToolUpstream(t, 'x64');
   const tools = new AgentToolManager({ volumeRoot: root, containerRoot: '/opt/agent-tools', arch: 'x64', sources: upstream.sources });
-  const store = new Store(':memory:', randomBytes(32)); t.after(() => store.close());
+  const store = await openStore(':memory:', randomBytes(32)); t.after(() => store.close());
   const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
   const installed = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/install', { cli: 'codex', version: '0.166.0', retain_count: 2 });
   assert.equal(installed.status.retain_count, 2, 'the install response reports the value it saved');
@@ -827,22 +820,22 @@ test('install saves retain_count only after it succeeds, and a later prune witho
 });
 
 test('a failed install or prune never changes the saved retain_count', async t => {
-  const store = new Store(':memory:', randomBytes(32)); t.after(() => store.close());
+  const store = await openStore(':memory:', randomBytes(32)); t.after(() => store.close());
   const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
   const failing = { status: () => ({ clis: {} }),
     install: async () => { throw new TaskError('agent_tool_invalid'); },
     prune: async () => { throw new TaskError('agent_tool_invalid'); } };
   await assert.rejects(agentToolsApi(store, failing, superUser, 'POST', '/api/agent-tools/install', { cli: 'codex', version: '0.166.0', retain_count: 2 }),
     { status: 400, code: 'agent_tool_invalid' });
-  assert.equal(store.get('SELECT value FROM settings WHERE key=?', 'agent_tools.retain_count'), undefined);
+  assert.equal(store.settings.get('agent_tools.retain_count'), undefined);
   await assert.rejects(agentToolsApi(store, failing, superUser, 'POST', '/api/agent-tools/prune', { retain_count: 1 }),
     { status: 400, code: 'agent_tool_invalid' });
-  assert.equal(store.get('SELECT value FROM settings WHERE key=?', 'agent_tools.retain_count'), undefined, 'a failed prune leaves no saved count behind');
+  assert.equal(store.settings.get('agent_tools.retain_count'), undefined, 'a failed prune leaves no saved count behind');
   assert.equal((await agentToolsApi(store, failing, superUser, 'GET', '/api/agent-tools', {})).retain_count, 3);
 });
 
 test('a failed prune that finishes after a successful install does not overwrite the saved count', async t => {
-  const store = new Store(':memory:', randomBytes(32)); t.after(() => store.close());
+  const store = await openStore(':memory:', randomBytes(32)); t.after(() => store.close());
   const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
   let release; const gate = new Promise(resolve => { release = resolve; });
   const tools = { status: () => ({ clis: {} }),
@@ -853,7 +846,7 @@ test('a failed prune that finishes after a successful install does not overwrite
   assert.equal(installed.status.retain_count, 2);
   release();
   await assert.rejects(pending, { status: 400, code: 'agent_tool_invalid' });
-  assert.equal(store.get('SELECT value FROM settings WHERE key=?', 'agent_tools.retain_count').value, '2');
+  assert.equal(store.settings.get('agent_tools.retain_count'), 2);
 });
 
 test('#1260 unified product registry covers all third-party agents except Pi and every default version satisfies compatibility', () => {
@@ -980,10 +973,9 @@ test('#1260 auto-install reconciles empty volume idempotently, respects opt-out/
   assert.deepEqual(res4.installed, []);
 
   // 5. Whole-agent remove sets removed: true -> restart does NOT reinstall! Manual install clears removed.
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  roleRunStorage(store);
-  const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
+    const superUser = { id: 'u-super', role: 'super_admin', repositories: [] };
 
   const removed = await agentToolsApi(store, mgr2, superUser, 'POST', '/api/agent-tools/remove', { cli: 'icode' });
   assert.equal(removed.removed_agent, true);
@@ -1025,9 +1017,9 @@ test('#1260 upgrade semantics, single-version vs whole-agent remove, in-use 409 
   assert.equal(upgraded.status.clis.codex.selected_version, '0.167.0');
 
   // Single non-last version remove does NOT mark agent as removed.
-  const run = beginRun(store, store.get("SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
-  store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-  recordRunCliVersion(store, run.id, '0.166.0');
+  const run = await beginRun(store, copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), 'execution', {});
+  await seed(store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+  await recordRunCliVersion(store, run.id, '0.166.0');
   await assert.rejects(
     () => agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/remove', { cli: 'codex', version: '0.166.0' }),
     { status: 409, code: 'agent_tool_version_in_use' },
@@ -1036,7 +1028,7 @@ test('#1260 upgrade semantics, single-version vs whole-agent remove, in-use 409 
     () => agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/remove', { cli: 'codex' }),
     { status: 409, code: 'agent_tool_version_in_use' },
   );
-  endRun(store, run, 'completed', null);
+  await endRun(store, run, 'completed', null);
 
   const singleDel = await agentToolsApi(store, tools, superUser, 'POST', '/api/agent-tools/remove', { cli: 'codex', version: '0.166.0' });
   assert.equal(singleDel.removed_agent, false);
@@ -1086,8 +1078,8 @@ test('#1260 manager installAcpProduct runs one-shot hardened container mounting 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const docker = new FakeDocker();
   docker.toolsMount = '/opt/agent-tools';
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
+  const projects = new Projects({ db: await managerDatabase(t), data: dir, docker, deployment: 'fixture', image: 'approved' });
+  projects.db.beforeClose(() => projects.trajectories.settle());
 
   let capturedContainerConfig = null;
   const origRequest = docker.request.bind(docker);
@@ -1133,11 +1125,11 @@ test('#1260 /api/environments/:id/cli-config proxies to manager without storing 
   const workspaceRoot = mkdtempSync(join(tmpdir(), 'cli-config-api-'));
   t.after(() => rmSync(workspaceRoot, { recursive: true, force: true }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','org/repo','org','a')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','org/repo','org','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
 
   const manager = {
     async call(method, path, body) {
@@ -1175,9 +1167,9 @@ test('#1260 /api/environments/:id/cli-config proxies to manager without storing 
   assert.equal(status.clis.claude_code.files['.credentials.json'].exists, true);
   assert.equal(JSON.stringify(status).includes(secretToken), false);
 
-  // Control-plane SQLite (audit & settings) contains ZERO secret content.
-  assert.equal(JSON.stringify(store.all('SELECT * FROM audit')).includes(secretToken), false);
-  assert.equal(JSON.stringify(store.all('SELECT * FROM settings')).includes(secretToken), false);
+  // The control plane's audit and settings contain ZERO secret content.
+  assert.equal(JSON.stringify(await auditAll(store, 'SELECT * FROM audit')).includes(secretToken), false);
+  assert.equal(JSON.stringify([await store.pg.sql`SELECT * FROM settings`]).includes(secretToken), false);
 
   const deleted = await service.api(admin, 'DELETE', new URL('http://local/api/environments/101/cli-config'), {
     cli: 'claude_code',
@@ -1235,8 +1227,8 @@ test('#1260 deleteCliConfig rejects symlinked parent directory and manager forwa
   t.after(() => rmSync(mgrDir, { recursive: true, force: true }));
   const docker = new FakeDocker();
   docker.cliConfigRoot = join(mgrDir, 'ws');
-  const projects = new Projects({ database: join(mgrDir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
+  const projects = new Projects({ db: await managerDatabase(t), data: mgrDir, docker, deployment: 'fixture', image: 'approved' });
+  projects.db.beforeClose(() => projects.trajectories.settle());
   await projects.register('101');
   await projects.operate('101', 'start', { operation_id: randomBytes(24).toString('hex'), generation: 1 });
 

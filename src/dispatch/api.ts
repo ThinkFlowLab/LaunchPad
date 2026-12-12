@@ -2,11 +2,12 @@ import type { Store } from '../storage/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { fail, fields, HttpError, type Json } from '../core/security.js';
 import type { RuleService } from '../rules/service.js';
-import { defaultManagerPrompt, effectiveManagerPrompt, eventFilters, managerPrompt, saveManager } from './settings.js';
+import { defaultManagerPrompt, eventFilters, readEffectiveManagerPrompt, readManagerPrompt, saveManager } from './settings.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { oldRows } from '../tasks/repo/shape.js';
 import { retryEvent } from './worker.js';
 import { projectCeiling } from '../projects/ceiling.js';
-import { activateActions } from '../actions/storage.js';
-import { standingRules } from './rules.js';
+import { readStandingRules } from './rules.js';
 import { taskDispatch } from './store.js';
 import { dispatchList, dispatchDetail } from './view.js';
 import { resolveMentionNames } from '../github/mentions.js';
@@ -19,12 +20,12 @@ const json = (text: unknown, fallback: any) => { try { return JSON.parse(String(
  * are retired.
  */
 export async function managerView(store: Store, rules: RuleService, repositoryId: string) {
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId)!;
-  const prompt = managerPrompt(store, repositoryId);
-  const content = effectiveManagerPrompt(store, repositoryId);
+  const policy = (await readPolicy(store, repositoryId))!;
+  const prompt = await readManagerPrompt(store, repositoryId);
+  const { content } = await readEffectiveManagerPrompt(store, repositoryId);
   const ceiling = projectCeiling(store, repositoryId, policy);
   const view = await rules.view(repositoryId);
-  const migration = store.get('SELECT migrated_at,report FROM manager_migrations WHERE repository_id=?', repositoryId);
+  const [migration] = oldRows(await store.pg.sql`SELECT migrated_at,report FROM manager_migrations WHERE repository_id=${repositoryId}`);
   return {
     capability_ceiling: ceiling,
     prompt: {
@@ -37,18 +38,18 @@ export async function managerView(store: Store, rules: RuleService, repositoryId
       updated_by: prompt.actor,
       source: prompt.source,
     },
-    standing_rules: standingRules(store, repositoryId),
+    standing_rules: await readStandingRules(store, repositoryId),
     events: eventFilters(store, repositoryId, policy),
     rules: { sha: view.sha, updated_at: view.updated_at, needs_refresh: view.needs_refresh, development_label: view.development_label, review_label: view.review_label },
     migration: migration ? { migrated_at: migration.migrated_at, report: json(migration.report, {}) } : null,
-    mention_names: resolveMentionNames(store, repositoryId),
+    mention_names: await resolveMentionNames(store, repositoryId),
   };
 }
 
 /** A Manager save through the management command service; `args` are the command arguments. */
-export function applyManagerChange(store: Store, repositoryId: string, args: Json, actor: string) {
+export async function applyManagerChange(store: Store, repositoryId: string, args: Json, actor: string) {
   fields(args, ['expected_revision', 'content', 'prompt', 'events', 'standing_rules']);
-  const expected = args.expected_revision === undefined ? managerPrompt(store, repositoryId).revision : Number(args.expected_revision);
+  const expected = args.expected_revision === undefined ? (await readManagerPrompt(store, repositoryId)).revision : Number(args.expected_revision);
   return saveManager(
     store,
     repositoryId,
@@ -61,7 +62,6 @@ export function applyManagerChange(store: Store, repositoryId: string, args: Jso
     },
     actor,
     'console',
-    () => activateActions(store, repositoryId),
   );
 }
 
@@ -83,7 +83,7 @@ export async function managerApi(store: Store, rules: RuleService, user: Actor, 
     if (events[2] && events[3] && method === 'POST') {
       fields(input, []);
       const eventId = dispatchEventId(events[2]);
-      if (!retryEvent(store, repositoryId, eventId)) fail(409, 'dispatch_event_not_failed');
+      if (!await retryEvent(store, repositoryId, eventId)) fail(409, 'dispatch_event_not_failed');
       store.audit(user.id, 'dispatch.retry', eventId, repositoryId);
       return { ok: true };
     }
@@ -91,9 +91,9 @@ export async function managerApi(store: Store, rules: RuleService, user: Actor, 
   }
   const task = /^\/api\/tasks\/([^/]+)\/dispatch$/.exec(url.pathname);
   if (task && method === 'GET') {
-    const row = store.get('SELECT repository_id FROM tasks WHERE id=?', task[1]!); if (!row) return fail(404, 'task_not_found');
+    const [row] = await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${task[1]!}`; if (!row) return fail(404, 'task_not_found');
     repository(store, user, String(row.repository_id));
-    return { dispatch: taskDispatch(store, task[1]!) };
+    return { dispatch: await taskDispatch(store, task[1]!) };
   }
   return undefined;
 }

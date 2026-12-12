@@ -6,6 +6,8 @@ import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { command, query } from '../../../fixtures/management-fixture.mjs';
 import { parameterHash } from '../../../../dist/management/service.js';
+import { seed as seedTable } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('configuration.pr is retired (410 configuration_pr_removed) in favor of the normal PR development flow while legacy unknown receipts still reconcile (#1171)', async t => {
   const prs = [], tokens = [];
@@ -31,8 +33,8 @@ test('configuration.pr is retired (410 configuration_pr_removed) in favor of the
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
   const a = await account(admin, { type: 'github_app', token: undefined, app_id: '123', private_key: privateKey });
   await repository(admin, a.id, '101');
-  h.store.run("UPDATE repositories SET full_name='agent-test-zone/admin-config' WHERE id='101'");
-  h.store.run('INSERT INTO repository_rule_sources VALUES(?,?,?,?)', '101', 'a'.repeat(40), JSON.stringify({ '.agents/skills/review/SKILL.md': 'Original prompt' }), 'now');
+  await seedTable(h.store, "UPDATE repositories SET full_name='agent-test-zone/admin-config' WHERE id='101'");
+  await seedTable(h.store, 'INSERT INTO repository_rule_sources VALUES(?,?,?,?)', '101', 'a'.repeat(40), JSON.stringify({ '.agents/skills/review/SKILL.md': 'Original prompt' }), 'now');
 
   const target = { project_id: '101' };
 
@@ -60,7 +62,7 @@ test('configuration.pr is retired (410 configuration_pr_removed) in favor of the
   const cfg = (await query(admin, 'get_effective_config', target)).value;
   assert.equal(cfg.workflows, undefined);
   assert.ok(typeof cfg.manager?.prompt?.effective === 'string');
-  h.store.run("UPDATE repository_rule_sources SET files=? WHERE repository_id='101'",
+  await seedTable(h.store, "UPDATE repository_rule_sources SET files=? WHERE repository_id='101'",
     JSON.stringify({ '.agents/skills/review/SKILL.md': 'Original prompt', '.agents/skills/release-notes/SKILL.md': 'Release notes skill text.' }));
   const updatedCfg = (await query(admin, 'get_effective_config', target)).value;
   assert.equal(updatedCfg.skills.length, 2);
@@ -76,7 +78,7 @@ test('configuration.pr is retired (410 configuration_pr_removed) in favor of the
   });
   const seed = await command(admin, 'project.update', target, { review_language: 'zh' }, 'seed-cmd');
   assert.equal(seed.value.state, 'succeeded');
-  const seedRow = h.store.get('SELECT * FROM management_commands WHERE id=?', seed.value.id);
+  const seedRow = copyGet(h.store, 'SELECT * FROM management_commands WHERE id=?', seed.value.id);
   const rev = (await query(admin, 'get_effective_config', target)).value.revision;
   const legacyArgs = { path: '.agents/skills/review/SKILL.md', content: 'Revised prompt' };
   const cmdPayload = {
@@ -88,7 +90,7 @@ test('configuration.pr is retired (410 configuration_pr_removed) in favor of the
     source_conversation: 'legacy-conv',
     source_message: 'legacy-msg',
   };
-  h.store.run(
+  await seedTable(h.store,
     `INSERT INTO management_commands(id,principal_id,tenant_id,project_id,channel,operation,target,arguments,expected_revision,idempotency_key,parameter_hash,authorization_revision,execution_fence,source_conversation,source_message,state,before_revision,created_at,updated_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     legacyId,

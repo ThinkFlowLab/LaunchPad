@@ -7,7 +7,6 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { Docker } from '../../../manager/docker.mjs';
 import { Projects } from '../../../manager/projects.mjs';
@@ -17,6 +16,7 @@ import { DockerComputeDriver } from '../../../manager/compute-driver.mjs';
 import { RunnerClient } from '../../../manager/runner-client.mjs';
 import { sshString } from '../../../runner/ssh-agent.mjs';
 import { FakeDocker } from '../../fixtures/fake-docker.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 
 const opId = () => randomBytes(24).toString('hex');
 const gate = fileURLToPath(new URL('../../../runner/ssh-gate.mjs', import.meta.url));
@@ -71,7 +71,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   docker.volumeName = async () => null;
   docker.runnerClient = () => client;
   docker.runner = async (_container, input, timeout) => { docker.runs.push(input); return client.execute(input, { timeoutMs: timeout }); };
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'ssh1434', image: 'approved', runnerSockets: sockets });
+  const projects = new Projects({ db: await managerDatabase(t), data: dir, docker, deployment: 'ssh1434', image: 'approved', runnerSockets: sockets });
   undo.push(() => projects.shutdown());
   // Calls go through the manager's own HTTP routing (manager/server.mjs), which checks the body's fields.
   const managerToken = randomBytes(32);
@@ -120,9 +120,7 @@ test('the manager forwards a run\'s SSH grant only to the daemon, writes address
   assert.equal(readFileSync(join(computer, 'ssh-keys', target.id + '.pub'), 'utf8'), `ssh-ed25519 ${key} build-box\n`);
 
   // Neither the ledger, its trajectory files nor the runner journal keep the grant; a replay answers without it.
-  const ledger = new DatabaseSync(join(dir, 'manager.sqlite'), { readOnly: true });
-  undo.push(() => ledger.close());
-  assert.ok(!JSON.stringify(ledger.prepare('SELECT * FROM operations').all()).includes(grant));
+  assert.ok(!JSON.stringify(await projects.db.sql`SELECT * FROM operations`).includes(grant));
   const files = [];
   const walk = path => { for (const entry of readdirSync(path, { withFileTypes: true })) entry.isDirectory() ? walk(join(path, entry.name)) : files.push(join(path, entry.name)); };
   walk(dir);
@@ -275,7 +273,7 @@ test('assistant computers seal /run/bot-runner, forward validated SSH grants, cl
     return res;
   };
 
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'acssh1436', image: 'approved', runnerSockets: sockets });
+  const projects = new Projects({ db: await managerDatabase(t), data: dir, docker, deployment: 'acssh1436', image: 'approved', runnerSockets: sockets });
   undo.push(() => projects.shutdown());
   const assistants = new AssistantComputers({
     docker,
@@ -487,9 +485,9 @@ test('writeSshConfig and prepareRunnerSocketDir keep group-readable modes (0640/
   const dir = mkdtempSync(join(tmpdir(), 'mgr-ssh-umask-')), sockets = join(dir, 'sockets');
   mkdirSync(sockets, { recursive: true, mode: 0o770 });
   const docker = new FakeDocker();
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'sshumask', image: 'approved', runnerSockets: sockets });
+  const projects = new Projects({ db: await managerDatabase(t), data: dir, docker, deployment: 'sshumask', image: 'approved', runnerSockets: sockets });
   const previousUmask = process.umask(0o077);
-  t.after(async () => {
+  projects.db.beforeClose(async () => {
     process.umask(previousUmask);
     await projects.shutdown();
     rmSync(dir, { recursive: true, force: true });

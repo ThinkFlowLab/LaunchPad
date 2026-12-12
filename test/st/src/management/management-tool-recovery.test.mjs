@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { managementFixture, settled, toolResults } from '../../../fixtures/management-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // Local model protocol fixtures verify transport/service behavior; they do not measure model language quality.
 const respond = (res, message) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } })); };
@@ -70,15 +72,15 @@ test('an authorization refusal comes back to the model and the turn continues', 
 
 test('a business-state 409 comes back to the model and the turn continues', async t => {
   const f = await managementFixture(t);
-  f.h.store.run("UPDATE policies SET enabled=0 WHERE repository_id='101'");
-  const before = f.h.store.get("SELECT count(*) n FROM management_commands").n;
+  await seed(f.h.store, "UPDATE policies SET enabled=0 WHERE repository_id='101'");
+  const before = copyGet(f.h.store, "SELECT count(*) n FROM management_commands").n;
   f.modelState.respond = async (body, res) => {
     if (!toolResults(body).length) return respond(res, { role: 'assistant', content: null, tool_calls: [{ id: 'fixture-disabled', type: 'function', function: { name: 'management_command', arguments: JSON.stringify({ operation: 'manager.update', target: { project_id: '101' }, arguments: { prompt: '新的默认提示词' }, expected_revision: 'stale-anchor' }) } }] });
     reply(res, '项目 101 已停用，需要先启用。');
   };
   const w = await web(f, '把提示词改掉');
   assert.ok(w.history.events.some(e => e.type === 'tool_error' && e.data.error === 'project_disabled'));
-  assert.equal(f.h.store.get("SELECT count(*) n FROM management_commands").n, before, 'the refused command records nothing');
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_commands").n, before, 'the refused command records nothing');
   assert.equal(w.history.messages[0].state, 'completed', w.history.messages[0].error);
   assert.equal(JSON.parse(toolMessages(f.requests[1])[0].content).error, 'project_disabled');
 });

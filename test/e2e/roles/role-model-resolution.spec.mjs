@@ -4,6 +4,8 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { goRolePage, openRoleFormAdvanced } from '../helpers/open-role-advanced.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function prepared(page) {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
@@ -30,7 +32,7 @@ const fact = (page, caption) => panel(page).locator('dt').filter({ hasText: new 
 test('project default inheritance and explicit role models use saved configuration without saving drafts or snapshots', async ({ page }) => {
   const { h, admin, models, revision } = await prepared(page), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
-    const before = h.store.get('SELECT COUNT(*) AS n FROM role_snapshots').n;
+    const before = copyGet(h.store, 'SELECT COUNT(*) AS n FROM role_snapshots').n;
     await read(page).click(); await expect(fact(page, '模型来源')).toHaveText('项目默认'); await expect(fact(page, '模型名称')).toHaveText('Project base');
     await (await promptEditor(page, '角色提示词')).fill('Retain the local unsaved prompt.');
     await page.getByLabel('dev 模型', { exact: true }).selectOption(models[1].id);
@@ -43,7 +45,7 @@ test('project default inheritance and explicit role models use saved configurati
     await goRolePage(page, { role: 'Reviewer' }); await openRoleFormAdvanced(page); await read(page).click();
     await expect(fact(page, '模型来源')).toHaveText('角色'); await expect(fact(page, '模型名称')).toHaveText('Role fixed');
     expect((await admin('/api/repositories/101/roles')).value.revision).toBe(revision);
-    expect(h.store.get('SELECT COUNT(*) AS n FROM role_snapshots').n).toBe(before); expect(h.store.get('SELECT COUNT(*) AS n FROM tasks').n).toBe(0); expect(errors).toEqual([]);
+    expect(copyGet(h.store, 'SELECT COUNT(*) AS n FROM role_snapshots').n).toBe(before); expect(copyGet(h.store, 'SELECT COUNT(*) AS n FROM tasks').n).toBe(0); expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
 
@@ -52,7 +54,7 @@ test('withdrawn role models and changed configuration do not show a substitute o
   try {
     await goRolePage(page, { role: 'Reviewer' }); await openRoleFormAdvanced(page);
     await read(page).click(); await expect(fact(page, '模型名称')).toHaveText('Role fixed');
-    h.store.run('UPDATE models SET api_key=NULL WHERE id=?', models[1].id);
+    await seed(h.store, 'UPDATE models SET api_key=NULL WHERE id=?', models[1].id);
     await read(page).click(); await expect(panel(page).getByRole('status')).toContainText('解析失败，当前结果未知'); await expect(panel(page).locator('dd')).toHaveCount(0);
     await goRolePage(page, { role: 'dev' }); await openRoleFormAdvanced(page);
     await read(page).click(); await expect(fact(page, '模型名称')).toHaveText('Project base');

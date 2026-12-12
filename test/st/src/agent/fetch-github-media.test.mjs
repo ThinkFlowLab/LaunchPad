@@ -20,12 +20,14 @@ import {
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../../../runner/command-policy.mjs';
 import { workspace as runnerWorkspace } from '../../../../runner/workspace.mjs';
 import { sanitizeTrajectoryInput } from '../../../../manager/projects.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAZkAAAAASUVORK5CYII=', 'base64');
 const mp4 = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
 const publicLookup = async () => [{ address: '140.82.121.4', family: 4 }];
 
-function setupTaskWorkspace(f, workspaceId) {
+async function setupTaskWorkspace(f, workspaceId) {
   const wsRoot = join(f.h.directory, 'runner-tasks');
   const gitRoot = join(f.h.directory, 'runner-git');
   const notesRoot = join(f.h.directory, 'runner-notes');
@@ -34,12 +36,11 @@ function setupTaskWorkspace(f, workspaceId) {
   mkdirSync(notesRoot, { recursive: true });
   mkdirSync(worktreesRoot, { recursive: true });
   mkdirSync(join(wsRoot, workspaceId, 'repo'), { recursive: true });
-  f.h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,workspace_id) VALUES(?,'101','task.request','running','Fetch media',1,?)",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,workspace_id) VALUES(?,'101','task.request','running','Fetch media',1,?)",
     'task-' + workspaceId.slice(0, 8),
     workspaceId,
   );
-  const task = f.h.store.get('SELECT * FROM tasks WHERE workspace_id=?', workspaceId);
+  const task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE workspace_id=?', workspaceId);
   const manager = {
     async call(_method, _path, { request }) {
       try {
@@ -57,25 +58,25 @@ function setupTaskWorkspace(f, workspaceId) {
 test('fetch_github_media Path A maps same-repo /pr-media/<token> locally with zero outbound network, enforcing repo/installation/scope isolation', async t => {
   const f = await releaseFixture(t);
   assert.ok(workspaceRepositoryTools.some(tool => tool.function.name === 'fetch_github_media'));
-  f.h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test' }));
+  await f.h.store.settings.set('onboarding.public', { origin: 'https://bot.example.test' });
 
   // Register hosted image and video for repo 101, and a second hosted image for another repo 202.
-  const imgBlob = f.h.store.trajectories.putBlob(png.toString('base64'), '101').$blob;
-  const vidBlob = f.h.store.trajectories.putBlob(mp4.toString('base64'), '101').$blob;
-  const imgToken = registerHostedMedia(f.h.store, '101', imgBlob, 'png', png.length);
-  const vidToken = registerHostedMedia(f.h.store, '101', vidBlob, 'mp4', mp4.length);
+  const imgBlob = (await f.h.store.trajectories.putBlob(png.toString('base64'), '101')).$blob;
+  const vidBlob = (await f.h.store.trajectories.putBlob(mp4.toString('base64'), '101')).$blob;
+  const imgToken = await registerHostedMedia(f.h.store, '101', imgBlob, 'png', png.length);
+  const vidToken = await registerHostedMedia(f.h.store, '101', vidBlob, 'mp4', mp4.length);
 
   // Repo 202 is already registered by releaseFixture; attach a hosted blob owned by repo 202.
-  const otherBlob = f.h.store.trajectories.putBlob(png.toString('base64'), '202').$blob;
-  const otherToken = registerHostedMedia(f.h.store, '202', otherBlob, 'png', png.length);
+  const otherBlob = (await f.h.store.trajectories.putBlob(png.toString('base64'), '202')).$blob;
+  const otherToken = await registerHostedMedia(f.h.store, '202', otherBlob, 'png', png.length);
 
   // Switch repo 101 to a bot_account and leave GitHub API completely unreachable (proves zero network + no github_read_token).
-  f.h.store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('pat-acc','pat','bot_account',NULL,?,'now')", f.h.store.secrets.seal({ token: 'pat-secret' }, 'account:pat-acc'));
-  f.h.store.run("UPDATE repositories SET account_id='pat-acc' WHERE id='101'");
+  await seed(f.h.store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('pat-acc','pat','bot_account',NULL,?,'now')", f.h.store.secrets.seal({ token: 'pat-secret' }, 'account:pat-acc'));
+  await seed(f.h.store, "UPDATE repositories SET account_id='pat-acc' WHERE id='101'");
 
   const workspaceId = randomWorkspaceId();
-  const { wsRoot, workspace, redactor } = setupTaskWorkspace(f, workspaceId);
-  const repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const { wsRoot, workspace, redactor } = await setupTaskWorkspace(f, workspaceId);
+  const repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   let scopes = ['actions']; // Missing issues / pull_requests / contents
   const tokens = new ReadTokens(f.h.store, repo, redactor, async () => {}, 'http://127.0.0.1:1', ['issues', 'pull_requests', 'contents', 'actions'], () => scopes);
   let writable = false;
@@ -124,15 +125,15 @@ test('fetch_github_media Path A maps same-repo /pr-media/<token> locally with ze
   assert.equal((await explorer.execute('fetch_github_media', { url: `https://bot.example.test/pr-media/${imgToken}?x=1` })).error, 'hosted_media_not_found');
 
   // 6. Byte-length mismatch fails closed.
-  f.h.store.run('UPDATE hosted_pr_media SET bytes=? WHERE repository_id=?', png.length + 10, '101');
+  await seed(f.h.store, 'UPDATE hosted_pr_media SET bytes=? WHERE repository_id=?', png.length + 10, '101');
   assert.equal((await explorer.execute('fetch_github_media', { url: `/pr-media/${imgToken}` })).error, 'hosted_media_not_found');
 });
 
 test('fetch_github_media Path B enforces GitHub domain allowlist, SSRF/redirect/auth rules, private HTML resolution, Contents raw API and F2 streaming limits', async t => {
   const f = await releaseFixture(t);
   const workspaceId = randomWorkspaceId();
-  const { wsRoot, workspace, redactor } = setupTaskWorkspace(f, workspaceId);
-  const repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const { wsRoot, workspace, redactor } = await setupTaskWorkspace(f, workspaceId);
+  const repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
 
   // Pure SSRF IP & URL classifier checks.
   for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.5', '169.254.169.254', '100.64.0.1', '::1', 'fc00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:169.254.169.254']) {

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { Projects } from '../../../manager/projects.mjs';
 import { ManagerError } from '../../../manager/docker.mjs';
 import { FakeDocker } from '../../fixtures/fake-docker.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 import { fail } from '../../../dist/core/security.js';
 import { RuleService } from '../../../dist/rules/service.js';
 import { consoleSave } from '../helpers/console-save.mjs';
@@ -102,7 +103,9 @@ test.describe('computer-defaults', () => {
     // The real manager project logic over a Docker stand-in with an 8-CPU, 32 GiB host.
     const directory = mkdtempSync(join(tmpdir(), 'computer-defaults-')), docker = new FakeDocker();
     docker.info = { NCPU: 8, MemTotal: 32768 * mib };
-    const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
+    const teardown = [], db = await managerDatabase({ after: step => teardown.push(step) });
+    const projects = new Projects({ db, data: directory, docker, deployment: 'fixture', image: 'approved' });
+    db.beforeClose(() => projects.trajectories.settle());
     const route = async (method, path, input) => {
       if (path === '/v1/defaults') return method === 'PUT' ? projects.setDefaults(input) : projects.defaultsView();
       const [, repo, action] = /^\/v1\/projects\/(\d+)(?:\/(\w+))?$/.exec(path);
@@ -130,10 +133,10 @@ test.describe('computer-defaults', () => {
       await cpu.selectOption('4'); await defaults.locator('select[name=memory_mb]').selectOption('8192');
       await defaults.getByRole('button', { name: '保存', exact: true }).click();
       await expect(defaults).toContainText('已保存：新建的虚拟电脑立即使用，已有的在空闲时重建');
-      expect(projects.resourceDefaults()).toEqual({ cpus: 4, memory_mb: 8192, pids: 1024, tmp_mb: 4096 });
+      expect(await projects.resourceDefaults()).toEqual({ cpus: 4, memory_mb: 8192, pids: 1024, tmp_mb: 4096 });
       // Saving reconciles at once; no task runs on 101, so it is rebuilt with the new defaults.
       await expect.poll(() => [host().NanoCpus, host().Memory]).toEqual([4e9, 8192 * mib]);
-      expect(projects.describe('101').computer.resources_pending).toBe(false);
+      expect((await projects.describe('101')).computer.resources_pending).toBe(false);
 
       // The project resource override form leaves resources that follow the default empty; a value of its own stays when the default changes.
       await page.goto(h.admin + '/#/projects/101/machine');
@@ -141,15 +144,15 @@ test.describe('computer-defaults', () => {
       await expect(cores).toHaveValue(''); await expect(cores).toHaveAttribute('placeholder', '留空使用全局默认（4）');
       await cores.fill('3'); await consoleSave(page).click();
       await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-      await expect.poll(() => [projects.own('101').cpus, host().NanoCpus]).toEqual([3, 3e9]);
+      await expect.poll(async () => [(await projects.own('101')).cpus, host().NanoCpus]).toEqual([3, 3e9]);
       await expect(cores).toHaveValue('3');
       await cores.fill(''); await consoleSave(page).click();
       await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-      await expect.poll(() => [projects.own('101').cpus, host().NanoCpus]).toEqual([undefined, 4e9]);
+      await expect.poll(async () => [(await projects.own('101')).cpus, host().NanoCpus]).toEqual([undefined, 4e9]);
 
       await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/settings/work-computers'); await expect(defaults).toContainText('8 CPU');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(errors).toEqual([]);
-    } finally { await h.stop(); projects.db.close(); rmSync(h.directory, { recursive: true, force: true }); rmSync(directory, { recursive: true, force: true }); }
+    } finally { await h.stop(); for (const step of teardown) await step(); rmSync(h.directory, { recursive: true, force: true }); rmSync(directory, { recursive: true, force: true }); }
   });
 });

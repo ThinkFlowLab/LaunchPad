@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   classifyGithubRequest,
   configureGithubPacing,
@@ -220,47 +220,48 @@ test('GithubPacer aborts queued followers without invoking fn when an active blo
   assert.equal(secondCalled, false, 'queued follower must never send into an active rate limit');
 });
 
-test('parseRetryAfterMs handles seconds and HTTP-date; silent secondary refusals escalate exponentially and reset on 2xx', t => {
+test('parseRetryAfterMs handles seconds and HTTP-date; silent secondary refusals escalate exponentially and reset on 2xx', async t => {
   const now = Date.parse('2026-12-05T10:00:00.000Z');
   assert.equal(parseRetryAfterMs('45', now), 45_000);
   assert.equal(parseRetryAfterMs('Sat, 05 Dec 2026 10:02:00 GMT', now), 120_000);
   assert.equal(parseRetryAfterMs('invalid-date', now), null);
 
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
   const bucket = installationBucket('acc-1', '99', 'org-exp');
 
   // Consecutive silent secondary refusals without Retry-After escalate 1m -> 2m -> 4m -> 8m -> 15m.
   const backoffsMin = [];
   for (let i = 0; i < 5; i++) {
-    const res = refused(store, bucket, new Headers(), now + i * 1000, 'core');
+    const res = await refused(store, bucket, new Headers(), now + i * 1000, 'core');
     assert.equal(res.reported, false);
     backoffsMin.push(Math.round((res.until - (now + i * 1000)) / 60_000));
   }
   assert.deepEqual(backoffsMin, [1, 2, 4, 8, 15]);
-  assert.ok(blockedUntil(store, bucket, now) >= now + 15 * 60_000);
+  assert.ok(await blockedUntil(store, bucket, now) >= now + 15 * 60_000);
 
   // A successful 200 response resets the secondary strike counter back to 1m.
-  observe(store, bucket, new Headers({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(Math.floor((now + 3600_000) / 1000)) }), 200);
-  const resetAfterOk = refused(store, bucket, new Headers(), now + 10_000, 'core');
+  await observe(store, bucket, new Headers({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(Math.floor((now + 3600_000) / 1000)) }), 200);
+  const resetAfterOk = await refused(store, bucket, new Headers(), now + 10_000, 'core');
   assert.equal(Math.round((resetAfterOk.until - (now + 10_000)) / 60_000), 1);
 });
 
 test('finishInstallationSync aligns retry next_attempt with active github_rate_limits cooldown', async t => {
   const { claimInstallationSync, finishInstallationSync } = await import('../../../../dist/installations/projection.js');
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc-rl','app','github_app','{}','2026-12-05T00:00:00Z')");
-  const claim = claimInstallationSync(store, 'acc-rl');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-rl','app','github_app','1','{}','2026-12-05T00:00:00Z')");
+  const claim = await claimInstallationSync(store, 'acc-rl');
   assert.ok(claim);
   const now = Date.now();
   const bucket = installationBucket('acc-rl', '88', 'acme');
-  refused(store, bucket, new Headers({ 'retry-after': '180' }), now, 'core');
-  finishInstallationSync(store, claim, new Error('github_http_429'));
-  const job = store.get('SELECT state,next_attempt,last_error FROM installation_sync_jobs WHERE account_id=?', 'acc-rl');
+  await refused(store, bucket, new Headers({ 'retry-after': '180' }), now, 'core');
+  await finishInstallationSync(store, claim, new Error('github_http_429'));
+  const [job] = await store.pg.sql`SELECT state,next_attempt,last_error FROM account_syncs WHERE account_id=${'acc-rl'}`;
   assert.equal(job.state, 'retry');
   assert.equal(job.last_error, 'github_http_429');
-  assert.ok(job.next_attempt >= now + 175_000, `expected next_attempt >= now+175s, got delta ${job.next_attempt - now}ms`);
+  const nextAttempt = job.next_attempt.getTime();
+  assert.ok(nextAttempt >= now + 175_000, `expected next_attempt >= now+175s, got delta ${nextAttempt - now}ms`);
 });
 
 test('GithubPacer overview aggregates 60-minute timeline, reads/writes, deferred/blocked counts, and bucket states', async () => {

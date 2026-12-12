@@ -1,7 +1,9 @@
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { promptEditor, promptReading } from '../helpers/prompt-editor.mjs';
 import { openModelCatalog } from '../helpers/open-model-folds.mjs';
-import{test,expect}from'@playwright/test';import{ rmSync }from'node:fs';import{harness,setup,account,repository,testPassword}from'../../fixtures/helpers.mjs';import{RuleService}from'../../../dist/rules/service.js';import{managerPrompt,saveManager}from'../../../dist/dispatch/settings.js';import{TaskEngine}from'../../../dist/agent/engine.js';import{Onboarding}from'../../../dist/onboarding/service.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+import{test,expect}from'@playwright/test';import{ rmSync }from'node:fs';import{harness,setup,account,repository,testPassword}from'../../fixtures/helpers.mjs';import{RuleService}from'../../../dist/rules/service.js';import{readManagerPrompt,saveManager}from'../../../dist/dispatch/settings.js';import{TaskEngine}from'../../../dist/agent/engine.js';import{Onboarding}from'../../../dist/onboarding/service.js';
 
 test('项目保存、规则刷新、未启动仓库、任务过程及390px导航提供可核验反馈',async({page})=>{
  const computer={cpus:2,memory_mb:4096,pids:512,tmp_mb:128,egress:true,packages:[],env:{},setup_script:'',network_policy:'internet egress'};
@@ -9,18 +11,18 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
  const h=await harness(undefined,manager,store=>({engine:new TaskEngine(store,manager),onboarding:onboard=new Onboarding(store)})),{admin,password}=await setup(h),a=await account(admin),errors=[];page.on('pageerror',e=>errors.push(e.message));
  try{
   await repository(admin,a.id,'101');await repository(admin,a.id,'202');await admin('/api/repositories/202/policy','PATCH',{enabled:false});
-  h.store.run('INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)',a.id,'303','fixture/new-project','10','fixture',new Date().toISOString());
+  await seed(h.store, 'INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)',a.id,'303','fixture/new-project','10','fixture',new Date().toISOString());
   const model=(await admin('/api/models','POST',{repository_id:null,api_url:'https://model.invalid/a-long-but-visible-api-path/v1',api_key:testPassword(),model_name:'Visible model name'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id,review_enabled:true});
   // The review rule is the Manager's section and the label a project setting (#935); the repository's .bot/ files are names only.
-  const current=managerPrompt(h.store,'101');saveManager(h.store,'101',{expected_revision:current.revision,prompt:current.content+'\n\nConsole-only directive'},null,'test');
-  h.store.run("UPDATE policies SET rule_overrides=? WHERE repository_id='101'",JSON.stringify({'.bot/rules/issue-review.md':'Console-only directive'}));
+  const current=await readManagerPrompt(h.store,'101');await saveManager(h.store,'101',{expected_revision:current.revision,prompt:current.content+'\n\nConsole-only directive'},null,'test');
+  await seed(h.store, "UPDATE policies SET rule_overrides=? WHERE repository_id='101'",JSON.stringify({'.bot/rules/issue-review.md':'Console-only directive'}));
   await admin('/api/repositories/101/policy','PATCH',{review_label:'console-label'});
   const rules=new RuleService(h.store,manager);rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.bot/rules/pr-review.md':'','.bot/computer.yaml':''});
-  onboard.save('public',{origin:'https://hooks.invalid'});onboard.save('app',{slug:'fixture-app',account_id:a.id,installations:1});onboard.save('model',model.id);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha) VALUES('timeline','101','review.pr','succeeded','Review',7,'done',?)",'a'.repeat(40));
-  for(const [i,event]of [{type:'model',step:1,content:'Inspected code'},{type:'model',content:'Ready to finish'},{type:'tool',name:'create_pull_request',arguments:{summary:'Fixed the requested behavior',test_command:'npm test'},result:{finished:true}}].entries())h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)','log'+i,'timeline',JSON.stringify(event),new Date().toISOString());
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,error_code) VALUES('head-wait','101','development.pr','waiting_pr_head','Wait for pushed commit',8,'publish','pr_head_pending')");h.store.run("INSERT INTO development_candidates VALUES('head-wait',?)",JSON.stringify({remote_sha:'c'.repeat(40)}));
+  await onboard.save('public',{origin:'https://hooks.invalid'});await onboard.save('app',{slug:'fixture-app',account_id:a.id,installations:1});await onboard.save('model',model.id);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha) VALUES('timeline','101','review.pr','succeeded','Review',7,'done',?)",'a'.repeat(40));
+  for(const [i,event]of [{type:'model',step:1,content:'Inspected code'},{type:'model',content:'Ready to finish'},{type:'tool',name:'create_pull_request',arguments:{summary:'Fixed the requested behavior',test_command:'npm test'},result:{finished:true}}].entries())await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)','log'+i,'timeline',JSON.stringify(event),new Date().toISOString());
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,error_code) VALUES('head-wait','101','development.pr','waiting_pr_head','Wait for pushed commit',8,'publish','pr_head_pending')");await seed(h.store, "INSERT INTO development_candidates VALUES('head-wait',?)",JSON.stringify({remote_sha:'c'.repeat(40)}));
   await h.hook(a.path,a.secret,'linked',{repository:{id:101},action:'opened',issue:{number:9,title:'Review'}});
   await h.hook(a.path,a.secret,'draft',{repository:{id:101},action:'opened',pull_request:{number:10,draft:true,head:{sha:'b'.repeat(40)}}},{'X-GitHub-Event':'pull_request'});
   await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});await h.hook(a.path,a.secret,'label',{repository:{id:101},action:'labeled',issue:{number:9}});
@@ -31,7 +33,7 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   await expect(prompt).toHaveValue(/Console-only directive/);
   await promptEditor(page,'Manager 提示词');await prompt.fill((await prompt.inputValue()).replace('Console-only directive','Edited console directive'));await savePrompt.click();
   await expect(page.getByText('已保存 Manager 提示词',{exact:true})).toBeVisible();
-  expect(JSON.parse(h.store.get("SELECT rule_overrides FROM policies WHERE repository_id='101'").rule_overrides)['.bot/rules/issue-review.md']).toBe('Console-only directive');
+  expect(JSON.parse(copyGet(h.store, "SELECT rule_overrides FROM policies WHERE repository_id='101'").rule_overrides)['.bot/rules/issue-review.md']).toBe('Console-only directive');
   await page.route('**/api/repositories/101/manager',route=>route.fulfill({status:400,contentType:'application/json',body:'{"error":"invalid_manager_prompt"}'}));
   await prompt.fill('Keep this failed draft');await savePrompt.click();
   await expect(page.locator('#project-page')).toContainText('invalid_manager_prompt');await page.unroute('**/api/repositories/101/manager');

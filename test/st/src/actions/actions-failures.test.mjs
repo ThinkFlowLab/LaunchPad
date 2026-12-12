@@ -1,3 +1,4 @@
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -13,10 +14,11 @@ import { applyDecision, dispatchContext } from '../../../../dist/dispatch/store.
 import { grantedWrites, setGrant } from '../../../../dist/tasks/grants.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
-import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { appEvents } from '../../../../dist/github/client.js';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 
 const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 const head = 'a'.repeat(40), at = '2026-11-04T01:00:00Z';
@@ -113,26 +115,27 @@ async function fixture(t, options = {}) {
   configureDispatch(null);
   t.after(() => configureDispatch(ruleDecider));
   let service = new ActionsFailures(h.store, apiUrl);
-  const scan = async () => { h.store.run('UPDATE actions_failure_scans SET next_scan=0'); await service.tick(); };
+  const scan = async () => { await seed(h.store, 'UPDATE actions_failure_scans SET next_scan=0'); await service.tick(); };
   // One five-second tick as the timer runs it, without making the scan due.
   const poll = () => service.tick();
   const dispatch = async decide => {
-    for (const event of h.store.all("SELECT * FROM dispatch_events WHERE type='actions.run_failed' AND state='pending' ORDER BY rowid")) {
-      applyDecision(h.store, event, await decide(h.store, event, apiUrl), null);
+    for (const event of copyAll(h.store, "SELECT * FROM dispatch_events WHERE type='actions.run_failed' AND state='pending' ORDER BY rowid")) {
+      await applyDecision(h.store, event, await decide(h.store, event, apiUrl), null);
     }
   };
+  const dispatchPending = () => dispatch((_store, event) => ({ decision: 'create', option_ids: [], role: 'dev', writes: ['github', 'actions_rerun'], reason: event.summary }));
   const tick = async () => {
     await scan();
-    await dispatch((_store, event) => ({ decision: 'create', option_ids: [], role: 'dev', writes: ['github', 'actions_rerun'], reason: event.summary }));
+    await dispatchPending();
     await scan();
   };
   const hook = (r = state.runs[0], delivery = 'actions-' + Math.random()) => h.hook(a.path, a.secret, delivery, { action: 'completed', repository: { id: 101 }, workflow_run: r }, { 'X-GitHub-Event': 'workflow_run' });
   const restart = async () => { await service.close(); await h.stop(); await h.start(); service = new ActionsFailures(h.store, apiUrl); };
   const reruns = () => state.requests.filter(r => r.method === 'POST' && r.path.endsWith('/rerun-failed-jobs'));
-  const events = () => h.store.all("SELECT * FROM dispatch_events WHERE type='actions.run_failed' ORDER BY rowid");
-  const tasks = () => h.store.all("SELECT t.* FROM tasks t JOIN task_events l ON l.task_id=t.id JOIN dispatch_events e ON e.id=l.event_id WHERE e.type='actions.run_failed' ORDER BY t.rowid");
+  const events = () => copyAll(h.store, "SELECT * FROM dispatch_events WHERE type='actions.run_failed' ORDER BY rowid");
+  const tasks = () => copyAll(h.store, "SELECT t.* FROM tasks t JOIN task_events l ON l.task_id=t.id JOIN dispatch_events e ON e.id=l.event_id WHERE e.type='actions.run_failed' ORDER BY t.rowid");
   const write = (task = tasks()[0]) => grantedTaskWrite(h.store, task, new Redactor(), async () => {}, apiUrl);
-  return { state, h, a, admin, policy, hook, tick, scan, poll, restart, reruns, apiUrl, modelRequests, events, tasks, write };
+  return { state, h, a, admin, policy, hook, tick, scan, poll, dispatchPending, restart, reruns, apiUrl, modelRequests, events, tasks, write };
 }
 
 
@@ -147,18 +150,18 @@ test('the Manager dispatches a default-branch failure and the task can file or r
   await f.hook();
   await f.scan();
   const event = f.events()[0];
-  scriptedRoles(f.h.store, '101');
-  const context = dispatchContext(f.h.store, event);
+  await scriptedRoles(f.h.store, '101');
+  const context = await dispatchContext(f.h.store, event);
   const decision = await managerDecision(f.h.store, context, f.apiUrl);
   assert.equal(decision.role, null);
   assert.equal(decision.suggested_role, 'dev');
   assert.deepEqual(decision.target, { type: 'commit', ref: head });
-  applyDecision(f.h.store, event, decision, null);
+  await applyDecision(f.h.store, event, decision, null);
   const task = f.tasks()[0], input = JSON.parse(task.input);
   assert.equal(task.kind, 'task.request');
   assert.equal(task.head_sha, head);
   assert.deepEqual(input.target, { type: 'commit', ref: head });
-  assert.deepEqual(grantedWrites(f.h.store, task.id), ['github', 'actions_rerun']);
+  assert.deepEqual(await grantedWrites(f.h.store, task.id), ['github', 'actions_rerun']);
   assert.equal(input.event_adapter, undefined);
   const runContext = JSON.parse(input.context_files['run.json']);
   assert.equal(runContext.run.branch, 'main');
@@ -178,9 +181,9 @@ test('the Manager dispatches a default-branch failure and the task can file or r
   const reply = await write('github_write', { method: 'POST', path: '/issues/1/comments', key: 'new-log', body: { body: '复查时确认归档缺少版本文件。' } });
   assert.equal(reply.status, 201, JSON.stringify(reply));
   assert.equal(f.state.comments.length, 1);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM actions_failure_reports').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM actions_failure_reports').n, 0);
   await f.scan();
-  assert.equal(f.h.store.get('SELECT state FROM actions_failure_attempts').state, 'done');
+  assert.equal(copyGet(f.h.store, 'SELECT state FROM actions_failure_attempts').state, 'done');
 });
 
 test('the generic rerun uses the failed attempt and honors its one-run budget, including historical sends', async t => {
@@ -194,10 +197,10 @@ test('the generic rerun uses the failed attempt and honors its one-run budget, i
   f.state.runs[0].run_attempt = 2;
   assert.equal((await write('rerun_failed_run', args)).error, 'actions_attempt_identity_changed');
   f.state.runs[0].run_attempt = 1;
-  f.h.store.run("UPDATE actions_failure_runs SET retry_state='unknown'");
+  await seed(f.h.store, "UPDATE actions_failure_runs SET retry_state='unknown'");
   assert.equal((await write('rerun_failed_run', args)).error, 'rerun_budget_exhausted');
   assert.equal(f.reruns().length, 0);
-  f.h.store.run("UPDATE actions_failure_runs SET retry_state='none'");
+  await seed(f.h.store, "UPDATE actions_failure_runs SET retry_state='none'");
   const results = await Promise.all([write('rerun_failed_run', args), write('rerun_failed_run', args)]);
   assert.equal(results.filter(result => result.rerun_requested).length, 1);
   assert.equal(results.filter(result => result.error === 'rerun_budget_exhausted').length, 1);
@@ -215,8 +218,8 @@ test('project and Manager permission changes fence delivery using standard grant
   await f.policy({ capability_ceiling: 'read' });
   assert.equal((await write('github_write', args)).error, 'delivery_not_granted');
   await f.policy({ capability_ceiling: 'comment' });
-  const configuration = roleConfiguration(f.h.store, '101'), manager = configuration.roles.find(role => role.role_id === 'manager');
-  saveConfiguration(f.h.store, '101', { expected_revision: configuration.revision, roles: [{
+  const configuration = (await liveRoleConfiguration(f.h.store, '101')), manager = configuration.roles.find(role => role.role_id === 'manager');
+  await saveConfiguration(f.h.store, '101', { expected_revision: configuration.revision, roles: [{
     role_id: 'manager', permissions: { ...manager.permissions, github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read' },
   }] }, 'fixture');
   assert.equal((await write('github_write', args)).error, 'delivery_not_granted');
@@ -232,7 +235,7 @@ test('a failure recorded before the ceiling dropped to comment is not dispatched
   await f.scan();
   const [event] = f.events(), decision = { decision: 'create', option_ids: [], role: 'dev', writes: ['github', 'actions_rerun'], reason: event.summary };
   await f.policy({ capability_ceiling: 'comment' });
-  applyDecision(f.h.store, event, decision, null);
+  await applyDecision(f.h.store, event, decision, null);
   assert.equal(f.tasks().length, 0);
   const [refusal] = JSON.parse(f.events()[0].refusals);
   assert.equal(refusal.code, 'capability_ceiling');
@@ -242,7 +245,7 @@ test('a failure recorded before the ceiling dropped to comment is not dispatched
   f.state.runs.push(run({ id: 801, workflow_id: 11, name: 'Release' }));
   await f.hook(f.state.runs[1]); await f.scan();
   const next = f.events().find(row => row.state === 'pending');
-  applyDecision(f.h.store, next, { ...decision, reason: next.summary }, null);
+  await applyDecision(f.h.store, next, { ...decision, reason: next.summary }, null);
   assert.equal(f.tasks().length, 1);
 });
 
@@ -251,22 +254,22 @@ test('a pending legacy decision is converted and stored history survives restart
   f.state.runs.push(run({ id: 801 }));
   await f.hook(f.state.runs[0]); await f.hook(f.state.runs[1]); await f.scan();
   const pending = f.events().find(e => e.event_key.endsWith(':800:1'));
-  f.h.store.run('UPDATE dispatch_events SET options=? WHERE id=?', JSON.stringify([
+  await seed(f.h.store, 'UPDATE dispatch_events SET options=? WHERE id=?', JSON.stringify([
     { id: 'analysis', work: 'actions.failures', default: true, spec: { type: 'event', kind: 'actions.failures', key: '800:1', sha: head, input: {} } },
   ]), pending.id);
   const history = JSON.stringify({ version: 2, evidence: [{ quote: 'Recorded before upgrade' }] });
-  f.h.store.run("UPDATE actions_failure_attempts SET classification='code',data=? WHERE run_id=801", history);
-  f.h.store.run("DELETE FROM dispatch_events WHERE event_key LIKE '%:801:1'");
-  f.h.store.run("INSERT INTO actions_failure_reports(id,repository_id,run_id,attempt,signature,classification,body,title) VALUES('prior','101',801,1,'fixture','code','Original text','Previous title')");
+  await seed(f.h.store, "UPDATE actions_failure_attempts SET classification='code',data=? WHERE run_id=801", history);
+  await seed(f.h.store, "DELETE FROM dispatch_events WHERE event_key LIKE '%:801:1'");
+  await seed(f.h.store, "INSERT INTO actions_failure_reports(id,repository_id,run_id,attempt,signature,classification,body,title) VALUES('prior','101',801,1,'fixture','code','Original text','Previous title')");
   await f.restart();
-  const result = applyDecision(f.h.store, pending, { decision: 'create', option_ids: ['analysis'], reason: 'Reuse old option', writes: ['issue'] }, null);
+  const result = await applyDecision(f.h.store, pending, { decision: 'create', option_ids: ['analysis'], reason: 'Reuse old option', writes: ['issue'] }, null);
   assert.equal(result.created.length, 1);
   assert.equal(f.tasks()[0].kind, 'task.request');
-  assert.deepEqual(grantedWrites(f.h.store, result.created[0]), ['github']);
+  assert.deepEqual(await grantedWrites(f.h.store, result.created[0]), ['github']);
   await f.scan();
-  const attempt = f.h.store.get('SELECT state,classification,data FROM actions_failure_attempts WHERE run_id=801');
+  const attempt = copyGet(f.h.store, 'SELECT state,classification,data FROM actions_failure_attempts WHERE run_id=801');
   assert.deepEqual({ ...attempt }, { state: 'done', classification: 'code', data: history });
-  assert.equal(f.h.store.get("SELECT body FROM actions_failure_reports WHERE id='prior'").body, 'Original text');
+  assert.equal(copyGet(f.h.store, "SELECT body FROM actions_failure_reports WHERE id='prior'").body, 'Original text');
   assert.equal(f.state.issues.length, 0);
   assert.equal(f.reruns().length, 0);
 });
@@ -284,14 +287,14 @@ test('a failed version-tag run of any workflow on the default branch history is 
     tags: { 'v1.2.3': { type: 'tag', sha: tagObject } }, tagObjects: { [tagObject]: { type: 'commit', sha: head } } });
   f.state.runs[0] = run({ name: 'Publish', head_branch: 'v1.2.3', event: 'push' });
   // The release page's record of this version: Actions failure handling neither reads it nor changes it.
-  f.h.store.run(`INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,data,created_at,updated_at)
+  await seed(f.h.store, `INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,data,created_at,updated_at)
     VALUES('release-v1.2.3','101','v1.2.3',?,'fixture','published',0,'{"detail":"release page record"}',?,?)`, head, at, at);
-  const releases = () => JSON.stringify(['project_releases', 'release_preflights', 'release_effects', 'release_observers', 'release_attempts'].map(table => f.h.store.all(`SELECT * FROM ${table}`)));
+  const releases = () => JSON.stringify(['project_releases', 'release_preflights', 'release_effects', 'release_attempts'].map(table => copyAll(f.h.store, `SELECT * FROM ${table}`)));
   const before = releases();
   // The same run delivered twice under one delivery id and once under another, then found again by the next scan.
   await f.hook(f.state.runs[0], 'tag-run'); await f.hook(f.state.runs[0], 'tag-run'); await f.hook(); await f.tick(); await f.hook(); await f.tick();
   // One event for the Manager, saying it is a version-tag run and naming the tag instead of a branch.
-  const events = f.h.store.all("SELECT * FROM dispatch_events WHERE type='actions.run_failed'");
+  const events = copyAll(f.h.store, "SELECT * FROM dispatch_events WHERE type='actions.run_failed'");
   assert.equal(events.length, 1); assert.equal(events[0].summary, 'Actions 运行失败（版本标签运行 v1.2.3）：Publish run 800 / attempt 1');
   const facts = JSON.parse(events[0].facts).run;
   assert.deepEqual([facts.tag_run, facts.tag, facts.branch, facts.workflow, facts.event, facts.head_sha], [true, 'v1.2.3', undefined, 'Publish', 'push', head]);
@@ -302,11 +305,11 @@ test('a failed version-tag run of any workflow on the default branch history is 
   assert.equal(tasks[0].kind, 'task.request'); assert.deepEqual(input.target, { type: 'commit', ref: head });
   assert.deepEqual(JSON.parse(input.context_files['run.json']).run, facts);
   assert.equal(f.state.issues.length, 0); assert.equal(f.reruns().length, 0);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM actions_failure_attempts WHERE state='done'").n, 1);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM actions_failure_attempts WHERE state='done'").n, 1);
   // The release side is untouched: the same records, no CI observation or release notes, no release request.
   assert.equal(releases(), before);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM tasks WHERE kind IN ('release.observe','release.notes')").n, 0);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='release.manual'").n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM tasks WHERE kind IN ('release.observe','release.notes')").n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM dispatch_events WHERE type='release.manual'").n, 0);
   assert.ok(!f.state.requests.some(r => r.path.includes('/releases')));
 });
 
@@ -325,10 +328,10 @@ test('tags off the default branch history, branches that are not tags and PR run
     run({ id: 824, name: 'Publish', event: 'push', head_branch: 'v1.2.3', pull_requests: [{ number: 1 }] })];
   f.state.custom = ({ path, send }) => { if (path.includes('/compare/' + other)) { send({ merge_base_commit: { sha: 'd'.repeat(40) } }); return true; } return false; };
   for (const r of f.state.runs) await f.hook(r); await f.tick();
-  assert.equal(f.h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='actions.run_failed'").n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM dispatch_events WHERE type='actions.run_failed'").n, 0);
   assert.equal(f.state.issues.length, 0); assert.equal(f.reruns().length, 0);
   assert.ok(!f.state.requests.some(r => r.path.endsWith('/logs')));
-  assert.equal(f.h.store.get("SELECT count(*) n FROM actions_failure_attempts WHERE state='done'").n, 5);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM actions_failure_attempts WHERE state='done'").n, 5);
   // PR runs are excluded before any lookup; only the tag that names the run's own commit is compared with the default branch.
   assert.ok(!f.state.requests.some(r => r.path.endsWith('/git/ref/tags/v1.2.3')));
   assert.deepEqual(f.state.requests.filter(r => r.path.includes('/compare/')).map(r => r.path.split('/compare/')[1]), [`${other}...main`]);
@@ -355,28 +358,34 @@ test('an installation without Actions access is reported as such, not as a missi
 test('activation does not backfill completed history; an older running workflow is followed to completion', async t => {
   const f = await fixture(t, { log: log('AssertionError: failed') });
   f.state.runs = [run({ id: 801, updated_at: '2026-01-01T00:00:00Z', created_at: '2026-01-01T00:00:00Z' }), run({ id: 802, status: 'in_progress', conclusion: null, created_at: '2026-01-01T00:00:00Z' })];
-  await f.tick(); assert.equal(f.state.issues.length, 0); assert.equal(f.h.store.get('SELECT run_id FROM actions_failure_runs').run_id, 802);
+  await f.tick(); assert.equal(f.state.issues.length, 0); assert.equal(copyGet(f.h.store, 'SELECT run_id FROM actions_failure_runs').run_id, 802);
   Object.assign(f.state.runs[1], { status: 'completed', conclusion: 'failure' }); await f.tick(); assert.equal(f.events().length, 1); assert.equal(f.events()[0].event_key, '101:actions.run_failed:802:1');
 });
 
 test('scan persists the current page, retries failed items, and never passes an unprocessed page across restart', async t => {
   const f = await fixture(t, { log: log('AssertionError: failed') }), created = new Date(Date.now() - 30_000).toISOString(); f.state.runs = Array.from({ length: scanPageSize + 1 }, (_, i) => run({ id: 800 + i, created_at: created }));
   let broken = true; f.state.custom = ({ path, send }) => { if (broken && path.endsWith('/actions/runs/801')) { send({}, 503); return true; } return false; };
-  await f.tick(); let scan = f.h.store.get('SELECT * FROM actions_failure_scans'); assert.equal(JSON.parse(scan.windows)[0].page, 1); assert.equal(JSON.parse(scan.page_data).index, 1);
+  await f.tick(); let scan = copyGet(f.h.store, 'SELECT * FROM actions_failure_scans'); assert.equal(JSON.parse(scan.windows)[0].page, 1); assert.equal(JSON.parse(scan.page_data).index, 1);
   // One scan finishes the first page (its runs wait for their analysis) and stops at the second.
-  assert.equal(f.events().length, 1); broken = false; await f.restart(); await f.scan(); scan = f.h.store.get('SELECT * FROM actions_failure_scans');
-  assert.equal(JSON.parse(scan.windows)[0].page, 2); await f.tick(); assert.equal(f.h.store.get('SELECT windows FROM actions_failure_scans').windows, '[]');
+  assert.equal(f.events().length, 1); broken = false; await f.restart(); await f.scan(); scan = copyGet(f.h.store, 'SELECT * FROM actions_failure_scans');
+  assert.equal(JSON.parse(scan.windows)[0].page, 2); await f.tick(); assert.equal(copyGet(f.h.store, 'SELECT windows FROM actions_failure_scans').windows, '[]');
   assert.equal(f.events().length, scanPageSize + 1); assert.equal(f.tasks().length, scanPageSize + 1);
 });
 
 test('overlapping workers and duplicate event/scan delivery create one investigation', async t => {
   const f = await fixture(t); await f.hook(f.state.runs[0], 'duplicate'); await f.hook(f.state.runs[0], 'duplicate');
-  await Promise.all([f.tick(), new ActionsFailures(f.h.store, f.apiUrl).tick()]); assert.equal(f.tasks().length, 1); assert.equal(f.h.store.get('SELECT count(*) n FROM actions_failure_attempts').n, 1);
+  const second = new ActionsFailures(f.h.store, f.apiUrl);
+  t.after(() => second.close());
+  await Promise.all([f.poll(), second.tick()]);
+  await f.dispatchPending();
+  assert.equal(f.events().length, 1);
+  assert.equal(f.tasks().length, 1);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM actions_failure_attempts WHERE state='done'").n, 1);
 });
 
 test('a policy disabled while reading evidence fences the outgoing write', async t => {
   const f = await fixture(t, { log: log('AssertionError: failed') });
-  f.state.custom = ({ path }) => { if (path.endsWith('/logs')) f.h.store.run('UPDATE policies SET actions_failures_enabled=0'); return false; };
+  f.state.custom = async ({ path }) => { if (path.endsWith('/logs')) await seed(f.h.store, 'UPDATE policies SET actions_failures_enabled=0'); return false; };
   await f.tick(); assert.equal(f.events().length, 0); assert.equal(f.state.issues.length, 0); assert.equal(f.reruns().length, 0);
 });
 
@@ -389,12 +398,12 @@ test('publication of an Actions code issue rechecks the label it started on, not
       return false;
     } });
     f.setBranch('ready'); await f.admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true, capability_ceiling: 'develop' });
-    f.store.run("UPDATE actions_failure_scans SET configured_at='2026-11-04T00:00:00Z'");
-    f.store.run("INSERT INTO actions_failure_issues VALUES('101',1,'fixture','code')");
-    const currentInput = JSON.parse(f.store.get('SELECT input FROM tasks WHERE id=?', f.taskId).input || '{}');
-    f.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...currentInput, generic: true, intent: 'development', target: { type: 'issue', number: 1 }, review: { product_defect: true, request_quote: 'Fix the assertion.' } }), f.taskId);
-    setGrant(f.store, f.store.get('SELECT * FROM tasks WHERE id=?', f.taskId), ['pull_request'], 'fixture', null);
-    recordBasis(f.store, f.taskId, { kind: 'label', label: 'bot-develop', labeled_by: 'alice' });
+    await seed(f.store, "UPDATE actions_failure_scans SET configured_at='2026-11-04T00:00:00Z'");
+    await seed(f.store, "INSERT INTO actions_failure_issues VALUES('101',1,'fixture','code')");
+    const currentInput = JSON.parse(copyGet(f.store, 'SELECT input FROM tasks WHERE id=?', f.taskId).input || '{}');
+    await seed(f.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...currentInput, generic: true, intent: 'development', target: { type: 'issue', number: 1 }, review: { product_defect: true, request_quote: 'Fix the assertion.' } }), f.taskId);
+    await setGrant(f.store, copyGet(f.store, 'SELECT * FROM tasks WHERE id=?', f.taskId), ['pull_request'], 'fixture', null);
+    await recordBasis(f.store, f.taskId, { kind: 'label', label: 'bot-develop', labeled_by: 'alice' });
     // A development started on the label rechecks the label first; assignees do not stop it, and the installation's missing workflow_run subscription stops before any write.
     const result = await f.run(); assert.equal(result.error_code, code, JSON.stringify(change));
     assert.deepEqual(writes, []);
@@ -404,12 +413,12 @@ test('publication of an Actions code issue rechecks the label it started on, not
 test('scan splits oversized windows before consuming a page and refuses to skip an overflowing second', async t => {
   const f = await fixture(t); let split = true;
   f.state.custom = ({ path, send }) => { if (path.endsWith('/actions/runs') && split) { split = false; send({ total_count: 1001, workflow_runs: [] }); return true; } return false; };
-  await f.scan(); assert.equal(JSON.parse(f.h.store.get('SELECT windows FROM actions_failure_scans').windows).length, 2); assert.equal(f.reruns().length, 0);
+  await f.scan(); assert.equal(JSON.parse(copyGet(f.h.store, 'SELECT windows FROM actions_failure_scans').windows).length, 2); assert.equal(f.reruns().length, 0);
   await f.restart(); await f.tick(); await f.tick(); assert.equal(f.events().length, 1);
   const second = Math.floor(Date.now() / 1000) - 40;
-  f.h.store.run('UPDATE actions_failure_scans SET windows=?,cursor=0,page_data=NULL', JSON.stringify([{ from: second, until: second, page: 1 }]));
+  await seed(f.h.store, 'UPDATE actions_failure_scans SET windows=?,cursor=0,page_data=NULL', JSON.stringify([{ from: second, until: second, page: 1 }]));
   f.state.custom = ({ path, send }) => { if (path.endsWith('/actions/runs')) { send({ total_count: 1001, workflow_runs: [] }); return true; } return false; };
-  await f.tick(); const state = f.h.store.get('SELECT * FROM actions_failure_scans'); assert.equal(state.error, 'actions_scan_window_overflow'); assert.equal(state.cursor, 0); assert.equal(JSON.parse(state.windows)[0].page, 1);
+  await f.tick(); const state = copyGet(f.h.store, 'SELECT * FROM actions_failure_scans'); assert.equal(state.error, 'actions_scan_window_overflow'); assert.equal(state.cursor, 0); assert.equal(JSON.parse(state.windows)[0].page, 1);
 });
 
 test('a person can rerun an untracked run and discovery finds the attempt without its webhook', async t => {
@@ -417,11 +426,11 @@ test('a person can rerun an untracked run and discovery finds the attempt withou
   const listings = () => f.state.requests.filter(r => r.path.endsWith('/actions/runs') && r.query.includes('per_page=100')).length;
   await f.tick();
   assert.equal(f.events().length, 1); assert.equal(listings(), 1);
-  assert.equal(f.h.store.get('SELECT tracking FROM actions_failure_runs').tracking, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT tracking FROM actions_failure_runs').tracking, 0);
   f.state.runs[0].run_attempt = 2;
   await f.tick();
   assert.equal(listings(), 1); assert.equal(f.events().length, 1);
-  f.h.store.run('UPDATE actions_failure_scans SET reconciled_at=0'); await f.tick();
+  await seed(f.h.store, 'UPDATE actions_failure_scans SET reconciled_at=0'); await f.tick();
   assert.equal(listings(), 2); assert.equal(f.events().length, 2);
   assert.equal(f.tasks().length, 2); assert.equal(f.reruns().length, 0);
 });
@@ -429,8 +438,8 @@ test('a person can rerun an untracked run and discovery finds the attempt withou
 test('without webhooks a repository is scanned every 10 minutes on one connection, and a delivery is processed on the next tick (#1411)', async t => {
   const f = await fixture(t, { tokenLife: 3600_000, runs: [] });
   // Installation 9 as the installation sync records it, so its local revision can move.
-  f.h.store.run("UPDATE installed_repositories SET installation_id='9' WHERE repository_id='101'");
-  f.h.store.run(`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
+  await seed(f.h.store, "UPDATE installed_repositories SET installation_id='9' WHERE repository_id='101'");
+  await seed(f.h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
     repository_selection,status,completeness,revision,scope_pending,updated_at) VALUES('github.com/1/9','github.com','1','9',?,'10','Organization','fixture',
     'selected','active','complete',1,0,?)`, f.a.id, new Date().toISOString());
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
@@ -453,15 +462,15 @@ test('without webhooks a repository is scanned every 10 minutes on one connectio
   f.state.runs = [run()]; await f.hook(f.state.runs[0]); await f.poll();
   assert.equal(f.events().length, 1); assert.equal(f.events()[0].event_key, '101:actions.run_failed:800:1');
   assert.deepEqual([connects(), mints()], [1, 1]);
-  // The installation's permissions or event subscriptions changed (its local revision moved): the next tick connects again.
-  // The run stays pending while its analysis waits for the Manager, so every tick processes the repository.
-  f.h.store.run("UPDATE github_installations SET revision=revision+1 WHERE ref='github.com/1/9'"); await f.poll();
+  // The attempt is complete once its event is committed. The next due scan checks the installation's new revision.
+  t.mock.timers.tick(10 * 60_000);
+  await seed(f.h.store, "UPDATE github_installations SET revision=revision+1 WHERE ref='github.com/1/9'"); await f.poll();
   assert.deepEqual([connects(), mints()], [2, 2]);
   assert.deepEqual(revoked(), ['Bearer fixture-actions-installation-token-1']);
   // With less than 15 minutes left the token is revoked and the repository connects again.
   t.mock.timers.tick(44 * 60_000); await f.poll();
   assert.deepEqual([connects(), mints()], [2, 2]);
-  t.mock.timers.tick(2 * 60_000); await f.poll();
+  t.mock.timers.tick(2 * 60_000); await f.scan();
   assert.deepEqual([connects(), mints()], [3, 3]);
   assert.deepEqual(revoked(), ['Bearer fixture-actions-installation-token-1', 'Bearer fixture-actions-installation-token-2']);
   // Switching the feature off revokes the token on the next tick.
@@ -474,7 +483,7 @@ test('a delivery to a repository whose last round failed is handled on the next 
   let broken = true;
   f.state.custom = ({ path, send }) => { if (broken && path.endsWith('/actions/runs')) { send({}, 503); return true; } return false; };
   await f.poll();
-  const failed = f.h.store.get('SELECT error,next_scan FROM actions_failure_scans');
+  const failed = copyGet(f.h.store, 'SELECT error,next_scan FROM actions_failure_scans');
   assert.ok(failed.error); assert.ok(failed.next_scan > Date.now() + 9 * 60_000, 'a failed round waits the scan interval');
   // Without a delivery the pause holds: a tick sends nothing.
   const quiet = f.state.requests.length; await f.poll();
@@ -483,5 +492,5 @@ test('a delivery to a repository whose last round failed is handled on the next 
   broken = false; f.state.runs = [run()];
   await f.hook(f.state.runs[0]); await f.poll();
   assert.equal(f.events().length, 1); assert.equal(f.events()[0].event_key, '101:actions.run_failed:800:1');
-  assert.equal(f.h.store.get('SELECT error FROM actions_failure_scans').error, null);
+  assert.equal(copyGet(f.h.store, 'SELECT error FROM actions_failure_scans').error, null);
 });

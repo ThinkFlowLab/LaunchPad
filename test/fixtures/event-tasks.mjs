@@ -14,34 +14,36 @@ import '../../dist/releases/observe.js';
 import '../../dist/releases/notes.js';
 import '../../dist/actions/analysis.js';
 
+import { seed } from './store.mjs';
+import { copyAll, copyGet } from './identity-copies.mjs';
 export async function runEventTasks(store, kind, agent, { github } = {}) {
   let ran = 0;
-  for (const task of store.all("SELECT * FROM tasks WHERE (kind=? OR (kind='task.request' AND json_extract(input,'$.event_adapter')=?)) AND status IN ('queued','retry_wait','waiting_configuration') ORDER BY created_at,rowid", kind, kind)) {
+  for (const task of copyAll(store, "SELECT * FROM tasks WHERE (kind=? OR (kind='task.request' AND json_extract(input,'$.event_adapter')=?)) AND status IN ('queued','retry_wait','waiting_configuration') ORDER BY created_at,rowid", kind, kind)) {
     const workflow = eventWorkflow(kind), input = JSON.parse(task.input), state = {};
-    const end = (status, code, detail) => { store.run('UPDATE tasks SET status=?,error_code=? WHERE id=?', status, code, task.id); if (['failed', 'cancelled'].includes(status)) workflow.ended?.(store, task, code, detail); };
-    try { selectedModel(store, task.repository_id); } catch (error) { end(error.state || 'waiting_configuration', error.code); ran++; continue; }
+    const end = async (status, code, detail) => { await seed(store, 'UPDATE tasks SET status=?,error_code=? WHERE id=?', status, code, task.id); if (['failed', 'cancelled'].includes(status)) await workflow.ended?.(store, task, code, detail); };
+    try { selectedModel(store, task.repository_id); } catch (error) { await end(error.state || 'waiting_configuration', error.code); ran++; continue; }
     try {
-      workflow.validate(store, task, input);
+      await workflow.validate(store, task, input);
       const target = await workflow.prepare(store, github ? await github(task) : null, task, input, new Redactor());
-      const tools = workflow.tools?.(store, task, input, taskPermissions(store, task).writes, state) ?? {};
+      const tools = workflow.tools?.(store, task, input, (await taskPermissions(store, task)).writes, state) ?? {};
       const result = await agent({ task, input, target, tools });
-      if (result?.wait) { end('retry_wait', result.wait); ran++; continue; }
+      if (result?.wait) { await end('retry_wait', result.wait); ran++; continue; }
       const kept = await workflow.finish(store, task, input, result, state);
-      store.run("UPDATE tasks SET status='succeeded',phase='done',error_code=NULL,result=?,input=? WHERE id=?", JSON.stringify(kept), JSON.stringify(input), task.id); ran++;
-    } catch (error) { if (!error.code) throw error; end(error.state === 'cancelled' ? 'cancelled' : 'failed', error.code, error.detail); ran++; }
+      await seed(store, "UPDATE tasks SET status='succeeded',phase='done',error_code=NULL,result=?,input=? WHERE id=?", JSON.stringify(kept), JSON.stringify(input), task.id); ran++;
+    } catch (error) { if (!error.code) throw error; await end(error.state === 'cancelled' ? 'cancelled' : 'failed', error.code, error.detail); ran++; }
   }
   return ran;
 }
 
 export const releaseGitHub = (store, apiUrl) => async task => {
-  const client = new GitHub(store, store.get('SELECT * FROM repositories WHERE id=?', task.repository_id), new Redactor(), async () => {}, apiUrl);
+  const client = new GitHub(store, copyGet(store, 'SELECT * FROM repositories WHERE id=?', task.repository_id), new Redactor(), async () => {}, apiUrl);
   await client.connect(false, { contents: 'read', actions: 'read' }, undefined, false); return client;
 };
 
 export const observationAgent = (store, apiUrl) => async ({ task, input, target }) => {
   const redactor = new Redactor(), guard = async () => eventWorkflow('release.observe').validate(store, task, input);
-  const permissions = taskPermissions(store, task), profile = workspaceProfile('release.observe', target.context, permissions);
-  const tokens = new ReadTokens(store, store.get('SELECT * FROM repositories WHERE id=?', task.repository_id), redactor, guard, apiUrl, permissions.github), explorer = new RepositoryExplorer(tokens, redactor, guard);
+  const permissions = await taskPermissions(store, task), profile = workspaceProfile('release.observe', target.context, permissions);
+  const tokens = new ReadTokens(store, copyGet(store, 'SELECT * FROM repositories WHERE id=?', task.repository_id), redactor, guard, apiUrl, permissions.github), explorer = new RepositoryExplorer(tokens, redactor, guard);
   try {
     // The observation agent's tool exchange runs on the in-process scripted driver (#1257: runAgent needs a transport).
     // resultSpec first, as runAgent would: results over their bound are saved as files before the driver sees them.

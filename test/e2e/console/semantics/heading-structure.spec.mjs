@@ -4,6 +4,8 @@ import { nextFrames } from '../../helpers/settle.mjs';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { seedInstallation } from '../../../fixtures/identity-fixture.mjs';
 import { channelFixture, privateChat, registerDestination } from '../../../fixtures/channel-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // #1039: axe is not a dependency of this repository, so these assertions are the two axe rules that found the defect,
 // written as structure: page-has-heading-one (exactly one visible h1 starts the page) and heading-order (no level is
@@ -79,7 +81,7 @@ for (const [width, height] of viewports) {
       const a = await account(admin);
       await repository(admin, a.id, '101');
       // The installation list only renders a detail link for an installation the deployment knows about.
-      seedInstallation(h, a.id, { type: 'Organization', selection: 'selected' });
+      await seedInstallation(h, a.id, { type: 'Organization', selection: 'selected' });
       const errors = []; page.on('pageerror', error => errors.push(error.message));
       await page.setViewportSize({ width, height });
       await page.goto(h.admin);
@@ -186,8 +188,8 @@ test('#756: #editor and #detail take their accessible name from their visible ti
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   await h.hook(a.path, a.secret, 'dialog-name-1', { repository: { id: 101, full_name: 'fixture/project-101' }, action: 'opened', issue: { number: 1, title: 'Review' } });
-  const event = h.store.get("SELECT id FROM deliveries WHERE delivery_id='dialog-name-1'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('dialog-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
+  const event = copyGet(h.store, "SELECT id FROM deliveries WHERE delivery_id='dialog-name-1'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,source_delivery_id,created_at,updated_at) VALUES('dialog-task','101','review.issue','failed','Review from webhook',1,'complete',?, '2026-10-01T12:00:00.000Z','2026-10-01T12:00:00.000Z')", event.id);
   try {
     await page.goto(h.admin + '/#/projects/101/inbox');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');

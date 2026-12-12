@@ -16,6 +16,8 @@ import { deliverMailboxToolReply } from '../../../../dist/roles/task-tools.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../../../runner/command-policy.mjs';
 import { agentOperation } from '../../../../runner/agent.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 async function runPiExplorer(store, task, workspace, redactor, guard, tokens) {
   const explorer = new RepositoryExplorer(tokens, redactor, guard);
   const profile = workspaceProfile('review.issue', {});
@@ -43,7 +45,7 @@ async function runPiExplorer(store, task, workspace, redactor, guard, tokens) {
 }
 
 async function explorerFixture(t) {
-  const f = await releaseFixture(t), redactor = new Redactor(), repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const f = await releaseFixture(t), redactor = new Redactor(), repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   const tokens = new ReadTokens(f.h.store, repo, redactor, async () => {}, f.apiUrl);
   t.after(() => tokens.revoke());
   const explorer = new RepositoryExplorer(tokens, redactor, async () => {});
@@ -101,12 +103,12 @@ test('decoded repository text is redacted, permission errors are explicit and a 
 });
 
 test('assistant repository tools answer a rate-limited connection as a rate limit and connect again once the window resets (#1393)', async t => {
-  const f = await explorerFixture(t), repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const f = await explorerFixture(t), repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   const reads = new ServiceRepositories(f.h.store, new Redactor(), async () => {}, () => repo, () => ['contents', 'issues', 'pull_requests'], f.apiUrl);
   t.after(() => reads.close());
   // GitHub reported the installation's window used up until shortly from now.
   const reset = Date.now() + 1500;
-  f.h.store.run(`INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
+  await seed(f.h.store, `INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
     VALUES('installation:55','core','installation',?,'55',5000,0,5000,?,?)`, repo.account_id, reset, new Date().toISOString());
   // Tasks keep their contract: a rate limit stops the attempt, which waits for the reset.
   await assert.rejects(f.explorer.execute('github_read_token', {}), { code: 'github_rate_limited' });
@@ -160,8 +162,8 @@ test('review and development Pi adapters execute the same repository tools throu
     const profile = workspaceProfile(kind, {});
     assert.ok(repositoryTools.every(tool => profile.tools.includes(tool))); assert.match(profile.system, /not the boundary of evidence/);
   }
-  const id = 'exploration'; f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,'101','review.issue','running','Explore',1)", id);
-  const task = f.h.store.get('SELECT * FROM tasks WHERE id=?', id), replies = [], requests = [
+  const id = 'exploration'; await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,'101','review.issue','running','Explore',1)", id);
+  const task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), replies = [], requests = [
     { name: 'github_read', arguments: { path: '/contents/src/build.ts' } },
     { name: 'github_read', arguments: { path: '/issues/42/comments' } },
     { name: 'github_read', arguments: { path: '/pulls/9/files' } }
@@ -220,8 +222,8 @@ test('real Workspace delivery ignores only abandoned repository replies, includi
   ];
   for (const [index, { continues, ...failure }] of cases.entries()) await t.test(JSON.stringify(failure), async () => {
     const id = 'late-' + index;
-    f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101','review.issue','running','Read')", id);
-    const task = f.h.store.get('SELECT * FROM tasks WHERE id=?', id), deliveries = [];
+    await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101','review.issue','running','Read')", id);
+    const task = copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), deliveries = [];
     const manager = { async call(_method, _path, { request }) {
       if (request.type === 'workspace_agent_tool') {
         deliveries.push(request); return { ok: false, ...failure };
@@ -255,7 +257,7 @@ test('real Workspace delivery ignores only abandoned repository replies, includi
 
 
 test('resource-scoped reads separate Issue/PR routes, search, logs and nested commit CI resources',async t=>{
-  const f=await explorerFixture(t),repo=f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const f=await explorerFixture(t),repo=copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   let scopes=['issues'];
   const tokens=new ReadTokens(f.h.store,repo,f.redactor,async()=>{},f.apiUrl,['issues','pull_requests','actions','contents','checks','statuses'],()=>scopes);
   t.after(()=>tokens.revoke());const explorer=new RepositoryExplorer(tokens,f.redactor,async()=>{});

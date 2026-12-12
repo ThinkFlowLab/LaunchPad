@@ -16,7 +16,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   CONTAINER_SKILLS_ROOT,
   ensureProjectSkillScope,
@@ -134,15 +134,15 @@ test('materializeSkillSet synthesizes valid SKILL.md for legacy non-SKILL inline
   assert.throws(() => removeProjectSkillStore(root, '999'), /skill_store_path_invalid/);
 });
 
-test('pruneUnusedSkillSets protects running task hashes and grace window, removes expired sets/tmp/orphans and fails closed on unreadable root', t => {
+test('pruneUnusedSkillSets protects running task hashes and grace window, removes expired sets/tmp/orphans and fails closed on unreadable root', async t => {
   const dir = tempDir(t);
   const skillRoot = join(dir, 'skill-store');
-  const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
+  const store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
   t.after(() => store.close());
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/live','o','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t1','101','task.request','running','live','{}')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/live','o','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t1','101','task.request','running','live','{}')");
 
   const active = materializeSkillSet({ root: skillRoot, scope: projectSkillScope('101'), files: [{ path: 'a/SKILL.md', content: 'active skill' }] });
   const expired = materializeSkillSet({ root: skillRoot, scope: projectSkillScope('101'), files: [{ path: 'b/SKILL.md', content: 'expired skill' }] });
@@ -151,7 +151,7 @@ test('pruneUnusedSkillSets protects running task hashes and grace window, remove
   const serviceOld = materializeSkillSet({ root: skillRoot, scope: serviceSkillScope(), files: [{ path: 's/SKILL.md', content: 'old service skill' }] });
 
   // Active running task references active.setHash
-  store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,status,started_at,context_snapshot,config_snapshot,run_context) VALUES('run1','t1','role',1,1,'running',?,'{}','{}',?)",
+  await seed(store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,status,started_at,context_snapshot,config_snapshot,run_context) VALUES('run1','t1','role',1,1,'running',?,'{}','{}',?)",
     new Date().toISOString(), JSON.stringify({ skill_set_hash: active.setHash }));
 
   const now = Date.now();
@@ -167,7 +167,7 @@ test('pruneUnusedSkillSets protects running task hashes and grace window, remove
   writeFileSync(join(staleTmp, 'x'), 'tmp');
   utimesSync(staleTmp, oldDate, oldDate);
 
-  const pruned = pruneUnusedSkillSets(store, { root: skillRoot, now, graceMs: 24 * 3600_000, tmpMaxAgeMs: 3600_000 });
+  const pruned = await pruneUnusedSkillSets(store, { root: skillRoot, now, graceMs: 24 * 3600_000, tmpMaxAgeMs: 3600_000 });
   assert.equal(pruned.failed, 0);
   assert.ok(pruned.count >= 4 && pruned.bytes > 0);
   assert.equal(existsSync(active.hostRoot), true, 'running task active skill set must be protected');
@@ -188,7 +188,7 @@ test('pruneUnusedSkillSets protects running task hashes and grace window, remove
     ensureServiceSkillScope(skillRoot);
     chmodSync(skillRoot, 0o000);
     try {
-      assert.throws(() => pruneUnusedSkillSets(store, { root: skillRoot, now }));
+      await assert.rejects(() => pruneUnusedSkillSets(store, { root: skillRoot, now }));
     } finally {
       chmodSync(skillRoot, 0o755);
     }
@@ -215,14 +215,14 @@ test('BOT_SKILLS_DIR overrides built-in skills directory dynamically and rejects
   assert.throws(() => builtinSkillFiles('../escape'), /invalid_builtin_skill_id/);
 });
 
-test('projectSkillMountReady returns false only when computer_console_specs explicitly reports skills_mounted=false', t => {
-  const store = new Store(':memory:', randomBytes(32));
+test('projectSkillMountReady returns false only when computer_console_specs explicitly reports skills_mounted=false', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  assert.equal(projectSkillMountReady(store, '101'), true, 'absent table defaults ready (e.g. local mode)');
-  store.db.exec('CREATE TABLE computer_console_specs(repository_id TEXT PRIMARY KEY,spec TEXT NOT NULL)');
-  assert.equal(projectSkillMountReady(store, '101'), true, 'absent row defaults ready');
-  store.run('INSERT INTO computer_console_specs VALUES(?,?)', '101', JSON.stringify({ skills_mounted: false, skills_pending: true }));
-  assert.equal(projectSkillMountReady(store, '101'), false, 'unmounted pre-rotation container must fall back to read_skill');
-  store.run('UPDATE computer_console_specs SET spec=? WHERE repository_id=?', JSON.stringify({ skills_mounted: true, skills_pending: false }), '101');
-  assert.equal(projectSkillMountReady(store, '101'), true, 'mounted container enables native skill loading');
+  assert.equal((await projectSkillMountReady(store, '101')), true, 'absent row defaults ready');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','o/r','o','a')");
+  await seed(store, 'INSERT INTO computer_console_specs(repository_id,spec) VALUES(?,?)', '101', JSON.stringify({ skills_mounted: false, skills_pending: true }));
+  assert.equal((await projectSkillMountReady(store, '101')), false, 'unmounted pre-rotation container must fall back to read_skill');
+  await seed(store, 'UPDATE computer_console_specs SET spec=? WHERE repository_id=?', JSON.stringify({ skills_mounted: true, skills_pending: false }), '101');
+  assert.equal((await projectSkillMountReady(store, '101')), true, 'mounted container enables native skill loading');
 });

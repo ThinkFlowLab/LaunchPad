@@ -8,11 +8,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { parse as parseYaml } from 'yaml';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { configuredRedactorFingerprint } from '../../../../dist/core/redaction.js';
 import {
   DEFAULT_BOARD_COOLDOWN_MS,
   DEFAULT_BOARD_RECONCILE_MS,
+  boardVisibility,
   boardWebhook,
   classifyBoardWebhook,
   configurePublicBoard,
@@ -29,17 +30,16 @@ import {
 import { collectRepo } from '../../../../public-board/scripts/collect.mjs';
 import { GitHubClient } from '../../../../public-board/scripts/lib/github.mjs';
 import { credentialExamples, maskedExamples } from '../../../fixtures/public-credentials.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function makeStore(t, { withBoardOrigin = true } = {}) {
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+async function makeStore(t, { withBoardOrigin = true } = {}) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
   const accountId = 'a'.repeat(48);
-  store.run(
-    `INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,'bot_account',?,?)`,
+  await seed(store, `INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,'bot_account',?,?)`,
     accountId, 'Bot', store.secrets.seal({ token: 'account-secret-token-value' }, `account:${accountId}`), new Date().toISOString(),
   );
-  store.run(
-    `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
      VALUES(?,?,?,?,?,?,0,1,?)`,
     accountId, '101', '1', 'octo/hello', '10', 'octo', new Date().toISOString(),
   );
@@ -91,13 +91,15 @@ test('classifyBoardWebhook filters noise events and maps data-affecting events t
   }
 });
 
-test('boardWebhook drops noise events, always enforces repository.private changes, and coalesces cooldown windows', t => {
-  const { store, accountId } = makeStore(t);
+test('boardWebhook drops noise events, always enforces repository.private changes, and coalesces cooldown windows', async t => {
+  const { store, accountId } = await makeStore(t);
   let clock = 1_000_000;
   configurePublicBoard(store, { cooldownMs: 5 * 60_000, now: () => clock });
   assert.equal(DEFAULT_BOARD_COOLDOWN_MS, 5 * 60_000);
 
   const payload = (extra = {}) => ({ repository: { id: 101, full_name: 'octo/hello', private: false }, ...extra });
+  // As the webhook processor delivers: the privacy write first (PostgreSQL), then the board's part of the delivery.
+  const deliver = async (event, body) => boardWebhook(store, accountId, event, body, {}, await boardVisibility(store, accountId, event, body));
 
   // Noise events never create or advance a board job.
   for (const [event, extra] of [
@@ -109,70 +111,72 @@ test('boardWebhook drops noise events, always enforces repository.private change
     ['workflow_run', { action: 'in_progress' }],
     ['deployment_status', { action: 'created' }],
   ]) {
-    boardWebhook(store, accountId, event, payload(extra));
+    await deliver(event, payload(extra));
   }
-  assert.equal(store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM public_board_jobs').n, 0);
 
   // Without an independent board origin, webhooks still sync repository.private but never queue board collection jobs.
-  const noOrigin = makeStore(t, { withBoardOrigin: false });
-  boardWebhook(noOrigin.store, noOrigin.accountId, 'issues', { repository: { id: 101, full_name: 'octo/hello', private: false }, action: 'opened' });
-  assert.equal(noOrigin.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
-  boardWebhook(noOrigin.store, noOrigin.accountId, 'status', { repository: { id: 101, full_name: 'octo/hello', private: true } });
-  assert.equal(noOrigin.store.get('SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 1);
-  assert.equal(noOrigin.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  const noOrigin = await makeStore(t, { withBoardOrigin: false });
+  const deliverNoOrigin = async (event, body) =>
+    boardWebhook(noOrigin.store, noOrigin.accountId, event, body, {}, await boardVisibility(noOrigin.store, noOrigin.accountId, event, body));
+  await deliverNoOrigin('issues', { repository: { id: 101, full_name: 'octo/hello', private: false }, action: 'opened' });
+  assert.equal(copyGet(noOrigin.store, 'SELECT count(*) n FROM public_board_jobs').n, 0);
+  await deliverNoOrigin('status', { repository: { id: 101, full_name: 'octo/hello', private: true } });
+  assert.equal(copyGet(noOrigin.store, 'SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 1);
+  assert.equal(copyGet(noOrigin.store, 'SELECT count(*) n FROM public_board_jobs').n, 0);
 
   // Even a noise event carrying private=true updates visibility immediately so reads see 404 right away.
-  boardWebhook(store, accountId, 'status', { repository: { id: 101, full_name: 'octo/hello', private: true } });
-  assert.equal(store.get('SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 1);
-  assert.equal(store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  await deliver('status', { repository: { id: 101, full_name: 'octo/hello', private: true } });
+  assert.equal(copyGet(store, 'SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 1);
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM public_board_jobs').n, 0);
 
   // Flipping back to private=false on any event queues immediately when no snapshot exists yet.
-  boardWebhook(store, accountId, 'status', { repository: { id: 101, full_name: 'octo/hello', private: false } });
-  assert.equal(store.get('SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 0);
-  let job = store.get('SELECT * FROM public_board_jobs');
+  await deliver('status', { repository: { id: 101, full_name: 'octo/hello', private: false } });
+  assert.equal(copyGet(store, 'SELECT private FROM installed_repositories WHERE repository_id=?', '101').private, 0);
+  let job = copyGet(store, 'SELECT * FROM public_board_jobs');
   assert.equal(job.generation, 1);
   assert.equal(job.next_attempt, 0);
   assert.deepEqual(parseBoardScopes(job.dirty_scopes), ['all']);
 
   // Simulate a finished collection at clock = 1_000_000.
-  store.run(
+  await seed(store,
     `UPDATE public_board_jobs SET active_path='/tmp/snap-1',collected_generation=1,last_collected_at=?,next_attempt=0,dirty_scopes='' WHERE account_id=? AND repository_id=?`,
     clock, accountId, '101',
   );
 
   // Multiple events within the 5-minute cooldown window merge dirty scopes and pin next_attempt to cooldown expiry.
   clock += 10_000;
-  boardWebhook(store, accountId, 'issues', payload({ action: 'opened' }));
-  job = store.get('SELECT * FROM public_board_jobs');
+  await deliver('issues', payload({ action: 'opened' }));
+  job = copyGet(store, 'SELECT * FROM public_board_jobs');
   assert.equal(job.generation, 2);
   assert.equal(job.next_attempt, 1_000_000 + 5 * 60_000);
   assert.deepEqual(parseBoardScopes(job.dirty_scopes), ['issues']);
 
   clock += 20_000;
-  boardWebhook(store, accountId, 'pull_request', payload({ action: 'opened' }));
-  job = store.get('SELECT * FROM public_board_jobs');
+  await deliver('pull_request', payload({ action: 'opened' }));
+  job = copyGet(store, 'SELECT * FROM public_board_jobs');
   assert.equal(job.generation, 3);
   assert.equal(job.next_attempt, 1_000_000 + 5 * 60_000, 'subsequent webhooks during cooldown must never reset next_attempt to 0');
   assert.deepEqual(parseBoardScopes(job.dirty_scopes), ['issues', 'pulls']);
 
   // Manual immediate enable bypasses cooldown.
-  queueBoard(store, accountId, '101', { immediate: true, scopes: ['all'] });
-  job = store.get('SELECT * FROM public_board_jobs');
+  await queueBoard(store, accountId, '101', { immediate: true, scopes: ['all'] });
+  job = copyGet(store, 'SELECT * FROM public_board_jobs');
   assert.equal(job.generation, 4);
   assert.equal(job.next_attempt, 0);
   assert.deepEqual(parseBoardScopes(job.dirty_scopes), ['all']);
 
   // Failure backoff is preserved across subsequent webhooks when cooldown > 0.
-  store.run(
+  await seed(store,
     `UPDATE public_board_jobs SET last_error='collection_failed',attempts=3,next_attempt=? WHERE account_id=? AND repository_id=?`,
     clock + 600_000, accountId, '101',
   );
-  boardWebhook(store, accountId, 'release', payload({ action: 'published' }));
-  job = store.get('SELECT * FROM public_board_jobs');
+  await deliver('release', payload({ action: 'published' }));
+  job = copyGet(store, 'SELECT * FROM public_board_jobs');
   assert.equal(job.next_attempt, clock + 600_000);
 });
 
-test('board timing env vars validate strictly, respect overrides, and are wired in compose.yaml', t => {
+test('board timing env vars validate strictly, respect overrides, and are wired in compose.yaml', async t => {
   const prevCooldown = process.env.BOT_PUBLIC_BOARD_COOLDOWN_MS;
   const prevReconcile = process.env.BOT_PUBLIC_BOARD_RECONCILE_MS;
   t.after(() => {
@@ -374,11 +378,11 @@ test('worker-thread staging finalizer redacts secrets off-thread, hard-links unc
   assert.ok(ticks >= 1, `expected main-thread event loop to keep ticking during worker redaction (ticks=${ticks})`);
 
   // Also verify configuredRedactorFingerprint changes when a credential is added.
-  const { store } = makeStore(t);
+  const { store } = await makeStore(t);
   const fp1 = configuredRedactorFingerprint(store);
   const endpointId = 'e'.repeat(48);
   const accountId = 'a'.repeat(48);
-  store.run('INSERT INTO endpoints(id,account_id,secret) VALUES(?,?,?)',
+  await seed(store, 'INSERT INTO endpoints(id,account_id,secret) VALUES(?,?,?)',
     endpointId, accountId, store.secrets.seal({ value: secretB }, `endpoint:${endpointId}`));
   const fp2 = configuredRedactorFingerprint(store);
   assert.notEqual(fp1, fp2);

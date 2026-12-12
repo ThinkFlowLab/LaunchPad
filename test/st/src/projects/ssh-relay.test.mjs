@@ -9,10 +9,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ClusterStore, LOCAL_NODE_ID } from '../../../../dist/cluster/storage.js';
 import { ClusterManager } from '../../../../dist/cluster/manager.js';
 import { RELAY_PLATFORMS, buildRelayCommand, buildRelayCommands, buildRelayControlCommands } from '../../../../dist/projects/relay-binaries.js';
@@ -267,94 +267,32 @@ test('relay binary download endpoints enforce strict platform allowlist, stream 
   assert.ok(emptyCatalog.value.binaries.every(b => b.available === false && b.size === null && b.sha256 === null));
 });
 
-test('legacy compute_nodes SQLite table migrates to allow relay driver while preserving child rows, and relay driver stays isolated from compute scheduling', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'cluster-relay-mig-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'control.sqlite');
-  const key = Buffer.alloc(32, 0x33);
-
-  // Create genuine pre-#1443 database with CHECK(driver IN ('docker','host')) and child rows referencing compute_nodes.
-  const preStore = new Store(dbPath, key);
-  preStore.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','A','bot_account','{}','2026-01-01T00:00:00Z')");
-  preStore.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/app','1','acc1')");
-  preStore.close();
-
-  const raw = new DatabaseSync(dbPath);
-  raw.exec(`
-    PRAGMA foreign_keys=OFF;
-    DROP TABLE IF EXISTS assistant_placements;
-    DROP TABLE IF EXISTS repository_node_volumes;
-    DROP TABLE IF EXISTS repository_node_bindings;
-    DROP TABLE IF EXISTS compute_node_sessions;
-    DROP TABLE IF EXISTS compute_nodes;
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE compute_nodes(
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('local','remote')),
-      driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host')),
-      os TEXT NOT NULL DEFAULT 'linux', arch TEXT NOT NULL DEFAULT 'amd64', labels TEXT NOT NULL DEFAULT '{}',
-      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','online','draining','offline','revoked')),
-      transport TEXT NOT NULL DEFAULT 'websocket' CHECK(transport IN ('local','websocket','long_poll','direct')),
-      direct_url TEXT, protocol_version INTEGER, agent_version TEXT,
-      auth_type TEXT NOT NULL DEFAULT 'pairing_token' CHECK(auth_type IN ('local','pairing_token','public_key')),
-      credential_hash TEXT, public_key TEXT, pairing_expires_at INTEGER, paired_at TEXT, last_heartbeat_at TEXT,
-      metrics TEXT NOT NULL DEFAULT '{}', drain_requested_at TEXT, drain_timeout_ms INTEGER, drained_at TEXT,
-      revoked_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
-    CREATE TABLE compute_node_sessions(
-      id TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES compute_nodes(id) ON DELETE CASCADE,
-      token_hash TEXT NOT NULL, transport TEXT NOT NULL DEFAULT 'websocket', expires_at INTEGER NOT NULL,
-      revoked_at INTEGER, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
-    );
-    CREATE TABLE repository_node_bindings(
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id),
-      node_id TEXT NOT NULL DEFAULT 'local' REFERENCES compute_nodes(id),
-      target_node_id TEXT REFERENCES compute_nodes(id), previous_node_id TEXT REFERENCES compute_nodes(id),
-      label_selector TEXT NOT NULL DEFAULT '{}',
-      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('bound','active','draining','offline','rebinding')),
-      binding_epoch INTEGER NOT NULL DEFAULT 1, notes_node_id TEXT NOT NULL DEFAULT 'local', updated_at TEXT NOT NULL
-    );
-    CREATE TABLE assistant_placements(
-      owner TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES compute_nodes(id),
-      epoch INTEGER NOT NULL DEFAULT 1, generation INTEGER NOT NULL DEFAULT 1, turn TEXT,
-      state TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('acquiring','busy','idle','migrating','releasing')),
-      lease_expires_at INTEGER NOT NULL DEFAULT 0, affinity_until INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
-    );
-    INSERT INTO compute_nodes(id,name,kind,driver,status,transport,auth_type,created_at,updated_at)
-      VALUES('local','Local','local','docker','online','local','local','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
-            ('worker-1','Worker 1','remote','docker','online','websocket','public_key','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-    INSERT INTO compute_node_sessions(id,node_id,token_hash,transport,expires_at,created_at,last_seen_at)
-      VALUES('sess-keep','worker-1','deadbeef','websocket',9999999999999,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-    INSERT INTO repository_node_bindings(repository_id,node_id,state,binding_epoch,notes_node_id,updated_at)
-      VALUES('101','worker-1','active',3,'local','2026-01-01T00:00:00Z');
-    INSERT INTO assistant_placements(owner,node_id,epoch,generation,state,lease_expires_at,affinity_until,updated_at)
-      VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','worker-1',2,1,'idle',0,0,'2026-01-01T00:00:00Z');
-  `);
-  raw.close();
-
-  const migratedStore = new Store(dbPath, key);
-  t.after(() => migratedStore.close());
-  const cs = new ClusterStore(migratedStore);
-
-  // Existing child rows survived migration intact and foreign_key_check is clean.
-  assert.deepEqual(migratedStore.all('PRAGMA foreign_key_check'), []);
-  assert.equal(migratedStore.get("SELECT id FROM compute_node_sessions WHERE id='sess-keep'")?.id, 'sess-keep');
+test('a relay stays isolated from PostgreSQL-backed compute scheduling and aggregation', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 0x33));
+  t.after(() => store.closeAsync());
+  const cs = new ClusterStore(store);
+  await seed(store, "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','A','bot_account','{}','2026-01-01T00:00:00Z')");
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/app','1','acc1')");
+  await seed(store, `INSERT INTO compute_nodes (id, name, kind, driver, status, transport, auth_type, created_at, updated_at)
+    VALUES ('worker-1', 'Worker 1', 'remote', 'docker', 'online', 'websocket', 'public_key', '2026-01-01', '2026-01-01')`);
+  await seed(store, `INSERT INTO repository_node_bindings (repository_id, node_id, state, binding_epoch, notes_node_id, updated_at)
+    VALUES ('101', 'worker-1', 'active', 3, 'local', '2026-01-01')`);
   assert.equal(cs.getRepositoryBinding('101').node_id, 'worker-1');
-  assert.equal(cs.getAssistantPlacement('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')?.node_id, 'worker-1');
 
   // Now creating a relay node succeeds and cannot be bound, drained, or selected for assistants.
-  const relay = cs.createRemoteNode({ id: 'office-relay', name: 'Office Relay', driver: 'relay', actor: 'admin' });
+  const relay = await cs.createRemoteNode({ id: 'office-relay', name: 'Office Relay', driver: 'relay', actor: 'admin' });
   assert.equal(relay.node.driver, 'relay');
-  cs.recordHeartbeat('office-relay', { metrics: { memory_free_mb: 999999 } });
+  await cs.recordHeartbeat('office-relay', { metrics: { memory_free_mb: 999999 } });
 
-  assert.throws(() => cs.beginRepositoryRebind('101', 'office-relay', { actor: 'admin' }), err => err.code === 'relay_node_not_compute');
-  assert.throws(() => cs.startDrain('office-relay', { actor: 'admin' }), err => err.code === 'relay_node_cannot_drain');
-  assert.equal(cs.selectAssistantNode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', new Set(['office-relay'])), null);
-  assert.equal(cs.selectAssistantNode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', new Set(['office-relay', LOCAL_NODE_ID]))?.nodeId, LOCAL_NODE_ID);
+  await assert.rejects(() => cs.beginRepositoryRebind('101', 'office-relay', { actor: 'admin' }), err => err.code === 'relay_node_not_compute');
+  await assert.rejects(() => cs.startDrain('office-relay', { actor: 'admin' }), err => err.code === 'relay_node_cannot_drain');
+  assert.equal((await cs.selectAssistantNode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', new Set(['office-relay']))), null);
+  assert.equal((await cs.selectAssistantNode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', new Set(['office-relay', LOCAL_NODE_ID])))?.nodeId, LOCAL_NODE_ID);
 
   // ClusterManager ignores relay nodes during global aggregate/fanout RPCs.
   const localCalls = [];
   const cm = new ClusterManager({
-    store: migratedStore,
+    store: store,
     clusterStore: cs,
     localManager: {
       call: async (m, p) => {

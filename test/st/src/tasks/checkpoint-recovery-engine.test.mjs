@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -19,6 +19,7 @@ import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
 import { pinLegacyTaskConfiguration, randomWorkspaceId } from '../../../fixtures/helpers.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const passVerdict = {
   outcome: 'pass',
@@ -38,7 +39,7 @@ const call = (name, args, id) => ({
 
 async function setupEngineFixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'bot-ckpt-engine-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const manager = new LocalManager('101', root);
   await manager.call('PUT', '/v1/projects/101');
   github.listen(0, '127.0.0.1');
@@ -79,11 +80,11 @@ async function setupEngineFixture(t) {
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
 
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  scriptedRoles(store, '101');
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'fixture-model-token' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-github-token' }, 'account:a'), 'now');
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:' + model.address().port + '/v1', 'fixture', store.secrets.seal({ value: 'fixture-model-token' }, 'model:m'), 'now');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
 
   const engine = new TaskEngine(store, manager, gh + '/github');
   t.after(async () => {
@@ -117,15 +118,14 @@ test('TaskEngine automatically drops a permanently missing checkpoint, runs from
   await execOld({ type: 'workspace_init' });
   await execOld({ type: 'workspace_command', command: "git init -q && printf 'stale' > stale.txt && git add stale.txt && git -c user.name=Test -c user.email=test@example.invalid commit -qm init", timeout_ms: 10000 });
 
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES(?,'101','task.request','running','model','fallback test',?,?,1,?,'init-claim')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES(?,'101','task.request','running','model','fallback test',?,?,1,?,'init-claim')",
     taskId, JSON.stringify({ request: 'Write clean report', contract, snapshot_sha: baseSha }), oldWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES(?,'101','init-claim','now')", taskId);
-  new TaskRecords(store).contract(taskId, { ...contract, completeness: 'explicit' });
-  authorizeKnowledgeTask(store, taskId);
+  await seed(store, "INSERT INTO task_claims VALUES(?,'101','init-claim','now')", taskId);
+  await new TaskRecords(store).contract(taskId, { ...contract, completeness: 'explicit' });
+  await authorizeKnowledgeTask(store, taskId);
 
-  const oldTask = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  const oldTask = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
   const oldSpace = new Workspace(store, manager, oldTask, new Redactor(), async () => {}, () => {});
   const saved = await checkpoint(store, oldTask, oldSpace);
   assert.ok(saved?.sha);
@@ -134,24 +134,23 @@ test('TaskEngine automatically drops a permanently missing checkpoint, runs from
   rmSync(join(root, 'tasks', oldWs), { recursive: true, force: true });
 
   // Place task into waiting_environment / checkpoint_unavailable with fresh prepare state
-  store.run('DELETE FROM task_claims WHERE task_id=?', taskId);
-  store.run(
-    "UPDATE tasks SET status='waiting_environment',error_code='checkpoint_unavailable',phase='prepare',workspace_id=NULL,generation=NULL,head_sha=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",
+  await seed(store, 'DELETE FROM task_claims WHERE task_id=?', taskId);
+  await seed(store, "UPDATE tasks SET status='waiting_environment',error_code='checkpoint_unavailable',phase='prepare',workspace_id=NULL,generation=NULL,head_sha=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",
     taskId,
   );
-  pinLegacyTaskConfiguration(store, taskId);
+  await pinLegacyTaskConfiguration(store, taskId);
 
   // One engine tick must recover from missing checkpoint, run cleanly from head_sha, and finish completed
-  engine.tick();
+  await engine.tick();
   await Promise.all(engine.active.values());
 
-  const finalTask = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-  assert.equal(finalTask.status, 'completed', JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=?', taskId)));
+  const finalTask = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  assert.equal(finalTask.status, 'completed', JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', taskId)));
   assert.equal(JSON.parse(finalTask.input).recovery, undefined, 'cleared recovery must stay cleared and not be resurrected by later input updates');
-  const notRestored = store.get("SELECT data FROM task_history WHERE task_id=? AND type='checkpoint_not_restored'", taskId);
+  const notRestored = copyGet(store, "SELECT data FROM task_history WHERE task_id=? AND type='checkpoint_not_restored'", taskId);
   assert.ok(notRestored);
   assert.equal(JSON.parse(notRestored.data).reason, 'checkpoint_source_missing');
-  const logs = store.all('SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
+  const logs = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
   assert.ok(logs.some(l => l.type === 'checkpoint_fallback' && l.reason === 'checkpoint_source_missing'));
   assert.equal(logs.filter(l => l.type === 'fault' && l.code === 'checkpoint_unavailable').length, 0);
 });
@@ -169,19 +168,18 @@ test('TaskEngine converges a legacy follow-up task with permanently missing pare
   const localSha = '2222222222222222222222222222222222222222';
   const treeSha = '3333333333333333333333333333333333333333';
 
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha) VALUES(?,'101','task.request','running','model','parent','{}',?,1,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha) VALUES(?,'101','task.request','running','model','parent','{}',?,1,?)",
     parentId, missingParentWs, baseSha,
   );
   const records = new TaskRecords(store);
-  records.contract(parentId, { goal: 'Parent goal', scope: ['report'], criteria: ['Done'], endpoint: 'report', source: 'request' });
-  const parentCand = records.submit(
+  await records.contract(parentId, { goal: 'Parent goal', scope: ['report'], criteria: ['Done'], endpoint: 'report', source: 'request' });
+  const parentCand = await records.submit(
     parentId,
     [{ kind: 'code', reference: `task:${parentId}:candidate`, version: treeSha, content: { local_sha: localSha, tree_sha: treeSha, base_sha: baseSha } }],
     [],
     { summary: 'Unpushed local candidate' },
   );
-  store.run("UPDATE tasks SET status='completed',phase='done' WHERE id=?", parentId);
+  await seed(store, "UPDATE tasks SET status='completed',phase='done' WHERE id=?", parentId);
 
   const childContract = {
     goal: 'Follow-up depending on unpushed parent artifact',
@@ -191,30 +189,29 @@ test('TaskEngine converges a legacy follow-up task with permanently missing pare
     completeness: 'inherited',
     source: { parent_task: parentId, candidate_id: parentCand.id, residual: 'follow-1' },
   };
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,source_task_id,next_run_at) VALUES(?,'101','task.request','queued','prepare','child followup',?,?,0)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,source_task_id,next_run_at) VALUES(?,'101','task.request','queued','prepare','child followup',?,?,0)",
     childId, JSON.stringify({ request: 'Extend parent', contract: childContract }), parentId,
   );
-  store.run('UPDATE task_records SET contract=? WHERE task_id=?', JSON.stringify(childContract), childId);
-  store.run('INSERT INTO task_followups VALUES(?,?,?,?)', parentId, parentCand.id, 'follow-1', childId);
-  authorizeKnowledgeTask(store, childId);
-  pinLegacyTaskConfiguration(store, childId);
+  await seed(store, 'UPDATE task_records SET contract=? WHERE task_id=?', JSON.stringify(childContract), childId);
+  await seed(store, 'INSERT INTO task_followups VALUES(?,?,?,?)', parentId, parentCand.id, 'follow-1', childId);
+  await authorizeKnowledgeTask(store, childId);
+  await pinLegacyTaskConfiguration(store, childId);
 
-  engine.tick();
+  await engine.tick();
   await Promise.all(engine.active.values());
 
-  const failedChild = store.get('SELECT * FROM tasks WHERE id=?', childId);
+  const failedChild = copyGet(store, 'SELECT * FROM tasks WHERE id=?', childId);
   assert.equal(failedChild.status, 'failed');
   assert.equal(failedChild.error_code, 'inherited_artifact_unavailable');
-  const hist = store.get("SELECT data FROM task_history WHERE task_id=? AND type='inherited_artifact_not_restored'", childId);
+  const hist = copyGet(store, "SELECT data FROM task_history WHERE task_id=? AND type='inherited_artifact_not_restored'", childId);
   assert.ok(hist);
   assert.equal(JSON.parse(hist.data).reason, 'checkpoint_source_missing');
 
   // Subsequent ticks MUST NOT re-claim or retry this failed task
-  store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', childId);
-  engine.tick();
+  await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', childId);
+  await engine.tick();
   assert.equal(engine.active.size, 0, 'converged failed follow-up must not be re-claimed by TaskEngine');
-  assert.equal(store.get('SELECT status FROM tasks WHERE id=?', childId).status, 'failed');
+  assert.equal(copyGet(store, 'SELECT status FROM tasks WHERE id=?', childId).status, 'failed');
 });
 
 test('TaskEngine bounds transient workspace_restore manager_unavailable retries and falls back cleanly on exhaustion', async t => {
@@ -235,25 +232,23 @@ test('TaskEngine bounds transient workspace_restore manager_unavailable retries 
   await execOld({ type: 'workspace_init' });
   await execOld({ type: 'workspace_command', command: "git init -q && printf 'v1' > stale.txt && git add stale.txt && git -c user.name=Test -c user.email=test@example.invalid commit -qm init", timeout_ms: 10000 });
 
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES(?,'101','task.request','running','model','transient fallback test',?,?,1,?,'init-claim')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES(?,'101','task.request','running','model','transient fallback test',?,?,1,?,'init-claim')",
     taskId, JSON.stringify({ request: 'Write clean report', contract, snapshot_sha: baseSha }), oldWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES(?,'101','init-claim','now')", taskId);
-  new TaskRecords(store).contract(taskId, { ...contract, completeness: 'explicit' });
-  authorizeKnowledgeTask(store, taskId);
+  await seed(store, "INSERT INTO task_claims VALUES(?,'101','init-claim','now')", taskId);
+  await new TaskRecords(store).contract(taskId, { ...contract, completeness: 'explicit' });
+  await authorizeKnowledgeTask(store, taskId);
 
-  const oldTask = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  const oldTask = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
   const oldSpace = new Workspace(store, manager, oldTask, new Redactor(), async () => {}, () => {});
   const saved = await checkpoint(store, oldTask, oldSpace);
   assert.ok(saved?.sha);
 
-  store.run('DELETE FROM task_claims WHERE task_id=?', taskId);
-  store.run(
-    "UPDATE tasks SET status='queued',phase='prepare',workspace_id=NULL,generation=NULL,head_sha=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",
+  await seed(store, 'DELETE FROM task_claims WHERE task_id=?', taskId);
+  await seed(store, "UPDATE tasks SET status='queued',phase='prepare',workspace_id=NULL,generation=NULL,head_sha=NULL,claim_token=NULL,next_run_at=0,attempt=attempt+1 WHERE id=?",
     taskId,
   );
-  pinLegacyTaskConfiguration(store, taskId);
+  await pinLegacyTaskConfiguration(store, taskId);
 
   // Intercept only workspace_restore with transient manager_unavailable
   let restoreCalls = 0;
@@ -267,24 +262,24 @@ test('TaskEngine bounds transient workspace_restore manager_unavailable retries 
   };
 
   for (let i = 1; i < MAX_CHECKPOINT_RESTORE_ATTEMPTS; i++) {
-    store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', taskId);
-    engine.tick();
+    await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', taskId);
+    await engine.tick();
     await Promise.all(engine.active.values());
-    const waiting = store.get('SELECT status,error_code,input FROM tasks WHERE id=?', taskId);
+    const waiting = copyGet(store, 'SELECT status,error_code,input FROM tasks WHERE id=?', taskId);
     assert.equal(waiting.status, 'waiting_environment');
     assert.equal(waiting.error_code, 'checkpoint_unavailable');
     assert.equal(JSON.parse(waiting.input).recovery.restore_failures, i);
   }
 
   // Final attempt hits cap, clears recovery, and completes cleanly from head_sha
-  store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', taskId);
-  engine.tick();
+  await seed(store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', taskId);
+  await engine.tick();
   await Promise.all(engine.active.values());
 
-  const done = store.get('SELECT status,input FROM tasks WHERE id=?', taskId);
-  assert.equal(done.status, 'completed', JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=?', taskId)));
+  const done = copyGet(store, 'SELECT status,input FROM tasks WHERE id=?', taskId);
+  assert.equal(done.status, 'completed', JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', taskId)));
   assert.equal(restoreCalls, MAX_CHECKPOINT_RESTORE_ATTEMPTS);
   assert.equal(JSON.parse(done.input).recovery, undefined);
-  const notRestored = store.get("SELECT data FROM task_history WHERE task_id=? AND type='checkpoint_not_restored'", taskId);
+  const notRestored = copyGet(store, "SELECT data FROM task_history WHERE task_id=? AND type='checkpoint_not_restored'", taskId);
   assert.equal(JSON.parse(notRestored.data).reason, 'checkpoint_restore_exhausted');
 });

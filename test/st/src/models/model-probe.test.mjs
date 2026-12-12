@@ -10,6 +10,8 @@ import { Redactor } from '../../../../dist/agent/common.js';
 import { testPrompt } from '../../../../dist/app/model-probe.js';
 import { openModel } from '../../../../dist/agent/model.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { auditAll, copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 // A fake OpenAI-compatible upstream. /v1 answers normally; /echo answers 401 and repeats the key it was given,
 // the way a careless proxy might, and /reply-echo puts it in a successful reply. /creds and /text stand for internal
 // services that are not model servers. Every request is recorded.
@@ -62,7 +64,7 @@ test('a model URL resolves to the same chat and list addresses everywhere, witho
 
 test('listing and testing an unsaved model call the upstream with the submitted key and return no key', async t => {
   const h = await harness(t), { admin } = await setup(h), fake = await upstream(t), key = 'sk-' + randomBytes(24).toString('hex');
-  const rows = () => ['models', 'audit'].map(table => h.store.get(`SELECT count(*) n FROM ${table}`).n), before = rows();
+  const rows = async () => [copyGet(h.store, 'SELECT count(*) n FROM models').n, (await auditAll(h.store, 'SELECT count(*) n FROM audit'))[0].n], before = await rows();
   const list = await admin('/api/models/upstream', 'POST', { repository_id: null, api_url: fake.origin + '/v1/', api_key: key });
   assert.equal(list.status, 201);
   assert.equal(list.value.ok, true); assert.equal(list.value.models_url, fake.origin + '/v1/models');
@@ -94,7 +96,7 @@ test('listing and testing an unsaved model call the upstream with the submitted 
   assert.equal(invalid.status, 400); assert.deepEqual(invalid.value, { error: 'invalid_api_url' });
   assert.equal((await admin('/api/models/upstream', 'POST', { repository_id: null, api_url: fake.origin, api_key: key, model_name: 'extra' })).status, 400);
   // Unsaved probes write nothing.
-  assert.deepEqual(rows(), before);
+  assert.deepEqual(await rows(), before);
   assert.ok(!JSON.stringify((await admin('/api/audit')).value).includes(key));
 });
 
@@ -111,7 +113,7 @@ test('probes keep the model route in the path, never echo other bodies and scrub
   }
   // A URL saved before that rule is checked again and not probed.
   const legacy = (await admin('/api/models', 'POST', { repository_id: '101', api_url: fake.origin + '/creds/v1', api_key: key, model_name: 'legacy' })).value.model;
-  h.store.run('UPDATE models SET api_url=? WHERE id=?', fake.origin + '/creds/latest/meta-data/role?x', legacy.id);
+  await seed(h.store, 'UPDATE models SET api_url=? WHERE id=?', fake.origin + '/creds/latest/meta-data/role?x', legacy.id);
   for (const action of ['upstream', 'test']) assert.deepEqual((await admin(`/api/models/${legacy.id}/${action}`, 'POST', {})).value, { error: 'invalid_api_url' });
   assert.equal(fake.requests.length, calls);
 
@@ -203,12 +205,12 @@ test('another model of a provider reuses a saved key of the same scope, which is
   const sharedAdded = await admin('/api/models', 'POST', { repository_id: null, key_from: shared.id, model_name: 'model-006' });
   assert.equal(sharedAdded.status, 201); await admin(`/api/models/${sharedAdded.value.model.id}/test`, 'POST', {});
   assert.equal(fake.requests.at(-1).authorization, 'Bearer ' + sharedKey);
-  assert.ok(!JSON.stringify([added.value, sharedAdded.value, h.store.all('SELECT * FROM audit')]).includes(ownKey));
+  assert.ok(!JSON.stringify([added.value, sharedAdded.value, (await auditAll(h.store, 'SELECT * FROM audit'))]).includes(ownKey));
 });
 
 test('with no repository at all a super administrator adds, tests and deletes a shared model', async t => {
   const h = await harness(t), { admin } = await setup(h), fake = await upstream(t), key = 'sk-' + randomBytes(24).toString('hex');
-  assert.equal(h.store.get('SELECT count(*) n FROM repositories').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM repositories').n, 0);
   const created = await admin('/api/models', 'POST', { repository_id: null, api_url: fake.origin + '/v1/', api_key: key, model_name: 'fixture' });
   assert.equal(created.status, 201); const { id } = created.value.model;
   const tested = await admin(`/api/models/${id}/test`, 'POST', {});
@@ -218,14 +220,14 @@ test('with no repository at all a super administrator adds, tests and deletes a 
   assert.equal(sentBody.max_completion_tokens, 32); assert.ok(!('max_tokens' in sentBody));
   assert.deepEqual((await admin(`/api/models/${id}`, 'DELETE', {})).value, { ok: true, cleared_repository_ids: [] });
   assert.deepEqual((await admin('/api/models')).value.models, []);
-  assert.ok(!JSON.stringify([created.value, tested.value, h.store.all('SELECT * FROM audit')]).includes(key));
+  assert.ok(!JSON.stringify([created.value, tested.value, (await auditAll(h.store, 'SELECT * FROM audit'))]).includes(key));
 });
 
 test('task model calls use the shared address rule and keep their single 32768 output limit', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin), fake = await upstream(t); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: fake.origin + '/v1/chat/completions/', api_key: 'task-fixture-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('probe','101','review.pr','running','pr',4,'claim')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,claim_token) VALUES('probe','101','review.pr','running','pr',4,'claim')");
   const finish = { summary: 'Done.', requires_code_change: false, issue_requests_code: false, clarification_required: false, implementation_goal: '', request_quote: '', findings: [] };
   let asked = false;
   let configBytes = [], config, gateway = {};
@@ -244,7 +246,7 @@ test('task model calls use the shared address rule and keep their single 32768 o
     await res.text();
     return { state: 'running', events: [], offset: 0 };
   } };
-  const task = h.store.get("SELECT * FROM tasks WHERE id='probe'"), redactor = new Redactor(), guard = async () => {};
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='probe'"), redactor = new Redactor(), guard = async () => {};
   await runAgent({
     store: h.store,
     task,
@@ -280,14 +282,14 @@ test('draft provider tests reuse only an authorized saved key, require a version
   const echoed=await member(`/api/models/${own.id}/test`,'POST',{...draft,api_url:fake.origin+'/echo/v1',api_key:replacement});
   assert.equal(echoed.value.status,401);assert.ok(!JSON.stringify(echoed.value).includes(replacement));
   assert.ok(!JSON.stringify((await admin('/api/audit')).value).includes(replacement));
-  assert.equal(h.store.secrets.open(h.store.get('SELECT api_key FROM models WHERE id=?',own.id).api_key,'model:'+own.id).value,savedKey);
+  assert.equal(h.store.secrets.open(copyGet(h.store, 'SELECT api_key FROM models WHERE id=?',own.id).api_key,'model:'+own.id).value,savedKey);
 });
 
 test('plain HTTP model URLs are limited to this machine on every write and before any saved one is used (#755)', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin), fake = await upstream(t); await repository(admin, a.id, '101');
   const key = testPassword(), calls = fake.requests.length;
   const create = api_url => admin('/api/models', 'POST', { repository_id: '101', api_url, api_key: key, model_name: 'm' });
-  const rows = () => h.store.get('SELECT count(*) n FROM models').n;
+  const rows = () => copyGet(h.store, 'SELECT count(*) n FROM models').n;
 
   // Public plain HTTP is refused on write, and nothing is stored or sent.
   for (const api_url of ['http://example.com/v1', 'http://10.0.0.1/v1', 'http://169.254.169.254/latest/meta-data', 'http://0.0.0.0/v1', 'http://127.0.0.1.nip.io/v1', 'http://localhost./v1', 'http://localhost.evil.com/v1', 'http://127.0.0.1.evil.com/v1', 'http://[fd00::1]/v1', 'http://[::ffff:a00:1]/v1']) {
@@ -303,18 +305,18 @@ test('plain HTTP model URLs are limited to this machine on every write and befor
     assert.equal((await create(api_url)).status, 201, api_url);
   // key_from copies the source URL, so an old row with a public http address cannot smuggle the key in.
   const source = (await create('https://example.com/v1')).value.model;
-  h.store.run('UPDATE models SET api_url=? WHERE id=?', 'http://example.com/v1', source.id);
+  await seed(h.store, 'UPDATE models SET api_url=? WHERE id=?', 'http://example.com/v1', source.id);
   const before = rows();
   const inherited = await admin('/api/models', 'POST', { repository_id: '101', key_from: source.id, model_name: 'child' });
   assert.deepEqual(inherited.value, { error: 'insecure_api_url', field: 'api_url' });
   assert.equal(rows(), before, 'no model is inserted from an insecure source URL');
   // The provider PATCH is the other write path (an address belongs to the whole provider, #1332): the same rule refuses
   // a public http address and keeps the stored one. A single model cannot change its address at all.
-  const patchable = h.store.get("SELECT * FROM models WHERE repository_id='101' ORDER BY updated_at LIMIT 1");
-  const members = h.store.all('SELECT id,version FROM models WHERE repository_id=? AND provider_name IS ?', '101', patchable.provider_name);
+  const patchable = copyGet(h.store, "SELECT * FROM models WHERE repository_id='101' ORDER BY updated_at LIMIT 1");
+  const members = copyAll(h.store, 'SELECT id,version FROM models WHERE repository_id=? AND provider_name IS ?', '101', patchable.provider_name);
   const patched = await admin(`/api/models/${patchable.id}/provider`, 'PATCH', { versions: members, api_url: 'http://example.com/v1' });
   assert.deepEqual(patched.value, { error: 'insecure_api_url', field: 'api_url' });
-  assert.equal(h.store.get('SELECT api_url FROM models WHERE id=?', patchable.id).api_url, patchable.api_url, 'the refused PATCH changes nothing');
+  assert.equal(copyGet(h.store, 'SELECT api_url FROM models WHERE id=?', patchable.id).api_url, patchable.api_url, 'the refused PATCH changes nothing');
   assert.deepEqual((await admin(`/api/models/${patchable.id}`, 'PATCH', { version: patchable.version, api_url: 'https://example.com/v1' })).value, { error: 'unknown_field' });
   // The batch provider path is a transaction: a refused URL must insert none of its models.
   const beforeProvider = rows();
@@ -330,9 +332,9 @@ test('plain HTTP model URLs are limited to this machine on every write and befor
   }
   assert.equal(fake.requests.length, calls, 'none of the refused paths reached the network');
   // A row saved before the rule is refused at use time, so the key never leaves in the clear.
-  const legacy = h.store.get('SELECT * FROM models WHERE id=?', source.id);
-  h.store.run('UPDATE models SET api_url=? WHERE id=?', 'http://example.com/v1', legacy.id);
-  assert.throws(() => openModel(h.store, h.store.get('SELECT * FROM models WHERE id=?', legacy.id)), { code: 'model_url_insecure', state: 'waiting_configuration' });
+  const legacy = copyGet(h.store, 'SELECT * FROM models WHERE id=?', source.id);
+  await seed(h.store, 'UPDATE models SET api_url=? WHERE id=?', 'http://example.com/v1', legacy.id);
+  assert.throws(() => openModel(h.store, copyGet(h.store, 'SELECT * FROM models WHERE id=?', legacy.id)), { code: 'model_url_insecure', state: 'waiting_configuration' });
 });
 
 test('a probe never follows a redirect away from the address the key was meant for (#755)', async t => {

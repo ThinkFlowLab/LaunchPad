@@ -3,18 +3,20 @@ import { promptReading } from '../helpers/prompt-editor.mjs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function prepared(page) {
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101'); await repository(admin, a.id, '102');
-    const add = (id, values = {}) => {
+    const add = async (id, values = {}) => {
       const v = { state: 'decided', decision: 'ignore', type: 'issue.opened', ...values };
-      h.store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,created_at,state,decision,reason,model,error,attempts)
+      await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,created_at,state,decision,reason,model,error,attempts)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, '101', id, v.type, 'github', 'Visible event ' + id, '{}', '[]', '2026-11-11T10:00:00.000Z', v.state, v.decision,
         'Existing request already covers this event.', 'Recorded fixture model', v.state === 'failed' ? '{"code":"invalid_decision","detail":"No offered option matched."}' : null, v.state === 'failed' ? 8 : 1);
     };
-    for (let i = 0; i < 25; i++) add('event-' + String(i).padStart(2, '0'));
-    add('created', { decision: 'create', type: 'review.published' }); add('failed', { state: 'failed', decision: null });
+    for (let i = 0; i < 25; i++) await add('event-' + String(i).padStart(2, '0'));
+    await add('created', { decision: 'create', type: 'review.published' }); await add('failed', { state: 'failed', decision: null });
     await page.goto(h.admin + '/#/projects/101/activity');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     const reader = page.getByRole('region', { name: 'Manager 分派记录', exact: true }); await expect(reader.locator('[data-dispatch-event]')).toHaveCount(20);
@@ -55,7 +57,7 @@ test('dispatch filters and recorded detail remain usable at six widths, with a s
 test('a newer arrival cannot duplicate an older cursor page; a failed read keeps records and retries without losing filters', async ({ page }) => {
   const { h, add, reader } = await prepared(page);
   try {
-    add('new-arrival'); await reader.getByRole('button', { name: '更早的分派', exact: true }).click();
+    await add('new-arrival'); await reader.getByRole('button', { name: '更早的分派', exact: true }).click();
     await expect(reader.locator('[data-dispatch-event]')).toHaveCount(27);
     const ids = await reader.locator('[data-dispatch-event]').evaluateAll(nodes => nodes.map(el => el.dataset.dispatchEvent)); expect(new Set(ids).size).toBe(27); expect(ids).not.toContain('new-arrival');
     await page.route('**/api/repositories/101/dispatch?*', route => route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture_unavailable"}' }));
@@ -76,7 +78,7 @@ test('retry retains the original failure and event identity, and repeated clicks
     await page.route('**/api/repositories/101/dispatch/failed/retry', async route => { writes++; await gate; await route.continue(); });
     const retry = detail(page).getByRole('button', { name: '重试这条分派', exact: true }); await retry.click(); await expect(retry).toBeDisabled(); await retry.evaluate(el => el.click()); expect(writes).toBe(1); release();
     await expect(detail(page)).toContainText('原轮尝试 8 次'); await expect(detail(page).getByRole('status')).toHaveText('已请求重试，仍使用同一条分派记录。'); await expect(detail(page)).toContainText('等待或自动重试'); await expect(retry).toBeHidden();
-    expect(h.store.get("SELECT count(*) n FROM dispatch_retries WHERE event_id='failed'").n).toBe(1); expect(h.store.get('SELECT count(*) n FROM tasks').n).toBe(0);
+    expect((await h.store.pg.sql`SELECT count(*) n FROM dispatch_retries WHERE event_id='failed'`)[0].n).toBe(1); expect(copyGet(h.store, 'SELECT count(*) n FROM tasks').n).toBe(0);
     await page.reload(); await expect(detail(page)).toContainText('原轮尝试 8 次'); await expect(detail(page)).toContainText('invalid_decision');
   } finally { release?.(); await h.stop(); }
 });
@@ -113,8 +115,8 @@ test('a late detail for one project cannot appear in another project', async ({ 
 test('opening a linked task reports a rejected read without an unhandled rejection', async ({ page }) => {
   const { h, reader } = await prepared(page), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
-    h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'linked-failure', '101', 'review.issue', 'succeeded', 'Linked fixture task');
-    h.store.run('INSERT INTO task_events(task_id,event_id,relation,created_at) VALUES(?,?,?,?)', 'linked-failure', 'created', 'created', new Date().toISOString());
+    await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,?,?,?,?)', 'linked-failure', '101', 'review.issue', 'succeeded', 'Linked fixture task');
+    await seed(h.store, 'INSERT INTO task_events(task_id,event_id,relation,created_at) VALUES(?,?,?,?)', 'linked-failure', 'created', 'created', new Date().toISOString());
     await reader.locator('[data-dispatch-event="created"]').getByRole('button', { name: '查看分派详情', exact: true }).click();
     await page.evaluate(() => { window.linkedTaskRequests = []; window.openTask = async id => { window.linkedTaskRequests.push(id); throw new Error('fixture_task_open_failed'); }; });
     await detail(page).getByRole('button', { name: /^新建 · review.issue · linked-/ }).click();
@@ -127,19 +129,19 @@ test('cooling-down dispatch exposes paged recovery evidence and an immediate ret
  const {h,reader}=await prepared(page);
  const capture=async state=>{for(const width of [1440,390]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);expect(await detail(page).evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);}await page.setViewportSize({width:1440,height:900});};
  try{
-  h.store.run("UPDATE dispatch_events SET state='pending',attempts=9,error=?,next_run_at=? WHERE id='failed'",JSON.stringify({code:'invalid_decision',detail:'Recoverable decision failure'}),Date.now()+600000);
-  for(let attempt=1;attempt<=9;attempt++)h.store.run('INSERT INTO dispatch_failures VALUES(?,?,?,?,?,?)','failed',attempt,new Date().toISOString(),JSON.stringify({code:'invalid_decision',detail:'Attempt evidence '+attempt}),Date.now()+600000,attempt%3===0?1:0);
+  await seed(h.store, "UPDATE dispatch_events SET state='pending',attempts=9,error=?,next_run_at=? WHERE id='failed'",JSON.stringify({code:'invalid_decision',detail:'Recoverable decision failure'}),Date.now()+600000);
+  for(let attempt=1;attempt<=9;attempt++)await h.store.pg.sql`INSERT INTO dispatch_failures VALUES('failed',${attempt},${new Date().toISOString()},${JSON.stringify({code:'invalid_decision',detail:'Attempt evidence '+attempt})},${Date.now()+600000},${attempt%3===0?1:0})`;
   await reader.locator('[data-dispatch-event="failed"]').getByRole('button',{name:'查看分派详情',exact:true}).click();
   await expect(detail(page)).toContainText('已记录重复失败提醒');await expect(detail(page)).toContainText('Attempt evidence 9');await expect(detail(page).getByRole('button',{name:'重试这条分派',exact:true})).toBeEnabled();await capture('cooldown-list');
   await detail(page).getByRole('button',{name:'读取更早的恢复记录',exact:true}).click();await expect(detail(page)).toContainText('Attempt evidence 1');await capture('older-page');
   await detail(page).getByRole('button',{name:'重试这条分派',exact:true}).click();await expect(detail(page).getByRole('status')).toHaveText('已请求重试，仍使用同一条分派记录。');await capture('retry-receipt');
-  expect(h.store.get("SELECT attempts FROM dispatch_events WHERE id='failed'").attempts).toBe(9);expect(h.store.get("SELECT count(*) n FROM dispatch_failures WHERE event_id='failed'").n).toBe(9);
+  expect(copyGet(h.store, "SELECT attempts FROM dispatch_events WHERE id='failed'").attempts).toBe(9);expect((await h.store.pg.sql`SELECT count(*) n FROM dispatch_failures WHERE event_id='failed'`)[0].n).toBe(9);
  }finally{await h.stop();}
 });
 
 test('an explicitly cancelled dispatch has no manual retry action and the API cannot revive it',async({page})=>{
  const {h,reader,admin}=await prepared(page);
- try{h.store.run("UPDATE dispatch_events SET state='failed',error=? WHERE id='failed'",JSON.stringify({code:'dispatch_cancelled',detail:'Explicit user stop',terminal:true}));await reader.locator('[data-dispatch-event="failed"]').getByRole('button',{name:'查看分派详情',exact:true}).click();await expect(detail(page)).toContainText('Explicit user stop');await expect(detail(page).getByRole('button',{name:'重试这条分派',exact:true})).toBeHidden();for(const width of [1440,390]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);}expect((await admin('/api/repositories/101/dispatch/failed/retry','POST',{})).status).toBe(409);expect(h.store.get("SELECT state FROM dispatch_events WHERE id='failed'").state).toBe('failed');}finally{await h.stop();}
+ try{await seed(h.store, "UPDATE dispatch_events SET state='failed',error=? WHERE id='failed'",JSON.stringify({code:'dispatch_cancelled',detail:'Explicit user stop',terminal:true}));await reader.locator('[data-dispatch-event="failed"]').getByRole('button',{name:'查看分派详情',exact:true}).click();await expect(detail(page)).toContainText('Explicit user stop');await expect(detail(page).getByRole('button',{name:'重试这条分派',exact:true})).toBeHidden();for(const width of [1440,390]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);}expect((await admin('/api/repositories/101/dispatch/failed/retry','POST',{})).status).toBe(409);expect(copyGet(h.store, "SELECT state FROM dispatch_events WHERE id='failed'").state).toBe('failed');}finally{await h.stop();}
 });
 
 test('dispatch filter and detail query updates keep activity environment polling alive', async ({ page }) => {
@@ -189,15 +191,15 @@ test.describe('dispatch-answer-round', () => {
     page.on('pageerror', error => errors.push(error.message));
     try {
       const { password } = await setup(h).then(async value => { const a = await account(value.admin); await repository(value.admin, a.id, '101'); return value; });
-      const add = (id, values) => h.store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,error,model,attempts,answer_round,next_run_at,created_at,decided_at)
+      const add = async (id, values) => await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,error,model,attempts,answer_round,next_run_at,created_at,decided_at)
         VALUES(?,'101',?,?,?,'issue',5,?,'{}','[]',?,?,?,?,?,?,?,?,?,?,?)`, id, id, values.type, values.source, values.summary, values.state, values.decision ?? null, values.reason ?? null, values.result ?? null,
         values.error ?? null, values.model ?? null, values.attempts, values.answer_round ?? 0, values.next_run_at ?? 0, values.at, values.decided_at ?? null);
-      add('stopped', { type: 'development.stopped', source: 'control_plane', summary: '开发停下：Issue #5 不再满足开发条件', state: 'decided', decision: 'ignore',
+      await add('stopped', { type: 'development.stopped', source: 'control_plane', summary: '开发停下：Issue #5 不再满足开发条件', state: 'decided', decision: 'ignore',
         reason: '已在 Issue 上说明开发因标签被去掉而停下', model: 'Recorded fixture model', result: JSON.stringify({ created: [], continued: [], declined: [] }), attempts: 1,
         at: '2026-11-16T10:00:00.000Z', decided_at: '2026-11-16T10:00:20.000Z' });
-      add('answer', { type: 'issue.mention', source: 'github', summary: '提到 bot：Parser drops the last line #5', state: 'pending', attempts: 8, answer_round: 1,
+      await add('answer', { type: 'issue.mention', source: 'github', summary: '提到 bot：Parser drops the last line #5', state: 'pending', attempts: 8, answer_round: 1,
         error: JSON.stringify({ code: 'dispatch_option_not_offered', detail: 'continue:nothing' }), next_run_at: Date.parse('2026-11-16T10:20:00.000Z'), at: '2026-11-16T10:05:00.000Z' });
-      for (const attempt of [3,6,8]) h.store.run('INSERT INTO dispatch_failures VALUES(?,?,?,?,?,?)','answer',attempt,'2026-11-16T10:10:00.000Z',JSON.stringify({code:'dispatch_option_not_offered',detail:'continue:nothing'}),Date.parse('2026-11-16T10:20:00.000Z'),attempt%3===0?1:0);
+      for (const attempt of [3,6,8]) await h.store.pg.sql`INSERT INTO dispatch_failures VALUES('answer',${attempt},'2026-11-16T10:10:00.000Z',${JSON.stringify({code:'dispatch_option_not_offered',detail:'continue:nothing'})},${Date.parse('2026-11-16T10:20:00.000Z')},${attempt%3===0?1:0})`;
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/activity');
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -231,13 +233,13 @@ test.describe('dispatch-refusals', () => {
     page.on('pageerror', error => errors.push(error.message));
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-      const add = (id, values) => h.store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,refusals,model,attempts,created_at,decided_at)
+      const add = async (id, values) => await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,refusals,model,attempts,created_at,decided_at)
         VALUES(?,'101',?,?,'github','issue',5,?,'{}','[]',?,?,?,?,?,?,1,?,?)`, id, id, values.type, values.summary, values.state, values.decision, values.reason, values.result, values.refusals ?? null,
         values.model ?? null, values.at, values.at);
-      add('refused', { type: 'issue.labeled', summary: '开发标签：Parser drops the last line #5', state: 'decided', decision: 'ignore', reason: '这个 Issue 已在开发中，已在 Issue 上回复', model: 'Recorded fixture model',
+      await add('refused', { type: 'issue.labeled', summary: '开发标签：Parser drops the last line #5', state: 'decided', decision: 'ignore', reason: '这个 Issue 已在开发中，已在 Issue 上回复', model: 'Recorded fixture model',
         result: JSON.stringify({ created: [], continued: [], declined: [] }), at: '2026-11-16T10:00:00.000Z',
         refusals: JSON.stringify([{ work: 'development.issue', code: 'development_active', reason: '这个 Issue 已有未结束的开发任务（running）。', task_id: 'dev-running', tool: 'create_task', at: '2026-11-16T10:00:01.000Z' }]) });
-      add('filtered', { type: 'issue.updated', summary: 'Parser drops the last line #5（mallory）', state: 'filtered', decision: 'ignore', reason: '评论人在仓库里没有角色，也不是作者；外人的评论只有提到 bot 时才交给 Manager。',
+      await add('filtered', { type: 'issue.updated', summary: 'Parser drops the last line #5（mallory）', state: 'filtered', decision: 'ignore', reason: '评论人在仓库里没有角色，也不是作者；外人的评论只有提到 bot 时才交给 Manager。',
         result: JSON.stringify({ filtered: 'outsider_comment' }), at: '2026-11-16T10:05:00.000Z' });
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/activity');

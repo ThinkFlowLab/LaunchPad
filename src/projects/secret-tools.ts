@@ -87,7 +87,7 @@ export function isProjectSecretToolName(name: string): boolean {
   return name === LIST_PROJECT_SECRETS_TOOL_NAME || name === ADD_PROJECT_SECRETS_TOOL_NAME;
 }
 
-export function executeProjectSecretTool(
+export async function executeProjectSecretTool(
   store: Store,
   repositoryId: string,
   taskId: string,
@@ -95,13 +95,13 @@ export function executeProjectSecretTool(
   name: string,
   args: Json,
   options: { allowAdd?: boolean } = {},
-): Json {
+): Promise<Json> {
   try {
     if (name === LIST_PROJECT_SECRETS_TOOL_NAME) {
       const envFilter = typeof args?.environment === 'string' && args.environment.trim()
         ? args.environment.trim()
         : undefined;
-      const environments = listProjectSecretEnvironments(store, repositoryId, {
+      const environments = await listProjectSecretEnvironments(store, repositoryId, {
         trusted: trustedCheckout,
         environment: envFilter,
       });
@@ -126,7 +126,7 @@ export function executeProjectSecretTool(
           detail: 'This role cannot create or modify project secret environments or variables.',
         };
       }
-      return addProjectSecretVariables(store, repositoryId, args, `task:${taskId}`) as unknown as Json;
+      return await addProjectSecretVariables(store, repositoryId, args, `task:${taskId}`) as unknown as Json;
     }
 
     return { error: 'unknown_tool' };

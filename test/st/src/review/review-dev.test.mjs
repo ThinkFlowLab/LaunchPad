@@ -9,7 +9,7 @@ import { developmentReady, enqueue, queueWebhook } from '../../../../dist/review
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { classificationLabels, repositoryLabels } from '../../../../dist/review/labels.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { dispatchUpdateData } from '../../../../dist/storage/dispatch-payloads.js';
+import { dispatchUpdateDataPg } from '../../../../dist/storage/dispatch-payloads.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { ReadTokens } from '../../../../dist/agent/read-token.js';
 import { GitHub } from '../../../../dist/github/client.js';
@@ -18,6 +18,8 @@ import { generateKeyPairSync,createVerify,randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 function mentionNames(t,value) {
   const previous=process.env.BOT_MENTION_NAMES;
   t.after(()=>{if(previous===undefined)delete process.env.BOT_MENTION_NAMES;else process.env.BOT_MENTION_NAMES=previous;});
@@ -36,18 +38,18 @@ test('Issue comment mentions join pending reviews, continue it after success and
   const payload={repository:{id:101},action:'created',sender:{type:'User'},issue,comment};
   const send=(delivery,value=payload,event='issue_comment')=>h.hook(a.path,a.secret,delivery,value,{'X-GitHub-Event':event});
   assert.equal((await send('comment')).value.tasks_created,0);
-  const task=h.store.get("SELECT * FROM tasks WHERE kind='task.request' AND object_number=1");
-  const update=h.store.get('SELECT data FROM review_updates WHERE task_id=?',task.id).data;
+  const task=copyGet(h.store, "SELECT * FROM tasks WHERE kind='task.request' AND object_number=1");
+  const update=copyGet(h.store, 'SELECT data FROM review_updates WHERE task_id=?',task.id).data;
   assert.equal(task.kind,'task.request');assert.equal(task.head_sha,null);
   assert.equal(typeof JSON.parse(update).$dispatchMerge,'string');assert.equal(JSON.parse(update).comment,undefined);
-  assert.deepEqual(dispatchUpdateData(h.store,update).comment,comment);
+  assert.deepEqual((await dispatchUpdateDataPg(h.store,update)).comment,comment);
   const replay=(await send('comment')).value;assert.equal(replay.duplicate,true);assert.equal(replay.tasks_created,0);
   assert.equal((await send('same-comment-new-delivery')).value.tasks_created,0);
-  assert.equal(h.store.get('SELECT count(*) n FROM review_updates').n,1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM review_updates').n,1);
   // The review answered the comment and published; the next mention continues it as its next round (#770).
-  h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE id=?",task.id);
+  await seed(h.store, "UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE id=?",task.id);
   assert.equal((await send('another-comment',{...payload,comment:{...comment,id:124,body:'Please, @Agent-CI-Infra-Bot!'}})).value.tasks_created,0);
-  const round=h.store.get('SELECT status,input FROM tasks WHERE id=?',task.id);
+  const round=copyGet(h.store, 'SELECT status,input FROM tasks WHERE id=?',task.id);
   assert.equal(round.status,'queued');assert.equal(JSON.parse(round.input).round,2);assert.equal(JSON.parse(round.input).comment.id,124);
   assert.equal((await h.hook(a.path,a.secret,'opened-again',opened)).value.tasks_created,0);
   for(const [index,body] of ['No mention here','user@bot','1@bot','@bot-extra','@bot2','@botany','@agent-ci-infra-bot-extra'].entries())
@@ -57,10 +59,10 @@ test('Issue comment mentions join pending reviews, continue it after success and
     assert.equal((await send('ignored-'+index,{...payload,...change})).value.tasks_created,0);
   for(const event of ['pull_request_review','pull_request_review_comment'])assert.equal((await send(event,payload,event)).value.tasks_created,0);
   await admin('/api/repositories/101/policy','PATCH',{review_issues:false});assert.equal((await send('issue-disabled')).value.tasks_created,0);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
   // Comment deliveries do not start an external event's 24-hour authorization window.
-  assert.equal(h.store.get('SELECT count(*) n FROM external_events').n,2);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_events').n,2);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);
 });
 
 test('mention configuration can disable comments or replace default names, with literal case-insensitive boundaries',async t=>{
@@ -73,10 +75,10 @@ test('mention configuration can disable comments or replace default names, with 
   process.env.BOT_MENTION_NAMES='  Custom-Reviewer , Robot.v2 , ';
   for(const body of ['@bot','@agent-ci-infra-bot','@custom-reviewer-extra','mail@custom-reviewer','@robotXv2'])assert.equal((await send(body)).value.tasks_created,0,body);
   // The first mention reviews the Issue; each later one continues that review as its next round (#770).
-  const queued=()=>h.store.get("SELECT count(*) n FROM tasks WHERE status='queued'").n,done=()=>h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=coalesce((SELECT max(id) FROM review_updates),0)");
-  for(const [index,body] of ['@CUSTOM-reviewer please','(@Robot.v2)','_@custom-reviewer','-@custom-reviewer'].entries()){assert.equal((await send(body)).value.tasks_created,index?0:1,body);assert.equal(queued(),1,body);done();}
+  const queued=()=>copyGet(h.store, "SELECT count(*) n FROM tasks WHERE status='queued'").n,done=async ()=>await seed(h.store, "UPDATE tasks SET status='succeeded',review_update_cursor=coalesce((SELECT max(id) FROM review_updates),0)");
+  for(const [index,body] of ['@CUSTOM-reviewer please','(@Robot.v2)','_@custom-reviewer','-@custom-reviewer'].entries()){assert.equal((await send(body)).value.tasks_created,index?0:1,body);assert.equal(queued(),1,body);await done();}
   process.env.BOT_MENTION_NAMES='';assert.equal((await send('@bot')).value.tasks_created,0);assert.equal(queued(),0);
-  assert.equal(JSON.parse(h.store.get('SELECT input FROM tasks').input).round,4);
+  assert.equal(JSON.parse(copyGet(h.store, 'SELECT input FROM tasks').input).round,4);
 });
 
 test('PR conversation mentions read the current head with read-only permissions, without looking up users',async t=>{
@@ -101,23 +103,23 @@ test('PR conversation mentions read the current head with read-only permissions,
   assert.equal((await h.hook(a.path,a.secret,'pr-opened',{repository:{id:101},action:'opened',pull_request:{...pull,head:{sha:'a'.repeat(40)}}},{'X-GitHub-Event':'pull_request'})).value.tasks_created,1);
   // A mention joins a review of the PR that has not published yet, at any head (#770); once that review is done it continues
   // it as its next round, which prepares the PR's current head.
-  const opened=h.store.get('SELECT id FROM tasks').id;
-  assert.equal((await send('pr-comment-joins',{...payload,comment:{...payload.comment,id:399}})).value.tasks_created,0);assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',opened).n,1);
-  h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE id=?",opened);
+  const opened=copyGet(h.store, 'SELECT id FROM tasks').id;
+  assert.equal((await send('pr-comment-joins',{...payload,comment:{...payload.comment,id:399}})).value.tasks_created,0);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM review_updates WHERE task_id=?',opened).n,1);
+  await seed(h.store, "UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE id=?",opened);
   assert.equal((await send('pr-comment')).value.tasks_created,0);
-  const task=h.store.get('SELECT * FROM tasks WHERE id=?',opened);
+  const task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',opened);
   assert.equal(task.status,'queued');assert.equal(JSON.parse(task.input).round,2);assert.deepEqual(JSON.parse(task.input).comment,payload.comment);
   const count=requests.length;assert.equal((await send('pr-comment')).value.tasks_created,0);assert.equal(requests.length,count);
   assert.equal((await send('another-pr-comment',{...payload,comment:{...payload.comment,id:'401'}})).value.tasks_created,0);
-  assert.equal(dispatchUpdateData(h.store,h.store.get('SELECT data FROM review_updates WHERE task_id=? ORDER BY id DESC',task.id).data).comment.id,'401');
+  assert.equal((await dispatchUpdateDataPg(h.store,copyGet(h.store, 'SELECT data FROM review_updates WHERE task_id=? ORDER BY id DESC',task.id).data)).comment.id,'401');
   for(const [id,change] of [[402,{draft:true}],[403,{state:'closed'}],[404,{head:{sha:'bad'}}]]){
     const previous=pull;pull={...pull,...change};assert.equal((await send('skip-'+id,{...payload,comment:{...payload.comment,id}})).value.tasks_created,0);pull=previous;
   }
-  const before=h.store.get('SELECT count(*) n FROM deliveries').n;failRead=true;
+  const before=copyGet(h.store, 'SELECT count(*) n FROM deliveries').n;failRead=true;
   // #1402: inbound webhook acceptance returns HTTP 200 immediately and retries transient GitHub 5xx off-path via webhook_inbox.
   const retryable=await send('retryable-read',{...payload,comment:{...payload.comment,id:405}});
   assert.equal(retryable.status,200);
-  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,before+1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,before+1);
   assert.equal(retryable.inbox.state,'pending');
   assert.equal(retryable.inbox.attempts,1);
   assert.equal(retryable.inbox.last_error,'github_http_500');
@@ -125,17 +127,17 @@ test('PR conversation mentions read the current head with read-only permissions,
   const redelivery=await send('retryable-read',{...payload,comment:{...payload.comment,id:405}});
   assert.equal(redelivery.value.duplicate,true);
   await h.webhooks.drain(15000,Date.now()+60000);
-  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryable.accepted.record_id).state,'completed');
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryable.accepted.record_id).state,'completed');
   const concurrent=await Promise.all([send('concurrent',{...payload,comment:{...payload.comment,id:406}}),send('concurrent',{...payload,comment:{...payload.comment,id:406}})]);
   assert.equal(concurrent.reduce((sum,response)=>sum+response.value.tasks_created,0),0);
   assert.equal(concurrent.filter(response=>response.value.duplicate).length,1);
-  assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',task.id).n,5);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM review_updates WHERE task_id=?',task.id).n,5);
   const reads=requests.length;
   for(const change of [{sender:{type:'Bot'}},{action:'edited'},{comment:{...payload.comment,body:'No mention'}},{issue:{...payload.issue,state:'closed'}}])assert.equal((await send('no-read-'+requests.length+JSON.stringify(change),{...payload,...change})).value.tasks_created,0);
   await admin('/api/repositories/101/policy','PATCH',{review_pull_requests:false});assert.equal((await send('pr-disabled')).value.tasks_created,0);
   assert.equal(requests.length,reads);assert.ok(requests.every(request=>!request.includes('/users/')&&!request.endsWith('/user')));
   assert.ok(tokens.length>0);for(const body of tokens)assert.deepEqual(body,{repository_ids:[101],permissions:{pull_requests:'read'}});
-  assert.doesNotMatch(JSON.stringify(h.store.all('SELECT input FROM tasks')),/comment-read-token|PRIVATE KEY/);
+  assert.doesNotMatch(JSON.stringify(copyAll(h.store, 'SELECT input FROM tasks')),/comment-read-token|PRIVATE KEY/);
 });
 
 test('a comment continues the published Issue review as its next round, with trigger context, before starting authorized development',async t=>{
@@ -155,16 +157,16 @@ test('a comment continues the published Issue review as its next round, with tri
       if(request.type==='workspace_agent_poll')return {ok:true,result:{state:'completed',result:review}};
     }
   });
-  h.setBranch('ready');h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?",h.taskId);
+  h.setBranch('ready');await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?",h.taskId);
   await h.admin('/api/repositories/101/policy','PATCH',{development_enabled:true});
   const comment={id:500,body:'@bot review the updated requirements',html_url:'https://github.invalid/issue/1#issuecomment-500'};
   // The Issue's review has published; the comment continues it as its next round (#770) instead of starting another review.
-  assert.equal(queueWebhook(h.store,'101','issue_comment',{repository:{id:101},action:'created',sender:{type:'User'},issue,comment},h.store.get('SELECT source_delivery_id FROM tasks WHERE id=?',h.taskId).source_delivery_id),0);
-  const task={id:h.taskId};assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);
-  pinLegacyTaskConfiguration(h.store);h.engine.tick();await Promise.all(h.engine.active.values());
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',task.id).status,'waiting_permission');
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);assert.equal(h.comments.length,0);
+  assert.equal(await queueWebhook(h.store,'101','issue_comment',{repository:{id:101},action:'created',sender:{type:'User'},issue,comment},copyGet(h.store, 'SELECT source_delivery_id FROM tasks WHERE id=?',h.taskId).source_delivery_id),0);
+  const task={id:h.taskId};assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);
+  await pinLegacyTaskConfiguration(h.store);await h.engine.tick();await Promise.all(h.engine.active.values());
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?',task.id).status,'waiting_permission');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n,0);assert.equal(h.comments.length,0);
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
   // The whole discussion is a file the agent reads on demand, no longer the latest 50 comments in the prompt.
   assert.deepEqual(prompt.trigger_comment,comment);assert.equal(prompt.comments,undefined);
@@ -173,8 +175,8 @@ test('a comment continues the published Issue review as its next round, with tri
   assert.equal(prompt.continuation.round,2);assert.equal(prompt.continuation.previous_result.round,1);assert.match(prompt.continuation.instruction,/previous_result/);
   failPublication=false;assert.equal((await h.admin('/api/tasks/'+task.id+'/retry','POST',{})).status,201);
   await Promise.all(h.engine.active.values());
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',task.id).status,'succeeded');assert.equal(h.comments.length,1);
-  const development=h.store.get("SELECT t.* FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'");
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?',task.id).status,'succeeded');assert.equal(h.comments.length,1);
+  const development=copyGet(h.store, "SELECT t.* FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'");
   assert.equal(development.object_number,1);assert.equal(development.status,'queued');assert.match(development.unique_key,/^101:dispatch:/);
 });
 
@@ -187,7 +189,7 @@ test('every published Issue review offers development without a label at the dev
     h.setBranch('ready');
     if(ceiling==='develop')await h.admin('/api/repositories/101/policy','PATCH',{development_enabled:true});
     assert.equal((await h.run()).status,'succeeded',`${ceiling} ${conclusion}`);
-    const event=h.store.get("SELECT * FROM dispatch_events WHERE type='review.published'");
+    const event=copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='review.published'");
     assert.equal(!!event,offered,`${ceiling} ${conclusion}`);
     if(!offered)continue;
     // No label is on the Issue, so the Manager needs a basis of its own; the rule decider of the tests never develops.
@@ -196,7 +198,7 @@ test('every published Issue review offers development without a label at the dev
     assert.equal(facts.review.conclusion,conclusion);
     assert.deepEqual([option.id,option.work,option.default],['development','development.issue',false]);
     assert.match(event.summary,said);
-    assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE kind='development.issue'").n,0);
   }
 });
 
@@ -219,7 +221,7 @@ test('an Issue review reads the claim facts, and its publication hands them to t
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
   assert.deepEqual(prompt.claims,{assignees:[{login:'someone',assigned_by:null,by_bot:false}],pull_requests:[{number:8,title:'Fix it',author:'carol',draft:true,url:'https://github.example/fixture/project-101/pull/8',closes:true}]});
   // Published, it offers development with the facts read again, now with the latest comments as written.
-  const facts=JSON.parse(h.store.get("SELECT facts FROM dispatch_events WHERE type='review.published'").facts);
+  const facts=JSON.parse(copyGet(h.store, "SELECT facts FROM dispatch_events WHERE type='review.published'").facts);
   assert.deepEqual(facts.development.claims,{...prompt.claims,comments:[{id:'51',author:'carol',association:'CONTRIBUTOR',created_at:'2026-11-18T01:00:00Z',body:'I will take this one.',url:'https://github.example/c/51'}]});
   assert.deepEqual(queries,[{owner:'fixture',name:'project-101',number:1},{owner:'fixture',name:'project-101',number:1}]);
 });
@@ -231,16 +233,16 @@ test('an Issue development the Manager started on a label works to its brief and
     github:(path,send)=>{if(path.endsWith('/issues/1')){send(issue);return true;}},
     execute:request=>{if(request.type==='workspace_agent_config')config.push(Buffer.from(request.base64,'base64'));}});
   h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
   const review={summary:'The Issue reserves the work; a maintainer must decide.',findings:[],requires_code_change:true,issue_requests_code:false,clarification_required:true,implementation_goal:'',request_quote:''};
-  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Keep the last line of CRLF files.',review,object_hash:sha(JSON.stringify([issue.title,issue.body])),
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Keep the last line of CRLF files.',review,object_hash:sha(JSON.stringify([issue.title,issue.body])),
     manager:{event_id:'e',reason:'维护者已放行',brief:{goal:'Keep the last line of CRLF files.',criteria:['A regression test']}}}),h.taskId);
-  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+  await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   await h.run();
-  assert.ok(config.length,JSON.stringify(h.store.all('SELECT content FROM task_logs')));
+  assert.ok(config.length,JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs')));
   const prompt=JSON.parse(JSON.parse(Buffer.concat(config).toString()).prompt);
   assert.equal(prompt.implementation_goal,'Keep the last line of CRLF files.');assert.equal(prompt.manager.brief.criteria[0],'A regression test');
-  assert.ok(!h.store.all('SELECT content FROM task_logs').some(row=>/review_requires_human_decision|development_not_approved/.test(row.content)));
+  assert.ok(!copyAll(h.store, 'SELECT content FROM task_logs').some(row=>/review_requires_human_decision|development_not_approved/.test(row.content)));
 });
 
 test('a later attempt gets the candidate of an earlier one as references, not the logs of every command it ran',async t=>{
@@ -254,17 +256,17 @@ test('a later attempt gets the candidate of an earlier one as references, not th
       if(request.type==='workspace_agent_poll')return {ok:true,result:{state:'failed',error:'pi_execution_failed',detail:'fixture stop'}};
     }});
   h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-  h.store.run('UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Fix the bug.',object_hash:sha(JSON.stringify([issue.title,issue.body])),
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?',JSON.stringify({generic:true,target:{type:'issue',number:1},request:'Fix the bug.',object_hash:sha(JSON.stringify([issue.title,issue.body])),
     manager:{event_id:'e',reason:'维护者已放行',brief:{goal:'Fix the bug.',criteria:['A regression test']}}}),h.taskId);
-  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+  await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   // An earlier attempt submitted a candidate with the full log of each of its 109 commands as evidence.
   const records=new TaskRecords(h.store);
-  records.contract(h.taskId,{goal:'Fix the bug.',scope:['Fix the bug.'],criteria:['A regression test'],endpoint:'reviewable_pull_request',source:{kind:'task.request'},completeness:'explicit'});
+  await records.contract(h.taskId,{goal:'Fix the bug.',scope:['Fix the bug.'],criteria:['A regression test'],endpoint:'reviewable_pull_request',source:{kind:'task.request'},completeness:'explicit'});
   const evidence=Array.from({length:109},(_,i)=>({source:'task_log:'+i,version:'v'+i,verified:true,result:{type:'tool',name:'run_command',output:'command output '.repeat(300)}}));
-  records.submit(h.taskId,[{kind:'report',reference:'report',version:'r1',content:'artifact body '.repeat(300)}],evidence,{summary:'Earlier attempt.'});
+  await records.submit(h.taskId,[{kind:'report',reference:'report',version:'r1',content:'artifact body '.repeat(300)}],evidence,{summary:'Earlier attempt.'});
   await h.run();
-  assert.ok(config.length,JSON.stringify(h.store.all('SELECT content FROM task_logs')));
+  assert.ok(config.length,JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs')));
   const raw=Buffer.concat(config).toString(),candidate=JSON.parse(JSON.parse(raw).prompt).current_state.candidate;
   assert.deepEqual(candidate.evidence[108],{source:'task_log:108',version:'v108',verified:true});
   assert.deepEqual(candidate.artifacts,[{kind:'report',reference:'report',version:'r1'}]);assert.deepEqual(candidate.claims,{summary:'Earlier attempt.'});
@@ -278,19 +280,19 @@ test('active Issue development blocks another task, and a review someone asked f
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true});
   for(const status of ['queued','retry_wait','waiting_configuration','waiting_environment','waiting_permission','waiting_pr_head','waiting_publication','running','preparing','implementing','validating','publishing','result_ready']){
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,'101','development.issue',?,'existing',9)",status,status);
-    assert.equal(enqueue(h.store,'101','development.issue',9,null,{}),null,status);
-    h.store.run('DELETE FROM tasks WHERE id=?',status);
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES(?,'101','development.issue',?,'existing',9)",status,status);
+    assert.equal(await enqueue(h.store,'101','development.issue',9,null,{}),null,status);
+    await seed(h.store, 'DELETE FROM tasks WHERE id=?',status);
   }
   const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),result={requires_code_change:true,clarification_required:false,findings:[{actionable:true,within_goal:true,requires_human_decision:false}]};
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('source','101','task.request','succeeded','source',?)",JSON.stringify({target:{type:'issue',number:9},review:{implementation_goal:'Fix the bug'}}));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('source','101','task.request','succeeded','source',?)",JSON.stringify({target:{type:'issue',number:9},review:{implementation_goal:'Fix the bug'}}));
   engine.owned=()=>({source_task_id:'source',revisions:0});
   const task={id:'review',repository_id:'101',kind:'task.request',object_number:7,head_sha:'c'.repeat(40),source_delivery_id:null};
   // A review a mention asked for offers what it found as a revision (#1104); a second one waits for that revision to end.
-  engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{},comment:{id:501,body:'@bot'}},result,true);
-  const prDevs=()=>h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.target.type')='pr' AND g.writes LIKE '%pull_request%'").n;
+  await engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{},comment:{id:501,body:'@bot'}},result,true);
+  const prDevs=()=>copyGet(h.store, "SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.target.type')='pr' AND g.writes LIKE '%pull_request%'").n;
   assert.equal(prDevs(),1);
-  engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{}},result,true);
+  await engine.queueDevelopment({},task,{target:{type:'pr',number:7},object:{}},result,true);
   assert.equal(prDevs(),1);
 });
 
@@ -301,11 +303,11 @@ test('a queued PR comment review takes the new head before it starts, and create
     if(path.endsWith('/pulls/1')){send(current);return true;}
     if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
   }});
-  h.setBranch('ready');h.store.run("UPDATE tasks SET kind='task.request',head_sha=?,unique_key='101:review.pr:1:comment:502',input=? WHERE id=?",'c'.repeat(40),JSON.stringify({generic:true,target:{type:'pr',number:1,ref:'c'.repeat(40)},request:'Review PR #1',comment:{id:502,body:'@bot review this PR'}}),h.taskId);
-  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
+  h.setBranch('ready');await seed(h.store, "UPDATE tasks SET kind='task.request',head_sha=?,unique_key='101:review.pr:1:comment:502',input=? WHERE id=?",'c'.repeat(40),JSON.stringify({generic:true,target:{type:'pr',number:1,ref:'c'.repeat(40)},request:'Review PR #1',comment:{id:502,body:'@bot review this PR'}}),h.taskId);
+  await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
   const task=await h.run();assert.equal(task.status,'succeeded');assert.equal(task.head_sha,current.head.sha);
   assert.equal(JSON.parse(task.result).reviewed_sha,current.head.sha);assert.deepEqual(JSON.parse(task.input).heads,[current.head.sha]);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='pull_request.synchronize'").n,0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.synchronize'").n,0);
 });
 
 test('review queue is atomic with archive and deduplicates logical events across deliveries',async t=>{
@@ -313,21 +315,24 @@ test('review queue is atomic with archive and deduplicates logical events across
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true});
   const payload={repository:{id:101},action:'opened',issue:{number:1,title:'Fix the bug',body:'Fix the bug'}};
   // Phase A acceptance atomicity: a failure writing webhook_inbox rolls back deliveries + processed_deliveries and returns 503.
-  h.store.db.exec("CREATE TRIGGER fail_inbox BEFORE INSERT ON webhook_inbox BEGIN SELECT RAISE(ABORT,'injected inbox failure'); END");
+  await h.store.pg.sql.unsafe("CREATE FUNCTION fail_inbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected inbox failure'; END $$; CREATE TRIGGER fail_inbox BEFORE INSERT ON webhook_inbox FOR EACH ROW EXECUTE FUNCTION fail_inbox()");
   assert.equal((await h.hook(a.path,a.secret,'queue-atomic-accept',payload)).status,503);
-  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,0);assert.equal(h.store.get('SELECT count(*) n FROM processed_deliveries').n,0);
-  h.store.db.exec('DROP TRIGGER fail_inbox');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,0);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM processed_deliveries').n,0);
+  await h.store.pg.sql`DROP TRIGGER fail_inbox ON webhook_inbox`;
   // Phase B processing atomicity: a failure inserting tasks rolls back downstream writes and keeps webhook_inbox pending for retry.
-  h.store.db.exec("CREATE TRIGGER fail_task BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'injected enqueue failure'); END");
+  // Tasks are written in PostgreSQL first, so the failure is injected there.
+  const sql=h.store.pg.sql;
+  await sql`CREATE FUNCTION fail_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected enqueue failure'; END $$`;
+  await sql`CREATE TRIGGER fail_task BEFORE INSERT ON tasks FOR EACH ROW EXECUTE FUNCTION fail_task()`;
   const retryQueued=await h.hook(a.path,a.secret,'queue-atomic',payload);
-  assert.equal(retryQueued.status,200);assert.equal(retryQueued.inbox.state,'pending');assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,0);
-  h.store.db.exec('DROP TRIGGER fail_task');
+  assert.equal(retryQueued.status,200);assert.equal(retryQueued.inbox.state,'pending');assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,0);
+  await sql`DROP TRIGGER fail_task ON tasks`;
   await h.webhooks.drain(15000,Date.now()+60000);
-  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryQueued.accepted.record_id).state,'completed');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?',retryQueued.accepted.record_id).state,'completed');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);
   assert.equal((await h.hook(a.path,a.secret,'other-delivery',payload)).value.tasks_created,0);
   assert.equal((await h.hook(a.path,a.secret,'edit',{...payload,action:'edited'})).value.tasks_created,0);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n,1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n,1);
   const pull={number:42,draft:true,state:'open',head:{sha:'a'.repeat(40)}};
   assert.equal((await h.hook(a.path,a.secret,'draft',{repository:{id:101},action:'opened',pull_request:pull},{'X-GitHub-Event':'pull_request'})).value.tasks_created,0);
   const opened={repository:{id:101},action:'ready_for_review',pull_request:{...pull,draft:false}};
@@ -335,11 +340,11 @@ test('review queue is atomic with archive and deduplicates logical events across
   assert.equal((await h.hook(a.path,a.secret,'same-head',{...opened,action:'synchronize'},{'X-GitHub-Event':'pull_request'})).value.tasks_created,0);
   // A new head joins the review that waits (#770); it reviews a head of its own once no review can take it.
   const push=head=>h.hook(a.path,a.secret,'push-'+head[0],{...opened,action:'synchronize',pull_request:{...pull,draft:false,head:{sha:head}}},{'X-GitHub-Event':'pull_request'});
-  assert.equal((await push('b'.repeat(40))).value.tasks_created,0);assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'").n,1);
+  assert.equal((await push('b'.repeat(40))).value.tasks_created,0);assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'").n,1);
   // Once that review has published, the next push is its next round.
-  h.store.run("UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
+  await seed(h.store, "UPDATE tasks SET status='succeeded',review_update_cursor=(SELECT max(id) FROM review_updates) WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
   assert.equal((await push('c'.repeat(40))).value.tasks_created,0);
-  const review=h.store.get("SELECT status,input FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
+  const review=copyGet(h.store, "SELECT status,input FROM tasks WHERE kind='task.request' AND json_extract(input,'$.target.type')='pr'");
   assert.equal(review.status,'queued');assert.deepEqual(JSON.parse(review.input).merged_updates.map(update=>update.after),['c'.repeat(40)]);
 });
 test('inline positions use real hunk lines and models cannot choose approval events',()=>{
@@ -352,9 +357,9 @@ test('inline positions use real hunk lines and models cannot choose approval eve
 });
 test('recovery preserves terminal tasks and never treats a running container as a finished task',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-  for(const [id,status,phase]of [['done','pr_opened','done'],['cancelled','cancelled','model'],['running','running','model']])h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,phase,next_run_at) VALUES(?,?,?,?,?,?,?)',id,'101','task.request',status,id,phase,Date.now()+100000);
+  for(const [id,status,phase]of [['done','pr_opened','done'],['cancelled','cancelled','model'],['running','running','model']])await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,phase,next_run_at) VALUES(?,?,?,?,?,?,?)',id,'101','task.request',status,id,phase,Date.now()+100000);
   const engine=new TaskEngine(h.store,{call:async()=>({state:'ready',generation:1})}, undefined, undefined, acceptanceFixture);engine.start();await engine.close();
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='done'").status,'pr_opened');assert.equal(h.store.get("SELECT status FROM tasks WHERE id='cancelled'").status,'cancelled');assert.equal(h.store.get("SELECT status FROM tasks WHERE id='running'").status,'queued');
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='done'").status,'pr_opened');assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='cancelled'").status,'cancelled');assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='running'").status,'queued');
 });
 test('credential redaction covers structured model output including multiline secrets',()=>{
   const redactor=new Redactor();redactor.add('model-key-fixture');redactor.add('private\nkey\nfixture');
@@ -379,7 +384,7 @@ test('GitHub App tokens are signed in the control plane and restricted to the co
     else if(path==='/repositories/101')res.end(JSON.stringify({id:101,full_name:'fixture/project-101',owner:{id:10},default_branch:'trunk'}));
     else{res.statusCode=404;res.end('{}');}
   });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const redactor=new Redactor(),github=new GitHub(h.store,h.store.get("SELECT * FROM repositories WHERE id='101'"),redactor,async()=>{},'http://127.0.0.1:'+server.address().port);
+  const redactor=new Redactor(),github=new GitHub(h.store,copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"),redactor,async()=>{},'http://127.0.0.1:'+server.address().port);
   await github.connect(false);assert.deepEqual(tokenRequest.repository_ids,[101]);assert.equal(tokenRequest.permissions.contents,'read');assert.equal(github.actorId,'999');
   assert.equal(redactor.text(installationToken),'[REDACTED]');assert.equal(redactor.text(privateKey.trim()),'[REDACTED]');
 });
@@ -393,7 +398,7 @@ test('the review label is a project setting, validated when it is saved (#935)',
 });
 test('reviews always publish one summary comment and the policy label is applied once',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha) VALUES('label-task','101','review.pr','publishing','pr',7,?)",'c'.repeat(40));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha) VALUES('label-task','101','review.pr','publishing','pr',7,?)",'c'.repeat(40));
   const requests=[],comments=[],reviews=[];let labels=[],dropLabel=true;
   const server=createServer(async(req,res)=>{
     let raw='';for await(const b of req)raw+=b;const path=new URL(req.url,'http://fake').pathname,body=raw?JSON.parse(raw):{};requests.push(req.method+' '+path);
@@ -408,9 +413,9 @@ test('reviews always publish one summary comment and the policy label is applied
     }
     res.statusCode=404;res.end('{}');
   });server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const github=new GitHub(h.store,h.store.get("SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},'http://127.0.0.1:'+server.address().port);
+  const github=new GitHub(h.store,copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},'http://127.0.0.1:'+server.address().port);
   Object.assign(github,{token:'fixture-token',actorId:'999',fullName:'fixture/project-101'});
-  const publisher=new Publisher(h.store,github,h.store.get("SELECT * FROM tasks WHERE id='label-task'"),async()=>{});
+  const publisher=new Publisher(h.store,github,copyGet(h.store, "SELECT * FROM tasks WHERE id='label-task'"),async()=>{});
   const files=[{filename:'a.js',patch:'@@ -1 +1 @@\n-old\n+new'}];
   const result={summary:'Short summary.',reviewed_sha:'c'.repeat(40),coverage:['Snapshot'],findings:[{id:'f1',body:'Inline note',format:'inline',selection_reason:'On the changed line',path:'a.js',line:1,side:'RIGHT'}]};
   await publisher.review(result,files);await publisher.review(result,files);
@@ -420,30 +425,30 @@ test('reviews always publish one summary comment and the policy label is applied
   assert.deepEqual((await publisher.label('bot-reviewed')).map(l=>l.name),['bot-reviewed']);
   assert.deepEqual((await publisher.label('bot-reviewed')).map(l=>l.name),['bot-reviewed']);
   assert.equal(requests.filter(r=>r==='POST /repos/fixture/project-101/issues/7/labels').length,2);
-  assert.equal(h.store.get("SELECT state FROM github_effects WHERE kind='label'").state,'sent');
+  assert.equal(copyGet(h.store, "SELECT state FROM github_effects WHERE kind='label'").state,'sent');
 });
 test('a person\'s development label reaches the Manager with the facts it judges by, whether it comes before or after the review',async t=>{
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,development_enabled:true});
   const review={summary:'s',requires_code_change:true,issue_requests_code:true,clarification_required:false,implementation_goal:'Fix add',request_quote:'Fix add.',findings:[],object_hash:'h'},now=new Date().toISOString();
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",JSON.stringify(review),now,now);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",JSON.stringify(review),now,now);
   const issue=(labels,assignees=[])=>({number:5,title:'Fix add.',body:'Please fix.',state:'open',labels:labels.map(name=>({name})),assignees});
   const labeled=async(delivery,name,type,labels,assignees)=>(await h.hook(a.path,a.secret,delivery,{repository:{id:101},action:'labeled',label:{name},sender:{id:5,login:'maintainer',type},issue:issue(labels,assignees)})).value.tasks_created;
-  const count=()=>h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n;
-  const events=()=>h.store.all("SELECT * FROM dispatch_events WHERE type='issue.labeled' AND state<>'filtered' ORDER BY created_at,rowid");
+  const count=()=>copyGet(h.store, "SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").n;
+  const events=()=>copyAll(h.store, "SELECT * FROM dispatch_events WHERE type='issue.labeled' AND state<>'filtered' ORDER BY created_at,rowid");
   // Another label, or a label added by an app, never reaches the Manager.
   assert.equal(await labeled('l1','bug','User',['bug']),0);
   assert.equal(await labeled('l2','bot-develop','Bot',['bot-develop']),0);
   assert.equal(events().length,0);
   // #815: both are kept as filtered events with the reason.
-  assert.deepEqual(h.store.all("SELECT result FROM dispatch_events WHERE state='filtered' ORDER BY created_at,rowid").map(row=>JSON.parse(row.result).filtered),['label_not_dispatched','label_by_app']);
+  assert.deepEqual(copyAll(h.store, "SELECT result FROM dispatch_events WHERE state='filtered' ORDER BY created_at,rowid").map(row=>JSON.parse(row.result).filtered),['label_not_dispatched','label_by_app']);
   // Whether an Issue someone is assigned to is developed is the Manager's judgement: it is offered development and a
   // review that answers the label, with the facts. (The rule decider of these tests keeps the old answer: nothing.)
   assert.equal(await labeled('l3','bot-develop','User',['bot-develop'],[{login:'someone'}]),0);
   const event=events().at(-1),facts=JSON.parse(event.facts);
   // #815: work the project does not allow now (reply is off by default) is kept too, so the Manager is told why.
   assert.deepEqual(JSON.parse(event.options).map(o=>o.id),['development','review','reply']);
-  const {dispatchContext}=await import('../../../../dist/dispatch/store.js'),context=dispatchContext(h.store,event);
+  const {dispatchContext}=await import('../../../../dist/dispatch/store.js'),context=await dispatchContext(h.store,event);
   assert.deepEqual(context.options.map(o=>o.id),['development','review','reply']);assert.deepEqual(context.unavailable,[]);
   assert.deepEqual([facts.development.label,facts.development.labeled_by,facts.development.assignees],['bot-develop','maintainer',['someone']]);
   // The review is reported by its summary and recommendation; it carries no authorization fields since #815.
@@ -456,20 +461,20 @@ test('a person\'s development label reaches the Manager with the facts it judges
   // A project that does not develop still brings the label to the Manager (#815): development is listed as not allowed,
   // with the reason, and a review can answer the person.
   await admin('/api/repositories/101/policy','PATCH',{development_enabled:false});assert.equal(await labeled('l5','bot-develop','User',['bot-develop']),0);
-  const off=dispatchContext(h.store,events().at(-1));
+  const off=await dispatchContext(h.store,events().at(-1));
   assert.deepEqual([off.options.map(o=>o.id),off.unavailable.map(w=>[w.id,w.code])],[['review','reply'],[['development','capability_ceiling']]]);
   await admin('/api/repositories/101/policy','PATCH',{development_enabled:true});assert.equal(count(),0);assert.equal(events().length,2);
   // A person's label after the review starts development, keyed by that labeling; another one meanwhile is refused.
   assert.equal(await labeled('l6','BOT-develop','User',['bot-develop']),1);assert.equal(await labeled('l7','bot-develop','User',['bot-develop']),0);
-  const devId=h.store.get("SELECT t.id FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").id;
-  assert.equal(h.store.get("SELECT count(*) n FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='queued'",devId).n,1);
-  const created=h.store.get('SELECT input,unique_key FROM tasks WHERE id=?',devId),input=JSON.parse(created.input);
+  const devId=copyGet(h.store, "SELECT t.id FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND g.writes LIKE '%pull_request%'").id;
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='queued'",devId).n,1);
+  const created=copyGet(h.store, 'SELECT input,unique_key FROM tasks WHERE id=?',devId),input=JSON.parse(created.input);
   assert.match(created.unique_key,/^101:dispatch:/);
   assert.equal(input.object_hash,sha(JSON.stringify(['Fix add.','Please fix.'])));
   // The development keeps its basis: the person's label (#815).
-  assert.deepEqual(JSON.parse(h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?',devId).detail),{kind:'label',label:'bot-develop',labeled_by:'maintainer'});
+  assert.deepEqual(JSON.parse(copyGet(h.store, 'SELECT detail FROM task_development_basis WHERE task_id=?',devId).detail),{kind:'label',label:'bot-develop',labeled_by:'maintainer'});
   // A label already on the Issue when the review is published is a go-ahead only if a user account added it last.
-  const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),task=h.store.get("SELECT * FROM tasks WHERE id='rv'"),user={event:'labeled',label:{name:'bot-develop'},actor:{type:'User',login:'maintainer'}};
+  const engine=new TaskEngine(h.store,{}, undefined, undefined, acceptanceFixture),task=copyGet(h.store, "SELECT * FROM tasks WHERE id='rv'"),user={event:'labeled',label:{name:'bot-develop'},actor:{type:'User',login:'maintainer'}};
   const github=(object,events)=>({object:async()=>object,pages:async()=>events,path:p=>p});
   const goAhead=await engine.developmentApproved(github(issue(['bot-develop']),[{event:'labeled',label:{name:'bug'},actor:{type:'User'}},user]),task);
   assert.deepEqual(goAhead,{label:'bot-develop',labeled_by:'maintainer',assignees:[]});
@@ -477,13 +482,13 @@ test('a person\'s development label reaches the Manager with the facts it judges
   assert.deepEqual((await engine.developmentApproved(github(issue(['bot-develop'],[{login:'x'}]),[user]),task)).assignees,['x']);
   assert.equal(await engine.developmentApproved(github(issue([]),[user]),task),null);
   // The second labeling joined the running development as an update (#815: a labeling can resume a stopped one).
-  assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',devId).n,1);
-  h.store.run('DELETE FROM task_logs WHERE task_id=?',devId);
-  h.store.run('DELETE FROM review_updates WHERE task_id=?',devId);
-  h.store.run('DELETE FROM task_write_grants WHERE task_id=?',devId);
-  h.store.run('DELETE FROM tasks WHERE id=?',devId);
-  engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,null);assert.equal(count(),0);
-  engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,goAhead);assert.equal(count(),1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM review_updates WHERE task_id=?',devId).n,1);
+  await seed(h.store, 'DELETE FROM task_logs WHERE task_id=?',devId);
+  await seed(h.store, 'DELETE FROM review_updates WHERE task_id=?',devId);
+  await seed(h.store, 'DELETE FROM task_write_grants WHERE task_id=?',devId);
+  await seed(h.store, 'DELETE FROM tasks WHERE id=?',devId);
+  await engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,null);assert.equal(count(),0);
+  await engine.queueDevelopment({},task,{object:issue(['bot-develop']),object_hash:'h'},review,goAhead);assert.equal(count(),1);
   // Only the label is rechecked until publication.
   assert.equal(developmentReady({labels:['Bot-Develop'],assignees:[]},'bot-develop'),true);
   assert.equal(developmentReady({labels:[{name:'bot-develop'}],assignee:{login:'x'}},'bot-develop'),true);
@@ -506,7 +511,7 @@ test('task read tokens cover one repository with read permissions only, need a G
     else{res.statusCode=404;res.end('{}');}
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const url=`http://127.0.0.1:${server.address().port}`,redactor=new Redactor(),repo=id=>h.store.get('SELECT * FROM repositories WHERE id=?',id);
+  const url=`http://127.0.0.1:${server.address().port}`,redactor=new Redactor(),repo=id=>copyGet(h.store, 'SELECT * FROM repositories WHERE id=?',id);
   const tokens=new ReadTokens(h.store,repo('101'),redactor,async()=>{},url);
   const grant=await tokens.issue();
   assert.deepEqual(tokenRequests[0],{repository_ids:[101],permissions:{metadata:'read',contents:'read',issues:'read',pull_requests:'read',actions:'read'}});
@@ -533,15 +538,15 @@ test('classification labels come only from the repository, skip reserved labels 
   for(const labels of ['type/bug',[1],['x'.repeat(51)],Array(21).fill('a')])assert.throws(()=>validateReview({...review,labels}),/model_review_invalid/);
   // The review label and the classification labels go on in one idempotent call.
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('labels-task','101','review.issue','publishing','issue',9)");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('labels-task','101','review.issue','publishing','issue',9)");
   let labels=[];const posts=[];
   const server=createServer(async(req,res)=>{let raw='';for await(const b of req)raw+=b;res.setHeader('Content-Type','application/json');
     if(new URL(req.url,'http://fake').pathname.endsWith('/issues/9/labels')){if(req.method==='POST'){posts.push(JSON.parse(raw).labels);labels=[...new Set([...labels,...JSON.parse(raw).labels])];}return res.end(JSON.stringify(labels.map(name=>({name}))));}
     res.statusCode=404;res.end('{}');});
   server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(resolve=>server.close(resolve)));
-  const github=new GitHub(h.store,h.store.get("SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},'http://127.0.0.1:'+server.address().port);
+  const github=new GitHub(h.store,copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},'http://127.0.0.1:'+server.address().port);
   Object.assign(github,{token:'fixture-token',actorId:'999',fullName:'fixture/project-101'});
-  const publisher=new Publisher(h.store,github,h.store.get("SELECT * FROM tasks WHERE id='labels-task'"),async()=>{});
+  const publisher=new Publisher(h.store,github,copyGet(h.store, "SELECT * FROM tasks WHERE id='labels-task'"),async()=>{});
   assert.deepEqual((await publisher.labels(['bot-reviewed','type/bug','priority/high'])).map(l=>l.name),['bot-reviewed','type/bug','priority/high']);
   await publisher.labels(['bot-reviewed','type/bug','priority/high']);assert.deepEqual(posts,[['bot-reviewed','type/bug','priority/high']]);
 });

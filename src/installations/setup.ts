@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
 import { digest, fail, randomId, type Json } from '../core/security.js';
 import { accountRef, InstallationArchive, installationRef, numericId, queueInstallationSync, type InstallationIdentity } from './archive.js';
 
@@ -7,67 +8,79 @@ export function githubSetupReturnPath(status: string): string {
   return `/?github_setup=${encodeURIComponent(status)}#/identity`;
 }
 
+// The identity module seals the session reference with a random IV, so the same session bound twice compares by the
+// digest of the session itself. A plain reference (a test's) is its own session.
+function sessionDigest(store: Store, reference: string): string {
+  let session = reference;
+  if (reference.includes('.')) try { session = String(store.secrets.open(reference, 'installation-identity-session').session_ref); } catch { /* compared as given */ }
+  return digest(session);
+}
+
 // This service correlates an opaque OAuth/session reference. It does not implement OAuth or assign console roles.
+// Its states live in PostgreSQL (`installation_setup_states`); the syncer removes those expired for a day.
 export class InstallationSetup {
   readonly archive: InstallationArchive;
   constructor(readonly store: Store, identity?: InstallationIdentity) { this.archive = new InstallationArchive(store, identity); }
-  begin(accountId: string, expectedTargetId: string | null = null): { state: string; expires_in: number } {
-    const account = this.store.get("SELECT id,scope_owner_id FROM accounts WHERE id=? AND type='github_app'", accountId);
+  async begin(accountId: string, expectedTargetId: string | null = null): Promise<{ state: string; expires_in: number }> {
+    const [account] = await this.store.pg.sql`SELECT id, scope_owner_id FROM accounts WHERE id = ${accountId} AND type = 'github_app'`;
     if (!account) return fail(404, 'account_not_found');
-    const state = randomId(), now = Date.now();
     if (expectedTargetId !== null && !numericId(expectedTargetId)) return fail(400, 'invalid_installation_target');
     if (account.scope_owner_id) {
       const scopedOwner = String(account.scope_owner_id);
       if (expectedTargetId !== null && expectedTargetId !== scopedOwner) return fail(403, 'account_scope_mismatch');
       expectedTargetId = scopedOwner;
     }
-    this.store.run('INSERT INTO installation_setup_states VALUES(?,?,NULL,NULL,?,NULL,?,?)', digest(state), accountId, expectedTargetId, now + 30 * 60_000, new Date(now).toISOString());
+    const state = randomId();
+    await this.store.pg.sql`INSERT INTO installation_setup_states (state_hash, account_id, expected_target_id, expires_at)
+      VALUES (${digest(state)}, ${accountId}, ${expectedTargetId}, now() + interval '30 minutes')`;
     return { state, expires_in: 1800 };
   }
   // Trusted identity-module entry point, after validating its own OAuth state. Never accepts a user ID from HTTP input.
-  bindIdentity(state: string, identitySessionRef: string): void {
-    this.store.transaction(() => {
-      const row = this.state(state);
-      if (!identitySessionRef || row.identity_session_ref && row.identity_session_ref !== identitySessionRef) return fail(409, 'installation_identity_conflict');
-      this.store.run('UPDATE installation_setup_states SET identity_session_ref=? WHERE state_hash=?', identitySessionRef, digest(state));
+  async bindIdentity(state: string, identitySessionRef: string): Promise<void> {
+    if (!identitySessionRef) return fail(409, 'installation_identity_conflict');
+    const hash = sessionDigest(this.store, identitySessionRef);
+    await this.store.pg.transaction(async sql => {
+      const row = await this.state(sql, state, true);
+      if (row.identity_session_hash && row.identity_session_hash !== hash) return fail(409, 'installation_identity_conflict');
+      await sql`UPDATE installation_setup_states SET identity_session = ${identitySessionRef}, identity_session_hash = ${hash} WHERE state_hash = ${digest(state)}`;
     });
   }
-  private state(state: string) {
+  private async state(sql: Queryable, state: string, lock = false) {
     if (!/^[a-f0-9]{48}$/.test(state)) return fail(400, 'invalid_installation_state');
-    const row = this.store.get('SELECT * FROM installation_setup_states WHERE state_hash=? AND expires_at>?', digest(state), Date.now());
+    const [row] = await sql`SELECT * FROM installation_setup_states WHERE state_hash = ${digest(state)} AND expires_at > now() ${lock ? sql`FOR UPDATE` : sql``}`;
     if (!row) return fail(400, 'invalid_installation_state');
     return row;
   }
   async callback(state: string, installationId: string, action: string): Promise<Json> {
-    this.store.transaction(() => {
-      const row = this.state(state);
+    await this.store.pg.transaction(async sql => {
+      const row = await this.state(sql, state, true);
       if (!['install', 'update', 'request'].includes(action)) return fail(400, 'invalid_setup_action');
       if (action !== 'request' && !numericId(installationId)) return fail(400, 'invalid_installation_id');
       if (row.installation_id && row.installation_id !== installationId) return fail(409, 'installation_callback_conflict');
-      this.store.run('UPDATE installation_setup_states SET installation_id=?,setup_action=? WHERE state_hash=?',
-        action === 'request' ? row.installation_id : installationId, action, digest(state));
+      await sql`UPDATE installation_setup_states SET installation_id = ${action === 'request' ? row.installation_id : installationId}, setup_action = ${action}
+        WHERE state_hash = ${digest(state)}`;
     });
     return this.resume(state);
   }
   async resume(state: string): Promise<Json> {
-    const row = this.state(state);
-    if (!row.identity_session_ref) return { contract_version: 1, status: 'waiting_identity' };
+    const row = await this.state(this.store.pg.sql, state);
+    if (!row.identity_session) return { contract_version: 1, status: 'waiting_identity' };
     if (!row.installation_id) return { contract_version: 1, status: row.setup_action === 'request' ? 'waiting_approval' : 'waiting_setup' };
-    const account = this.store.get('SELECT * FROM accounts WHERE id=?', row.account_id);
+    const [account] = await this.store.pg.sql`SELECT app_id, scope_owner_id FROM accounts WHERE id = ${row.account_id}`;
     if (!account) return { contract_version: 1, status: 'waiting_configuration' };
     const ref = accountRef(account, row.installation_id);
     // Verifying a session's current relationship precedes any projection/scope disclosure or synchronization request.
-    const access = await this.archive.identity?.verifyInstallation(row.identity_session_ref, ref);
+    const access = await this.archive.identity?.verifyInstallation(row.identity_session, ref);
     if (!access || !numericId(access.github_user_id) || !numericId(access.target_id)) return fail(403, 'installation_forbidden');
     if (row.expected_target_id && row.expected_target_id !== access.target_id) return fail(403, 'installation_forbidden');
     if (account.scope_owner_id && String(account.scope_owner_id) !== access.target_id) return fail(403, 'installation_forbidden');
-    const projection = this.store.get('SELECT * FROM github_installations WHERE ref=?', installationRef(ref));
+    const [projection] = await this.store.pg.sql`SELECT target_id, completeness, status, scope_pending FROM github_installations WHERE ref = ${installationRef(ref)}`;
     if (projection?.target_id && projection.target_id !== access.target_id) return fail(403, 'installation_forbidden');
     if (!projection || projection.completeness !== 'complete') {
       // Repeated callbacks attach to the same durable work rather than advancing its generation indefinitely.
-      this.store.transaction(() => {
-        const job = this.store.get('SELECT state FROM installation_sync_jobs WHERE account_id=?', row.account_id);
-        if (!job || job.state === 'idle') queueInstallationSync(this.store, row.account_id);
+      await this.store.pg.transaction(async sql => {
+        const [job] = await sql`SELECT state FROM account_syncs WHERE account_id = ${row.account_id} FOR UPDATE`;
+        if (!job || job.state === 'idle') await queueInstallationSync(sql, row.account_id);
       });
       return { contract_version: 1, status: 'waiting_sync' };
     }

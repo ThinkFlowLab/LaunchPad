@@ -1,15 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {Store} from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {Workspace} from '../../../../dist/agent/workspace.js';
 import {operationId,Redactor,TaskError} from '../../../../dist/agent/common.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function workspaceFixture(t){
-  const store=new Store(':memory:',Buffer.alloc(32));t.after(()=>store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('task','101','review.issue','running','Fixture')");
+async function workspaceFixture(t){
+  const store=await openStore(':memory:',Buffer.alloc(32));t.after(()=>store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('account','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project','10','account')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('task','101','review.issue','running','Fixture')");
   const calls=[],manager={async call(...args){calls.push(args);return {ok:true,result:{written:true}};}};
   const task={id:'task',repository_id:'101',attempt:1,generation:1,workspace_id:'workspace-a'},redactor=new Redactor();
   return {store,task,redactor,calls,workspace:new Workspace(store,manager,task,redactor,async()=>{},()=>{})};
@@ -27,7 +28,7 @@ test('same-key workspace conflicts name the changed fields without exposing requ
     ['请求内容不同',{type:'workspace_agent_config'}],
   ];
   for(const [index,[difference,change,taskChange]] of cases.entries())await t.test(`${index+1}: ${difference}`,async t=>{
-    const f=workspaceFixture(t),key='prepare:file:0',secret='fixture-api-key',token='fixture-access-token';f.redactor.add(secret);
+    const f=await workspaceFixture(t),key='prepare:file:0',secret='fixture-api-key',token='fixture-access-token';f.redactor.add(secret);
     const request={type:'workspace_write',path:'private-file.txt',command:'private command',offset:0,
       base64:Buffer.from(secret).toString('base64'),token,api_key:secret};
     await f.workspace.call(key,request);Object.assign(f.task,taskChange);
@@ -44,11 +45,11 @@ test('same-key workspace conflicts name the changed fields without exposing requ
 });
 
 test('identical requests replay normally and pending conflicts redact secrets in operation keys',async t=>{
-  const f=workspaceFixture(t),secret='fixture-secret-key',key='config:'+secret,request={type:'workspace_agent_config',base64:'c2VjcmV0',offset:0};
+  const f=await workspaceFixture(t),secret='fixture-secret-key',key='config:'+secret,request={type:'workspace_agent_config',base64:'c2VjcmV0',offset:0};
   f.redactor.add(secret);
   assert.deepEqual(await f.workspace.call(key,request),{written:true});
   assert.deepEqual(await f.workspace.call(key,request),{written:true});assert.equal(f.calls.length,1);
-  f.store.run("UPDATE task_tools SET state='pending',result=NULL");f.task.workspace_id='replacement';
+  await seed(f.store, "UPDATE task_tools SET state='pending',result=NULL");f.task.workspace_id='replacement';
   await assert.rejects(f.workspace.call(key,request),error=>{
     assert.equal(error.code,'tool_operation_conflict');assert.match(error.detail,/workspace_id/);
     assert.ok(error.detail.includes('key=config:[REDACTED]'));assert.ok(!error.detail.includes(secret));assert.ok(!error.detail.includes(request.base64));return true;
@@ -58,9 +59,9 @@ test('identical requests replay normally and pending conflicts redact secrets in
 
 test('workspace conflicts reach fault logs and the task detail through the existing API',async t=>{
   const h=await emptyRepositoryFixture(t);h.setBranch('ready');
-  const key='prepare:init',task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),id=operationId(`${task.id}:${task.attempt}:${key}`);
-  h.store.run('UPDATE tasks SET workspace_id=? WHERE id=?','workspace-b',task.id);
-  h.store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,NULL,'pending')",id,task.id,JSON.stringify({operation_id:id,generation:1,
+  const key='prepare:init',task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),id=operationId(`${task.id}:${task.attempt}:${key}`);
+  await seed(h.store, 'UPDATE tasks SET workspace_id=? WHERE id=?','workspace-b',task.id);
+  await seed(h.store, "INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,NULL,'pending')",id,task.id,JSON.stringify({operation_id:id,generation:1,
     request:{type:'workspace_init',author_email:'999+fixture-bot@users.noreply.github.com',workspace_id:'workspace-a'}}));
   // A conflict is the bot's own fault, not the person's: it waits for an automatic retry, in a new attempt whose
   // operation keys cannot collide with the leftover one.
@@ -71,15 +72,15 @@ test('workspace conflicts reach fault logs and the task detail through the exist
   const logs=(await h.admin('/api/tasks/'+task.id+'/logs')).value.logs.map(row=>JSON.parse(row.content));
   assert.equal(logs.find(log=>log.type==='fault').detail,detail);assert.ok(!detail.includes('base64'));
   assert.ok(!h.operations.includes('workspace_init'));
-  h.due();const retried=await h.run();
+  await h.due();const retried=await h.run();
   assert.notEqual(retried.error_code,'tool_operation_conflict');assert.ok(h.operations.includes('workspace_init'),'the new attempt prepares its workspace');
 });
 
 test('missing model configuration records a Chinese reason while existing fault logs stay unchanged',async t=>{
   const h=await emptyRepositoryFixture(t,{modelConfigured:false}),old=JSON.stringify({type:'fault',state:'failed',code:'tool_operation_conflict'});
-  h.store.run("INSERT INTO task_logs(id,task_id,content) VALUES('old-fault',?,?)",h.taskId,old);
+  await seed(h.store, "INSERT INTO task_logs(id,task_id,content) VALUES('old-fault',?,?)",h.taskId,old);
   const task=await h.run();assert.equal(task.status,'waiting_configuration');assert.equal(task.error_code,'model_not_configured');
   const detail=(await h.admin('/api/tasks/'+h.taskId)).value.task.error_detail;
   assert.match(detail,/仓库 101/);assert.match(detail,/未配置/);
-  assert.equal(h.store.get("SELECT content FROM task_logs WHERE id='old-fault'").content,old);
+  assert.equal(copyGet(h.store, "SELECT content FROM task_logs WHERE id='old-fault'").content,old);
 });

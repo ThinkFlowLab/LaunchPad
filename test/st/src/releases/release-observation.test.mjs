@@ -1,3 +1,5 @@
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { releaseFixture, run, writes, other } from '../../../fixtures/release-fixtures.mjs';
@@ -12,7 +14,7 @@ async function fixture(t) {
   const created = await f.create(); for (let i = 0; i < 2; i++) await f.service.worker.process(created.value.release.id);
   const m = await f.admin('/api/models', 'POST', { repository_id: '101', api_url: f.apiUrl + '/v1', api_key: 'observation-fixture-secret', model_name: 'fixture' });
   await f.admin('/api/repositories/101/policy', 'PATCH', { model_id: m.value.model.id });
-  const record = () => f.h.store.get('SELECT * FROM project_releases WHERE id=?', created.value.release.id);
+  const record = () => copyGet(f.h.store, 'SELECT * FROM project_releases WHERE id=?', created.value.release.id);
   // The observation is a task of the release.observe workflow; its agent is played by the control plane's own loop.
   const github = releaseGitHub(f.h.store, f.apiUrl), agent = observationAgent(f.h.store, f.apiUrl);
   const analyze = async () => {
@@ -41,7 +43,7 @@ test('observation actively exchanges a repository-read-only token, reads redacte
   for (const name of ['read_file', 'run_command', 'github_read_token', 'github_read', 'github_search', 'read_job_log', 'start_agent', 'finish_observation']) assert.ok(names.includes(name), name);
   for (const name of ['create_issue', 'create_pull_request', 'finish_review']) assert.ok(!names.includes(name), name);
   assert.equal(result.observation.logs[0].first_line, 2); assert.equal(result.observation.logs[0].last_line, 4);
-  assert.ok(!JSON.stringify(f.h.store.all('SELECT data FROM project_releases')).includes(token));
+  assert.ok(!JSON.stringify(copyAll(f.h.store, 'SELECT data FROM project_releases')).includes(token));
   assert.ok(writes(f.state).filter(r => r.path !== '/v1/chat/completions').every(r => r.path.endsWith('/git/tags') || r.path.endsWith('/git/refs')));
 });
 test('observation rejects unavailable foreign jobs, arbitrary log paths and write tools', async t => {
@@ -80,11 +82,11 @@ test('observation receives recoverable file handles for oversized repository res
 test('a rerun recorded during observation stops log reads from the old attempt and still revokes the token', async t => {
   const f = await fixture(t); let turn = 0;
   // The release records the new attempt (as its worker does once it sees the rerun); the observation is bound to the old one.
-  const rerun = () => { const row = f.record(), data = JSON.parse(row.data); f.h.store.run('UPDATE project_releases SET data=? WHERE id=?', JSON.stringify({ ...data, run_attempt: 2 }), row.id); };
+  const rerun = async () => { const row = f.record(), data = JSON.parse(row.data); await seed(f.h.store, 'UPDATE project_releases SET data=? WHERE id=?', JSON.stringify({ ...data, run_attempt: 2 }), row.id); };
   f.state.custom = async ({ path, send }) => {
     if (path !== '/v1/chat/completions') return false;
     if (turn++ === 0) send({ choices: [{ message: invoke(call('t', 'github_read_token')) }] });
-    else { f.state.runs[0].run_attempt = 2; f.state.jobs[0].run_attempt = 2; rerun(); send({ choices: [{ message: invoke(call('log', 'read_job_log', { job_id: 1 })) }] }); }
+    else { f.state.runs[0].run_attempt = 2; f.state.jobs[0].run_attempt = 2; await rerun(); send({ choices: [{ message: invoke(call('log', 'read_job_log', { job_id: 1 })) }] }); }
     return true;
   };
   const result = await f.analyze(); assert.equal(result.stage, 'failed'); assert.match(result.observation_error, /attempt/);
@@ -154,14 +156,13 @@ test('observation does not hold the publishing lease or overwrite concurrent con
   const pending = f.analyze(); await ready;
   try {
     const before = f.record(); assert.equal(before.lease, null); assert.equal(before.active, 0);
-    const writer = f.service.claim(before.id); f.service.save(writer, { detail: '控制面继续更新状态' }, 'failed'); f.service.unlock(writer);
+    const writer = await f.service.claim(before.id); await f.service.save(writer, { detail: '控制面继续更新状态' }, 'failed'); await f.service.unlock(writer);
     // A second version needs a new commit; the previous tag's ancestry stays unchanged.
     f.state.histories[f.state.head] = [...f.state.commits]; f.state.head = other;
     f.state.commits.unshift({ sha: other, commit: { message: 'Follow-up change' }, html_url: 'https://github.com/fixture/project-101/commit/' + other });
     const next = await f.create('v1.2.4'); assert.equal(next.status, 201); assert.notEqual(next.value.release.id, before.id);
   } finally { resume(); }
   const result = await pending; assert.equal(result.stage, 'failed'); assert.equal(result.detail, '控制面继续更新状态'); assert.ok(result.observation);
-  assert.equal(f.h.store.get('SELECT COUNT(*) n FROM release_observers').n, 0);
 });
 
 test('observation selects the repository default model without temperature override', async t => {

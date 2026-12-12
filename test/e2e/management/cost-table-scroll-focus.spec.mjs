@@ -5,6 +5,7 @@ import { metricTask, usageRequest } from '../../fixtures/metrics-fixtures.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 // #904: at 390px a cost table is 520px wide inside a ~342px column, so it scrolls sideways. A bare `div` that scrolls
 // is unreachable: axe reports `scrollable-region-focusable`, and a keyboard user never sees the right-hand columns.
 // The two things have to hold together — the box that really overflows enters the Tab order and says what it holds, a
@@ -58,12 +59,12 @@ test('the cost tables that scroll at 390 are reachable, named, and measured agai
   await repository(admin, a.id, '101');
   await repository(admin, a.id, '202');
   for (const [kind, repo] of [['review.issue', '101'], ['review.pr', '101'], ['development.pr', '202'], ['development.issue', '101']]) {
-    metricTask(h.store, kind, repo, kind);
-    h.store.run('UPDATE tasks SET created_at=? WHERE id=?', '2026-11-03T16:30:00.000Z', kind);
+    await metricTask(h.store, kind, repo, kind);
+    await seed(h.store, 'UPDATE tasks SET created_at=? WHERE id=?', '2026-11-03T16:30:00.000Z', kind);
   }
   for (const [task, cost] of [['review.issue', 2], ['review.pr', 3], ['development.pr', 4], ['development.issue', 5]]) {
-    const id = usageRequest(h.store, task, 'fixture-model', { cost });
-    h.store.run('UPDATE model_requests SET requested_at=? WHERE id=?', '2026-11-03T16:30:00.000Z', id);
+    const id = await usageRequest(h.store, task, 'fixture-model', { cost });
+    await seed(h.store, 'UPDATE model_requests SET requested_at=? WHERE id=?', '2026-11-03T16:30:00.000Z', id);
   }
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));

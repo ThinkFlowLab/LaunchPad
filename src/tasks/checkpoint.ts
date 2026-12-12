@@ -4,6 +4,7 @@ import type { Workspace } from '../agent/workspace.js';
 import { randomId } from '../core/security.js';
 import { TaskRecords } from './service.js';
 import { stop, TaskError } from '../agent/common.js';
+import { readTask, updateTask } from './repo/tasks.js';
 
 /** Maximum consecutive restore attempts for a single checkpoint or inherited artifact before converging. */
 export const MAX_CHECKPOINT_RESTORE_ATTEMPTS = 3;
@@ -87,13 +88,13 @@ function sameRecovery(current: any, target: any): boolean {
   );
 }
 
-function saveTaskInput(store: Store, task: Row, next: Record<string, any>): void {
-  store.run(
-    'UPDATE tasks SET input=?,updated_at=? WHERE id=?',
-    task.input = storedInput(store, next, String(task.repository_id)),
-    new Date().toISOString(),
-    task.id,
-  );
+async function saveTaskInput(store: Store, task: Row, next: Record<string, any>): Promise<void> {
+  await updateTask(store, String(task.id), { input: task.input = await storedInput(store, next, String(task.repository_id)), updated_at: new Date().toISOString() });
+}
+
+/** The task's input as it is now, read with its row locked: a read-modify-write of the input runs in a transaction. */
+async function lockedTask(store: Store, task: Row): Promise<Row> {
+  return (await readTask(store, String(task.id), true))!;
 }
 
 /**
@@ -185,31 +186,32 @@ async function executeWorkspaceRestore(
 export async function checkpoint(store:Store,task:Row,workspace:Workspace){
   // A task that holds no worktree yet (#769) has changed nothing to save: finalizing would bind one only to find it empty,
   // for example when its Manager stops before delegating.
-  const plan=workspace.plannedWorktree?.();if(plan&&plan.state!=='bound')return null;
-  const input=taskInput(store, store.get('SELECT input FROM tasks WHERE id=?',task.id)!.input),records=new TaskRecords(store);
-  const revision=records.get(task.id).revision;
+  const plan=await workspace.plannedWorktree?.();if(plan&&plan.state!=='bound')return null;
+  const input=taskInput(store, (await readTask(store,String(task.id)))!.input),records=new TaskRecords(store);
+  const revision=(await records.get(task.id)).revision;
   const snapshot=await workspace.artifact('checkpoint:'+randomId());
   const recovery={source_workspace_id:task.workspace_id,base_sha:input.snapshot_sha||task.head_sha,revision,
     sha:snapshot.local_sha,tree_sha:snapshot.tree_sha,base_tree:input.source_tree||input.snapshot_tree,created_at:new Date().toISOString()};
-  records.atomic(()=>{
-    records.assertClaim(task.id,task.claim_token);
-    const current=store.get('SELECT input,workspace_id FROM tasks WHERE id=?',task.id)!;
-    if(records.get(task.id).revision!==revision||current.workspace_id!==task.workspace_id)return stop('checkpoint_context_changed','retry_wait','保存进度时需求版本或工作区已变化。');
+  await records.atomic(async()=>{
+    await records.assertClaim(task.id,task.claim_token);
+    const current=await lockedTask(store,task);
+    if((await records.get(task.id)).revision!==revision||current.workspace_id!==task.workspace_id)return stop('checkpoint_context_changed','retry_wait','保存进度时需求版本或工作区已变化。');
     const saved=taskInput(store,current.input);
     const integration=saved.integration&&recovery.base_tree?{...saved.integration,state:'pending',source_workspace_id:recovery.source_workspace_id,sha:recovery.sha,tree_sha:recovery.tree_sha,base_tree:recovery.base_tree,previous_base:recovery.base_sha}:saved.integration;
-    store.run('UPDATE tasks SET input=?,updated_at=? WHERE id=?',storedInput(store,{...saved,recovery,...(integration?{integration}:{})},String(task.repository_id)),new Date().toISOString(),task.id);
-    records.history(task.id,'artifact_checkpoint',recovery);
+    await updateTask(store,String(task.id),{input:await storedInput(store,{...saved,recovery,...(integration?{integration}:{})},String(task.repository_id)),updated_at:new Date().toISOString()});
+    await records.history(task.id,'artifact_checkpoint',recovery);
   });return recovery;
 }
 
 export async function restoreCheckpoint(store:Store,task:Row,workspace:Workspace,baseSha:string):Promise<RestoreCheckpointResult>{
-  const input=taskInput(store, store.get('SELECT input FROM tasks WHERE id=?',task.id)!.input),saved=input.recovery;
+  const input=taskInput(store, (await readTask(store,String(task.id)))!.input),saved=input.recovery;
   if(!saved||saved.source_workspace_id===task.workspace_id)return {restored:false};
   if(saved.restored_workspace_id&&saved.restored_workspace_id===task.workspace_id)return {restored:true,alreadyRestored:true};
   const records=new TaskRecords(store);
-  const owned=store.get("SELECT 1 FROM task_history WHERE task_id=? AND type='artifact_checkpoint' AND json_extract(data,'$.source_workspace_id')=? AND json_extract(data,'$.sha')=? AND json_extract(data,'$.tree_sha')=?",task.id,saved.source_workspace_id,saved.sha,saved.tree_sha);
-  if(!owned){records.history(task.id,'checkpoint_not_restored',{reason:'checkpoint_ownership_unverified'});return {restored:false,reason:'checkpoint_ownership_unverified'};}
-  if(saved.revision!==records.get(task.id).revision||saved.base_sha!==baseSha){records.history(task.id,'checkpoint_not_restored',{reason:'contract_or_base_changed',checkpoint:checkpointSummary(saved)});return {restored:false,reason:'contract_or_base_changed'};}
+  const owned=(await store.pg.sql`SELECT 1 FROM task_history WHERE task_id=${String(task.id)} AND type='artifact_checkpoint' AND task_history_field(data,'source_workspace_id')=${saved.source_workspace_id??null}::text
+    AND task_history_field(data,'sha')=${saved.sha??null}::text AND task_history_field(data,'tree_sha')=${saved.tree_sha??null}::text LIMIT 1`).length>0;
+  if(!owned){await records.history(task.id,'checkpoint_not_restored',{reason:'checkpoint_ownership_unverified'});return {restored:false,reason:'checkpoint_ownership_unverified'};}
+  if(saved.revision!==(await records.get(task.id)).revision||saved.base_sha!==baseSha){await records.history(task.id,'checkpoint_not_restored',{reason:'contract_or_base_changed',checkpoint:checkpointSummary(saved)});return {restored:false,reason:'contract_or_base_changed'};}
 
   const priorFailures=Number.isSafeInteger(saved.restore_failures)&&saved.restore_failures>0?saved.restore_failures:0;
   const priorAttempts=Number.isSafeInteger(saved.restore_attempts)&&saved.restore_attempts>0?saved.restore_attempts:priorFailures;
@@ -221,16 +223,16 @@ export async function restoreCheckpoint(store:Store,task:Row,workspace:Workspace
   });
 
   if(outcome.ok){
-    records.atomic(()=>{
-      records.assertClaim(task.id,task.claim_token);
-      const current=store.get('SELECT input FROM tasks WHERE id=?',task.id)!;
+    await records.atomic(async()=>{
+      await records.assertClaim(task.id,task.claim_token);
+      const current=await lockedTask(store,task);
       const latest=taskInput(store,current.input);
       if(sameRecovery(latest.recovery,saved)){
         const nextRecovery={...latest.recovery,restored_workspace_id:task.workspace_id,restore_failures:0,restore_attempts:priorAttempts+1};
         delete nextRecovery.last_restore_error;
-        saveTaskInput(store,task,{...latest,recovery:nextRecovery});
+        await saveTaskInput(store,task,{...latest,recovery:nextRecovery});
       }
-      records.history(task.id,'checkpoint_restored',{...checkpointSummary(saved),workspace_id:task.workspace_id});
+      await records.history(task.id,'checkpoint_restored',{...checkpointSummary(saved),workspace_id:task.workspace_id});
     });
     return {restored:true};
   }
@@ -243,26 +245,19 @@ export async function restoreCheckpoint(store:Store,task:Row,workspace:Workspace
   if(classification.permanent||exhausted){
     const reason=classification.permanent?classification.reason:'checkpoint_restore_exhausted';
     let clearedIntegration=false;
-    records.atomic(()=>{
-      records.assertClaim(task.id,task.claim_token);
-      const current=store.get('SELECT input FROM tasks WHERE id=?',task.id)!;
+    await records.atomic(async()=>{
+      await records.assertClaim(task.id,task.claim_token);
+      const current=await lockedTask(store,task);
       const latest=taskInput(store,current.input);
       const next={...latest};
       if(sameRecovery(next.recovery,saved))delete next.recovery;
       if(next.integration&&next.integration.state==='pending'&&next.integration.source_workspace_id===saved.source_workspace_id){
         delete next.integration;
         clearedIntegration=true;
-        if(store.hasTable('task_merge_requests')){
-          store.run(
-            "UPDATE task_merge_requests SET state='blocked',error=?,updated_at=? WHERE task_id=? AND state='integrating'",
-            'integration_source_missing',
-            new Date().toISOString(),
-            task.id,
-          );
-        }
+        await store.pg.sql`UPDATE task_merge_requests SET state='blocked',error=${'integration_source_missing'},updated_at=now() WHERE task_id=${String(task.id)} AND state='integrating'`;
       }
-      saveTaskInput(store,task,next);
-      records.history(task.id,'checkpoint_not_restored',{
+      await saveTaskInput(store,task,next);
+      await records.history(task.id,'checkpoint_not_restored',{
         reason,
         error:classification.code,
         detail:classification.detail,
@@ -290,17 +285,17 @@ export async function restoreCheckpoint(store:Store,task:Row,workspace:Workspace
     return {restored:false,cleared:true,clearedIntegration,reason};
   }
 
-  records.atomic(()=>{
-    records.assertClaim(task.id,task.claim_token);
-    const current=store.get('SELECT input FROM tasks WHERE id=?',task.id)!;
+  await records.atomic(async()=>{
+    await records.assertClaim(task.id,task.claim_token);
+    const current=await lockedTask(store,task);
     const latest=taskInput(store,current.input);
     if(sameRecovery(latest.recovery,saved)){
-      saveTaskInput(store,task,{
+      await saveTaskInput(store,task,{
         ...latest,
         recovery:{...latest.recovery,restore_failures:failures,restore_attempts:attempts,last_restore_error:classification.code},
       });
     }
-    records.history(task.id,'checkpoint_restore_failed',{
+    await records.history(task.id,'checkpoint_restore_failed',{
       reason:classification.reason,
       error:classification.code,
       detail:classification.detail,
@@ -329,7 +324,7 @@ export async function restoreInheritedArtifact(
   params: InheritedArtifactParams,
 ): Promise<{ restored: boolean; alreadyRestored?: boolean }> {
   const targetKey = `${params.sourceWorkspaceId}:${params.sha}:${params.treeSha}`;
-  const input = taskInput(store, store.get('SELECT input FROM tasks WHERE id=?', task.id)!.input);
+  const input = taskInput(store, (await readTask(store, String(task.id)))!.input);
   if (input.inherited_artifact_restored?.workspace_id === task.workspace_id && input.inherited_artifact_restored?.key === targetKey) {
     return { restored: true, alreadyRestored: true };
   }
@@ -345,9 +340,9 @@ export async function restoreInheritedArtifact(
   });
 
   if (outcome.ok) {
-    records.atomic(() => {
-      records.assertClaim(task.id, task.claim_token);
-      const current = store.get('SELECT input FROM tasks WHERE id=?', task.id)!;
+    await records.atomic(async () => {
+      await records.assertClaim(task.id, task.claim_token);
+      const current = await lockedTask(store, task);
       const latest = taskInput(store, current.input);
       const next = {
         ...latest,
@@ -356,8 +351,8 @@ export async function restoreInheritedArtifact(
           ? { inherit_restore_failures: { key: targetKey, count: 0, attempts: priorAttempts + 1 } }
           : {}),
       };
-      saveTaskInput(store, task, next);
-      records.history(task.id, 'inherited_artifact', {
+      await saveTaskInput(store, task, next);
+      await records.history(task.id, 'inherited_artifact', {
         parent_task: params.parentTaskId,
         candidate_id: params.candidateId,
         source_tree: params.treeSha,
@@ -373,17 +368,17 @@ export async function restoreInheritedArtifact(
 
   if (classification.permanent || exhausted) {
     const reason = classification.permanent ? classification.reason : 'checkpoint_restore_exhausted';
-    records.atomic(() => {
-      records.assertClaim(task.id, task.claim_token);
-      const current = store.get('SELECT input FROM tasks WHERE id=?', task.id)!;
+    await records.atomic(async () => {
+      await records.assertClaim(task.id, task.claim_token);
+      const current = await lockedTask(store, task);
       const latest = taskInput(store, current.input);
       // Reset consecutive count while preserving monotonic `attempts` so a later manual retry gets a fresh budget and fresh operation key.
       const next = {
         ...latest,
         inherit_restore_failures: { key: targetKey, count: 0, attempts, last_error: classification.code },
       };
-      saveTaskInput(store, task, next);
-      records.history(task.id, 'inherited_artifact_not_restored', {
+      await saveTaskInput(store, task, next);
+      await records.history(task.id, 'inherited_artifact_not_restored', {
         reason,
         error: classification.code,
         detail: classification.detail,
@@ -414,15 +409,15 @@ export async function restoreInheritedArtifact(
     return stop('inherited_artifact_unavailable', 'failed', detail);
   }
 
-  records.atomic(() => {
-    records.assertClaim(task.id, task.claim_token);
-    const current = store.get('SELECT input FROM tasks WHERE id=?', task.id)!;
+  await records.atomic(async () => {
+    await records.assertClaim(task.id, task.claim_token);
+    const current = await lockedTask(store, task);
     const latest = taskInput(store, current.input);
-    saveTaskInput(store, task, {
+    await saveTaskInput(store, task, {
       ...latest,
       inherit_restore_failures: { key: targetKey, count: failures, attempts, last_error: classification.code },
     });
-    records.history(task.id, 'inherited_artifact_restore_failed', {
+    await records.history(task.id, 'inherited_artifact_restore_failed', {
       reason: classification.reason,
       error: classification.code,
       detail: classification.detail,

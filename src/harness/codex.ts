@@ -200,7 +200,7 @@ export async function prepareCodex<T>(spec: AgentSpec<T>): Promise<CodexPreparat
       };
     } else if (!localConfig && !fileProvider) {
       try {
-        primaryModel = (spec.model as RuntimeModel | undefined) ?? (executionModel(spec.store, spec.task) as RuntimeModel);
+        primaryModel = (spec.model as RuntimeModel | undefined) ?? ((await executionModel(spec.store, spec.task)) as RuntimeModel);
       } catch {
         primaryModel = undefined;
       }
@@ -280,7 +280,7 @@ export async function prepareCodex<T>(spec: AgentSpec<T>): Promise<CodexPreparat
   const fileProvider = spec.containerOptions?.fileProvider;
   const primaryModel = fileProvider
     ? undefined
-    : ((spec.model as RuntimeModel | undefined) ?? (executionModel(spec.store, spec.task) as RuntimeModel));
+    : ((spec.model as RuntimeModel | undefined) ?? ((await executionModel(spec.store, spec.task)) as RuntimeModel));
   assertCodexProtocol(primaryModel, fileProvider);
   const modelName = fileProvider ? fileProvider.model : primaryModel!.model;
   const modelProvider = 'bot_relay';
@@ -317,7 +317,8 @@ export async function prepareCodex<T>(spec: AgentSpec<T>): Promise<CodexPreparat
 export async function runCodex<T>(
   spec: AgentSpec<T>,
   signal: AbortSignal,
-  emit: (e: HarnessEvent) => void,
+  // `at` is when the dialect raised the event; `emit` sees it later, after the events before it were recorded.
+  emit: (e: HarnessEvent, at: Date) => unknown,
 ): Promise<T> {
   const prepared = (spec.harnessPreparation as CodexPreparation | undefined) ?? (await prepareCodex(spec));
   const ctx = spec.runContext?.();
@@ -363,6 +364,29 @@ export async function runCodex<T>(
   let cancelReason: unknown = null;
   let cancelling = null as Promise<void> | null;
   let settled = false;
+
+  // Events reach `emit` one after another in the order they were raised, and a turn waits for them before it returns. The
+  // dialect names a native receipt's timeline row in the event it raises right after recording it; the row is written in
+  // PostgreSQL, so the dialect gets a placeholder that the row's reference replaces before that event is passed on.
+  const receipts = new Map<string, Promise<string>>();
+  let receiptSequence = 0, delivered: Promise<unknown> = Promise.resolve();
+  const deliver = (event: HarnessEvent) => {
+    const placeholder = typeof event.raw_ref === 'string' ? event.raw_ref : '', at = new Date();
+    const receipt = receipts.get(placeholder);
+    receipts.delete(placeholder);
+    delivered = delivered.then(async () => {
+      try { await emit(receipt ? { ...event, raw_ref: await receipt } : event, at); }
+      catch (error) {
+        // A turn whose start could not be recorded still went to the model. The dialect announced it before the record
+        // failed (the write is asynchronous), so the turn is recorded here as answered with unknown usage, as the dialect
+        // records it when the start record fails while the start waits: the role's budget counts it once.
+        if (event.type === 'turn' && event.phase === 'started' && event.turnId)
+          await Promise.resolve(emit({ type: 'turn', phase: 'answered', threadId: event.threadId, turnId: event.turnId, usage: 'unknown', reason: 'started_event_not_recorded' }, at)).catch(() => {});
+        throw error;
+      }
+    });
+    delivered.catch(error => dialect?.failStream(error instanceof Error ? error : new Error(String(error))));
+  };
 
   const triggerCancel = (reason: unknown): Promise<void> => {
     if (settled) return Promise.resolve();
@@ -426,7 +450,7 @@ export async function runCodex<T>(
       async session => {
         activeSession = session;
         if (prepared.config?.timeoutMs !== undefined) {
-          emit({ type: 'configuration', stage: 'legacy_timeout_ignored', timeoutMs: prepared.config.timeoutMs });
+          deliver({ type: 'configuration', stage: 'legacy_timeout_ignored', timeoutMs: prepared.config.timeoutMs });
         }
 
         const cwd = typeof session.started?.repo_dir === 'string' && session.started.repo_dir
@@ -472,7 +496,12 @@ export async function runCodex<T>(
           computerAllowed: spec.harnessAccess?.commands!==false,
           fileWriteAllowed:spec.harnessAccess?(spec.harnessAccess.fileTools??spec.harnessAccess.workspace)==='write':true,
           trustedCheckout: checkoutTrusted,
-          recordNativeReceipt:item=>traceEvent(spec.store,spec.task.id,'harness_native_receipt',spec.redactor.clean(item),spec.task.trace_run_id,'harness'),
+          recordNativeReceipt:item=>{
+            const placeholder='pending_receipt:'+(++receiptSequence),receipt=traceEvent(spec.store,spec.task.id,'harness_native_receipt',spec.redactor.clean(item),spec.task.trace_run_id,'harness');
+            receipt.catch(()=>{}); // its failure reaches the turn through the event that names it
+            receipts.set(placeholder,receipt);
+            return placeholder;
+          },
           ...(prepared.model ? { model: prepared.model } : {}),
           ...(prepared.modelProvider ? { modelProvider: prepared.modelProvider } : {}),
           mcpCommand,
@@ -482,7 +511,7 @@ export async function runCodex<T>(
           tools: offeredToolNames,
           instructions,
           redactor: spec.redactor,
-          emit,
+          emit: deliver,
           guard: spec.guard,
           denied: (name, reason) => spec.onDenied?.(name, reason),
           stop: error => {
@@ -508,7 +537,7 @@ export async function runCodex<T>(
             version: session.cliVersion,
             configurationHash: prepared.configurationHash,
           });
-          emit({
+          deliver({
             type: 'session_bound',
             sessionRef: opened.sessionId,
             previousSessionRef: previous?.sessionId ?? null,
@@ -535,6 +564,7 @@ export async function runCodex<T>(
                   ? '\nYour last turn did not submit a valid role result. Reuse existing observations and submit the required structured result, without repeating unchanged tests. If a declined permission blocks the assignment, say so in the submission instead of retrying it.'
                   : ''),
             );
+            await delivered;
             if (cancelReason) {
               if (cancelling) await cancelling;
               throw cancelReason;
@@ -564,7 +594,7 @@ export async function runCodex<T>(
 export function codexHarness<T>(spec: AgentSpec<T>) {
   return async (services: AgentServices): Promise<T> => {
     const ctx = spec.runContext?.();
-    const receipts = ctx?.resume_from_run_id ? toolReceipts(spec.store, ctx.resume_from_run_id) : null;
+    const receipts = ctx?.resume_from_run_id ? await toolReceipts(spec.store, ctx.resume_from_run_id) : null;
     return runCodex(
       {
         ...spec,
@@ -574,11 +604,12 @@ export function codexHarness<T>(spec: AgentSpec<T>) {
           : spec.prompt,
       },
       spec.executionSignal!,
-      event => {
+      async (event, at) => {
         if (event.type === 'session_bound' && spec.task.trace_run_id) {
-          spec.store.run('UPDATE task_runs SET recovery_mode=? WHERE id=?', String(event.recoveryMode), spec.task.trace_run_id);
+          const runId = String(spec.task.trace_run_id);
+          await spec.store.pg.sql`UPDATE task_runs SET recovery_mode=${String(event.recoveryMode)} WHERE id=${runId}`;
         }
-        traceEvent(spec.store, spec.task.id, 'harness_event', spec.redactor.clean(event), spec.task.trace_run_id, 'harness');
+        await traceEvent(spec.store, spec.task.id, 'harness_event', spec.redactor.clean(event), spec.task.trace_run_id, 'harness', [], at);
         spec.onHarnessEvent?.(spec.redactor.clean(event));
       },
     );

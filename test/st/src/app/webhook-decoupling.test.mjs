@@ -7,17 +7,17 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { channelFixture, envelope, post as postFeishu } from '../../../fixtures/channel-fixture.mjs';
-import { Store } from '../../../../dist/storage/database.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { openStore, pgPlan, seed } from '../../../fixtures/store.mjs';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import { safeShutdown } from '../../../../dist/maintenance/safe-shutdown.js';
-import { channelStorage } from '../../../../dist/channels/storage.js';
 import { ChannelTurnMessages } from '../../../../dist/channels/turn-messages.js';
 import { classifyProcessingError } from '../../../../dist/app/webhook-processor.js';
 import { DeliveryBodyError } from '../../../../dist/storage/webhook-bodies.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { HttpError } from '../../../../dist/core/security.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 function deferred() {
   let resolve, reject;
@@ -78,13 +78,13 @@ test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflig
   );
   assert.equal(openPr.status, 200);
   assert.equal(openPr.value.tasks_created, 1);
-  const openedEvent = h.store.get("SELECT * FROM dispatch_events WHERE delivery_id=? AND type='pull_request.opened'", openPr.value.record_id);
+  const openedEvent = copyGet(h.store, "SELECT * FROM dispatch_events WHERE delivery_id=? AND type='pull_request.opened'", openPr.value.record_id);
   const storedOption = JSON.parse(openedEvent.options).find(o => o.id === 'review');
-  assert.deepEqual(storedOption.spec.input_ref, { $dispatchDelivery: openPr.value.record_id });
+  assert.match(storedOption.spec.input_ref.$dispatchBlob, /^[a-f0-9]{64}$/);
   assert.equal(storedOption.spec.input, undefined);
   assert.deepEqual(dispatchPayloads(h.store, openedEvent).options().find(o => o.id === 'review').spec.input, openPayload);
-  const openedTaskId = h.store.get("SELECT id FROM tasks WHERE repository_id='101'").id;
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", openedTaskId);
+  const openedTaskId = copyGet(h.store, "SELECT id FROM tasks WHERE repository_id='101'").id;
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", openedTaskId);
 
   // Send PR mention comment while GET /pulls/7 is blocked indefinitely; HTTP 200 must return immediately.
   const mentionPayload = {
@@ -105,7 +105,7 @@ test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflig
 
     // Background processor enters the GitHub preflight while HTTP 200 already succeeded.
     await prReadStarted.promise;
-    const inboxWhileBlocked = h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
+    const inboxWhileBlocked = copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
     assert.equal(inboxWhileBlocked.state, 'processing');
     const eventsWhileBlocked = (await admin('/api/events?repository_id=101')).value.events;
     assert.equal(eventsWhileBlocked.find(e => e.id === accepted.value.record_id).processing_result, 'queued');
@@ -124,7 +124,7 @@ test('#1402 GitHub webhook accepts HTTP 200 without awaiting slow GitHub preflig
   }
   const settled = await h.webhooks.waitFor(accepted.value.record_id);
   assert.equal(settled.state, 'completed');
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', openedTaskId).status, 'queued');
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', openedTaskId).status, 'queued');
 });
 
 test('#1402 crash recovery replays webhook_inbox rows interrupted in processing state across restart', async t => {
@@ -142,10 +142,10 @@ test('#1402 crash recovery replays webhook_inbox rows interrupted in processing 
   });
   assert.equal(accepted.status, 200);
   assert.equal(accepted.value.queued, true);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 0);
 
   // Simulate SIGKILL after a previous process claimed the inbox row into 'processing'.
-  h.store.run("UPDATE webhook_inbox SET state='processing' WHERE delivery_record_id=?", accepted.value.record_id);
+  await seed(h.store, "UPDATE webhook_inbox SET state='processing' WHERE delivery_record_id=?", accepted.value.record_id);
   await h.stop();
 
   automatic = true;
@@ -153,7 +153,7 @@ test('#1402 crash recovery replays webhook_inbox rows interrupted in processing 
   const recovered = await h.webhooks.waitFor(accepted.value.record_id);
   assert.equal(recovered.state, 'completed');
   assert.equal(recovered.response.tasks_created, 1);
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks WHERE source_delivery_id=?', accepted.value.record_id).n, 1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks WHERE source_delivery_id=?', accepted.value.record_id).n, 1);
 });
 
 test('#1402 corrupt externalized delivery body marks webhook_inbox failed without infinite retry and reports processing_failed', async t => {
@@ -171,12 +171,12 @@ test('#1402 corrupt externalized delivery body marks webhook_inbox failed withou
   const accepted = await h.hookAsync(a.path, a.secret, 'corrupt-large', largePayload);
   assert.equal(accepted.status, 200);
   assert.equal(accepted.value.queued, true);
-  const row = h.store.get('SELECT payload_ref FROM deliveries WHERE id=?', accepted.value.record_id);
+  const row = copyGet(h.store, 'SELECT payload_ref FROM deliveries WHERE id=?', accepted.value.record_id);
   assert.ok(row.payload_ref, 'payload > 2 KiB should be stored in webhook-bodies directory');
 
   // Corrupt the externalized body file before WebhookProcessor reads it.
   writeFileSync(join(h.store.webhookBodiesDir, row.payload_ref), Buffer.from('corrupted-bytes'));
-  h.webhooks.start();
+  await h.webhooks.start();
   const failed = await h.webhooks.waitFor(accepted.value.record_id);
   assert.equal(failed.state, 'failed');
   assert.equal(failed.attempts, 1);
@@ -191,24 +191,21 @@ test('#1402 instant fail-closed security revocations take effect before HTTP 200
   const { admin } = await setup(h);
   const a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run("UPDATE installed_repositories SET private=0 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installed_repositories SET private=0 WHERE repository_id='101'");
 
   // Seed a GitHub-derived identity, grant, and active session for actor 777.
   const now = Date.now();
-  h.store.run("INSERT INTO principals(id,kind,active,authorization_revision) VALUES('p-777','human',1,1)");
-  h.store.run(
-    `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
+  await seed(h.store, "INSERT INTO principals(id,kind,active,authorization_revision) VALUES('p-777','human',1,1)");
+  await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,status,verified_at)
      VALUES('id-777','p-777','github','github.com','oauth','','777','alice','active',?)`,
     now,
   );
-  h.store.run(
-    `INSERT INTO scoped_grants(id,principal_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
+  await seed(h.store, `INSERT INTO scoped_grants(id,principal_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at)
      VALUES('g-777','p-777','101','project','member','["tasks.read"]','github_derived','{}','{}',?)`,
     now,
   );
-  const adminUserId = h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-  h.store.run(
-    `INSERT INTO sessions(token_hash,user_id,csrf,expires_at,identity_id)
+  const adminUserId = copyGet(h.store, "SELECT id FROM users WHERE username='administrator'").id;
+  await seed(h.store, `INSERT INTO sessions(token_hash,user_id,csrf,expires_at,identity_id)
      VALUES('tok-777',?,'csrf-777',?,'id-777')`,
     adminUserId,
     now + 3600_000,
@@ -223,7 +220,7 @@ test('#1402 instant fail-closed security revocations take effect before HTTP 200
     { 'X-GitHub-Event': 'repository' },
   );
   assert.equal(privatized.status, 200);
-  assert.equal(h.store.get("SELECT private FROM installed_repositories WHERE repository_id='101'").private, 1);
+  assert.equal(copyGet(h.store, "SELECT private FROM installed_repositories WHERE repository_id='101'").private, 1);
 
   const revoked = await h.hookAsync(
     a.path,
@@ -233,17 +230,17 @@ test('#1402 instant fail-closed security revocations take effect before HTTP 200
     { 'X-GitHub-Event': 'github_app_authorization' },
   );
   assert.equal(revoked.status, 200);
-  assert.equal(h.store.get("SELECT status FROM external_identities WHERE id='id-777'").status, 'revoked');
-  assert.ok(h.store.get("SELECT revoked_at FROM scoped_grants WHERE id='g-777'").revoked_at);
-  assert.equal(h.store.get("SELECT count(*) n FROM sessions WHERE identity_id='id-777'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT status FROM external_identities WHERE id='id-777'").status, 'revoked');
+  assert.ok(copyGet(h.store, "SELECT revoked_at FROM scoped_grants WHERE id='g-777'").revoked_at);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM sessions WHERE identity_id='id-777'").n, 0);
 
   // Rejected deliveries (401, 400, 404, 413) never enqueue webhook_inbox rows.
-  const beforeInbox = h.store.get('SELECT count(*) n FROM webhook_inbox').n;
+  const beforeInbox = copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox').n;
   assert.equal((await h.hookAsync(a.path, 'wrong-secret', 'bad-sig', { repository: { id: 101 } })).status, 401);
   assert.equal((await h.hookAsync(a.path, a.secret, 'bad-json', '{not-json')).status, 400);
   assert.equal((await h.hookAsync('/hooks/github/' + 'a'.repeat(48) + '/' + 'b'.repeat(48), a.secret, 'missing-ep', {})).status, 404);
   assert.equal((await h.hookAsync(a.path, a.secret, 'too-big', 'z'.repeat(4096))).status, 413);
-  assert.equal(h.store.get('SELECT count(*) n FROM webhook_inbox').n, beforeInbox);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox').n, beforeInbox);
 });
 
 test('#1402 SafeShutdown pauses new webhook_inbox claims while still accepting HTTP 200 and resumes on cancel', async t => {
@@ -266,9 +263,9 @@ test('#1402 SafeShutdown pauses new webhook_inbox claims while still accepting H
   });
   assert.equal(accepted.status, 200);
   assert.equal(accepted.value.queued, true);
-  assert.equal(h.webhooks.tick(), 0, 'WebhookProcessor must not claim pending rows while safeShutdown is pausing');
-  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id).state, 'pending');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 0);
+  assert.equal(await h.webhooks.tick(), 0, 'WebhookProcessor must not claim pending rows while safeShutdown is pausing');
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id).state, 'pending');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 0);
 
   // Lifting the pause wakes WebhookProcessor via safeShutdown.onResume() and processes the queued delivery.
   safeShutdown.cancel('test');
@@ -298,75 +295,69 @@ test('#1402 RetentionCleanup protects pending webhook_inbox delivery bodies, pru
   // Process only 202's delivery, leaving 101's pending in webhook_inbox.
   const oldIso = new Date(Date.now() - 40 * 24 * 3600_000).toISOString();
   const oldMs = Date.now() - 40 * 24 * 3600_000;
-  h.store.run("UPDATE webhook_inbox SET state='completed', updated_at=? WHERE delivery_record_id=?", oldMs, completedDelivery.value.record_id);
-  h.store.run('UPDATE deliveries SET received_at=? WHERE id IN (?,?)', oldIso, pendingDelivery.value.record_id, completedDelivery.value.record_id);
+  await seed(h.store, "UPDATE webhook_inbox SET state='completed', updated_at=? WHERE delivery_record_id=?", oldMs, completedDelivery.value.record_id);
+  await seed(h.store, 'UPDATE deliveries SET received_at=? WHERE id IN (?,?)', oldIso, pendingDelivery.value.record_id, completedDelivery.value.record_id);
 
   await admin('/api/storage/retention', 'PUT', { webhook_payload_days: 7 });
-  const retention = new RetentionCleanup(h.store, undefined, { batch: 50, pauseMs: 1 });
+  const retention = new RetentionCleanup(h.store, undefined, { batch: 50 });
   const summary = await retention.run();
   assert.equal(summary.webhook_inbox.count, 1, 'old completed webhook_inbox row should be pruned');
 
   // Pending inbox row's body must remain intact; completed old row's body must be cleared and inbox row removed.
-  const kept = h.store.get('SELECT payload_ref,payload_removed_at FROM deliveries WHERE id=?', pendingDelivery.value.record_id);
+  const kept = copyGet(h.store, 'SELECT payload_ref,payload_removed_at FROM deliveries WHERE id=?', pendingDelivery.value.record_id);
   assert.ok(kept.payload_ref && kept.payload_removed_at === null, 'pending webhook_inbox delivery body must not be stripped');
-  const cleared = h.store.get('SELECT payload_ref,payload_removed_at FROM deliveries WHERE id=?', completedDelivery.value.record_id);
+  const cleared = copyGet(h.store, 'SELECT payload_ref,payload_removed_at FROM deliveries WHERE id=?', completedDelivery.value.record_id);
   assert.equal(cleared.payload_ref, null);
   assert.ok(cleared.payload_removed_at);
-  assert.equal(h.store.get('SELECT count(*) n FROM webhook_inbox WHERE delivery_record_id=?', completedDelivery.value.record_id).n, 0);
-  assert.equal(h.store.get('SELECT count(*) n FROM webhook_inbox WHERE delivery_record_id=?', pendingDelivery.value.record_id).n, 1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_record_id=?', completedDelivery.value.record_id).n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM webhook_inbox WHERE delivery_record_id=?', pendingDelivery.value.record_id).n, 1);
 
   // ProjectRemoval deletes pending webhook_inbox rows for project 101 without FK errors, and allows clean re-activation.
-  h.store.transaction(() => deleteProjectRecords(h.store, '101', { files: true }));
-  assert.equal(h.store.get("SELECT count(*) n FROM webhook_inbox WHERE repository_id='101'").n, 0);
+  await removeProjectRecords(h.store, '101', { files: true });
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM webhook_inbox WHERE repository_id='101'").n, 0);
   await repository(admin, a.id, '101');
-  assert.ok(h.store.get("SELECT id FROM repositories WHERE id='101'"));
+  assert.ok(copyGet(h.store, "SELECT id FROM repositories WHERE id='101'"));
 });
 
 test('#1402 inbox hot paths use indexes and Feishu accepts while outbound APIs are blocked', async t => {
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  channelStorage(store);
   new ChannelTurnMessages(store);
 
-  const plan = sql => store.all('EXPLAIN QUERY PLAN ' + sql).map(r => String(r.detail)).join(' | ');
+  // webhook_inbox hot queries reach their rows through the inbox's partial indexes, never by scanning terminal rows.
+  const whHeads = await pgPlan(store, "SELECT DISTINCT ON (queue_key) seq FROM webhook_inbox WHERE state IN ('pending', 'processing') ORDER BY queue_key, seq");
+  // Only open rows are read; sorting them by queue is bounded by the open backlog, not by the table.
+  assert.match(whHeads, /webhook_inbox_queue_open/, whHeads);
+  assert.doesNotMatch(whHeads, /Seq Scan/, whHeads);
+  const whHead = await pgPlan(store, "SELECT seq FROM webhook_inbox WHERE queue_key = $1 AND state IN ('pending', 'processing') ORDER BY seq LIMIT 1");
+  assert.match(whHead, /webhook_inbox_queue_open/, whHead);
+  assert.doesNotMatch(whHead, /Sort/, whHead);
+  const whRepo = await pgPlan(store, 'SELECT delivery_record_id FROM webhook_inbox WHERE repository_id = $1');
+  assert.match(whRepo, /webhook_inbox_repository/, whRepo);
+  const whPrune = await pgPlan(store, "SELECT seq FROM webhook_inbox WHERE state IN ('completed', 'failed') AND updated_at < $1 ORDER BY updated_at, seq LIMIT 500");
+  assert.match(whPrune, /webhook_inbox_terminal/, whPrune);
+  assert.doesNotMatch(whPrune, /Sort/, whPrune);
 
-  // webhook_inbox hot queries must use dedicated partial indexes without temp sorts or full table scans.
-  const whHeads = plan("SELECT queue_key, MIN(seq) AS head_seq FROM webhook_inbox WHERE state='pending' GROUP BY queue_key");
-  assert.match(whHeads, /USING COVERING INDEX webhook_inbox_queue_fifo/, whHeads);
-  assert.doesNotMatch(whHeads, /TEMP B-TREE/, whHeads);
+  // Feishu channel_inbox hot queries: active tick, unique dedup lookups, and recovery lookup. An empty table's plans tie
+  // between the two unique indexes; a few thousand analyzed rows, mostly finished, are what a running inbox holds.
+  await store.pg.sql`INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,created_at,chat_ref)
+    SELECT 'noise-' || i, 'c' || (i % 5), 'e' || i, 'k' || i, '', CASE WHEN i % 100 = 0 THEN 'queued' ELSE 'completed' END, i, 'chat' || (i % 50)
+    FROM generate_series(1, 3000) i`;
+  await store.pg.sql`ANALYZE channel_inbox`;
+  const fsActive = await pgPlan(store, "SELECT * FROM channel_inbox WHERE state IN ('queued','submitted') ORDER BY created_at, seq LIMIT 50", { bitmap: false });
+  assert.match(fsActive, /channel_inbox_active/, fsActive);
+  assert.doesNotMatch(fsActive, /Sort/, fsActive);
 
-  const whFifoGuard = plan("SELECT 1 FROM webhook_inbox WHERE state='pending' AND queue_key='repo:101' AND seq<10 LIMIT 1");
-  assert.match(whFifoGuard, /SEARCH webhook_inbox USING COVERING INDEX webhook_inbox_queue_fifo/, whFifoGuard);
+  const fsEventDedup = await pgPlan(store, "SELECT id,state FROM channel_inbox WHERE connector_id=$1 AND event_id=$2");
+  assert.match(fsEventDedup, /channel_inbox_connector_id_event_id_key/, fsEventDedup);
 
-  const whProcGuard = plan("SELECT 1 FROM webhook_inbox WHERE state='processing' AND queue_key='repo:101' LIMIT 1");
-  assert.match(whProcGuard, /SEARCH webhook_inbox USING COVERING INDEX webhook_inbox_processing/, whProcGuard);
+  const fsKeyDedup = await pgPlan(store, "SELECT id,state FROM channel_inbox WHERE connector_id=$1 AND dedup_key=$2");
+  assert.match(fsKeyDedup, /channel_inbox_connector_id_dedup_key_key/, fsKeyDedup);
 
-  const whRetPending = plan("SELECT delivery_record_id FROM webhook_inbox WHERE state='pending'");
-  assert.match(whRetPending, /USING COVERING INDEX webhook_inbox_queue_fifo/, whRetPending);
-
-  const whRecover = plan("SELECT delivery_record_id FROM webhook_inbox WHERE state='processing'");
-  assert.match(whRecover, /USING COVERING INDEX webhook_inbox_processing/, whRecover);
-
-  const whRepo = plan("SELECT delivery_record_id FROM webhook_inbox WHERE repository_id='101'");
-  assert.match(whRepo, /USING (?:COVERING )?INDEX webhook_inbox_repository/, whRepo);
-
-  const whPrune = plan("SELECT seq FROM webhook_inbox WHERE state IN ('completed','failed') AND updated_at<1000 ORDER BY updated_at, seq LIMIT 500");
-  assert.match(whPrune, /USING (?:COVERING )?INDEX webhook_inbox_terminal/, whPrune);
-  assert.doesNotMatch(whPrune, /TEMP B-TREE/, whPrune);
-
-  // Feishu channel_inbox hot queries: active tick, unique dedup lookups, and recovery lookup.
-  const fsActive = plan("SELECT * FROM channel_inbox WHERE state IN ('queued','submitted') ORDER BY created_at, rowid LIMIT 50");
-  assert.match(fsActive, /USING INDEX channel_inbox_active/, fsActive);
-  assert.doesNotMatch(fsActive, /TEMP B-TREE/, fsActive);
-
-  const fsEventDedup = plan("SELECT id,state FROM channel_inbox WHERE connector_id='c1' AND event_id='e1'");
-  assert.match(fsEventDedup, /SEARCH channel_inbox USING INDEX sqlite_autoindex_channel_inbox_\d+ \(connector_id=\? AND event_id=\?\)/, fsEventDedup);
-
-  const fsKeyDedup = plan("SELECT id,state FROM channel_inbox WHERE connector_id='c1' AND dedup_key='message:m1'");
-  assert.match(fsKeyDedup, /SEARCH channel_inbox USING INDEX sqlite_autoindex_channel_inbox_\d+ \(connector_id=\? AND dedup_key=\?\)/, fsKeyDedup);
-
-  const fsRecoverChat = plan("SELECT 1 FROM channel_inbox WHERE chat_ref='chat1' AND dedup_key='message:m1'");
-  assert.match(fsRecoverChat, /SEARCH channel_inbox USING INDEX channel_inbox_chat_pending/, fsRecoverChat);
+  // The chat's pending index, or a skip scan of the nearly unique dedup key over the few connectors: both read a handful of rows.
+  const fsRecoverChat = await pgPlan(store, "SELECT 1 FROM channel_inbox WHERE chat_ref=$1 AND dedup_key=$2");
+  assert.match(fsRecoverChat, /Index (Only )?Scan using (channel_inbox_chat_pending|channel_inbox_connector_id_dedup_key_key)/, fsRecoverChat);
+  assert.doesNotMatch(fsRecoverChat, /Seq Scan/, fsRecoverChat);
 
   // Verify Feishu inbound HTTP acceptance returns HTTP 200 immediately even while outbound Feishu APIs are blocked.
   const f = await channelFixture(t);
@@ -449,8 +440,8 @@ test('#1402 transient GitHub 429 Retry-After stays pending past maxAttempts, hon
     { 'X-GitHub-Event': 'pull_request' },
   );
   assert.equal(openPr.value.tasks_created, 1);
-  const taskId = h.store.get("SELECT id FROM tasks WHERE repository_id='101'").id;
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", taskId);
+  const taskId = copyGet(h.store, "SELECT id FROM tasks WHERE repository_id='101'").id;
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", taskId);
 
   const mention = {
     repository: { id: 101 },
@@ -472,14 +463,14 @@ test('#1402 transient GitHub 429 Retry-After stays pending past maxAttempts, hon
 
   // Keep hitting transient 429s well beyond maxAttempts=2 (up to 5 attempts); the event must NEVER become terminal 'failed'.
   for (let expectedAttempts = 2; expectedAttempts <= 5; expectedAttempts++) {
-    const before = h.store.get('SELECT state,attempts,next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
+    const before = copyGet(h.store, 'SELECT state,attempts,next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
     if (expectedAttempts % 2 === 0) {
       // Simulate rate-limit bucket clearing so the request hits the fake GitHub 429 + Retry-After again.
-      h.store.run('DELETE FROM github_rate_limits');
+      await seed(h.store, 'DELETE FROM github_rate_limits');
     }
     clock = Number(before.next_attempt_at);
     await h.webhooks.drain(15_000, clock);
-    const after = h.store.get('SELECT state,attempts,next_attempt_at,last_error FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
+    const after = copyGet(h.store, 'SELECT state,attempts,next_attempt_at,last_error FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
     assert.equal(after.state, 'pending', `attempt ${expectedAttempts} must remain pending on transient rate limit`);
     assert.equal(after.attempts, expectedAttempts);
     assert.equal(after.last_error, 'github_rate_limited');
@@ -490,16 +481,16 @@ test('#1402 transient GitHub 429 Retry-After stays pending past maxAttempts, hon
 
   // Once GitHub recovers (200) and the backoff window elapses, the accepted event completes and re-queues the review task.
   pr7Mode = 'ok';
-  h.store.run('DELETE FROM github_rate_limits');
-  const beforeRecover = h.store.get('SELECT next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
+  await seed(h.store, 'DELETE FROM github_rate_limits');
+  const beforeRecover = copyGet(h.store, 'SELECT next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
   clock = Number(beforeRecover.next_attempt_at);
   await h.webhooks.drain(15_000, clock);
 
-  const recovered = h.store.get('SELECT state,attempts,last_error FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
+  const recovered = copyGet(h.store, 'SELECT state,attempts,last_error FROM webhook_inbox WHERE delivery_record_id=?', accepted.value.record_id);
   assert.equal(recovered.state, 'completed');
   assert.equal(recovered.attempts, 6);
   assert.equal(recovered.last_error, null);
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
 
   // By contrast, a non-retryable permanent 404 on preflight still fails immediately without wedging the repo queue.
   const openPr99 = await h.hook(
@@ -510,8 +501,8 @@ test('#1402 transient GitHub 429 Retry-After stays pending past maxAttempts, hon
     { 'X-GitHub-Event': 'pull_request' },
   );
   assert.equal(openPr99.value.tasks_created, 1);
-  const task99 = h.store.get("SELECT id FROM tasks WHERE repository_id='101' AND id<>?", taskId).id;
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", task99);
+  const task99 = copyGet(h.store, "SELECT id FROM tasks WHERE repository_id='101' AND id<>?", taskId).id;
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", task99);
 
   const missingMention = await h.hookAsync(
     a.path,
@@ -540,7 +531,8 @@ test('#1402 transient GitHub 429 Retry-After stays pending past maxAttempts, hon
   assert.equal(classifyProcessingError(new TaskError('github_rate_limited', 'retry_wait', '', 3_600_000)).retryAfterMs, 3_600_000);
   assert.equal(classifyProcessingError(new HttpError(503, 'upstream_down')).kind, 'transient');
   assert.equal(classifyProcessingError(new HttpError(400, 'bad_request')).kind, 'permanent');
-  assert.equal(classifyProcessingError(Object.assign(new Error('database is locked'), { errcode: 5 })).kind, 'transient');
+  for (const code of ['40001', '40P01', '55P03'])
+    assert.equal(classifyProcessingError(Object.assign(new Error('database contention'), { code })).kind, 'transient');
   assert.equal(classifyProcessingError(Object.assign(new Error('fetch failed'), { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) })).kind, 'transient');
   assert.equal(classifyProcessingError(new SyntaxError('bad json')).kind, 'permanent');
   assert.equal(classifyProcessingError(new Error('unexpected runtime failure')).kind, 'bounded_retry');
@@ -601,17 +593,16 @@ test('#1402 per-repository FIFO head-of-line wait prevents later deliveries from
     { 'X-GitHub-Event': 'pull_request' },
   );
   assert.equal(openPr.value.tasks_created, 1);
-  const prTaskId = h.store.get("SELECT id FROM tasks WHERE repository_id='101'").id;
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", prTaskId);
+  const prTaskId = copyGet(h.store, "SELECT id FROM tasks WHERE repository_id='101'").id;
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", prTaskId);
 
-  // Record exact SQLite commit completion order for the three deliveries below.
-  h.store.db.exec(`
-    CREATE TABLE fifo_completion_log(id INTEGER PRIMARY KEY AUTOINCREMENT, delivery_record_id TEXT NOT NULL);
-    CREATE TRIGGER log_webhook_complete AFTER UPDATE OF state ON webhook_inbox
-    WHEN NEW.state='completed'
-    BEGIN
-      INSERT INTO fifo_completion_log(delivery_record_id) VALUES (NEW.delivery_record_id);
-    END;
+  // Record the commit order of the completions of the three deliveries below.
+  await h.store.pg.sql.unsafe(`
+    CREATE TABLE fifo_completion_log(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, delivery_record_id text NOT NULL);
+    CREATE FUNCTION log_webhook_complete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN INSERT INTO fifo_completion_log(delivery_record_id) VALUES (NEW.delivery_record_id); RETURN NULL; END $$;
+    CREATE TRIGGER log_webhook_complete AFTER UPDATE OF state ON webhook_inbox FOR EACH ROW WHEN (NEW.state = 'completed')
+      EXECUTE FUNCTION log_webhook_complete();
   `);
 
   // Delivery A for repo 101 hits transient GitHub 500 and is scheduled for backoff retry (next_attempt_at = clock + 5000).
@@ -648,27 +639,27 @@ test('#1402 per-repository FIFO head-of-line wait prevents later deliveries from
 
   // Drain at current clock: Delivery C completes immediately while Delivery B MUST NOT overtake Delivery A.
   await h.webhooks.drain(15_000, clock);
-  const rowA = h.store.get('SELECT state,attempts,next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', deliveryA.value.record_id);
-  const rowB = h.store.get('SELECT state,attempts FROM webhook_inbox WHERE delivery_record_id=?', deliveryB.value.record_id);
-  const rowC = h.store.get('SELECT state,attempts FROM webhook_inbox WHERE delivery_record_id=?', deliveryC.value.record_id);
+  const rowA = copyGet(h.store, 'SELECT state,attempts,next_attempt_at FROM webhook_inbox WHERE delivery_record_id=?', deliveryA.value.record_id);
+  const rowB = copyGet(h.store, 'SELECT state,attempts FROM webhook_inbox WHERE delivery_record_id=?', deliveryB.value.record_id);
+  const rowC = copyGet(h.store, 'SELECT state,attempts FROM webhook_inbox WHERE delivery_record_id=?', deliveryC.value.record_id);
   assert.equal(rowC.state, 'completed', 'repo 202 must proceed without cross-repo head-of-line blocking');
   assert.equal(rowA.state, 'pending');
   assert.equal(rowA.attempts, 1);
   assert.equal(rowB.state, 'pending', 'later delivery for repo 101 must wait behind retrying earlier delivery');
   assert.equal(rowB.attempts, 0, 'Delivery B must not even be attempted ahead of Delivery A');
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE source_delivery_id=?", deliveryB.value.record_id).n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE source_delivery_id=?", deliveryC.value.record_id).n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE source_delivery_id=?", deliveryB.value.record_id).n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE source_delivery_id=?", deliveryC.value.record_id).n, 1);
 
   // Recover GitHub and advance clock to A's retry time: A must complete strictly BEFORE B.
   failPull7 = false;
   clock = Number(rowA.next_attempt_at);
   await h.webhooks.drain(15_000, clock);
 
-  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', deliveryA.value.record_id).state, 'completed');
-  assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', deliveryB.value.record_id).state, 'completed');
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', prTaskId).status, 'queued');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks WHERE source_delivery_id=?', deliveryB.value.record_id).n, 1);
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', deliveryA.value.record_id).state, 'completed');
+  assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?', deliveryB.value.record_id).state, 'completed');
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', prTaskId).status, 'queued');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks WHERE source_delivery_id=?', deliveryB.value.record_id).n, 1);
 
-  const completionOrder = h.store.all('SELECT delivery_record_id FROM fifo_completion_log ORDER BY id').map(r => r.delivery_record_id);
+  const completionOrder = (await h.store.pg.sql`SELECT delivery_record_id FROM fifo_completion_log ORDER BY id`).map(r => r.delivery_record_id);
   assert.deepEqual(completionOrder, [deliveryC.value.record_id, deliveryA.value.record_id, deliveryB.value.record_id]);
 });

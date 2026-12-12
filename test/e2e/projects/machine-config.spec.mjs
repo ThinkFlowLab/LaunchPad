@@ -5,6 +5,7 @@ import { harness, setup, account, repository } from '../../fixtures/helpers.mjs'
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { RuleService } from '../../../dist/rules/service.js';
 import { consoleSave, rereadMachine, openSaveAdvanced } from '../helpers/console-save.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 async function fixture() {
   const cleanup = [], manager = await managerFixture({ after: action => cleanup.push(action) });
@@ -84,7 +85,7 @@ test('each machine field names its own source and target, and the same groups re
     await expect(configField(page, 'CPU（核）')).toContainText('配置目标 3');
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-    expect(f.manager.projects.own('101').cpus).toBe(4);
+    expect((await f.manager.projects.own('101')).cpus).toBe(4);
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });
@@ -98,14 +99,14 @@ test('a stale generation retains the grouped draft and an explicit retry saves t
     await consoleSave(page).click();
     await expect(form.locator('[role=alert]')).toContainText('stale_generation');
     await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveValue('4');
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     await rereadMachine(page);
     await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
     await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveValue('4');
     await page.unroute('**/api/environments/101/configure');
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-    expect(f.manager.projects.own('101').cpus).toBe(4);
+    expect((await f.manager.projects.own('101')).cpus).toBe(4);
     await expect(page.locator('.machine-config-draft')).toHaveText('已保存');
   } finally { await f.close(); }
 });
@@ -131,7 +132,7 @@ test('an unreadable saved spec prevents saving until an explicit read succeeds',
 test('a default branch the bot never read leaves the machine form editable and reads nothing from it', async ({ page }) => {
   const f = await fixture();
   try {
-    f.h.store.run('DELETE FROM repository_rule_sources WHERE repository_id=?', '101');
+    await seed(f.h.store, 'DELETE FROM repository_rule_sources WHERE repository_id=?', '101');
     let refreshes = 0; page.on('request', request => { if (request.url().endsWith('/api/repositories/101/rules/refresh')) refreshes++; });
     await login(page, f);
     const form = page.locator('.machine-config-card');
@@ -142,7 +143,7 @@ test('a default branch the bot never read leaves the machine form editable and r
     await page.getByLabel('CPU（核）', { exact: true }).fill('4');
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-    expect(f.manager.projects.own('101').cpus).toBe(4); expect(refreshes).toBe(0);
+    expect((await f.manager.projects.own('101')).cpus).toBe(4); expect(refreshes).toBe(0);
   } finally { await f.close(); }
 });
 
@@ -162,13 +163,13 @@ test('an unparseable number is refused with a field error instead of clearing th
     await expect(error).toBeVisible(); await expect(error).toHaveText('这个字段只能填数字');
     await expect(cpu).toHaveAttribute('aria-invalid', 'true');
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     await cpu.fill('5');
     await expect(error).toBeHidden();
     await expect(cpu).toHaveAttribute('aria-invalid', 'false');
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-    expect(f.manager.projects.own('101').cpus).toBe(5);
+    expect((await f.manager.projects.own('101')).cpus).toBe(5);
   } finally { await f.close(); }
 });
 
@@ -187,19 +188,19 @@ test('a value outside the bounds or off the step is refused with that reason and
     await expect(cpu).toHaveAttribute('aria-invalid', 'true');
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     await cpu.fill('1.1');
     await expect(error).toHaveText('取值步长是 0.25');
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     // A value the field accepts ends the refusal and saves.
     await cpu.fill('2');
     await expect(error).toBeHidden();
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
     expect(configures).toBe(1);
-    expect(f.manager.projects.own('101').cpus).toBe(2);
+    expect((await f.manager.projects.own('101')).cpus).toBe(2);
   } finally { await f.close(); }
 });
 
@@ -287,7 +288,7 @@ test('a pasted non-number is refused, sends no configure and keeps the saved spe
     await expect(field.locator('.machine-config-follow')).toBeHidden();
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     // A value the field accepts ends the refusal, and that value saves normally.
     await cpu.fill('6');
     await expect(error).toBeHidden();
@@ -295,7 +296,7 @@ test('a pasted non-number is refused, sends no configure and keeps the saved spe
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
     expect(configures).toBe(1);
-    expect(f.manager.projects.own('101').cpus).toBe(6);
+    expect((await f.manager.projects.own('101')).cpus).toBe(6);
   } finally { await f.close(); }
 });
 
@@ -315,7 +316,7 @@ test('Backspace edits the refused entry instead of passing for an explicit clear
     await expect(cpu).toHaveAttribute('aria-invalid', 'true');
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     // The explicit clear button is the way out of a refused field.
     await field.getByRole('button', { name: '清空并跟随全局默认', exact: true }).click();
     await expect(error).toBeHidden();
@@ -344,14 +345,14 @@ test('a non-number pasted over the saved value keeps the refusal, sends no confi
     await expect(field.locator('.machine-config-follow')).toBeHidden();
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     // A value the field accepts ends the refusal, and only then does a save go out.
     await cpu.fill('4');
     await expect(error).toBeHidden();
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
     expect(configures).toBe(1);
-    expect(f.manager.projects.own('101').cpus).toBe(4);
+    expect((await f.manager.projects.own('101')).cpus).toBe(4);
   } finally { await f.close(); }
 });
 
@@ -373,7 +374,7 @@ test('a refused field refuses the save, and deleting the offending letter saves 
     await expect(cpu).toHaveAttribute('aria-invalid', 'true');
     await consoleSave(page).click();
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
     // Deleting the refused letter leaves the accepted number, and that number then saves normally.
     await page.keyboard.press('Backspace');
     await expect(cpu).toHaveValue('4');
@@ -381,7 +382,7 @@ test('a refused field refuses the save, and deleting the offending letter saves 
     await consoleSave(page).click();
     await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
     expect(configures).toBe(1);
-    expect(f.manager.projects.own('101').cpus).toBe(4);
+    expect((await f.manager.projects.own('101')).cpus).toBe(4);
     await expect(error).toBeHidden();
   } finally { await f.close(); }
 });
@@ -403,6 +404,6 @@ test('a refused field keeps the saved number when the offending letter is delete
     await expect(error).toBeHidden();
     await expect(page.locator('.machine-config-draft')).toHaveText('已保存');
     expect(configures).toBe(0);
-    expect(f.manager.projects.own('101').cpus).toBe(3);
+    expect((await f.manager.projects.own('101')).cpus).toBe(3);
   } finally { await f.close(); }
 });

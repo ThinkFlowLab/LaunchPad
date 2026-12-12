@@ -1,3 +1,4 @@
+import { botPrState, ownedBotPr, recordBotPrHead, saveBotBranch } from '../review/repo.js';
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,7 @@ import { resolveExpectedWorkspaceHead } from './delivery-context.js';
 import { publicationFact } from './publication.js';
 import { TaskRecords, type Verdict } from './service.js';
 import { syncBotPullRequestState } from '../review/bot-pr-wake.js';
+import { readRepository } from './repo/reads.js';
 
 const MAX_COMMITS_PER_PUSH = 500;
 const MAX_TEXT_SCAN_BYTES = 2 * 1024 * 1024;
@@ -94,10 +96,10 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
 
   // 2. Enforce task pull_request grant & capability ceiling
   if (genericTask(task)) {
-    const refusal = pullRequestRefusal(store, task);
+    const refusal = await pullRequestRefusal(store, task);
     if (refusal) {
       // Granted but above the ceiling or a source's tier (#1540): the push waits for the permission like the PR it leads to.
-      if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
+      if (waitsForPermission(refusal.code)) await waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
       return {
         error: refusal.code,
         tool: 'push_bot_branch',
@@ -106,7 +108,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       };
     }
   } else {
-    assertRequestPullRequest(store, task);
+    await assertRequestPullRequest(store, task);
   }
 
   // 3. Inspect workspace commit & working tree cleanliness
@@ -144,7 +146,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
   }
 
   const repoId = String(task.repository_id);
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', repoId)!;
+  const repo = (await readRepository(store, repoId))!;
   const github = new GitHub(store, repo, redactor, guard, apiUrl);
   github.purpose = 'git_push';
 
@@ -165,7 +167,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     }
 
     const baseBranch = String(input?.base_branch || github.defaultBranch).trim() || github.defaultBranch;
-    const resolvedBranch = resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, baseBranch);
+    const resolvedBranch = await resolveTaskBotBranch(store, task, input, requestedBranch, github.defaultBranch, baseBranch);
     if (!resolvedBranch.ok) {
       return { error: resolvedBranch.error, detail: resolvedBranch.detail };
     }
@@ -206,15 +208,15 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     let existingPrNumber = candidatePrNumber;
     let closedPrNumber: number | null = null;
     if (candidatePrNumber && liveExistingPr && Number(liveExistingPr.number) === candidatePrNumber) {
-      if (store.hasTable('bot_pull_requests') && store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, candidatePrNumber)) {
-        syncBotPullRequestState(store, repoId, liveExistingPr);
+      if (await ownedBotPr(store, repoId, candidatePrNumber)) {
+        await syncBotPullRequestState(store, repoId, liveExistingPr);
       }
       if (String(liveExistingPr.state || '').toLowerCase() !== 'open') {
         existingPrNumber = null;
         closedPrNumber = candidatePrNumber;
       }
-    } else if (candidatePrNumber && store.hasTable('bot_pr_states')) {
-      const localState = store.get('SELECT state FROM bot_pr_states WHERE repository_id=? AND number=?', repoId, candidatePrNumber);
+    } else if (candidatePrNumber) {
+      const localState = await botPrState(store, repoId, candidatePrNumber);
       if (localState && String(localState.state || '').toLowerCase() === 'closed') {
         existingPrNumber = null;
         closedPrNumber = candidatePrNumber;
@@ -224,9 +226,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       ? null
       : (typeof liveExistingPr?.html_url === 'string' && liveExistingPr.html_url
           ? liveExistingPr.html_url
-          : store.hasTable('bot_pr_states')
-            ? (store.get('SELECT html_url FROM bot_pr_states WHERE repository_id=? AND number=?', repoId, existingPrNumber)?.html_url ?? (typeof input?.bot_pr?.html_url === 'string' ? input.bot_pr.html_url : null))
-            : (typeof input?.bot_pr?.html_url === 'string' ? input.bot_pr.html_url : null));
+          : ((await botPrState(store, repoId, existingPrNumber))?.html_url ?? (typeof input?.bot_pr?.html_url === 'string' ? input.bot_pr.html_url : null)));
 
     const expectedHead = resolveExpectedWorkspaceHead(task, input);
     const activeConflictBaseSha = HEX40.test(String(input?.conflict_base_sha || ''))
@@ -636,8 +636,8 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     }
 
     // 11. Run independent QA gate before pushing (unless disabled or already verified for this exact commit/tree/gate)
-    const policyHash = requestPolicyHash(store, task);
-    const qaRequired = pullRequestQaRequired(store, repoId);
+    const policyHash = await requestPolicyHash(store, task);
+    const qaRequired = await pullRequestQaRequired(store, repoId);
     const validation: any = { command: agentTestCommand, source: 'agent', skipped: true };
     let qaVerdict: Verdict | null = null;
     let qaCandidateId: string | null = null;
@@ -650,7 +650,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
         previousQaPass &&
         previousQaPass.head_sha === headSha &&
         previousQaPass.tree_sha === treeSha &&
-        policyHashSatisfies(store, task, previousQaPass.policy_hash) &&
+        await policyHashSatisfies(store, task, previousQaPass.policy_hash) &&
         ['pass', 'pass_with_issues'].includes(previousQaPass.verdict.outcome),
       );
       if (reuseQa) {
@@ -678,7 +678,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
           validation,
           no_changes: false,
         };
-        const submitted = records.submit(
+        const submitted = await records.submit(
           String(task.id),
           [
             {
@@ -716,7 +716,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
             required_evidence_complete: true,
             acceptable_risk: true,
           };
-          records.history(String(task.id), 'acceptance_evaluated', {
+          await records.history(String(task.id), 'acceptance_evaluated', {
             evaluation_id: 'push-gate:' + submitted.id,
             candidate_id: submitted.id,
             elapsed_ms: 0,
@@ -730,32 +730,23 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
 
     // 12. Final live re-check before real `git push`
     await guard();
-    if (!skipGates && !policyHashSatisfies(store, task, effectiveQaPolicyHash)) {
+    if (!skipGates && !await policyHashSatisfies(store, task, effectiveQaPolicyHash)) {
       stop('acceptance_context_changed', 'retry_wait', '独立 QA 门禁已开启，候选将重新验收。');
     }
     if (genericTask(task)) {
-      const refusal = pullRequestRefusal(store, task);
+      const refusal = await pullRequestRefusal(store, task);
       if (refusal) {
-        if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
+        if (waitsForPermission(refusal.code)) await waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
         return { error: refusal.code, tool: 'push_bot_branch', missing: refusal.missing, detail: refusal.message };
       }
     } else {
-      assertRequestPullRequest(store, task);
+      await assertRequestPullRequest(store, task);
     }
 
     // Register bot branch ownership before pushing so concurrent checks & github_write recognize it.
-    if (existingPr) {
-      store.run('INSERT INTO bot_branches VALUES(?,?,?) ON CONFLICT DO NOTHING', repoId, branch, ownerTaskId);
-    } else {
-      store.run(
-        'INSERT INTO bot_branches(repository_id,branch,task_id) VALUES(?,?,?) ON CONFLICT(repository_id,branch) DO UPDATE SET task_id=excluded.task_id',
-        repoId,
-        branch,
-        ownerTaskId,
-      );
-    }
+    await saveBotBranch(store, repoId, branch, ownerTaskId, !existingPr);
 
-    publicationFact(store, task, 'branch_update_requested', {
+    await publicationFact(store, task, 'branch_update_requested', {
       operation_key: `git-push:${branch}:${headSha}`,
       branch,
       target_sha: headSha,
@@ -842,7 +833,7 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
     }
     let activePrNumber: number | null = existingPrNumber;
     let activePrUrl: string | null = existingPrUrl;
-    if (existingPrNumber && store.hasTable('bot_pull_requests')) {
+    if (existingPrNumber) {
       const postPushLivePr = await github.request('GET', github.path('/pulls/' + existingPrNumber), undefined, true).catch(() => null);
       const requested = (() => {
         try { return JSON.parse(String(task.input || '{}')).revision?.source === 'request'; } catch { return false; }
@@ -850,57 +841,32 @@ export async function pushBranchFromWorkspace(params: PushBranchParams): Promise
       if (postPushLivePr && Number(postPushLivePr.number) === existingPrNumber) {
         const isOpen = String(postPushLivePr.state || '').toLowerCase() === 'open';
         if (isOpen) {
-          store.run(
-            'UPDATE bot_pull_requests SET revisions=revisions+CASE WHEN sha<>? AND ? THEN 1 ELSE 0 END,sha=? WHERE repository_id=? AND number=?',
-            headSha,
-            requested ? 0 : 1,
-            headSha,
-            repoId,
-            existingPrNumber,
-          );
+          await recordBotPrHead(store, repoId, existingPrNumber, headSha, requested);
           if (typeof postPushLivePr.html_url === 'string' && postPushLivePr.html_url) activePrUrl = postPushLivePr.html_url;
         } else {
           activePrNumber = null;
           activePrUrl = null;
           closedPrNumber = existingPrNumber;
         }
-        syncBotPullRequestState(store, repoId, {
+        await syncBotPullRequestState(store, repoId, {
           ...postPushLivePr,
           head: { ...(postPushLivePr.head ?? {}), ref: postPushLivePr.head?.ref || branch, sha: isOpen ? headSha : (postPushLivePr.head?.sha ?? headSha) },
         });
       } else {
         // Never overwrite live bot_pr_states.state/mergeable/title with a stale task snapshot when live GET fails:
         // respect existing closed state and narrow-update only head_sha when still open.
-        const localState = store.hasTable('bot_pr_states')
-          ? store.get('SELECT state FROM bot_pr_states WHERE repository_id=? AND number=?', repoId, existingPrNumber)
-          : undefined;
+        const localState = await botPrState(store, repoId, existingPrNumber);
         if (localState && String(localState.state || '').toLowerCase() === 'closed') {
           activePrNumber = null;
           activePrUrl = null;
           closedPrNumber = existingPrNumber;
         } else {
-          store.run(
-            'UPDATE bot_pull_requests SET revisions=revisions+CASE WHEN sha<>? AND ? THEN 1 ELSE 0 END,sha=? WHERE repository_id=? AND number=?',
-            headSha,
-            requested ? 0 : 1,
-            headSha,
-            repoId,
-            existingPrNumber,
-          );
-          if (localState) {
-            store.run(
-              'UPDATE bot_pr_states SET head_sha=?, updated_at=? WHERE repository_id=? AND number=?',
-              headSha,
-              new Date().toISOString(),
-              repoId,
-              existingPrNumber,
-            );
-          }
+          await recordBotPrHead(store, repoId, existingPrNumber, headSha, requested);
         }
       }
     }
 
-    publicationFact(store, task, 'branch_confirmed', {
+    await publicationFact(store, task, 'branch_confirmed', {
       operation_key: `git-push:${branch}:${headSha}`,
       branch,
       commit_sha: headSha,

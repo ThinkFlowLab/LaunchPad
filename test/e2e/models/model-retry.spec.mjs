@@ -2,6 +2,7 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
 import { channelFixture, boundGroup, repositoryAssistant, inGroup, post, until } from '../../fixtures/channel-fixture.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
 
 // A model request that keeps failing is retried five times (milliseconds apart in tests); when the turn still fails, the
 // console says why instead of only showing an error code.
@@ -19,7 +20,7 @@ test('a group turn that fails through every retry shows the retries and the reas
     await repositoryAssistant(f); const chat = await boundGroup(f);
     f.modelState.respond = async (_body, res) => unavailable(res);
     const receipt = await post(f.h, f.id, inGroup('汇总十个仓库的 Issue', 'ou_bob'));
-    await until(() => f.h.store.get('SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id)?.state === 'failed');
+    await until(async () => (await channelGet(f.h.store, 'SELECT state FROM channel_inbox WHERE id=?', receipt.value.operation_id))?.state === 'failed');
     await page.setViewportSize({ width: 1440, height: 1000 }); await login(page, f, '#/conversations/' + chat.id);
     const reason = page.getByText(/^原因：模型 .*返回 HTTP 503：overloaded（已自动重试 5 次仍失败）$/);
     await expect(reason).toBeVisible();

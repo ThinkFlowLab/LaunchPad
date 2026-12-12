@@ -22,11 +22,14 @@ export interface ControlledTrigger {
   schedule_id?: string; occurrence_id: string; run_id: string; project_id: string; tenant_id: string; workflow: string;
   parameters: Json; logical_at: number; source: string; authorization_revision: number; config: Json;
 }
-/** Dispatch is a short local transaction. A handler must persist its idempotent business run here.
+/** Dispatch is a short PostgreSQL transaction, the occurrence's. A handler must persist its idempotent business run in it
+ * (its writes join the transaction) and change nothing outside the database there: the transaction may be run again.
  * Network/model/tool actions belong to that business service, which must invoke guard before each action.
  * No production development or release handler is installed until its owning module implements this contract. */
+export interface TriggerDispatch { run_id: string; state: string; committed?: () => Promise<void> }
 export interface TriggerHandler {
   capability: string;
-  dispatch(trigger: ControlledTrigger, actor: ActorContext, guard: () => void): { run_id: string; state: string };
+  // committed: what the handler does once the transaction is committed (work outside the database, such as waking a worker).
+  dispatch(trigger: ControlledTrigger, actor: ActorContext, guard: () => void): TriggerDispatch | Promise<TriggerDispatch>;
 }
 export interface ActionUsage { model_calls?: number; cost_micros?: number; }

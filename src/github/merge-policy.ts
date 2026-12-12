@@ -18,8 +18,8 @@ export const autoMergePolicies = ['disallow', 'non_bot_only', 'allow_all'] as co
 export type AutoMergePolicy = typeof autoMergePolicies[number];
 export const isAutoMergePolicy = (value: unknown): value is AutoMergePolicy => (autoMergePolicies as readonly unknown[]).includes(value);
 
-/** The project's policy now; a missing or unknown value is the default, disallow. */
-export function autoMergePolicy(store: Store, repositoryId: string, policy: Row | undefined = store.get('SELECT auto_merge_policy FROM policies WHERE repository_id=?', repositoryId)): AutoMergePolicy {
+/** The project's policy (its `policies` row, read by the caller); a missing or unknown value is the default, disallow. */
+export function autoMergePolicy(_store: Store, _repositoryId: string, policy: Row | undefined): AutoMergePolicy {
   return isAutoMergePolicy(policy?.auto_merge_policy) ? policy!.auto_merge_policy : 'disallow';
 }
 /**
@@ -27,8 +27,16 @@ export function autoMergePolicy(store: Store, repositoryId: string, policy: Row 
  * at the merge tier may write files, Git objects and refs, or POST /merges, through github_write. The bot/* branches the
  * control plane pushes for a task's pull request (push_bot_branch) are not such writes; assistants and groups never get them.
  */
-export function directBranchWrites(store: Store, repositoryId: string, policy: Row | undefined = store.get('SELECT direct_branch_writes FROM policies WHERE repository_id=?', repositoryId)): boolean {
+export function directBranchWrites(_store: Store, _repositoryId: string, policy: Row | undefined): boolean {
   return Number(policy?.direct_branch_writes ?? 0) === 1;
+}
+/** Each project's full name and auto-merge policy as it is now, in `ids` order, from one PostgreSQL read. */
+export async function projectMergePolicies(store: Store, ids: readonly string[]): Promise<{ full_name: string; policy: AutoMergePolicy }[]> {
+  if (!ids.length) return [];
+  const rows = await store.pg.sql`SELECT r.id, r.full_name, p.auto_merge_policy FROM repositories r LEFT JOIN policies p ON p.repository_id=r.id
+    WHERE r.id = ANY(${[...ids]}::text[])`;
+  const found = new Map(rows.map(row => [String(row.id), row]));
+  return ids.map(id => ({ full_name: String(found.get(id)?.full_name ?? id), policy: autoMergePolicy(store, id, found.get(id)) }));
 }
 /** Whether a merge of this pull request needs a maintainer's explicit request under the policy. */
 export const mergeNeedsRequest = (policy: AutoMergePolicy, botPullRequest: boolean) => policy === 'disallow' || policy === 'non_bot_only' && botPullRequest;
@@ -37,8 +45,8 @@ export const mergeNeedsRequest = (policy: AutoMergePolicy, botPullRequest: boole
  * GitHub account some other way (github_write POST /pulls): its live author is the bot. An author that cannot be read counts
  * as the bot's, so a doubt never loosens non_bot_only.
  */
-export function isBotPullRequest(store: Store, repositoryId: string, number: number, author?: { id?: unknown } | null, botActorId?: string): boolean {
-  if (store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, number)) return true;
+export async function isBotPullRequest(store: Store, repositoryId: string, number: number, author?: { id?: unknown } | null, botActorId?: string): Promise<boolean> {
+  if (Number.isSafeInteger(number) && (await store.pg.sql`SELECT 1 FROM bot_pull_requests WHERE repository_id=${repositoryId} AND number=${number}`).length) return true;
   if (author === undefined) return false;
   const id = String(author?.id ?? '');
   return !/^[1-9]\d*$/.test(id) || !!botActorId && id === botActorId;
@@ -78,17 +86,18 @@ export const projectMergeBoundary = " Merging follows the project's auto-merge p
  * Does this GitHub user have write access (write, maintain or admin) to the repository? Answered from the platform's own
  * collaborator and installation-owner caches (#1158), never from a comment's author_association.
  */
-export function githubMaintainer(store: Store, repositoryId: string, githubUserId: string): boolean {
-  return !!store.get(`SELECT 1 FROM github_repository_collaborators WHERE repository_id=? AND github_user_id=? AND role IN ('write','maintain','admin')
-    UNION ALL SELECT 1 FROM github_installation_owners o JOIN installation_repositories r ON r.installation_ref=o.installation_ref
-      WHERE r.repository_id=? AND r.present=1 AND o.github_user_id=? LIMIT 1`, repositoryId, githubUserId, repositoryId, githubUserId);
+export async function githubMaintainer(store: Store, repositoryId: string, githubUserId: string): Promise<boolean> {
+  return (await store.pg.sql`SELECT 1 FROM github_repository_collaborators WHERE repository_id = ${repositoryId} AND github_user_id = ${githubUserId}
+      AND role IN ('write', 'maintain', 'admin')
+    UNION ALL SELECT 1 FROM github_installation_owners o JOIN installation_repositories r ON r.installation_ref = o.installation_ref
+      WHERE r.repository_id = ${repositoryId} AND r.present AND o.github_user_id = ${githubUserId} LIMIT 1`).length > 0;
 }
 /**
  * Is this platform person a maintainer of the project: a human whose live authority includes writing tasks there, which
  * repository write access (or project administration) grants?
  */
 export function principalMaintainer(store: Store, principalId: string, repositoryId: string): boolean {
-  if (store.get('SELECT kind FROM principals WHERE id=?', principalId)?.kind !== 'human') return false;
+  if (store.directory.principal(principalId)?.kind !== 'human') return false;
   try { authorize(resolvePrincipalActor(store, principalId, null, repositoryId, 'service'), 'tasks.write', { project_id: repositoryId }); return true; }
   catch { return false; }
 }

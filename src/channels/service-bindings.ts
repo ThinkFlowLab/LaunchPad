@@ -1,12 +1,14 @@
 import type { Store, Row } from '../storage/database.js';
-import { activeScopes, assertCurrent, authorize, holdsInTenant, invalidate, invalidateIfLost, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import type { Queryable } from '../db/database.js';
+import { assertCurrent, authorize, changeAuthority, holdsInTenant, listEffectiveProjectAccess, narrowActor, resolvePrincipalActor, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
+import type { DirectoryGrant } from '../identity/directory.js';
 import { digest, fail, fields, HttpError, object, randomId, text, type Json } from '../core/security.js';
-import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
+import { defaultGroupAssistantPrompt, defaultSharedModel, groupAssistant, managementAssistant, modelGaps, modelServes, readServiceRole, repositoryAssistant, serviceHarnesses, serviceRole } from '../service-roles/roles.js';
 import { defaultServiceRoleSkillSlugs } from '../roles/builtin-bundles.js';
 import { parseStoredServiceSkillIds, serviceSkillCatalog, validateServiceSkillBundleIds, validateServiceSkillIds } from '../service-roles/skills.js';
 import { githubResources, githubWriteTier, groupPermissionItems, groupTaskModes, normalizePermissions, permissionItems, permitsManagement, retiredPermissionItems, serviceCapabilities, tierFromTasksOnly, updatePermissions, validPermissionInput, type RolePermissions } from '../roles/permissions.js';
 import { githubWriteTierOptions } from '../roles/catalog.js';
-import { isCeiling, lowestTier, projectCeiling, type WriteTier } from '../projects/ceiling.js';
+import { isCeiling, lowestTier, projectCeilings, type Ceiling, type WriteTier } from '../projects/ceiling.js';
 import { commands } from '../management/catalog.js';
 import { BOARD_MANAGEMENT_COMMAND_SET, BOARD_MANAGEMENT_QUERY_SET } from '../public-board/management.js';
 import type { ChannelEmployees } from './employees.js';
@@ -18,6 +20,12 @@ import { deleteConsolidationScope } from '../memory/consolidation-storage.js';
 import { isVerifiedKeyTarget, resolveAssistantSshTargets, sshAccess, toAssistantSshTarget, type ResolvedAssistantSshTarget } from '../projects/ssh-access.js';
 import { searchServiceUrl } from '../service-roles/web-search.js';
 import { webReadService } from '../service-roles/web-read.js';
+import { changedModels, holdModel } from '../models/repo.js';
+import { modelCatalog } from '../models/catalog.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { channelAll, channelGet, channelRun, channelTransaction, lockChannelKey } from './repo.js';
+import { clusterSql } from '../cluster/repo.js';
+import { sshTargetView } from '../projects/ssh-view.js';
 
 // A group binding owns one project scope (a whole organization or chosen repositories), the group's own permission level,
 // and its assistant configuration: model, prompt and Agent harness (#849, #1206, #1249). The scope is held as scoped_grants
@@ -100,8 +108,8 @@ export function tierPermissions(tier: WriteTier, tasks: typeof groupTaskModes[nu
   return p;
 }
 /** The tier a group writes at in one project (#1540): its own, capped by the project's capability ceiling. Its tasks are capped the same way. */
-export const groupRepositoryTier = (store: Store, permissions: RolePermissions, projectId: string): WriteTier =>
-  lowestTier([githubWriteTier(permissions, 'assistant'), projectCeiling(store, projectId)]);
+export const groupRepositoryTier = (permissions: RolePermissions, ceiling: Ceiling): WriteTier =>
+  lowestTier([githubWriteTier(permissions, 'assistant'), ceiling]);
 /** What an old combined level means on the ladder (#1540): comment wrote every Issue and PR, dispatch created tasks too. */
 export const levelTiers: Record<typeof bindingLevels[number], [WriteTier, typeof groupTaskModes[number]]> = { read: ['read', 'none'], comment: ['issue', 'none'], dispatch: ['develop', 'create'] };
 /**
@@ -151,74 +159,35 @@ function bindingTaskMode(p: RolePermissions) {
   return mode;
 }
 
-export function serviceBindingStorage(store: Store): void {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS channel_service_bindings(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL UNIQUE REFERENCES channel_chats(id),
-      service_role_id TEXT NOT NULL,scope TEXT NOT NULL,principal_id TEXT NOT NULL UNIQUE,configured_by TEXT NOT NULL,
-      participation TEXT NOT NULL DEFAULT 'mentions',enabled INTEGER NOT NULL DEFAULT 1,revision INTEGER NOT NULL DEFAULT 1,
-      migrated_from TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS channel_service_binding_role ON channel_service_bindings(service_role_id);
-    CREATE TABLE IF NOT EXISTS channel_service_turns(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,binding_id TEXT NOT NULL,binding_revision INTEGER NOT NULL,
-      service_role_id TEXT NOT NULL,source_message TEXT NOT NULL,fence TEXT NOT NULL,state TEXT NOT NULL,reply TEXT,error TEXT,
-      tool_calls INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,UNIQUE(chat_id,source_message));
-    CREATE INDEX IF NOT EXISTS channel_service_turn_scope ON channel_service_turns(chat_id,created_at);
-    CREATE TABLE IF NOT EXISTS channel_service_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,turn_id TEXT NOT NULL REFERENCES channel_service_turns(id) ON DELETE CASCADE,
-      type TEXT NOT NULL,name TEXT NOT NULL,created_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS channel_service_event_turn ON channel_service_events(turn_id,sequence);
-    -- Tasks a group created through delegation, so their results return to that group (and only while it may still see them).
-    CREATE TABLE IF NOT EXISTS channel_service_tasks(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,binding_id TEXT NOT NULL,
-      chat_id TEXT NOT NULL,source_message TEXT NOT NULL,command_id TEXT NOT NULL,created_at INTEGER NOT NULL);
-    CREATE TRIGGER IF NOT EXISTS channel_service_task_result AFTER UPDATE OF status,result,error_code ON tasks
-      WHEN NEW.status IN ('completed','succeeded','pr_opened','cancelled','failed') AND (OLD.status<>NEW.status OR OLD.result IS NOT NEW.result OR OLD.error_code IS NOT NEW.error_code)
-      AND EXISTS(SELECT 1 FROM channel_service_tasks WHERE task_id=NEW.id) BEGIN
-      INSERT INTO channel_task_results(task_id) VALUES(NEW.id); END;`);
-  // Why a turn failed beyond its code, for example a model that sent nothing for 90 seconds through every retry.
-  if (!store.all('PRAGMA table_info(channel_service_turns)').some(c => c.name === 'error_detail'))
-    store.db.exec('ALTER TABLE channel_service_turns ADD COLUMN error_detail TEXT');
-  // Step identity and timing (#1313): a call and its result share a call id, and each side keeps the clock reading taken
-  // when it was written. Steps recorded before this migration keep NULL in all three and read as unrecorded.
-  const eventCols = store.all('PRAGMA table_info(channel_service_events)').map(c => c.name);
-  if (!eventCols.includes('call_id')) store.db.exec('ALTER TABLE channel_service_events ADD COLUMN call_id TEXT');
-  if (!eventCols.includes('started_at')) store.db.exec('ALTER TABLE channel_service_events ADD COLUMN started_at INTEGER');
-  if (!eventCols.includes('ended_at')) store.db.exec('ALTER TABLE channel_service_events ADD COLUMN ended_at INTEGER');
+
+/** Legacy promotion reads the same service role revision for permission and inline assistant fields. */
+export async function migrateLegacyServiceBindings(store: Store): Promise<void> {
   // Bindings from before #424 are owned by their configurer.
-  if (!store.all('PRAGMA table_info(channel_service_bindings)').some(c => c.name === 'owner_id'))
-    store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''");
-  store.run("UPDATE channel_service_bindings SET owner_id=configured_by WHERE owner_id=''");
-  // Group assistant configuration lives directly on each group binding (#1249).
-  const bindingCols = store.all('PRAGMA table_info(channel_service_bindings)').map(c => c.name);
-  if (!bindingCols.includes('model_id')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN model_id TEXT');
-  if (!bindingCols.includes('prompt')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN prompt TEXT');
-  // Pi is the default backend (#1255); a database from before it moves its Native bindings over once (src/roles/native-to-pi.ts).
-  if (!bindingCols.includes('harness')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN harness TEXT NOT NULL DEFAULT 'pi'");
-  // Legacy skill bundle column (#1359) and direct skill IDs (#1555); NULL follows skills/bundles.json defaults without changing fence() or revision.
-  if (!bindingCols.includes('skill_bundle_ids')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN skill_bundle_ids TEXT');
-  if (!bindingCols.includes('skill_ids')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN skill_ids TEXT');
-  // Controlled SSH support for Feishu group assistants (#1436): disabled by default with an explicit target ID allowlist.
-  // Adding defaults leaves untouched bindings' revision and fence() unchanged on upgrade.
-  if (!bindingCols.includes('ssh_enabled')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0');
-  if (!bindingCols.includes('ssh_target_ids')) store.db.exec("ALTER TABLE channel_service_bindings ADD COLUMN ssh_target_ids TEXT NOT NULL DEFAULT '[]'");
-  // Web search (#1533): on by default, every existing binding included; a group can turn it off. A column rather than a
-  // permission item, so upgrading changes neither a binding's revision nor its fence nor the level it reads as.
-  if (!bindingCols.includes('web_search')) store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN web_search INTEGER NOT NULL DEFAULT 1');
-  migrateEmployees(store);
-  migrateLevels(store);
-  migrateActionsWrite(store);
-  migrateInlineAssistant(store);
-  migrateModelGrants(store);
+  await channelRun(store, "UPDATE channel_service_bindings SET owner_id=configured_by WHERE owner_id=''");
+  const ids=(await channelAll(store, 'SELECT DISTINCT service_role_id FROM channel_service_bindings WHERE permissions IS NULL OR prompt IS NULL'))
+    .map(row=>String(row.service_role_id));
+  if (!ids.length) { await migrateActionsWrite(store); return; }
+  await store.pg.transaction(async sql=>{
+    const rows=await sql`SELECT * FROM service_roles WHERE id=ANY(${ids}) ORDER BY id FOR SHARE`;
+    const roles=new Map(rows.map(row=>[String(row.id),row]));
+    await migrateLevels(store,roles);
+    await migrateActionsWrite(store);
+    await migrateInlineAssistant(store,roles);
+  });
 }
 /** Once per binding (#1249): copy the referenced service role's model, harness and responsibility+prompt onto the binding
  * itself. Keeps service_role_id and revision untouched so upgraded bindings keep their authorization fence, chat summaries,
  * assistant computers, own tasks and private memory without disruption. */
-function migrateInlineAssistant(store: Store): void {
-  const pending = store.all('SELECT id,service_role_id FROM channel_service_bindings WHERE prompt IS NULL ORDER BY created_at,id');
+async function migrateInlineAssistant(store: Store, roles:ReadonlyMap<string,Row>): Promise<void> {
+  const pending = (await channelAll(store, 'SELECT id,service_role_id FROM channel_service_bindings WHERE prompt IS NULL ORDER BY created_at,id'));
   if (!pending.length) return;
-  store.transaction(() => {
+  await channelTransaction(store, async () => {
     for (const binding of pending) {
-      const role = store.hasTable('service_roles') ? store.get('SELECT * FROM service_roles WHERE id=?', binding.service_role_id) : undefined;
+      const role = roles.get(String(binding.service_role_id));
       const prompt = [String(role?.responsibility ?? '').trim(), String(role?.prompt ?? '').trim()].filter(Boolean).join('\n\n');
       const modelId = role?.model_id ?? null;
       const harness = role?.harness && serviceHarnesses.includes(String(role.harness)) ? String(role.harness) : 'pi';
-      store.run('UPDATE channel_service_bindings SET model_id=?,prompt=?,harness=? WHERE id=? AND prompt IS NULL',
+      await channelRun(store, 'UPDATE channel_service_bindings SET model_id=?,prompt=?,harness=? WHERE id=? AND prompt IS NULL',
         modelId, prompt, harness, binding.id);
       store.audit('system', 'channel.service_binding.assistant_migrated', binding.id);
     }
@@ -227,84 +196,71 @@ function migrateInlineAssistant(store: Store): void {
 /** Once (#1072): comment and dispatch gained Actions write. A binding that writes Issues and reads Actions takes it too, so
  * it keeps reading as its level; like project roles, Actions write follows Issues write. Nothing narrows, so the revision
  * and the fence (see fence) stay: no turn is stopped and the group's history stays readable. */
-function migrateActionsWrite(store: Store): void {
-  if (store.get("SELECT 1 FROM settings WHERE key='channel_service_binding_actions_write_migrated'")) return;
-  store.transaction(() => {
-    for (const binding of store.all('SELECT id,permissions FROM channel_service_bindings WHERE permissions IS NOT NULL ORDER BY created_at,id')) {
+async function migrateActionsWrite(store: Store): Promise<void> {
+  if (store.settings.get('channel_service_binding_actions_write_migrated') !== undefined) return;
+  await channelTransaction(store, async () => {
+    for (const binding of await channelAll(store, 'SELECT id,permissions FROM channel_service_bindings WHERE permissions IS NOT NULL ORDER BY created_at,id')) {
       let raw: RolePermissions; try { raw = JSON.parse(String(binding.permissions)); } catch { continue; }
       const p = normalizePermissions(raw, true);
       if (p.github_issues !== 'write' || p.github_actions !== 'read') continue;
       const next = Object.hasOwn(raw, 'computer') ? JSON.stringify({ ...raw, ...p, github_actions: 'write' }) : stored({ ...p, github_actions: 'write' });
-      store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=?', next, binding.id);
+      await channelRun(store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=?', next, binding.id);
       store.audit('system', 'channel.service_binding.actions_write_migrated', binding.id);
     }
-    store.run("INSERT INTO settings VALUES('channel_service_binding_actions_write_migrated',?) ON CONFLICT(key) DO NOTHING", new Date().toISOString());
+    // The marker commits with the migration.
+    await store.settings.setIfAbsent('channel_service_binding_actions_write_migrated', new Date().toISOString());
   });
 }
 /** The started projects a binding's scope covers: each chosen repository, or every project of the organization. A group reads
  * all of them, so its model must serve all of them (#849). */
 export function scopeProjects(store: Store, principal: string): string[] {
-  return store.all(`SELECT DISTINCT r.id FROM scoped_grants g JOIN identity_projects ip ON ip.tenant_id=g.tenant_id AND (g.scope='tenant' OR ip.project_id=g.project_id)
-    JOIN repositories r ON r.id=ip.project_id WHERE g.principal_id=? AND g.policy='channel_service_binding' AND g.revoked_at IS NULL ORDER BY r.full_name`, principal).map(r => String(r.id));
+  const grants = store.directory.grants(principal).filter(g => g.policy === 'channel_service_binding' && g.revoked_at === null);
+  return store.directory.projects().filter(p => p.tenant_id && grants.some(g => g.tenant_id === p.tenant_id && (g.scope === 'tenant' || g.project_id === p.id))).map(p => p.id);
 }
+// SQLite's ascending order, NULL first.
+const ascending = (a: string | null, b: string | null) => a === b ? 0 : a === null ? -1 : b === null ? 1 : a < b ? -1 : 1;
 /** Once (#849): before the model rule, a group's shared model read every project in its scope without being authorized to
  * them. Each enabled binding's model is authorized to the projects it already served, so no group stops on upgrade; the
- * trust this records was already given when the group was bound. */
-function migrateModelGrants(store: Store): void {
-  if (store.get("SELECT 1 FROM settings WHERE key='channel_service_binding_models_migrated'")) return;
-  store.transaction(() => {
-    for (const binding of store.all(`SELECT b.principal_id,m.id model FROM channel_service_bindings b
-      JOIN models m ON m.id=b.model_id AND m.repository_id IS NULL WHERE b.enabled=1`))
-      for (const gap of modelGaps(store, binding.model, scopeProjects(store, binding.principal_id))) {
-        store.run('INSERT INTO model_projects VALUES(?,?) ON CONFLICT DO NOTHING', binding.model, gap.id);
-        store.audit('system', 'model.sharing_migrated', binding.model, gap.id);
-      }
-    store.run("INSERT INTO settings VALUES('channel_service_binding_models_migrated',?) ON CONFLICT(key) DO NOTHING", new Date().toISOString());
+ * trust this records was already given when the group was bound. Runs once the identity directory is loaded (Store.ready). */
+export async function migrateModelGrants(store: Store): Promise<void> {
+  if (store.settings.get('channel_service_binding_models_migrated') !== undefined) return;
+  const grants: [string, string][] = [];
+  for (const binding of (await channelAll(store, `SELECT b.principal_id,m.id model FROM channel_service_bindings b
+    JOIN models m ON m.id=b.model_id AND m.repository_id IS NULL WHERE b.enabled=1`)))
+    for (const gap of modelGaps(store, binding.model, scopeProjects(store, binding.principal_id))) grants.push([String(binding.model), gap.id]);
+  // The grants, their audit and the marker commit together.
+  await store.pg.transaction(async sql => {
+    for (const [model, project] of grants) {
+      await sql`INSERT INTO model_projects(model_id,repository_id) VALUES(${model},${project}) ON CONFLICT DO NOTHING`;
+      store.audit('system', 'model.sharing_migrated', model, project);
+    }
+    if (grants.length) await changedModels(store, 'model_projects');
+    await store.settings.setIfAbsent('channel_service_binding_models_migrated', new Date().toISOString());
   });
 }
 /** Once per binding (#849): what a group may do moves from its service role onto the binding. Each binding gets exactly the
  * items its role grants now, so it reads as the matching level and is never wider; a binding whose role is gone (only
  * possible while disabled) starts at read. The revision stays: nothing the group may do changes, so no turn is stopped. */
-function migrateLevels(store: Store): void {
-  if (!store.all('PRAGMA table_info(channel_service_bindings)').some(c => c.name === 'permissions'))
-    store.db.exec('ALTER TABLE channel_service_bindings ADD COLUMN permissions TEXT');
-  const pending = store.all('SELECT id,service_role_id FROM channel_service_bindings WHERE permissions IS NULL ORDER BY created_at,id');
+async function migrateLevels(store: Store, roles:ReadonlyMap<string,Row>): Promise<void> {
+  const pending = (await channelAll(store, 'SELECT id,service_role_id FROM channel_service_bindings WHERE permissions IS NULL ORDER BY created_at,id'));
   if (!pending.length) return;
-  store.transaction(() => {
+  await channelTransaction(store, async () => {
     for (const binding of pending) {
-      const role = serviceRole(store, binding.service_role_id);
-      store.run('UPDATE channel_service_bindings SET permissions=? WHERE id=? AND permissions IS NULL',
-        role && role.id !== managementAssistant ? stored(JSON.parse(role.permissions)) : stored(levelPermissions('read')), binding.id);
+      const role = roles.get(String(binding.service_role_id));
+      await channelRun(store, 'UPDATE channel_service_bindings SET permissions=? WHERE id=? AND permissions IS NULL',
+        role && role.id !== managementAssistant ? stored(normalizePermissions(JSON.parse(role.permissions??'{}'),true)) : stored(levelPermissions('read')), binding.id);
       store.audit('system', 'channel.service_binding.level_migrated', binding.id);
     }
   });
 }
-/** Once: a group with enabled legacy employees gets one repository assistant binding over the same projects, each keeping its
- * original maintainer as grantor. The legacy grants stay only to authorize the tasks they already created. */
-function migrateEmployees(store: Store): void {
-  if (store.get("SELECT 1 FROM settings WHERE key='channel_service_bindings_migrated'")) return;
-  store.transaction(() => {
-    for (const { chat_id } of store.all('SELECT DISTINCT chat_id FROM channel_employee_grants WHERE enabled=1 AND chat_id NOT IN (SELECT chat_id FROM channel_service_bindings)')) {
-      const grants = store.all(`SELECT g.*,p.tenant_id FROM channel_employee_grants g JOIN identity_projects p ON p.project_id=g.project_id
-        WHERE g.chat_id=? AND g.enabled=1 AND p.tenant_id IS NOT NULL ORDER BY g.created_at,g.id`, chat_id);
-      if (!grants.length) continue;
-      const id = randomId(), principal = randomId(), time = Date.now(), modes = new Set(grants.map(g => g.participation));
-      const migratedModel = (store.hasTable('service_roles') ? store.get('SELECT model_id FROM service_roles WHERE id=?', repositoryAssistant)?.model_id : null) ?? defaultSharedModel(store);
-      store.run("INSERT INTO principals(id,kind,maintenance) VALUES(?,'service',?)", principal, 'channel-binding:' + chat_id);
-      store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,enabled,revision,migrated_from,model_id,prompt,harness,created_at,updated_at)
-        VALUES(?,?,?,'repositories',?,?,?,?,1,1,'channel_employee',?,?,?, ?,?)`, id, chat_id, groupAssistant, principal, grants[0]!.maintainer_id, grants[0]!.maintainer_id,
-        modes.size === 1 ? grants[0]!.participation : 'mentions', migratedModel, defaultGroupAssistantPrompt, 'pi', time, time);
-      for (const g of grants) grant(store, principal, chat_id, g.tenant_id, g.project_id, g.maintainer_id, time, levelPermissions('read'));
-      store.audit(grants[0]!.maintainer_id, 'channel.service_binding.migrated', id);
-    }
-    store.run("INSERT INTO settings VALUES('channel_service_bindings_migrated',?) ON CONFLICT(key) DO NOTHING", new Date().toISOString());
-  });
-}
-/** One scope grant of a binding's principal, carrying only the capabilities the binding's level uses. */
-function grant(store: Store, principal: string, chat: string, tenant: string, project: string | null, grantor: string, time: number, permissions: RolePermissions): void {
-  store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
-    VALUES(?,?,?,?,?,'service',?,'explicit_delegation',?,'channel_service_binding',?,?)`, randomId(), principal, tenant, project, project ? 'project' : 'tenant',
-    JSON.stringify(serviceCapabilities(permissions)), grantor, 'channel:' + chat, time);
+/** A binding's scope grants, one per scope row, carrying only the capabilities the binding's level uses. */
+type ScopeRow = { tenant_id: string; project_id: string | null };
+async function grantScope(sql: Queryable, principal: string, chat: string, rows: ScopeRow[], grantor: string, permissions: RolePermissions): Promise<void> {
+  if (!rows.length) return;
+  await sql`INSERT INTO scoped_grants (id, principal_id, tenant_id, project_id, scope, role, capabilities, source, grantor_id, policy, evidence, verified_at)
+    SELECT r.id, ${principal}, r.tenant_id, r.project_id, CASE WHEN r.project_id IS NULL THEN 'tenant' ELSE 'project' END, 'service',
+      ${sql.json(serviceCapabilities(permissions))}, 'explicit_delegation', ${grantor}, 'channel_service_binding', ${'channel:' + chat}, now()
+    FROM unnest(${rows.map(() => randomId())}::text[], ${rows.map(row => row.tenant_id)}::text[], ${rows.map(row => row.project_id)}::text[]) AS r(id, tenant_id, project_id)`;
 }
 /** A binding's own permission items (#849). Read by the group's tools, its commands and the tasks it created. */
 export function bindingPermissions(binding: Row): RolePermissions {
@@ -320,21 +276,38 @@ interface Reachable { id: string; full_name: string; private: boolean; enabled: 
 export class ChannelServiceBindings {
   private checkingCandidates = false;
   onDisabled?: (chatId: string) => void;
+  /**
+   * The binding row this control plane read or wrote last, per chat. Authorization guards run synchronously (restrictActor),
+   * so the group actor's recheck compares against it; every read below refreshes it.
+   */
+  private readonly seen = new Map<string, Row | null>();
   constructor(readonly store: Store, readonly employees: ChannelEmployees) {}
-  get(chat: string): Row | undefined { return this.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=?', chat); }
-  active(chat: string): Row | undefined { return this.store.get('SELECT * FROM channel_service_bindings WHERE chat_id=? AND enabled=1', chat); }
+  async get(chat: string): Promise<Row | undefined> {
+    const row = await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', chat);
+    this.seen.set(chat, row ?? null);
+    return row;
+  }
+  async active(chat: string): Promise<Row | undefined> { const row = await this.get(chat); return row?.enabled ? row : undefined; }
   /** The binding's scope: one grant per repository, or one for the organization. */
-  grants(binding: Row): Row[] {
-    return this.store.all("SELECT * FROM scoped_grants WHERE principal_id=? AND policy='channel_service_binding' AND revoked_at IS NULL ORDER BY scope,tenant_id,project_id", binding.principal_id);
+  grants(binding: Row): DirectoryGrant[] {
+    return this.store.directory.grants(String(binding.principal_id)).filter(g => g.policy === 'channel_service_binding' && g.revoked_at === null)
+      .sort((a, b) => ascending(a.scope, b.scope) || ascending(a.tenant_id, b.tenant_id) || ascending(a.project_id, b.project_id));
   }
   /** What the group may do: its binding's level. Every change of it is a new binding revision. */
   permissions(binding: Row): RolePermissions { return bindingPermissions(binding); }
   /** The binding is still the chat's current, enabled binding. Untouched pre-#1249 bindings also respect any disabled legacy role until resaved. */
-  assertUsable(binding: Row): Row {
-    const current = this.get(binding.chat_id);
+  async assertUsable(binding: Row): Promise<Row> {
+    const current = this.usable(binding, await this.get(binding.chat_id));
+    await this.employees.chat(current.chat_id);
+    return current;
+  }
+  /**
+   * The checks of assertUsable a synchronous guard can make: against the row read last (`seen`), without the chat's own
+   * state, which the next asynchronous check (each turn step, command and task recheck) reads again.
+   */
+  private usable(binding: Row, current: Row | null | undefined): Row {
     if (!current || current.id !== binding.id || current.revision !== binding.revision) return fail(409, 'conversation_source_changed');
     if (!current.enabled || !revision(this.store, current.principal_id)) return fail(403, 'channel_service_binding_disabled');
-    this.employees.chat(current.chat_id);
     if (current.service_role_id !== groupAssistant) {
       const role = serviceRole(this.store, current.service_role_id);
       if (!role?.enabled) return fail(403, 'service_role_unavailable');
@@ -342,16 +315,24 @@ export class ChannelServiceBindings {
     }
     return current;
   }
+  /** Execution checks the legacy role against its authoritative row before using the binding. */
+  async verifyRole(binding: Row): Promise<void> {
+    const roleId=String(binding.service_role_id);
+    if(roleId===groupAssistant)return;
+    const role=await readServiceRole(this.store,roleId);
+    if(!role?.enabled)fail(403,'service_role_unavailable');
+    if(roleId===managementAssistant)fail(403,'service_role_not_bindable');
+  }
   /** Changes whenever what the group may see changes: chat sources, binding (its level, model, prompt or harness included),
    * or any grantor's authority. Untouched pre-#1249 bindings keep their legacy service_role_id slot so upgrading preserves
    * their exact authorization fence, chat summaries, assistant computers, own tasks and private memory without disruption. */
-  fence(chat: string): string {
-    const binding = this.get(chat);
+  async fence(chat: string): Promise<string> {
+    const binding = await this.get(chat);
     const role = binding ? (binding.service_role_id === groupAssistant ? { id: groupAssistant, enabled: 1 } : serviceRole(this.store, binding.service_role_id)) : undefined;
-    return digest(JSON.stringify({ context: this.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat)?.context_revision,
+    return digest(JSON.stringify({ context: (await channelGet(this.store, 'SELECT context_revision FROM channel_chats WHERE id=?', chat))?.context_revision,
       binding: binding ? [binding.id, binding.revision, binding.enabled, revision(this.store, binding.principal_id)] : null,
       role: role ? [role.id, role.enabled, fencePermissions(binding!)] : null,
-      grants: binding ? this.grants(binding).map(g => [g.id, revision(this.store, g.grantor_id)]) : [] }));
+      grants: binding ? this.grants(binding).map(g => [g.id, revision(this.store, String(g.grantor_id))]) : [] }));
   }
   /** Projects inside the binding's grants, split by whether each grantor still holds config.write and the capability there. */
   reach(binding: Row, capabilities = ['tasks.read']): { projects: Reachable[]; paused: (Reachable & { grantor_id: string })[] } {
@@ -361,14 +342,13 @@ export class ChannelServiceBindings {
       return grantors.get(id)!;
     };
     for (const g of this.grants(binding)) {
-      const candidates = this.store.all(`SELECT r.id,r.full_name,coalesce(i.private,1) private,coalesce(p.enabled,0) enabled FROM repositories r JOIN identity_projects ip ON ip.project_id=r.id
-        LEFT JOIN installed_repositories i ON i.account_id=r.account_id AND i.repository_id=r.id LEFT JOIN policies p ON p.repository_id=r.id
-        WHERE ip.tenant_id=? ${g.scope === 'tenant' ? '' : 'AND r.id=?'} ORDER BY r.full_name`, g.tenant_id, ...(g.scope === 'tenant' ? [] : [g.project_id]));
+      // Private as the project's account lists it (private when unlisted), enabled as its policy says (the identity directory).
+      const candidates = this.store.directory.projects().filter(p => p.tenant_id === g.tenant_id && (g.scope === 'tenant' || p.id === g.project_id));
       for (const p of candidates) {
         if (seen.has(p.id)) continue; seen.add(p.id);
-        const actor = grantor(g.grantor_id), project = { id: p.id, full_name: p.full_name, private: p.private !== 0, enabled: !!p.enabled };
+        const actor = grantor(String(g.grantor_id)), project = { id: p.id, full_name: p.full_name, private: p.private, enabled: p.enabled };
         // A paused project names the grantor whose authority no longer covers it, for the group's explanation (#846).
-        if (actor && allows(actor, p.id, capabilities)) projects.push(project); else paused.push({ ...project, grantor_id: g.grantor_id });
+        if (actor && allows(actor, p.id, capabilities)) projects.push(project); else paused.push({ ...project, grantor_id: String(g.grantor_id) });
       }
     }
     return { projects, paused };
@@ -394,30 +374,41 @@ export class ChannelServiceBindings {
   }
   /** One project's check without listing the whole scope: its covering grant, and that grantor's current authority there. */
   reachable(binding: Row, project: string, capabilities: string[]): boolean {
-    const tenant = this.store.get('SELECT p.tenant_id FROM identity_projects p JOIN repositories r ON r.id=p.project_id WHERE p.project_id=?', project)?.tenant_id;
+    const tenant = this.store.directory.project(project)?.tenant_id;
     const grants = tenant ? this.grants(binding).filter(g => g.tenant_id === tenant) : [];
     const covering = grants.find(g => g.scope === 'project' && g.project_id === project) ?? grants.find(g => g.scope === 'tenant');
     if (!covering) return false;
     let actor: ActorContext;
-    try { actor = resolvePrincipalActor(this.store, covering.grantor_id, null, undefined, 'service'); } catch (error) { if (!terminal(error)) throw error; return false; }
+    try { actor = resolvePrincipalActor(this.store, String(covering.grantor_id), null, undefined, 'service'); } catch (error) { if (!terminal(error)) throw error; return false; }
     return allows(actor, project, capabilities);
   }
+  /**
+   * Brings a binding's grants to the capabilities its level stands for as this version reads it; a startup migration or
+   * a new version may read a stored level differently. Writes only when they differ; runs before each group turn.
+   */
+  async syncGrants(binding: Row): Promise<void> {
+    const capabilities = serviceCapabilities(this.permissions(binding)), expected = JSON.stringify(capabilities);
+    if (this.store.directory.grants(String(binding.principal_id)).filter(g => g.policy === 'channel_service_binding')
+      .every(g => JSON.stringify(g.capabilities) === expected)) return;
+    await this.store.pg.sql`UPDATE scoped_grants SET capabilities = ${this.store.pg.sql.json(capabilities)}
+      WHERE principal_id = ${binding.principal_id} AND policy = 'channel_service_binding'`;
+    await this.store.changes.changed('scoped_grants');
+  }
   /** The binding principal narrowed to one project and the capabilities a tool needs, rechecked on every authorization. */
-  actor(binding: Row, project: string, capabilities: string[]): ActorContext {
-    const check = () => {
-      const current = this.assertUsable(binding);
+  async actor(binding: Row, project: string, capabilities: string[]): Promise<ActorContext> {
+    const check = (current: Row) => {
       if (!capabilities.every(cap=>serviceCapabilities(this.permissions(current)).includes(cap))) fail(403,'channel_service_permission_revoked');
       if (!this.reachable(current, project, capabilities)) fail(403, 'channel_service_scope_paused');
     };
-    check();
-    this.store.run("UPDATE scoped_grants SET capabilities=? WHERE principal_id=? AND policy='channel_service_binding'",JSON.stringify(serviceCapabilities(this.permissions(binding))),binding.principal_id);
+    check(await this.assertUsable(binding));
     const scoped = narrowActor(resolvePrincipalActor(this.store, binding.principal_id, null, project, 'im'), capabilities);
-    restrictActor(scoped, check);
+    // Each authorization rechecks synchronously, against the binding as this control plane read it last.
+    restrictActor(scoped, () => check(this.usable(binding, this.seen.get(String(binding.chat_id)))));
     for (const capability of capabilities) authorize(scoped, capability, { project_id: project });
     return scoped;
   }
   /** Shared by both tool interfaces and by the execution fence of persisted commands. */
-  checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): void {
+  async checkOperation(binding: Row, operation: string, write: boolean, taskId?: unknown, denied = 'operation_not_allowed'): Promise<void> {
     // Project environments & secrets and public-board management queries/commands are restricted to project administrators' personal management assistant, never Feishu group assistants (#1464, #1541).
     if (
       operation === 'list_project_secrets'
@@ -429,39 +420,39 @@ export class ChannelServiceBindings {
     if (permissions.project_tasks === 'create') {
       if (['list_tasks', 'get_task', 'task.create'].includes(operation)) return;
       if (['task.instructions', 'task.cancel'].includes(operation)) {
-        if (typeof taskId === 'string' && this.store.get('SELECT 1 FROM channel_service_tasks WHERE task_id=? AND binding_id=?', taskId, binding.id)) return;
+        if (typeof taskId === 'string' && (await channelGet(this.store, 'SELECT 1 FROM channel_service_tasks WHERE task_id=? AND binding_id=?', taskId, binding.id))) return;
         return fail(403, 'channel_service_task_not_owned');
       }
     }
     if (!permitsManagement(permissions, operation, write)) fail(403, denied);
   }
   /** A management command submitted from a group: binding, source chat, the binding's level and grantor authority must still hold. */
-  guardCommand(binding: Row, command: Row, event?: ChannelEvent): void {
-    const current = this.assertUsable(binding);
+  async guardCommand(binding: Row, command: Row, event?: ChannelEvent): Promise<void> {
+    const current = await this.assertUsable(binding);
     // Without a message (a timer run of the group, checked by its caller) the command's own conversation is the group.
-    const chat = event ? this.store.get('SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', event.provider, event.app_id, event.installation_tenant, event.chat_id)
-      : this.store.get('SELECT * FROM channel_chats WHERE id=?', command.source_conversation);
+    const chat = event ? (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?', event.provider, event.app_id, event.installation_tenant, event.chat_id))
+      : (await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', command.source_conversation));
     if (!chat || chat.id !== current.chat_id || command.source_conversation !== chat.id) fail(403, 'channel_service_source_mismatch');
-    if (event) this.employees.currentMessage(chat!, event);
-    this.checkOperation(current, command.operation, true, JSON.parse(command.target).task_id, 'channel_service_permission_revoked');
+    if (event) await this.employees.currentMessage(chat!, event);
+    await this.checkOperation(current, command.operation, true, JSON.parse(command.target).task_id, 'channel_service_permission_revoked');
     const capability = commands[command.operation]?.capability ?? 'tasks.write';
     if (!this.reachable(current, command.project_id, ['tasks.read', capability])) fail(403, 'channel_service_scope_paused');
   }
   /** Links a task a group's delegation created to that group, inside the transaction that creates it. */
-  linkTask(command: Row, task: string): void {
-    const binding = this.store.get('SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id);
+  async linkTask(command: Row, task: string): Promise<void> {
+    const binding = (await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', command.principal_id));
     if (!binding || command.operation !== 'task.create') return;
-    this.store.run('INSERT OR IGNORE INTO channel_service_tasks VALUES(?,?,?,?,?,?)', task, binding.id, binding.chat_id,
+    await channelRun(this.store, 'INSERT OR IGNORE INTO channel_service_tasks VALUES(?,?,?,?,?,?)', task, binding.id, binding.chat_id,
       String(command.source_message).replace(/^feishu:/, ''), command.id, Date.now());
   }
   /**
    * A delegated task keeps running only while its group may still delegate there: the binding is current and enabled, its level
    * still allows delegation, and the grantor still holds the repository. Checked whenever the task engine rechecks a task's source.
    */
-  guardTask(origin: Row): void {
-    const binding = this.store.get('SELECT * FROM channel_service_bindings WHERE principal_id=?', origin.principal_id ?? '');
+  async guardTask(origin: Row): Promise<void> {
+    const binding = (await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE principal_id=?', origin.principal_id ?? ''));
     if (!binding) return;
-    const current = this.assertUsable(binding);
+    const current = await this.assertUsable(binding);
     if (this.permissions(current).delegation !== 'allow') fail(403, 'channel_service_delegation_revoked');
     if (!this.reachable(current, origin.project_id, ['tasks.read', 'tasks.write'])) fail(403, 'channel_service_scope_paused');
   }
@@ -477,60 +468,62 @@ export class ChannelServiceBindings {
     return binding.owner_id === actor.principal_id || this.governs(actor, binding);
   }
   /** Whether the actor may manage a group's current binding (owner or governor, #424), for example to stop its running answer. */
-  canManage(actor: ActorContext, chat: string): boolean {
-    const binding = this.get(chat);
+  async canManage(actor: ActorContext, chat: string): Promise<boolean> {
+    const binding = await this.get(chat);
     return !!binding && this.manageable(actor, binding);
   }
   /** config.write over every repository or organization in the binding's current scope. */
   private covers(actor: ActorContext, binding: Row): boolean {
     const grants = this.grants(binding);
-    return grants.length > 0 && grants.every(g => permitted(() => authorize(actor, 'config.write', g.scope === 'tenant' ? { tenant_id: g.tenant_id } : { project_id: g.project_id })));
+    return grants.length > 0 && grants.every(g => permitted(() => authorize(actor, 'config.write', g.scope === 'tenant' ? { tenant_id: g.tenant_id } : { project_id: String(g.project_id) })));
   }
   /** Who may read a bound group's local history and assistant turns in the console, and post a project's notifications there:
    * its managers and anyone holding config.write over its whole scope. */
-  canView(actor: ActorContext, chat: string): Row | undefined {
-    const binding = this.get(chat);
+  async canView(actor: ActorContext, chat: string): Promise<Row | undefined> {
+    return this.viewable(actor, await this.get(chat));
+  }
+  private viewable(actor: ActorContext, binding: Row | undefined): Row | undefined {
     return binding && (this.manageable(actor, binding) || this.covers(actor, binding)) ? binding : undefined;
   }
   /** A new owner is an active account holding config.write over the binding's whole current scope. */
   private eligible(binding: Row, principal: string): boolean {
-    if (!this.store.get("SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.kind='human' AND p.active=1 AND u.active=1", principal)) return false;
+    if (!this.store.directory.activePerson(principal)) return false;
     let candidate: ActorContext;
     try { candidate = resolvePrincipalActor(this.store, principal, null, undefined, 'service'); } catch (error) { if (!terminal(error)) throw error; return false; }
     return this.covers(candidate, binding);
   }
   private owners(binding: Row): Json[] {
-    return this.store.all("SELECT p.id,u.username FROM principals p JOIN users u ON u.id=p.user_id WHERE p.kind='human' AND p.active=1 AND u.active=1 AND p.id<>? ORDER BY u.username", binding.owner_id)
-      .filter(p => this.eligible(binding, p.id)).map(p => ({ id: p.id, username: p.username }));
+    const directory = this.store.directory;
+    return directory.principals().filter(p => p.id !== binding.owner_id && directory.activePerson(p.id)).map(p => ({ id: p.id, username: directory.user(p.user_id!)!.username }))
+      .sort((a, b) => a.username.toLowerCase() < b.username.toLowerCase() ? -1 : a.username.toLowerCase() > b.username.toLowerCase() ? 1 : 0)
+      .filter(p => this.eligible(binding, p.id));
   }
   /** Organization and platform administrators hand a binding to someone who could configure its whole scope. What the group may
    * do is unchanged, so its revision (and any running turn) stays as it is. */
-  transfer(actor: ActorContext, id: string, input: Json): Json {
+  async transfer(actor: ActorContext, id: string, input: Json): Promise<Json> {
     fields(input, ['owner_id', 'expected_revision']);
     assertCurrent(actor);
     if (!Number.isSafeInteger(input.expected_revision)) fail(400, 'expected_revision_required', 'expected_revision');
     const owner = text(input.owner_id, 64);
-    const check = () => {
-      const binding = this.get(id);
+    const check = (binding: Row | undefined) => {
       if (!binding) return fail(404, 'channel_service_binding_not_found');
       if (binding.revision !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
       if (!this.governs(actor, binding)) fail(403, 'channel_service_binding_forbidden');
       if (!this.eligible(binding, owner)) fail(403, 'channel_service_owner_ineligible', 'owner_id');
       return binding;
     };
-    check();
-    return this.store.transaction(() => {
+    check(await this.get(id));
+    await channelTransaction(this.store, async () => {
       assertCurrent(actor);
-      const binding = check();
-      this.store.run('UPDATE channel_service_bindings SET owner_id=?,updated_at=? WHERE id=?', owner, Date.now(), binding.id);
+      const binding = check(await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=? FOR UPDATE', id));
+      await channelRun(this.store, 'UPDATE channel_service_bindings SET owner_id=?,updated_at=? WHERE id=?', owner, Date.now(), binding.id);
       this.store.audit(actor.principal_id, 'channel.service_binding.transferred', binding.id);
-      return this.view(this.get(id)!);
     });
+    return this.view((await this.get(id))!);
   }
   /** Projects covered by a parsed scope input. */
   private scopeProjectIds(scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] }): string[] {
-    return scope.rows.flatMap(row => row.project_id ? [row.project_id] : this.store.all(`SELECT r.id FROM repositories r JOIN identity_projects ip ON ip.project_id=r.id
-      WHERE ip.tenant_id=? ORDER BY r.full_name`, row.tenant_id).map(r => String(r.id)));
+    return scope.rows.flatMap(row => row.project_id ? [row.project_id] : this.store.directory.projects().filter(p => p.tenant_id === row.tenant_id).map(p => p.id));
   }
   /**
    * The binding's model must serve every project the scope covers (#849, #1249): a project's own model serves only a
@@ -538,7 +531,7 @@ export class ChannelServiceBindings {
    */
   private modelScope(modelId: string | null, scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] }): void {
     if (!modelId) return;
-    const model = this.store.get('SELECT * FROM models WHERE id=?', modelId);
+    const model = modelCatalog(this.store).model(modelId);
     if (!model) return fail(404, 'model_not_found', 'model_id');
     if (scope.kind === 'organization' && model.repository_id !== null) fail(400, 'shared_model_required', 'model_id');
     const projects = this.scopeProjectIds(scope);
@@ -546,14 +539,14 @@ export class ChannelServiceBindings {
     const gaps = modelGaps(this.store, modelId, projects);
     if (gaps.length) fail(409, 'channel_service_model_unavailable', 'model_id', { projects: gaps.map(p => p.full_name) });
   }
-  private scopeInput(actor: ActorContext, value: unknown, chat: Row): { kind: string; rows: { tenant_id: string; project_id: string | null }[] } {
+  private async scopeInput(actor: ActorContext, value: unknown, chat: Row): Promise<{ kind: string; rows: { tenant_id: string; project_id: string | null }[] }> {
     const scope = object(value);
     // A group reached through an organization's app stays inside that organization: the app's owner reads every message (#424).
-    const application = String(this.store.get('SELECT owner_tenant FROM channel_connectors WHERE id=?', chat.connector_id)?.owner_tenant ?? '');
+    const application = String((await channelGet(this.store, 'SELECT owner_tenant FROM channel_connectors WHERE id=?', chat.connector_id))?.owner_tenant ?? '');
     const inside = (tenant: string) => { if (application && tenant !== application) fail(403, 'channel_service_scope_outside_organization', 'scope'); };
     if (scope.kind === 'organization') {
       fields(scope, ['kind', 'organization']);
-      const tenant = this.store.get('SELECT * FROM tenants WHERE id=?', text(scope.organization, 200));
+      const tenant = this.store.directory.tenant(text(scope.organization, 200));
       if (!tenant) return fail(404, 'organization_not_found', 'scope.organization');
       inside(tenant.id);
       authorize(actor, 'config.write', { tenant_id: tenant.id });
@@ -564,8 +557,8 @@ export class ChannelServiceBindings {
     const ids = scope.repositories;
     if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length) return fail(400, 'channel_service_scope_invalid', 'scope.repositories');
     return { kind: 'repositories', rows: (ids as string[]).map(id => {
-      const project = this.store.get('SELECT p.tenant_id FROM identity_projects p JOIN repositories r ON r.id=p.project_id WHERE p.project_id=? AND p.tenant_id IS NOT NULL', id);
-      if (!project) return fail(404, 'repository_not_found', 'scope.repositories');
+      const project = this.store.directory.project(id);
+      if (!project?.tenant_id) return fail(404, 'repository_not_found', 'scope.repositories');
       inside(project.tenant_id);
       authorize(actor, 'config.write', { project_id: id });
       return { tenant_id: project.tenant_id as string, project_id: id };
@@ -627,15 +620,13 @@ export class ChannelServiceBindings {
     const ids = value as string[];
     if (!ids.length) return [];
     const scopeSet = new Set(scopeProjects);
-    const hasTable = this.store.hasTable('ssh_targets');
+    const targets = sshTargetView(this.store);
     for (const targetId of ids) {
-      const row = hasTable ? this.store.get('SELECT * FROM ssh_targets WHERE id=?', targetId) : undefined;
+      const row = targets.target(targetId);
       if (!row) return fail(403, 'channel_service_ssh_target_forbidden', 'ssh_target_ids');
       const covering = row.owner_project
         ? (scopeSet.has(String(row.owner_project)) ? [String(row.owner_project)] : [])
-        : this.store.all('SELECT repository_id FROM ssh_target_projects WHERE target_id=?', targetId)
-          .map(r => String(r.repository_id))
-          .filter(pid => scopeSet.has(pid));
+        : targets.projectsOf(targetId).filter(pid => scopeSet.has(pid));
       if (!covering.length || !covering.some(pid => permitted(() => authorize(actor, 'config.write', { project_id: pid })))) {
         return fail(403, 'channel_service_ssh_target_forbidden', 'ssh_target_ids');
       }
@@ -657,11 +648,11 @@ export class ChannelServiceBindings {
     if (typeof input.enabled !== 'boolean') fail(400, 'invalid_field', 'enabled');
     if (input.ssh_enabled !== undefined && typeof input.ssh_enabled !== 'boolean') fail(400, 'invalid_field', 'ssh_enabled');
     if (input.web_search !== undefined && typeof input.web_search !== 'boolean') fail(400, 'invalid_field', 'web_search');
-    const previous = this.get(id);
+    const previous = await this.get(id);
     if ((previous?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
     if (previous && !this.manageable(actor, previous)) fail(403, 'channel_service_binding_forbidden');
     if (!input.enabled) return this.disable(actor, previous, input.expected_revision as number);
-    const chat = this.employees.chat(id);
+    const chat = await this.employees.chat(id);
     if (chat.chat_type !== 'group') fail(400, 'channel_service_binding_group_required');
     const participation = input.participation ?? previous?.participation ?? 'mentions';
     if (!participations.includes(String(participation))) fail(400, 'channel_participation_invalid', 'participation');
@@ -681,14 +672,14 @@ export class ChannelServiceBindings {
     // An omitted value keeps the saved one; a new binding starts with web search on.
     const webSearch = input.web_search !== undefined ? input.web_search : !previous || bindingWebSearch(previous);
     const permissions = this.levelInput(input, previous);
-    const previewScope = this.scopeInput(actor, input.scope, chat);
+    const previewScope = await this.scopeInput(actor, input.scope, chat);
     const resolveModel = (scope: { kind: string; rows: { tenant_id: string; project_id: string | null }[] }): string | null => {
       if (input.model_id !== undefined) return input.model_id === null ? null : text(input.model_id, 128);
       if (previous) return previous.model_id ?? null;
       const fallback = defaultSharedModel(this.store);
       if (!fallback) return null;
       const projects = this.scopeProjectIds(scope);
-      if (scope.kind === 'organization' && !projects.length && this.store.get('SELECT restricted FROM models WHERE id=?', fallback)?.restricted) return null;
+      if (scope.kind === 'organization' && !projects.length && modelCatalog(this.store).model(fallback)?.restricted) return null;
       return !modelGaps(this.store, fallback, projects).length ? fallback : null;
     };
     const modelId = resolveModel(previewScope);
@@ -697,106 +688,135 @@ export class ChannelServiceBindings {
     const needsMembership = !previous || !this.governs(actor, previous);
     // The audience lookup is a network call; the decision below reads the snapshot it stored, inside the transaction.
     if (needsMembership) {
-      this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
+      await this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
       await this.employees.verify(id, true);
     }
-    const saved = this.store.transaction(() => {
-      assertCurrent(actor);
-      const current = this.employees.chat(id);
-      if (current.chat_type !== 'group' || current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision)
-        fail(409, 'channel_configuration_changed');
-      const scope = this.scopeInput(actor, input.scope, current);
-      const nextModel = resolveModel(scope);
-      this.modelScope(nextModel, scope);
-      if (needsMembership) this.employees.assertGroupBindingMember(current, actor.principal_id);
-      const locked = this.get(id);
-      if ((locked?.revision ?? 0) !== input.expected_revision) fail(409, 'channel_revision_conflict', 'expected_revision');
-      if (locked && !this.manageable(actor, locked)) fail(403, 'channel_service_binding_forbidden');
-      const nextSshTargetIds = this.sshTargetIdsInput(actor, scope, input.ssh_target_ids, locked);
-      const storedSshTargetIds = JSON.stringify(nextSshTargetIds);
-      const time = Date.now(), principal = locked?.principal_id ?? randomId(), binding = locked?.id ?? randomId(), next = (locked?.revision ?? 0) + 1;
-      const before = locked ? activeScopes(this.store, principal) : [];
-      if (locked) this.store.run('UPDATE principals SET active=1,maintenance=? WHERE id=?', 'channel-binding:' + id, principal);
-      else this.store.run("INSERT INTO principals(id,kind,maintenance) VALUES(?,'service',?)", principal, 'channel-binding:' + id);
-      this.store.run('DELETE FROM scoped_grants WHERE principal_id=?', principal);
-      // The revision check above makes `previous` the binding as it is now, so an advanced edit never builds on a stale copy.
-      const items = permissions;
-      for (const row of scope.rows) grant(this.store, principal, id, row.tenant_id, row.project_id, actor.principal_id, time, items);
-      if (locked) {
-        this.store.run(`UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_ids=?,skill_bundle_ids=NULL,ssh_enabled=?,ssh_target_ids=?,web_search=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
-          groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, binding);
-        // Preserve a pre-#1249 binding's persistent assistant HOME when migrating its role slot to group-assistant;
-        // AssistantHomes.prepare() still seals the HOME if repositories were narrowed.
-        if (locked.service_role_id !== groupAssistant && this.store.hasTable('assistant_homes')) {
-          this.store.run('UPDATE assistant_homes SET service_role_id=? WHERE binding_id=? AND service_role_id=?', groupAssistant, binding, locked.service_role_id);
-        }
-      } else this.store.run(`INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_ids,skill_bundle_ids,ssh_enabled,ssh_target_ids,web_search,enabled,revision,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, time);
-      invalidateIfLost(this.store, principal, before, 'channel_service_binding_configured');
-      // Summaries and replies derived under the previous scope must not return into the new one.
-      clearChatTopicSummaries(this.store, id);
-      // What the group may do, before and after (#1540): its GitHub write tier, its task mode and its scope.
-      this.store.audit(actor.principal_id, 'channel.service_binding.configured', bindingChange(binding, locked ? this.permissions(locked) : null, items, locked?.scope ?? null, scope.kind));
-      return this.view(this.get(id)!);
+    // The principal and its grants first, then the binding row in the same PostgreSQL transaction: its checks decide, and
+    // a conflict rolls the grants back. A binding's principal never changes, so it is known before the row is locked.
+    const principal = previous?.principal_id ?? randomId();
+    this.store.checkAuthorization();
+    await changeAuthority(this.store, previous ? [principal] : [], async sql => {
+      if(previous&&previous.service_role_id!==groupAssistant)
+        await sql`SELECT id FROM service_roles WHERE id=${String(previous.service_role_id)} FOR UPDATE`;
+      await sql`INSERT INTO principals (id, kind, maintenance) VALUES (${principal}, 'service', ${'channel-binding:' + id})
+        ON CONFLICT (id) DO UPDATE SET active = true, maintenance = excluded.maintenance`;
+      await sql`DELETE FROM scoped_grants WHERE principal_id = ${principal}`;
+      await grantScope(sql, principal, id, previewScope.rows, actor.principal_id, permissions);
+      await this.store.changes.changed('principals', 'scoped_grants');
+      await channelTransaction(this.store, async () => {
+        assertCurrent(actor);
+        // The connection is held first: its deletion waits for this save, or this save reads it gone.
+        await channelGet(this.store, 'SELECT id FROM channel_connectors WHERE id=? FOR SHARE', chat.connector_id);
+        const current = await this.employees.chat(id);
+        if (current.chat_type !== 'group' || current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision)
+          fail(409, 'channel_configuration_changed');
+        const scope = await this.scopeInput(actor, input.scope, current);
+        // The grants above were written for the scope read before the lock.
+        if (JSON.stringify(scope) !== JSON.stringify(previewScope)) fail(409, 'channel_configuration_changed');
+        const nextModel = resolveModel(scope);
+        this.modelScope(nextModel, scope);
+        // The model is held until this commits (holdModel): a deletion that came first leaves none to choose, and one that
+        // comes later clears this binding's choice in its own transaction.
+        if (nextModel && !await holdModel(this.store.pg.sql, nextModel)) fail(404, 'model_not_found', 'model_id');
+        if (needsMembership) await this.employees.assertGroupBindingMember(current, actor.principal_id);
+        // Two first saves of one chat take turns, so the second finds the first's binding instead of adding a second row.
+        await lockChannelKey(this.store, 'binding:' + id);
+        const locked = await channelGet(this.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=? FOR UPDATE', id);
+        if ((locked?.revision ?? 0) !== input.expected_revision || (locked?.principal_id ?? principal) !== principal) fail(409, 'channel_revision_conflict', 'expected_revision');
+        if (locked && !this.manageable(actor, locked)) fail(403, 'channel_service_binding_forbidden');
+        const nextSshTargetIds = this.sshTargetIdsInput(actor, scope, input.ssh_target_ids, locked);
+        const storedSshTargetIds = JSON.stringify(nextSshTargetIds);
+        const time = Date.now(), binding = locked?.id ?? randomId(), next = (locked?.revision ?? 0) + 1;
+        // The revision check above makes `previous` the binding as it is now, so an advanced edit never builds on a stale copy.
+        const items = permissions;
+        if (locked) {
+          await channelRun(this.store, `UPDATE channel_service_bindings SET service_role_id=?,scope=?,configured_by=?,participation=?,permissions=?,model_id=?,prompt=?,harness=?,skill_ids=?,skill_bundle_ids=NULL,ssh_enabled=?,ssh_target_ids=?,web_search=?,enabled=1,revision=?,updated_at=? WHERE id=?`,
+            groupAssistant, scope.kind, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, binding);
+          // Preserve a pre-#1249 binding's persistent assistant HOME when migrating its role slot to group-assistant;
+          // AssistantHomes.prepare() still seals the HOME if repositories were narrowed.
+          if (locked.service_role_id !== groupAssistant) await clusterSql.run(this.store,
+            'UPDATE assistant_homes SET service_role_id=? WHERE binding_id=? AND service_role_id=?', groupAssistant, binding, locked.service_role_id);
+        } else await channelRun(this.store, `INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,skill_ids,skill_bundle_ids,ssh_enabled,ssh_target_ids,web_search,enabled,revision,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?,?,1,?,?,?)`, binding, id, groupAssistant, scope.kind, principal, actor.principal_id, actor.principal_id, participation, stored(items), nextModel, prompt, harness, storedSkillIds, sshEnabled ? 1 : 0, storedSshTargetIds, webSearch ? 1 : 0, next, time, time);
+        // Summaries and replies derived under the previous scope must not return into the new one.
+        await clearChatTopicSummaries(this.store, id);
+        // What the group may do, before and after (#1540): its GitHub write tier, its task mode and its scope.
+        this.store.audit(actor.principal_id, 'channel.service_binding.configured', bindingChange(binding, locked ? this.permissions(locked) : null, items, locked?.scope ?? null, scope.kind));
+      });
     });
+    // The view reads the grants' copies, current once the transaction above committed.
+    const saved = await this.view((await this.get(id))!);
     sshAccess.reconcile();
     // #1360: a group is named when it is bound, or on a later edit while it still has no name, so its assistant and the
     // schedule destinations can call it by name. Only after the binding is saved: a failed lookup never undoes it.
     if (previous?.enabled && chat.display_name) return saved;
-    return await this.readName(id) ? this.view(this.get(id)!) : saved;
+    return await this.readName(id) ? this.view((await this.get(id))!) : saved;
   }
   /** Best effort: the group's Feishu name, stored unless its chat or connection changed meanwhile. Never throws. */
   private async readName(id: string): Promise<boolean> {
     try {
-      const chat = this.employees.chat(id);
-      const guard = () => {
-        const current = this.employees.chat(id);
+      const chat = await this.employees.chat(id);
+      const guard = async () => {
+        const current = await this.employees.chat(id);
         if (current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision || current.revision !== chat.revision)
           fail(409, 'channel_configuration_changed');
       };
-      const name = await this.employees.adapter(chat.connector, guard).chatName(chat.chat_id);
-      this.store.transaction(() => { guard(); this.store.run('UPDATE channel_chats SET display_name=? WHERE id=?', name, id); });
+      const name = await (await this.employees.adapter(chat.connector, guard)).chatName(chat.chat_id);
+      await channelTransaction(this.store, async () => { await guard(); await channelRun(this.store, 'UPDATE channel_chats SET display_name=? WHERE id=?', name, id); });
       return true;
     } catch { return false; }
   }
-  private disable(actor: ActorContext, binding: Row | undefined, expected: number): Json {
+  private async disable(actor: ActorContext, binding: Row | undefined, expected: number): Promise<Json> {
     if (!binding) return fail(404, 'channel_service_binding_not_found');
     if (!this.manageable(actor, binding)) fail(403, 'channel_service_binding_forbidden');
-    const result = this.store.transaction(() => {
-      assertCurrent(actor);
-      if (!this.store.run('UPDATE channel_service_bindings SET enabled=0,revision=revision+1,updated_at=? WHERE id=? AND revision=?', Date.now(), binding.id, expected).changes) fail(409, 'channel_revision_conflict', 'expected_revision');
-      this.store.run('UPDATE principals SET active=0 WHERE id=?', binding.principal_id);
-      invalidate(this.store, binding.principal_id, 'channel_service_binding_disabled');
-      clearChatTopicSummaries(this.store, String(binding.chat_id));
-      deleteConsolidationScope(this.store, 'group_assistant', String(binding.chat_id));
-      this.store.audit(actor.principal_id, 'channel.service_binding.disabled', binding.id);
-      return this.view(this.get(binding.chat_id)!);
+    this.store.checkAuthorization();
+    await this.store.pg.transaction(async sql => {
+      if(binding.service_role_id!==groupAssistant)
+        await sql`SELECT id FROM service_roles WHERE id=${String(binding.service_role_id)} FOR UPDATE`;
+      // The principal first, then the binding row whose revision check decides; a conflict rolls the principal back.
+      await sql`UPDATE principals SET active = false, authorization_revision = authorization_revision + 1 WHERE id = ${binding.principal_id}`;
+      await this.store.changes.changed('principals');
+      await channelTransaction(this.store, async () => {
+        assertCurrent(actor);
+        if (!(await channelRun(this.store, 'UPDATE channel_service_bindings SET enabled=0,revision=revision+1,updated_at=? WHERE id=? AND revision=?', Date.now(), binding.id, expected)).changes) fail(409, 'channel_revision_conflict', 'expected_revision');
+        await clearChatTopicSummaries(this.store, String(binding.chat_id));
+        this.store.audit(actor.principal_id, 'channel.service_binding.disabled', binding.id);
+      });
+      await deleteConsolidationScope(this.store, 'group_assistant', String(binding.chat_id));
     });
+    const result = await this.view((await this.get(binding.chat_id))!);
     this.onDisabled?.(String(binding.chat_id));
     sshAccess.reconcile();
     return result;
   }
-  private usage(chatId: string): Json {
-    const total = this.store.get(`SELECT count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,sum(cached_input_tokens) cached_input_tokens,
-      sum(CASE WHEN finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) usage_missing_requests,
-      sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) unpriced_requests,max(requested_at) last_requested_at FROM model_requests WHERE conversation_id=? AND service_role_id IS NOT NULL`, chatId)!;
-    const costs = this.store.all('SELECT currency,sum(cost) amount FROM model_requests WHERE conversation_id=? AND service_role_id IS NOT NULL AND cost IS NOT NULL GROUP BY currency ORDER BY currency', chatId);
+  private async usage(chatId: string): Promise<Json> {
+    // Both read in one statement (one snapshot); `model_conversation_scope` leads with the conversation.
+    const sql = this.store.pg.sql;
+    const total = (oldRows(await sql`SELECT count(*)::int AS requests,sum(input_tokens)::bigint AS input_tokens,sum(output_tokens)::bigint AS output_tokens,
+      sum(cached_input_tokens)::bigint AS cached_input_tokens,
+      count(*) FILTER (WHERE finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL)::int AS usage_missing_requests,
+      count(*) FILTER (WHERE cost IS NULL)::int AS unpriced_requests,max(requested_at) AS last_requested_at,
+      (SELECT coalesce(json_agg(json_build_object('currency',c.currency,'amount',c.amount) ORDER BY c.currency COLLATE "C"),'[]')
+         FROM (SELECT currency,sum(cost) AS amount FROM model_requests WHERE conversation_id=${chatId} AND service_role_id IS NOT NULL AND cost IS NOT NULL GROUP BY currency) c) AS costs
+      FROM model_requests WHERE conversation_id=${chatId} AND service_role_id IS NOT NULL`) as Row[])[0]!;
+    const costs = JSON.parse(String(total.costs));
     return { requests: total.requests, input_tokens: total.input_tokens, output_tokens: total.output_tokens, cached_input_tokens: total.cached_input_tokens,
       usage_missing_requests: total.usage_missing_requests ?? 0, unpriced_requests: total.unpriced_requests ?? 0, last_requested_at: total.last_requested_at, costs };
   }
-  view(binding: Row): Json {
+  async view(binding: Row): Promise<Json> {
     const grants = this.grants(binding);
     let state = binding.enabled ? 'active' : 'disabled', error: string | null = null;
-    if (binding.enabled) try { this.assertUsable(binding); } catch (e) { if (!terminal(e)) throw e; state = 'paused'; error = (e as HttpError).code; }
+    if (binding.enabled) try { await this.assertUsable(binding); } catch (e) { if (!terminal(e)) throw e; state = 'paused'; error = (e as HttpError).code; }
     const permissions = this.permissions(binding), tier = githubWriteTier(permissions, 'assistant');
     const reach = binding.enabled ? this.reach(binding) : { projects: [], paused: [] };
     if (state === 'active' && !reach.projects.length) { state = 'paused'; error = 'channel_service_scope_paused'; }
-    const modelRow = binding.model_id ? this.store.get('SELECT id,provider_name,model_name,api_url,api_key,repository_id FROM models WHERE id=?', binding.model_id) : undefined;
+    const ceilings = await projectCeilings(this.store, reach.projects.map(p => String(p.id)));
+    const modelRow = binding.model_id ? modelCatalog(this.store).model(String(binding.model_id)) : undefined;
     // A model no longer authorized to a project in scope stops the group's answers until someone changes the model or scope.
     const gaps = binding.enabled && binding.model_id ? modelGaps(this.store, binding.model_id, scopeProjects(this.store, binding.principal_id)).map(p => p.full_name) : [];
     if (state === 'active' && gaps.length) { state = 'paused'; error = 'channel_service_model_unavailable'; }
-    const organization = grants.find(g => g.scope === 'tenant'), chat = this.store.get('SELECT h.chat_id,c.app_name,c.owner_tenant FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?', binding.chat_id);
-    const username = (principal: string) => this.store.get('SELECT username FROM users WHERE id=?', principal)?.username ?? null;
+    const organization = grants.find(g => g.scope === 'tenant'), chat = (await channelGet(this.store, 'SELECT h.chat_id,c.app_name,c.owner_tenant FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?', binding.chat_id));
+    const username = (principal: string) => this.store.directory.user(principal)?.username ?? null;
     const storedSshIds = parseStoredSshTargetIds(binding.ssh_target_ids);
     const sshReach = binding.enabled ? this.reach(binding, ['config.write']) : { projects: [], paused: [] };
     const activeSshTargets = binding.enabled && binding.ssh_enabled ? this.sshTargets(binding, sshReach.projects) : [];
@@ -805,7 +825,7 @@ export class ChannelServiceBindings {
       ? new Set(resolveAssistantSshTargets(this.store, { projectIds: checkScopeIds, includeAllGlobal: false, allowIds: storedSshIds }).map(entry => String(entry.row.id)))
       : new Set<string>();
     const sshUnavailableCount = storedSshIds.filter(id => !validStoredSshIds.has(id)).length;
-    return { id: binding.id, chat_id: binding.chat_id, chat: { id: binding.chat_id, chat_id: chat?.chat_id ?? null, organization: chat?.owner_tenant || null, ...chatProfile(this.store, binding.chat_id) },
+    return { id: binding.id, chat_id: binding.chat_id, chat: { id: binding.chat_id, chat_id: chat?.chat_id ?? null, organization: chat?.owner_tenant || null, ...await chatProfile(this.store, binding.chat_id) },
       model_id: binding.model_id ?? null,
       model: modelRow ? { id: modelRow.id, provider_name: modelRow.provider_name ?? null, model_name: modelRow.model_name, api_url: modelRow.api_url, key_configured: !!modelRow.api_key, project_id: modelRow.repository_id ?? null } : null,
       prompt: String(binding.prompt ?? ''),
@@ -817,10 +837,10 @@ export class ChannelServiceBindings {
       ssh_targets: activeSshTargets.map(toAssistantSshTarget) as unknown as Json,
       ssh_unavailable_count: sshUnavailableCount,
       web_search: bindingWebSearch(binding),
-      usage: this.usage(binding.chat_id),
+      usage: await this.usage(binding.chat_id),
       model_gaps: gaps,
-      scope: { kind: binding.scope, organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, organization.tenant_id) } : null,
-        repositories: grants.filter(g => g.scope === 'project').map(g => ({ id: g.project_id, full_name: this.store.get('SELECT full_name FROM repositories WHERE id=?', g.project_id)?.full_name ?? g.project_id })) },
+      scope: { kind: binding.scope, organization: organization ? { id: organization.tenant_id, name: tenantName(this.store, String(organization.tenant_id)) } : null,
+        repositories: grants.filter(g => g.scope === 'project').map(g => ({ id: g.project_id, full_name: this.store.directory.project(String(g.project_id))?.full_name ?? g.project_id })) },
       level: bindingLevel(permissions), github_level: bindingGithubLevel(permissions), task_mode: bindingTaskMode(permissions), permissions,
       // The group's GitHub write tier (#1540): saved, or read from the per-resource items it was saved with before the ladder.
       github_write: tier,
@@ -830,21 +850,27 @@ export class ChannelServiceBindings {
       participation: binding.participation, enabled: !!binding.enabled, revision: binding.revision, migrated: binding.migrated_from === 'channel_employee',
       owner: username(binding.owner_id), configured_by: username(binding.configured_by),
       state, error, reachable: reach.projects.map(p => p.full_name), reachable_projects: reach.projects.map(p => ({ id: p.id, full_name: p.full_name,
-        github_write: groupRepositoryTier(this.store, permissions, String(p.id)) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
+        github_write: groupRepositoryTier(permissions, ceilings.get(String(p.id))!) })), paused: reach.paused.map(p => p.full_name), created_at: binding.created_at, updated_at: binding.updated_at };
   }
-  list(actor: ActorContext): Json {
+  async list(actor: ActorContext): Promise<Json> {
     assertCurrent(actor);
     let platform = false; try { authorize(actor, 'platform.manage'); platform = true; } catch (error) { if (!terminal(error)) throw error; }
-    const bindings = this.store.all('SELECT * FROM channel_service_bindings ORDER BY created_at,id').filter(b => platform ||
-      b.configured_by === actor.principal_id || this.grants(b).some(g => g.grantor_id === actor.principal_id) || this.canView(actor, b.chat_id));
+    const bindings = (await channelAll(this.store, 'SELECT * FROM channel_service_bindings ORDER BY created_at,id')).filter(b => platform ||
+      b.configured_by === actor.principal_id || this.grants(b).some(g => g.grantor_id === actor.principal_id) || this.viewable(actor, b));
     const projects = listEffectiveProjectAccess(this.store, actor.principal_id).filter(p => p.can_configure), configurable = new Set(projects.map(p => String(p.id)));
     const projectNameById = new Map(projects.map(p => [String(p.id), String(p.full_name)]));
-    const organizations = this.store.all('SELECT * FROM tenants ORDER BY display_name').filter(t => {
+    const ceilings = await projectCeilings(this.store, projects.map(p => String(p.id)));
+    const organizations = this.store.directory.tenants().filter(t => {
       try { authorize(actor, 'config.write', { tenant_id: t.id }); return true; } catch (error) { if (!terminal(error)) throw error; return false; }
     }).map(t => ({ id: t.id, name: tenantName(this.store, t.id) }));
     // Models visible to this caller for group binding configuration (#1249): project-owned models of their configurable
     // repositories, plus shared models serving at least one of those repositories (or any shared model for platform/org admins).
-    const models = this.store.all('SELECT * FROM models ORDER BY repository_id IS NOT NULL,updated_at,id')
+    // Shared ones first, then by update time and id (the order the console lists them in).
+    const order = (m: Row) => [m.repository_id === null ? 0 : 1, String(m.updated_at), String(m.id)] as const;
+    const models = modelCatalog(this.store).models().sort((a, b) => {
+      const x = order(a), y = order(b);
+      return x[0] - y[0] || (x[1] < y[1] ? -1 : x[1] > y[1] ? 1 : 0) || (x[2] < y[2] ? -1 : x[2] > y[2] ? 1 : 0);
+    })
       .filter(m => {
         if (m.repository_id !== null) return configurable.has(m.repository_id);
         if (platform || (organizations.length > 0 && !m.restricted)) return true;
@@ -852,7 +878,7 @@ export class ChannelServiceBindings {
       })
       .map(m => {
         const authorized = m.repository_id !== null ? [String(m.repository_id)]
-          : m.restricted ? this.store.all('SELECT repository_id FROM model_projects WHERE model_id=?', m.id).map(r => String(r.repository_id)).filter(id => configurable.has(id))
+          : m.restricted ? modelCatalog(this.store).grantedProjects(String(m.id)).filter(id => configurable.has(id)).sort()
             : null;
         return { id: m.id, provider_name: m.provider_name ?? null, model_name: m.model_name, api_url: m.api_url, key_configured: m.api_key !== null,
           project_id: m.repository_id ?? null, all_projects: m.repository_id === null && !m.restricted, authorized_projects: authorized };
@@ -863,8 +889,7 @@ export class ChannelServiceBindings {
       ? resolveAssistantSshTargets(this.store, { projectIds: [...configurable], includeAllGlobal: false }).map(entry => {
         const coveringIds = entry.scope === 'project'
           ? [String(entry.row.owner_project)]
-          : this.store.all('SELECT repository_id FROM ssh_target_projects WHERE target_id=?', entry.row.id)
-            .map(r => String(r.repository_id))
+          : sshTargetView(this.store).projectsOf(String(entry.row.id))
             .filter(pid => configurable.has(pid))
             .sort((a, b) => (projectNameById.get(a) ?? a).localeCompare(projectNameById.get(b) ?? b));
         return {
@@ -876,12 +901,12 @@ export class ChannelServiceBindings {
       : [];
     const fallbackModel = defaultSharedModel(this.store);
     const defaultModelId = fallbackModel && models.some(m => m.id === fallbackModel) ? fallbackModel : null;
-    return { bindings: bindings.map(b => {
-      const governs = this.governs(actor, b), canView = platform || !!this.canView(actor, b.chat_id), view = this.view(b);
+    return { bindings: await Promise.all(bindings.map(async b => {
+      const governs = this.governs(actor, b), canView = platform || !!this.viewable(actor, b), view = await this.view(b);
       return { ...view, chat: { ...(view.chat as Json), ...(!canView ? { can_refresh_name: false } : {}) },
         can_manage: governs || b.owner_id === actor.principal_id, can_view: canView,
         can_transfer: governs, ...(governs ? { owner_candidates: this.owners(b) } : {}) };
-    }),
+    })),
       models, default_model_id: defaultModelId, default_prompt: defaultGroupAssistantPrompt,
       skills: serviceSkillCatalog() as unknown as Json,
       default_skill_ids: defaultServiceRoleSkillSlugs(groupAssistant),
@@ -897,10 +922,10 @@ export class ChannelServiceBindings {
       default_permissions: tierPermissions('comment'),
       organizations,
       projects: projects
-        .map(p => ({ id: p.id, full_name: p.full_name, organization: this.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', p.id)?.tenant_id ?? null,
+        .map(p => ({ id: p.id, full_name: p.full_name, organization: this.store.directory.project(p.id)?.tenant_id ?? null,
           // A group's tier takes effect up to each project's capability ceiling.
-          capability_ceiling: projectCeiling(this.store, p.id) })),
-      permission_items: groupPermissionItems.map(item => ({ id: item.id, name: item.name, modes: item.modes, group: item.group, detail: item.detail })), legacy_employees: this.employees.legacy(actor) };
+          capability_ceiling: ceilings.get(String(p.id))! })),
+      permission_items: groupPermissionItems.map(item => ({ id: item.id, name: item.name, modes: item.modes, group: item.group, detail: item.detail })), legacy_employees: await this.employees.legacy(actor) };
   }
 
   /** The creation editor is the only caller. Each page bounds provider work across concurrent console requests. */
@@ -915,21 +940,23 @@ export class ChannelServiceBindings {
       } catch { fail(400, 'invalid_pagination'); }
       if (!/^[a-f0-9]{48}$/.test(after)) fail(400, 'invalid_pagination');
     }
-    const connectors = this.store.all(`SELECT DISTINCT c.id,c.owner_tenant FROM channel_connectors c JOIN external_identities i
-      ON i.connector=c.id||':'||c.app_id WHERE c.provider='feishu' AND c.enabled=1 AND i.principal_id=? AND i.provider='feishu'
-      AND i.host='open.feishu.cn' AND i.status='active' AND (i.expires_at IS NULL OR i.expires_at>?)`, actor.principal_id, Date.now());
+    // The enabled Feishu apps the actor has an active binding through.
+    const bound = new Set(this.store.directory.identities(actor.principal_id).filter(i => i.provider === 'feishu' && i.host === 'open.feishu.cn' &&
+      i.status === 'active' && (i.expires_at === null || i.expires_at > Date.now())).map(i => i.connector));
+    const connectors = (await channelAll(this.store, "SELECT id,owner_tenant,app_id FROM channel_connectors WHERE provider='feishu' AND enabled=1"))
+      .filter(c => bound.has(c.id + ':' + c.app_id)).map(c => ({ id: c.id, owner_tenant: c.owner_tenant }));
     if (!connectors.length) return { chats: [], errors: [], status: 'binding_required', next_after: null };
-    const tenants = this.store.all('SELECT id FROM tenants').filter(t => holdsInTenant(actor, 'config.write', t.id)).map(t => t.id);
+    const tenants = this.store.directory.tenants().filter(t => holdsInTenant(actor, 'config.write', t.id)).map(t => t.id);
     const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
     if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
-    if (only !== undefined) this.assertCandidate(actor, only, eligible.map(c => String(c.id)));
+    if (only !== undefined) await this.assertCandidate(actor, only, eligible.map(c => String(c.id)));
     const rows = only === undefined
-      ? this.store.all(`SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
-      WHERE h.id>? AND h.connector_id IN (SELECT value FROM json_each(?)) AND h.chat_type='group' AND h.state='active'
+      ? await channelAll(this.store, `SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
+      WHERE h.id>? AND h.connector_id =ANY(?::text[]) AND h.chat_type='group' AND h.state='active'
       AND h.provider=c.provider AND h.app_id=c.app_id AND h.installation_tenant=c.installation_tenant
       AND NOT EXISTS (SELECT 1 FROM channel_service_bindings b WHERE b.chat_id=h.id)
-      ORDER BY h.id LIMIT ?`, after, JSON.stringify(eligible.map(c => c.id)), candidateBatchSize + 1)
-      : this.store.all('SELECT id FROM channel_chats WHERE id=?', only);
+      ORDER BY h.id LIMIT ?`, after, eligible.map(c => c.id), candidateBatchSize + 1)
+      : await channelAll(this.store, 'SELECT id FROM channel_chats WHERE id=?', only);
     if (this.checkingCandidates) fail(429, 'channel_candidate_check_busy');
     this.checkingCandidates = true;
     try {
@@ -937,21 +964,21 @@ export class ChannelServiceBindings {
       const page = rows.slice(0, candidateBatchSize);
       const results = await Promise.allSettled(page.map(async ({ id }) => {
         try {
-          const chat = this.employees.chat(id);
-          const guard = () => {
+          const chat = await this.employees.chat(id);
+          const guard = async () => {
             assertCurrent(actor);
-            const current = this.employees.chat(id);
-            if (this.get(id) || current.chat_type !== 'group' || current.connector_id !== chat.connector_id ||
+            const current = await this.employees.chat(id);
+            if (await this.get(id) || current.chat_type !== 'group' || current.connector_id !== chat.connector_id ||
               current.connector.revision !== chat.connector.revision)
               fail(409, 'channel_configuration_changed');
             // The audience snapshot is invalidated by membership changes. Ordinary messages also bump the chat revision.
-            this.employees.assertGroupBindingMember(current, actor.principal_id);
+            await this.employees.assertGroupBindingMember(current, actor.principal_id);
           };
-          this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
+          await this.employees.assertGroupBindingIdentity(chat, actor.principal_id);
           await this.employees.verify(id, true);
-          guard();
+          await guard();
           // A newly discovered group may only have an ID. Read its label without granting the name refresh action.
-          const name = chat.display_name || await this.employees.adapter(chat.connector, guard).chatName(chat.chat_id).catch(() => '');
+          const name = chat.display_name || await (await this.employees.adapter(chat.connector, guard)).chatName(chat.chat_id).catch(() => '');
           return { chat, name, guard };
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
@@ -962,18 +989,19 @@ export class ChannelServiceBindings {
         }
       }));
       assertCurrent(actor);
-      const chats = results.flatMap(result => {
+      const chats: Json[] = [];
+      for (const result of results) {
         if (result.status === 'rejected') throw result.reason;
-        if (!result.value) return [];
+        if (!result.value) continue;
         const { chat, name, guard } = result.value;
-        try { guard(); } catch (error) {
+        try { await guard(); } catch (error) {
           if (!(error instanceof HttpError)) throw error;
           if (error.code !== 'channel_employee_member_required') errors.add(error.code);
-          return [];
+          continue;
         }
-        return [{ id: chat.id, chat_id: chat.chat_id, organization: chat.connector.owner_tenant || null,
-          ...chatProfile(this.store, chat.id), display_name: name, can_refresh_name: false }];
-      });
+        chats.push({ id: chat.id, chat_id: chat.chat_id, organization: chat.connector.owner_tenant || null,
+          ...await chatProfile(this.store, chat.id), display_name: name, can_refresh_name: false });
+      }
       const next = only === undefined && rows.length > page.length ? this.store.secrets.seal({ after: page.at(-1)!.id }, cursorPurpose) : null;
       return { chats, errors: [...errors], status: 'checked', next_after: next };
     } finally { this.checkingCandidates = false; }
@@ -982,17 +1010,17 @@ export class ChannelServiceBindings {
    * Why one linked group cannot be configured from its join card (#21). Every answer is final for that chat: the page
    * never falls back to listing other groups, so a forwarded link cannot be used to browse someone else's groups.
    */
-  private assertCandidate(actor: ActorContext, id: string, eligible: string[]): void {
-    const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', id) ?? fail(404, 'channel_chat_not_found');
+  private async assertCandidate(actor: ActorContext, id: string, eligible: string[]): Promise<void> {
+    const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=?', id) ?? fail(404, 'channel_chat_not_found');
     if (chat.chat_type !== 'group') fail(400, 'channel_service_binding_group_required');
     if (chat.state !== 'active') fail(409, 'channel_employee_source_inactive');
-    if (this.get(id)) fail(409, 'channel_service_binding_exists');
-    if (!this.store.get('SELECT 1 FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id))
+    if (await this.get(id)) fail(409, 'channel_service_binding_exists');
+    if (!await channelGet(this.store, 'SELECT 1 FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id))
       fail(409, 'channel_employee_source_inactive');
     if (eligible.includes(String(chat.connector_id))) return;
     // The connector is enabled but the actor holds no config.write in its organization: distinguish a missing personal
     // Feishu identity from a missing project authority, so the page can point at the step that is actually missing.
-    const linked = this.store.get(`SELECT 1 FROM external_identities WHERE connector=? AND principal_id=? AND provider='feishu'
+    const linked = await channelGet(this.store, `SELECT 1 FROM external_identities WHERE connector=? AND principal_id=? AND provider='feishu'
       AND host='open.feishu.cn' AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
       `${chat.connector_id}:${chat.app_id}`, actor.principal_id, Date.now());
     fail(403, linked ? 'capability_forbidden' : 'external_binding_required');

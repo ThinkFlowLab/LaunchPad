@@ -9,6 +9,8 @@ import { managerDecision } from '../../../../dist/dispatch/manager.js';
 import { queueDevelopment } from '../../../../dist/review/development.js';
 import { taskPermissions } from '../../../../dist/tasks/configuration.js';
 import { alice, issue, head, tasks, events, fixture, toolCall } from './dispatch-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 configureDispatch(null);
 
@@ -17,33 +19,33 @@ test('a person\'s development label always reaches the Manager: it answers with 
   await f.admin('/api/repositories/101/policy', 'PATCH', { development_enabled: true });
   // The published review left the start to a person: a claim in the Issue text.
   const result = { summary: 'The Issue reserves the fix for its author; a maintainer must decide.', recommendation: 'Human decision required: who makes the change.', findings: [] }, now = new Date().toISOString();
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)", JSON.stringify(result), now, now);
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)", JSON.stringify(result), now, now);
   const labeled = { ...issue, labels: [{ name: 'bot-develop' }], assignees: [] }, label = delivery => queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: labeled, sender: { ...alice, login: 'maintainer' } }, delivery);
   // Development does not fit yet: the Manager answers the label with a review instead of staying silent.
   f.state.decide = input => ({ decision: 'create', option_ids: ['review'], reason: '还缺维护者对实现范围的决定，先回复',
     brief: { goal: 'Answer the development label: say why development does not start and what a person can do.', criteria: ['Names what is missing'] } });
-  assert.equal(label('label-1'), 1); await f.run();
+  assert.equal(await label('label-1'), 1); await f.run();
   const offered = JSON.parse(f.requests[0].messages[1].content);
   assert.deepEqual(offered.work.create.map(o => o.work), ['development.issue', 'review.issue', 'reply']);
   assert.deepEqual([offered.event.facts.development.labeled_by, offered.event.facts.development.review.recommendation], ['maintainer', 'Human decision required: who makes the change.']);
   assert.match(f.requests[0].messages[0].content, /## Starting development/);
   const [answer] = tasks(f.h).filter(task => task.kind === 'task.request' && task.id !== 'rv'), answerInput = JSON.parse(answer.input);
   assert.equal(answerInput.trigger.reason, 'labeled'); assert.match(answerInput.manager.brief.goal, /^Answer the development label/);
-  f.h.store.run("UPDATE tasks SET status='succeeded',result=? WHERE id=?", JSON.stringify(result), answer.id);
+  await seed(f.h.store, "UPDATE tasks SET status='succeeded',result=? WHERE id=?", JSON.stringify(result), answer.id);
   // Developing an Issue needs the Manager's brief (no review gives a goal); the refusal goes back to the model once.
   f.state.decide = (input, round) => round === 0 ? { decision: 'create', option_ids: ['development'], reason: '维护者已放行', basis: { kind: 'label' } }
     : { decision: 'create', option_ids: ['development'], reason: '维护者已放行，按说明实现', basis: { kind: 'label' }, brief: { goal: 'Keep the last CRLF line.', criteria: ['A test with a CRLF file'] } };
-  assert.equal(label('label-2'), 1); await f.run();
+  assert.equal(await label('label-2'), 1); await f.run();
   const refusal = f.requests.at(-1).messages.find(m => m.role === 'tool');
   assert.match(refusal.content, /dispatch_brief_required/);
   const development = tasks(f.h).find(isDevTask), input = JSON.parse(development.input);
   assert.equal(input.manager.brief.goal, 'Keep the last CRLF line.');
   // #1250: developing an Issue opens a pull request, so the shorthand goes to the Task Manager's team, not dev alone.
   assert.equal(input.executor_role, undefined);
-  assert.equal(f.h.store.get('SELECT executor_role FROM task_origins WHERE task_id=?', development.id).executor_role, null);
+  assert.equal(copyGet(f.h.store, 'SELECT executor_role FROM task_origins WHERE task_id=?', development.id).executor_role, null);
   assert.ok(development.unique_key.startsWith('101:dispatch:101:issue.labeled:5:update:' + events(f.h).at(-1).delivery_id));
   // The label is the basis, as the control plane read it when it wrote the event (#815).
-  assert.deepEqual(JSON.parse(f.h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail), { kind: 'label', label: 'bot-develop', labeled_by: 'maintainer' });
+  assert.deepEqual(JSON.parse(copyGet(f.h.store, 'SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail), { kind: 'label', label: 'bot-develop', labeled_by: 'maintainer' });
 });
 
 test('all pull_request development tasks unify onto the Task Manager team, even when role="manager" or role="dev" is passed (#1250, #1331)', async t => {
@@ -53,7 +55,7 @@ test('all pull_request development tasks unify onto the Task Manager team, even 
   const brief = { goal: 'Keep the last CRLF line.', criteria: ['A test with a CRLF file'] };
   let role = 'manager';
   f.state.message = () => toolCall('create_task', { role, writes: ['pull_request'], basis: { kind: 'label' }, reason: '维护者加了开发标签', brief }, 'c1');
-  assert.equal(label('team-1'), 1); await f.run();
+  assert.equal(await label('team-1'), 1); await f.run();
   // The guidance the Manager decided with: its role prompt and the create_task tool both send tasks to the unified Manager team.
   const [request] = f.requests, system = request.messages[0].content.replace(/\s+/g, ' ');
   assert.ok(system.includes("every project task runs in the Task Manager's team (`role` omitted: the Task Manager runs the team, mandatory for every `pull_request` development task), where simple tasks finish directly without forced delegation and substantial or code-changing work delegates to `dev`, `reviewer`, `test`, or `ux`;"));
@@ -64,14 +66,14 @@ test('all pull_request development tasks unify onto the Task Manager team, even 
   // role: "manager" is the team, as omitting it is, never the Manager developing alone.
   const [team] = tasks(f.h);
   assert.equal(JSON.parse(team.input).executor_role, undefined);
-  assert.equal(f.h.store.get('SELECT executor_role FROM task_origins WHERE task_id=?', team.id).executor_role, null);
-  assert.ok(taskPermissions(f.h.store, team).writes.includes('pull_request'));
+  assert.equal(copyGet(f.h.store, 'SELECT executor_role FROM task_origins WHERE task_id=?', team.id).executor_role, null);
+  assert.ok((await taskPermissions(f.h.store, team)).writes.includes('pull_request'));
   // Even explicit role: "dev" with pull_request write unifies onto the Task Manager team (#1331).
-  f.h.store.run("UPDATE tasks SET status='cancelled' WHERE id=?", team.id);
-  role = 'dev'; assert.equal(label('team-2'), 1); await f.run();
+  await seed(f.h.store, "UPDATE tasks SET status='cancelled' WHERE id=?", team.id);
+  role = 'dev'; assert.equal(await label('team-2'), 1); await f.run();
   const unified = tasks(f.h).find(task => task.id !== team.id);
   assert.equal(JSON.parse(unified.input).executor_role, undefined);
-  assert.equal(f.h.store.get('SELECT executor_role FROM task_origins WHERE task_id=?', unified.id).executor_role, null);
+  assert.equal(copyGet(f.h.store, 'SELECT executor_role FROM task_origins WHERE task_id=?', unified.id).executor_role, null);
 });
 
 // #815: development on a maintainer's request or a rule of the Manager prompt, each checked when the task is created.
@@ -105,21 +107,21 @@ test('a maintainer\'s request in a comment starts development with the comment a
   const f = await basisFixture(t);
   // The latest published review and who is assigned come with the event, as on a label event, so the Manager judges from them.
   const now = new Date().toISOString();
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",
     JSON.stringify({ summary: 'parse() drops the last CRLF line.', recommendation: 'Ready for development: keep the last CRLF line.', findings: [] }), now, now);
   f.state.decide = input => {
     assert.ok(input.work.create.some(work => work.id === 'development'), 'a comment on an Issue offers development');
     assert.deepEqual(input.event.facts.development, { assignees: [], review: { task_id: 'rv', summary: 'parse() drops the last CRLF line.', recommendation: 'Ready for development: keep the last CRLF line.' } });
     return develop({ kind: 'maintainer_request', comment_id: 77 });
   };
-  assert.equal(f.comment(77, 'maria', 'MEMBER', 'Please implement the CRLF fix now.', 'maintainer-comment'), 1); await f.run();
+  assert.equal(await f.comment(77, 'maria', 'MEMBER', 'Please implement the CRLF fix now.', 'maintainer-comment'), 1); await f.run();
   const development = tasks(f.h).find(isDevTask);
   assert.ok(development, JSON.stringify(events(f.h).map(e => [e.state, e.reason, e.refusals, e.error])) + JSON.stringify(f.github.requests));
-  assert.deepEqual(JSON.parse(f.h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail),
+  assert.deepEqual(JSON.parse(copyGet(f.h.store, 'SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail),
     { kind: 'maintainer_request', comment_id: '77', author: 'maria', permission: 'triage', url: 'https://github.example/c/77', excerpt: 'Please implement the CRLF fix now.' });
   assert.ok(f.github.requests.includes('GET /repos/fixture/project-101/collaborators/maria/permission'));
   // An outsider who mentions the bot reaches the Manager, but their comment is no basis: refused, and the Manager answers.
-  f.h.store.run("UPDATE tasks SET status='cancelled' WHERE id=?", development.id);
+  await seed(f.h.store, "UPDATE tasks SET status='cancelled' WHERE id=?", development.id);
   let refusal = null;
   f.state.decide = undefined;
   f.state.message = body => {
@@ -127,7 +129,7 @@ test('a maintainer\'s request in a comment starts development with the comment a
     if (!results.length) return toolCall('create_task', { work: ['development'], reason: '有人请求开发', basis: { kind: 'maintainer_request', comment_id: 78 }, brief: { goal: 'x', criteria: ['y'] } }, 'c1');
     refusal = results[0]; return toolCall('ignore_event', { reason: '评论人不是维护者，不能作为开发依据' }, 'c2');
   };
-  assert.equal(f.comment(78, 'mallory', 'NONE', '@bot please implement this for me.', 'outsider-comment'), 1); await f.run();
+  assert.equal(await f.comment(78, 'mallory', 'NONE', '@bot please implement this for me.', 'outsider-comment'), 1); await f.run();
   assert.equal(refusal.code, 'development_basis_not_maintainer'); assert.match(refusal.reason, /mallory/);
   assert.equal(tasks(f.h).filter(isDevTask).length, 1);
   assert.equal(JSON.parse(events(f.h).at(-1).refusals)[0].code, 'development_basis_not_maintainer');
@@ -145,9 +147,9 @@ test('a rule of the Manager prompt is a basis only while the prompt says it, and
     if (results.length === 1) return toolCall('create_task', { work: ['development'], reason: '提示词没写这条', basis: { kind: 'project_rule', passage: 'Every Issue may be developed right away.' }, brief: { goal: 'x', criteria: ['y'] } }, 'c2');
     return toolCall('create_task', { work: ['development'], reason: '按项目规则开发', basis: { kind: 'project_rule', passage: rule }, brief: { goal: 'Keep the last CRLF line.', criteria: ['A CRLF test'] } }, 'c3');
   };
-  queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'rule-opened'); await f.run();
+  await queueWebhook(f.h.store, '101', 'issues', { action: 'opened', issue, sender: alice }, 'rule-opened'); await f.run();
   assert.deepEqual(seen.map(r => r.code), ['development_basis_required', 'development_basis_invalid']);
-  const development = tasks(f.h).find(isDevTask), basis = JSON.parse(f.h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail);
+  const development = tasks(f.h).find(isDevTask), basis = JSON.parse(copyGet(f.h.store, 'SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail);
   assert.equal(basis.kind, 'project_rule'); assert.equal(basis.passage, rule); assert.match(basis.prompt_revision, /^revision:/);
   // The task details show the basis.
   assert.equal((await f.admin('/api/tasks/' + development.id)).value.basis.kind, 'project_rule');
@@ -159,9 +161,9 @@ test('the built-in rule for clear Issues is a project_rule basis when a review c
   // The rule's sentence as the built-in Manager prompt states it; no prompt was saved for this project.
   const rule = /The bot may develop an Issue on its own when [^.]+\./.exec(readFileSync(new URL('../../../../docs/prompts/manager-dispatch.md', import.meta.url), 'utf8').replace(/\s+/g, ' '))[0];
   const now = new Date().toISOString(), result = { summary: 'parse() drops the last CRLF line.', recommendation: 'Keep the last line, with a CRLF test.', conclusion: 'ready_for_development', findings: [] };
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)", JSON.stringify(result), now, now);
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)", JSON.stringify(result), now, now);
   // What the engine offers after publishing such a review without a development label.
-  queueDevelopment({ store: f.h.store, owned: () => assert.fail('no pull request'), label: () => 'bot-develop' }, {}, f.h.store.get("SELECT * FROM tasks WHERE id='rv'"), { object: issue, object_hash: 'h' }, result, { label: null, labeled_by: null, assignees: [] });
+  await queueDevelopment({ store: f.h.store, owned: () => assert.fail('no pull request'), label: () => 'bot-develop' }, {}, copyGet(f.h.store, "SELECT * FROM tasks WHERE id='rv'"), { object: issue, object_hash: 'h' }, result, { label: null, labeled_by: null, assignees: [] });
   f.state.decide = input => {
     assert.equal(input.event.type, 'review.published'); assert.equal(input.event.facts.review.conclusion, 'ready_for_development'); assert.equal(input.event.facts.development.label, null);
     return develop({ kind: 'project_rule', passage: rule });
@@ -169,7 +171,7 @@ test('the built-in rule for clear Issues is a project_rule basis when a review c
   await f.run();
   const development = tasks(f.h).find(isDevTask);
   assert.ok(development, JSON.stringify(events(f.h).map(e => [e.state, e.reason, e.refusals, e.error])));
-  const basis = JSON.parse(f.h.store.get('SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail);
+  const basis = JSON.parse(copyGet(f.h.store, 'SELECT detail FROM task_development_basis WHERE task_id=?', development.id).detail);
   assert.deepEqual([basis.kind, basis.passage], ['project_rule', rule]); assert.match(basis.prompt_revision, /^builtin:/);
   // Under the default auto-merge policy (#1170) the Manager never merges on its own, only on a maintainer's request it cites.
   assert.match(f.requests[0].messages[0].content, /The project's auto-merge policy is disallow: never merge a pull request on your own, the bot's own included/);
@@ -184,55 +186,55 @@ test('an assignee the bot set is no claim: the development defaults stay on for 
   await f.admin('/api/repositories/101/policy', 'PATCH', { development_enabled: true });
   const now = new Date().toISOString(), result = { summary: 'parse() drops the last CRLF line.', recommendation: 'Keep the last line.', conclusion: 'ready_for_development', findings: [] };
   const claims = by => ({ assignees: [{ login: 'Carol', assigned_by: by, by_bot: by === 'fixture-app' }], pull_requests: [] });
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,result,object_number,created_at,updated_at) VALUES('rv','101','review.issue','succeeded','r','101:review.issue:5:opened','{}',?,5,?,?)",
     JSON.stringify(result), now, now);
-  const offered = type => JSON.parse(f.h.store.all('SELECT options FROM dispatch_events WHERE type=? ORDER BY created_at,rowid', type).at(-1).options).find(o => o.id === 'development').default;
+  const offered = type => JSON.parse(copyAll(f.h.store, 'SELECT options FROM dispatch_events WHERE type=? ORDER BY created_at,rowid', type).at(-1).options).find(o => o.id === 'development').default;
   // A published review: the claim facts read at publication say who made each assignment.
-  const publish = approved => queueDevelopment({ store: f.h.store, owned: () => assert.fail('no pull request'), label: () => 'bot-develop' }, {}, f.h.store.get("SELECT * FROM tasks WHERE id='rv'"), { object: issue, object_hash: 'h' }, result,
+  const publish = approved => queueDevelopment({ store: f.h.store, owned: () => assert.fail('no pull request'), label: () => 'bot-develop' }, {}, copyGet(f.h.store, "SELECT * FROM tasks WHERE id='rv'"), { object: issue, object_hash: 'h' }, result,
     { label: 'bot-develop', labeled_by: 'maintainer', assignees: ['carol'], ...approved });
-  publish({ claims: claims('fixture-app') }); assert.equal(offered('review.published'), true);
-  publish({ claims: claims('carol') }); assert.equal(offered('review.published'), false);
-  publish({}); assert.equal(offered('review.published'), false, 'without claim facts every assignee counts as a person\'s');
+  await publish({ claims: claims('fixture-app') }); assert.equal(offered('review.published'), true);
+  await publish({ claims: claims('carol') }); assert.equal(offered('review.published'), false);
+  await publish({}); assert.equal(offered('review.published'), false, 'without claim facts every assignee counts as a person\'s');
   // A person's development label arrives by webhook, which does not say who assigned anyone: every assignee counts there.
   const assigned = { ...issue, labels: [{ name: 'bot-develop' }], assignees: [{ login: 'carol' }] };
-  queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: assigned, sender: { ...alice, login: 'maintainer' } }, 'labeled-assigned');
+  await queueWebhook(f.h.store, '101', 'issues', { action: 'labeled', label: { name: 'bot-develop' }, issue: assigned, sender: { ...alice, login: 'maintainer' } }, 'labeled-assigned');
   assert.equal(offered('issue.labeled'), false);
 });
 
 // The bot's own pull request #12 for Issue #5 (#1104), opened by the development 'dev' with its brief.
-function botPullRequest(f) {
-  f.h.store.run("UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','development.issue','pr_opened','dev',?,5)",
+async function botPullRequest(f) {
+  await seed(f.h.store, "UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','development.issue','pr_opened','dev',?,5)",
     JSON.stringify({ manager: { brief: { goal: 'Keep the last CRLF line.' } } }));
-  f.h.store.run("INSERT INTO bot_pull_requests VALUES('101',12,'pr-12','999','101','bot/issue-5-dev',?,'dev',0)", head);
+  await seed(f.h.store, "INSERT INTO bot_pull_requests VALUES('101',12,'pr-12','999','101','bot/issue-5-dev',?,'dev',0)", head);
   return { number: 12, state: 'open', draft: false, title: 'Keep the last CRLF line', body: 'Fixes #5.', user: { id: 999, login: 'fixture-bot[bot]', type: 'Bot' }, head: { sha: head } };
 }
 
 test('the bot\'s own pull request and its own pushes are not reviewed again; a person\'s push to its branch is (#1104)', async t => {
-  const f = await fixture(t), pr = botPullRequest(f), bot = { type: 'Bot', login: 'fixture-bot[bot]', id: 999 }, next = 'b'.repeat(40);
+  const f = await fixture(t), pr = await botPullRequest(f), bot = { type: 'Bot', login: 'fixture-bot[bot]', id: 999 }, next = 'b'.repeat(40);
   f.state.decide = () => ({ decision: 'ignore', reason: 'fixture' });
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: pr, sender: bot }, 'own-open'), 0);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...pr, head: { sha: next } }, before: head, after: next, sender: bot }, 'own-push'), 0);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: pr, sender: bot }, 'own-open'), 0);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...pr, head: { sha: next } }, before: head, after: next, sender: bot }, 'own-push'), 0);
   // An opening that arrives before the ownership record is recognized by the publication marker in its description.
   const effect = 'e'.repeat(48);
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('dev-13','101','development.issue','publishing','dev',6)");
-  f.h.store.run("INSERT INTO github_effects VALUES(?,'dev-13','pull_request',?,'inflight',NULL,?)", effect, JSON.stringify({ head: 'bot/issue-6-dev-13', base: 'main' }), `<!-- dept-bot:${effect} -->`);
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES('dev-13','101','development.issue','publishing','dev',6)");
+  await seed(f.h.store, "INSERT INTO github_effects VALUES(?,'dev-13','pull_request',?,'inflight',NULL,?)", effect, JSON.stringify({ head: 'bot/issue-6-dev-13', base: 'main' }), `<!-- dept-bot:${effect} -->`);
   // The fixture account is a bot account, an ordinary GitHub user: the client recorded whom it acts as when it identified itself.
-  f.h.store.run("INSERT INTO github_actors SELECT account_id,'999','fixture-bot',? FROM repositories WHERE id='101'", new Date().toISOString());
+  await seed(f.h.store, "INSERT INTO github_actors SELECT account_id,'999','fixture-bot',? FROM repositories WHERE id='101'", new Date().toISOString());
   const marked = { ...pr, number: 13, user: { id: 999, login: 'fixture-bot', type: 'User' }, body: `Fixes #6.\n\n<!-- dept-bot:${effect} -->`, head: { sha: head, ref: 'bot/issue-6-dev-13', repo: { id: 101 } } };
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: marked, sender: { ...bot, type: 'User' } }, 'own-open-13'), 0);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: marked, sender: { ...bot, type: 'User' } }, 'own-open-13'), 0);
   assert.deepEqual(events(f.h).map(e => [e.state, JSON.parse(e.result).filtered]), [['filtered', 'bot_own_pull_request'], ['filtered', 'bot_own_pull_request'], ['filtered', 'bot_own_pull_request']]);
   assert.match(events(f.h)[0].reason, /独立检视、测试和 QA/);
   // A copied marker is not the bot's pull request: a person's, or one from another branch, is reviewed as usual (#1104 review).
   // Because `marked.body` links `Fixes #6.` while `dev-13` is actively publishing Issue #6, each non-bot PR also emits an
   // `issue.linked_pull_request` convergence event on Issue #6's Manager thread alongside its own `pull_request.opened` event.
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 15, user: { id: 5, login: 'alice', type: 'User' } }, sender: alice }, 'copied-by-person'), 2);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 16, head: { ...marked.head, ref: 'feature/x' } }, sender: bot }, 'copied-other-branch'), 2);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 15, user: { id: 5, login: 'alice', type: 'User' } }, sender: alice }, 'copied-by-person'), 2);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 16, head: { ...marked.head, ref: 'feature/x' } }, sender: bot }, 'copied-other-branch'), 2);
   const otherApp = { id: 1234, login: 'other-app[bot]', type: 'Bot' };
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 17, user: otherApp }, sender: otherApp }, 'copied-by-app'), 2);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...marked, number: 17, user: otherApp }, sender: otherApp }, 'copied-by-app'), 2);
   // Someone else's push to the bot's branch, and a person's own pull request, still reach the Manager.
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...pr, head: { sha: 'c'.repeat(40) } }, sender: alice }, 'person-push'), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...pr, number: 14, body: 'Mine.', user: { id: 5 } }, sender: alice }, 'person-open'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...pr, head: { sha: 'c'.repeat(40) } }, sender: alice }, 'person-push'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: { ...pr, number: 14, body: 'Mine.', user: { id: 5 } }, sender: alice }, 'person-open'), 1);
   // The dispatcher claims at most four events at a time and serializes events on `101:issue:6`.
   for (let i = 0; i < 4; i++) await f.run();
   assert.equal(f.requests.length, 8);
@@ -240,12 +242,12 @@ test('the bot\'s own pull request and its own pushes are not reviewed again; a p
 });
 
 test('a member\'s comment on the bot\'s pull request reaches the Manager as a revision it can start, once per comment (#1104)', async t => {
-  const f = await fixture(t), pr = botPullRequest(f);
+  const f = await fixture(t), pr = await botPullRequest(f);
   const comment = (id, body) => ({ action: 'created', sender: alice, issue: { number: 12, state: 'open', title: pr.title, pull_request: {}, user: { id: 999 } },
     comment: { id, body, author_association: 'MEMBER', html_url: `https://github.invalid/pull/12#issuecomment-${id}`, user: { login: 'alice', type: 'User' } } });
   let seen = null;
   f.state.decide = input => { seen = input; return { decision: 'create', option_ids: ['development'], reason: '成员要求修改错误信息' }; };
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', comment(301, 'Please name the SKU in the error.'), 'c-301', pr), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', await comment(301, 'Please name the SKU in the error.'), 'c-301', pr), 1);
   await f.run();
   // Beside a review and a reply, the Manager could revise the pull request; no review stands in between.
   assert.equal(seen.event.facts.bot_pull_request, true);
@@ -261,47 +263,47 @@ test('a member\'s comment on the bot\'s pull request reaches the Manager as a re
   assert.ok(revision, JSON.stringify(events(f.h).map(e => [e.state, e.reason, e.refusals, e.error])));
   // Under #1331, pull_request revisions unify onto the Task Manager team (no single-role dev fork).
   assert.equal(JSON.parse(revision.input).executor_role, undefined);
-  assert.equal(f.h.store.get('SELECT executor_role FROM task_origins WHERE task_id=?', revision.id).executor_role, null);
+  assert.equal(copyGet(f.h.store, 'SELECT executor_role FROM task_origins WHERE task_id=?', revision.id).executor_role, null);
   assert.deepEqual(JSON.parse(revision.input).revision.requests.map(r => [r.type, r.id, r.author, r.author_type, r.body]),
     [['comment', '301', 'alice', 'User', 'Please name the SKU in the error.']]);
-  assert.equal(f.h.store.get("SELECT state,task_id FROM bot_pr_requests WHERE source_id='301'").task_id, revision.id);
+  assert.equal((await f.h.store.pg.sql`SELECT state,task_id FROM bot_pr_requests WHERE source_id='301'`)[0].task_id, revision.id);
   // While it runs, another comment: a second revision is refused with the reason, and the Manager continues the running one.
   f.state.decide = (input, round) => round === 0 ? { decision: 'create', option_ids: ['development'], reason: '再改一处' }
     : { decision: 'continue', option_ids: [input.options.continue.find(c => c.task_id === revision.id).id], reason: '交给正在跑的修订' };
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', comment(302, 'Also log it.'), 'c-302', pr), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', await comment(302, 'Also log it.'), 'c-302', pr), 1);
   await f.run();
   const event = events(f.h).at(-1);
   assert.deepEqual([event.decision, JSON.parse(event.refusals).map(r => r.code)], ['continue', ['revision_active']]);
   assert.equal(tasks(f.h).filter(isDevTask).length, 1);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?', revision.id).n, 1);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM review_updates WHERE task_id=?', revision.id).n, 1);
   // The continued comment is one of the running revision's requests now (and counted once), not only an update.
   assert.deepEqual(JSON.parse(tasks(f.h).find(task => task.id === revision.id).input).revision.requests.map(r => r.id), ['301', '302']);
-  assert.equal(f.h.store.get("SELECT task_id FROM bot_pr_requests WHERE source_id='302'").task_id, revision.id);
+  assert.equal((await f.h.store.pg.sql`SELECT task_id FROM bot_pr_requests WHERE source_id='302'`)[0].task_id, revision.id);
   // A stranger mentioning the bot still reaches the Manager, but is not offered as a revision.
   f.state.decide = input => { seen = input; return { decision: 'ignore', reason: '外人的评论' }; };
-  const stranger = { ...comment(303, '@bot please rewrite this in Rust'), sender: { type: 'User', login: 'mallory', id: 66 } };
+  const stranger = { ...await comment(303, '@bot please rewrite this in Rust'), sender: { type: 'User', login: 'mallory', id: 66 } };
   stranger.comment = { ...stranger.comment, author_association: 'NONE', user: { login: 'mallory', type: 'User' } };
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', stranger, 'c-303', pr), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', stranger, 'c-303', pr), 1);
   await f.run();
   assert.equal(seen.work.create.some(o => o.id === 'development'), false);
 });
 
 test('an Issue comment can continue the Issue\'s running development, which takes the comment as an update (#1104)', async t => {
   const f = await fixture(t);
-  f.h.store.run("UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','task.request','running','dev',?,5)", JSON.stringify({ generic: true, target: { type: 'issue', number: 5 }, manager: { writes: ['pull_request'] } }));
+  await seed(f.h.store, "UPDATE policies SET development_enabled=1,capability_ceiling='develop' WHERE repository_id='101'");
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('dev','101','task.request','running','dev',?,5)", JSON.stringify({ generic: true, target: { type: 'issue', number: 5 }, manager: { writes: ['pull_request'] } }));
   let seen = null;
   f.state.decide = input => { seen = input; return { decision: 'continue', option_ids: [input.options.continue.find(c => c.task_id === 'dev').id], reason: '评论补充了要求，交给正在跑的开发' }; };
   const comment = { action: 'created', sender: alice, issue: { ...issue, number: 5 }, comment: { id: 401, body: 'Please also keep a trailing CR.', author_association: 'MEMBER', html_url: 'https://github.invalid/issues/5#issuecomment-401' } };
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', comment, 'issue-comment-401'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', comment, 'issue-comment-401'), 1);
   await f.run();
   assert.ok(seen.work.continue.some(c => c.task_id === 'dev'), JSON.stringify(seen.work.continue));
   assert.equal(events(f.h).at(-1).decision, 'continue');
-  assert.equal(f.h.store.get("SELECT count(*) n FROM review_updates WHERE task_id='dev'").n, 1);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM review_updates WHERE task_id='dev'").n, 1);
 });
 
 test('dispatch passes github.bot_login and every PR event explicitly reports facts.bot_pull_request as a boolean', async t => {
-  const f = await fixture(t), botPr = botPullRequest(f);
+  const f = await fixture(t), botPr = await botPullRequest(f);
   const current = (await f.admin('/api/repositories/101/manager')).value.manager;
   assert.equal((await f.admin('/api/repositories/101/manager', 'PUT', {
     expected_revision: current.prompt.revision,
@@ -325,7 +327,7 @@ test('dispatch passes github.bot_login and every PR event explicitly reports fac
     head: { sha: head, ref: 'alice/feat' },
     base: { ref: 'main' },
   };
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: humanPr, sender: alice }, 'human-pr-opened'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'opened', pull_request: humanPr, sender: alice }, 'human-pr-opened'), 1);
   await f.run();
   assert.equal(seenInputs.at(-1).github.bot_login, null);
   assert.equal(seenInputs.at(-1).event.type, 'pull_request.opened');
@@ -338,33 +340,33 @@ test('dispatch passes github.bot_login and every PR event explicitly reports fac
   assert.ok(assembledSystem.includes('check `list_project_tasks` (`status: "active"`) first to avoid parallel overlapping PRs'));
 
   // 2) Once github_actors records the repository account login, github.bot_login exposes it.
-  f.h.store.run("INSERT OR REPLACE INTO github_actors SELECT account_id,'999','fixture-bot[bot]',? FROM repositories WHERE id='101'", new Date().toISOString());
+  await seed(f.h.store, "INSERT OR REPLACE INTO github_actors SELECT account_id,'999','fixture-bot[bot]',? FROM repositories WHERE id='101'", new Date().toISOString());
   const nextHead = 'd'.repeat(40);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...humanPr, head: { sha: nextHead, ref: 'alice/feat' } }, before: head, after: nextHead, sender: alice }, 'human-pr-sync'), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: humanPr, label: { name: 'ci-ready' }, sender: alice }, 'human-pr-labeled'), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...humanPr, head: { sha: nextHead, ref: 'alice/feat' } }, before: head, after: nextHead, sender: alice }, 'human-pr-sync'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: humanPr, label: { name: 'ci-ready' }, sender: alice }, 'human-pr-labeled'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
     issue: { number: 25, state: 'open', title: humanPr.title, pull_request: {}, user: { id: 5, login: 'alice' } },
     comment: { id: 501, body: '@bot please check this', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/25#issuecomment-501', user: { login: 'alice', type: 'User' } },
   }, 'human-pr-mention', humanPr), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
     issue: { number: 25, state: 'open', title: humanPr.title, pull_request: {}, user: { id: 5, login: 'alice' } },
     comment: { id: 502, body: 'Updated description.', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/25#issuecomment-502', user: { login: 'alice', type: 'User' } },
   }, 'human-pr-updated', humanPr), 1);
   // 3) Bot PR events carry explicit bot_pull_request: true (including human push synchronize, labeled, mention, updated).
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...botPr, head: { sha: 'e'.repeat(40) } }, before: head, after: 'e'.repeat(40), sender: alice }, 'bot-pr-human-sync'), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: botPr, label: { name: 'ci-ready' }, sender: alice }, 'bot-pr-labeled'), 1);
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'synchronize', pull_request: { ...botPr, head: { sha: 'e'.repeat(40) } }, before: head, after: 'e'.repeat(40), sender: alice }, 'bot-pr-human-sync'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'pull_request', { action: 'labeled', pull_request: botPr, label: { name: 'ci-ready' }, sender: alice }, 'bot-pr-labeled'), 1);
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
     issue: { number: 12, state: 'open', title: botPr.title, pull_request: {}, user: { id: 999 } },
     comment: { id: 503, body: '@bot please check tests', author_association: 'MEMBER', html_url: 'https://github.invalid/pull/12#issuecomment-503', user: { login: 'alice', type: 'User' } },
   }, 'bot-pr-mention', botPr), 1);
   // 4) Non-PR Issue event omits bot_pull_request.
-  assert.equal(queueWebhook(f.h.store, '101', 'issue_comment', {
+  assert.equal(await queueWebhook(f.h.store, '101', 'issue_comment', {
     action: 'created',
     sender: alice,
     issue: { ...issue, number: 5 },

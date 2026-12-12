@@ -20,6 +20,8 @@ import { workspaceProfile } from '../../../../dist/agent/profiles.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { Redactor, treeSha } from '../../../../dist/agent/common.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
 const id = () => randomBytes(24).toString('hex');
 async function directory(t) {
   const root = await mkdtemp(join(tmpdir(), 'project-notes-'));
@@ -155,14 +157,14 @@ test('project notes redact registered credentials on HTTP write and enforce proj
   assert.equal((await member(path+'/repository.md','PUT',{ content })).status,200);
   assert.equal((await admin(path+'/repository.md')).value.content,'任务流水与一次性输出：secret: [REDACTED]');
   const redactor = new Redactor(); redactor.add(a.token); const logs=[];
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('secret','101','review.issue','running','fixture')");
-  const task = {...h.store.get("SELECT * FROM tasks WHERE id='secret'"),workspace_id:id(),generation:1,attempt:1};
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('secret','101','review.issue','running','fixture')");
+  const task = {...copyGet(h.store, "SELECT * FROM tasks WHERE id='secret'"),workspace_id:id(),generation:1,attempt:1};
   const work = new Workspace(h.store,{call:async(_method,_path,input)=>({ok:true,result:await workspace(input.request,join(f.root,'tasks'),undefined,join(f.projects.notesRoot,'101'))})},task,redactor,async()=>{},entry=>logs.push(entry));
   await workspace({type:'workspace_init',workspace_id:task.workspace_id},join(f.root,'tasks'),undefined,join(f.projects.notesRoot,'101'));
   assert.deepEqual(await work.call('write',{type:'workspace_write',path:'../notes/secret.md',base64:Buffer.from(content).toString('base64'),offset:0,final:true,mode:'100644'}),{written:true});
   assert.equal((await admin(path+'/secret.md')).value.content,content);
   assert.ok(!JSON.stringify(logs).includes(a.token));
-  assert.ok(!JSON.stringify(h.store.all('SELECT content FROM task_logs')).includes(a.token));
+  assert.ok(!JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs')).includes(a.token));
   assert.equal((await member(path+'/secret.md','DELETE',{})).status,200);
   assert.equal((await member(path+'/repository.md','DELETE',{})).status,200);
   assert.deepEqual((await member(path)).value.files,[]);
@@ -200,7 +202,7 @@ test('project removal deletes notes after the rows commit, and a notes volume it
   for (const repo of ['101','202','303','404']) { await repository(admin,a.id,repo); await f.projects.register(repo); await f.projects.notes(repo,'PUT','repository.md',{content:'keep-'+repo}); }
   const failRemoval = async repo => {
     assert.ok((await admin('/api/projects/'+repo,'DELETE',{})).status >= 400);
-    assert.ok(h.store.get('SELECT id FROM repositories WHERE id=?',repo));
+    assert.ok(copyGet(h.store, 'SELECT id FROM repositories WHERE id=?',repo));
     assert.ok(f.docker.volumes.has(f.projects.notesName(repo)));
     assert.equal((await f.projects.notes(repo,'GET','repository.md')).content,'keep-'+repo);
   };
@@ -213,16 +215,19 @@ test('project removal deletes notes after the rows commit, and a notes volume it
   // volume is left for the outbox reconciliation tracked in #771.
   f.docker.failVolume=true;
   assert.equal((await admin('/api/projects/202','DELETE',{})).status,200);
-  assert.ok(!h.store.get("SELECT id FROM repositories WHERE id='202'"),'the committed project rows are gone');
+  assert.ok(!copyGet(h.store, "SELECT id FROM repositories WHERE id='202'"),'the committed project rows are gone');
   assert.ok(f.docker.volumes.has(f.projects.notesName('202')),'the volume the manager could not delete stays behind');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.notes_removal_failed'"),'the failed notes removal is audited');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='202' AND action='repository.notes_removal_failed'")),'the failed notes removal is audited');
   assert.equal((await admin('/api/projects/202','DELETE',{})).status,404,'a retry finds no repository and touches no manager');
   assert.ok(f.docker.volumes.has(f.projects.notesName('202')),'the retry leaves the orphan volume alone');
   f.docker.failVolume=false;
-  h.store.db.exec("CREATE TRIGGER refuse_project_deletion BEFORE DELETE ON repositories WHEN OLD.id='303' BEGIN SELECT RAISE(ABORT,'injected record failure'); END");
+  // The project rows are deleted in PostgreSQL: its trigger refuses 303's and keeps every other deletion.
+  await h.store.pg.sql.unsafe(`CREATE FUNCTION refuse_project_deletion() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+      IF OLD.id='303' THEN RAISE EXCEPTION 'injected record failure'; END IF; RETURN OLD; END$$;
+    CREATE TRIGGER refuse_project_deletion BEFORE DELETE ON repositories FOR EACH ROW EXECUTE FUNCTION refuse_project_deletion()`);
   await failRemoval('303');
   assert.equal((await admin('/api/projects/404','DELETE',{})).status,200);
-  assert.ok(!h.store.get("SELECT id FROM repositories WHERE id='404'"));
+  assert.ok(!copyGet(h.store, "SELECT id FROM repositories WHERE id='404'"));
   assert.ok(!f.docker.volumes.has(f.projects.notesName('404')));
   await assert.rejects(readFile(join(f.projects.notesRoot,'404/repository.md')),/ENOENT/);
 });
@@ -246,7 +251,7 @@ test('model responses redact known credentials in note writes as well as other o
   const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:key,model_name:'fixture'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('model-secret','101','task.request','running','fixture')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('model-secret','101','task.request','running','fixture')");
   const logs=[];let configBytes=[],config,gateway={},replyJson=null;
   const finish={summary:'Done',requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:'',findings:[]};
   const work={log:entry=>logs.push(entry),call:async(_key,input)=>{

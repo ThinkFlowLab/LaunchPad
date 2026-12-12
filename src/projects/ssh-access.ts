@@ -5,6 +5,8 @@ import type { Duplex } from 'node:stream';
 import ssh2, { type ServerHostKeyAlgorithm } from 'ssh2';
 import type { ClusterHub } from '../cluster/hub.js';
 import type { Row, Store } from '../storage/database.js';
+import { clusterView } from '../cluster/view.js';
+import { sshTargetView } from './ssh-view.js';
 
 export type SshRelayError =
   | 'ssh_relay_offline'
@@ -60,10 +62,7 @@ export function checkRelayNodeAvailability(
   store: Store,
   relayNodeId: string,
 ): { ok: true; hub: ClusterHub } | { ok: false; error: 'ssh_relay_not_found' | 'ssh_relay_revoked' | 'ssh_relay_offline' } {
-  if (!store.hasTable('compute_nodes')) {
-    return { ok: false, error: 'ssh_relay_not_found' };
-  }
-  const node = store.get('SELECT id, status FROM compute_nodes WHERE id=?', relayNodeId);
+  const node = clusterView(store).node(relayNodeId);
   if (!node) return { ok: false, error: 'ssh_relay_not_found' };
   if (String(node.status) === 'revoked') return { ok: false, error: 'ssh_relay_revoked' };
   const hub = getStoreClusterHub(store);
@@ -468,6 +467,7 @@ export interface AssistantSshGrantOptions {
   repository?: string | null;
   /** Re-evaluated on grant issue and on every check/sign/tunnel/reconcile to enforce real-time authorization. */
   resolve: () => ResolvedAssistantSshTarget[];
+  verify?: () => void | Promise<void>;
   /** Live turn/session guard; returning false revokes the grant and tears down all active tunnels. */
   live: () => boolean;
 }
@@ -477,6 +477,7 @@ export interface AssistantSshProvider {
   computerKey: string;
   repository?: string | null;
   resolve: () => ResolvedAssistantSshTarget[];
+  verify?: () => void | Promise<void>;
   live: () => boolean;
 }
 
@@ -500,6 +501,7 @@ interface ProjectGrant extends BaseGrant {
 interface AssistantGrant extends BaseGrant {
   kind: 'assistant';
   resolve: () => ResolvedAssistantSshTarget[];
+  verify?: () => void | Promise<void>;
 }
 type Grant = ProjectGrant | AssistantGrant;
 
@@ -509,10 +511,9 @@ const identity = [
   'jump_host', 'jump_port', 'jump_username', 'jump_host_key_sha256', 'verified', 'sealed',
 ];
 const revision = (row: Row) => createHash('sha256').update(JSON.stringify(identity.map(key => row[key] ?? null))).digest('hex');
-const projectTargets = (store: Store, project: string) => store.all(`SELECT * FROM ssh_targets WHERE owner_project=? OR (owner_project IS NULL AND
-  id IN (SELECT target_id FROM ssh_target_projects WHERE repository_id=?)) ORDER BY alias`, project, project);
-const projectTarget = (store: Store, project: string, id: string) => store.get(`SELECT * FROM ssh_targets WHERE id=? AND (owner_project=? OR
-  (owner_project IS NULL AND EXISTS (SELECT 1 FROM ssh_target_projects WHERE target_id=? AND repository_id=?)))`, id, project, id, project);
+// The targets are read from the in-memory view (src/projects/ssh-view.ts): a grant checks them on every request.
+const projectTargets = (store: Store, project: string) => sshTargetView(store).projectTargets(project);
+const projectTarget = (store: Store, project: string, id: string) => sshTargetView(store).projectTarget(project, id);
 
 export const isVerifiedKeyTarget = (row: Row): boolean =>
   row.verified === 1
@@ -578,35 +579,22 @@ export function resolveAssistantSshTargets(
   store: Store,
   options: { projectIds: readonly string[]; includeAllGlobal?: boolean; allowIds?: ReadonlySet<string> | readonly string[] },
 ): ResolvedAssistantSshTarget[] {
-  if (!store.hasTable('ssh_targets')) return [];
   const projectIds = [...new Set(options.projectIds.map(id => String(id)).filter(Boolean))];
   const includeAllGlobal = options.includeAllGlobal === true;
   const allowIds = options.allowIds ? (options.allowIds instanceof Set ? options.allowIds : new Set(options.allowIds)) : undefined;
   if (allowIds && allowIds.size === 0) return [];
   if (!includeAllGlobal && !projectIds.length) return [];
 
-  const globalRows = includeAllGlobal
-    ? store.all('SELECT * FROM ssh_targets WHERE owner_project IS NULL ORDER BY alias, id')
-    : projectIds.length
-      ? store.all(
-        `SELECT DISTINCT t.* FROM ssh_targets t
-         JOIN ssh_target_projects b ON b.target_id = t.id
-         WHERE t.owner_project IS NULL AND b.repository_id IN (${projectIds.map(() => '?').join(',')})
-         ORDER BY t.alias, t.id`,
-        ...projectIds,
-      )
-      : [];
-
-  const projectRows = projectIds.length
-    ? store.all(
-      `SELECT t.*, r.full_name AS owner_project_name
-       FROM ssh_targets t
-       JOIN repositories r ON r.id = t.owner_project
-       WHERE t.owner_project IN (${projectIds.map(() => '?').join(',')})
-       ORDER BY r.full_name COLLATE NOCASE, t.alias, t.id`,
-      ...projectIds,
-    )
-    : [];
+  // Every target by alias and id (src/projects/ssh-view.ts): the shared ones bound to any of the projects (or all of
+  // them), then the projects' own, by project name (ASCII case folded) and alias; a project no longer registered has none.
+  const targets = sshTargetView(store), all = targets.all();
+  const globalRows = all.filter(row => row.owner_project == null
+    && (includeAllGlobal || projectIds.some(project => targets.linked(String(row.id), project))));
+  const names = new Map(projectIds.flatMap(id => { const name = store.directory.project(id)?.full_name; return name === undefined ? [] : [[id, String(name)] as const]; }));
+  const folded = (id: string) => names.get(id)!.toLowerCase();
+  const projectRows = all.filter(row => row.owner_project != null && names.has(String(row.owner_project)))
+    .map((row): Row => ({ ...row, owner_project_name: names.get(String(row.owner_project)) }))
+    .sort((a, b) => { const x = folded(String(a.owner_project)), y = folded(String(b.owner_project)); return x < y ? -1 : x > y ? 1 : 0; });
 
   // Pre-compute unique normalized prefixes across all projects represented in projectRows.
   const basePrefixes = new Map<string, string>();
@@ -758,6 +746,7 @@ export class SshAccess {
       kind: 'assistant',
       store: options.store,
       resolve: options.resolve,
+      verify: options.verify,
       live: options.live,
       key,
       computerKey: options.computerKey,
@@ -843,10 +832,12 @@ export class SshAccess {
     let size = 0;
     req.on('data', (chunk: Buffer) => { size += chunk.length; if (size <= 256 * 1024) chunks.push(chunk); });
     req.on('error', () => reply(400, { ok: false, error: 'invalid_request' }));
-    req.on('end', () => {
+    req.on('end', async () => {
       let input: any;
       try { input = size <= 256 * 1024 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null; } catch { input = null; }
       const id = typeof input?.target === 'string' ? input.target : '';
+      try { if(grant.kind==='assistant')await grant.verify?.(); }
+      catch { this.revoke(grant); reply(401,{ok:false,error:'ssh_grant_invalid'}); return; }
       const row = input ? this.target(grant, id) : null;
       const deny = () => { this.audit(grant, route + '.denied', id); reply(403, { ok: false, error: 'ssh_target_denied' }); };
       if (!row) return deny();
@@ -880,6 +871,15 @@ export class SshAccess {
     if (req.method !== 'GET' || !id || String(req.headers.upgrade ?? '').toLowerCase() !== 'bot-ssh-tunnel') { refuse(400, 'invalid_request'); return true; }
     const grant = this.grantOf(req);
     if (!grant) { refuse(401, 'ssh_grant_invalid'); return true; }
+    if(grant.kind==='assistant'&&grant.verify){
+      void Promise.resolve().then(grant.verify).then(()=>this.openTunnel(grant,id,socket,head,refuse))
+        .catch(()=>{this.revoke(grant);refuse(401,'ssh_grant_invalid');});
+      return true;
+    }
+    return this.openTunnel(grant,id,socket,head,refuse);
+  }
+
+  private openTunnel(grant: Grant, id: string, socket: Duplex, head: Buffer, refuse: (status:number,error:string)=>void): boolean {
     const row = this.target(grant, id);
     if (!row) { this.audit(grant, 'tunnel.denied', id); refuse(403, 'ssh_target_denied'); return true; }
     const relayNodeId = typeof row.relay_node === 'string' && row.relay_node.trim() ? row.relay_node.trim() : null;

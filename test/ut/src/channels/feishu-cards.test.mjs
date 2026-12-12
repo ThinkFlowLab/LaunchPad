@@ -198,10 +198,10 @@ test('buildFeishuCard blocks unsafe URLs, forged img_key, raw callbacks, nested 
   assert.ok(!serializedEmpty.includes('<at '), serializedEmpty);
 });
 
-test('interactive card engine supports views, paginated_list filtering/paging, followup actions and redaction', () => {
+test('interactive card engine supports views, paginated_list filtering/paging, followup actions and redaction', async () => {
   const redactor = s => s.replace(/TOP_SECRET_TOKEN/g, '[REDACTED]');
   const turn = new FeishuCardTurn('https://console.example.test', redactor);
-  const res = turn.execute({
+  const res = (await turn.execute({
     card: {
       header: { title: 'Items for TOP_SECRET_TOKEN', template: 'indigo' },
       elements: [{ tag: 'markdown', content: 'Shared banner' }],
@@ -241,7 +241,7 @@ test('interactive card engine supports views, paginated_list filtering/paging, f
         { id: 'refresh', label: 'Refresh', prompt: 'Re-check latest TOP_SECRET_TOKEN state', type: 'primary' },
       ],
     },
-  });
+  }));
 
   assert.equal(res.staged, true);
   assert.equal(res.interactive, true);
@@ -286,7 +286,7 @@ test('interactive card engine supports views, paginated_list filtering/paging, f
   assert.equal(follow.prompt, 'Re-check latest [REDACTED] state');
 
   // Clearing staged card works
-  assert.equal(turn.execute({ clear: true }).cleared, true);
+  assert.equal((await turn.execute({ clear: true })).cleared, true);
   assert.equal(turn.staged, null);
 });
 

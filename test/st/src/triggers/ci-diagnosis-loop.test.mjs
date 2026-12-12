@@ -6,11 +6,13 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 import { PublicBoards } from '../../../../dist/public-board/service.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
 import { executeTaskSubscriptionTool } from '../../../../dist/tasks/event-subscriptions.js';
 import { grantedWrites } from '../../../../dist/tasks/grants.js';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function agentFetch(base, path, token, { method = 'GET', body, headers = {} } = {}) {
   const res = await fetch(`${base}${path}`, {
@@ -87,9 +89,9 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   const acc = await account(admin);
   const repo = await repository(admin, acc.id, '9001');
   // Set capability_ceiling to 'issue' (strictly below 'develop'!) to prove analysis + dispatch + board write need NO code-write permission!
-  h.store.run("UPDATE policies SET enabled=1, development_enabled=0, capability_ceiling='issue' WHERE repository_id=?", repo.id);
-  h.store.run("INSERT OR REPLACE INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision,updated_at,updated_by) VALUES(?,1,1,'{}',1,'2026-12-06T00:00:00Z','admin')", repo.id);
-  h.store.run("INSERT OR REPLACE INTO github_actors(account_id,actor_id,login,updated_at) VALUES(?,'77777','launchpad[bot]','2026-12-06T00:00:00Z')", acc.id);
+  await seed(h.store, "UPDATE policies SET enabled=1, development_enabled=0, capability_ceiling='issue' WHERE repository_id=?", repo.id);
+  await seed(h.store, "INSERT OR REPLACE INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision,updated_at,updated_by) VALUES(?,1,1,'{}',1,'2026-12-06T00:00:00Z','admin')", repo.id);
+  await seed(h.store, "INSERT OR REPLACE INTO github_actors(account_id,actor_id,login,updated_at) VALUES(?,'77777','launchpad[bot]','2026-12-06T00:00:00Z')", acc.id);
 
   // Create full-scope & read-only Personal Agent API Tokens.
   const fullTokenRes = await admin('/api/identity/tokens', 'POST', { name: 'CI Admin Agent', expires_in_days: 30 });
@@ -262,19 +264,19 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   assert.equal(wh1.status, 200, JSON.stringify(wh1));
 
   // Verify exactly 1 AI diagnosis task was created with narrow grants & trigger facts.
-  const tasksAfterWh1 = h.store.all('SELECT * FROM tasks WHERE repository_id=?', repo.id);
+  const tasksAfterWh1 = copyAll(h.store, 'SELECT * FROM tasks WHERE repository_id=?', repo.id);
   assert.equal(tasksAfterWh1.length, 1);
   const diagTask = tasksAfterWh1[0];
   assert.equal(diagTask.kind, 'task.request');
-  assert.deepEqual(grantedWrites(h.store, diagTask.id), ['workflow_dispatch', 'board_data']);
-  assert.ok(!grantedWrites(h.store, diagTask.id).includes('pull_request'));
+  assert.deepEqual(await grantedWrites(h.store, diagTask.id), ['workflow_dispatch', 'board_data']);
+  assert.ok(!(await grantedWrites(h.store, diagTask.id)).includes('pull_request'));
 
   // 6. Simulate multi-round AI diagnosis loop using the real grantedTaskWrite & subscribe_event runtime!
   const redactor = new Redactor();
   redactor.add(fullToken);
   const callTool = (name, args) => grantedTaskWrite(
     h.store,
-    h.store.get('SELECT * FROM tasks WHERE id=?', diagTask.id),
+    copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', diagTask.id),
     redactor,
     async () => {},
     githubApiUrl,
@@ -283,7 +285,7 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   )(name, args);
 
   // Round 1: dispatch_workflow('rerun-1') -> run_id 91001 -> subscribe_event -> waiting_event
-  h.store.run("UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
+  await seed(h.store, "UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
   const r1Dispatch = await callTool('dispatch_workflow', {
     workflow: 'bench.yml',
     ref: 'bench-nullius',
@@ -295,14 +297,14 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   assert.equal(r1Dispatch.run_id, 91001);
   assert.equal(r1Dispatch.remaining_dispatches, 1);
 
-  assert.throws(
-    () => executeTaskSubscriptionTool(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', diagTask.id), 'subscribe_event', {
+  await assert.rejects(
+    () => executeTaskSubscriptionTool(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', diagTask.id), 'subscribe_event', {
       ...r1Dispatch.subscribe_hint,
       note: 'Wait for GAIA rerun 1',
     }, { actor: 'role:manager' }),
     err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
   );
-  h.store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", diagTask.id);
+  await seed(h.store, "UPDATE tasks SET status='waiting_event' WHERE id=?", diagTask.id);
 
   // Deliver signed workflow_run.completed webhook for rerun 1 (run_id 91001):
   // MUST wake diagTask AND MUST be skipped by the event trigger (skipped_bot_dispatched)!
@@ -318,11 +320,11 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
     },
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(whRerun1.status, 200, JSON.stringify(whRerun1));
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', diagTask.id).status, 'queued');
-  assert.equal(h.store.all('SELECT id FROM tasks WHERE repository_id=?', repo.id).length, 1);
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', diagTask.id).status, 'queued');
+  assert.equal(copyAll(h.store, 'SELECT id FROM tasks WHERE repository_id=?', repo.id).length, 1);
 
   // Round 2: dispatch_workflow('rerun-2') -> run_id 91002 -> subscribe_event -> waiting_event -> webhook wakes!
-  h.store.run("UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
+  await seed(h.store, "UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
   const r2Dispatch = await callTool('dispatch_workflow', {
     workflow: 'bench.yml',
     ref: 'bench-nullius',
@@ -334,14 +336,14 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   assert.equal(r2Dispatch.run_id, 91002);
   assert.equal(r2Dispatch.remaining_dispatches, 0);
 
-  assert.throws(
-    () => executeTaskSubscriptionTool(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', diagTask.id), 'subscribe_event', {
+  await assert.rejects(
+    () => executeTaskSubscriptionTool(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', diagTask.id), 'subscribe_event', {
       ...r2Dispatch.subscribe_hint,
       note: 'Wait for GAIA rerun 2',
     }, { actor: 'role:manager' }),
     err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
   );
-  h.store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", diagTask.id);
+  await seed(h.store, "UPDATE tasks SET status='waiting_event' WHERE id=?", diagTask.id);
 
   const whRerun2 = await h.hook(acc.path, acc.secret, 'del-gaia-rerun-2', {
     ...fullRunPayload,
@@ -355,11 +357,11 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
     },
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(whRerun2.status, 200, JSON.stringify(whRerun2));
-  assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?', diagTask.id).status, 'queued');
-  assert.equal(h.store.all('SELECT id FROM tasks WHERE repository_id=?', repo.id).length, 1);
+  assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', diagTask.id).status, 'queued');
+  assert.equal(copyAll(h.store, 'SELECT id FROM tasks WHERE repository_id=?', repo.id).length, 1);
 
   // Round 3: 3rd dispatch blocked by budget; secret board write blocked fail-closed; clean JSON succeeds & triggers 'bench'!
-  h.store.run("UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
+  await seed(h.store, "UPDATE tasks SET status='running' WHERE id=?", diagTask.id);
   const r3Blocked = await callTool('dispatch_workflow', {
     workflow: 'bench.yml',
     ref: 'bench-nullius',
@@ -389,9 +391,9 @@ test('E2E CI diagnosis loop (DigitalMate GAIA-165): Agent API config -> workflow
   assert.ok(pokeCount >= 1);
   assert.equal(readFileSync(join(boardDir, 'data', repo.id, 'gaia-analysis', 'latest.json'), 'utf8'), cleanDiagnosis);
 
-  const pendingExt = JSON.parse(
-    h.store.get("SELECT pending_trigger_json FROM public_board_extensions WHERE repository_id=? AND slug='bench'", repo.id).pending_trigger_json,
-  );
+  // The board extensions live in PostgreSQL.
+  const [extension] = await h.store.pg.sql`SELECT pending_trigger_json FROM public_board_extensions WHERE repository_id=${repo.id} AND slug='bench'`;
+  const pendingExt = JSON.parse(extension.pending_trigger_json);
   assert.equal(pendingExt.triggerKind, 'task_board_data');
 
   // Verify audit trails via Agent API v1!

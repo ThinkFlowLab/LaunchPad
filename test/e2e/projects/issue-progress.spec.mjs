@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { consoleSave } from '../helpers/console-save.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 async function fixture() {
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
   const h = await harness(undefined, manager), { admin, password } = await setup(h), a = await account(admin);
@@ -10,8 +11,8 @@ async function fixture() {
   await admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'develop' });
 
   const store = h.store;
-  const seedIssue = (repo, number, title, state = 'open', at = '2026-11-20T10:00:00.000Z') => {
-    store.run(
+  const seedIssue = async (repo, number, title, state = 'open', at = '2026-11-20T10:00:00.000Z') => {
+    await seed(store,
       `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
        VALUES(?,'issue',?,?,?,0,?,?,?,?)`,
       repo, number, title, state, at, at, at, at,
@@ -19,36 +20,31 @@ async function fixture() {
   };
 
   // #101: pr_opened
-  seedIssue('101', 101, 'Fix webhook retry backoff overflow', 'open', '2026-11-20T11:30:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 101, 'Fix webhook retry backoff overflow', 'open', '2026-11-20T11:30:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
     't-issue-101-dev', '101', 'task.request', 'pr_opened', '开发 Issue #101',
     JSON.stringify({ target: { type: 'issue', number: 101 }, executor_role: 'dev' }),
     JSON.stringify({ pr_number: 205, pr_url: 'https://github.com/org/repo/pull/205' }),
     101, '2026-11-20T11:00:00.000Z', '2026-11-20T11:30:00.000Z',
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-101-dev', JSON.stringify(['pull_request']), '2026-11-20T11:00:00.000Z');
-  store.run(
-    `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',205,'pr-205','999','101','bot/issue-101','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','t-issue-101-dev',0)`,
-  );
-  store.run(
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-101-dev', JSON.stringify(['pull_request']), '2026-11-20T11:00:00.000Z');
+  await seed(store, `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',205,'pr-205','999','101','bot/issue-101','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','t-issue-101-dev',0)`);
+  await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','ci:unit','unit','completed','success','https://github.com/org/repo/runs/1','2026-11-20T11:31:00.000Z')`,
   );
 
   // #102: developing
-  seedIssue('101', 102, 'Support custom timeout in runner config', 'open', '2026-11-20T11:20:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 102, 'Support custom timeout in runner config', 'open', '2026-11-20T11:20:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
     't-issue-102-dev', '101', 'task.request', 'implementing', '开发 Issue #102',
     JSON.stringify({ target: { type: 'issue', number: 102 }, executor_role: 'dev' }),
     102, '2026-11-20T11:10:00.000Z', '2026-11-20T11:20:00.000Z',
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-102-dev', JSON.stringify(['pull_request']), '2026-11-20T11:10:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-102-dev', JSON.stringify(['pull_request']), '2026-11-20T11:10:00.000Z');
 
   // #103: needs_information
-  seedIssue('101', 103, 'Login page intermittently shows blank card', 'open', '2026-11-20T11:15:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 103, 'Login page intermittently shows blank card', 'open', '2026-11-20T11:15:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
     't-issue-103-rev', '101', 'task.request', 'succeeded', '检视 Issue #103',
     JSON.stringify({ target: { type: 'issue', number: 103 }, executor_role: 'reviewer' }),
     JSON.stringify({
@@ -58,12 +54,11 @@ async function fixture() {
     }),
     103, '2026-11-20T11:05:00.000Z', '2026-11-20T11:15:00.000Z',
   );
-  store.run('INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-103-rev', JSON.stringify(['review']), '2026-11-20T11:05:00.000Z');
+  await seed(store, 'INSERT INTO task_write_grants VALUES(?,?,1,?)', 't-issue-103-rev', JSON.stringify(['review']), '2026-11-20T11:05:00.000Z');
 
   // #104: human_decision_required
-  seedIssue('101', 104, 'Migrate auth tokens to short-lived sessions', 'open', '2026-11-20T11:10:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 104, 'Migrate auth tokens to short-lived sessions', 'open', '2026-11-20T11:10:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
     't-issue-104-rev', '101', 'review.issue', 'succeeded', '检视 Issue #104',
     JSON.stringify({
       conclusion: 'human_decision_required',
@@ -72,33 +67,30 @@ async function fixture() {
     }),
     104, '2026-11-20T11:00:00.000Z', '2026-11-20T11:10:00.000Z',
   );
-  store.run(
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,decision,reason,created_at,decided_at)
+  await seed(store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,decision,reason,created_at,decided_at)
      VALUES('ev-104','101','k-104','review.published','review','issue',104,'Issue 检视已发布，结论为需要人决定：#104','{}','[]','101:issue:104','decided','ignore','检视结论为需要人决定，等待维护者确认方案后再开发','2026-11-20T11:10:00.000Z','2026-11-20T11:10:05.000Z')`,
   );
 
   // #105: blocked
-  seedIssue('101', 105, 'Adjust CI release workflow trigger', 'open', '2026-11-20T11:05:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,error_code,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 105, 'Adjust CI release workflow trigger', 'open', '2026-11-20T11:05:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,error_code,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
     't-issue-105-dev', '101', 'development.issue', 'waiting_permission', '开发 Issue #105', 'workflow_changes_not_confirmed',
     105, '2026-11-20T10:55:00.000Z', '2026-11-20T11:05:00.000Z',
   );
 
   // #106: skipped
-  seedIssue('101', 106, 'Question about local compose ports', 'open', '2026-11-20T11:00:00.000Z');
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+  await seedIssue('101', 106, 'Question about local compose ports', 'open', '2026-11-20T11:00:00.000Z');
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
     't-issue-106-rev', '101', 'review.issue', 'succeeded', '检视 Issue #106',
     JSON.stringify({ conclusion: 'no_code_change', recommendation: '文档已说明端口配置，无需修改代码。' }),
     106, '2026-11-20T10:50:00.000Z', '2026-11-20T11:00:00.000Z',
   );
 
   // #107: closed
-  seedIssue('101', 107, 'Closed historical issue', 'closed', '2026-11-20T08:00:00.000Z');
+  await seedIssue('101', 107, 'Closed historical issue', 'closed', '2026-11-20T08:00:00.000Z');
 
   // Foreign repo #201
-  seedIssue('202', 201, 'Secret repo issue', 'open', '2026-11-20T11:00:00.000Z');
+  await seedIssue('202', 201, 'Secret repo issue', 'open', '2026-11-20T11:00:00.000Z');
 
   return { h, admin, password };
 }

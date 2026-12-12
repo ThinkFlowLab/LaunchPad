@@ -1,3 +1,4 @@
+import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import { fail, HttpError, randomId, type Json } from '../core/security.js';
 import { superAdmin, repository, type Actor } from '../app/auth.js';
@@ -158,97 +159,16 @@ export function storedProposalFiles(files: SkillVersionFile[]): Array<{ path: st
 /** Abort handles of the pairings a start call is currently executing in this process. */
 const activeControllers = new Map<string, AbortController>();
 
-/**
- * Ensures the pairing tables exist (idempotent startup migration) and fails orphaned pairings
- * closed: a pairing executes synchronously inside one HTTP request, so any `pending` or `running`
- * row found at store initialization is a crash leftover. The write-back event lands on the
- * candidate's trail with the failure, and the candidate stays `evaluating` for the promotion gate.
- */
-export function skillCandidateEvalsStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS skill_candidate_evals(
-      id TEXT PRIMARY KEY,
-      candidate_id TEXT NOT NULL REFERENCES skill_candidates(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      skill_id TEXT NOT NULL,
-      set_id TEXT NOT NULL REFERENCES eval_sets(id) ON DELETE CASCADE,
-      model_id TEXT NOT NULL,
-      model_name TEXT NOT NULL,
-      split TEXT CHECK(split IS NULL OR split IN ('train','validation','test')),
-      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','completed','failed','cancelled')),
-      baseline_version INTEGER NOT NULL CHECK(baseline_version >= 1),
-      tasks_total INTEGER NOT NULL DEFAULT 0,
-      tasks_skipped INTEGER NOT NULL DEFAULT 0,
-      baseline_scored INTEGER NOT NULL DEFAULT 0,
-      baseline_failed INTEGER NOT NULL DEFAULT 0,
-      baseline_passed INTEGER NOT NULL DEFAULT 0,
-      baseline_score_sum REAL,
-      candidate_scored INTEGER NOT NULL DEFAULT 0,
-      candidate_failed INTEGER NOT NULL DEFAULT 0,
-      candidate_passed INTEGER NOT NULL DEFAULT 0,
-      candidate_score_sum REAL,
-      coverage REAL,
-      baseline_complete REAL,
-      candidate_complete REAL,
-      baseline_valid REAL,
-      candidate_valid REAL,
-      error TEXT,
-      created_at TEXT NOT NULL,
-      created_by TEXT,
-      started_at TEXT,
-      finished_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS skill_candidate_evals_candidate ON skill_candidate_evals(candidate_id, created_at);
-    CREATE INDEX IF NOT EXISTS skill_candidate_evals_repository ON skill_candidate_evals(repository_id, created_at);
-    CREATE TABLE IF NOT EXISTS skill_candidate_eval_results(
-      id TEXT PRIMARY KEY,
-      eval_id TEXT NOT NULL REFERENCES skill_candidate_evals(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL,
-      split TEXT NOT NULL CHECK(split IN ('train','validation','test')),
-      arm TEXT NOT NULL CHECK(arm IN ('baseline','candidate')),
-      status TEXT NOT NULL CHECK(status IN ('scored','skipped','failed')),
-      passed INTEGER,
-      score REAL,
-      layers TEXT,
-      observed TEXT,
-      error TEXT,
-      started_at TEXT NOT NULL,
-      finished_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS skill_candidate_eval_results_eval ON skill_candidate_eval_results(eval_id, started_at);
-    CREATE INDEX IF NOT EXISTS skill_candidate_eval_results_task ON skill_candidate_eval_results(task_id);
-    CREATE TABLE IF NOT EXISTS skill_candidate_eval_usage(
-      id TEXT PRIMARY KEY,
-      eval_id TEXT NOT NULL REFERENCES skill_candidate_evals(id) ON DELETE CASCADE,
-      task_id TEXT,
-      arm TEXT NOT NULL CHECK(arm IN ('baseline','candidate')),
-      model_id TEXT NOT NULL,
-      model_name TEXT NOT NULL,
-      request_id TEXT NOT NULL,
-      requested_at TEXT NOT NULL,
-      duration_ms INTEGER,
-      http_status INTEGER,
-      state TEXT NOT NULL CHECK(state IN ('received','failed','timeout','cancelled')),
-      input_tokens INTEGER,
-      output_tokens INTEGER,
-      cached_input_tokens INTEGER,
-      currency TEXT,
-      input_per_million REAL,
-      output_per_million REAL,
-      cache_per_million REAL,
-      cost REAL,
-      error TEXT
-    );
-    CREATE INDEX IF NOT EXISTS skill_candidate_eval_usage_eval ON skill_candidate_eval_usage(eval_id, requested_at);
-  `);
-  const interrupted = store.all("SELECT * FROM skill_candidate_evals WHERE status IN ('pending','running') AND finished_at IS NULL");
-  if (!interrupted.length) return;
-  for (const row of interrupted) {
-    store.run("UPDATE skill_candidate_evals SET status='failed', error='eval_run_interrupted', finished_at=? WHERE id=? AND status IN ('pending','running')",
-      nowIso(), String(row.id));
-    recordSkillCandidateEvent(store, String(row.candidate_id), 'eval_finished', 'evaluating',
-      { eval_id: String(row.id), status: 'failed', error: 'eval_run_interrupted' }, 'system:init');
-  }
+// A synchronous request does not survive restart. Persist each interruption and its audit event atomically.
+export async function skillCandidateEvalsStorage(store: Store): Promise<void> {
+  await store.pg.transaction(async sql => {
+    const interrupted = await sql`UPDATE skill_candidate_evals SET status='failed', error='eval_run_interrupted',
+      finished_at=${nowIso()} WHERE status IN ('pending','running') AND finished_at IS NULL RETURNING id,candidate_id`;
+    for (const row of interrupted) {
+      await recordSkillCandidateEvent(store, String(row.candidate_id), 'eval_finished', 'evaluating',
+        { eval_id: String(row.id), status: 'failed', error: 'eval_run_interrupted' }, 'system:init');
+    }
+  });
 }
 
 /**
@@ -376,35 +296,35 @@ function toPairUsageSummary(row: Row): SkillCandidateEvalUsageSummary {
   };
 }
 
-function requireCandidate(store: Store, repositoryId: string, skillId: string, candidateId: string): SkillCandidateDetail {
+async function requireCandidate(store: Store, repositoryId: string, skillId: string, candidateId: string): Promise<SkillCandidateDetail> {
   // includeContent stays off for reads: only the start path needs the stored files.
-  return getSkillCandidate(store, repositoryId, skillId, candidateId, { includeContent: false });
+  return await getSkillCandidate(store, repositoryId, skillId, candidateId, { includeContent: false });
 }
 
-function requireEval(store: Store, candidateId: string, evalId: string): Row {
+async function requireEval(store: Store, candidateId: string, evalId: string): Promise<Row> {
   if (typeof evalId !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(evalId)) fail(404, 'eval_pairing_not_found', 'eval_id');
-  const row = store.get('SELECT * FROM skill_candidate_evals WHERE id=? AND candidate_id=?', evalId, candidateId);
+  const row = await oldSql(store.pg).get('SELECT * FROM skill_candidate_evals WHERE id=? AND candidate_id=?', evalId, candidateId);
   if (!row) fail(404, 'eval_pairing_not_found', 'eval_id');
   return row!;
 }
 
-function requireEvalSet(store: Store, setId: unknown, repositoryId: string): Row {
+async function requireEvalSet(store: Store, setId: unknown, repositoryId: string): Promise<Row> {
   if (typeof setId !== 'string' || !setId || setId.includes('\0')) fail(400, 'eval_invalid_set_id', 'set_id');
-  const set = store.get('SELECT * FROM eval_sets WHERE id=?', setId as string);
+  const set = await oldSql(store.pg).get('SELECT * FROM eval_sets WHERE id=?', setId as string);
   if (!set) fail(404, 'eval_set_not_found', 'set_id');
   // A pairing borrows a bank of one repository: the candidate's repository must match the set's.
   if (String(set!.repository_id) !== repositoryId) fail(400, 'eval_set_repository_mismatch', 'set_id');
   return set!;
 }
 
-function insertPairResult(
+async function insertPairResult(
   store: Store,
   evalId: string,
   task: { id: string; split: EvalSplit },
   arm: SkillCandidateEvalArm,
   result: { status: 'scored' | 'skipped' | 'failed'; passed?: boolean; score?: number; layers?: EvalScoreLayer[]; observed?: Json; error?: string; started: string },
-): void {
-  store.run(
+): Promise<void> {
+  await oldSql(store.pg).run(
     `INSERT INTO skill_candidate_eval_results(id,eval_id,task_id,split,arm,status,passed,score,layers,observed,error,started_at,finished_at)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     randomId(), evalId, task.id, task.split, arm, result.status,
@@ -417,11 +337,11 @@ function insertPairResult(
   );
 }
 
-function pairUsageRow(store: Store, evalId: string, arm: SkillCandidateEvalArm, taskId: string, model: RuntimeModel, outcome: EvalCompletionOutcome): void {
+async function pairUsageRow(store: Store, evalId: string, arm: SkillCandidateEvalArm, taskId: string, model: RuntimeModel, outcome: EvalCompletionOutcome): Promise<void> {
   const tokens = outcome.ok ? outcome.usage : { input_tokens: null, output_tokens: null, cached_input_tokens: null };
   const pricing = model.pricing;
   const cost = evalCost(pricing, tokens);
-  store.run(
+  await oldSql(store.pg).run(
     `INSERT INTO skill_candidate_eval_usage(id,eval_id,task_id,arm,model_id,model_name,request_id,requested_at,duration_ms,http_status,state,
       input_tokens,output_tokens,cached_input_tokens,currency,input_per_million,output_per_million,cache_per_million,cost,error)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -447,39 +367,39 @@ async function executePairTask(
   const started = nowIso();
   if (!evalHasContract(task.expected)) {
     // No legal contract: nothing to measure, so neither arm spends a model call on it.
-    for (const arm of SKILL_CANDIDATE_EVAL_ARMS) insertPairResult(store, evalId, task, arm, { status: 'skipped', started });
+    for (const arm of SKILL_CANDIDATE_EVAL_ARMS) await insertPairResult(store, evalId, task, arm, { status: 'skipped', started });
     return;
   }
   for (const arm of SKILL_CANDIDATE_EVAL_ARMS) {
     if (signal.aborted) return; // cancelled between arms: finished results stay, the rest never runs
     const outcome = await evalModelCompletion(model, evalPairingPrompt(task.prompt, task.context, blocks[arm]), signal);
-    pairUsageRow(store, evalId, arm, task.id, model, outcome);
+    await pairUsageRow(store, evalId, arm, task.id, model, outcome);
     if (outcome.ok) {
       const observed = observedFromCompletion(outcome.text);
       // The contract was verified above, so the score is non-null here; a null would mean the two
       // parses disagree, which is a runner fault and fails the whole pairing rather than faking a result.
       const score = scoreEvalTask(task.expected, observed);
       if (!score) throw new Error('eval_contract_drift');
-      insertPairResult(store, evalId, task, arm, {
+      await insertPairResult(store, evalId, task, arm, {
         status: 'scored', passed: score.passed, score: score.score, layers: score.layers, observed, started,
       });
       continue;
     }
     if (outcome.state === 'cancelled') return; // the pairing was cancelled mid-task: the usage stays, no result row
-    insertPairResult(store, evalId, task, arm, { status: 'failed', error: outcome.error, started });
+    await insertPairResult(store, evalId, task, arm, { status: 'failed', error: outcome.error, started });
   }
 }
 
 interface ArmCounters { scored: number; failed: number; passed: number; scoreSum: number }
 
-function armCounters(store: Store, evalId: string, arm: SkillCandidateEvalArm): ArmCounters {
-  const row = store.get(
+async function armCounters(store: Store, evalId: string, arm: SkillCandidateEvalArm): Promise<ArmCounters> {
+  const row = (await oldSql(store.pg).get(
     `SELECT count(*) AS total,
       sum(CASE WHEN status='scored' THEN 1 ELSE 0 END) AS scored,
       sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
       sum(CASE WHEN status='scored' AND passed=1 THEN 1 ELSE 0 END) AS passed,
       coalesce(sum(CASE WHEN status='scored' THEN score ELSE 0 END),0) AS score_sum
-     FROM skill_candidate_eval_results WHERE eval_id=? AND arm=?`, evalId, arm)!;
+     FROM skill_candidate_eval_results WHERE eval_id=? AND arm=?`, evalId, arm))!;
   return {
     scored: Number(row.scored ?? 0),
     failed: Number(row.failed ?? 0),
@@ -489,12 +409,12 @@ function armCounters(store: Store, evalId: string, arm: SkillCandidateEvalArm): 
 }
 
 /** Writes the outcome back onto the candidate entity: one `eval_finished` event with the summary. */
-function recordEvalOutcome(store: Store, evalId: string, actor: string): void {
-  const row = store.get('SELECT * FROM skill_candidate_evals WHERE id=?', evalId);
+async function recordEvalOutcome(store: Store, evalId: string, actor: string): Promise<void> {
+  const row = await oldSql(store.pg).get('SELECT * FROM skill_candidate_evals WHERE id=?', evalId);
   if (!row) return;
-  const baseline = armCounters(store, evalId, 'baseline');
-  const candidate = armCounters(store, evalId, 'candidate');
-  recordSkillCandidateEvent(store, String(row.candidate_id), 'eval_finished', 'evaluating', {
+  const baseline = await armCounters(store, evalId, 'baseline');
+  const candidate = await armCounters(store, evalId, 'candidate');
+  await recordSkillCandidateEvent(store, String(row.candidate_id), 'eval_finished', 'evaluating', {
     eval_id: evalId,
     status: String(row.status),
     ...(row.error ? { error: String(row.error) } : {}),
@@ -504,35 +424,35 @@ function recordEvalOutcome(store: Store, evalId: string, actor: string): void {
   }, actor);
 }
 
-function markEvalFailed(store: Store, evalId: string, error: string): void {
-  const updated = store.run(
+async function markEvalFailed(store: Store, evalId: string, error: string): Promise<void> {
+  const updated = await oldSql(store.pg).run(
     "UPDATE skill_candidate_evals SET status='failed', error=?, finished_at=? WHERE id=? AND status IN ('pending','running')",
     error.slice(0, 500), nowIso(), evalId,
   );
-  if (updated.changes) recordEvalOutcome(store, evalId, 'system:runner');
+  if (updated.changes) await recordEvalOutcome(store, evalId, 'system:runner');
 }
 
 /** Writes the progress counters, and — for a pairing that finished its loop — the aggregates. */
-function finalizePairEval(store: Store, evalId: string): void {
-  store.transaction(() => {
-    const row = store.get('SELECT status FROM skill_candidate_evals WHERE id=?', evalId);
+async function finalizePairEval(store: Store, evalId: string): Promise<void> {
+  await store.pg.transaction(async () => {
+    const row = await oldSql(store.pg).get('SELECT status FROM skill_candidate_evals WHERE id=? FOR UPDATE', evalId);
     if (!row) return;
     const status = String(row.status);
     if (status !== 'running' && status !== 'cancelled') return;
-    const skipped = Number(store.get("SELECT count(DISTINCT task_id) AS n FROM skill_candidate_eval_results WHERE eval_id=? AND status='skipped'", evalId)?.n ?? 0);
-    const baseline = armCounters(store, evalId, 'baseline');
-    const candidate = armCounters(store, evalId, 'candidate');
+    const skipped = Number((await oldSql(store.pg).get("SELECT count(DISTINCT task_id) AS n FROM skill_candidate_eval_results WHERE eval_id=? AND status='skipped'", evalId))?.n ?? 0);
+    const baseline = await armCounters(store, evalId, 'baseline');
+    const candidate = await armCounters(store, evalId, 'candidate');
     const shared = `
       tasks_skipped=?, baseline_scored=?, baseline_failed=?, baseline_passed=?, baseline_score_sum=?,
       candidate_scored=?, candidate_failed=?, candidate_passed=?, candidate_score_sum=?`;
     const args = [skipped, baseline.scored, baseline.failed, baseline.passed, baseline.scoreSum,
       candidate.scored, candidate.failed, candidate.passed, candidate.scoreSum];
     if (status === 'running') {
-      const total = Number(store.get('SELECT tasks_total FROM skill_candidate_evals WHERE id=?', evalId)?.tasks_total ?? 0);
+      const total = Number((await oldSql(store.pg).get('SELECT tasks_total FROM skill_candidate_evals WHERE id=?', evalId))?.tasks_total ?? 0);
       const contracted = total - skipped;
       const baselineAggregates = evalRunAggregates({ total, scored: baseline.scored, skipped, failed: baseline.failed, scoreSum: baseline.scoreSum });
       const candidateAggregates = evalRunAggregates({ total, scored: candidate.scored, skipped, failed: candidate.failed, scoreSum: candidate.scoreSum });
-      store.run(
+      await oldSql(store.pg).run(
         `UPDATE skill_candidate_evals SET status='completed', finished_at=?, coverage=?, baseline_complete=?, candidate_complete=?,
           baseline_valid=?, candidate_valid=?, ${shared} WHERE id=? AND status='running'`,
         nowIso(), total > 0 ? contracted / total : null,
@@ -541,12 +461,12 @@ function finalizePairEval(store: Store, evalId: string): void {
       );
     } else {
       // A cancelled pairing measures nothing: progress counters stay, aggregates stay NULL.
-      store.run(
+      await oldSql(store.pg).run(
         `UPDATE skill_candidate_evals SET finished_at=coalesce(finished_at,?), ${shared} WHERE id=? AND status='cancelled'`,
         nowIso(), ...args, evalId,
       );
     }
-    recordEvalOutcome(store, evalId, 'system:runner');
+    await recordEvalOutcome(store, evalId, 'system:runner');
   });
 }
 
@@ -564,7 +484,7 @@ export async function startSkillCandidateEval(
   input: { set_id?: unknown; model_id?: unknown; split?: unknown },
   actor: string,
 ): Promise<SkillCandidateEvalSummary> {
-  const candidate = getSkillCandidate(store, repositoryId, skillId, candidateId);
+  const candidate = await getSkillCandidate(store, repositoryId, skillId, candidateId);
   if (candidate.status !== 'draft') fail(409, 'skill_candidate_not_draft', 'status');
 
   // Re-validate the stored proposal end to end instead of trusting what was declared at generation
@@ -586,22 +506,22 @@ export async function startSkillCandidateEval(
     fail(409, 'skill_candidate_content_drift', 'candidate_id');
   }
 
-  const set = requireEvalSet(store, input.set_id, repositoryId);
+  const set = await requireEvalSet(store, input.set_id, repositoryId);
   const split = input.split === undefined || input.split === null ? null : parseEvalSplit(input.split);
-  if (evalRunRosterCount(store, String(set.id), split) < 1) fail(400, 'eval_run_no_tasks', 'set_id');
+  if (await evalRunRosterCount(store, String(set.id), split) < 1) fail(400, 'eval_run_no_tasks', 'set_id');
 
   // The baseline is the skill's current latest_version, snapshotted onto the pairing. A stale
   // proposal (the skill moved after the draft was created) would compare the variant against a
   // version it was not derived from — refused instead of silently re-anchored.
-  const { skill } = getSkill(store, repositoryId, skillId, { include_content: false });
+  const { skill } = await getSkill(store, repositoryId, skillId, { include_content: false });
   const baselineVersion = Number(skill.latest_version);
   if (candidate.base_version !== baselineVersion) {
     fail(409, 'skill_candidate_base_stale', 'base_version', { base_version: candidate.base_version, latest_version: baselineVersion });
   }
-  const baseline = getSkillVersion(store, repositoryId, skillId, baselineVersion).version;
+  const baseline = (await getSkillVersion(store, repositoryId, skillId, baselineVersion)).version;
 
-  const model = resolveRunModel(store, repositoryId, input.model_id);
-  const modelRow = store.get('SELECT * FROM models WHERE id=?', model.model_id);
+  const model = await resolveRunModel(store, repositoryId, input.model_id);
+  const modelRow = await oldSql(store.pg).get('SELECT * FROM models WHERE id=?', model.model_id);
   if (!modelRow) fail(409, 'eval_model_unavailable', 'model_id');
   // The model opens before anything is written: a configuration broken after the draft was created
   // fails this request closed and leaves no half-created pairing and no moved candidate.
@@ -613,25 +533,25 @@ export async function startSkillCandidateEval(
     return fail(409, 'eval_model_unavailable', 'model_id', { reason });
   }
 
-  const roster = evalRunRoster(store, String(set.id), split);
+  const roster = await evalRunRoster(store, String(set.id), split);
   const id = randomId();
-  store.transaction(() => {
-    store.run(
+  await store.pg.transaction(async () => {
+    await beginSkillCandidateEvaluation(store, repositoryId, skillId, candidateId, {
+      eval_id: id, set_id: String(set.id), model_id: model.model_id, model_name: model.model_name,
+      split, baseline_version: baselineVersion, tasks_total: roster.length,
+    }, actor);
+    await oldSql(store.pg).run(
       `INSERT INTO skill_candidate_evals(id,candidate_id,repository_id,skill_id,set_id,model_id,model_name,split,status,baseline_version,tasks_total,created_at,created_by)
        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       id, candidateId, repositoryId, skillId, String(set.id), model.model_id, model.model_name, split, 'pending',
       baselineVersion, roster.length, nowIso(), actor,
     );
-    beginSkillCandidateEvaluation(store, repositoryId, skillId, candidateId, {
-      eval_id: id, set_id: String(set.id), model_id: model.model_id, model_name: model.model_name,
-      split, baseline_version: baselineVersion, tasks_total: roster.length,
-    }, actor);
     store.audit(actor, 'skill_candidate_eval.started', id, repositoryId);
   });
-  const transitioned = store.transaction(() => {
-    const current = store.get('SELECT status FROM skill_candidate_evals WHERE id=?', id);
+  const transitioned = await store.pg.transaction(async () => {
+    const current = await oldSql(store.pg).get('SELECT status FROM skill_candidate_evals WHERE id=? FOR UPDATE', id);
     if (!current || String(current.status) !== 'pending') return false;
-    store.run("UPDATE skill_candidate_evals SET status='running', started_at=? WHERE id=? AND status='pending'", nowIso(), id);
+    await oldSql(store.pg).run("UPDATE skill_candidate_evals SET status='running', started_at=? WHERE id=? AND status='pending'", nowIso(), id);
     return true;
   });
   if (!transitioned) fail(409, 'eval_pairing_not_pending', 'eval_id');
@@ -649,45 +569,45 @@ export async function startSkillCandidateEval(
   try {
     for (const item of roster) {
       if (controller.signal.aborted) break;
-      if (String(store.get('SELECT status FROM skill_candidate_evals WHERE id=?', id)?.status) !== 'running') break;
-      const task = getEvalTask(store, String(item.id));
+      if (String((await oldSql(store.pg).get('SELECT status FROM skill_candidate_evals WHERE id=?', id))?.status) !== 'running') break;
+      const task = await getEvalTask(store, String(item.id));
       await executePairTask(store, id, task, { baseline: baselineBlock, candidate: candidateBlock }, runtime, controller.signal);
     }
   } catch (error) {
     // A runner fault fails the whole pairing; per-task failures are results, never exceptions.
     const detail = error instanceof Error ? error.message.replace(/\s+/g, ' ').slice(0, 300) : String(error);
-    store.transaction(() => markEvalFailed(store, id, 'eval_run_error: ' + detail));
-    return toEvalSummary(requireEval(store, candidateId, id));
+    await store.pg.transaction(async () => await markEvalFailed(store, id, 'eval_run_error: ' + detail));
+    return toEvalSummary(await requireEval(store, candidateId, id));
   } finally {
     activeControllers.delete(id);
   }
-  finalizePairEval(store, id);
-  return toEvalSummary(requireEval(store, candidateId, id));
+  await finalizePairEval(store, id);
+  return toEvalSummary(await requireEval(store, candidateId, id));
 }
 
-export function getSkillCandidateEval(
+export async function getSkillCandidateEval(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   evalId: string,
-): SkillCandidateEvalSummary {
-  requireCandidate(store, repositoryId, skillId, candidateId);
-  return toEvalSummary(requireEval(store, candidateId, evalId));
+): Promise<SkillCandidateEvalSummary> {
+  await requireCandidate(store, repositoryId, skillId, candidateId);
+  return toEvalSummary(await requireEval(store, candidateId, evalId));
 }
 
-export function listSkillCandidateEvals(
+export async function listSkillCandidateEvals(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   options: { offset?: number; limit?: number } = {},
-): { candidate_id: string; evals: SkillCandidateEvalSummary[]; total: number; next_offset: number | null } {
-  requireCandidate(store, repositoryId, skillId, candidateId);
-  const total = Number(store.get('SELECT count(*) AS n FROM skill_candidate_evals WHERE candidate_id=?', candidateId)?.n ?? 0);
+): Promise<{ candidate_id: string; evals: SkillCandidateEvalSummary[]; total: number; next_offset: number | null }> {
+  await requireCandidate(store, repositoryId, skillId, candidateId);
+  const total = Number((await oldSql(store.pg).get('SELECT count(*) AS n FROM skill_candidate_evals WHERE candidate_id=?', candidateId))?.n ?? 0);
   const offset = Math.max(0, options.offset ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const rows = store.all(
+  const rows = await oldSql(store.pg).all(
     'SELECT * FROM skill_candidate_evals WHERE candidate_id=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
     candidateId, limit, offset,
   );
@@ -695,42 +615,42 @@ export function listSkillCandidateEvals(
   return { candidate_id: candidateId, evals, total, next_offset: offset + evals.length < total ? offset + evals.length : null };
 }
 
-export function cancelSkillCandidateEval(
+export async function cancelSkillCandidateEval(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   evalId: string,
   actor: string,
-): SkillCandidateEvalSummary {
-  requireCandidate(store, repositoryId, skillId, candidateId);
-  const row = requireEval(store, candidateId, evalId);
+): Promise<SkillCandidateEvalSummary> {
+  await requireCandidate(store, repositoryId, skillId, candidateId);
+  const row = await requireEval(store, candidateId, evalId);
   const status = String(row.status);
   if (status !== 'pending' && status !== 'running') fail(409, 'eval_pairing_not_cancellable', 'eval_id');
-  store.transaction(() => {
-    const current = store.get('SELECT status FROM skill_candidate_evals WHERE id=?', evalId);
+  await store.pg.transaction(async () => {
+    const current = await oldSql(store.pg).get('SELECT status FROM skill_candidate_evals WHERE id=? FOR UPDATE', evalId);
     if (!current || !['pending', 'running'].includes(String(current.status))) fail(409, 'eval_pairing_not_cancellable', 'eval_id');
-    store.run("UPDATE skill_candidate_evals SET status='cancelled', error='eval_run_cancelled', finished_at=? WHERE id=?", nowIso(), evalId);
+    await oldSql(store.pg).run("UPDATE skill_candidate_evals SET status='cancelled', error='eval_run_cancelled', finished_at=? WHERE id=?", nowIso(), evalId);
     store.audit(actor, 'skill_candidate_eval.cancelled', evalId, repositoryId);
   });
   // Aborts the in-flight completion of a start call executing this pairing in this process; the
   // loop notices the cancelled row at its next checkpoint and finalizes the progress counters.
   activeControllers.get(evalId)?.abort();
-  return getSkillCandidateEval(store, repositoryId, skillId, candidateId, evalId);
+  return await getSkillCandidateEval(store, repositoryId, skillId, candidateId, evalId);
 }
 
-export function getSkillCandidateEvalReport(
+export async function getSkillCandidateEvalReport(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   evalId: string,
-): Json {
-  requireCandidate(store, repositoryId, skillId, candidateId);
-  const row = requireEval(store, candidateId, evalId);
+): Promise<Json> {
+  await requireCandidate(store, repositoryId, skillId, candidateId);
+  const row = await requireEval(store, candidateId, evalId);
   // Results are paired per task: two arms, separately recorded, never merged into one number.
   const pairs = new Map<string, { task_id: string; split: EvalSplit; baseline: SkillCandidateEvalResultSummary | null; candidate: SkillCandidateEvalResultSummary | null }>();
-  for (const result of store.all('SELECT * FROM skill_candidate_eval_results WHERE eval_id=? ORDER BY started_at, id', evalId)) {
+  for (const result of (await oldSql(store.pg).all('SELECT * FROM skill_candidate_eval_results WHERE eval_id=? ORDER BY started_at, id', evalId))) {
     const summary = toPairResultSummary(result);
     let pair = pairs.get(summary.task_id);
     if (!pair) {
@@ -739,8 +659,8 @@ export function getSkillCandidateEvalReport(
     }
     pair[summary.arm] = summary;
   }
-  const usageTotals = (arm: SkillCandidateEvalArm): Json => {
-    const totals = store.get(
+  const usageTotals = async (arm: SkillCandidateEvalArm): Promise<Json> => {
+    const totals = (await oldSql(store.pg).get(
       `SELECT count(*) AS calls,
         sum(CASE WHEN state='received' THEN 1 ELSE 0 END) AS received,
         sum(CASE WHEN state='failed' THEN 1 ELSE 0 END) AS failed_calls,
@@ -751,11 +671,11 @@ export function getSkillCandidateEvalReport(
         sum(cached_input_tokens) AS cached_input_tokens,
         sum(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END) AS calls_without_usage,
         sum(duration_ms) AS duration_ms
-       FROM skill_candidate_eval_usage WHERE eval_id=? AND arm=?`, evalId, arm)!;
+       FROM skill_candidate_eval_usage WHERE eval_id=? AND arm=?`, evalId, arm))!;
     const number = (value: unknown): number | null => value === null || value === undefined ? null : Number(value);
-    const costs = store.all(
+    const costs = (await oldSql(store.pg).all(
       'SELECT currency, sum(cost) AS amount FROM skill_candidate_eval_usage WHERE eval_id=? AND arm=? AND cost IS NOT NULL GROUP BY currency ORDER BY currency', evalId, arm,
-    ).map(costRow => ({ currency: String(costRow.currency), amount: Number(costRow.amount) }));
+    )).map(costRow => ({ currency: String(costRow.currency), amount: Number(costRow.amount) }));
     return {
       calls: Number(totals.calls ?? 0),
       received: number(totals.received),
@@ -773,23 +693,23 @@ export function getSkillCandidateEvalReport(
   return {
     eval: toEvalSummary(row),
     results: [...pairs.values()],
-    usage: { baseline: usageTotals('baseline'), candidate: usageTotals('candidate') },
-    usage_rows: store.all('SELECT * FROM skill_candidate_eval_usage WHERE eval_id=? ORDER BY requested_at, id', evalId).map(toPairUsageSummary),
+    usage: { baseline: await usageTotals('baseline'), candidate: await usageTotals('candidate') },
+    usage_rows: (await oldSql(store.pg).all('SELECT * FROM skill_candidate_eval_usage WHERE eval_id=? ORDER BY requested_at, id', evalId)).map(toPairUsageSummary),
   };
 }
 
-export function getSkillCandidateEvalResult(
+export async function getSkillCandidateEvalResult(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   evalId: string,
   resultId: string,
-): SkillCandidateEvalResultDetail {
-  requireCandidate(store, repositoryId, skillId, candidateId);
-  requireEval(store, candidateId, evalId);
+): Promise<SkillCandidateEvalResultDetail> {
+  await requireCandidate(store, repositoryId, skillId, candidateId);
+  await requireEval(store, candidateId, evalId);
   if (typeof resultId !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(resultId)) fail(404, 'eval_pairing_result_not_found', 'result_id');
-  const row = store.get('SELECT * FROM skill_candidate_eval_results WHERE id=? AND eval_id=?', resultId, evalId);
+  const row = await oldSql(store.pg).get('SELECT * FROM skill_candidate_eval_results WHERE id=? AND eval_id=?', resultId, evalId);
   if (!row) fail(404, 'eval_pairing_result_not_found', 'result_id');
   return toPairResultDetail(row!);
 }
@@ -851,27 +771,27 @@ export async function skillCandidateEvalsApi(store: Store, user: Actor, method: 
   const evalId = match[5];
   if (!evalId) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return listSkillCandidateEvals(store, repo, skillId, candidateId, pairingPage(url)) as unknown as Json;
+    return await listSkillCandidateEvals(store, repo, skillId, candidateId, pairingPage(url)) as unknown as Json;
   }
   const sub = match[6];
   if (!sub) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getSkillCandidateEval(store, repo, skillId, candidateId, evalId) as unknown as Json;
+    return await getSkillCandidateEval(store, repo, skillId, candidateId, evalId) as unknown as Json;
   }
   if (sub === 'report') {
     if (match[7]) return fail(404, 'not_found');
     if (method !== 'GET') return fail(405, 'method_not_allowed');
-    return getSkillCandidateEvalReport(store, repo, skillId, candidateId, evalId) as unknown as Json;
+    return await getSkillCandidateEvalReport(store, repo, skillId, candidateId, evalId) as unknown as Json;
   }
   if (sub === 'cancel') {
     if (match[7]) return fail(404, 'not_found');
     if (method !== 'POST') return fail(405, 'method_not_allowed');
-    return cancelSkillCandidateEval(store, repo, skillId, candidateId, evalId, user.id) as unknown as Json;
+    return await cancelSkillCandidateEval(store, repo, skillId, candidateId, evalId, user.id) as unknown as Json;
   }
   if (sub === 'results') {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     if (!match[7]) return fail(404, 'eval_pairing_result_not_found', 'result_id');
-    return getSkillCandidateEvalResult(store, repo, skillId, candidateId, evalId, match[7]!) as unknown as Json;
+    return await getSkillCandidateEvalResult(store, repo, skillId, candidateId, evalId, match[7]!) as unknown as Json;
   }
   return fail(404, 'not_found');
 }

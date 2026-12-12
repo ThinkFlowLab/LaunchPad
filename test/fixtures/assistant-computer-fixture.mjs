@@ -8,11 +8,11 @@ import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
 import { AssistantComputers } from '../../manager/assistant-computers.mjs';
 import { Projects } from '../../manager/projects.mjs';
 import { createManagerServer } from '../../manager/server.mjs';
 import { FakeDocker } from './fake-docker.mjs';
+import { managerDatabase } from './manager-database.mjs';
 import { ManagerClient } from '../../dist/projects/service.js';
 import { assistantFile } from '../../runner/assistant-files.mjs';
 
@@ -92,10 +92,11 @@ export async function assistantManager(t) {
     } catch (error) { return { ok: false, error: 'runner_operation_failed', detail: `${input.type} ${input.path ?? ''}: ${error.message}` }; }
     return { ok: false, error: 'runner_operation_failed' };
   };
-  const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
+  const db = await managerDatabase(t);
+  const projects = new Projects({ db, data: directory, docker, deployment: 'fixture', image: 'approved' });
   const computers = new AssistantComputers({
     docker,
-    db: projects.db,
+    db,
     deployment: 'fixture',
     image: 'approved',
     homes,
@@ -103,7 +104,8 @@ export async function assistantManager(t) {
   });
   const token = randomBytes(32), created = createManagerServer({ projects, token, assistants: computers });
   created.server.listen(0, '127.0.0.1'); await new Promise(r => created.server.once('listening', r)); await created.recovered;
-  t.after(async () => { await new Promise(r => created.server.close(r)); projects.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  db.beforeClose(async () => { await new Promise(r => created.server.close(r)); await projects.trajectories.settle(); });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   return { manager: new ManagerClient('http://127.0.0.1:' + created.server.address().port, token), projects, computers, docker, homes, commands, directory,
     realHomes: await realpath(homes) };
 }

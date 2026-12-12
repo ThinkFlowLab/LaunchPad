@@ -1,12 +1,13 @@
+import { readPolicy } from '../projects/repo/configuration.js';
 import type { Store, Row } from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import { resolveExecutionConfig, storeExecutionConfig, type ExecutionConfigSection } from '../storage/execution-configs.js';
-import { atomic as withSavepoint } from '../storage/trajectories.js';
+import { readTask } from './repo/tasks.js';
 import { selectedModel } from '../agent/model.js';
 import { stop, TaskError } from '../agent/common.js';
-import { covers, projectCeiling, withinCeiling } from '../projects/ceiling.js';
+import { covers, currentCeiling, projectCeiling, withinCeiling } from '../projects/ceiling.js';
 import { resolveRules } from '../rules/service.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
 import { grantedWrites, effectiveWrites } from './grants.js';
 
 export interface TaskPermissions {
@@ -18,55 +19,47 @@ export interface TaskPermissions {
 
 const fullGithubReads = ['contents', 'issues', 'pull_requests', 'actions', 'checks', 'statuses', 'metadata'];
 
-export function taskConfiguration(store: Store, task: Row, sections?: readonly ExecutionConfigSection[]): any | null {
-  const row = store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task.id ?? '');
+// The frozen configurations (`task_execution_configs`) live in PostgreSQL; their blobs stay in the trajectory store.
+export async function taskConfiguration(store: Store, task: Row, sections?: readonly ExecutionConfigSection[]): Promise<any | null> {
+  const [row] = await store.pg.sql`SELECT snapshot FROM task_execution_configs WHERE task_id=${String(task.id ?? '')}`;
   return row ? resolveExecutionConfig(store, JSON.parse(row.snapshot), sections) : null;
 }
 
-export function captureTaskConfiguration(store: Store, id: string): void {
-  const task = store.get('SELECT * FROM tasks WHERE id=?', id);
+export async function captureTaskConfiguration(store: Store, id: string): Promise<void> {
+  // From PostgreSQL: the caller's transaction may have just created the task.
+  const task = await readTask(store, id);
   if (!task) return;
   try {
-    executionModel(store, task);
+    await executionModel(store, task);
   } catch (error) {
     if (!(error instanceof TaskError && error.state === 'waiting_configuration')) throw error;
   }
 }
 
 /** Capture once per explicitly adopted execution revision. Credentials are sealed, and omitted from public snapshots. */
-export function executionModel(store: Store, task: Row, _kind?: string) {
-  if (!task.id || !store.get('SELECT 1 FROM tasks WHERE id=?', task.id)) return selectedModel(store, task.repository_id);
-  let config = taskConfiguration(store, task, []);
+export async function executionModel(store: Store, task: Row, _kind?: string): Promise<ReturnType<typeof selectedModel>> {
+  if (!task.id || !(await store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(task.id)}`).length) return await selectedModel(store, task.repository_id, undefined, await readPolicy(store, task.repository_id) ?? {});
+  let config = await taskConfiguration(store, task, []);
   if (!config) {
-    const model = selectedModel(store, task.repository_id);
+    const policy = await readPolicy(store, task.repository_id);
+    const model = await selectedModel(store, task.repository_id, undefined, policy ?? {});
     const { key, ...metadata } = model;
     config = {
-      policy: store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id),
+      policy,
       work: String(task.kind ?? 'task.request'),
-      permissions: taskPermissions(store, task),
-      roles: roleConfiguration(store, task.repository_id),
+      permissions: await taskPermissions(store, task),
+      roles: await liveRoleConfiguration(store, task.repository_id),
       model: metadata,
       credentials: store.secrets.seal({ value: key }, 'task-model:' + task.id),
     };
-    withSavepoint(store.db, () => {
-      const { snapshot } = storeExecutionConfig(store, String(task.repository_id), config);
-      store.run(
-        'INSERT OR IGNORE INTO task_execution_configs VALUES(?,?,?,?)',
-        task.id,
-        taskInput(store, task.input).configuration_revision ?? 1,
-        snapshot,
-        new Date().toISOString(),
-      );
-    });
-    config = taskConfiguration(store, task, []);
+    const { snapshot } = await storeExecutionConfig(store, String(task.repository_id), config);
+    await store.pg.sql`INSERT INTO task_execution_configs (task_id, revision, snapshot)
+      VALUES (${String(task.id)}, ${taskInput(store, task.input).configuration_revision ?? 1}, ${snapshot}) ON CONFLICT DO NOTHING`;
+    config = await taskConfiguration(store, task, []);
   }
-  const current = store.get(
-    `SELECT * FROM models WHERE id=? AND (repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
-      (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=?))))`,
-    config.model.id,
-    task.repository_id,
-    task.repository_id,
-  );
+  const [current] = await store.pg.sql`SELECT * FROM models WHERE id=${config.model.id} AND (repository_id=${String(task.repository_id)}
+    OR (repository_id IS NULL AND (NOT models.restricted OR EXISTS
+      (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=${String(task.repository_id)}))))`;
   if (!current?.api_key) {
     stop('model_not_configured', 'waiting_configuration', `仓库 ${task.repository_id} 的固定模型已被删除、撤销凭据或撤销共享授权；不会自动切换模型。`);
   }
@@ -77,31 +70,30 @@ export function executionModel(store: Store, task: Row, _kind?: string) {
   return { ...config.model, key } as ReturnType<typeof selectedModel>;
 }
 
-export function supplementalInstructions(store: Store, task: Row): string[] {
-  return store
-    .all("SELECT data FROM task_history WHERE task_id=? AND type='supplemental_instruction' ORDER BY id DESC LIMIT 30", task.id)
+export async function supplementalInstructions(store: Store, task: Row): Promise<string[]> {
+  return (await store.pg.sql`SELECT data FROM task_history WHERE task_id=${String(task.id)} AND type='supplemental_instruction' ORDER BY id DESC LIMIT 30`)
     .reverse()
     .map(r => String(JSON.parse(r.data).instruction));
 }
 
-export function trustedTaskRuleFiles(store: Store, task: Row): { sha: string | null; files: Record<string, string> } | null {
-  const config = taskConfiguration(store, task, ['rule_files']);
+export async function trustedTaskRuleFiles(store: Store, task: Row): Promise<{ sha: string | null; files: Record<string, string> } | null> {
+  const config = await taskConfiguration(store, task, ['rule_files']);
   if (!config?.rule_files || config.rule_trusted !== true) return null;
   return { sha: config.rule_sha ?? null, files: config.rule_files };
 }
 
-export function executionRuleFiles(
+export async function executionRuleFiles(
   store: Store,
   task: Row,
   files: Record<string, string>,
   sha: string,
-): Record<string, string> {
-  const config = taskConfiguration(store, task, ['rule_files', 'rule_overrides']);
+): Promise<Record<string, string>> {
+  const config = await taskConfiguration(store, task, ['rule_files', 'rule_overrides']);
   if (!config) return files;
-  const save = () => withSavepoint(store.db, () => {
-    const { snapshot } = storeExecutionConfig(store, String(task.repository_id), config);
-    store.run('UPDATE task_execution_configs SET snapshot=? WHERE task_id=?', snapshot, task.id);
-  });
+  const save = async () => {
+    const { snapshot } = await storeExecutionConfig(store, String(task.repository_id), config);
+    await store.pg.sql`UPDATE task_execution_configs SET snapshot=${snapshot} WHERE task_id=${String(task.id)}`;
+  };
   if (config.rule_files && config.rule_trusted === true) {
     let updated = false;
     const next = { ...config.rule_files };
@@ -113,7 +105,7 @@ export function executionRuleFiles(
     }
     if (updated) {
       config.rule_files = next;
-      save();
+      await save();
     }
     return config.rule_files;
   }
@@ -121,7 +113,7 @@ export function executionRuleFiles(
   config.rule_files = files;
   config.rule_sha = sha;
   config.rule_trusted = true;
-  save();
+  await save();
   return files;
 }
 
@@ -142,16 +134,16 @@ function legacyKindWrites(kind: string, input: any): string[] {
  * Generic tasks (`task.request`) derive their GitHub deliveries solely from `task_write_grants` bounded by the ceiling and
  * source policies; legacy in-flight rows follow their historical kind bounded by the ceiling.
  */
-export function taskPermissions(store: Store, task: Row): TaskPermissions {
-  const ceiling = projectCeiling(store, task.repository_id);
+export async function taskPermissions(store: Store, task: Row): Promise<TaskPermissions> {
+  const ceiling = await currentCeiling(store, task.repository_id);
   const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
   const kind = String(task.kind ?? 'task.request');
   const adapter = typeof input?.event_adapter === 'string' ? String(input.event_adapter) : kind;
   const isEventAdapter = ['actions.failures', 'release.notes', 'release.observe', 'caretaking.evaluate'].includes(adapter);
   const isReleaseNotes = adapter === 'release.notes';
 
-  if (grantedWrites(store, String(task.id ?? ''))) {
-    const effective = adapter === 'actions.failures' ? [] : effectiveWrites(store, task);
+  if (await grantedWrites(store, String(task.id ?? ''))) {
+    const effective = adapter === 'actions.failures' ? [] : await effectiveWrites(store, task);
     const writes = isEventAdapter
       ? [...effective, ...(isReleaseNotes ? ['release_notes'] : [])]
       : [...(covers(ceiling, 'develop') || effective.includes('pull_request') ? ['code'] : []), ...effective];
@@ -165,7 +157,7 @@ export function taskPermissions(store: Store, task: Row): TaskPermissions {
   let base = kind === 'task.request' && !isEventAdapter
     ? (covers(ceiling, 'develop') ? ['code'] : [])
     : withinCeiling(ceiling, legacyKindWrites(kind, input));
-  const fixed = taskConfiguration(store, task, [])?.permissions?.writes;
+  const fixed = (await taskConfiguration(store, task, []))?.permissions?.writes;
   if (Array.isArray(fixed)) base = base.filter(w => fixed.includes(w));
   if (Array.isArray(input.manager?.writes)) {
     const managerSet = new Set(input.manager.writes as string[]);

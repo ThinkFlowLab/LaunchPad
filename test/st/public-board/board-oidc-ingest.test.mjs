@@ -9,7 +9,8 @@ import { harness, setup, account, repository } from '../../fixtures/helpers.mjs'
 import { PublicBoards } from '../../../dist/public-board/service.js';
 import { claimDueExtensionTriggers } from '../../../dist/public-board/extension-triggers.js';
 import { GITHUB_ACTIONS_OIDC_ISSUER } from '../../../dist/public-board/oidc.js';
-import { deleteProjectRecords } from '../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../dist/projects/removal.js';
+import { seed } from '../../fixtures/store.mjs';
 
 async function rawFetch(base, path, { method = 'GET', body, headers = {} } = {}) {
   const res = await fetch(`${base}${path}`, {
@@ -52,9 +53,11 @@ test('GitHub Actions OIDC board data ingest works end-to-end with discovery, sin
   const repoB = await repository(admin, acc.id, '102');
 
   // Make repoA installed & public so extension triggers are eligible
-  h.store.run(
-    `INSERT OR REPLACE INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,synced_at)
-     VALUES(?,?,?,?,0,1,?)`,
+  await seed(
+    h.store,
+    `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,private,installed,synced_at)
+     VALUES(?,?,?,?,0,1,?)
+     ON CONFLICT(account_id,repository_id) DO UPDATE SET full_name=excluded.full_name,owner_id=excluded.owner_id,private=0,installed=1,synced_at=excluded.synced_at`,
     acc.id,
     repoA.id,
     repoA.full_name,
@@ -169,7 +172,7 @@ test('GitHub Actions OIDC board data ingest works end-to-end with discovery, sin
   assert.equal(JSON.parse(readFileSync(storedPath, 'utf8')).score, 0.92);
 
   // Verify extension trigger queue contains oidc_ingest context and is claimable
-  const claimed = claimDueExtensionTriggers(h.store, Date.now() + 1000);
+  const claimed = await claimDueExtensionTriggers(h.store, Date.now() + 1000);
   assert.equal(claimed.length, 1);
   assert.equal(claimed[0].extension.slug, 'bench');
   assert.equal(claimed[0].triggerKind, 'oidc_ingest');
@@ -303,9 +306,9 @@ test('GitHub Actions OIDC board data ingest works end-to-end with discovery, sin
   assert.equal(delRule.status, 200);
 
   // 10. Project removal cleans up OIDC rules, uploads, board_data_rev, and on-disk data dir
-  deleteProjectRecords(h.store, repoA.id, { files: true });
+  await removeProjectRecords(h.store, repoA.id, { files: true });
   await boards.removeProject(repoA.id);
-  assert.equal(h.store.all('SELECT id FROM public_board_oidc_rules WHERE repository_id=?', repoA.id).length, 0);
-  assert.equal(h.store.all('SELECT id FROM public_board_oidc_uploads WHERE repository_id=?', repoA.id).length, 0);
+  assert.equal((await h.store.pg.sql`SELECT id FROM public_board_oidc_rules WHERE repository_id=${repoA.id}`).length, 0);
+  assert.equal((await h.store.pg.sql`SELECT id FROM public_board_oidc_uploads WHERE repository_id=${repoA.id}`).length, 0);
   assert.equal(existsSync(join(boardDir, 'data', repoA.id)), false);
 });

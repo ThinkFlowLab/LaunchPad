@@ -18,6 +18,8 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
+import type { Queryable } from '../db/database.js';
 import { fail, HttpError, randomId } from '../core/security.js';
 import { configuredRedactor, publicContent, redactEgress } from '../core/redaction.js';
 import { Redactor } from '../../runner/credential-redaction.mjs';
@@ -115,117 +117,13 @@ export function sanitizeCaretakingPayload<T>(store: Store, payload: T, extraSecr
   return deepCleaned;
 }
 
-/** Initializes the 6 lightweight SQLite index tables for repository overview & caretaking. */
-export function caretakingStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS project_caretaking_settings (
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      target_scores_json TEXT NOT NULL DEFAULT '{}',
-      schedule_id TEXT,
-      goals_revision INTEGER NOT NULL DEFAULT 1,
-      revision INTEGER NOT NULL DEFAULT 1,
-      updated_by TEXT,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS project_caretaking_runs (
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      task_id TEXT,
-      trigger_source TEXT NOT NULL,
-      status TEXT NOT NULL,
-      skip_reason TEXT,
-      base_branch TEXT,
-      head_sha TEXT,
-      overall_score INTEGER,
-      dim_scores_json TEXT,
-      findings_open_count INTEGER NOT NULL DEFAULT 0,
-      payload_path TEXT,
-      payload_sha256 TEXT,
-      payload_bytes INTEGER NOT NULL DEFAULT 0,
-      created_by TEXT,
-      created_at TEXT NOT NULL,
-      finished_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS caretaking_runs_repo_time
-      ON project_caretaking_runs(repository_id, created_at DESC, id DESC);
-    CREATE INDEX IF NOT EXISTS caretaking_runs_task
-      ON project_caretaking_runs(task_id) WHERE task_id IS NOT NULL;
-
-    CREATE TABLE IF NOT EXISTS project_caretaking_goals (
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL,
-      dimension_key TEXT,
-      status TEXT NOT NULL,
-      title TEXT NOT NULL,
-      target_date TEXT,
-      progress_pct INTEGER,
-      health_state TEXT,
-      latest_summary TEXT,
-      finding_fingerprint TEXT,
-      source_run_id TEXT,
-      last_evaluated_run_id TEXT,
-      payload_path TEXT NOT NULL,
-      payload_sha256 TEXT NOT NULL,
-      payload_bytes INTEGER NOT NULL DEFAULT 0,
-      revision INTEGER NOT NULL DEFAULT 1,
-      created_by TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS caretaking_goals_repo_status
-      ON project_caretaking_goals(repository_id, status, updated_at DESC);
-    CREATE UNIQUE INDEX IF NOT EXISTS caretaking_goals_repo_fingerprint
-      ON project_caretaking_goals(repository_id, finding_fingerprint)
-      WHERE finding_fingerprint IS NOT NULL AND status IN ('active', 'paused');
-
-    CREATE TABLE IF NOT EXISTS project_caretaking_goal_snapshots (
-      goal_id TEXT NOT NULL REFERENCES project_caretaking_goals(id) ON DELETE CASCADE,
-      run_id TEXT NOT NULL REFERENCES project_caretaking_runs(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      progress_pct INTEGER,
-      health_state TEXT,
-      evaluated_at TEXT NOT NULL,
-      PRIMARY KEY (goal_id, run_id)
-    );
-    CREATE INDEX IF NOT EXISTS caretaking_goal_snapshots_goal_time
-      ON project_caretaking_goal_snapshots(goal_id, evaluated_at DESC);
-
-    CREATE TABLE IF NOT EXISTS project_caretaking_goal_links (
-      goal_id TEXT NOT NULL REFERENCES project_caretaking_goals(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      object_type TEXT NOT NULL,
-      object_ref TEXT NOT NULL,
-      source TEXT NOT NULL,
-      object_state TEXT,
-      object_title TEXT,
-      relation_note TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (goal_id, object_type, object_ref)
-    );
-    CREATE INDEX IF NOT EXISTS caretaking_goal_links_repo_obj
-      ON project_caretaking_goal_links(repository_id, object_type, object_ref);
-
-    CREATE TABLE IF NOT EXISTS project_caretaking_findings (
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      fingerprint TEXT NOT NULL,
-      primary_ref TEXT NOT NULL,
-      dimension_key TEXT NOT NULL,
-      state TEXT NOT NULL,
-      snoozed_until TEXT,
-      dismiss_reason TEXT,
-      goal_id TEXT REFERENCES project_caretaking_goals(id) ON DELETE SET NULL,
-      first_run_id TEXT,
-      last_run_id TEXT,
-      updated_by TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (repository_id, fingerprint)
-    );
-    CREATE INDEX IF NOT EXISTS caretaking_findings_repo_ref
-      ON project_caretaking_findings(repository_id, dimension_key, primary_ref);
-  `);
+/**
+ * Caretaking's rows live in PostgreSQL (db/migrations/control/0020_project_operations.sql); payloads stay files under
+ * store.caretakingDir. Every write transaction of a project takes this lock first, so a run's commit, the goal edits and
+ * the finding triage of one project apply one at a time and each reads what the previous one committed.
+ */
+async function lockCaretaking(sql: Queryable, repositoryId: string): Promise<void> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'caretaking:' + repositoryId}, 0))`;
 }
 
 function assertSafeRepoId(repositoryId: string): string {
@@ -575,34 +473,22 @@ export function mapFindingStateRow(row: Row): CaretakingFindingStateRow {
 
 // --------------------------------------------------------------------------- Settings
 
-export function getCaretakingSettings(store: Store, repositoryId: string): CaretakingSettingsRow {
-  const row = store.get('SELECT * FROM project_caretaking_settings WHERE repository_id=?', repositoryId);
+export async function getCaretakingSettings(store: Store, repositoryId: string): Promise<CaretakingSettingsRow> {
+  const row = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_settings WHERE repository_id=?', repositoryId));
   return mapSettingsRow(repositoryId, row);
 }
 
-export function bumpGoalsRevision(store: Store, repositoryId: string, actorId: string | null = null): number {
+export async function bumpGoalsRevision(store: Store, repositoryId: string, actorId: string | null = null): Promise<number> {
   const now = new Date().toISOString();
-  const existing = store.get('SELECT goals_revision FROM project_caretaking_settings WHERE repository_id=?', repositoryId);
-  if (!existing) {
-    store.run(
-      `INSERT INTO project_caretaking_settings(repository_id,enabled,target_scores_json,schedule_id,goals_revision,revision,updated_by,updated_at)
-       VALUES(?,1,?,NULL,2,1,?,?)`,
-      repositoryId,
-      JSON.stringify(defaultTargetScores()),
-      actorId,
-      now,
-    );
-    return 2;
-  }
-  store.run(
-    'UPDATE project_caretaking_settings SET goals_revision=goals_revision+1,updated_at=? WHERE repository_id=?',
-    now,
-    repositoryId,
-  );
-  return Number(store.get('SELECT goals_revision FROM project_caretaking_settings WHERE repository_id=?', repositoryId)?.goals_revision ?? 2);
+  const [row] = await store.pg.sql`INSERT INTO project_caretaking_settings
+      (repository_id,enabled,target_scores_json,schedule_id,goals_revision,revision,updated_by,updated_at)
+    VALUES (${repositoryId},1,${JSON.stringify(defaultTargetScores())},NULL,2,1,${actorId},${now})
+    ON CONFLICT (repository_id) DO UPDATE SET goals_revision=project_caretaking_settings.goals_revision+1, updated_at=excluded.updated_at
+    RETURNING goals_revision`;
+  return Number(row!.goals_revision);
 }
 
-export function saveCaretakingSettings(
+export async function saveCaretakingSettings(
   store: Store,
   repositoryId: string,
   actorId: string,
@@ -612,10 +498,14 @@ export function saveCaretakingSettings(
     schedule_id?: string | null;
     expected_revision?: number;
   },
-): CaretakingSettingsRow {
+  /** Checks what the settings refer to (the plan they bind) in their transaction, after the lock. */
+  check?: (sql: Queryable) => Promise<void>,
+): Promise<CaretakingSettingsRow> {
   const now = new Date().toISOString();
-  return store.transaction(() => {
-    const existingRow = store.get('SELECT * FROM project_caretaking_settings WHERE repository_id=?', repositoryId);
+  return store.pg.transaction(async sql => {
+    await lockCaretaking(sql, repositoryId);
+    await check?.(sql);
+    const existingRow = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_settings WHERE repository_id=?', repositoryId));
     const current = mapSettingsRow(repositoryId, existingRow);
     if (input.expected_revision !== undefined && input.expected_revision !== current.revision) {
       return fail(409, 'caretaking_settings_revision_conflict');
@@ -639,9 +529,9 @@ export function saveCaretakingSettings(
       : current.schedule_id;
     const nextRevision = current.revision + 1;
     if (!existingRow) {
-      store.run(
+      (await oldSql(store.pg).run(
         `INSERT INTO project_caretaking_settings(repository_id,enabled,target_scores_json,schedule_id,goals_revision,revision,updated_by,updated_at)
-         VALUES(?,?,?,?,1,?,?,?)`,
+         VALUES(?,?,?,?,1,?,?,?) ON CONFLICT (repository_id) DO NOTHING`,
         repositoryId,
         nextEnabled ? 1 : 0,
         JSON.stringify(nextTargets),
@@ -649,9 +539,9 @@ export function saveCaretakingSettings(
         nextRevision,
         actorId,
         now,
-      );
+      ));
     } else {
-      const updated = store.run(
+      const updated = (await oldSql(store.pg).run(
         `UPDATE project_caretaking_settings
          SET enabled=?,target_scores_json=?,schedule_id=?,revision=?,updated_by=?,updated_at=?
          WHERE repository_id=? AND revision=?`,
@@ -663,52 +553,52 @@ export function saveCaretakingSettings(
         now,
         repositoryId,
         current.revision,
-      );
+      ));
       if (!updated.changes) return fail(409, 'caretaking_settings_revision_conflict');
     }
     store.audit(actorId, 'caretaking.settings.updated', repositoryId, repositoryId);
-    return getCaretakingSettings(store, repositoryId);
+    return (await getCaretakingSettings(store, repositoryId));
   });
 }
 
 // --------------------------------------------------------------------------- Runs
 
-export function getActiveCaretakingRun(store: Store, repositoryId: string): CaretakingRunRow | null {
-  const row = store.get(
+export async function getActiveCaretakingRun(store: Store, repositoryId: string): Promise<CaretakingRunRow | null> {
+  const row = (await oldSql(store.pg).get(
     `SELECT * FROM project_caretaking_runs
      WHERE repository_id=? AND status IN ('queued','running')
      ORDER BY created_at DESC, id DESC LIMIT 1`,
     repositoryId,
-  );
+  ));
   return row ? mapRunRow(row) : null;
 }
 
-export function getCaretakingRunByTask(store: Store, taskId: string): CaretakingRunRow | null {
-  const row = store.get('SELECT * FROM project_caretaking_runs WHERE task_id=? ORDER BY created_at DESC, id DESC LIMIT 1', taskId);
+export async function getCaretakingRunByTask(store: Store, taskId: string): Promise<CaretakingRunRow | null> {
+  const row = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_runs WHERE task_id=? ORDER BY created_at DESC, id DESC LIMIT 1', taskId));
   return row ? mapRunRow(row) : null;
 }
 
-export function getCaretakingRun(store: Store, repositoryId: string, runId: string): CaretakingRunRow | null {
+export async function getCaretakingRun(store: Store, repositoryId: string, runId: string): Promise<CaretakingRunRow | null> {
   if (!safeEntityIdPattern.test(runId)) return null;
-  const row = store.get('SELECT * FROM project_caretaking_runs WHERE id=? AND repository_id=?', runId, repositoryId);
+  const row = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_runs WHERE id=? AND repository_id=?', runId, repositoryId));
   return row ? mapRunRow(row) : null;
 }
 
-export function getLatestSucceededRun(store: Store, repositoryId: string): CaretakingRunRow | null {
-  const row = store.get(
+export async function getLatestSucceededRun(store: Store, repositoryId: string): Promise<CaretakingRunRow | null> {
+  const row = (await oldSql(store.pg).get(
     `SELECT * FROM project_caretaking_runs
      WHERE repository_id=? AND status='succeeded'
      ORDER BY created_at DESC, id DESC LIMIT 1`,
     repositoryId,
-  );
+  ));
   return row ? mapRunRow(row) : null;
 }
 
-export function listCaretakingRuns(
+export async function listCaretakingRuns(
   store: Store,
   repositoryId: string,
   options: { limit?: number; offset?: number; status?: CaretakingRunStatus } = {},
-): { runs: CaretakingRunRow[]; total: number; offset: number; limit: number; has_more: boolean } {
+): Promise<{ runs: CaretakingRunRow[]; total: number; offset: number; limit: number; has_more: boolean }> {
   const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 20)));
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
   const where = ['repository_id=?'];
@@ -718,18 +608,18 @@ export function listCaretakingRuns(
     args.push(options.status);
   }
   const clause = where.join(' AND ');
-  const total = Number(store.get(`SELECT count(*) AS n FROM project_caretaking_runs WHERE ${clause}`, ...args)?.n ?? 0);
-  const rows = store.all(
+  const total = Number((await oldSql(store.pg).get(`SELECT count(*) AS n FROM project_caretaking_runs WHERE ${clause}`, ...args))?.n ?? 0);
+  const rows = (await oldSql(store.pg).all(
     `SELECT * FROM project_caretaking_runs WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
     ...args,
     limit,
     offset,
-  );
+  ));
   const runs = rows.map(mapRunRow);
   return { runs, total, offset, limit, has_more: offset + runs.length < total };
 }
 
-export function ensureRunForTask(
+export async function ensureRunForTask(
   store: Store,
   repositoryId: string,
   taskId: string,
@@ -740,12 +630,15 @@ export function ensureRunForTask(
     baseBranch?: string | null;
     headSha?: string | null;
   } = {},
-): CaretakingRunRow {
-  const existing = getCaretakingRunByTask(store, taskId);
+): Promise<CaretakingRunRow> {
+  // One run per task: the task's lock makes the check and the insert one step for two callers.
+  return store.pg.transaction(async sql => {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'caretaking-run:' + taskId}, 0))`;
+  const existing = (await getCaretakingRunByTask(store, taskId));
   const now = new Date().toISOString();
   if (existing) {
     if (options.status || options.baseBranch !== undefined || options.headSha !== undefined) {
-      store.run(
+      (await oldSql(store.pg).run(
         `UPDATE project_caretaking_runs
          SET status=COALESCE(?,status), base_branch=COALESCE(?,base_branch), head_sha=COALESCE(?,head_sha)
          WHERE id=?`,
@@ -753,13 +646,13 @@ export function ensureRunForTask(
         options.baseBranch ?? null,
         options.headSha ?? null,
         existing.id,
-      );
-      return getCaretakingRun(store, repositoryId, existing.id)!;
+      ));
+      return (await getCaretakingRun(store, repositoryId, existing.id))!;
     }
     return existing;
   }
   const id = `cr_${randomId()}`;
-  store.run(
+  (await oldSql(store.pg).run(
     `INSERT INTO project_caretaking_runs(
       id,repository_id,task_id,trigger_source,status,base_branch,head_sha,created_by,created_at
     ) VALUES(?,?,?,?,?,?,?,?,?)`,
@@ -772,33 +665,29 @@ export function ensureRunForTask(
     options.headSha ?? null,
     options.createdBy ?? null,
     now,
-  );
-  return getCaretakingRun(store, repositoryId, id)!;
+  ));
+  return (await getCaretakingRun(store, repositoryId, id))!;
+  });
 }
 
-export function markCaretakingRunEnded(
+export async function markCaretakingRunEnded(
   store: Store,
   taskId: string,
   status: 'failed' | 'skipped',
   reason: string | null = null,
-): void {
-  const row = getCaretakingRunByTask(store, taskId);
-  if (!row || !['queued', 'running'].includes(row.status)) return;
-  const now = new Date().toISOString();
-  store.run(
-    'UPDATE project_caretaking_runs SET status=?,skip_reason=?,finished_at=? WHERE id=?',
-    status,
-    reason ? reason.slice(0, 500) : null,
-    now,
-    row.id,
-  );
+): Promise<void> {
+  const row = (await getCaretakingRunByTask(store, taskId));
+  if (!row) return;
+  // Only a run still queued or running ends here; one a commit finished meanwhile keeps its outcome.
+  await store.pg.sql`UPDATE project_caretaking_runs SET status=${status}, skip_reason=${reason ? reason.slice(0, 500) : null}, finished_at=${new Date().toISOString()}
+    WHERE id=${row.id} AND status IN ('queued','running')`;
 }
 
 /**
  * Atomically writes the immutable gzipped snapshot JSON to disk, then commits the run index, goal progress snapshots,
- * agent-detected goal links (respecting manual/agent_created/excluded links), and finding states in one SQLite transaction.
+ * agent-detected goal links (respecting manual/agent_created/excluded links), and finding states in one transaction.
  */
-export function commitCaretakingRunSucceeded(
+export async function commitCaretakingRunSucceeded(
   store: Store,
   repositoryId: string,
   runId: string,
@@ -808,7 +697,7 @@ export function commitCaretakingRunSucceeded(
     goalExcludedLinks?: Record<string, readonly { object_type: string; object_ref: string }[]>;
     nowMs?: number;
   } = {},
-): { run: CaretakingRunRow; snapshot: CaretakingRunSnapshot } {
+): Promise<{ run: CaretakingRunRow; snapshot: CaretakingRunSnapshot }> {
   const written = writeRunPayload(store, repositoryId, runId, snapshot, options.extraSecrets ?? []);
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = snapshot.evaluated_at || new Date(nowMs).toISOString();
@@ -816,9 +705,10 @@ export function commitCaretakingRunSucceeded(
   for (const dim of written.sanitized.dimensions) dimScores[dim.key] = dim.score;
 
   try {
-    const run = store.transaction(() => {
+    const run = await store.pg.transaction(async sql => {
+      await lockCaretaking(sql, repositoryId);
       const existingFindings = new Map<string, CaretakingFindingStateRow>();
-      for (const row of store.all('SELECT * FROM project_caretaking_findings WHERE repository_id=?', repositoryId)) {
+      for (const row of (await oldSql(store.pg).all('SELECT * FROM project_caretaking_findings WHERE repository_id=?', repositoryId))) {
         const mapped = mapFindingStateRow(row);
         existingFindings.set(mapped.fingerprint, mapped);
       }
@@ -854,7 +744,7 @@ export function commitCaretakingRunSucceeded(
             nextSnoozedUntil = null;
             nextDismissReason = null;
           }
-          store.run(
+          (await oldSql(store.pg).run(
             `UPDATE project_caretaking_findings
              SET primary_ref=?,dimension_key=?,state=?,snoozed_until=?,dismiss_reason=?,goal_id=?,last_run_id=?,updated_at=?
              WHERE repository_id=? AND fingerprint=?`,
@@ -868,9 +758,9 @@ export function commitCaretakingRunSucceeded(
             nowIso,
             repositoryId,
             finding.fingerprint,
-          );
+          ));
         } else {
-          store.run(
+          (await oldSql(store.pg).run(
             `INSERT INTO project_caretaking_findings(
               repository_id,fingerprint,primary_ref,dimension_key,state,snoozed_until,dismiss_reason,goal_id,first_run_id,last_run_id,updated_by,updated_at
             ) VALUES(?,?,?,?,'open',NULL,NULL,NULL,?,?,'system',?)`,
@@ -881,7 +771,7 @@ export function commitCaretakingRunSucceeded(
             runId,
             runId,
             nowIso,
-          );
+          ));
         }
         if (nextState === 'open') openFindingsCount++;
       }
@@ -889,16 +779,16 @@ export function commitCaretakingRunSucceeded(
       // Previously open findings no longer reported in this run are marked resolved.
       for (const existing of existingFindings.values()) {
         if (existing.state === 'open' && !reportedFingerprints.has(existing.fingerprint)) {
-          store.run(
+          (await oldSql(store.pg).run(
             `UPDATE project_caretaking_findings SET state='resolved',updated_at=? WHERE repository_id=? AND fingerprint=?`,
             nowIso,
             repositoryId,
             existing.fingerprint,
-          );
+          ));
         }
       }
 
-      store.run(
+      (await oldSql(store.pg).run(
         `UPDATE project_caretaking_runs
          SET status='succeeded',skip_reason=NULL,base_branch=?,head_sha=?,overall_score=?,dim_scores_json=?,
              findings_open_count=?,payload_path=?,payload_sha256=?,payload_bytes=?,finished_at=?
@@ -914,17 +804,17 @@ export function commitCaretakingRunSucceeded(
         nowIso,
         runId,
         repositoryId,
-      );
+      ));
 
       for (const assessment of written.sanitized.goal_assessments) {
-        const goalRow = store.get(
+        const goalRow = (await oldSql(store.pg).get(
           'SELECT id FROM project_caretaking_goals WHERE id=? AND repository_id=?',
           assessment.goal_id,
           repositoryId,
-        );
+        ));
         if (!goalRow) continue;
 
-        store.run(
+        (await oldSql(store.pg).run(
           `UPDATE project_caretaking_goals
            SET progress_pct=?,health_state=?,latest_summary=?,last_evaluated_run_id=?
            WHERE id=? AND repository_id=?`,
@@ -934,8 +824,8 @@ export function commitCaretakingRunSucceeded(
           runId,
           assessment.goal_id,
           repositoryId,
-        );
-        store.run(
+        ));
+        (await oldSql(store.pg).run(
           `INSERT INTO project_caretaking_goal_snapshots(goal_id,run_id,repository_id,progress_pct,health_state,evaluated_at)
            VALUES(?,?,?,?,?,?)
            ON CONFLICT(goal_id,run_id) DO UPDATE SET
@@ -946,7 +836,7 @@ export function commitCaretakingRunSucceeded(
           assessment.progress_pct,
           assessment.health_state,
           nowIso,
-        );
+        ));
 
         // Sync agent_detected links while preserving manual/agent_created links and strictly honoring excluded_links.
         const excludedSet = new Set(
@@ -961,15 +851,15 @@ export function commitCaretakingRunSucceeded(
           const pairKey = `${link.object_type}:${objectRef}`;
           if (excludedSet.has(pairKey)) continue;
           keepRefs.add(pairKey);
-          const existingLink = store.get(
+          const existingLink = (await oldSql(store.pg).get(
             'SELECT source FROM project_caretaking_goal_links WHERE goal_id=? AND object_type=? AND object_ref=?',
             assessment.goal_id,
             link.object_type,
             objectRef,
-          );
+          ));
           if (existingLink && existingLink.source !== 'agent_detected') {
             // Preserve manual / agent_created provenance; only refresh state/title when supplied.
-            store.run(
+            (await oldSql(store.pg).run(
               `UPDATE project_caretaking_goal_links
                SET object_state=COALESCE(?,object_state), object_title=COALESCE(?,object_title), updated_at=?
                WHERE goal_id=? AND object_type=? AND object_ref=?`,
@@ -979,9 +869,9 @@ export function commitCaretakingRunSucceeded(
               assessment.goal_id,
               link.object_type,
               objectRef,
-            );
+            ));
           } else {
-            store.run(
+            (await oldSql(store.pg).run(
               `INSERT INTO project_caretaking_goal_links(
                 goal_id,repository_id,object_type,object_ref,source,object_state,object_title,relation_note,updated_at
               ) VALUES(?,?,?,?,'agent_detected',?,?,?,?)
@@ -998,30 +888,30 @@ export function commitCaretakingRunSucceeded(
               link.title ?? null,
               link.relation.slice(0, 500),
               nowIso,
-            );
+            ));
           }
         }
         // Remove stale agent_detected links no longer detected in this run.
-        const currentDetected = store.all(
+        const currentDetected = (await oldSql(store.pg).all(
           `SELECT object_type,object_ref FROM project_caretaking_goal_links
            WHERE goal_id=? AND source='agent_detected'`,
           assessment.goal_id,
-        );
+        ));
         for (const row of currentDetected) {
           const pairKey = `${String(row.object_type)}:${String(row.object_ref)}`;
           if (!keepRefs.has(pairKey)) {
-            store.run(
+            (await oldSql(store.pg).run(
               `DELETE FROM project_caretaking_goal_links
                WHERE goal_id=? AND object_type=? AND object_ref=? AND source='agent_detected'`,
               assessment.goal_id,
-              row.object_type,
-              row.object_ref,
-            );
+              String(row.object_type),
+              String(row.object_ref),
+            ));
           }
         }
       }
 
-      return getCaretakingRun(store, repositoryId, runId)!;
+      return (await getCaretakingRun(store, repositoryId, runId))!;
     });
     return { run, snapshot: written.sanitized };
   } catch (error) {
@@ -1065,12 +955,12 @@ export interface CreateGoalInput {
   pinned_links?: { object_type: CaretakingLinkObjectType; object_ref: string; relation_note?: string | null }[];
 }
 
-export function createCaretakingGoal(
+export async function createCaretakingGoal(
   store: Store,
   repositoryId: string,
   actorId: string,
   input: CreateGoalInput,
-): { goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile; created: boolean } {
+): Promise<{ goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile; created: boolean }> {
   assertSafeRepoId(repositoryId);
   if (!goalKindSet.has(input.kind)) return fail(400, 'caretaking_goal_invalid', 'kind');
   const title = typeof input.title === 'string' ? input.title.trim() : '';
@@ -1091,12 +981,12 @@ export function createCaretakingGoal(
 
   // Idempotent adoption: if an active or paused goal already owns this finding_fingerprint, return it directly.
   if (fingerprint) {
-    const existingRow = store.get(
+    const existingRow = (await oldSql(store.pg).get(
       `SELECT * FROM project_caretaking_goals
        WHERE repository_id=? AND finding_fingerprint=? AND status IN ('active','paused')`,
       repositoryId,
       fingerprint,
-    );
+    ));
     if (existingRow) {
       const goal = mapGoalRow(existingRow);
       const definition = readGoalDefinitionPayload(store, goal.payload_path, goal.payload_sha256);
@@ -1149,26 +1039,27 @@ export function createCaretakingGoal(
     updated_at: now,
   };
 
-  // Write-once immutable file BEFORE committing SQLite pointer.
+  // Write-once immutable file BEFORE committing the row that points to it.
   const written = writeGoalDefinitionPayload(store, repositoryId, id, 1, definition);
   try {
-    const result = store.transaction(() => {
+    const result = await store.pg.transaction(async sql => {
+      await lockCaretaking(sql, repositoryId);
       if (fingerprint) {
-        const raced = store.get(
+        const raced = (await oldSql(store.pg).get(
           `SELECT * FROM project_caretaking_goals
            WHERE repository_id=? AND finding_fingerprint=? AND status IN ('active','paused')`,
           repositoryId,
           fingerprint,
-        );
+        ));
         if (raced) {
-          store.afterCommit(() => {
+          await store.pg.afterCommit(() => {
             try { removeFileBestEffort(written.path, store.caretakingDir); } catch { /* ignore */ }
           });
           const goal = mapGoalRow(raced);
           return { goal, definition: readGoalDefinitionPayload(store, goal.payload_path, goal.payload_sha256), created: false };
         }
       }
-      store.run(
+      (await oldSql(store.pg).run(
         `INSERT INTO project_caretaking_goals(
           id,repository_id,kind,dimension_key,status,title,target_date,progress_pct,health_state,latest_summary,
           finding_fingerprint,source_run_id,last_evaluated_run_id,payload_path,payload_sha256,payload_bytes,revision,
@@ -1188,9 +1079,9 @@ export function createCaretakingGoal(
         actorId,
         now,
         now,
-      );
+      ));
       for (const link of pinnedLinks) {
-        store.run(
+        (await oldSql(store.pg).run(
           `INSERT INTO project_caretaking_goal_links(
             goal_id,repository_id,object_type,object_ref,source,object_state,object_title,relation_note,updated_at
           ) VALUES(?,?,?,?,'manual',NULL,NULL,?,?)`,
@@ -1200,16 +1091,16 @@ export function createCaretakingGoal(
           link.object_ref,
           link.relation_note ?? null,
           now,
-        );
+        ));
       }
       if (fingerprint) {
-        const finding = store.get(
+        const finding = (await oldSql(store.pg).get(
           'SELECT 1 FROM project_caretaking_findings WHERE repository_id=? AND fingerprint=?',
           repositoryId,
           fingerprint,
-        );
+        ));
         if (finding) {
-          store.run(
+          (await oldSql(store.pg).run(
             `UPDATE project_caretaking_findings
              SET state='adopted',goal_id=?,snoozed_until=NULL,dismiss_reason=NULL,updated_by=?,updated_at=?
              WHERE repository_id=? AND fingerprint=?`,
@@ -1218,12 +1109,12 @@ export function createCaretakingGoal(
             now,
             repositoryId,
             fingerprint,
-          );
+          ));
         } else if (dimensionKey) {
           const primaryRef = normalizePrimaryRef(
             written.sanitized.source_evidence[0]?.ref || `repo:${dimensionKey}`,
           );
-          store.run(
+          (await oldSql(store.pg).run(
             `INSERT INTO project_caretaking_findings(
               repository_id,fingerprint,primary_ref,dimension_key,state,snoozed_until,dismiss_reason,goal_id,first_run_id,last_run_id,updated_by,updated_at
             ) VALUES(?,?,?,?,'adopted',NULL,NULL,?,?,?,?,?)`,
@@ -1236,12 +1127,12 @@ export function createCaretakingGoal(
             sourceRunId,
             actorId,
             now,
-          );
+          ));
         }
       }
-      bumpGoalsRevision(store, repositoryId, actorId);
+      (await bumpGoalsRevision(store, repositoryId, actorId));
       store.audit(actorId, 'caretaking.goal.created', id, repositoryId);
-      const createdRow = store.get('SELECT * FROM project_caretaking_goals WHERE id=?', id)!;
+      const createdRow = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_goals WHERE id=?', id))!;
       return { goal: mapGoalRow(createdRow), definition: written.sanitized, created: true };
     });
     return result;
@@ -1251,17 +1142,17 @@ export function createCaretakingGoal(
   }
 }
 
-export function getCaretakingGoal(store: Store, repositoryId: string, goalId: string): CaretakingGoalRow | null {
+export async function getCaretakingGoal(store: Store, repositoryId: string, goalId: string): Promise<CaretakingGoalRow | null> {
   if (!safeEntityIdPattern.test(goalId)) return null;
-  const row = store.get('SELECT * FROM project_caretaking_goals WHERE id=? AND repository_id=?', goalId, repositoryId);
+  const row = (await oldSql(store.pg).get('SELECT * FROM project_caretaking_goals WHERE id=? AND repository_id=?', goalId, repositoryId));
   return row ? mapGoalRow(row) : null;
 }
 
-export function listCaretakingGoals(
+export async function listCaretakingGoals(
   store: Store,
   repositoryId: string,
   filter: { status?: CaretakingGoalStatus | 'all'; kind?: CaretakingGoalKind } = {},
-): CaretakingGoalRow[] {
+): Promise<CaretakingGoalRow[]> {
   const where = ['repository_id=?'];
   const args: string[] = [repositoryId];
   if (filter.status && filter.status !== 'all') {
@@ -1272,32 +1163,32 @@ export function listCaretakingGoals(
     where.push('kind=?');
     args.push(filter.kind);
   }
-  return store.all(
+  return (await oldSql(store.pg).all(
     `SELECT * FROM project_caretaking_goals WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, id DESC`,
     ...args,
-  ).map(mapGoalRow);
+  )).map(mapGoalRow);
 }
 
-export function listGoalLinks(store: Store, repositoryId: string, goalId?: string): CaretakingGoalLinkRow[] {
+export async function listGoalLinks(store: Store, repositoryId: string, goalId?: string): Promise<CaretakingGoalLinkRow[]> {
   if (goalId) {
-    return store.all(
+    return (await oldSql(store.pg).all(
       'SELECT * FROM project_caretaking_goal_links WHERE repository_id=? AND goal_id=? ORDER BY updated_at DESC, object_type, object_ref',
       repositoryId,
       goalId,
-    ).map(mapGoalLinkRow);
+    )).map(mapGoalLinkRow);
   }
-  return store.all(
+  return (await oldSql(store.pg).all(
     'SELECT * FROM project_caretaking_goal_links WHERE repository_id=? ORDER BY updated_at DESC, goal_id, object_type, object_ref',
     repositoryId,
-  ).map(mapGoalLinkRow);
+  )).map(mapGoalLinkRow);
 }
 
-export function listGoalSnapshots(store: Store, goalId: string, limit = 24): CaretakingGoalSnapshotRow[] {
-  return store.all(
+export async function listGoalSnapshots(store: Store, goalId: string, limit = 24): Promise<CaretakingGoalSnapshotRow[]> {
+  return (await oldSql(store.pg).all(
     'SELECT * FROM project_caretaking_goal_snapshots WHERE goal_id=? ORDER BY evaluated_at DESC LIMIT ?',
     goalId,
     Math.max(1, Math.min(100, limit)),
-  ).map(mapGoalSnapshotRow);
+  )).map(mapGoalSnapshotRow);
 }
 
 export interface UpdateGoalDefinitionPatch {
@@ -1313,16 +1204,16 @@ export interface UpdateGoalDefinitionPatch {
 
 /**
  * Updates a goal definition by writing a brand-new immutable `r<rev+1>.json` file FIRST, then atomically switching
- * the SQLite pointer under optimistic locking (`WHERE revision=?`), and removing the old file only after commit.
+ * the row's pointer under optimistic locking (`WHERE revision=?`), and removing the old file only after commit.
  */
-export function updateCaretakingGoalDefinition(
+export async function updateCaretakingGoalDefinition(
   store: Store,
   repositoryId: string,
   goalId: string,
   actorId: string,
   patch: UpdateGoalDefinitionPatch,
-): { goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile } {
-  const existing = getCaretakingGoal(store, repositoryId, goalId);
+): Promise<{ goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile }> {
+  const existing = (await getCaretakingGoal(store, repositoryId, goalId));
   if (!existing) return fail(404, 'caretaking_goal_not_found');
   if (patch.expected_revision !== undefined && patch.expected_revision !== existing.revision) {
     return fail(409, 'caretaking_goal_revision_conflict');
@@ -1359,8 +1250,9 @@ export function updateCaretakingGoalDefinition(
   const oldPath = resolveUnderRoot(store.caretakingDir, existing.payload_path);
 
   try {
-    const goal = store.transaction(() => {
-      const updated = store.run(
+    const goal = await store.pg.transaction(async sql => {
+      await lockCaretaking(sql, repositoryId);
+      const updated = (await oldSql(store.pg).run(
         `UPDATE project_caretaking_goals
          SET title=?,target_date=?,dimension_key=?,payload_path=?,payload_sha256=?,payload_bytes=?,revision=?,updated_at=?
          WHERE id=? AND repository_id=? AND revision=?`,
@@ -1375,16 +1267,16 @@ export function updateCaretakingGoalDefinition(
         goalId,
         repositoryId,
         existing.revision,
-      );
+      ));
       if (!updated.changes) return fail(409, 'caretaking_goal_revision_conflict');
-      bumpGoalsRevision(store, repositoryId, actorId);
+      (await bumpGoalsRevision(store, repositoryId, actorId));
       store.audit(actorId, 'caretaking.goal.updated', goalId, repositoryId);
-      store.afterCommit(() => {
+      await store.pg.afterCommit(() => {
         try { removeFileBestEffort(oldPath); } catch (error) {
           console.error(`[caretaking] removing superseded goal definition ${existing.payload_path} failed:`, error);
         }
       });
-      return getCaretakingGoal(store, repositoryId, goalId)!;
+      return (await getCaretakingGoal(store, repositoryId, goalId))!;
     });
     return { goal, definition: written.sanitized };
   } catch (error) {
@@ -1393,34 +1285,35 @@ export function updateCaretakingGoalDefinition(
   }
 }
 
-/** Updates ONLY SQLite status (active | paused | achieved | archived) without rewriting the immutable JSON file. */
-export function updateCaretakingGoalStatus(
+/** Updates ONLY the row's status (active | paused | achieved | archived) without rewriting the immutable JSON file. */
+export async function updateCaretakingGoalStatus(
   store: Store,
   repositoryId: string,
   goalId: string,
   actorId: string,
   status: CaretakingGoalStatus,
   expectedRevision?: number,
-): CaretakingGoalRow {
+): Promise<CaretakingGoalRow> {
   if (!goalStatusSet.has(status)) return fail(400, 'caretaking_goal_status_invalid');
   const now = new Date().toISOString();
   try {
-    return store.transaction(() => {
-      const existing = getCaretakingGoal(store, repositoryId, goalId);
+    return await store.pg.transaction(async sql => {
+      await lockCaretaking(sql, repositoryId);
+      const existing = (await getCaretakingGoal(store, repositoryId, goalId));
       if (!existing) return fail(404, 'caretaking_goal_not_found');
       if (expectedRevision !== undefined && expectedRevision !== existing.revision) {
         return fail(409, 'caretaking_goal_revision_conflict');
       }
-      store.run(
+      (await oldSql(store.pg).run(
         'UPDATE project_caretaking_goals SET status=?,updated_at=? WHERE id=? AND repository_id=?',
         status,
         now,
         goalId,
         repositoryId,
-      );
+      ));
       if (existing.finding_fingerprint) {
         if (status === 'achieved') {
-          store.run(
+          (await oldSql(store.pg).run(
             `UPDATE project_caretaking_findings SET state='resolved',updated_by=?,updated_at=?
              WHERE repository_id=? AND fingerprint=? AND goal_id=?`,
             actorId,
@@ -1428,9 +1321,9 @@ export function updateCaretakingGoalStatus(
             repositoryId,
             existing.finding_fingerprint,
             goalId,
-          );
+          ));
         } else if (status === 'active' || status === 'paused') {
-          store.run(
+          (await oldSql(store.pg).run(
             `UPDATE project_caretaking_findings SET state='adopted',goal_id=?,updated_by=?,updated_at=?
              WHERE repository_id=? AND fingerprint=?`,
             goalId,
@@ -1438,22 +1331,23 @@ export function updateCaretakingGoalStatus(
             now,
             repositoryId,
             existing.finding_fingerprint,
-          );
+          ));
         }
       }
-      bumpGoalsRevision(store, repositoryId, actorId);
+      (await bumpGoalsRevision(store, repositoryId, actorId));
       store.audit(actorId, 'caretaking.goal.status_changed', `${goalId}:${status}`, repositoryId);
-      return getCaretakingGoal(store, repositoryId, goalId)!;
+      return (await getCaretakingGoal(store, repositoryId, goalId))!;
     });
   } catch (error) {
-    if (String((error as Error)?.message || '').includes('UNIQUE constraint failed')) {
+    // Reactivating a goal whose finding another active or paused goal adopted meanwhile.
+    if ((error as { code?: string; constraint_name?: string }).constraint_name === 'caretaking_goals_repo_fingerprint') {
       return fail(409, 'caretaking_finding_goal_conflict');
     }
     throw error;
   }
 }
 
-/** Pins/links or excludes an external object (Issue / PR / Task) on a goal, persisting into versioned JSON & SQLite index. */
+/** Pins/links or excludes an external object (Issue / PR / Task) on a goal, persisting into versioned JSON & the link rows. */
 export function normalizeCaretakingObjectRef(
   objectType: CaretakingLinkObjectType,
   rawRef: unknown,
@@ -1467,7 +1361,7 @@ export function normalizeCaretakingObjectRef(
   return canonical;
 }
 
-export function mutateCaretakingGoalLink(
+export async function mutateCaretakingGoalLink(
   store: Store,
   repositoryId: string,
   goalId: string,
@@ -1482,12 +1376,12 @@ export function mutateCaretakingGoalLink(
     relation_note?: string | null;
     expected_revision?: number;
   },
-): { goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile; links: CaretakingGoalLinkRow[] } {
+): Promise<{ goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile; links: CaretakingGoalLinkRow[] }> {
   if (!linkObjectTypeSet.has(input.object_type)) return fail(400, 'caretaking_goal_link_invalid', 'object_type');
   const ref = normalizeCaretakingObjectRef(input.object_type, input.object_ref);
   const source: CaretakingLinkSource = input.source && linkSourceSet.has(input.source) ? input.source : 'manual';
 
-  const existing = getCaretakingGoal(store, repositoryId, goalId);
+  const existing = (await getCaretakingGoal(store, repositoryId, goalId));
   if (!existing) return fail(404, 'caretaking_goal_not_found');
   if (input.expected_revision !== undefined && input.expected_revision !== existing.revision) {
     return fail(409, 'caretaking_goal_revision_conflict');
@@ -1543,8 +1437,9 @@ export function mutateCaretakingGoalLink(
   const written = writeGoalDefinitionPayload(store, repositoryId, goalId, nextRevision, nextDef);
   const oldPath = resolveUnderRoot(store.caretakingDir, existing.payload_path);
   try {
-    const goal = store.transaction(() => {
-      const updated = store.run(
+    const goal = await store.pg.transaction(async sql => {
+      await lockCaretaking(sql, repositoryId);
+      const updated = (await oldSql(store.pg).run(
         `UPDATE project_caretaking_goals
          SET payload_path=?,payload_sha256=?,payload_bytes=?,revision=?,updated_at=?
          WHERE id=? AND repository_id=? AND revision=?`,
@@ -1556,11 +1451,11 @@ export function mutateCaretakingGoalLink(
         goalId,
         repositoryId,
         existing.revision,
-      );
+      ));
       if (!updated.changes) return fail(409, 'caretaking_goal_revision_conflict');
 
       if (input.action === 'pin' || input.action === 'link') {
-        store.run(
+        (await oldSql(store.pg).run(
           `INSERT INTO project_caretaking_goal_links(
             goal_id,repository_id,object_type,object_ref,source,object_state,object_title,relation_note,updated_at
           ) VALUES(?,?,?,?,?,?,?,?,?)
@@ -1579,45 +1474,46 @@ export function mutateCaretakingGoalLink(
           input.object_title ?? null,
           input.relation_note ? String(input.relation_note).trim().slice(0, 500) : null,
           now,
-        );
+        ));
       } else {
-        store.run(
+        (await oldSql(store.pg).run(
           'DELETE FROM project_caretaking_goal_links WHERE goal_id=? AND object_type=? AND object_ref=?',
           goalId,
           input.object_type,
           ref,
-        );
+        ));
       }
 
-      bumpGoalsRevision(store, repositoryId, actorId);
+      (await bumpGoalsRevision(store, repositoryId, actorId));
       store.audit(actorId, `caretaking.goal.link_${input.action}`, `${goalId}:${input.object_type}:${ref}`, repositoryId);
-      store.afterCommit(() => {
+      await store.pg.afterCommit(() => {
         try { removeFileBestEffort(oldPath); } catch { /* orphan sweep cleans it */ }
       });
-      return getCaretakingGoal(store, repositoryId, goalId)!;
+      return (await getCaretakingGoal(store, repositoryId, goalId))!;
     });
-    return { goal, definition: written.sanitized, links: listGoalLinks(store, repositoryId, goalId) };
+    return { goal, definition: written.sanitized, links: (await listGoalLinks(store, repositoryId, goalId)) };
   } catch (error) {
     try { removeFileBestEffort(written.path); } catch { /* orphan sweep cleans it */ }
     throw error;
   }
 }
 
-export function deleteCaretakingGoal(
+export async function deleteCaretakingGoal(
   store: Store,
   repositoryId: string,
   goalId: string,
   actorId: string,
-): { deleted: true; id: string } {
-  const existing = getCaretakingGoal(store, repositoryId, goalId);
+): Promise<{ deleted: true; id: string }> {
+  const existing = (await getCaretakingGoal(store, repositoryId, goalId));
   if (!existing) return fail(404, 'caretaking_goal_not_found');
   const goalDir = resolveUnderRoot(store.caretakingDir, `${repositoryId}/goals/${goalId}`);
   const now = new Date().toISOString();
-  store.transaction(() => {
-    const current = getCaretakingGoal(store, repositoryId, goalId);
+  await store.pg.transaction(async sql => {
+    await lockCaretaking(sql, repositoryId);
+    const current = (await getCaretakingGoal(store, repositoryId, goalId));
     if (!current) return fail(404, 'caretaking_goal_not_found');
     if (current.finding_fingerprint) {
-      store.run(
+      (await oldSql(store.pg).run(
         `UPDATE project_caretaking_findings
          SET state='open',goal_id=NULL,updated_by=?,updated_at=?
          WHERE repository_id=? AND fingerprint=? AND goal_id=?`,
@@ -1626,12 +1522,12 @@ export function deleteCaretakingGoal(
         repositoryId,
         current.finding_fingerprint,
         goalId,
-      );
+      ));
     }
-    store.run('DELETE FROM project_caretaking_goals WHERE id=? AND repository_id=?', goalId, repositoryId);
-    bumpGoalsRevision(store, repositoryId, actorId);
+    (await oldSql(store.pg).run('DELETE FROM project_caretaking_goals WHERE id=? AND repository_id=?', goalId, repositoryId));
+    (await bumpGoalsRevision(store, repositoryId, actorId));
     store.audit(actorId, 'caretaking.goal.deleted', goalId, repositoryId);
-    store.afterCommit(() => {
+    await store.pg.afterCommit(() => {
       try { rmSync(goalDir, { recursive: true, force: true }); } catch (error) {
         console.error(`[caretaking] removing deleted goal directory ${goalId} failed:`, error);
       }
@@ -1642,14 +1538,14 @@ export function deleteCaretakingGoal(
 
 // --------------------------------------------------------------------------- Findings state table
 
-export function listCaretakingFindingStates(store: Store, repositoryId: string): CaretakingFindingStateRow[] {
-  return store.all(
+export async function listCaretakingFindingStates(store: Store, repositoryId: string): Promise<CaretakingFindingStateRow[]> {
+  return (await oldSql(store.pg).all(
     'SELECT * FROM project_caretaking_findings WHERE repository_id=? ORDER BY updated_at DESC, fingerprint ASC',
     repositoryId,
-  ).map(mapFindingStateRow);
+  )).map(mapFindingStateRow);
 }
 
-export function updateCaretakingFindingState(
+export async function updateCaretakingFindingState(
   store: Store,
   repositoryId: string,
   fingerprint: string,
@@ -1661,7 +1557,7 @@ export function updateCaretakingFindingState(
     primary_ref?: string;
     dimension_key?: CaretakingDimensionKey;
   },
-): CaretakingFindingStateRow {
+): Promise<CaretakingFindingStateRow> {
   const cleanFp = fingerprint.trim();
   if (!cleanFp || cleanFp.length > 180) return fail(400, 'caretaking_finding_invalid', 'fingerprint');
   if (!['open', 'dismissed', 'snoozed'].includes(patch.state) || !findingStateSet.has(patch.state)) {
@@ -1680,17 +1576,18 @@ export function updateCaretakingFindingState(
     : null;
   const now = new Date().toISOString();
 
-  return store.transaction(() => {
-    const existing = store.get(
+  return store.pg.transaction(async sql => {
+    await lockCaretaking(sql, repositoryId);
+    const existing = (await oldSql(store.pg).get(
       'SELECT * FROM project_caretaking_findings WHERE repository_id=? AND fingerprint=?',
       repositoryId,
       cleanFp,
-    );
+    ));
     if (!existing) {
       if (!patch.dimension_key || !dimensionKeySet.has(patch.dimension_key) || !patch.primary_ref?.trim()) {
         return fail(404, 'caretaking_finding_not_found');
       }
-      store.run(
+      (await oldSql(store.pg).run(
         `INSERT INTO project_caretaking_findings(
           repository_id,fingerprint,primary_ref,dimension_key,state,snoozed_until,dismiss_reason,goal_id,first_run_id,last_run_id,updated_by,updated_at
         ) VALUES(?,?,?,?,?,?,?,NULL,NULL,NULL,?,?)`,
@@ -1703,9 +1600,9 @@ export function updateCaretakingFindingState(
         dismissReason,
         actorId,
         now,
-      );
+      ));
     } else {
-      store.run(
+      (await oldSql(store.pg).run(
         `UPDATE project_caretaking_findings
          SET state=?,snoozed_until=?,dismiss_reason=?,updated_by=?,updated_at=?
          WHERE repository_id=? AND fingerprint=?`,
@@ -1716,15 +1613,15 @@ export function updateCaretakingFindingState(
         now,
         repositoryId,
         cleanFp,
-      );
+      ));
     }
-    bumpGoalsRevision(store, repositoryId, actorId);
+    (await bumpGoalsRevision(store, repositoryId, actorId));
     store.audit(actorId, `caretaking.finding.${patch.state}`, cleanFp, repositoryId);
-    const updated = store.get(
+    const updated = (await oldSql(store.pg).get(
       'SELECT * FROM project_caretaking_findings WHERE repository_id=? AND fingerprint=?',
       repositoryId,
       cleanFp,
-    )!;
+    ))!;
     return mapFindingStateRow(updated);
   });
 }
@@ -1736,40 +1633,39 @@ export function updateCaretakingFindingState(
  * always preserving in-flight runs, the latest succeeded run per repository, and any run referenced
  * by `source_run_id` of an active or paused goal.
  */
-export function pruneCaretakingRuns(
+export async function pruneCaretakingRuns(
   store: Store,
   options: { keepLatest?: number; beforeIso?: string | null; batchSize?: number } = {},
-): { count: number; bytes: number; failed: number } {
+): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
-  if (!store.hasTable('project_caretaking_runs')) return result;
   const keepLatest = Math.max(1, Math.floor(options.keepLatest ?? DEFAULT_KEEP_RUNS));
   const batchSize = Math.max(1, Math.floor(options.batchSize ?? 200));
   const beforeIso = options.beforeIso ?? null;
 
-  const repoRows = store.all('SELECT DISTINCT repository_id FROM project_caretaking_runs');
+  const repoRows = (await oldSql(store.pg).all('SELECT DISTINCT repository_id FROM project_caretaking_runs'));
   for (const repoRow of repoRows) {
     const repoId = String(repoRow.repository_id);
     const protectedIds = new Set<string>();
-    const latestSucceeded = store.get(
+    const latestSucceeded = (await oldSql(store.pg).get(
       `SELECT id FROM project_caretaking_runs WHERE repository_id=? AND status='succeeded' ORDER BY created_at DESC, id DESC LIMIT 1`,
       repoId,
-    );
+    ));
     if (latestSucceeded?.id) protectedIds.add(String(latestSucceeded.id));
 
-    for (const ref of store.all(
+    for (const ref of (await oldSql(store.pg).all(
       `SELECT DISTINCT source_run_id FROM project_caretaking_goals
        WHERE repository_id=? AND source_run_id IS NOT NULL AND status IN ('active','paused')`,
       repoId,
-    )) {
+    ))) {
       if (ref.source_run_id) protectedIds.add(String(ref.source_run_id));
     }
 
-    const allTerminal = store.all(
+    const allTerminal = (await oldSql(store.pg).all(
       `SELECT id, created_at, payload_path FROM project_caretaking_runs
        WHERE repository_id=? AND status IN ('succeeded','skipped','failed')
        ORDER BY created_at DESC, id DESC`,
       repoId,
-    );
+    ));
 
     const toPrune: { id: string; payload_path: string | null }[] = [];
     for (let i = 0; i < allTerminal.length; i++) {
@@ -1787,11 +1683,12 @@ export function pruneCaretakingRuns(
     for (const item of toPrune) {
       try {
         let removedBytes = 0;
-        store.transaction(() => {
-          store.run('DELETE FROM project_caretaking_runs WHERE id=? AND repository_id=?', item.id, repoId);
+        await store.pg.transaction(async sql => {
+          await lockCaretaking(sql, repoId);
+          (await oldSql(store.pg).run('DELETE FROM project_caretaking_runs WHERE id=? AND repository_id=?', item.id, repoId));
           if (item.payload_path) {
             const target = resolveUnderRoot(store.caretakingDir, item.payload_path);
-            store.afterCommit(() => {
+            await store.pg.afterCommit(() => {
               try {
                 const removed = removeFileBestEffort(target, store.caretakingDir);
                 removedBytes = removed.bytes;
@@ -1815,13 +1712,13 @@ export function pruneCaretakingRuns(
 
 /**
  * Sweeps unreferenced `runs/*.json.gz`, superseded/orphan `goals/<id>/r*.json`, and stale `.tmp` files
- * older than `graceMs` (default 1 hour). Never deletes anything referenced by SQLite or younger than `graceMs`.
+ * older than `graceMs` (default 1 hour). Never deletes anything a row references or younger than `graceMs`.
  */
-export function sweepOrphanCaretakingFiles(
+export async function sweepOrphanCaretakingFiles(
   store: Store,
   now = Date.now(),
   graceMs = 3600_000,
-): { count: number; bytes: number; failed: number } {
+): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
   const root = resolve(store.caretakingDir);
   if (!existsSync(root)) return result;
@@ -1837,15 +1734,9 @@ export function sweepOrphanCaretakingFiles(
 
   const cutoff = now - graceMs;
   const liveRunPaths = new Set(
-    store.hasTable('project_caretaking_runs')
-      ? store.all('SELECT payload_path FROM project_caretaking_runs WHERE payload_path IS NOT NULL').map(r => String(r.payload_path))
-      : [],
+    (await oldSql(store.pg).all('SELECT payload_path FROM project_caretaking_runs WHERE payload_path IS NOT NULL')).map(r => String(r.payload_path)),
   );
-  const liveGoalPaths = new Set(
-    store.hasTable('project_caretaking_goals')
-      ? store.all('SELECT payload_path FROM project_caretaking_goals').map(r => String(r.payload_path))
-      : [],
-  );
+  const liveGoalPaths = new Set((await oldSql(store.pg).all('SELECT payload_path FROM project_caretaking_goals')).map(r => String(r.payload_path)));
 
   const sweepFile = (fullPath: string, relPath: string, liveSet: Set<string>, isTmp: boolean) => {
     let st;

@@ -45,7 +45,7 @@ export function acpHarness<T>(spec: AgentSpec<T>, backend: string): NonNullable<
     if (access?.trustedCheckout === false && !product.launch.untrustedCheckout) {
       return stop('harness_permission_mismatch', 'waiting_configuration', '此 ACP 产品未声明可在外部 PR 或未合入分支中执行。');
     }
-    const model = (spec.model ?? executionModel(spec.store, spec.task)) as RuntimeModel;
+    const model = (spec.model ?? await executionModel(spec.store, spec.task)) as RuntimeModel;
     const workswarm = product.id === workswarmProductId;
     if (workswarm && model.protocol?.interface_type === 'openai-responses') {
       return stop('workswarm_model_protocol_unsupported', 'waiting_configuration', '请选择支持 Chat Completions 或 Anthropic Messages 的 WorkSwarm 模型。');
@@ -65,9 +65,14 @@ export function acpHarness<T>(spec: AgentSpec<T>, backend: string): NonNullable<
     let active: RunningContainerHarness<T> | undefined;
     let cancelReason: unknown;
     let cancelling: Promise<void> | undefined;
+    // Events arrive on the stream's data callback; their timeline rows are written one after another, so they keep the
+    // stream's order, and a failed write fails the turn. The turn waits for them before it returns.
+    let recorded: Promise<unknown> = Promise.resolve();
     const emit = (event: HarnessEvent) => {
-      const cleaned = spec.redactor.clean(event);
-      traceEvent(spec.store, spec.task.id, 'harness_event', cleaned, spec.task.trace_run_id, 'harness');
+      // Dated now: the queued write may run well after the event.
+      const cleaned = spec.redactor.clean(event), at = new Date();
+      recorded = recorded.then(() => traceEvent(spec.store, spec.task.id, 'harness_event', cleaned, spec.task.trace_run_id, 'harness', [], at));
+      recorded.catch(error => fault.reject(error));
       spec.onHarnessEvent?.(cleaned);
     };
     const cancel = (reason: unknown) => {
@@ -142,6 +147,7 @@ export function acpHarness<T>(spec: AgentSpec<T>, backend: string): NonNullable<
         if (stopReason === 'cancelled') stop('harness_cancelled', 'cancelled');
         await spec.guard();
         emit({ type: 'turn', stop_reason: stopReason, session_id: bound.session_id });
+        await recorded;
         if (session.dispatcher.submitted) return session.dispatcher.result as T;
         if (spec.onTurnEnd) return spec.onTurnEnd({ text: spec.redactor.text(text), session_id: bound.session_id });
         if (spec.validate && !spec.finish) return spec.validate(spec.redactor.text(text));

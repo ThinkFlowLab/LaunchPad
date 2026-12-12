@@ -1,3 +1,4 @@
+import {oldRows} from '../tasks/repo/shape.js';
 import type { ActorContext } from '../identity/authorization.js';
 import { assertCurrent, authorize } from '../identity/authorization.js';
 import { fail, HttpError, type Json } from '../core/security.js';
@@ -10,6 +11,9 @@ import { canManageApplication } from './applications.js';
 import { groupAssistant, managementAssistant } from '../service-roles/roles.js';
 import { commands } from '../management/catalog.js';
 import { managementFailure, managementStates } from '../management/presentation.js';
+import { lastEvent } from '../management/repo.js';
+import { channelAll, channelRun, channelTransaction } from './repo.js';
+import { channelGet } from './repo.js';
 
 const pageOffset = (value: unknown): number => {
   const offset = Number(value ?? 0);
@@ -29,58 +33,70 @@ const denied = (error: unknown): boolean => error instanceof HttpError && error.
 export class ChannelConsole {
   constructor(readonly service: ChannelService) {}
   async refreshName(actor: ActorContext, id: string): Promise<Json> {
-    const chat = this.service.employees.chat(id);
+    const chat = await this.service.employees.chat(id);
     if (chat.chat_type !== 'group') return fail(400, 'channel_employee_group_required');
-    const guard = () => {
+    const guard = async () => {
       assertCurrent(actor);
-      const current = this.service.employees.chat(id);
+      const current = await this.service.employees.chat(id);
       if (current.connector_id !== chat.connector_id || current.connector.revision !== chat.connector.revision || current.revision !== chat.revision)
         fail(409, 'channel_configuration_changed');
-      this.service.authorizeHistory(actor, id);
+      await this.service.authorizeHistory(actor, id);
     };
-    guard();
-    const name = await this.service.adapter(chat.connector, guard).chatName(chat.chat_id);
-    this.service.store.transaction(() => { guard(); this.service.store.run('UPDATE channel_chats SET display_name=? WHERE id=?', name, id); });
-    return { id, ...chatProfile(this.service.store, id) };
+    await guard();
+    const name = await (await this.service.adapter(chat.connector, guard)).chatName(chat.chat_id);
+    await channelTransaction(this.service.store, async () => { await guard(); await channelRun(this.service.store, 'UPDATE channel_chats SET display_name=? WHERE id=?', name, id); });
+    return { id, ...await chatProfile(this.service.store, id) };
   }
-  private chat(actor: ActorContext, id: string): Row {
-    return this.service.authorizeConversation(actor, id);
+  private async chat(actor: ActorContext, id: string): Promise<Row> {
+    return await this.service.authorizeConversation(actor, id);
   }
-  private profile(actor: ActorContext, chat: Row): Json {
-    const profile = chatProfile(this.service.store, chat.id);
-    const owner = chat.chat_type !== 'p2p' || this.service.store.get('SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id);
-    return { ...profile, ...(owner ? {} : { binding_id: null, can_refresh_name: false }) };
+  /** `owner`: whether the actor owns the private chat, when the caller read it already. */
+  private async profile(actor: ActorContext, chat: Row, owner?: boolean): Promise<Json> {
+    const profile = await chatProfile(this.service.store, chat.id);
+    const owns = chat.chat_type !== 'p2p' || (owner ?? !!(await channelGet(this.service.store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id)));
+    return { ...profile, ...(owns ? {} : { binding_id: null, can_refresh_name: false }) };
   }
-  list(actor: ActorContext, offset: number, connectorId?: string): Json {
+  async list(actor: ActorContext, offset: number, connectorId?: string): Promise<Json> {
     pageOffset(offset);
     const store = this.service.store;
-    const all = store.all(
+    const all = (await channelAll(store,
       `SELECT h.*,c.app_name,c.tenant_name,c.enabled AS connection_enabled FROM channel_chats h
        LEFT JOIN channel_connectors c ON c.id=h.connector_id
        ${connectorId ? 'WHERE h.connector_id=?' : ''}
        ORDER BY h.last_received_at DESC,h.id`,
       ...(connectorId ? [connectorId] : []),
-    );
-    const chats = all.filter(chat => { try { this.chat(actor, chat.id); return true; } catch (error) { if (denied(error)) return false; throw error; } });
+    ));
+    // A platform administrator reads every chat; anyone else chat by chat, as opening each would.
+    let platform = false;
+    try { authorize(actor, 'platform.manage'); platform = true; } catch (error) { if (!denied(error)) throw error; }
+    const chats = platform ? all : (await Promise.all(all.map(async chat => {
+      try { await this.chat(actor, chat.id); return chat; } catch (error) { if (denied(error)) return null; throw error; }
+    }))).filter((chat): chat is Row => chat !== null);
     let connector: Json | null = null;
     if (connectorId) {
-      const row = store.get('SELECT id,app_id,app_name,tenant_name,owner_tenant,created_by FROM channel_connectors WHERE id=?', connectorId);
+      const row = (await channelGet(store, 'SELECT id,app_id,app_name,tenant_name,owner_tenant,created_by FROM channel_connectors WHERE id=?', connectorId));
       if (row && (chats.length > 0 || canManageApplication(actor, row))) {
         connector = { id: row.id, app_name: row.app_name || '', tenant_name: row.tenant_name || '' };
       }
     }
-    return { conversations: chats.slice(offset, offset + 50).map(chat => ({ id: chat.id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type,
-      ...this.profile(actor, chat), state: chat.state, connection_enabled: !!chat.connection_enabled,
-      last_received_at: chat.last_received_at, binding: chat.chat_type === 'group' ? this.service.serviceBindings.get(chat.id)?.enabled === 1 : null })),
+    // The page's bindings and the private chats the actor owns, each in one query.
+    const page = chats.slice(offset, offset + 50), ids = page.map(chat => String(chat.id));
+    const bindings = new Map((ids.length ? await channelAll(store, 'SELECT chat_id,enabled FROM channel_service_bindings WHERE chat_id=ANY(?::text[])', ids) : [])
+      .map(row => [String(row.chat_id), row]));
+    const owned = new Set((ids.length ? await channelAll(store, 'SELECT chat_id FROM channel_personal_owners WHERE chat_id=ANY(?::text[]) AND principal_id=?', ids, actor.principal_id) : [])
+      .map(row => String(row.chat_id)));
+    return { conversations: await Promise.all(page.map(async chat => ({ id: chat.id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type,
+      ...await this.profile(actor, chat, owned.has(String(chat.id))), state: chat.state, connection_enabled: !!chat.connection_enabled,
+      last_received_at: chat.last_received_at, binding: chat.chat_type === 'group' ? bindings.get(String(chat.id))?.enabled === 1 : null }))),
       total: chats.length, next_offset: offset + 50 < chats.length ? offset + 50 : null,
       counts: { private: chats.filter(c => c.chat_type === 'p2p').length, group: chats.filter(c => c.chat_type === 'group').length },
       ...(connectorId ? { connector } : {}) };
   }
   /** Session rotations keep old inbox/message links, so a logical private chat includes its earlier management sessions. */
-  private personalSessions(chat: Row): string[] {
-    const connectors = [...new Set([chat.connector_id, ...this.service.store.all('SELECT id FROM channel_connectors WHERE provider=? AND app_id=? AND installation_tenant=?',
-      chat.provider, chat.app_id, chat.installation_tenant).map(row => row.id)])];
-    return this.service.store.all(`SELECT s.conversation_id AS id FROM channel_sessions s
+  private async personalSessions(chat: Row): Promise<string[]> {
+    const connectors = [...new Set([chat.connector_id, ...(await channelAll(this.service.store, 'SELECT id FROM channel_connectors WHERE provider=? AND app_id=? AND installation_tenant=?',
+      chat.provider, chat.app_id, chat.installation_tenant)).map(row => row.id)])];
+    return (await channelAll(this.service.store, `SELECT s.conversation_id AS id FROM channel_sessions s
       JOIN channel_connectors c ON c.id=s.connector_id JOIN management_conversations m ON m.id=s.conversation_id
       WHERE c.provider=? AND c.app_id=? AND c.installation_tenant=? AND s.installation_tenant=? AND s.chat_id=? AND s.project_id=''
       UNION SELECT m.conversation_id AS id FROM channel_messages h
@@ -88,90 +104,116 @@ export class ChannelConsole {
       JOIN management_messages m ON m.id=i.message_id AND m.conversation_id=i.conversation_id AND m.source_message='feishu:'||i.id
       WHERE h.chat_id=?`,
       chat.provider, chat.app_id, chat.installation_tenant, chat.installation_tenant, chat.chat_id,
-      ...connectors, chat.id).map(row => row.id);
+      ...connectors, chat.id)).map(row => row.id);
   }
-  private personalReply(message: Row): string {
+  private async personalReply(message: Row): Promise<string> {
     const store = this.service.store;
-    const reply = store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply' ORDER BY sequence DESC LIMIT 1", message.id);
-    const error = store.get("SELECT data FROM management_events WHERE message_id=? AND type='error' ORDER BY sequence DESC LIMIT 1", message.id);
-    const operations = store.all('SELECT * FROM management_commands WHERE source_conversation=? AND source_message=? ORDER BY created_at', message.conversation_id, message.source_message);
+    const reply = await lastEvent(store, String(message.id), 'reply'), error = await lastEvent(store, String(message.id), 'error');
+    const operations = oldRows(await store.pg.sql`SELECT * FROM management_commands WHERE source_conversation=${String(message.conversation_id)}
+      AND source_message=${String(message.source_message)} ORDER BY created_at,id COLLATE "C"`) as Row[];
+    const taskIds = operations.map(op => JSON.parse(op.target).task_id).filter(id => typeof id === 'string');
+    const tasks = new Map(taskIds.length ? (await store.pg.sql`SELECT id,repository_id,summary FROM tasks WHERE id=ANY(${taskIds})`).map(row => [String(row.id), row]) : []);
     const receipts = operations.map(op => {
       const target = JSON.parse(op.target), result = op.result ? JSON.parse(op.result) : {};
-      const project = store.get('SELECT full_name FROM repositories WHERE id=?', op.project_id)?.full_name ?? op.project_id;
-      const task = target.task_id ? store.get('SELECT summary FROM tasks WHERE id=? AND repository_id=?', target.task_id, op.project_id) : undefined;
+      const project = store.directory.project(String(op.project_id))?.full_name ?? op.project_id;
+      const found = target.task_id ? tasks.get(String(target.task_id)) : undefined, task = found?.repository_id === op.project_id ? found : undefined;
       return `${project}${task ? ' · ' + task.summary : ''}：${commands[op.operation]?.description ?? op.operation}\n${managementStates[op.state] ?? op.state}${result.error ? '；' + managementFailure(String(result.error)) : ''}`;
     });
-    const answer = reply && !operations.some(op => op.state !== 'succeeded') ? JSON.parse(reply.data).text : '';
-    return [...receipts, answer, error ? managementFailure(JSON.parse(error.data).error) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
+    const answer = reply && !operations.some(op => op.state !== 'succeeded') ? JSON.parse(String(reply.data)).text : '';
+    return [...receipts, answer, error ? managementFailure(JSON.parse(String(error.data)).error) : ''].filter(Boolean).join('\n\n') || managementStates[message.state] || '请求已记录，请在控制台查看进展。';
   }
-  conversation(actor: ActorContext, id: string, offset = 0): Json {
-    return this.view(actor, this.chat(actor, id), pageOffset(offset));
+  async conversation(actor: ActorContext, id: string, offset = 0): Promise<Json> {
+    return this.view(actor, await this.chat(actor, id), pageOffset(offset));
   }
-  private view(actor: ActorContext, chat: Row, offset: number): Json {
-    const store = this.service.store, binding = this.service.serviceBindings.get(chat.id);
+  private async view(actor: ActorContext, chat: Row, offset: number): Promise<Json> {
+    const store = this.service.store, binding = await this.service.serviceBindings.get(chat.id);
     const mode = chat.chat_type === 'p2p' ? 'management' : binding ? 'service' : 'legacy';
-    const sessions = mode === 'management' ? this.personalSessions(chat) : [];
+    const sessions = mode === 'management' ? await this.personalSessions(chat) : [];
     const marks = sessions.map(() => '?').join(',');
-    const turns = mode === 'management' ? sessions.length ? store.all(`SELECT * FROM management_messages WHERE conversation_id IN (${marks}) ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET ?`, ...sessions, offset) : []
-      : store.all(`SELECT * FROM ${binding ? 'channel_service_turns' : 'role_conversation_turns'} WHERE ${binding ? 'chat_id' : 'conversation_id'}=? ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET ?`, chat.id, offset);
-    const usageWhere = mode === 'management' ? sessions.length ? `conversation_id IN (${marks}) AND service_role_id=?` : '0'
-      : binding ? 'conversation_id=? AND service_role_id IS NOT NULL' : 'conversation_id=?';
-    const usageArgs = mode === 'management' ? sessions.length ? [...sessions, managementAssistant] : [] : [chat.id];
-    const requests = store.get(`SELECT count(*) requests,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens,
-      sum(CASE WHEN finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END) usage_missing_requests,
-      sum(CASE WHEN accounting_source='acp_prompt' THEN 1 ELSE 0 END) provider_request_count_unknown,
-      sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) unpriced_requests FROM model_requests WHERE ${usageWhere}`, ...usageArgs)!;
-    const costs = store.all(`SELECT currency,sum(cost) amount FROM model_requests WHERE ${usageWhere} AND cost IS NOT NULL GROUP BY currency`, ...usageArgs);
-    const roles = new Map(store.all('SELECT id,name FROM service_roles').map(row => [row.id, row.name]));
-    const manageable = !!binding && this.service.serviceBindings.canManage(actor, chat.id);
-    const name = this.service.members.namer(chat), senderName = (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant });
-    const current = mode === 'management' ? store.get("SELECT conversation_id FROM channel_sessions WHERE connector_id=? AND chat_id=? AND project_id='' AND principal_id=?", chat.connector_id, chat.chat_id,
-      store.get('SELECT principal_id FROM channel_personal_owners WHERE chat_id=?', chat.id)?.principal_id ?? '') : undefined;
+    const turns = mode === 'management' ? sessions.length ? oldRows(await store.pg.sql`SELECT * FROM management_messages WHERE conversation_id=ANY(${sessions}::text[])
+        ORDER BY created_at DESC,id COLLATE "C" DESC LIMIT 51 OFFSET ${offset}`) : []
+      : binding ? (await channelAll(store, 'SELECT * FROM channel_service_turns WHERE chat_id=? ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET ?',chat.id,offset))
+      : oldRows(await store.pg.sql`SELECT * FROM role_conversation_turns WHERE conversation_id=${String(chat.id)} ORDER BY created_at DESC,id DESC LIMIT 51 OFFSET ${offset}`);
+    const sql = store.pg.sql;
+    const usageWhere = mode === 'management' ? sessions.length ? sql`conversation_id=ANY(${sessions}) AND service_role_id=${managementAssistant}` : sql`false`
+      : binding ? sql`conversation_id=${String(chat.id)} AND service_role_id IS NOT NULL` : sql`conversation_id=${String(chat.id)}`;
+    // Sums as SQL has them: null over no rows (the console shows them as they come).
+    const requests = (await sql`SELECT count(*)::int requests,sum(input_tokens)::bigint input_tokens,sum(output_tokens)::bigint output_tokens,
+      sum(CASE WHEN finished_at IS NULL OR input_tokens IS NULL OR output_tokens IS NULL THEN 1 ELSE 0 END)::int usage_missing_requests,
+      sum(CASE WHEN accounting_source='acp_prompt' THEN 1 ELSE 0 END)::int provider_request_count_unknown,
+      sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END)::int unpriced_requests FROM model_requests WHERE ${usageWhere}`)[0]!;
+    const costs = [...await sql`SELECT currency,sum(cost) amount FROM model_requests WHERE ${usageWhere} AND cost IS NOT NULL GROUP BY currency ORDER BY currency COLLATE "C"`];
+    const roles = new Map((await store.pg.sql`SELECT id,name FROM service_roles`).map(row => [row.id, row.name]));
+    const manageable = !!binding && await this.service.serviceBindings.canManage(actor, chat.id);
+    const name = await this.service.members.namer(chat), senderName = (event: ChannelEvent) => name({ id: event.actor_id, tenant: event.actor_tenant });
+    // A personal turn's progress messages and reply are its events, in PostgreSQL.
+    const said = new Map(mode === 'management' ? await Promise.all(turns.slice(0, 50).map(async turn =>
+      [String(turn.id), { messages: await this.service.management.stageMessages(String(turn.id)), reply: await this.personalReply(turn) }] as const)) : []);
+    const owner = mode === 'management' ? (await channelGet(store, 'SELECT principal_id FROM channel_personal_owners WHERE chat_id=?', chat.id))?.principal_id ?? '' : '';
+    const current = mode === 'management' ? (await channelGet(store, "SELECT conversation_id FROM channel_sessions WHERE connector_id=? AND chat_id=? AND project_id='' AND principal_id=?", chat.connector_id, chat.chat_id,
+      owner)) : undefined;
     return traceClean({ conversation_id: chat.id, ...(mode === 'legacy' ? {} : { mode }), current_project: null,
       ...(mode === 'management' ? { management_conversation_id: current?.conversation_id ?? null,
-        can_continue: !!store.get('SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id) }
-        : binding ? { binding: this.service.serviceBindings.view(binding), can_manage: manageable } : {}),
-      turns: turns.slice(0, 50).map(turn => mode === 'management' ? { id: turn.id, source_message: turn.source_message, created_at: turn.created_at,
-        state: managementStates[turn.state] ?? turn.state, request: JSON.parse(turn.input).content, messages: this.service.management.stageMessages(turn.id),
-        incoming_messages: this.service.turnMessages.list(turn.id, senderName), reply: this.personalReply(turn), role_id: '管理助手' }
+        can_continue: !!(await channelGet(store, 'SELECT 1 FROM channel_personal_owners WHERE chat_id=? AND principal_id=?', chat.id, actor.principal_id)) }
+        : binding ? { binding: await this.service.serviceBindings.view(binding), can_manage: manageable } : {}),
+      turns: await Promise.all(turns.slice(0, 50).map(async turn => mode === 'management' ? { id: turn.id, source_message: turn.source_message, created_at: turn.created_at,
+        state: managementStates[turn.state] ?? turn.state, request: JSON.parse(turn.input).content, messages: said.get(String(turn.id))!.messages,
+        incoming_messages: await this.service.turnMessages.list(turn.id, senderName), reply: said.get(String(turn.id))!.reply, role_id: '管理助手' }
         : binding ? { id: turn.id, source_message: turn.source_message, state: turn.state, error: turn.error, ...(turn.error_detail ? { error_detail: turn.error_detail } : {}), created_at: turn.created_at, updated_at: turn.updated_at,
           role_id: turn.service_role_id === groupAssistant ? '群聊助手' : roles.get(turn.service_role_id) ?? '群聊助手', can_stop: manageable && turn.state === 'running',
-          messages: this.service.serviceSessions.messages(turn.id).map(m => ({ sequence: m.sequence, text: m.text, created_at: m.created_at })),
-          incoming_messages: this.service.turnMessages.list(turn.id, senderName),
+          messages: (await this.service.serviceSessions.messages(turn.id)).map(m => ({ sequence: m.sequence, text: m.text, created_at: m.created_at })),
+          incoming_messages: await this.service.turnMessages.list(turn.id, senderName),
           ...serviceReply(store, turn) }
         : { id: turn.id, source_message: turn.source_message, project_id: turn.project_id, role_id: turn.role_id, state: turn.state, error: turn.error,
-          created_at: turn.created_at, updated_at: turn.updated_at, reply: turn.reply ? store.secrets.open(turn.reply, 'conversation-reply:' + turn.id).message : null }),
+          created_at: turn.created_at, updated_at: turn.updated_at, reply: turn.reply ? store.secrets.open(turn.reply, 'conversation-reply:' + turn.id).message : null })),
       has_more: turns.length > 50, next_offset: turns.length > 50 ? offset + 50 : null,
       usage: { ...requests, costs, semantics: requests.usage_missing_requests ? 'lower_bound' : requests.unpriced_requests ? 'known usage; cost incomplete' : 'recorded estimates' },
-      ...this.service.ledger.diagnostics(chat.id) });
+      ...await this.service.ledger.diagnostics(chat.id) });
   }
-  timeline(actor: ActorContext, id: string, url: URL): Json {
-    const chat = this.chat(actor, id);
-    const messages = this.service.ledger.query(id, { direction: 'older', limit: 50, ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}) });
+  async timeline(actor: ActorContext, id: string, url: URL): Promise<Json> {
+    const chat = await this.chat(actor, id);
+    const messages = await this.service.ledger.query(id, { direction: 'older', limit: 50, ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}) });
     // Resolve names only from local records: an exact, still-active identity for this connector, else the member name cache
     // the assistant uses (#458). Reading history makes no profile request.
-    const connector = chat.connector_id + ':' + chat.app_id, cached = this.service.members.namer(chat);
+    const connector = chat.connector_id + ':' + chat.app_id, cached = await this.service.members.namer(chat);
     messages.messages = (messages.messages as Json[]).map(message => {
-      const identity = this.service.store.get(`SELECT display_name FROM external_identities WHERE provider=? AND host='open.feishu.cn'
-        AND connector=? AND external_actor=? AND external_tenant=? AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
-        chat.provider, connector, String(message.sender_id), String(message.sender_tenant), Date.now());
+      const found = this.service.store.directory.identityOf({ provider: String(chat.provider), host: 'open.feishu.cn', connector,
+        external_tenant: String(message.sender_tenant), external_actor: String(message.sender_id) });
+      const identity = found?.status === 'active' && (found.expires_at === null || found.expires_at > Date.now()) ? found : undefined;
       const name = identity?.display_name && identity.display_name !== message.sender_id ? identity.display_name
         : message.sender_type === 'user' ? cached({ id: String(message.sender_id), tenant: String(message.sender_tenant) }) : undefined;
       return { ...message, ...(name ? { sender_name: name } : {}) };
     });
-    const conversation = this.view(actor, chat, pageOffset(url.searchParams.get('turn_offset'))) as any;
-    conversation.turns = conversation.turns.map((turn: Json) => {
-      const source = String(turn.source_message).replace(/^feishu:/, ''), suffix = conversation.mode === 'service' ? ':business-result' : ':result';
-      const delivery = this.service.store.get('SELECT state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=?', chat.connector_id, source + suffix)
-        ?? (conversation.mode === 'service' && source.startsWith('task_result:')
-          ? this.service.store.get('SELECT o.state,o.last_error FROM channel_task_results r JOIN channel_outbox o ON o.id=r.outbox_id WHERE r.turn_id=? ORDER BY r.id DESC LIMIT 1', String(turn.id))
-          : undefined);
-      const rawState = conversation.mode === 'management' ? this.service.store.get('SELECT state FROM management_messages WHERE id=?', String(turn.id))?.state : undefined;
+    const conversation = await this.view(actor, chat, pageOffset(url.searchParams.get('turn_offset'))) as any;
+    // Task-result callback turns (#1544) report the outbox of their latest result, which only PostgreSQL holds.
+    const resultTurns = conversation.mode === 'service' ? (conversation.turns as Json[]).filter(turn => String(turn.source_message).startsWith('task_result:')).map(turn => String(turn.id)) : [];
+    const resultOutboxes = new Map((resultTurns.length ? await channelAll(this.service.store,
+      'SELECT DISTINCT ON (turn_id) turn_id,outbox_id FROM channel_task_results WHERE turn_id=ANY(?::text[]) AND outbox_id IS NOT NULL ORDER BY turn_id,id DESC', resultTurns) : [])
+      .map(row => [String(row.turn_id), String(row.outbox_id)]));
+    // Every turn's delivery receipts in three queries: results and stages by idempotency key, task results by outbox id,
+    // and a group turn's progress messages by turn.
+    const turns = conversation.turns as Json[], service = conversation.mode === 'service', suffix = service ? ':business-result' : ':result';
+    // A personal turn's raw state beside its label, read once for the page.
+    const rawStates = new Map(conversation.mode === 'management' && turns.length ? (await this.service.store.pg.sql`SELECT id,state FROM management_messages
+      WHERE id=ANY(${turns.map(turn => String(turn.id))}::text[])`).map(row => [String(row.id), String(row.state)]) : []);
+    const sourceOf = (turn: Json) => String(turn.source_message).replace(/^feishu:/, '');
+    const sequenceOf = (message: string | Json, index: number) => typeof message === 'string' ? index + 1 : Number(message.sequence);
+    const keys = turns.flatMap(turn => [sourceOf(turn) + suffix,
+      ...(service ? [] : ((turn.messages ?? []) as (string | Json)[]).map((message, index) => sourceOf(turn) + ':stage:' + sequenceOf(message, index)))]);
+    const byKey = new Map((keys.length ? await channelAll(this.service.store, 'SELECT idempotency_key,state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=ANY(?::text[])',
+      chat.connector_id, keys) : []).map(row => [String(row.idempotency_key), row]));
+    const byId = new Map((resultOutboxes.size ? await channelAll(this.service.store, 'SELECT id,state,last_error FROM channel_outbox WHERE id=ANY(?::text[])', [...resultOutboxes.values()]) : [])
+      .map(row => [String(row.id), row]));
+    const staged = new Map((service && turns.length ? await channelAll(this.service.store, `SELECT m.turn_id,m.sequence,o.state,o.last_error FROM channel_service_turn_messages m
+      JOIN channel_outbox o ON o.id=m.outbox_id WHERE m.turn_id=ANY(?::text[])`, turns.map(turn => String(turn.id))) : []).map(row => [row.turn_id + ':' + row.sequence, row]));
+    conversation.turns = turns.map((turn: Json) => {
+      const source = sourceOf(turn);
+      const delivery = byKey.get(source + suffix)
+        ?? (service && source.startsWith('task_result:') ? byId.get(resultOutboxes.get(String(turn.id)) ?? '') : undefined);
+      const rawState = rawStates.get(String(turn.id));
       const progress = ((turn.messages ?? []) as (string | Json)[]).map((message, index) => {
-        const sequence = typeof message === 'string' ? index + 1 : Number(message.sequence);
-        const receipt = conversation.mode === 'service'
-          ? this.service.store.get(`SELECT o.state,o.last_error FROM channel_service_turn_messages m JOIN channel_outbox o ON o.id=m.outbox_id WHERE m.turn_id=? AND m.sequence=?`, String(turn.id), sequence)
-          : this.service.store.get('SELECT state,last_error FROM channel_outbox WHERE connector_id=? AND idempotency_key=?', chat.connector_id, source + ':stage:' + sequence);
+        const sequence = sequenceOf(message, index);
+        const receipt = service ? staged.get(turn.id + ':' + sequence) : byKey.get(source + ':stage:' + sequence);
         return { sequence, text: typeof message === 'string' ? message : message.text,
           ...(typeof message === 'string' ? {} : { created_at: message.created_at }), delivery: receipt ? { state: receipt.state, error: receipt.last_error } : null };
       });
@@ -179,63 +221,76 @@ export class ChannelConsole {
     });
     let canSync = false;
     if (chat.state === 'active') {
-      try { this.service.authorizeHistory(actor, id); this.service.connector(chat.connector_id); canSync = true; } catch {}
+      try { await this.service.authorizeHistory(actor, id); await this.service.connector(chat.connector_id); canSync = true; } catch {}
     }
     let canManageRetention = false;
     try { authorize(actor, 'platform.manage'); canManageRetention = true; } catch {}
-    const canViewSchedules = this.service.schedules.canView(actor, chat);
+    const canViewSchedules = await this.service.schedules.canView(actor, chat);
     return { ...messages, conversation,
       chat: { id, chat_id: chat.chat_id, connector_id: chat.connector_id, type: chat.chat_type, state: chat.state, revision: chat.revision,
-        can_sync: canSync, can_manage_retention: canManageRetention, can_view_schedules: canViewSchedules, ...this.profile(actor, chat) }, read_at: Date.now() };
+        can_sync: canSync, can_manage_retention: canManageRetention, can_view_schedules: canViewSchedules, ...await this.profile(actor, chat) }, read_at: Date.now() };
   }
   /** Event metadata is paginated independently of message history, so a long turn cannot silently truncate. */
-  events(actor: ActorContext, chatId: string, turnId: string, after: number): Json {
-    const chat = this.chat(actor, chatId); pageOffset(after);
-    const store = this.service.store, binding = this.service.serviceBindings.get(chatId);
+  async events(actor: ActorContext, chatId: string, turnId: string, after: number): Promise<Json> {
+    const chat = await this.chat(actor, chatId); pageOffset(after);
+    const store = this.service.store, binding = await this.service.serviceBindings.get(chatId);
     if (binding) {
-      const turn = store.get('SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?', turnId, chatId);
+      const turn = (await channelGet(store, 'SELECT * FROM channel_service_turns WHERE id=? AND chat_id=?', turnId, chatId));
       if (!turn) return fail(404, 'channel_turn_not_found');
       // A tool call's duration is its own start and its own result's end, paired by call id (#1313); a call recorded before
       // those columns existed projects duration_ms null, which the console reads as unrecorded rather than as zero.
-      const rows = store.all(`SELECT e.sequence,e.type,e.name,e.created_at,e.call_id,e.started_at,
+      const rows = (await channelAll(store, `SELECT e.sequence,e.type,e.name,e.created_at,e.call_id,e.started_at,
         (SELECT MIN(r.ended_at) FROM channel_service_events r WHERE r.turn_id=e.turn_id AND r.call_id=e.call_id
           AND r.ended_at IS NOT NULL AND r.sequence>e.sequence) AS finished_at
-        FROM channel_service_events e WHERE e.turn_id=? AND e.sequence>? ORDER BY e.sequence LIMIT 101`, turnId, after);
+        FROM channel_service_events e WHERE e.turn_id=? AND e.sequence>? ORDER BY e.sequence LIMIT 101`, turnId, after));
       const events = rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: row.name, created_at: row.created_at,
         ...(row.call_id ? { call_id: row.call_id } : {}),
         ...(row.type === 'tool_call' ? { duration_ms: row.started_at !== null && row.finished_at !== null ? Number(row.finished_at) - Number(row.started_at) : null } : {}) }));
       return { events, has_more: rows.length > 100, next_after: events.at(-1)?.sequence ?? after,
         coverage: rows.length || after ? 'recorded_steps' : 'legacy_steps_unavailable' };
     }
-    const sessions = chat.chat_type === 'p2p' ? this.personalSessions(chat) : [];
+    const sessions = chat.chat_type === 'p2p' ? await this.personalSessions(chat) : [];
     if (!sessions.length) return { events: [], has_more: false, coverage: 'legacy_steps_unavailable' };
-    const message = store.get(`SELECT id FROM management_messages WHERE id=? AND conversation_id IN (${sessions.map(() => '?').join(',')})`, turnId, ...sessions);
+    const [message] = await store.pg.sql`SELECT id FROM management_messages WHERE id=${turnId} AND conversation_id=ANY(${sessions}::text[])`;
     if (!message) return fail(404, 'channel_turn_not_found');
     // Publish step names and outcomes, never the management tool's payload or provisional model text.
-    const rows = store.all(`SELECT sequence,type,data,created_at FROM management_events WHERE message_id=? AND sequence>?
-      AND type IN ('running','model_start','model_request','tool_call','tool_result','tool_error','done','error','stopped') ORDER BY sequence LIMIT 101`, turnId, after);
-    return { events: rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: String(JSON.parse(row.data).name ?? ''), created_at: Date.parse(row.created_at) })),
+    const rows = oldRows(await store.pg.sql`SELECT sequence,type,data,created_at FROM management_events WHERE message_id=${turnId} AND sequence>${after}
+      AND type IN ('running','model_start','model_request','tool_call','tool_result','tool_error','done','error','stopped') ORDER BY sequence LIMIT 101`);
+    return { events: rows.slice(0, 100).map(row => ({ sequence: row.sequence, type: row.type, name: String(JSON.parse(String(row.data)).name ?? ''), created_at: Date.parse(String(row.created_at)) })),
       has_more: rows.length > 100, next_after: rows.slice(0, 100).at(-1)?.sequence ?? after, coverage: 'recorded_steps' };
   }
-  tasks(actor: ActorContext, id: string, offset: number): Json {
-    const chat = this.chat(actor, id); pageOffset(offset);
-    const store = this.service.store, binding = this.service.serviceBindings.get(id);
-    const sessions = chat.chat_type === 'p2p' ? this.personalSessions(chat) : [];
+  async tasks(actor: ActorContext, id: string, offset: number): Promise<Json> {
+    const chat = await this.chat(actor, id); pageOffset(offset);
+    const store = this.service.store, binding = await this.service.serviceBindings.get(id);
+    const sessions = chat.chat_type === 'p2p' ? await this.personalSessions(chat) : [];
     let rows: Row[] = [];
-    if (binding) rows = store.all(`SELECT t.*,s.source_message FROM channel_service_tasks s JOIN tasks t ON t.id=s.task_id
-      WHERE s.chat_id=? ORDER BY t.created_at DESC,t.id`, id);
-    else if (sessions.length) rows = store.all(`SELECT t.*,c.source_message FROM management_commands c JOIN tasks t ON t.id=json_extract(c.result,'$.id')
-      WHERE c.source_conversation IN (${sessions.map(() => '?').join(',')}) AND c.operation='task.create' AND c.state='succeeded' ORDER BY t.created_at DESC,t.id`, ...sessions);
+    if (binding) {
+      const links = new Map((await channelAll(store, 'SELECT task_id,source_message FROM channel_service_tasks WHERE chat_id=?', id)).map(row => [String(row.task_id), row.source_message]));
+      rows = links.size ? oldRows(await store.pg.sql`SELECT t.* FROM tasks t WHERE t.id=ANY(${[...links.keys()]}) ORDER BY t.created_at DESC,t.id COLLATE "C"`)
+        .map(task => ({ ...task, source_message: links.get(String(task.id)) })) : [];
+    }
+    else if (sessions.length) {
+      // The tasks the private chat's commands created, in their old shape, as the group's are.
+      const links = new Map<string, unknown>();
+      for (const command of await store.pg.sql`SELECT result,source_message FROM management_commands WHERE source_conversation=ANY(${sessions}::text[])
+        AND operation='task.create' AND state='succeeded' ORDER BY created_at,id COLLATE "C"`) {
+        let task: unknown; try { task = JSON.parse(String(command.result)).id; } catch { continue; }
+        if (typeof task === 'string' && !links.has(task)) links.set(task, command.source_message);
+      }
+      rows = links.size ? oldRows(await store.pg.sql`SELECT t.* FROM tasks t WHERE t.id=ANY(${[...links.keys()]}::text[]) ORDER BY t.created_at DESC,t.id COLLATE "C"`)
+        .map(task => ({ ...task, source_message: links.get(String(task.id)) }) as Row) : [];
+    }
     const visible = rows.filter(row => { try { authorize(actor, 'tasks.read', { project_id: row.repository_id }); return true; } catch (error) { if (denied(error)) return false; throw error; } });
     const owners = binding ? [binding.id] : sessions;
-    const own = owners.length ? store.all(`SELECT * FROM service_role_own_tasks WHERE owner_kind=? AND owner_id IN (${owners.map(() => '?').join(',')})
-      ORDER BY updated_at DESC,rowid DESC LIMIT 20`, binding ? 'channel' : 'management', ...owners).map(row => {
-        const history = store.secrets.open(row.history, 'own-task:' + row.id).rounds as { conclusion: string }[];
+    const own = owners.length ? oldRows(await store.pg.sql`SELECT * FROM service_role_own_tasks
+      WHERE owner_kind=${binding ? 'channel' : 'management'} AND owner_id=ANY(${owners})
+      ORDER BY updated_at DESC,seq DESC LIMIT 20`).map(row => {
+        const history = store.secrets.open(String(row.history), 'own-task:' + row.id).rounds as { conclusion: string }[];
         return { task_id: row.id, title: row.title, state: row.control ?? row.state, rounds: row.rounds, error: row.error ?? null,
           updated_at: row.updated_at, last_conclusion: (history.at(-1)?.conclusion ?? '').slice(0, 2000) };
       }) : [];
     return traceClean({ tasks: visible.slice(offset, offset + 20).map(t => ({ id: t.id, summary: t.summary, status: t.status,
-      project_id: t.repository_id, project_name: store.get('SELECT full_name FROM repositories WHERE id=?', t.repository_id)?.full_name,
+      project_id: t.repository_id, project_name: store.directory.project(String(t.repository_id))?.full_name,
       source_message: t.source_message, updated_at: t.updated_at })), next_offset: offset + 20 < visible.length ? offset + 20 : null,
       own_tasks: own, own_tasks_limit: 20 });
   }

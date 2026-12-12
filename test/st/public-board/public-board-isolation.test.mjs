@@ -5,6 +5,8 @@ import { cp, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 // A published repository whose snapshot directory is unreadable must cost only that repository's
 // card. The dashboard aggregate, the shared config and the board index keep serving
@@ -15,7 +17,7 @@ test('one unreadable snapshot does not take the dashboard or the board index dow
   state.stars = 7;
   assert.equal((await hook('publish')).status, 200);
   await boards.drain();
-  const healthy = h.store.get('SELECT * FROM public_board_jobs');
+  const healthy = copyGet(h.store, 'SELECT * FROM public_board_jobs');
   assert.ok(healthy.active_path, 'the healthy repository published a snapshot');
   const summary = JSON.parse(await readFile(join(healthy.active_path, 'summary.json'), 'utf8'));
 
@@ -27,9 +29,9 @@ test('one unreadable snapshot does not take the dashboard or the board index dow
   await unlink(join(broken, 'summary.json'));
   await writeFile(join(broken, 'config.json'), '{"truncated":');
   await unlink(join(broken, 'board/data/snapshot.json'));
-  h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES(?,?,?,?,?,?,0,1,?)`, owner.id, '202', '1', 'octo/broken', '10', 'octo', new Date().toISOString());
-  h.store.run(`INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path)
+  await seed(h.store, `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path)
     VALUES(?,?,2,1,?)`, owner.id, '202', broken);
 
   const index = await get('/dashboard/data/index.json');

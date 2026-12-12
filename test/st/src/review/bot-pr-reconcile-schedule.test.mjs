@@ -1,3 +1,4 @@
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // #1396: the fallback reconcile of open bot PRs reads each PR on its own schedule (5 minutes, doubling while nothing changes,
 // at most 4 hours; a change or a webhook starts over), covers every open bot PR, reads all due PRs of a repository in one
 // GraphQL query, sends REST requests only for PRs that changed, and sends nothing at all while no PR is due.
@@ -11,6 +12,7 @@ import { botPrGraphql } from '../../../fixtures/bot-pr-graphql.mjs';
 import { BotPrWakeScanner, BOT_PR_RECONCILE_MAX_MS, BOT_PR_RECONCILE_MIN_MS, setBotPatrolConfigForTest } from '../../../../dist/review/bot-pr-wake.js';
 import { appEvents, appPermissions } from '../../../../dist/github/client.js';
 import { blockedUntil, installationBucket } from '../../../../dist/github/rate-limits.js';
+import { seed } from '../../../fixtures/store.mjs';
 
 const MINUTE = 60_000;
 const oid = (...parts) => createHash('sha1').update(parts.join(':')).digest('hex');
@@ -75,16 +77,16 @@ async function fixture(t, { count = 30, patrolIntervalMs = 0 } = {}) {
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const acc = await account(admin, { type: 'github_app', app_id: '77', private_key: privateKey, token: undefined });
   await repository(admin, acc.id, '101');
-  h.store.run("UPDATE policies SET enabled=1,capability_ceiling='comment',base_branch='main' WHERE repository_id='101'");
-  h.store.run('INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, new Date(clock).toISOString());
+  await seed(h.store, "UPDATE policies SET enabled=1,capability_ceiling='comment',base_branch='main' WHERE repository_id='101'");
+  await seed(h.store, 'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, new Date(clock).toISOString());
   for (const pr of state.pulls.values()) {
-    h.store.run("INSERT INTO bot_pull_requests VALUES('101',?,?,?,'101',?,?,?,0)", pr.number, String(pr.id), String(botActor.id), pr.head.ref, pr.head.sha, `src-${pr.number}`);
+    await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',?,?,?,'101',?,?,?,0)", pr.number, String(pr.id), String(botActor.id), pr.head.ref, pr.head.sha, `src-${pr.number}`);
   }
   const scanner = new BotPrWakeScanner(h.store, githubUrl);
   t.after(() => scanner.close());
 
   const schedule = n => {
-    const row = h.store.get('SELECT reconcile_at,reconcile_due_at,reconcile_interval_ms FROM bot_pr_states WHERE repository_id=? AND number=?', '101', n);
+    const row = copyGet(h.store, 'SELECT reconcile_at,reconcile_due_at,reconcile_interval_ms FROM bot_pr_states WHERE repository_id=? AND number=?', '101', n);
     return row && { ...row };
   };
   // One scanner pass at the fixture's clock; returns the requests it sent.
@@ -126,7 +128,7 @@ test('every open bot PR is read on its own schedule: 5 minutes, doubling while n
   assert.equal(f.schedule(101).reconcile_interval_ms, BOT_PR_RECONCILE_MAX_MS);
 
   // The GraphQL window is observed like the REST one.
-  const graphql = f.h.store.get("SELECT quota,remaining,kind FROM github_rate_limits WHERE bucket='installation:55' AND resource='graphql'");
+  const graphql = copyGet(f.h.store, "SELECT quota,remaining,kind FROM github_rate_limits WHERE bucket='installation:55' AND resource='graphql'");
   assert.deepEqual({ ...graphql }, { quota: 5000, remaining: 4990, kind: 'installation' });
 });
 
@@ -146,7 +148,7 @@ test('a change GitHub reports, a local settings change and webhooks about a PR, 
   let sent = await f.tick();
   assert.deepEqual(f.pullReads(sent), [105]);
   assert.ok(sent.some(r => r.path.endsWith(`/commits/${head2}/check-suites`)), 'the failed suite is read in detail over REST');
-  assert.equal(f.h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=105 AND type='pull_request.checks_failed'").n, 1, 'a runless startup_failure suite still wakes the Manager');
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=105 AND type='pull_request.checks_failed'").n, 1, 'a runless startup_failure suite still wakes the Manager');
   assert.equal(f.schedule(105).reconcile_interval_ms, BOT_PR_RECONCILE_MIN_MS);
   assert.equal(f.schedule(106).reconcile_interval_ms, 80 * MINUTE);
 
@@ -190,7 +192,7 @@ test('a change GitHub reports, a local settings change and webhooks about a PR, 
 
   // A change to the project's own settings (here its base branch policy) makes every PR due once its minimum is up.
   for (const step of [5, 10, 20, 40]) { f.advance(step * MINUTE); await f.tick(); }
-  f.h.store.run("UPDATE policies SET base_branch='release' WHERE repository_id='101'");
+  await seed(f.h.store, "UPDATE policies SET base_branch='release' WHERE repository_id='101'");
   f.advance(BOT_PR_RECONCILE_MIN_MS);
   assert.deepEqual(f.queried(await f.tick()), [...f.state.pulls.keys()]);
 });
@@ -205,13 +207,13 @@ test('a used-up GraphQL window stops the pass without REST reads and without sen
   assert.deepEqual(f.pullReads(sent), [], 'no fallback into the REST window');
   assert.equal(f.schedule(101), undefined, 'nothing recorded: every PR stays due');
   const bucket = installationBucket(f.acc.id, '55');
-  assert.equal(blockedUntil(f.h.store, bucket, Date.now(), 'graphql'), resetAt * 1000);
-  assert.equal(blockedUntil(f.h.store, bucket, Date.now(), 'core'), null, 'the REST window is not the one used up');
+  assert.equal(await blockedUntil(f.h.store, bucket, Date.now(), 'graphql'), resetAt * 1000);
+  assert.equal(await blockedUntil(f.h.store, bucket, Date.now(), 'core'), null, 'the REST window is not the one used up');
   sent = await f.tick();
   assert.equal(sent.filter(r => r.path === '/graphql').length, 0, 'the used-up window is not sent into again');
 
   // GraphQL failing for any other reason: each due PR is read over REST, and the schedule still grows when nothing changes.
-  f.h.store.run("DELETE FROM github_rate_limits WHERE resource='graphql'");
+  await seed(f.h.store, "DELETE FROM github_rate_limits WHERE resource='graphql'");
   f.state.graphql = (_body, send) => send({ message: 'Bad gateway' }, 502);
   sent = await f.tick();
   assert.deepEqual(f.pullReads(sent), [101, 102, 103]);

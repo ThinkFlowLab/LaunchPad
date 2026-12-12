@@ -1,31 +1,36 @@
+import { readDevelopmentCandidate } from '../storage/task-payload-blobs.js';
 import { integratedPublication } from './integration.js';
 import type { Store, Row } from '../storage/database.js';
-import { blobValue, loadDevelopmentCandidate, stripPublishedCandidateBodies, taskInput } from '../storage/payloads.js';
+import { blobValue, stripPublishedCandidateBodies, taskInput } from '../storage/payloads.js';
 import { stop, sha, type Redactor } from '../agent/common.js';
 import { GitHub } from '../github/client.js';
 import { Publisher } from '../github/publisher.js';
 import type { GitCache } from '../agent/git-cache.js';
 import { changedWorkflowPaths, isWorkflowPath, type CandidateFileEntry } from '../github/workflow-changes.js';
 import { pullRequestSummaryForProgress } from '../github/pull-request-media.js';
-import { roleConfiguration } from '../roles/definition.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
 import { permitsTool } from '../roles/permissions.js';
 import { assertManagedExecution, assertTaskExternalEffect, sourceTiers, taskToolAllowed } from './management.js';
-import { grantedWrites, projectRefusal, pullRequestQaRequired, sourceRefusal, waitForPermission, waitsForPermission } from './grants.js';
+import { currentProjectRefusal, grantedWrites, pullRequestQaRequired, sourceRefusal, waitForPermission, waitsForPermission } from './grants.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { taskPermissions } from './configuration.js';
 import { TaskRecords } from './service.js';
 import { stopAboveCeiling } from '../projects/ceiling.js';
 import { actionsConfigurationError, actionsSourceIssue } from '../actions/safety.js';
+import { recordActionsConfigurationError } from '../actions/storage.js';
 import { taskBasis } from '../dispatch/basis.js';
 import { developmentReady } from '../review/queue.js';
 import { developmentLabel } from '../rules/service.js';
+import { readRepository } from './repo/reads.js';
+import { oldRows } from './repo/shape.js';
 
 export const isRequestedTask = (task: { kind?: unknown }) => ['task.request', 'task.development'].includes(String(task.kind ?? ''));
 
 /** Whether a task or bot PR revision targets `.github/workflows/` or CI gates. */
-export const workflowChanges = (
+export const workflowChanges = async (
   task: { repository_id?: unknown; kind?: unknown; object_number?: unknown; input?: unknown; summary?: unknown },
   store?: Store,
-): boolean => {
+): Promise<boolean> => {
   try {
     // With a store, values kept as blobs (#1403) are read back; the changed files are a blob over 2 KiB.
     const input = store ? taskInput(store, task.input) : JSON.parse(String(task.input || '{}'));
@@ -45,14 +50,14 @@ export const workflowChanges = (
             ? Number(input.bot_pr.number)
             : null;
     if (store && repoId && prNumber != null && prNumber > 0) {
-      const owned = store.get('SELECT source_task_id FROM bot_pull_requests WHERE repository_id=? AND number=?', repoId, prNumber);
+      const [owned] = await store.pg.sql`SELECT source_task_id FROM bot_pull_requests WHERE repository_id=${repoId} AND number=${prNumber}`;
       if (owned?.source_task_id) {
         try {
-          const candidate = loadDevelopmentCandidate(store, String(owned.source_task_id));
+          const candidate = await readDevelopmentCandidate(store, String(owned.source_task_id), true);
           if (candidate && changedWorkflowPaths(candidate.files ?? [], candidate.snapshot_files ?? []).length) return true;
         } catch { /* ignore */ }
-        const sourceTask = store.get('SELECT repository_id,kind,object_number,input,summary FROM tasks WHERE id=?', owned.source_task_id);
-        if (sourceTask && workflowChanges(sourceTask, store)) return true;
+        const [sourceTask] = oldRows(await store.pg.sql`SELECT repository_id,kind,object_number,input,summary FROM tasks WHERE id=${String(owned.source_task_id)}`);
+        if (sourceTask && await workflowChanges(sourceTask, store)) return true;
       }
     }
     // 3. Explicit task contract scope / request / goal / summary references.
@@ -80,9 +85,9 @@ export const softwareRequest = (task: Row) => {
   return isRequestedTask(task) && (genericTask(task) ? input.delivery === 'pull_request' : input.contract?.endpoint === 'reviewable_pull_request');
 };
 
-export function pullRequestRefusal(store: Store, task: Row): { code: string; state: 'waiting_permission' | 'waiting_configuration'; message: string; missing: string } | null {
-  const origin = assertManagedExecution(store, task);
-  const project = projectRefusal(store, String(task.repository_id), 'pull_request');
+export async function pullRequestRefusal(store: Store, task: Row): Promise<{ code: string; state: 'waiting_permission' | 'waiting_configuration'; message: string; missing: string } | null> {
+  const origin = await assertManagedExecution(store, task);
+  const project = await currentProjectRefusal(store, String(task.repository_id), 'pull_request');
   if (project) {
     return {
       code: project.code,
@@ -91,7 +96,7 @@ export function pullRequestRefusal(store: Store, task: Row): { code: string; sta
       missing: project.code === 'capability_ceiling' ? 'capability_ceiling:develop' : 'development_switch',
     };
   }
-  if (!(grantedWrites(store, String(task.id)) ?? []).includes('pull_request')) {
+  if (!((await grantedWrites(store, String(task.id))) ?? []).includes('pull_request')) {
     return {
       code: 'delivery_not_granted',
       state: 'waiting_permission',
@@ -99,11 +104,11 @@ export function pullRequestRefusal(store: Store, task: Row): { code: string; sta
       missing: 'grant:pull_request',
     };
   }
-  const source = sourceRefusal(sourceTiers(store, task), 'pull_request');
+  const source = sourceRefusal(await sourceTiers(store, task), 'pull_request');
   if (source) return { ...source, state: 'waiting_permission', missing: 'source:pull_request' };
   if (origin?.executor_role) {
-    const executor = roleConfiguration(store, task.repository_id).roles.find(r => r.role_id === origin.executor_role && r.enabled);
-    if (!executor || !(permitsTool(executor.permissions, 'write_file') && taskToolAllowed(store, task, executor.role_id, 'write_file'))) {
+    const executor = (await liveRoleConfiguration(store, task.repository_id)).roles.find(r => r.role_id === origin.executor_role && r.enabled);
+    if (!executor || !(permitsTool(executor.permissions, 'write_file') && await taskToolAllowed(store, task, executor.role_id, 'write_file'))) {
       return {
         code: 'task_pull_request_forbidden',
         state: 'waiting_permission',
@@ -115,61 +120,60 @@ export function pullRequestRefusal(store: Store, task: Row): { code: string; sta
   return null;
 }
 
-export function assertRequestPullRequest(store: Store, task: Row): void {
+export async function assertRequestPullRequest(store: Store, task: Row): Promise<void> {
   if (genericTask(task)) {
-    const refusal = pullRequestRefusal(store, task);
+    const refusal = await pullRequestRefusal(store, task);
     if (refusal) {
       // Granted but above the ceiling or a source's tier (#1540): the task goes on by itself once that is raised.
-      if (waitsForPermission(refusal.code)) waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
+      if (waitsForPermission(refusal.code)) await waitForPermission(store, task, 'pull_request', { cause: refusal.code, missing: refusal.missing, message: refusal.message });
       stop(refusal.code, refusal.state, refusal.message);
     }
     return;
   }
-  const origin = assertManagedExecution(store, task);
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', task.repository_id);
+  const origin = await assertManagedExecution(store, task);
+  const policy = await readPolicy(store, String(task.repository_id));
   if (!softwareRequest(task) || !policy?.enabled) stop('task_software_disabled', 'waiting_configuration');
-  stopAboveCeiling(store, task.repository_id, 'develop');
-  const writes = taskPermissions(store, task).writes;
+  await stopAboveCeiling(store, task.repository_id, 'develop', 'capability_ceiling', policy);
+  const writes = (await taskPermissions(store, task)).writes;
   if (!writes.includes('code') || !writes.includes('pull_request')) {
     stop('task_pull_request_forbidden', 'waiting_permission', '这类任务的写入被收窄为不含修改代码和交付 PR。');
   }
   if (origin?.executor_role) {
-    const executor = roleConfiguration(store, task.repository_id).roles.find(r => r.role_id === origin.executor_role && r.enabled);
-    if (!executor || !(permitsTool(executor.permissions, 'write_file') && taskToolAllowed(store, task, executor.role_id, 'write_file'))) {
+    const executor = (await liveRoleConfiguration(store, task.repository_id)).roles.find(r => r.role_id === origin.executor_role && r.enabled);
+    if (!executor || !(permitsTool(executor.permissions, 'write_file') && await taskToolAllowed(store, task, executor.role_id, 'write_file'))) {
       stop('task_pull_request_forbidden', 'waiting_permission', '执行角色必须能修改虚拟电脑中的代码；任务管理或委派不能增加这项能力。');
     }
   }
-  assertTaskExternalEffect(store, task, 'pull_request');
+  await assertTaskExternalEffect(store, task, 'pull_request');
 }
 
 const QA_ON_POLICY_HASH = sha('pull_request_qa:on');
 const QA_OFF_POLICY_HASH = sha('pull_request_qa:off');
 
-export function requestPolicyHash(store: Store, task: Row): string {
-  return pullRequestQaRequired(store, String(task.repository_id)) ? QA_ON_POLICY_HASH : QA_OFF_POLICY_HASH;
+export async function requestPolicyHash(store: Store, task: Row): Promise<string> {
+  return await pullRequestQaRequired(store, String(task.repository_id)) ? QA_ON_POLICY_HASH : QA_OFF_POLICY_HASH;
 }
 
-export function policyHashSatisfies(store: Store, task: Row, hash: unknown): boolean {
+export async function policyHashSatisfies(store: Store, task: Row, hash: unknown): Promise<boolean> {
   if (typeof hash !== 'string' || !hash) return false;
-  if (pullRequestQaRequired(store, String(task.repository_id))) return hash === QA_ON_POLICY_HASH;
+  if (await pullRequestQaRequired(store, String(task.repository_id))) return hash === QA_ON_POLICY_HASH;
   return hash === QA_ON_POLICY_HASH || hash === QA_OFF_POLICY_HASH;
 }
 
 export async function publishRequestPullRequest(store: Store, task: Row, redactor: Redactor, guard: () => Promise<void>, log: (value: any) => void, apiUrl?: string, gitCache?: GitCache) {
-  const validate = async () => { await guard(); check(); };
-  const check = () => {
-    assertRequestPullRequest(store, task);
-    const record = new TaskRecords(store).get(task.id);
+  const validate = async () => { await guard(); await check(); };
+  const check = async () => {
+    await assertRequestPullRequest(store, task);
+    const record = await new TaskRecords(store).get(task.id);
     const accepted = record.pending;
     const code = record.candidate?.artifacts.find(a => a.kind === 'code');
-    const saved = store.get('SELECT data FROM development_candidates WHERE task_id=?', task.id);
-    const candidate = saved && JSON.parse(saved.data);
+    const candidate = await readDevelopmentCandidate(store, String(task.id));
     if (
       !accepted ||
       !['pass', 'pass_with_issues'].includes(accepted.outcome) ||
       accepted.candidate_id !== record.candidate?.id ||
       accepted.revision !== record.revision ||
-      !policyHashSatisfies(store, task, accepted.policy_hash) ||
+      !await policyHashSatisfies(store, task, accepted.policy_hash) ||
       !code ||
       code.version !== candidate?.tree_sha ||
       (code.content as any)?.branch !== candidate.branch ||
@@ -179,27 +183,27 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
     }
   };
   await validate();
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', task.repository_id)!;
+  const repo = (await readRepository(store, String(task.repository_id)))!;
   const github = new GitHub(store, repo, redactor, validate, apiUrl);
   github.purpose = 'pull_request';
   github.beforeWrite = check;
   try {
-    const candidate = loadDevelopmentCandidate(store, String(task.id))!;
+    const candidate = await readDevelopmentCandidate(store, String(task.id), true);
     await github.connect(true, undefined, pullRequestPermissions(candidate));
     const input = (() => { try { return taskInput(store, task.input); } catch { return {}; } })();
-    const basis = taskBasis(store, String(task.id));
+    const basis = await taskBasis(store, String(task.id));
     if (basis?.kind === 'label' && input?.target?.type === 'issue' && Number.isSafeInteger(Number(input.target.number))) {
       const issueNumber = Number(input.target.number);
       const currentIssue = await github.object('review.issue', issueNumber);
-      if (!developmentReady(currentIssue, developmentLabel(store, String(task.repository_id)))) {
+      if (!developmentReady(currentIssue, await developmentLabel(store, String(task.repository_id)))) {
         stop('development_not_approved', 'waiting_permission', `Issue #${issueNumber} 不再满足开发条件：开发标签已被移除。`);
       }
     }
-    const actionsIssue = actionsSourceIssue(store, task as { repository_id: string; kind: string; object_number: number; input?: string });
+    const actionsIssue = await actionsSourceIssue(store, task as { repository_id: string; kind: string; object_number: number; input?: string });
     if (actionsIssue !== null) {
       const configuration = actionsConfigurationError(github);
       if (configuration) {
-        store.run('UPDATE actions_failure_scans SET error=?,configured_at=NULL WHERE repository_id=?', configuration, task.repository_id);
+        await recordActionsConfigurationError(store, String(task.repository_id), configuration);
         stop(configuration, 'waiting_configuration');
       }
     }
@@ -219,8 +223,8 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
           ? candidate.snapshot_files.filter((b: CandidateFileEntry) => !candidate.files.some((f: CandidateFileEntry) => f.path === b.path)).length
           : 0)
       : undefined;
-    stripPublishedCandidateBodies(store, String(task.id), candidate, String(task.repository_id));
-    integratedPublication(store, task, commit);
+    await stripPublishedCandidateBodies(store, String(task.id), candidate, String(task.repository_id), task);
+    await integratedPublication(store, task, commit);
     return {
       summary: pullRequestSummaryForProgress(candidate),
       test_command: candidate.test_command,

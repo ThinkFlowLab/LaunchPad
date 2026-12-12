@@ -11,6 +11,8 @@ import {TaskRecords} from '../../../../dist/tasks/service.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 import {loadConsole} from '../../../fixtures/console-page.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const cycleMs=8*60*60*1000;
 const review={summary:'Reviewed.',findings:[],requires_code_change:false,issue_requests_code:false,clarification_required:false,implementation_goal:'',request_quote:''};
 const issue={number:1,state:'open',title:'First issue',body:'Please review this project.',labels:[{name:'bot-develop'}],assignees:[]};
@@ -25,11 +27,11 @@ test('a cached started receipt left by an older run cannot bypass the runner liv
     }
     if(request.type==='workspace_agent_poll')assert.notEqual(request.workspace_id,starts[0],'the dead PID must not be polled');
   }});h.setBranch('ready');
-  h.store.run("UPDATE tasks SET phase='model',workspace_id='dead',generation=1,attempt=3,head_sha=? WHERE id=?",h.commit,h.taskId);
+  await seed(h.store, "UPDATE tasks SET phase='model',workspace_id='dead',generation=1,attempt=3,head_sha=? WHERE id=?",h.commit,h.taskId);
   const id=operationId(`${h.taskId}:3:pi:start`),request={operation_id:id,generation:1,request:{type:'workspace_agent_start',workspace_id:'dead'}};
-  h.store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,?,'completed')",id,h.taskId,JSON.stringify(request),JSON.stringify({started:true}));
+  await seed(h.store, "INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,?,'completed')",id,h.taskId,JSON.stringify(request),JSON.stringify({started:true}));
   let task=await h.run();assert.deepEqual([task.status,task.phase,task.attempt],['waiting_environment','prepare',4]);assert.equal(starts.length,1);
-  h.due();task=await h.run();assert.equal(task.status,'succeeded');assert.equal(starts.length,2);assert.notEqual(starts[1],starts[0]);
+  await h.due();task=await h.run();assert.equal(task.status,'succeeded');assert.equal(starts.length,2);assert.notEqual(starts[1],starts[0]);
 });
 
 for(const mode of ['review','development'])for(const fault of ['transport','interrupted']){
@@ -72,11 +74,11 @@ for(const mode of ['review','development'])for(const fault of ['transport','inte
       },
     });
     h.setBranch('ready');
-    h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-    if(mode==='development')setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
-    h.store.run('UPDATE tasks SET attempt=3 WHERE id=?',h.taskId);
+    await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+    if(mode==='development')await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+    await seed(h.store, 'UPDATE tasks SET attempt=3 WHERE id=?',h.taskId);
     for(let failure=1;failure<=5;failure++){
-      h.due();const before=Date.now(),task=await h.run();
+      await h.due();const before=Date.now(),task=await h.run();
       assert.equal(task.status,fault==='transport'?'retry_wait':'waiting_environment');
       assert.equal(task.retry_count,failure);
       if(fault==='interrupted')assert.deepEqual([task.phase,task.workspace_id,task.attempt],['prepare',null,3+failure]);
@@ -84,7 +86,7 @@ for(const mode of ['review','development'])for(const fault of ['transport','inte
       const delay=failure===5?cycleMs:5000*(fault==='transport'?3:2)**(failure-1);
       assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=Date.now()+delay);
     }
-    const saved=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),receipts=h.store.all("SELECT id,request FROM task_tools WHERE task_id=? AND json_extract(request,'$.request.type')='workspace_agent_start'",h.taskId).filter(row=>starts.includes(JSON.parse(row.request).request.workspace_id));
+    const saved=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),receipts=copyAll(h.store, "SELECT id,request FROM task_tools WHERE task_id=? AND json_extract(request,'$.request.type')='workspace_agent_start'",h.taskId).filter(row=>starts.includes(JSON.parse(row.request).request.workspace_id));
     assert.equal(new Set(receipts.map(row=>row.id)).size,5);
     assert.equal(new Set(receipts.map(row=>JSON.parse(row.request).request.workspace_id)).size,5);
     // Five failed task attempts each forward one passthrough model request without duplicating upstream calls.
@@ -92,13 +94,13 @@ for(const mode of ['review','development'])for(const fault of ['transport','inte
     // Recreate the engine: the slow schedule belongs to the task, not a timer in this process.
     await h.engine.close();const engine=new TaskEngine(h.store,h.engine.manager,h.githubUrl, undefined, acceptanceFixture);t.after(()=>engine.close());
     let now=saved.next_run_at-1;t.mock.method(Date,'now',()=>now);
-    engine.tick();assert.equal(engine.active.size,0);assert.equal(starts.length,5);
-    now=saved.next_run_at;engine.tick();await Promise.all(engine.active.values());
-    let task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+    await engine.tick();assert.equal(engine.active.size,0);assert.equal(starts.length,5);
+    now=saved.next_run_at;await engine.tick();await Promise.all(engine.active.values());
+    let task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
     assert.equal(starts.length,6);assert.equal(task.retry_cycle_started_at,saved.retry_cycle_started_at);
     assert.equal(task.next_run_at,saved.next_run_at+cycleMs);
-    failing=false;now=task.next_run_at;engine.tick();await Promise.all(engine.active.values());
-    task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+    failing=false;now=task.next_run_at;await engine.tick();await Promise.all(engine.active.values());
+    task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
     assert.equal(starts.length,7);assert.ok(['succeeded','completed'].includes(task.status),task.status);
     assert.equal(task.retry_cycle_started_at,null);assert.equal(task.retry_count,0);
   });
@@ -136,39 +138,39 @@ for(const phase of ['model','publish'])for(const [condition,mode,targetType,stat
       if(path.endsWith('/issues/1')||path.endsWith('/pulls/1')){send(condition==='bot_pr_closed'&&path.endsWith('/pulls/1')?botPR:object);return true;}
       if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
     }});h.setBranch('ready');
-    h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=? WHERE repository_id='101'",condition==='policy'?0:1);
+    await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=? WHERE repository_id='101'",condition==='policy'?0:1);
     const input={generic:true,delivery:phase==='publish'?(mode==='development'?'pull_request':'review'):null,target:{type:targetType,number:1,...(targetType==='pr'?{ref:pull.head.sha}:{})},request:`${mode} #1`,object:targetType==='pr'?pull:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode},files:[],...(condition==='bot_pr_closed'?{bot_pr:pull}:{})};
     const entered=Date.now()-cycleMs;
-    h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase=?,input=?,head_sha=?,workspace_id='old',generation=1,retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",
+    await seed(h.store, "UPDATE tasks SET kind='task.request',status='retry_wait',phase=?,input=?,head_sha=?,workspace_id='old',generation=1,retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",
       phase,JSON.stringify(input),pull.head.sha,entered,Date.now()-1,h.taskId);
-    setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),[mode==='development'?'pull_request':'review'],'role:manager','Fixture grant');
-    if(condition==='label')h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
-    if((mode==='development'&&targetType==='pr')||condition==='bot_pr_closed')h.store.run("INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/fix',?,?,0)",pull.head.sha,h.taskId);
+    await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),[mode==='development'?'pull_request':'review'],'role:manager','Fixture grant');
+    if(condition==='label')await seed(h.store, "INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
+    if((mode==='development'&&targetType==='pr')||condition==='bot_pr_closed')await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/fix',?,?,0)", pull.head.sha, h.taskId);
     if(phase==='publish'){
       const records=new TaskRecords(h.store);
       const stagedResult=mode==='development'
         ?{summary:'Done.',change_title:'Done',artifacts:[],delivery:'pull_request'}
         :{summary:review.summary,artifacts:[],delivery:'review',review_delivery:{target:{type:targetType,number:1},summary:review.summary,findings:[],recommendation:'comment',labels:[],resolved_comments:[]}};
-      h.store.run('UPDATE tasks SET result=? WHERE id=?',JSON.stringify(stagedResult),h.taskId);
+      await seed(h.store, 'UPDATE tasks SET result=? WHERE id=?',JSON.stringify(stagedResult),h.taskId);
       const {requestPolicyHash}=await import('../../../../dist/tasks/pull-request.js');
-      const cand=records.submit(h.taskId,[{kind:'report',reference:`task:${h.taskId}:report`,version:'v1',content:stagedResult}],[],stagedResult);
-      records.stage(h.taskId,cand.id,cand.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},undefined,mode==='development'?{policy_hash:requestPolicyHash(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId))}:undefined);
-      if(mode==='development')h.store.run('INSERT INTO development_candidates VALUES(?,?)',h.taskId,JSON.stringify({base_branch:'main',base_sha:pull.head.sha,files:[],branch:'bot/fix',owner_task_id:h.taskId}));
+      const cand=await records.submit(h.taskId,[{kind:'report',reference:`task:${h.taskId}:report`,version:'v1',content:stagedResult}],[],stagedResult);
+      await records.stage(h.taskId,cand.id,cand.revision,{outcome:'pass',reason:'ok',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true},undefined,mode==='development'?{policy_hash:await requestPolicyHash(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId))}:undefined);
+      if(mode==='development')await seed(h.store,'INSERT INTO development_candidates VALUES(?,?)',h.taskId,JSON.stringify({base_branch:'main',base_sha:pull.head.sha,files:[],branch:'bot/fix',owner_task_id:h.taskId}));
     }
     const task=await h.run();
     assert.deepEqual([task.status,task.error_code],[status,code]);
     assert.equal(task.retry_cycle_started_at,null);assert.equal(writes,0);
-    assert.equal(h.operations.includes('workspace_agent_start'),false);assert.equal(h.store.get('SELECT count(*) n FROM model_requests').n,0);
+    assert.equal(h.operations.includes('workspace_agent_start'),false);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM model_requests').n,0);
     // The task starts its next attempt on the new head, told why; a development's work is saved first.
     if(condition==='head'){
       assert.equal(task.phase,'prepare');
       if(mode==='development'&&targetType==='pr'){assert.equal(JSON.parse(task.input).manager_feedback.code,code);assert.deepEqual([task.retry_count,task.retry_error_code],[0,null]);
-        if(phase==='model')assert.ok(h.store.get("SELECT 1 FROM task_history WHERE task_id=? AND type IN ('artifact_checkpoint','checkpoint_fault')",h.taskId));}
+        if(phase==='model')assert.ok(copyGet(h.store, "SELECT 1 FROM task_history WHERE task_id=? AND type IN ('artifact_checkpoint','checkpoint_fault')",h.taskId));}
     }
     // Cancelled, superseded and replan/permission tasks never become eligible just because another slot passed.
-    const attempt=task.attempt;h.due();await h.run();assert.equal(h.store.get('SELECT attempt FROM tasks WHERE id=?',h.taskId).attempt,attempt);
+    const attempt=task.attempt;await h.due();await h.run();assert.equal(copyGet(h.store, 'SELECT attempt FROM tasks WHERE id=?',h.taskId).attempt,attempt);
     // A review prepares the new head at once; a development first has the Manager decide how it continues (manager_feedback).
-    if(condition==='head'&&mode==='review'&&targetType==='pr')assert.equal(h.store.get('SELECT head_sha FROM tasks WHERE id=?',h.taskId).head_sha,object.head.sha);
+    if(condition==='head'&&mode==='review'&&targetType==='pr')assert.equal(copyGet(h.store, 'SELECT head_sha FROM tasks WHERE id=?',h.taskId).head_sha,object.head.sha);
   });
 }
 
@@ -177,22 +179,22 @@ for(const phase of ['model','publish'])for(const [condition,mode,targetType,stat
 test('an Issue edited during its development is an update of the task, not a stop',async t=>{
   const edited={...structuredClone(issue),body:'A different goal.',html_url:'https://github.invalid/issues/1'};
   const h=await emptyRepositoryFixture(t,{github(path,send){if(path.endsWith('/issues/1')){send(edited);return true;}}});h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
   const input={generic:true,target:{type:'issue',number:1},request:'Fix issue #1',object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development',object:{title:issue.title,body_excerpt:issue.body}},files:[]};
-  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
-  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+  await seed(h.store, "UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
+  await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
   const task=await h.run();
   assert.notEqual(task.error_code,'issue_needs_replan');assert.notEqual(task.status,'needs_replan');
   const saved=JSON.parse(task.input);
   assert.equal(saved.object_hash,sha(JSON.stringify([edited.title,edited.body])));assert.equal(saved.context.object.body_excerpt,'A different goal.');
-  const [update]=h.store.all('SELECT data FROM review_updates WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.data));
+  const [update]=copyAll(h.store, 'SELECT data FROM review_updates WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.data));
   assert.deepEqual([update.reason,update.changed,update.object.body],['issue_edited',['body'],'A different goal.']);
-  assert.ok(h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).some(row=>JSON.parse(row.content).type==='issue_updated'));
+  assert.ok(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).some(row=>JSON.parse(row.content).type==='issue_updated'));
   // Role assignments that start later read it in the task facts.
-  assert.deepEqual(new TaskRecords(h.store).facts(h.taskId).updates.map(u=>[u.reason,u.body_excerpt]),[['issue_edited','A different goal.']]);
+  assert.deepEqual((await new TaskRecords(h.store).facts(h.taskId)).updates.map(u=>[u.reason,u.body_excerpt]),[['issue_edited','A different goal.']]);
   // Seeing the same text again adds nothing.
-  h.store.run("UPDATE tasks SET status='retry_wait',phase='model',next_run_at=? WHERE id=?",Date.now()-1,h.taskId);await h.run();
-  assert.equal(h.store.get('SELECT count(*) n FROM review_updates WHERE task_id=?',h.taskId).n,1);
+  await seed(h.store, "UPDATE tasks SET status='retry_wait',phase='model',next_run_at=? WHERE id=?",Date.now()-1,h.taskId);await h.run();
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM review_updates WHERE task_id=?',h.taskId).n,1);
 });
 
 // #815: a development stopped because the development label was removed goes back to the Manager to answer the person; a
@@ -200,14 +202,14 @@ test('an Issue edited during its development is an update of the task, not a sto
 test('a development stopped by a removed label goes to the Manager, and resumes when the label is added again',async t=>{
   const unlabeled={...structuredClone(issue),labels:[]};let current=unlabeled;
   const h=await emptyRepositoryFixture(t,{github(path,send){if(path.endsWith('/issues/1')){send(current);return true;}}});h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
   const input={generic:true,target:{type:'issue',number:1},request:'Fix issue #1',object:issue,object_hash:sha(JSON.stringify([issue.title,issue.body])),context:{mode:'development'},files:[]};
-  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
-  setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
-  h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
+  await seed(h.store, "UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?",JSON.stringify(input),h.commit,Date.now()-1,h.taskId);
+  await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['pull_request'],'role:manager','Allow PR');
+  await seed(h.store, "INSERT INTO task_development_basis VALUES(?,?,?,?)",h.taskId,'label',JSON.stringify({kind:'label',label:'bot-develop',labeled_by:'maintainer'}),new Date().toISOString());
   const task=await h.run();
   assert.deepEqual([task.status,task.error_code],['waiting_permission','development_not_approved']);
-  const stopped=h.store.get("SELECT * FROM dispatch_events WHERE type='development.stopped'");
+  const stopped=copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='development.stopped'");
   assert.ok(stopped,'the stop is an event for the Manager');
   assert.equal(JSON.parse(stopped.facts).development.task_id,h.taskId);assert.deepEqual(JSON.parse(stopped.options).map(o=>o.work),['review.issue']);
   // The label is added again: the labeling offers the waiting development to continue, and continuing resumes it.
@@ -215,13 +217,13 @@ test('a development stopped by a removed label goes to the Manager, and resumes 
   const {queueWebhook}=await import('../../../../dist/review/queue.js'),{dispatchContext,applyDecision}=await import('../../../../dist/dispatch/store.js');
   // The Manager decides here (not the rule decider of the other tests), so the labeling waits for its decision.
   const {configureDispatch,ruleDecider}=await import('../../../../dist/dispatch/worker.js');configureDispatch(null);t.after(()=>configureDispatch(ruleDecider));
-  queueWebhook(h.store,'101','issues',{action:'labeled',label:{name:'bot-develop'},issue,sender:{type:'User',login:'maintainer',id:7}},'relabel');
-  const event=h.store.get("SELECT * FROM dispatch_events WHERE type='issue.labeled'"),context=dispatchContext(h.store,event);
+  await queueWebhook(h.store,'101','issues',{action:'labeled',label:{name:'bot-develop'},issue,sender:{type:'User',login:'maintainer',id:7}},'relabel');
+  const event=copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='issue.labeled'"),context=await dispatchContext(h.store,event);
   assert.deepEqual(context.continuations.map(c=>[c.task_id,c.status]),[[h.taskId,'waiting_permission']]);
-  h.store.run("UPDATE dispatch_events SET state='dispatching',lease='l',attempts=1 WHERE id=?",event.id);
-  applyDecision(h.store,h.store.get('SELECT * FROM dispatch_events WHERE id=?',event.id),{decision:'continue',option_ids:['continue:'+h.taskId],reason:'标签重新加上了，继续开发',model:'fixture',seen:context.continuations.map(c=>c.id)},'l');
-  assert.deepEqual(Object.values(h.store.get('SELECT status,error_code FROM tasks WHERE id=?',h.taskId)),['queued',null]);
-  assert.ok(h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).some(row=>JSON.parse(row.content).type==='resumed'));
+  await seed(h.store,"UPDATE dispatch_events SET state='dispatching',lease='l',lease_until=?,attempts=1 WHERE id=?",Date.now()+60000,event.id);
+  await applyDecision(h.store,copyGet(h.store, 'SELECT * FROM dispatch_events WHERE id=?',event.id),{decision:'continue',option_ids:['continue:'+h.taskId],reason:'标签重新加上了，继续开发',model:'fixture',seen:context.continuations.map(c=>c.id)},'l');
+  assert.deepEqual(Object.values(copyGet(h.store, 'SELECT status,error_code FROM tasks WHERE id=?',h.taskId)),['queued',null]);
+  assert.ok(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).some(row=>JSON.parse(row.content).type==='resumed'));
 });
 
 // #1100: an update that joins while a review publishes no longer sends it back to the model; it waits for the next round.
@@ -232,21 +234,23 @@ for(const [change,status,code] of [['closed','cancelled','object_closed_or_draft
     h=await emptyRepositoryFixture(t,{github(path,send){
       if(/\/pulls\/1\/(files|reviews|comments)$/.test(path)){send([]);return true;}
       if(!path.endsWith('/pulls/1'))return false;
-      const phase=h.store.get('SELECT phase FROM tasks WHERE id=?',h.taskId).phase;
+      const phase=copyGet(h.store, 'SELECT phase FROM tasks WHERE id=?',h.taskId).phase;
       if(inserted&&phase==='model')modelChecks++;
       if(!inserted&&phase==='publish'){
         // New discussion joins, and the check right before the first write reads the changed object.
-        h.store.run('INSERT INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',h.taskId,'before-publication',JSON.stringify({reason:'comment',actor:'alice'}));
+        const joined=seed(h.store,'INSERT INTO review_updates(task_id,event_key,data) VALUES(?,?,?)',h.taskId,'before-publication',JSON.stringify({reason:'comment',actor:'alice'}));
         inserted=true;
         if(change==='closed')object.state='closed';
         if(change==='draft')object.draft=true;
         if(change==='head')object.head.sha='f'.repeat(40);
+        joined.then(()=>send(structuredClone(object)));
+        return true;
       }
       send(structuredClone(object));return true;
     }});
     const input={generic:true,target:{type:'pr',number:1,ref:pull.head.sha},request:'Review PR #1',object:pull,context:{mode:'review'},files:[],coverage:[]};
-    h.store.run("UPDATE tasks SET kind='task.request',phase='model',workspace_id='existing',generation=1,head_sha=?,input=? WHERE id=?",pull.head.sha,JSON.stringify(input),h.taskId);
-    setGrant(h.store,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
+    await seed(h.store, "UPDATE tasks SET kind='task.request',phase='model',workspace_id='existing',generation=1,head_sha=?,input=? WHERE id=?",pull.head.sha,JSON.stringify(input),h.taskId);
+    await setGrant(h.store,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),['review'],'role:manager','Allow review');
     const task=await h.run();
     assert.equal(inserted,true);assert.equal(modelChecks,0,'the publication went on instead of returning to the model');assert.deepEqual([task.status,task.error_code],[status,code]);
     assert.equal(h.operations.filter(type=>type==='workspace_agent_start').length,1);
@@ -256,17 +260,17 @@ for(const [change,status,code] of [['closed','cancelled','object_closed_or_draft
 
 test('different transient failures reset the consecutive count, and entering the cycle does not synchronize tasks',async t=>{
   let code=502;const h=await emptyRepositoryFixture(t,{github(path,send){if(path==='/user'){send({message:'Server Error'},code);return true;}}});
-  for(let i=0;i<4;i++){h.due();await h.run();}
-  code=503;h.due();let task=await h.run();assert.equal(task.retry_count,1);assert.equal(task.retry_cycle_started_at,null);
-  for(let i=0;i<4;i++){h.due();task=await h.run();}
+  for(let i=0;i<4;i++){await h.due();await h.run();}
+  code=503;await h.due();let task=await h.run();assert.equal(task.retry_count,1);assert.equal(task.retry_cycle_started_at,null);
+  for(let i=0;i<4;i++){await h.due();task=await h.run();}
   const first=task.retry_cycle_started_at;
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('later','101','task.request','queued','later',?)",JSON.stringify({generic:true,target:{type:'issue',number:2},request:'Review #2'}));
-  setGrant(h.store,h.store.get("SELECT * FROM tasks WHERE id='later'"),['review'],'role:manager','Allow review');
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('later','101','task.request','queued','later',?)",JSON.stringify({generic:true,target:{type:'issue',number:2},request:'Review #2'}));
+  await setGrant(h.store,copyGet(h.store, "SELECT * FROM tasks WHERE id='later'"),['review'],'role:manager','Allow review');
   let now=Date.now()+123456;t.mock.method(Date,'now',()=>now);
-  for(let i=0;i<5;i++){h.store.run("UPDATE tasks SET next_run_at=0 WHERE id='later'");pinLegacyTaskConfiguration(h.store);h.engine.tick();await Promise.all(h.engine.active.values());}
-  const later=h.store.get("SELECT * FROM tasks WHERE id='later'");assert.equal(later.next_run_at,later.retry_cycle_started_at+cycleMs);assert.ok(later.retry_cycle_started_at-first>=123456);
+  for(let i=0;i<5;i++){await seed(h.store, "UPDATE tasks SET next_run_at=0 WHERE id='later'");await pinLegacyTaskConfiguration(h.store);await h.engine.tick();await Promise.all(h.engine.active.values());}
+  const later=copyGet(h.store, "SELECT * FROM tasks WHERE id='later'");assert.equal(later.next_run_at,later.retry_cycle_started_at+cycleMs);assert.ok(later.retry_cycle_started_at-first>=123456);
   // A new transient cause inside the cycle keeps the task in that cycle instead of resetting to five fast retries.
-  code=502;now=task.next_run_at;pinLegacyTaskConfiguration(h.store);h.engine.tick();await Promise.all(h.engine.active.values());task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+  code=502;now=task.next_run_at;await pinLegacyTaskConfiguration(h.store);await h.engine.tick();await Promise.all(h.engine.active.values());task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
   assert.equal(task.retry_count,1);assert.equal(task.retry_cycle_started_at,first);assert.equal(task.next_run_at,first+2*cycleMs);
 });
 
@@ -280,30 +284,30 @@ test('GitHub rate limits keep their own window without consuming or resetting th
   }});
   // The response and retry scheduling share one instant; processing time is not retry jitter.
   const now=Date.now();t.mock.method(Date,'now',()=>now);
-  for(let i=0;i<4;i++){h.due();await h.run();}
+  for(let i=0;i<4;i++){await h.due();await h.run();}
   limited=true;
   for(let i=0;i<6;i++){
-    h.due();const task=await h.run();assert.equal(task.retry_count,4);assert.equal(task.retry_cycle_started_at,null);
-    const until=h.store.get('SELECT max(limited_until) until FROM github_rate_limits').until;
+    await h.due();const task=await h.run();assert.equal(task.retry_count,4);assert.equal(task.retry_cycle_started_at,null);
+    const until=copyGet(h.store, 'SELECT max(limited_until) until FROM github_rate_limits').until;
     assert.ok(until>Date.now());assert.ok(task.next_run_at>=until&&task.next_run_at<=until+5000);
   }
-  limited=false;h.store.run('UPDATE github_rate_limits SET limited_until=NULL');h.due();let task=await h.run();
+  limited=false;await seed(h.store, 'UPDATE github_rate_limits SET limited_until=NULL');await h.due();let task=await h.run();
   assert.equal(task.retry_count,5);assert.ok(task.retry_cycle_started_at);const entered=task.retry_cycle_started_at;
-  limited=true;h.due();task=await h.run();assert.equal(task.retry_count,5);assert.equal(task.retry_cycle_started_at,entered);
+  limited=true;await h.due();task=await h.run();assert.equal(task.retry_count,5);assert.equal(task.retry_cycle_started_at,entered);
   assert.ok(task.next_run_at<Date.now()+65000,'the GitHub window still applies inside the slow cycle');
 });
 
 test('manual retries and close webhooks leave the eight-hour cycle',async t=>{
   const h=await emptyRepositoryFixture(t);h.setBranch('ready');
-  h.store.run("UPDATE tasks SET status='retry_wait',retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",Date.now(),Date.now()+cycleMs,h.taskId);
+  await seed(h.store, "UPDATE tasks SET status='retry_wait',retry_count=5,retry_error_code='model_unavailable',retry_cycle_started_at=?,next_run_at=? WHERE id=?",Date.now(),Date.now()+cycleMs,h.taskId);
   assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);await Promise.all(h.engine.active.values());
-  let task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(task.status,'succeeded');assert.equal(task.retry_cycle_started_at,null);
-  h.store.run("UPDATE tasks SET status='retry_wait',retry_count=5,retry_cycle_started_at=?,next_run_at=? WHERE id=?",Date.now(),Date.now()+cycleMs,h.taskId);
+  let task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(task.status,'succeeded');assert.equal(task.retry_cycle_started_at,null);
+  await seed(h.store, "UPDATE tasks SET status='retry_wait',retry_count=5,retry_cycle_started_at=?,next_run_at=? WHERE id=?",Date.now(),Date.now()+cycleMs,h.taskId);
   // Dispatch the same close event that the GitHub webhook path uses, without invoking any live repository.
   const {queueWebhook}=await import('../../../../dist/review/queue.js');
-  queueWebhook(h.store,'101','issues',{action:'closed',issue:{...issue,state:'closed'}},null);
-  task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(task.status,'cancelled');assert.equal(task.retry_cycle_started_at,null);
-  h.due();await h.run();assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',h.taskId).status,'cancelled');
+  await queueWebhook(h.store,'101','issues',{action:'closed',issue:{...issue,state:'closed'}},null);
+  task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(task.status,'cancelled');assert.equal(task.retry_cycle_started_at,null);
+  await h.due();await h.run();assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?',h.taskId).status,'cancelled');
 });
 
 test('an unexpected error retries on its own after 5 s, 15 s, 45 s and 135 s, then every eight hours',async t=>{
@@ -312,15 +316,15 @@ test('an unexpected error retries on its own after 5 s, 15 s, 45 s and 135 s, th
   const call=h.engine.manager.call.bind(h.engine.manager);
   h.engine.manager.call=async(method,path,body)=>{if(method==='GET'&&path==='/v1/projects/101')throw new Error('unexpected failure');return call(method,path,body);};
   for(const [i,delay] of [5000,15000,45000,135000].entries()){
-    h.due();const before=Date.now(),task=await h.run(),after=Date.now();
+    await h.due();const before=Date.now(),task=await h.run(),after=Date.now();
     assert.deepEqual([task.status,task.error_code,task.retry_count,task.retry_cycle_started_at],['retry_wait','task_runtime_failure',i+1,null]);
     assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=after+delay,`retry ${i+1}: ${task.next_run_at-before} ms`);
   }
-  h.due();const before=Date.now(),task=await h.run();
+  await h.due();const before=Date.now(),task=await h.run();
   assert.deepEqual([task.status,task.retry_count],['retry_wait',5]);assert.ok(task.retry_cycle_started_at>=before);
   assert.ok(Math.abs(task.next_run_at-(task.retry_cycle_started_at+8*60*60*1000))<1000,'then once every eight hours');
   // Once the cause is gone the next retry continues the task.
-  h.engine.manager.call=call;h.due();assert.notEqual((await h.run()).error_code,'task_runtime_failure');
+  h.engine.manager.call=call;await h.due();assert.notEqual((await h.run()).error_code,'task_runtime_failure');
 });
 
 const waits=[
@@ -345,9 +349,9 @@ for(const [code,state,base,cap] of waits)for(const inCycle of [false,true]){
     };
     if(code==='task_runtime_failure')t.mock.method(console,'error',()=>{});
     const entered=inCycle?Date.now()-60000:null;
-    h.store.run("UPDATE tasks SET retry_count=4,retry_error_code='model_unavailable',retry_cycle_started_at=?,generation=? WHERE id=?",entered,code==='environment_generation_changed'?99:null,h.taskId);
+    await seed(h.store, "UPDATE tasks SET retry_count=4,retry_error_code='model_unavailable',retry_cycle_started_at=?,generation=? WHERE id=?",entered,code==='environment_generation_changed'?99:null,h.taskId);
     for(let i=0;i<10;i++){
-      h.due();const before=Date.now(),task=await h.run(),after=Date.now(),delay=Math.min(base*2**i,cap);
+      await h.due();const before=Date.now(),task=await h.run(),after=Date.now(),delay=Math.min(base*2**i,cap);
       assert.deepEqual([task.status,task.error_code,task.retry_count,task.retry_error_code,task.retry_cycle_started_at],[state,code,4,'model_unavailable',entered]);
       assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=after+delay,`${code} wait ${i+1}: ${task.next_run_at-before} ms`);
     }
@@ -372,7 +376,7 @@ for(const code of ['workspace_init_failed','workspace_write_failed','workspace_s
       return call(method,path,body);
     };
     for(let i=0;i<6;i++){
-      h.due();const before=Date.now(),task=await h.run(),after=Date.now();
+      await h.due();const before=Date.now(),task=await h.run(),after=Date.now();
       assert.equal(task.retry_count,i+1);
       if(i<4){const delay=5000*2**i;assert.equal(task.retry_cycle_started_at,null);assert.ok(task.next_run_at>=before+delay&&task.next_run_at<=after+delay);}
       else {assert.ok(task.retry_cycle_started_at);assert.equal(task.next_run_at,task.retry_cycle_started_at+cycleMs);assert.ok(task.next_run_at>=before+cycleMs-1000);}
@@ -393,12 +397,12 @@ for(const code of ['execution_interrupted','github_http_502'])for(const inCycle 
       return waiting&&method==='GET'&&path==='/v1/projects/101'?{...result,state:'failed'}:result;
     };
     const failures=inCycle?5:4;
-    for(let i=0;i<failures;i++){h.due();await h.run();}
-    const saved=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
-    waiting=true;h.due();const before=Date.now(),condition=await h.run();
+    for(let i=0;i<failures;i++){await h.due();await h.run();}
+    const saved=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
+    waiting=true;await h.due();const before=Date.now(),condition=await h.run();
     assert.deepEqual([condition.error_code,condition.retry_count,condition.retry_error_code,condition.retry_cycle_started_at],['environment_not_ready',failures,code,saved.retry_cycle_started_at]);
     assert.ok(condition.next_run_at>=before+5000&&condition.next_run_at<=Date.now()+5000);
-    waiting=false;h.due();const resumedAt=Date.now(),task=await h.run();
+    waiting=false;await h.due();const resumedAt=Date.now(),task=await h.run();
     assert.deepEqual([task.error_code,task.retry_count,task.retry_error_code],[code,failures+1,code]);
     if(inCycle){assert.equal(task.retry_cycle_started_at,saved.retry_cycle_started_at);assert.equal(task.next_run_at,saved.next_run_at);}
     else assert.ok(task.next_run_at>=resumedAt+cycleMs&&task.next_run_at<=Date.now()+cycleMs);
@@ -409,11 +413,11 @@ for(const code of ['execution_interrupted','github_http_502'])for(const inCycle 
 test('a development started on a maintainer\'s request does not stop when the Issue has no development label', async t => {
   const object = { ...structuredClone(issue), labels: [] };
   const h = await emptyRepositoryFixture(t, { github(path, send) { if (path.endsWith('/issues/1')) { send(object); return true; } } }); h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1,enabled=1 WHERE repository_id='101'");
   const input = { generic: true, target: { type: 'issue', number: 1 }, request: 'Fix issue #1', object: issue, object_hash: sha(JSON.stringify([issue.title, issue.body])), context: { mode: 'development' }, files: [] };
-  h.store.run("UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?", JSON.stringify(input), pull.head.sha, Date.now() - 1, h.taskId);
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR');
-  h.store.run("INSERT INTO task_development_basis VALUES(?,?,?,?)", h.taskId, 'maintainer_request', JSON.stringify({ kind: 'maintainer_request', comment_id: '7', author: 'maria', permission: 'triage', url: null, excerpt: 'Please fix.' }), new Date().toISOString());
+  await seed(h.store, "UPDATE tasks SET kind='task.request',status='retry_wait',phase='model',input=?,head_sha=?,workspace_id='old',generation=1,next_run_at=? WHERE id=?", JSON.stringify(input), pull.head.sha, Date.now() - 1, h.taskId);
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR');
+  await seed(h.store, "INSERT INTO task_development_basis VALUES(?,?,?,?)", h.taskId, 'maintainer_request', JSON.stringify({ kind: 'maintainer_request', comment_id: '7', author: 'maria', permission: 'triage', url: null, excerpt: 'Please fix.' }), new Date().toISOString());
   const task = await h.run();
   assert.notEqual(task.error_code, 'development_not_approved', JSON.stringify([task.status, task.error_code]));
   assert.notEqual(task.status, 'waiting_permission');

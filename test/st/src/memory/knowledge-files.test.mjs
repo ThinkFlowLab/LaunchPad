@@ -13,11 +13,13 @@ import { harness, setup, account, repository } from '../../../fixtures/helpers.m
 import { knowledgeActor } from '../../../fixtures/knowledge-fixture.mjs';
 import { knowledgeFilesApi } from '../../../../dist/projects/knowledge-files.js';
 import { invalidate } from '../../../../dist/identity/authorization.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 async function directory(t) { const root=await mkdtemp(join(tmpdir(),'knowledge-files-'));t.after(()=>rm(root,{recursive:true,force:true}));return root; }
-function seedLegacyMemory(store, id, repo, key, data, updatedAt = '2026-01-01T00:00:00Z') {
-  store.db.exec('CREATE TABLE IF NOT EXISTS project_memories(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,fact_key TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,updated_at TEXT NOT NULL)');
-  store.run('INSERT INTO project_memories VALUES(?,?,?,?,?,?)', id, repo, key, 1, JSON.stringify(data), updatedAt);
+async function seedLegacyMemory(store, id, repo, key, data, updatedAt = '2026-01-01T00:00:00Z') {
+  await store.pg.sql`INSERT INTO project_memories (id, repository_id, fact_key, revision, data, updated_at)
+    VALUES (${id}, ${repo}, ${key}, 1, ${JSON.stringify(data)}, ${updatedAt})`;
 }
 
 test('free files retain exact revisions across workspace writes, external edits, conflicts, deletion and restore', async t=>{
@@ -45,14 +47,14 @@ test('history refuses symlinked storage instead of reading or writing another di
 test('single-source files API migrates legacy SQLite rows, redacts registered secrets, enforces auth and retires /memories',async t=>{
  const f=await managerFixture(t),h=await harness(t,f.manager),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
  const base='/api/repositories/101/knowledge-files';
- h.store.run('UPDATE accounts SET credentials=? WHERE id=?',h.store.secrets.seal({token:'registered-api-secret-77'},'account:'+a.id),a.id);
+ await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',h.store.secrets.seal({token:'registered-api-secret-77'},'account:'+a.id),a.id);
  // Legacy /memories HTTP API is retired with 410.
  assert.equal((await admin('/api/repositories/101/memories','POST',{key:'x',body:'y'})).status,410);
  // PUT /notes/:name redacts registered secrets while preserving ordinary text.
  await admin('/api/repositories/101/notes/'+encodeURIComponent('旧文件.txt'),'PUT',{content:'old note registered-api-secret-77'});
  assert.equal((await admin('/api/repositories/101/notes/'+encodeURIComponent('旧文件.txt'))).value.content,'old note [REDACTED]');
- // Legacy SQLite project_memories row is lazily migrated to physical Markdown on first GET /knowledge-files.
- seedLegacyMemory(h.store,'legacy01','101','existing',{kind:'experience',status:'active',body:'existing knowledge registered-api-secret-77'});
+ // Imported project_memories row is lazily migrated to physical Markdown on first GET /knowledge-files.
+ await seedLegacyMemory(h.store,'legacy01','101','existing',{kind:'experience',status:'active',body:'existing knowledge registered-api-secret-77'});
  let list=await admin(base+'?recursive=1');assert.equal(list.status,200);assert.equal(list.value.files.length,2);
  const migrated=list.value.files.find(entry=>entry.path.startsWith('migrated-memories/'));assert.ok(migrated&&migrated.id.startsWith('f:'));
  const migratedRead=await admin(base+'/'+encodeURIComponent(migrated.id));
@@ -72,9 +74,9 @@ test('single-source files API migrates legacy SQLite rows, redacts registered se
  assert.equal((await admin(endpoint,'DELETE',{expected_revision:4})).value.file.deleted,true);
  assert.equal((await admin(endpoint+'/restore','POST',{revision:1,expected_revision:5})).value.file.revision,6);
  assert.equal((await admin(endpoint+'/versions')).value.versions.length,6);
- const actor=knowledgeActor(h.store,'reader','101',['tasks.read','knowledge.read']),user={id:actor.principal_id,role:'project_admin',repositories:['101'],context:actor};
+ const actor=await knowledgeActor(h.store,'reader','101',['tasks.read','knowledge.read']),user={id:actor.principal_id,role:'project_admin',repositories:['101'],context:actor};
  await assert.rejects(knowledgeFilesApi(h.store,f.manager,user,'PUT',new URL('http://local'+endpoint),{content:'no',expected_revision:6}),/capability_forbidden/);
- const manager={async call(){invalidate(h.store,actor.principal_id,'fixture revoke');return {content:'must not escape'};}};
+ const manager={async call(){await invalidate(h.store,actor.principal_id,'fixture revoke');return {content:'must not escape'};}};
  await assert.rejects(knowledgeFilesApi(h.store,manager,user,'GET',new URL('http://local'+endpoint),{}),/authorization_changed/);
  const stranger=h.client();const login=await admin('/api/users','POST',{username:'other-project',password:'fixture-password-12345',repository_ids:[]});assert.equal(login.status,201);
  await stranger('/api/auth/login','POST',{username:'other-project',password:'fixture-password-12345'});assert.equal((await stranger(base)).status,403);
@@ -128,7 +130,7 @@ test('directory HTTP API keeps stable ids, body search previews, exact history a
  assert.equal((await admin(endpoint+'/versions')).value.versions.length,4);
  for(const path of ['../escape','/absolute','C:/absolute','docs//bad','docs/../escape','docs/\\bad','.git/entry','.write-history/file-tree.json'])assert.equal((await admin(dirs,'POST',{path})).status,400,path);
  assert.equal((await admin(dirs,'DELETE',{path:''})).status,400);
- const actor=knowledgeActor(h.store,'tree-reader','101',['tasks.read','knowledge.read']),user={id:actor.principal_id,role:'project_admin',repositories:['101'],context:actor};
+ const actor=await knowledgeActor(h.store,'tree-reader','101',['tasks.read','knowledge.read']),user={id:actor.principal_id,role:'project_admin',repositories:['101'],context:actor};
  const result=await knowledgeFilesApi(h.store,f.manager,user,'GET',new URL('http://local'+base+'?recursive=1'),{});assert.equal(result.can_write,false);assert.equal(result.files.find(x=>x.path==='docs/renamed.txt').readonly,true);assert.equal(result.files.find(x=>x.path==='docs/renamed.txt').can_move,false);
  await assert.rejects(knowledgeFilesApi(h.store,f.manager,user,'POST',new URL('http://local'+dirs),{path:'forbidden'}),/capability_forbidden/);
  await assert.rejects(knowledgeFilesApi(h.store,f.manager,user,'GET',new URL('http://local/api/repositories/202/knowledge-files'),{}),/repository_forbidden/);
@@ -148,11 +150,11 @@ test('new manager HTTP routes accept encoded stable ids, create_parents and seri
 
 test('repository-authority legacy SQLite entries are skipped during migration instead of duplicating repository docs',async t=>{
  const f=await managerFixture(t),h=await harness(t,f.manager),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
- seedLegacyMemory(h.store,'repo0001','101','repo-file',{kind:'experience',authority:'repository',status:'active',body:null,document:{path:'docs/source.md'}});
+ await seedLegacyMemory(h.store,'repo0001','101','repo-file',{kind:'experience',authority:'repository',status:'active',body:null,document:{path:'docs/source.md'}});
  const list=await admin('/api/repositories/101/knowledge-files?recursive=1');
  assert.equal(list.status,200);
  assert.deepEqual(list.value.files,[]);
- assert.equal(h.store.get("SELECT status FROM project_memory_migrations WHERE memory_id='repo0001'").status,'skipped_repository');
+ assert.equal(copyGet(h.store, "SELECT status FROM project_memory_migrations WHERE memory_id='repo0001'").status,'skipped_repository');
 });
 
 test('a file name or a moved path carrying a control character is refused by the files API',async t=>{
@@ -170,7 +172,7 @@ test('a file name or a moved path carrying a control character is refused by the
 
 test('a legacy knowledge title with a control character is folded into a usable migrated file name',async t=>{
  const f=await managerFixture(t),h=await harness(t,f.manager),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
- seedLegacyMemory(h.store,'ctrl12345678','101','control-title',{kind:'experience',status:'active',body:'body',catalog:{title:'bad\u0001title'}});
+ await seedLegacyMemory(h.store,'ctrl12345678','101','control-title',{kind:'experience',status:'active',body:'body',catalog:{title:'bad\u0001title'}});
  const list=await admin('/api/repositories/101/knowledge-files?recursive=1');assert.equal(list.status,200);
  const file=list.value.files.find(entry=>entry.path.startsWith('migrated-memories/'));
  assert.equal(file.name,'bad-title--ctrl1234.md');assert.equal(file.path,'migrated-memories/bad-title--ctrl1234.md');

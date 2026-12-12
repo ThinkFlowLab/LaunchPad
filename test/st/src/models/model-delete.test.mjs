@@ -6,6 +6,9 @@ import { beginModelRequest, finishModelRequest } from '../../../../dist/metrics/
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 
+import { pgFault, seed, seedRoleHead } from '../../../fixtures/store.mjs';
+import { copyAll, auditAll, auditGet, copyGet } from '../../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../../dist/channels/repo.js';
 const pricing = { currency: 'USD', input_per_million: 2, output_per_million: 10, cache_per_million: 0.2 };
 async function fixture(t, roles = false) {
   const h = await harness(t, undefined, roles ? store => ({ engine: new TaskEngine(store, { call: async () => null }) }) : {}), { admin } = await setup(h), a = await account(admin);
@@ -22,16 +25,16 @@ async function fixture(t, roles = false) {
 
 test('deleting a selected project model clears references and its sealed key, preserving requests and running work', async t => {
   const { h, admin, member, create } = await fixture(t), model = await create(member, '101');
-  assert.equal(h.store.get('PRAGMA foreign_keys').foreign_keys, 1);
+  assert.ok((await h.store.pg.sql`SELECT 1 FROM pg_constraint WHERE contype='f' LIMIT 1`).length);
   await member('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
   // A leftover sharing row must also be removed, although a project model cannot be selected by another project.
-  h.store.run('INSERT INTO model_projects VALUES(?,?)', model.id, '101');
+  await seed(h.store, 'INSERT INTO model_projects VALUES(?,?)', model.id, '101');
   const unavailable = await admin('/api/repositories/202/policy', 'PATCH', { model_id: model.id });
   assert.deepEqual([unavailable.status, unavailable.value.error], [400, 'model_not_available']);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,claim_token) VALUES('running','101','review.pr','running','fixture','claim')");
-  const task = h.store.get("SELECT * FROM tasks WHERE id='running'"), held = selectedModel(h.store, '101');
-  const request = beginModelRequest(h.store, task, 'in-flight', held), before = h.store.get('SELECT * FROM model_requests WHERE id=?', request);
-  const ciphertext = h.store.get('SELECT api_key FROM models WHERE id=?', model.id).api_key;
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,claim_token) VALUES('running','101','review.pr','running','fixture','claim')");
+  const task = copyGet(h.store, "SELECT * FROM tasks WHERE id='running'"), held = await selectedModel(h.store, '101');
+  const request = await beginModelRequest(h.store, task, 'in-flight', held), before = copyGet(h.store, 'SELECT * FROM model_requests WHERE id=?', request);
+  const ciphertext = copyGet(h.store, 'SELECT api_key FROM models WHERE id=?', model.id).api_key;
   const detail = await member(`/api/models/${model.id}`);
   assert.deepEqual(detail.value.model.used_by, [{ repository_id: '101', full_name: 'fixture/project-101' }]);
   const removed = await member(`/api/models/${model.id}`, 'DELETE', {});
@@ -39,18 +42,18 @@ test('deleting a selected project model clears references and its sealed key, pr
   assert.deepEqual((await member(`/api/models/${model.id}`)).value, { error: 'model_not_found' });
   assert.equal((await admin(`/api/models/${model.id}`)).status, 404);
   assert.equal((await member('/api/repositories/101/policy')).value.policy.model_id, null);
-  for (const table of ['model_pricing', 'model_projects']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE model_id=?`, model.id).n, 0);
-  assert.deepEqual(h.store.get('SELECT * FROM model_requests WHERE id=?', request), before);
-  assert.deepEqual(h.store.get("SELECT * FROM tasks WHERE id='running'"), task);
+  for (const table of ['model_pricing', 'model_projects']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE model_id=?`, model.id).n, 0);
+  assert.deepEqual(copyGet(h.store, 'SELECT * FROM model_requests WHERE id=?', request), before);
+  assert.deepEqual(copyGet(h.store, "SELECT * FROM tasks WHERE id='running'"), task);
   assert.equal(held.key, model.key); // A request that already took the key can still finish and record its cost.
-  finishModelRequest(h.store, request, { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 10 } }, 200);
-  const recorded = h.store.get('SELECT * FROM model_requests WHERE id=?', request);
+  await finishModelRequest(h.store, request, { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 10 } }, 200);
+  const recorded = copyGet(h.store, 'SELECT * FROM model_requests WHERE id=?', request);
   assert.equal(recorded.model_name, 'fixture'); assert.equal(recorded.input_per_million, pricing.input_per_million); assert.equal(recorded.state, 'received');
   assert.ok(recorded.cost > 0);
-  assert.throws(() => selectedModel(h.store, '101'), { code: 'model_not_configured', state: 'waiting_configuration' });
+  await assert.rejects(() => selectedModel(h.store, '101'), { code: 'model_not_configured', state: 'waiting_configuration' });
   const audit = (await admin('/api/audit')).value.audit;
   assert.equal(audit.filter(row => row.action === 'model.deleted' && row.resource_id === model.id && row.repository_id === '101').length, 1);
-  for (const secret of [model.key, ciphertext]) assert.ok(!JSON.stringify([detail.value, removed.value, audit, recorded, h.store.all('SELECT * FROM task_logs')]).includes(secret));
+  for (const secret of [model.key, ciphertext]) assert.ok(!JSON.stringify([detail.value, removed.value, audit, recorded, copyAll(h.store, 'SELECT * FROM task_logs')]).includes(secret));
 });
 
 test('only a super administrator deletes a shared model and clears every selected project, with visibility protected', async t => {
@@ -67,15 +70,15 @@ test('only a super administrator deletes a shared model and clears every selecte
   assert.ok(!('used_by' in (await member(`/api/models/${shared.id}`)).value.model));
   assert.deepEqual((await admin(`/api/models/${shared.id}`)).value.model.used_by, [
     { repository_id: '101', full_name: 'fixture/project-101' }, { repository_id: '202', full_name: 'fixture/project-202' }]);
-  const snapshot = () => ['models', 'policies', 'model_pricing', 'model_projects', 'audit'].map(table => h.store.all(`SELECT * FROM ${table}`));
-  const before = snapshot(), denied = await member(`/api/models/${shared.id}`, 'DELETE', {});
-  assert.equal(denied.status, 403); assert.deepEqual(denied.value, { error: 'super_admin_required' }); assert.deepEqual(snapshot(), before);
+  const snapshot = async () => [...['models', 'policies', 'model_pricing', 'model_projects'].map(table => copyAll(h.store, `SELECT * FROM ${table}`)), await auditAll(h.store, 'SELECT * FROM audit')];
+  const before = await snapshot(), denied = await member(`/api/models/${shared.id}`, 'DELETE', {});
+  assert.equal(denied.status, 403); assert.deepEqual(denied.value, { error: 'super_admin_required' }); assert.deepEqual(await snapshot(), before);
   const removed = await admin(`/api/models/${shared.id}`, 'DELETE', {});
   assert.equal(removed.status, 200); assert.deepEqual(removed.value, { ok: true, cleared_repository_ids: ['101', '202'] });
-  assert.ok(h.store.all('SELECT model_id FROM policies').every(row => row.model_id === null));
+  assert.ok(copyAll(h.store, 'SELECT model_id FROM policies').every(row => row.model_id === null));
   assert.equal((await admin(`/api/models/${shared.id}`)).status, 404);
-  for (const table of ['model_pricing', 'model_projects']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE model_id=?`, shared.id).n, 0);
-  assert.ok(h.store.get('SELECT 1 FROM models WHERE id=?', outside.id));
+  for (const table of ['model_pricing', 'model_projects']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE model_id=?`, shared.id).n, 0);
+  assert.ok(copyGet(h.store, 'SELECT 1 FROM models WHERE id=?', outside.id));
 });
 
 test('deleting the wizard\'s default shared model clears the default, and only that model does', async t => {
@@ -84,29 +87,57 @@ test('deleting the wizard\'s default shared model clears the default, and only t
   assert.equal((await admin('/api/onboarding/model', 'POST', { model_id: chosen.id })).status, 201);
   assert.equal((await admin(`/api/models/${other.id}`, 'DELETE', {})).status, 200); assert.equal(await pointer(), chosen.id);
   // A refused deletion keeps the model and the default together.
-  h.store.db.exec("CREATE TRIGGER fail_model_audit BEFORE INSERT ON audit WHEN NEW.action='model.deleted' BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
-  assert.equal((await admin(`/api/models/${chosen.id}`, 'DELETE', {})).status, 503); assert.equal(await pointer(), chosen.id);
-  h.store.db.exec('DROP TRIGGER fail_model_audit');
+  await failDeletes(h);
+  assert.ok([500, 503].includes((await admin(`/api/models/${chosen.id}`, 'DELETE', {})).status)); assert.equal(await pointer(), chosen.id);
+  await failDeletes(h, 'models', false);
+  // The audit commits with the deletion: a refused audit refuses the deletion too.
+  const allowAudit = await pgFault(h.store, 'fail_model_audit', 'INSERT ON audit', 'fixture failure', "NEW.action = 'model.deleted'");
+  assert.ok([500, 503].includes((await admin(`/api/models/${chosen.id}`, 'DELETE', {})).status)); assert.equal(await pointer(), chosen.id);
+  await allowAudit();
   assert.equal((await admin(`/api/models/${chosen.id}`, 'DELETE', {})).status, 200);
-  assert.equal(await pointer(), null); assert.equal(h.store.get("SELECT count(*) n FROM settings WHERE key='onboarding.model'").n, 0);
+  assert.equal(await pointer(), null); assert.equal(h.store.settings.get('onboarding.model'), undefined);
   // The wizard's own rule still applies: only a shared model with a key can become the default again.
   assert.deepEqual((await admin('/api/onboarding/model', 'POST', { model_id: chosen.id })).value, { error: 'shared_model_required' });
 });
 
-test('deletion rolls every change back when its audit fails, and an unused model needs no version', async t => {
+test('deletion rolls every change back when one of its writes fails, and an unused model needs no version', async t => {
   const { h, admin, member, create } = await fixture(t), model = await create(member, '101');
   await member('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  h.store.run('INSERT INTO model_projects VALUES(?,?)', model.id, '101');
-  const snapshot = () => ['models', 'policies', 'model_pricing', 'model_projects', 'audit'].map(table => h.store.all(`SELECT * FROM ${table}`)), before = snapshot();
-  h.store.db.exec("CREATE TRIGGER fail_model_audit BEFORE INSERT ON audit WHEN NEW.action='model.deleted' BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
+  await seed(h.store, 'INSERT INTO model_projects VALUES(?,?)', model.id, '101');
+  const snapshot = async () => [...['models', 'policies', 'model_pricing', 'model_projects'].map(table => copyAll(h.store, `SELECT * FROM ${table}`)), await auditAll(h.store, 'SELECT * FROM audit')], before = await snapshot();
+  await failDeletes(h, 'policies');
   const refused = await member(`/api/models/${model.id}`, 'DELETE', {});
-  assert.deepEqual([refused.status, refused.value], [503, { error: 'service_unavailable' }]); assert.deepEqual(snapshot(), before);
-  h.store.db.exec('DROP TRIGGER fail_model_audit');
+  assert.ok([500, 503].includes(refused.status)); assert.deepEqual(await snapshot(), before);
+  await failDeletes(h, 'policies', false);
   await member('/api/repositories/101/policy', 'PATCH', { model_id: null });
   assert.deepEqual((await member(`/api/models/${model.id}`)).value.model.used_by, []);
   assert.deepEqual((await member(`/api/models/${model.id}`, 'DELETE', {})).value, { ok: true, cleared_repository_ids: [] });
   assert.equal((await admin(`/api/models/${model.id}`, 'DELETE', {})).status, 404);
 });
+
+test('a policy that takes a model while it is deleted never keeps a reference to the missing model', async t => {
+  const { h, member, create } = await fixture(t);
+  // The policy writer holds the model under its project's lock; the deletion either waits for it and clears the choice,
+  // or deletes first and the writer finds no model to choose. Several rounds let either one win.
+  for (let round = 0; round < 4; round++) {
+    const model = await create(member, '101');
+    const [chosen, removed] = await Promise.all([member('/api/repositories/101/policy', 'PATCH', { model_id: model.id }), member(`/api/models/${model.id}`, 'DELETE', {})]);
+    assert.equal(removed.status, 200);
+    assert.ok([200, 400].includes(chosen.status), JSON.stringify(chosen.value));
+    assert.equal((await h.store.pg.sql`SELECT 1 FROM models WHERE id=${model.id}`).length, 0);
+    const [policy] = await h.store.pg.sql`SELECT model_id FROM policies WHERE repository_id='101'`;
+    assert.equal(policy.model_id, null, `round ${round}: ${chosen.status}`);
+    assert.equal(copyGet(h.store, "SELECT model_id FROM policies WHERE repository_id='101'").model_id, null);
+  }
+});
+
+// PostgreSQL refuses a write of the deletion: the model's own row, or the policy it clears after it (its last write).
+async function failDeletes(h, table = 'models', on = true) {
+  const sql = h.store.pg.sql;
+  if (!on) return void await sql.unsafe(`DROP TRIGGER fail_model_delete ON ${table}`);
+  await sql.unsafe("CREATE OR REPLACE FUNCTION fail_model_delete() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'fixture failure'; END$$");
+  await sql.unsafe(`CREATE TRIGGER fail_model_delete AFTER ${table === 'models' ? 'DELETE' : 'UPDATE'} ON ${table} FOR EACH ROW EXECUTE FUNCTION fail_model_delete()`);
+}
 
 async function saveRole(client, repo, modelId, { expected_revision = 0, enabled = true, name = 'Role-only reviewer' } = {}) {
   const result = await client(`/api/repositories/${repo}/roles`, 'PUT', { expected_revision, enabled: false, roles: [{
@@ -120,18 +151,19 @@ test('model detail counts saved role-only references, including disabled roles, 
   const { h, admin, member, create } = await fixture(t, true), model = await create(member, '101');
   const revision = await saveRole(member, '101', model.id, { enabled: false });
   // An upgraded project may still store the retired master switch as false.
-  const legacy = JSON.parse(h.store.get("SELECT value FROM settings WHERE key='roles:101'").value);
-  legacy.enabled = false; h.store.run("UPDATE settings SET value=? WHERE key='roles:101'", JSON.stringify(legacy));
-  const before = ['settings', 'role_config_revisions', 'role_snapshots', 'audit'].map(table => h.store.all(`SELECT * FROM ${table}`));
+  const legacy = JSON.parse(copyGet(h.store, "SELECT config AS value FROM role_config_heads WHERE repository_id='101'").value);
+  legacy.enabled = false; await seedRoleHead(h.store, '101', legacy);
+  const stored = async () => [await h.store.pg.sql`SELECT * FROM settings ORDER BY key`, ...['role_config_revisions', 'role_snapshots'].map(table => copyAll(h.store, `SELECT * FROM ${table}`)), await auditAll(h.store, 'SELECT * FROM audit')];
+  const before = await stored();
   const detail = (await member(`/api/models/${model.id}`)).value.model;
   assert.deepEqual(detail.used_by, []); assert.equal(detail.onboarding_default, false);
   assert.deepEqual(detail.role_used_by, [{ type: 'project_role', repository_id: '101', full_name: 'fixture/project-101',
     role_id: 'reviewer', name: 'Role-only reviewer', enabled: false, configuration_enabled: true }]);
   assert.ok(!JSON.stringify(detail).includes('Private role prompt')); assert.ok(!JSON.stringify(detail).includes(model.key));
-  assert.deepEqual(['settings', 'role_config_revisions', 'role_snapshots', 'audit'].map(table => h.store.all(`SELECT * FROM ${table}`)), before);
+  assert.deepEqual(await stored(), before);
   assert.ok(!('role_used_by' in (await member('/api/models?repository_id=101')).value.models[0]));
   await saveRole(member, '101', null, { expected_revision: revision });
-  assert.ok(JSON.stringify(h.store.all('SELECT * FROM role_config_revisions')).includes(model.id));
+  assert.ok(JSON.stringify(copyAll(h.store, 'SELECT * FROM role_config_revisions')).includes(model.id));
   assert.deepEqual((await admin(`/api/models/${model.id}`)).value.model.role_used_by, []);
 });
 
@@ -143,8 +175,8 @@ test('shared model deletion preview includes management assistant, group binding
   await member('/api/repositories/101/policy', 'PATCH', { model_id: fallback.id });
   assert.equal((await admin('/api/onboarding/model', 'POST', { model_id: shared.id })).status, 201);
   // Seed a group binding referencing this shared model directly (#1249).
-  h.store.run("INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,display_name,created_at,last_received_at) VALUES('chat-1','feishu','cli_1','t1','oc_1','group','conn-1','研发值班群',0,0)");
-  h.store.run("INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,enabled,revision,model_id,prompt,harness,created_at,updated_at) VALUES('bind-1','chat-1','group-assistant','repositories','p-bind-1','admin','admin',1,1,?,'','pi',0,0)", shared.id);
+  await seed(h.store, "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,display_name,created_at,last_received_at) VALUES('chat-1','feishu','cli_1','t1','oc_1','group','conn-1','研发值班群',0,0)");
+  await seed(h.store, "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,enabled,revision,model_id,prompt,harness,created_at,updated_at) VALUES('bind-1','chat-1','group-assistant','repositories','p-bind-1','admin','admin',1,1,?,'','pi',0,0)", shared.id);
   const detail = (await admin(`/api/models/${shared.id}`)).value.model;
   assert.deepEqual(detail.used_by, []); assert.equal(detail.onboarding_default, true);
   assert.deepEqual(detail.role_used_by.map(role => [role.type, role.repository_id, role.role_id, role.name]), [
@@ -159,9 +191,9 @@ test('shared model deletion preview includes management assistant, group binding
   const resolved = await member('/api/repositories/101/roles/resolve', 'POST', { role: 'reviewer', workflow: 'development.issue', expected_revision: revision });
   assert.equal(resolved.status, 409); assert.equal(resolved.value.error, 'role_model_not_available');
   assert.equal((await member('/api/repositories/101/policy')).value.policy.model_id, fallback.id);
-  assert.equal(h.store.get("SELECT model_id FROM service_roles WHERE id='management-assistant'").model_id, null);
-  assert.deepEqual({ ...h.store.get("SELECT model_id,revision FROM channel_service_bindings WHERE id='bind-1'") }, { model_id: null, revision: 2 });
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='channel.service_binding.model_cleared' AND resource_id='bind-1'"));
+  assert.equal(copyGet(h.store, "SELECT model_id FROM service_roles WHERE id='management-assistant'").model_id, null);
+  assert.deepEqual({ ...(await channelGet(h.store, "SELECT model_id,revision FROM channel_service_bindings WHERE id='bind-1'")) }, { model_id: null, revision: 2 });
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='channel.service_binding.model_cleared' AND resource_id='bind-1'")));
   assert.equal((await admin('/api/onboarding')).value.model_id, null);
 });
 

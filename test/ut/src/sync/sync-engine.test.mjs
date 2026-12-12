@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync, symlinkSync, mkdirSync,
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditAll } from '../../../fixtures/identity-copies.mjs';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
 import {
   FileSyncEngine,
@@ -31,8 +32,8 @@ import { noteComponent, notePath } from '../../../../runner/note-path.mjs';
 import { FileTree } from '../../../../manager/file-tree.mjs';
 import { publicText, Redactor } from '../../../../runner/credential-redaction.mjs';
 
-function makeStore(dir, key = randomBytes(32)) {
-  return new Store(join(dir, 'control.sqlite'), key);
+async function makeStore(dir, key = randomBytes(32)) {
+  return await openStore(join(dir, 'control.sqlite'), key);
 }
 
 test('declarative policies cover all 6 platform directories with expected mode/history/redaction rules', () => {
@@ -198,14 +199,14 @@ test('LocalDiskBlobStore deduplicates, verifies hash on put/get, and detects cor
   }
 });
 
-test('SyncTokenService persists across restarts, audits issue/revoke, enforces scope/mode/expiry, and Redactor auto-masks bsync_ tokens', () => {
+test('SyncTokenService persists across restarts, audits issue/revoke, enforces scope/mode/expiry, and Redactor auto-masks bsync_ tokens', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-tokens-'));
   const key = randomBytes(32);
-  let store = makeStore(dir, key);
+  let store = await makeStore(dir, key);
   try {
     let now = 1_700_000_000_000;
     const tokens = new SyncTokenService(store, () => now);
-    const issued = tokens.issue({
+    const issued = await tokens.issue({
       actor: 'agent:task-9',
       actorTag: 'task-9',
       grants: [{ namespace: 'project-notes', scope: '42', mode: 'ro' }],
@@ -218,7 +219,7 @@ test('SyncTokenService persists across restarts, audits issue/revoke, enforces s
     assert.equal(publicText(`Authorization: Bearer ${issued.token}`, new Redactor()), 'Authorization: Bearer [REDACTED]');
 
     // Listing exposes metadata only — never raw secret or hash.
-    const listed = tokens.list();
+    const listed = await tokens.list();
     assert.equal(listed.length, 1);
     assert.equal(listed[0].token_id, issued.token_id);
     assert.equal('token' in listed[0], false);
@@ -226,27 +227,27 @@ test('SyncTokenService persists across restarts, audits issue/revoke, enforces s
 
     // Reopen SQLite store to verify persistence across restarts!
     store.close();
-    store = makeStore(dir, key);
+    store = await makeStore(dir, key);
     const reloaded = new SyncTokenService(store, () => now);
 
-    const principal = reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'ro');
+    const principal = await reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'ro');
     assert.equal(principal.actor, 'agent:task-9');
 
-    assert.throws(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'rw'), /sync_write_forbidden/);
-    assert.throws(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '99', 'ro'), /sync_scope_forbidden/);
-    assert.throws(() => reloaded.authenticate(`Bearer ${issued.token}`, 'assistant-homes', '42', 'ro'), /sync_scope_forbidden/);
-    assert.throws(() => reloaded.authenticate('Bearer invalid', 'project-notes', '42', 'ro'), /sync_unauthorized/);
+    await assert.rejects(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'rw'), /sync_write_forbidden/);
+    await assert.rejects(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '99', 'ro'), /sync_scope_forbidden/);
+    await assert.rejects(() => reloaded.authenticate(`Bearer ${issued.token}`, 'assistant-homes', '42', 'ro'), /sync_scope_forbidden/);
+    await assert.rejects(() => reloaded.authenticate('Bearer invalid', 'project-notes', '42', 'ro'), /sync_unauthorized/);
 
     now += 20_000;
-    assert.throws(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'ro'), /sync_unauthorized/);
+    await assert.rejects(() => reloaded.authenticate(`Bearer ${issued.token}`, 'project-notes', '42', 'ro'), /sync_unauthorized/);
 
-    const active = reloaded.issue({ actor: 'node:gpu-1', grants: [{ namespace: '*', scope: '*', mode: 'rw' }], createdBy: 'admin-1' });
-    assert.equal(reloaded.authenticate(`Bearer ${active.token}`, 'assistant-homes', 'a'.repeat(32), 'rw').actor, 'node:gpu-1');
-    assert.equal(reloaded.revoke(active.token_id, 'admin-2'), true);
-    assert.throws(() => reloaded.authenticate(`Bearer ${active.token}`, 'assistant-homes', 'a'.repeat(32), 'ro'), /sync_unauthorized/);
+    const active = await reloaded.issue({ actor: 'node:gpu-1', grants: [{ namespace: '*', scope: '*', mode: 'rw' }], createdBy: 'admin-1' });
+    assert.equal((await reloaded.authenticate(`Bearer ${active.token}`, 'assistant-homes', 'a'.repeat(32), 'rw')).actor, 'node:gpu-1');
+    assert.equal(await reloaded.revoke(active.token_id, 'admin-2'), true);
+    await assert.rejects(() => reloaded.authenticate(`Bearer ${active.token}`, 'assistant-homes', 'a'.repeat(32), 'ro'), /sync_unauthorized/);
 
     // Audit rows recorded for issuance and revocation.
-    const audits = store.all("SELECT user_id,action,resource_id FROM audit WHERE action LIKE 'sync.token.%' ORDER BY rowid");
+    const audits = (await auditAll(store, "SELECT user_id,action,resource_id FROM audit WHERE action LIKE 'sync.token.%' ORDER BY rowid"));
     assert.deepEqual(
       audits.map(r => [r.user_id, r.action, r.resource_id]),
       [
@@ -263,11 +264,11 @@ test('SyncTokenService persists across restarts, audits issue/revoke, enforces s
 
 test('FileSyncEngine handles 3-layer conflict resolution, nightly human-edit skip, fail-closed secret rejection, opt-in redaction, and .write-history', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-engine-'));
-  const store = makeStore(dir);
+  const store = await makeStore(dir);
   try {
     const registeredSecret = 'my-registered-secret-value-987654321';
     const sealed = store.secrets.seal({ value: registeredSecret }, 'model:m1');
-    store.run(
+    await seed(store,
       "INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES('m1',NULL,'https://example.test','gpt-test',?,1,?)",
       sealed,
       new Date().toISOString(),
@@ -441,7 +442,7 @@ test('FileSyncEngine handles 3-layer conflict resolution, nightly human-edit ski
     assert.equal(cNightly.results[0].current_actor, 'user:bob');
     assert.equal(readFileSync(join(notesRoot, '42', 'arch.md'), 'utf8'), mergedText + '\nhuman note\n');
 
-    const conflicts = engine.listConflicts('project-notes', '42');
+    const conflicts = await engine.listConflicts('project-notes', '42');
     assert.equal(conflicts.length, 3);
     assert.deepEqual(
       conflicts.map(c => c.resolution).sort(),
@@ -483,7 +484,7 @@ test('FileSyncEngine handles 3-layer conflict resolution, nightly human-edit ski
 
 test('cross-scope CAS isolation blocks stealing blobs via content_sha256 and leaking base_content via base_sha256', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-cas-iso-'));
-  const store = makeStore(dir);
+  const store = await makeStore(dir);
   try {
     const notesRoot = join(dir, 'project-notes');
     mkdirSync(notesRoot, { recursive: true });
@@ -556,7 +557,7 @@ test('cross-scope CAS isolation blocks stealing blobs via content_sha256 and lea
 
 test('missing or unmounted backing directories fail closed (503 sync_scope_unavailable) instead of emitting empty manifests', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-failclosed-'));
-  const store = makeStore(dir);
+  const store = await makeStore(dir);
   try {
     const notesRoot = join(dir, 'project-notes');
     const homesRoot = join(dir, 'assistant-homes');
@@ -623,7 +624,7 @@ test('missing or unmounted backing directories fail closed (503 sync_scope_unava
 
 test('sync lifecycle cleanup: project/assistant deletion and RetentionCleanup sweep SQL rows, tokens, conflicts, and unreferenced blobs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-lifecycle-'));
-  const store = makeStore(dir);
+  const store = await makeStore(dir);
   try {
     const notesRoot = join(dir, 'project-notes');
     const homesRoot = join(dir, 'assistant-homes');
@@ -674,11 +675,11 @@ test('sync lifecycle cleanup: project/assistant deletion and RetentionCleanup sw
     });
 
     // Delete project 42 sync data -> only42 blob is swept from disk, while sharedSha stays because project 99 still references it!
-    const del42 = deleteProjectSyncData(store, '42', { files: true });
+    const del42 = (await deleteProjectSyncData(store, '42', { files: true }));
     assert.equal(del42.count, 1);
     assert.equal(await engine.blobStore.has(only42Sha), false);
     assert.equal(await engine.blobStore.has(sharedSha), true);
-    assert.equal(store.get("SELECT count(*) n FROM sync_scope_revisions WHERE scope='42'").n, 0);
+    assert.equal(copyGet(store, "SELECT count(*) n FROM sync_scope_revisions WHERE scope='42'").n, 0);
 
     // Assistant home sync data deletion cleans assistant blobs.
     const owner = 'd'.repeat(32);
@@ -691,12 +692,12 @@ test('sync lifecycle cleanup: project/assistant deletion and RetentionCleanup sw
       changes: [{ path: 'INDEX.md', base_revision: 0, content_sha256: memSha }],
     });
     assert.equal(await engine.blobStore.has(memSha), true);
-    const delAsst = deleteAssistantSyncData(store, owner, { files: true });
+    const delAsst = (await deleteAssistantSyncData(store, owner, { files: true }));
     assert.equal(delAsst.count, 1);
     assert.equal(await engine.blobStore.has(memSha), false);
 
     // Issue a short-lived token + drop a stale `.tmp-` file in sync-blobs -> advance clock by 10 days -> RetentionCleanup prunes them!
-    const shortTok = tokens.issue({
+    const shortTok = await tokens.issue({
       actor: 'agent:ephemeral',
       grants: [{ namespace: 'project-notes', scope: '99', mode: 'ro' }],
       ttlMs: 60_000,
@@ -709,17 +710,17 @@ test('sync lifecycle cleanup: project/assistant deletion and RetentionCleanup sw
     utimesSync(staleTmpFile, oldTime, oldTime);
 
     const futureNow = now + 10 * 24 * 3600_000;
-    const retention = new RetentionCleanup(store, undefined, { now: () => futureNow, pauseMs: 0 });
+    const retention = new RetentionCleanup(store, undefined, { now: () => futureNow });
     const pass = await retention.run();
     assert.ok(pass.sync.count >= 3, `expected sync cleanup count >= 3, got ${JSON.stringify(pass.sync)}`);
     assert.equal(pass.sync.failed, 0);
     assert.equal(await engine.blobStore.has(stagedSha), false, 'abandoned staged blob > 24h removed');
     assert.equal(await engine.blobStore.has(sharedSha), true, 'recent committed blob (< 30d) retained');
     assert.equal(existsSync(staleTmpFile), false, 'stale .tmp-* file removed');
-    assert.equal(tokens.exists(shortTok.token_id), false, 'expired token > 7d removed');
+    assert.equal(await tokens.exists(shortTok.token_id), false, 'expired token > 7d removed');
 
     // Direct pruneSyncData 40 days later prunes cached blob refs too.
-    const later = pruneSyncData(store, { now: now + 40 * 24 * 3600_000 });
+    const later = (await pruneSyncData(store, { now: now + 40 * 24 * 3600_000 }));
     assert.ok(later.refs_pruned >= 1);
     assert.equal(await engine.blobStore.has(sharedSha), false);
   } finally {
@@ -730,7 +731,7 @@ test('sync lifecycle cleanup: project/assistant deletion and RetentionCleanup sw
 
 test('ManagerProjectNotesAdapter passes require_existing=1 for persisted scopes and fails closed on empty/unavailable manager responses', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sync-mgr-failclosed-'));
-  const store = makeStore(dir);
+  const store = await makeStore(dir);
   try {
     const calls = [];
     let mode = 'present';

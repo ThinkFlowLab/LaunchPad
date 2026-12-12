@@ -1,10 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import{createServer}from'node:http';import{once}from'node:events';import{createHmac}from'node:crypto';
 import{SignJWT,generateKeyPair,exportJWK,createLocalJWKSet}from'jose';
 import{externalFixture,random}from'../../../fixtures/external-helpers.mjs';import{testPassword}from'../../../fixtures/helpers.mjs';
 import{actionsIssuer}from'../../../../dist/external/identity.js';import{publicAddress,sendWebhook}from'../../../../dist/external/target.js';
 import{createAssertion,exchangeToken}from'../../../../scripts/external-token.mjs';
-import{digest}from'../../../../dist/core/security.js';
 import{generateKeyPairSync}from'node:crypto';import{writeFileSync}from'node:fs';import{spawnSync}from'node:child_process';import{join}from'node:path';
 
 const filters={events:['pull_request'],actions:['opened','ready_for_review','synchronize'],exclude_drafts:true};
@@ -21,16 +22,15 @@ test('external token exchange uses the registered App identity, one repository a
  assert.equal((await fetch(h.github.url+'/repos/fixture/project-202/issues/1/comments',{method:'POST',headers:{Authorization:'Bearer '+result.value.token,'Content-Type':'application/json'},body:'{}'})).status,403);
  await h.restart();assert.equal((await h.exchange(client.id,created.privateKey,{request_id:requestId})).status,409);assert.equal((await h.exchange(client.id,'wrong')).status,401);
  assert.equal((await h.exchange(client.id,created.privateKey,{repository_id:'202'})).status,400);
- assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,0);const records=JSON.stringify(h.store.all('SELECT * FROM external_grants'));assert.ok(!records.includes(result.value.token));assert.ok(!records.includes(privatePem));
+ assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,0);const records=JSON.stringify(copyAll(h.store, 'SELECT * FROM external_grants'));assert.ok(!records.includes(result.value.token));assert.ok(!records.includes(privatePem));
  assert.equal((await h.admin('/api/external/grants')).value.grants[0].state,'issued');
  const revoke=await fetch(h.webhook+'/external/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({grant_id:result.value.grant_id,token:result.value.token})});assert.equal(revoke.status,200);assert.equal(h.github.tokens.get(result.value.token).revoked,true);
 });
 
-test('each client carries its own GitHub permissions: default and migration, validation, Contents-write ceiling and installation bounds (#1450)',async t=>{
+test('each client carries its own GitHub permissions: default, validation, Contents-write ceiling and installation bounds (#1450)',async t=>{
  const h=await externalFixture(t),legacy=await h.client(),fallback={contents:'read',issues:'write',pull_requests:'write'};
  assert.deepEqual(legacy.client.permissions,fallback);assert.deepEqual(legacy.client.installation_missing,[]);assert.equal(legacy.client.ceiling_blocked,false);
- // A database from before #1450: the migration gives every existing client exactly the old set.
- h.store.db.exec('ALTER TABLE external_clients DROP COLUMN permissions');await h.restart();
+ await h.restart();
  assert.deepEqual((await h.admin('/api/external/clients/'+legacy.client.id)).value.client.permissions,fallback);
  const post=(permissions,repo='101')=>h.admin('/api/repositories/'+repo+'/external/clients','POST',{name:'Scoped',auth_type:'private_key_jwt',public_key:legacy.publicKey,permissions});
  for(const permissions of ['read',[],{contents:'admin'},{workflows:'write'},{metadata:'read'},{issues:null}]){const r=await post(permissions);assert.equal(r.status,400,JSON.stringify(permissions));assert.equal(r.value.error,'invalid_client_permissions');}
@@ -53,12 +53,12 @@ test('each client carries its own GitHub permissions: default and migration, val
  const actions=await h.client('101',{permissions:{issues:'write',actions:'write'}});assert.deepEqual(actions.client.installation_missing,[{permission:'actions',required:'write',current:null}]);
  const before=h.github.grants.length,missing=await h.exchange(actions.client.id,actions.privateKey);
  assert.equal(missing.status,409);assert.equal(missing.value.error,'external_permissions_insufficient');assert.deepEqual(missing.value.detail.missing,[{permission:'actions',required:'write',current:null}]);
- assert.equal(h.github.grants.length,before);assert.equal(h.store.get("SELECT state FROM external_grants WHERE client_id=? ORDER BY created_at DESC",actions.client.id).state,'failed');
+ assert.equal(h.github.grants.length,before);assert.equal(copyGet(h.store, "SELECT state FROM external_grants WHERE client_id=? ORDER BY created_at DESC",actions.client.id).state,'failed');
  h.github.setInstallation({metadata:'read',contents:'write',issues:'write',pull_requests:'write',actions:'read'});
  assert.deepEqual((await h.exchange(actions.client.id,actions.privateKey)).value.detail.missing,[{permission:'actions',required:'write',current:'read'}]);
  h.github.setInstallation({metadata:'read',contents:'write',issues:'write',pull_requests:'write',actions:'write'});assert.equal((await h.exchange(actions.client.id,actions.privateKey)).status,200);
  assert.equal((await h.admin('/api/repositories/202/external/clients','POST',{name:'Unknown grant',auth_type:'private_key_jwt',public_key:legacy.publicKey})).status,201);
- h.store.run("UPDATE installed_repositories SET permissions=NULL WHERE repository_id='202'");assert.equal((await h.admin('/api/repositories/202/external/clients')).value.clients[0].installation_missing,null);
+ await seed(h.store, "UPDATE installed_repositories SET permissions=NULL WHERE repository_id='202'");assert.equal((await h.admin('/api/repositories/202/external/clients')).value.clients[0].installation_missing,null);
 });
 
 test('changing permissions bumps the version, fails an exchange in flight and keeps pending forwards (#1450)',async t=>{
@@ -66,7 +66,7 @@ test('changing permissions bumps the version, fails an exchange in flight and ke
  h.github.onMint(()=>h.admin('/api/external/clients/'+c.client.id,'PATCH',{permissions:{issues:'read'}}));
  const raced=await h.exchange(c.client.id,c.privateKey);assert.equal(raced.status,502);assert.equal(raced.value.token,undefined);assert.ok([...h.github.tokens.values()].every(t=>t.revoked));
  const row=(await h.admin('/api/external/clients/'+c.client.id)).value.client;assert.equal(row.version,c.client.version+1);assert.deepEqual(row.permissions,{issues:'read'});
- assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE subscription_id=?',sub.subscription.id).state,'pending');
+ assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE subscription_id=?',sub.subscription.id).state,'pending');
  assert.equal((await h.admin('/api/external/clients/'+c.client.id,'PATCH',{permissions:{issues:'delete'}})).status,400);assert.deepEqual((await h.admin('/api/external/clients/'+c.client.id)).value.client.permissions,{issues:'read'});
  const next=await h.exchange(c.client.id,c.privateKey);assert.equal(next.status,200);assert.deepEqual(h.github.grants.at(-1).permissions,{metadata:'read',issues:'read'});
 });
@@ -76,7 +76,7 @@ test('revocation, rotation, quota and failed upstream issuance fail closed witho
  const replacement=await h.client();const rotated=await h.admin('/api/external/clients/'+id,'PATCH',{public_key:replacement.publicKey});assert.equal(rotated.status,200);assert.equal((await h.exchange(id,c.privateKey)).status,401);
  const secret=replacement.privateKey;await h.admin('/api/external/clients/'+id,'PATCH',{enabled:false});assert.equal((await h.exchange(id,secret)).status,401);await h.admin('/api/external/clients/'+id,'PATCH',{enabled:true});
  h.github.setFail(true);const rid=random();assert.equal((await h.exchange(id,secret,{request_id:rid})).status,502);assert.equal((await h.exchange(id,secret,{request_id:rid})).status,409);h.github.setFail(false);
- for(let i=0;i<19;i++)h.store.run("INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES(?,?,?,?,'failed')",random(),id,random(),Date.now());assert.equal((await h.exchange(id,secret)).status,429);
+ for(let i=0;i<19;i++)await seed(h.store, "INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES(?,?,?,?,'failed')",random(),id,random(),Date.now());assert.equal((await h.exchange(id,secret)).status,429);
 });
 
 test('OIDC verifies signatures, issuer, audience, immutable IDs, workflow and freshness, and persists replay rejection',async t=>{
@@ -98,20 +98,20 @@ test('only matching verified non-draft events enqueue once, in the archive trans
  let result=await h.hook(h.a.path,h.a.secret,'pr-valid',payload(),{'X-GitHub-Event':'pull_request'});assert.equal(result.value.forwards_created,1);assert.equal(result.value.tasks_created,0);
  assert.equal((await h.hook(h.a.path,h.a.secret,'pr-valid',payload(),{'X-GitHub-Event':'pull_request'})).value.duplicate,true);
  await h.hook(h.a.path,'incorrect','bad',payload(),{'X-GitHub-Event':'pull_request'});await h.hook(h.a.path,h.a.secret,'draft',payload(101,true),{'X-GitHub-Event':'pull_request'});await h.hook(h.a.path,h.a.secret,'other',payload(202),{'X-GitHub-Event':'pull_request'});await h.hook(h.a.path,h.a.secret,'edited',{...payload(),action:'edited'},{'X-GitHub-Event':'pull_request'});
- assert.equal(h.store.get('SELECT count(*) n FROM external_deliveries').n,1);
+ assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_deliveries').n,1);
  // Phase A acceptance atomicity: a failure writing webhook_inbox rolls back deliveries and returns 503.
- h.store.db.exec("CREATE TRIGGER fail_inbox BEFORE INSERT ON webhook_inbox BEGIN SELECT RAISE(ABORT,'injected inbox failure'); END");
- const before=h.store.get('SELECT count(*) n FROM deliveries').n,eventsBefore=h.store.get('SELECT count(*) n FROM external_events').n;
- assert.equal((await h.hook(h.a.path,h.a.secret,'rollback-accept',payload(),{'X-GitHub-Event':'pull_request'})).status,503);assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,before);assert.equal(h.store.get('SELECT count(*) n FROM external_events').n,eventsBefore);
- h.store.db.exec('DROP TRIGGER fail_inbox');
+ await h.store.pg.sql.unsafe("CREATE FUNCTION fail_inbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected inbox failure'; END $$; CREATE TRIGGER fail_inbox BEFORE INSERT ON webhook_inbox FOR EACH ROW EXECUTE FUNCTION fail_inbox()");
+ const before=copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,eventsBefore=copyGet(h.store, 'SELECT count(*) n FROM external_events').n;
+ assert.equal((await h.hook(h.a.path,h.a.secret,'rollback-accept',payload(),{'X-GitHub-Event':'pull_request'})).status,503);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,before);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_events').n,eventsBefore);
+ await h.store.pg.sql`DROP TRIGGER fail_inbox ON webhook_inbox`;
  // Phase B processing atomicity: a failure inserting external_deliveries rolls back external_events and keeps webhook_inbox pending for retry.
- h.store.db.exec("CREATE TRIGGER fail_forward BEFORE INSERT ON external_deliveries BEGIN SELECT RAISE(ABORT,'injected forwarding failure'); END");
+ await h.store.pg.sql.unsafe("CREATE FUNCTION fail_forward() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected forwarding failure'; END $$; CREATE TRIGGER fail_forward BEFORE INSERT ON external_deliveries FOR EACH ROW EXECUTE FUNCTION fail_forward()");
  const queued=await h.hook(h.a.path,h.a.secret,'rollback',payload(),{'X-GitHub-Event':'pull_request'});
- assert.equal(queued.status,200);assert.equal(queued.inbox.state,'pending');assert.equal(h.store.get('SELECT count(*) n FROM external_events').n,eventsBefore);
- h.store.db.exec('DROP TRIGGER fail_forward');
+ assert.equal(queued.status,200);assert.equal(queued.inbox.state,'pending');assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_events').n,eventsBefore);
+ await h.store.pg.sql`DROP TRIGGER fail_forward ON external_deliveries`;
  await h.webhooks.drain(15000,Date.now()+60000);
- assert.equal(h.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?',queued.accepted.record_id).state,'completed');
- assert.equal(h.store.get('SELECT count(*) n FROM external_deliveries').n,2);
+ assert.equal(copyGet(h.store, 'SELECT state FROM webhook_inbox WHERE delivery_record_id=?',queued.accepted.record_id).state,'completed');
+ assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_deliveries').n,2);
  assert.ok(!JSON.stringify((await h.admin('/api/external/subscriptions')).value).includes(s.signing_secret));
 });
 
@@ -119,8 +119,8 @@ test('signed forwarding retries after response failure with a stable ID and send
  const h=await externalFixture(t),c=(await h.client()).client,received=[];let failure=true;
  const receiver=createServer(async(req,res)=>{let raw='';for await(const b of req)raw+=b;received.push({raw,headers:req.headers});res.writeHead(failure?500:204);res.end();});receiver.listen(0,'127.0.0.1');await once(receiver,'listening');t.after(()=>new Promise(resolve=>receiver.close(resolve)));
  const s=await subscription(h,c,'http://127.0.0.1:'+receiver.address().port+'/review');await h.hook(h.a.path,h.a.secret,'forward',payload(),{'X-GitHub-Event':'pull_request'});
- let row=h.store.get('SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);assert.equal(h.store.get('SELECT state FROM external_deliveries').state,'retry');failure=false;
- row=h.store.get('SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);assert.equal(h.store.get('SELECT state FROM external_deliveries').state,'succeeded');
+ let row=copyGet(h.store, 'SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries').state,'retry');failure=false;
+ row=copyGet(h.store, 'SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries').state,'succeeded');
  assert.equal(received.length,2);assert.equal(received[0].headers['x-bot-delivery'],received[1].headers['x-bot-delivery']);
  assert.equal(received[0].headers['x-bot-signature-256'],'sha256='+createHmac('sha256',s.signing_secret).update(received[0].raw).digest('hex'));
  for(const r of received){assert.ok(!r.raw.includes(h.a.secret));assert.ok(!r.raw.includes(h.github.privateKey));assert.equal(r.headers.authorization,undefined);assert.equal(JSON.parse(r.raw).client_id,c.id);}
@@ -147,12 +147,12 @@ test('restart recovers an unacknowledged delivery and cancellation prevents queu
  const h=await externalFixture(t),c=(await h.client()).client,seen=[];
  const receiver=createServer(async(req,res)=>{let raw='';for await(const b of req)raw+=b;seen.push(req.headers['x-bot-delivery']);res.writeHead(204);res.end();});receiver.listen(0,'127.0.0.1');await once(receiver,'listening');t.after(()=>new Promise(resolve=>receiver.close(resolve)));
  const sub=await subscription(h,c,'http://127.0.0.1:'+receiver.address().port+'/');await h.hook(h.a.path,h.a.secret,'restart',payload(),{'X-GitHub-Event':'pull_request'});
- const row=h.store.get('SELECT * FROM external_deliveries');h.store.run("UPDATE external_deliveries SET state='sending',attempts=1 WHERE id=?",row.id);
+ const row=copyGet(h.store, 'SELECT * FROM external_deliveries');await seed(h.store, "UPDATE external_deliveries SET state='sending',attempts=1 WHERE id=?",row.id);
  await h.restart();h.external.forwarder.start();
- const end=Date.now()+5000;while(h.store.get('SELECT state FROM external_deliveries WHERE id=?',row.id).state!=='succeeded'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,20));
- assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE id=?',row.id).state,'succeeded');assert.deepEqual(seen,[row.id]);
+ const end=Date.now()+5000;while(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',row.id).state!=='succeeded'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',row.id).state,'succeeded');assert.deepEqual(seen,[row.id]);
  await h.hook(h.a.path,h.a.secret,'cancel',payload(),{'X-GitHub-Event':'pull_request'});await h.admin('/api/external/subscriptions/'+sub.subscription.id,'PATCH',{enabled:false});
- const cancelled=h.store.get("SELECT * FROM external_deliveries WHERE source_id<>(SELECT source_id FROM external_deliveries WHERE id=?)",row.id);await h.external.forwarder.deliver(cancelled);assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE id=?',cancelled.id).state,'cancelled');assert.equal(seen.length,1);
+ const cancelled=copyGet(h.store, "SELECT * FROM external_deliveries WHERE source_id<>(SELECT source_id FROM external_deliveries WHERE id=?)",row.id);await h.external.forwarder.deliver(cancelled);assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',cancelled.id).state,'cancelled');assert.equal(seen.length,1);
 });
 
 test('forwarding never follows a redirect or sends to a newly resolved private target',async t=>{
@@ -179,11 +179,11 @@ test('private-key proofs bind client, audience, time, algorithm and request ID; 
  assert.equal((await h.exchange(c.client.id,other.privateKey)).status,200);
 });
 
-test('legacy credentials are removed on migration while client IDs, subscriptions and history remain',async t=>{
+test('a client left without a key (as the client-secret migration left them) keeps its ID, subscriptions and history',async t=>{
  const h=await externalFixture(t),c=await h.client(),sub=await subscription(h,c.client),legacy=random();
- h.store.run("UPDATE external_clients SET auth_type='client_secret',secret_hash=?,public_key=NULL WHERE id=?",digest(legacy),c.client.id);await h.restart();
+ await seed(h.store, "UPDATE external_clients SET public_key=NULL,version=version+1 WHERE id=?",c.client.id);await h.restart();
  const row=(await h.admin('/api/external/clients/'+c.client.id)).value.client;assert.equal(row.auth_type,'private_key_jwt');assert.equal(row.key_configured,false);assert.equal(row.id,c.client.id);
- assert.equal(h.store.get('SELECT secret_hash FROM external_clients WHERE id=?',c.client.id).secret_hash,null);assert.equal((await h.exchange(c.client.id,legacy)).status,401);assert.equal((await h.exchange(c.client.id,c.privateKey)).status,401);
+ assert.equal(copyGet(h.store, 'SELECT secret_hash FROM external_clients WHERE id=?',c.client.id).secret_hash,null);assert.equal((await h.exchange(c.client.id,legacy)).status,401);assert.equal((await h.exchange(c.client.id,c.privateKey)).status,401);
  assert.equal((await h.admin('/api/external/subscriptions')).value.subscriptions[0].id,sub.subscription.id);
  assert.equal((await h.admin('/api/external/clients/'+c.client.id,'PATCH',{public_key:c.publicKey})).status,200);assert.equal((await h.exchange(c.client.id,c.privateKey)).status,200);
  const before=(await h.admin('/api/external/clients/'+c.client.id)).value.client;await h.restart();assert.equal((await h.admin('/api/external/clients/'+c.client.id)).value.client.version,before.version);
@@ -195,8 +195,8 @@ test('public-key registration rejects private/weak keys and project administrato
  const h=await externalFixture(t),c=await h.client(),foreign=await h.client('202'),pem=c.privateKey.export({type:'pkcs8',format:'pem'});
  const weak=generateKeyPairSync('rsa',{modulusLength:1024}).publicKey.export({type:'spki',format:'pem'}),wrongType=generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'pem'});
  for(const key of [pem,weak,wrongType,'not a key']){const r=await h.admin('/api/external/clients','POST',{name:'Invalid key',repository_id:'101',auth_type:'private_key_jwt',public_key:key});assert.equal(r.status,400);assert.ok(!JSON.stringify(r).includes(pem));}
- assert.ok(!JSON.stringify(h.store.all('SELECT * FROM external_clients')).includes(pem));
- h.store.run("DELETE FROM settings WHERE key='external_token_audience'");assert.equal((await h.exchange(c.client.id,c.privateKey)).status,503);
+ assert.ok(!JSON.stringify(copyAll(h.store, 'SELECT * FROM external_clients')).includes(pem));
+ await h.store.settings.remove('external_token_audience');assert.equal((await h.exchange(c.client.id,c.privateKey)).status,503);
  for(const value of ['http://bot.invalid/external/token','https://bot.invalid/external/token?x=1','https://user:pass@bot.invalid/external/token','https://bot.invalid/other'])assert.equal((await h.admin('/api/external/settings','PUT',{token_audience:value})).status,400);
  await h.admin('/api/external/settings','PUT',{token_audience:h.audience});
  const password=testPassword();await h.admin('/api/users','POST',{username:'key-member',password,repository_ids:['101']});const member=h.managementClient();await member('/api/auth/login','POST',{username:'key-member',password});
@@ -207,12 +207,12 @@ test('public-key registration rejects private/weak keys and project administrato
 
 test('a verified public address supplies the audience when the super-admin setting is empty (#90)',async t=>{
  const h=await externalFixture(t),created=await h.client(),client=created.client;
- const save=origin=>h.store.run("INSERT INTO settings(key,value) VALUES('onboarding.public',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",JSON.stringify({origin,checked_at:new Date().toISOString()}));
- h.store.run("DELETE FROM settings WHERE key='external_token_audience'");
+ const save=origin=>h.store.settings.set('onboarding.public', {origin,checked_at:new Date().toISOString()});
+ await h.store.settings.remove('external_token_audience');
  // Without either source the route stays closed: the fallback never invents an address.
  assert.equal((await h.exchange(client.id,created.privateKey)).status,503);
- for(const origin of ['http://bot.invalid','https://bot.invalid/console','https://user:pass@bot.invalid','not a url']){save(origin);assert.equal((await h.exchange(client.id,created.privateKey)).status,503);}
- save('https://bot.invalid');
+ for(const origin of ['http://bot.invalid','https://bot.invalid/console','https://user:pass@bot.invalid','not a url']){await save(origin);assert.equal((await h.exchange(client.id,created.privateKey)).status,503);}
+ await save('https://bot.invalid');
  const settings=await h.admin('/api/external/settings');assert.equal(settings.value.settings.token_audience,h.audience);assert.equal(settings.value.settings.token_audience_source,'onboarding');
  assert.equal((await h.exchange(client.id,created.privateKey)).status,200);
  // A saved value still wins over the wizard's address, and the response says which one is in force.
@@ -236,20 +236,20 @@ test('key or audience changes during upstream issuance prevent returning the tok
  const rotated=await h.exchange(c.client.id,c.privateKey);assert.equal(rotated.status,502);assert.equal(rotated.value.token,undefined);assert.ok([...h.github.tokens.values()].every(t=>t.revoked));
  h.github.onMint(()=>h.admin('/api/external/settings','PUT',{token_audience:'https://changed.invalid/external/token'}));
  const changed=await h.exchange(c.client.id,replacement.privateKey);assert.equal(changed.status,502);assert.equal(changed.value.token,undefined);assert.ok([...h.github.tokens.values()].every(t=>t.revoked));
- assert.ok(h.store.all('SELECT state FROM external_grants').every(g=>g.state==='failed'));
+ assert.ok(copyAll(h.store, 'SELECT state FROM external_grants').every(g=>g.state==='failed'));
 });
 
 test('read-only project visibility cannot mutate external clients, subscriptions or forwarding through either URL form',async t=>{
  const h=await externalFixture(t),client=await h.client(),password=testPassword();
  const sub=(await h.admin('/api/external/subscriptions','POST',{client_id:client.client.id,name:'Original subscription',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}})).value.subscription;
  await h.hook(h.a.path,h.a.secret,'readonly-forward',{repository:{id:101},action:'opened',issue:{number:1}});
- const delivery=h.store.get('SELECT id FROM external_deliveries');h.store.run("UPDATE external_deliveries SET state='failed'");
+ const delivery=copyGet(h.store, 'SELECT id FROM external_deliveries');await seed(h.store, "UPDATE external_deliveries SET state='failed'");
  const created=await h.admin('/api/users','POST',{username:'external-reader',password,repository_ids:[]});assert.equal(created.status,201);
- const principal=h.store.get('SELECT id FROM principals WHERE user_id=?',created.value.user.id).id,tenant=h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+ const principal=copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?',created.value.user.id).id,tenant=copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
  assert.equal((await h.admin('/api/identity/grants','POST',{principal_id:principal,tenant_id:tenant,project_id:'101',capabilities:['tasks.read','tasks.write']})).status,201);
  const reader=h.managementClient();await reader('/api/auth/login','POST',{username:'external-reader',password});
  assert.equal((await reader('/api/repositories/101')).value.can_configure,false);
- const tables=['external_clients','external_subscriptions','external_deliveries','audit'],before=tables.map(table=>h.store.all('SELECT * FROM '+table));
+ const tables=['external_clients','external_subscriptions','external_deliveries','audit'],before=tables.map(table=>copyAll(h.store, 'SELECT * FROM '+table));
  for(const base of ['/api/external','/api/repositories/101/external']){
   for(const resource of ['clients','subscriptions','deliveries','grants'])assert.equal((await reader(base+'/'+resource)).status,200);
   const attempts=[
@@ -264,15 +264,15 @@ test('read-only project visibility cannot mutate external clients, subscriptions
   ];
   for(const [path,method,body] of attempts)assert.equal((await reader(base+path,method,body)).status,403,base+path);
  }
- assert.deepEqual(tables.map(table=>h.store.all('SELECT * FROM '+table)),before,'refused writes cannot change data, pending forwards or audit');
+ assert.deepEqual(tables.map(table=>copyAll(h.store, 'SELECT * FROM '+table)),before,'refused writes cannot change data, pending forwards or audit');
 });
 
 test('external configuration authority is checked against each stored resource project, including legacy resource URLs',async t=>{
  const h=await externalFixture(t),own=await h.client(),other=await h.client('202'),password=testPassword();
  const created=await h.admin('/api/users','POST',{username:'external-scoped-configurer',password,repository_ids:[]});
- const principal=h.store.get('SELECT id FROM principals WHERE user_id=?',created.value.user.id).id;
+ const principal=copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?',created.value.user.id).id;
  for(const [project,capabilities] of [['101',['tasks.read','config.write']],['202',['tasks.read']]]){
-  const tenant=h.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?',project).tenant_id;
+  const tenant=copyGet(h.store, 'SELECT tenant_id FROM identity_projects WHERE project_id=?',project).tenant_id;
   assert.equal((await h.admin('/api/identity/grants','POST',{principal_id:principal,tenant_id:tenant,project_id:project,capabilities})).status,201);
  }
  const configurer=h.managementClient();await configurer('/api/auth/login','POST',{username:'external-scoped-configurer',password});
@@ -282,7 +282,7 @@ test('external configuration authority is checked against each stored resource p
  }
  assert.equal((await configurer('/api/external/clients/'+other.client.id,'PATCH',{enabled:false})).status,403);
  assert.equal((await configurer('/api/external/clients/'+other.client.id,'DELETE',{confirm:true})).status,403);
- assert.equal(h.store.get('SELECT enabled FROM external_clients WHERE id=?',other.client.id).enabled,1);
+ assert.equal(copyGet(h.store, 'SELECT enabled FROM external_clients WHERE id=?',other.client.id).enabled,1);
  const sub=await configurer('/api/external/subscriptions','POST',{client_id:own.client.id,name:'Allowed',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}});assert.equal(sub.status,201);
  assert.ok((await configurer('/api/external/subscriptions/'+sub.value.subscription.id,'PATCH',{rotate_secret:true})).value.signing_secret);
  assert.equal((await configurer('/api/external/subscriptions/'+sub.value.subscription.id)).value.signing_secret,undefined);

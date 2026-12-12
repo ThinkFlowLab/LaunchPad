@@ -2,6 +2,8 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { channelFixture, privateChat, registerDestination } from '../../fixtures/channel-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 async function environment() {
   let now=Date.now(),worker;
@@ -15,8 +17,8 @@ async function environment() {
   };
   // Notifications come from event subscriptions only (#1027): one failed task, delivered to the private chat.
   await f.command('notification.register',{subscription:{name:'失败事件通知',destination_id:f.destination,events:['task.failed'],projects:['101'],aggregate_ms:0,timezone:'Asia/Shanghai',enabled:true}});
-  f.h.store.run("INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-failure','101','task.failed','task:browser-failure',?,?)",JSON.stringify({task_id:'browser-failure',status:'failed'}),now);
-  worker.fanout(); await worker.tick();
+  await seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-failure','101','task.failed','task:browser-failure',?,?)",JSON.stringify({task_id:'browser-failure',status:'failed'}),now);
+  await worker.fanout(); await worker.tick();
   f.delivery=(await f.query('list_notification_deliveries')).records[0];
   return f;
 }
@@ -32,21 +34,21 @@ test('notification timeline shows real source, events, attempts and destination 
     await login(page,f);await card(page).locator(':scope > summary').click();
     await expect(card(page)).toContainText('失败事件通知');await expect(card(page)).toContainText('事件订阅');await expect(card(page)).toContainText('Asia/Shanghai');await expect(card(page)).toContainText('第 1 次 · 已送达');await expect(card(page)).toContainText('当前有效');await expect(card(page)).toContainText('私聊');await expect(card(page)).toContainText('task:browser-failure');await expect(card(page)).toContainText('task.failed');
     for(const width of [320,390,768,1024,1440,1920]){await page.setViewportSize({width,height:900});await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);if([390,1440].includes(width)){await card(page).locator(':scope > summary').evaluate(node=>node.scrollIntoView({block:'start'}));}}
-    expect(errors).toEqual([]);expect(f.h.store.get('select manual_retries from notification_outbox').manual_retries).toBe(0);
+    expect(errors).toEqual([]);expect(copyGet(f.h.store, 'select manual_retries from notification_outbox').manual_retries).toBe(0);
   }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 test('unknown retry requires consent and reconciles a lost response with exactly the original command key',async({page})=>{
   const f=await environment(),keys=[];let lost=false;
   try{
-    f.h.store.run("update notification_outbox set state='unknown',last_error='notification_result_unknown' where id=?",f.delivery.id);
+    await seed(f.h.store, "update notification_outbox set state='unknown',last_error='notification_result_unknown' where id=?",f.delivery.id);
     await login(page,f);await card(page).locator(':scope > summary').click();
     await page.getByRole('button',{name:'人工补发 '+f.delivery.id.slice(0,12),exact:true}).click();
-    await expect(page.getByRole('status').filter({hasText:'请先接受可能重复送达的风险'})).toBeVisible();expect(f.h.store.get('select manual_retries from notification_outbox').manual_retries).toBe(0);
+    await expect(page.getByRole('status').filter({hasText:'请先接受可能重复送达的风险'})).toBeVisible();expect(copyGet(f.h.store, 'select manual_retries from notification_outbox').manual_retries).toBe(0);
     await page.route('**/api/management/commands',async route=>{const body=route.request().postDataJSON();if(body.operation!=='notification.retry'){await route.continue();return;}keys.push(body.idempotency_key);if(!lost){lost=true;await route.fetch();await route.abort('failed');}else await route.continue();});
     await page.getByLabel('接受未知结果可能重复送达',{exact:true}).check();await page.getByRole('button',{name:'人工补发 '+f.delivery.id.slice(0,12),exact:true}).click();
     await page.getByRole('button',{name:'确认人工补发',exact:true}).click();await expect(page.getByRole('button',{name:'核对同一次通知补发',exact:true})).toBeVisible();
     await page.getByRole('button',{name:'核对同一次通知补发',exact:true}).click();await expect(page.getByLabel('通知补发回执')).toBeEmpty();
-    expect(keys.length).toBe(2);expect(keys[1]).toBe(keys[0]);expect(f.h.store.get('select manual_retries from notification_outbox').manual_retries).toBe(1);expect(f.h.store.get('select state from notification_outbox').state).toBe('retry');
+    expect(keys.length).toBe(2);expect(keys[1]).toBe(keys[0]);expect(copyGet(f.h.store, 'select manual_retries from notification_outbox').manual_retries).toBe(1);expect(copyGet(f.h.store, 'select state from notification_outbox').state).toBe('retry');
   }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 test('read failure retains observed rows, permits retry, and late results cannot restore revoked content',async({page})=>{
@@ -64,13 +66,13 @@ test('read failure retains observed rows, permits retry, and late results cannot
 test('a confirmed reply arriving after a scope switch unlocks the reopened original project without another retry',async({page})=>{
   const f=await environment();let release;let entered;const seen=new Promise(resolve=>{entered=resolve;}),gate=new Promise(resolve=>{release=resolve;});let commands=0;
   try{
-    f.h.store.run("update notification_outbox set state='dead' where id=?",f.delivery.id);await login(page,f);await card(page).locator(':scope > summary').click();
+    await seed(f.h.store, "update notification_outbox set state='dead' where id=?",f.delivery.id);await login(page,f);await card(page).locator(':scope > summary').click();
     await page.route('**/api/management/commands',async route=>{if(route.request().postDataJSON().operation!=='notification.retry'){await route.continue();return;}commands++;const response=await route.fetch();entered();await gate;await route.fulfill({response});});
     await page.getByRole('button',{name:'人工补发 '+f.delivery.id.slice(0,12),exact:true}).click();await page.getByRole('button',{name:'确认人工补发',exact:true}).click();await seen;
     await switchConsoleProject(page, '102');await expect(page.getByLabel('通知补发回执')).toBeEmpty();
     await switchConsoleProject(page, '101');
     await expect(page.getByRole('button',{name:'核对同一次通知补发',exact:true})).toBeDisabled();release();
     await expect(page.getByLabel('通知补发回执')).toBeEmpty();await expect(page.getByRole('status').filter({hasText:'已读取 1 条记录'})).toBeVisible();
-    expect(commands).toBe(1);expect(f.h.store.get('select manual_retries from notification_outbox').manual_retries).toBe(1);
+    expect(commands).toBe(1);expect(copyGet(f.h.store, 'select manual_retries from notification_outbox').manual_retries).toBe(1);
   }finally{release?.();await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });

@@ -131,7 +131,7 @@ export class ClusterManager implements Manager {
     this.assistantLeaseTtlMs = options.assistantLeaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     this.assistantAffinityMs = options.assistantAffinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
     this.clusterStore = options.clusterStore ?? new ClusterStore(options.store, options.clock);
-    this.clusterStore.ensureLocalNode({ online: Boolean(options.localManager) });
+    // The built-in node is in the store from the start (Store.ready, src/cluster/repo.ts).
     this.hub =
       options.hub ??
       new ClusterHub({
@@ -331,10 +331,10 @@ export class ClusterManager implements Manager {
       targetNodes.add(explicitNode);
     } else {
       // Find EVERY node actually holding a notes volume for this repository (never blindly use the newly bound node!).
-      for (const vol of this.clusterStore.listNodeVolumes({ repositoryId: repoId, volumeKind: 'notes' })) {
+      for (const vol of await this.clusterStore.listNodeVolumes({ repositoryId: repoId, volumeKind: 'notes' })) {
         targetNodes.add(vol.node_id);
       }
-      const bindingRow = this.store.get('SELECT node_id, previous_node_id, notes_node_id FROM repository_node_bindings WHERE repository_id=?', repoId);
+      const [bindingRow] = await this.store.pg.sql`SELECT previous_node_id, notes_node_id FROM repository_node_bindings WHERE repository_id=${repoId}`;
       if (bindingRow?.previous_node_id) targetNodes.add(String(bindingRow.previous_node_id));
       if (bindingRow?.notes_node_id) targetNodes.add(String(bindingRow.notes_node_id));
       // Probe live volume listings across connected nodes to catch any untracked volume.
@@ -354,7 +354,7 @@ export class ClusterManager implements Manager {
       try {
         const res = await this.callSpecificNode(nodeId, 'POST', `/v1/projects/${repoId}/notes/reclaim`, {}, timeoutMs);
         if (res?.reclaimed) reclaimed = true;
-        this.clusterStore.clearNodeVolume(repoId, nodeId, 'notes');
+        await this.clusterStore.clearNodeVolume(repoId, nodeId, 'notes');
       } catch (err) {
         errors.push({ node_id: nodeId, error: err });
       }
@@ -407,13 +407,13 @@ export class ClusterManager implements Manager {
             results.push({ name, repository_id: repoId, created_at: createdAt, node_id: nodeId });
             if (repoId) {
               activeReposOnNode.add(repoId);
-              this.clusterStore.recordNodeVolume(repoId, nodeId, 'notes', name, createdAt);
+              await this.clusterStore.recordNodeVolume(repoId, nodeId, 'notes', name, createdAt);
             }
           }
           // Any non-pending tracked volume on this reachable node that is no longer returned has been cleaned up.
-          for (const tracked of this.clusterStore.listNodeVolumes({ nodeId, volumeKind: 'notes' })) {
+          for (const tracked of await this.clusterStore.listNodeVolumes({ nodeId, volumeKind: 'notes' })) {
             if (!activeReposOnNode.has(tracked.repository_id) && !tracked.reclaim_pending) {
-              this.clusterStore.clearNodeVolume(tracked.repository_id, nodeId, 'notes');
+              await this.clusterStore.clearNodeVolume(tracked.repository_id, nodeId, 'notes');
             }
           }
         } catch {
@@ -424,7 +424,7 @@ export class ClusterManager implements Manager {
 
     // Include tracked pending-reclaim volumes on unreachable nodes so orphan accounting NEVER drops them silently!
     for (const nodeId of unreachableNodes) {
-      for (const tracked of this.clusterStore.listNodeVolumes({ nodeId, volumeKind: 'notes', reclaimPendingOnly: true })) {
+      for (const tracked of await this.clusterStore.listNodeVolumes({ nodeId, volumeKind: 'notes', reclaimPendingOnly: true })) {
         const key = `${nodeId}:${tracked.volume_name}`;
         if (!seen.has(key)) {
           seen.add(key);
@@ -477,7 +477,7 @@ export class ClusterManager implements Manager {
       input.operation_id &&
       !['stop', 'delete'].includes(action)
     ) {
-      const opBinding = getOperationNodeBinding(this.store, input.operation_id);
+      const opBinding = await getOperationNodeBinding(this.store, input.operation_id);
       if (opBinding && (opBinding.node_id !== binding.node_id || opBinding.binding_epoch !== binding.binding_epoch)) {
         fail(409, 'binding_epoch_mismatch');
       }
@@ -510,11 +510,9 @@ export class ClusterManager implements Manager {
 
     if (result && typeof result === 'object' && !Array.isArray(result) && 'repository_id' in result) {
       if (result.state === 'ready' || result.state === 'busy') {
-        this.clusterStore.markBindingActive(repoId, targetNodeId);
-        this.clusterStore.ensureNodeVolume(repoId, targetNodeId, 'workspace', `dbot-${targetNodeId}-${repoId}-ws`);
-        if (targetNodeId === LOCAL_NODE_ID) {
-          this.clusterStore.ensureNodeVolume(repoId, targetNodeId, 'notes', `dbot-${targetNodeId}-${repoId}-notes`);
-        }
+        await this.clusterStore.markBindingActive(repoId, targetNodeId);
+        await this.clusterStore.ensureNodeVolumes(repoId, targetNodeId, [['workspace', `dbot-${targetNodeId}-${repoId}-ws`],
+          ...targetNodeId === LOCAL_NODE_ID ? [['notes', `dbot-${targetNodeId}-${repoId}-notes`] as const] : []]);
       }
       return {
         ...result,
@@ -823,7 +821,7 @@ export class ClusterManager implements Manager {
         if (action === 'reconcile') {
           // Include all active turns + live placements belonging to this node so stale containers on old nodes get swept.
           const turns = Array.isArray(input?.turns) ? (input.turns as string[]) : [];
-          const placements = this.clusterStore.listAssistantPlacements(nodeId);
+          const placements = await this.clusterStore.listAssistantPlacements(nodeId);
           const placedTurns = new Set<string>();
           for (const p of placements) {
             if (p.turn) placedTurns.add(p.turn);
@@ -860,7 +858,7 @@ export class ClusterManager implements Manager {
       return this.acquireAssistantComputer(owner, input ?? {}, timeoutMs);
     }
 
-    const placement = this.clusterStore.getAssistantPlacement(owner);
+    const placement = await this.clusterStore.getAssistantPlacement(owner);
     const targetNodeId = placement?.node_id ?? (this.hasLocalManager() ? LOCAL_NODE_ID : null);
     if (!targetNodeId) {
       if (action === 'remove') return { owner, removed: false };
@@ -870,7 +868,7 @@ export class ClusterManager implements Manager {
     if (action === 'renew') {
       const turn = typeof input?.turn === 'string' ? input.turn : '';
       if (placement) {
-        const renewed = this.clusterStore.casRenewAssistantPlacement({
+        const renewed = await this.clusterStore.casRenewAssistantPlacement({
           owner,
           nodeId: targetNodeId,
           turn,
@@ -891,7 +889,7 @@ export class ClusterManager implements Manager {
         const removalLockTtlMs = Math.max(timeoutMs, 60_000) + 60_000 + 30_000;
         const removalLock = this.inFlightAssistantRemovals.has(owner)
           ? { locked: false, epoch: placement.epoch, generation: placement.generation }
-          : this.clusterStore.casBeginAssistantRemoval({
+          : await this.clusterStore.casBeginAssistantRemoval({
             owner,
             nodeId: targetNodeId,
             turn,
@@ -913,7 +911,7 @@ export class ClusterManager implements Manager {
           try {
             if (confirmedRemoved) {
               if (isRemote && this.hub.isNodeConnected(targetNodeId)) {
-                this.clusterStore.casExtendAssistantReleasing({
+                await this.clusterStore.casExtendAssistantReleasing({
                   owner,
                   nodeId: targetNodeId,
                   epoch: removalLock.epoch,
@@ -927,9 +925,9 @@ export class ClusterManager implements Manager {
               }
               this.assistantProjectTools.delete(owner);
               if (isRemote && (removalLock.generation ?? placement.generation) != null) {
-                this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${removalLock.generation ?? placement.generation}`, 'cluster');
+                await this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${removalLock.generation ?? placement.generation}`, 'cluster');
               }
-              this.clusterStore.casFinishAssistantRelease({
+              await this.clusterStore.casFinishAssistantRelease({
                 owner,
                 nodeId: targetNodeId,
                 epoch: removalLock.epoch,
@@ -937,7 +935,7 @@ export class ClusterManager implements Manager {
                 affinityMs: this.assistantAffinityMs,
               });
             } else if (releaseResult?.state === 'idle') {
-              this.clusterStore.casFinishAssistantRelease({
+              await this.clusterStore.casFinishAssistantRelease({
                 owner,
                 nodeId: targetNodeId,
                 epoch: removalLock.epoch,
@@ -947,7 +945,7 @@ export class ClusterManager implements Manager {
             } else {
               // Unconfirmed removal (node RPC failed or container not confirmed removed): keep placement tracked
               // in `releasing` (never drop tracking for a potentially live container) so retries/sweep finish cleanup.
-              this.clusterStore.casExtendAssistantReleasing({
+              await this.clusterStore.casExtendAssistantReleasing({
                 owner,
                 nodeId: targetNodeId,
                 epoch: removalLock.epoch,
@@ -968,7 +966,7 @@ export class ClusterManager implements Manager {
         const wholeContainerRemoved = releaseResult?.state === 'removed' && releaseResult?.released !== false;
         // Non-removal release (or no placement row existed): remove ONLY this turn monotonically
         // so a concurrent turn that joined after the node call is never wiped out.
-        const rel = this.clusterStore.casReleaseAssistantTurn({
+        const rel = await this.clusterStore.casReleaseAssistantTurn({
           owner,
           nodeId: targetNodeId,
           turn,
@@ -990,10 +988,10 @@ export class ClusterManager implements Manager {
                   .catch(() => {});
               }
               if (wholeContainerRemoved && (rel.generation ?? placement?.generation) != null) {
-                this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${rel.generation ?? placement?.generation}`, 'cluster');
+                await this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${rel.generation ?? placement?.generation}`, 'cluster');
               }
             } finally {
-              this.clusterStore.casFinishAssistantRelease({
+              await this.clusterStore.casFinishAssistantRelease({
                 owner,
                 nodeId: targetNodeId,
                 epoch: rel.epoch,
@@ -1018,7 +1016,7 @@ export class ClusterManager implements Manager {
         return fail(409, 'assistant_computer_busy');
       }
       const removalLockTtlMs = Math.max(timeoutMs, 60_000) + 60_000 + 30_000;
-      const removalLock = this.clusterStore.casBeginAssistantRemoval({
+      const removalLock = await this.clusterStore.casBeginAssistantRemoval({
         owner,
         nodeId: targetNodeId,
         lockTtlMs: removalLockTtlMs,
@@ -1037,7 +1035,7 @@ export class ClusterManager implements Manager {
             }, { timeoutMs: 60_000 })
             .catch(() => {});
         }
-        this.clusterStore.casExtendAssistantReleasing({
+        await this.clusterStore.casExtendAssistantReleasing({
           owner,
           nodeId: targetNodeId,
           epoch: removalLock.epoch,
@@ -1050,19 +1048,19 @@ export class ClusterManager implements Manager {
         try {
           if (confirmedRemoved) {
             this.assistantProjectTools.delete(owner);
-            this.clusterStore.casFinishAssistantRelease({
+            await this.clusterStore.casFinishAssistantRelease({
               owner,
               nodeId: targetNodeId,
               epoch: removalLock.epoch,
               remove: true,
             });
             if (targetNodeId !== LOCAL_NODE_ID && (removalLock.generation ?? placement.generation) != null) {
-              this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${removalLock.generation ?? placement.generation}`, 'cluster');
+              await this.syncTokens?.revokeMatchingScope(`node:${targetNodeId}`, 'assistant-homes', `${owner}:${removalLock.generation ?? placement.generation}`, 'cluster');
             }
           } else {
             // Keep placement tracked in `releasing` when DELETE fails so no second node can split-brain mount HOME;
             // the next sweep/remove retry can take over this releasing lock once no local removal is in flight.
-            this.clusterStore.casExtendAssistantReleasing({
+            await this.clusterStore.casExtendAssistantReleasing({
               owner,
               nodeId: targetNodeId,
               epoch: removalLock.epoch,
@@ -1090,10 +1088,10 @@ export class ClusterManager implements Manager {
       if (remote.status === 'online') onlineIds.add(remote.id);
     }
 
-    const chosen = this.clusterStore.selectAssistantNode(owner, onlineIds);
+    const chosen = await this.clusterStore.selectAssistantNode(owner, onlineIds);
     if (!chosen) return fail(503, 'assistant_computer_unavailable');
 
-    const reserved = this.clusterStore.casReserveAssistantPlacement({
+    const reserved = await this.clusterStore.casReserveAssistantPlacement({
       owner,
       generation,
       turn,
@@ -1130,7 +1128,7 @@ export class ClusterManager implements Manager {
           }
           await this.callSpecificNode(reserved.from_node_id, 'DELETE', `/v1/assistant-computers/${owner}`, undefined, 60_000);
           if (reserved.from_node_id !== LOCAL_NODE_ID) {
-            this.syncTokens?.revokeMatchingScope(
+            await this.syncTokens?.revokeMatchingScope(
               `node:${reserved.from_node_id}`,
               'assistant-homes',
               `${owner}:${reserved.previous_generation}`,
@@ -1138,16 +1136,16 @@ export class ClusterManager implements Manager {
             );
           }
         } catch (err) {
-          this.clusterStore.casAbortAssistantMigration(owner, reserved.epoch);
+          await this.clusterStore.casAbortAssistantMigration(owner, reserved.epoch);
           throw err;
         }
       } else if (fromNode && fromNode.status !== 'revoked' && !reserved.previous_lease_expired) {
         // Old node is temporarily unreachable and lease has not expired yet -> fail closed (no split-brain rw mount!).
-        this.clusterStore.casAbortAssistantMigration(owner, reserved.epoch);
+        await this.clusterStore.casAbortAssistantMigration(owner, reserved.epoch);
         return { state: 'queued', reason: 'owner_busy', position: 1 };
       } else if (reserved.from_node_id !== LOCAL_NODE_ID) {
         // Lease expired or node revoked: revoke old node's sync tokens before moving.
-        this.syncTokens?.revokeMatchingScope(
+        await this.syncTokens?.revokeMatchingScope(
           `node:${reserved.from_node_id}`,
           'assistant-homes',
           `${owner}:${reserved.previous_generation}`,
@@ -1156,7 +1154,7 @@ export class ClusterManager implements Manager {
       }
 
       targetNodeId = reserved.to_node_id;
-      activeEpoch = this.clusterStore.casCommitAssistantMigration({
+      activeEpoch = await this.clusterStore.casCommitAssistantMigration({
         owner,
         epoch: reserved.epoch,
         toNodeId: targetNodeId,
@@ -1196,7 +1194,7 @@ export class ClusterManager implements Manager {
           && Array.isArray(result?.computer?.turns)
           && result.computer.turns.length === 1
           && result.computer.turns[0] === turn;
-        const activated = this.clusterStore.casActivateAssistantPlacement({
+        const activated = await this.clusterStore.casActivateAssistantPlacement({
           owner,
           nodeId: targetNodeId,
           epoch: activeEpoch,
@@ -1222,7 +1220,7 @@ export class ClusterManager implements Manager {
         };
       }
       // Queued for capacity / owner cap on target node -> release only this turn's acquiring reservation.
-      const rel = this.clusterStore.casReleaseAssistantTurn({
+      const rel = await this.clusterStore.casReleaseAssistantTurn({
         owner,
         nodeId: targetNodeId,
         turn,
@@ -1233,7 +1231,7 @@ export class ClusterManager implements Manager {
       if (rel.released && rel.remaining === 0) this.assistantProjectTools.delete(owner);
       return result;
     } catch (err) {
-      const rel = this.clusterStore.casReleaseAssistantTurn({
+      const rel = await this.clusterStore.casReleaseAssistantTurn({
         owner,
         nodeId: targetNodeId,
         turn,
@@ -1248,42 +1246,49 @@ export class ClusterManager implements Manager {
 
   // ---- 6. Graceful Drain, Safe Project Rebind & Node Revocation ----
 
-  activeWorkOnNode(nodeId: string): { running_tasks: number; busy_assistants: number } {
+  /** The node's running tasks (its projects' claims; an unbound project runs on `local`) and busy assistants, in one read. */
+  async activeWorkOnNode(nodeId: string): Promise<{ running_tasks: number; busy_assistants: number }> {
+    const [work] = await this.store.pg.sql`SELECT
+        (SELECT count(*)::int FROM task_claims c JOIN repositories r ON r.id=c.repository_id
+          LEFT JOIN repository_node_bindings b ON b.repository_id=r.id WHERE coalesce(b.node_id, 'local')=${nodeId}) AS running_tasks,
+        (SELECT count(*)::int FROM assistant_placements WHERE node_id=${nodeId}
+          AND state IN ('busy','acquiring','migrating','releasing') AND lease_expires_at>${this.clusterStore.now()}::bigint) AS busy_assistants`;
+    return { running_tasks: Number(work!.running_tasks), busy_assistants: Number(work!.busy_assistants) };
+  }
+
+  /**
+   * The running tasks of the node's projects, for deciding that a drain is complete. Read in PostgreSQL under each
+   * project's lock, which claimQueuedTask holds while it checks the node and claims: a claim that passed the check before
+   * the drain began has committed by then and is counted, and one after it sees the node draining.
+   */
+  private async claimsOnNode(nodeId: string): Promise<number> {
     const repoIds = this.clusterStore.listRepositoriesOnNode(nodeId);
-    let runningTasks = 0;
-    if (repoIds.length > 0) {
-      runningTasks = Number(
-        this.store.get(
-          'SELECT count(*) AS n FROM task_claims WHERE repository_id IN (SELECT value FROM json_each(?))',
-          JSON.stringify(repoIds),
-        )?.n ?? 0,
-      );
-    }
-    const now = this.clusterStore.now();
-    const busyAssistants = this.clusterStore
-      .listAssistantPlacements(nodeId)
-      .filter(p => ['busy', 'acquiring', 'migrating', 'releasing'].includes(p.state) && p.lease_expires_at > now).length;
-    return { running_tasks: runningTasks, busy_assistants: busyAssistants };
+    if (!repoIds.length) return 0;
+    return this.store.pg.transaction(async sql => {
+      // In one order, so two of these never wait on each other.
+      for (const id of [...repoIds].sort()) await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'project:' + id},0))`;
+      return Number((await sql`SELECT count(*)::int AS n FROM task_claims WHERE repository_id=ANY(${repoIds})`)[0]!.n);
+    });
   }
 
   async drainNode(nodeId: string, options: { timeoutMs?: number; actor: string }): Promise<{
     node: ComputeNodeRecord;
     active_work: { running_tasks: number; busy_assistants: number };
   }> {
-    const node = this.clusterStore.startDrain(nodeId, {
+    const node = await this.clusterStore.startDrain(nodeId, {
       timeoutMs: options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS,
       actor: options.actor,
     });
-    const activeWork = this.activeWorkOnNode(nodeId);
-    if (activeWork.running_tasks === 0 && activeWork.busy_assistants === 0) {
+    const activeWork = await this.activeWorkOnNode(nodeId);
+    if (activeWork.busy_assistants === 0 && await this.claimsOnNode(nodeId) === 0) {
       await this.finalizeNodeDrain(nodeId);
     }
-    return { node: this.clusterStore.getNode(nodeId) ?? node, active_work: this.activeWorkOnNode(nodeId) };
+    return { node: this.clusterStore.getNode(nodeId) ?? node, active_work: await this.activeWorkOnNode(nodeId) };
   }
 
   async undrainNode(nodeId: string, actor: string): Promise<ComputeNodeRecord> {
     const isOnline = nodeId === LOCAL_NODE_ID ? this.hasLocalManager() : this.hub.isNodeConnected(nodeId);
-    return this.clusterStore.undrainNode(nodeId, { isOnline, actor });
+    return await this.clusterStore.undrainNode(nodeId, { isOnline, actor });
   }
 
   reconcileDrains(): Promise<void> {
@@ -1292,11 +1297,11 @@ export class ClusterManager implements Manager {
       const now = this.clusterStore.now();
       for (const node of this.clusterStore.listNodes()) {
         if (node.status !== 'draining' || node.drained_at !== null) continue;
-        const work = this.activeWorkOnNode(node.id);
+        const work = await this.activeWorkOnNode(node.id);
         const requestedAt = node.drain_requested_at ? Date.parse(node.drain_requested_at) : now;
         const timeoutMs = node.drain_timeout_ms ?? DEFAULT_DRAIN_TIMEOUT_MS;
         const timedOut = Number.isFinite(requestedAt) && now - requestedAt >= timeoutMs;
-        if ((work.running_tasks === 0 && work.busy_assistants === 0) || timedOut) {
+        if (timedOut || (work.busy_assistants === 0 && await this.claimsOnNode(node.id) === 0)) {
           await this.finalizeNodeDrain(node.id);
         }
       }
@@ -1330,7 +1335,7 @@ export class ClusterManager implements Manager {
         } catch {}
       }
       // Flush and remove all assistant containers on this node.
-      for (const placement of this.clusterStore.listAssistantPlacements(nodeId)) {
+      for (const placement of await this.clusterStore.listAssistantPlacements(nodeId)) {
         try {
           if (nodeId !== LOCAL_NODE_ID) {
             await this.hub
@@ -1341,14 +1346,14 @@ export class ClusterManager implements Manager {
           }
           await this.callSpecificNode(nodeId, 'DELETE', `/v1/assistant-computers/${placement.owner}`, undefined, 30_000).catch(() => {});
         } finally {
-          this.clusterStore.deleteAssistantPlacement(placement.owner, nodeId);
+          await this.clusterStore.deleteAssistantPlacement(placement.owner, nodeId);
           if (nodeId !== LOCAL_NODE_ID) {
-            this.syncTokens?.revokeMatchingScope(`node:${nodeId}`, 'assistant-homes', `${placement.owner}:${placement.generation}`, 'cluster');
+            await this.syncTokens?.revokeMatchingScope(`node:${nodeId}`, 'assistant-homes', `${placement.owner}:${placement.generation}`, 'cluster');
           }
         }
       }
     }
-    this.clusterStore.markNodeDrained(nodeId);
+    await this.clusterStore.markNodeDrained(nodeId);
   }
 
   /**
@@ -1366,7 +1371,7 @@ export class ClusterManager implements Manager {
     targetNodeId: string,
     options: { labelSelector?: Record<string, string>; force?: boolean; actor: string },
   ): Promise<{ binding: RepositoryNodeBinding; previous_node_id: string; old_node_cleaned: boolean }> {
-    const started = this.clusterStore.beginRepositoryRebind(repositoryId, targetNodeId, options);
+    const started = await this.clusterStore.beginRepositoryRebind(repositoryId, targetNodeId, options);
     const oldNodeId = started.previous_node_id;
     const oldNode = this.clusterStore.getNode(oldNodeId);
     const oldReachable = oldNodeId === LOCAL_NODE_ID ? this.hasLocalManager() : this.hub.isNodeConnected(oldNodeId);
@@ -1394,43 +1399,43 @@ export class ClusterManager implements Manager {
           await this.hub
             .callNode(oldNodeId, 'POST', `/v1/node/projects/${repositoryId}/reclaim-local`, {}, { timeoutMs: 60_000 })
             .catch(() => {});
-          this.clusterStore.clearNodeVolume(repositoryId, oldNodeId);
+          await this.clusterStore.clearNodeVolume(repositoryId, oldNodeId);
         } else {
           // On local node, workspace volume cleanup is owned by local node; authoritative project-notes stays on local/center!
-          this.clusterStore.clearNodeVolume(repositoryId, oldNodeId, 'workspace');
+          await this.clusterStore.clearNodeVolume(repositoryId, oldNodeId, 'workspace');
         }
         oldNodeCleaned = true;
       } catch (err) {
         if (!options.force) {
-          this.clusterStore.abortRepositoryRebind(repositoryId, started.rebind_epoch, started.previous_state);
+          await this.clusterStore.abortRepositoryRebind(repositoryId, started.rebind_epoch, started.previous_state);
           throw err;
         }
-        this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'workspace');
+        await this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'workspace');
         if (oldNodeId !== LOCAL_NODE_ID) {
-          this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'notes');
+          await this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'notes');
         }
       }
     } else if (!options.force && oldNode && oldNode.status !== 'revoked' && oldNode.status !== 'offline') {
-      this.clusterStore.abortRepositoryRebind(repositoryId, started.rebind_epoch, started.previous_state);
+      await this.clusterStore.abortRepositoryRebind(repositoryId, started.rebind_epoch, started.previous_state);
       fail(503, 'previous_node_unreachable');
     } else {
       // Old node is offline/revoked: record pending local reclaim against oldNodeId (NEVER against targetNodeId!).
-      this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'workspace');
+      await this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'workspace');
       if (oldNodeId !== LOCAL_NODE_ID) {
-        this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'notes');
+        await this.clusterStore.markVolumeReclaimPending(repositoryId, oldNodeId, 'notes');
       }
     }
 
     // Revoke old remote node's scoped sync tokens for this repository immediately.
     if (oldNodeId !== LOCAL_NODE_ID && this.syncTokens) {
       const actor = `node:${oldNodeId}`;
-      this.syncTokens.revokeMatchingScope(actor, 'project-notes', repositoryId, options.actor);
-      this.syncTokens.revokeMatchingScope(actor, 'project-tools', repositoryId, options.actor);
-      this.syncTokens.revokeMatchingScope(actor, 'skill-store', `projects/${repositoryId}`, options.actor);
-      this.syncTokens.revokeMatchingScope(actor, 'tool-results', computerResultOwner('project', repositoryId), options.actor);
+      await this.syncTokens.revokeMatchingScope(actor, 'project-notes', repositoryId, options.actor);
+      await this.syncTokens.revokeMatchingScope(actor, 'project-tools', repositoryId, options.actor);
+      await this.syncTokens.revokeMatchingScope(actor, 'skill-store', `projects/${repositoryId}`, options.actor);
+      await this.syncTokens.revokeMatchingScope(actor, 'tool-results', computerResultOwner('project', repositoryId), options.actor);
     }
 
-    const binding = this.clusterStore.completeRepositoryRebind(repositoryId, started.rebind_epoch, targetNodeId, options.actor);
+    const binding = await this.clusterStore.completeRepositoryRebind(repositoryId, started.rebind_epoch, targetNodeId, options.actor);
     return { binding, previous_node_id: oldNodeId, old_node_cleaned: oldNodeCleaned };
   }
 
@@ -1459,11 +1464,11 @@ export class ClusterManager implements Manager {
         .catch(() => {});
     }
 
-    const revoked = this.clusterStore.revokeNode(nodeId, options);
+    const revoked = await this.clusterStore.revokeNode(nodeId, options);
     for (const [owner, grant] of [...this.assistantProjectTools.entries()]) {
       if (grant.nodeId === nodeId) this.assistantProjectTools.delete(owner);
     }
-    this.syncTokens?.revokeByActor(`node:${nodeId}`, options.actor);
+    await this.syncTokens?.revokeByActor(`node:${nodeId}`, options.actor);
     this.hub.disconnectNode(nodeId, 'node_revoked');
     sshAccess.reconcile();
     return revoked;

@@ -6,6 +6,7 @@ import { openRoleAdvanced, goRolePage } from '../helpers/open-role-advanced.mjs'
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { consoleSave, compareWithServer, confirmDiscard } from '../helpers/console-save.mjs';
 
+import { seed, seedRoleHead } from '../../fixtures/store.mjs';
 // A model the role previews can resolve; nothing here asks it anything.
 async function modelEndpoint() {
   const server = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}'); });
@@ -39,7 +40,7 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
     const managerFixed=page.getByTestId('role-form').getByText('Agent 后端：Pi（这个角色固定使用 Pi，不能切换）',{exact:true});
     await expect(managerPicker).toHaveCount(0);await expect(managerFixed).toBeVisible();
     // A configuration that still names another backend (stored after start-up, so no migration moved it) offers the way back.
-    h.store.run("INSERT INTO settings(key,value) VALUES('roles:101',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",JSON.stringify({enabled:true,harnesses:{manager:'codex'}}));
+    await seedRoleHead(h.store, '101', { enabled: true, harnesses: { manager: 'codex' } });
     await page.reload();
     await goRolePage(page, { role: 'manager' });
     await expect(managerPicker).toHaveValue('codex');
@@ -51,28 +52,28 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
     await expect(page.locator('textarea[name=role_configuration]')).toHaveCount(0);
 
     // 5. Tasks: one without the controller (the original executor, QA accepting now) and one under it (a Reviewer at work).
-    const now = '2026-11-09T01:00:00Z', task = (id, kind, number, phase) => h.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,attempt,created_at,updated_at)
+    const now = '2026-11-09T01:00:00Z', task = async (id, kind, number, phase) => await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,attempt,created_at,updated_at)
       VALUES(?,?,?,'running',?,?,?,1,?,?)`, id, '101', kind, contract.goal, number, phase, now, now);
-    const record = (id, values) => h.store.run('UPDATE task_records SET contract=?,candidate=?,acceptance=?,next_action=? WHERE task_id=?', JSON.stringify(contract), JSON.stringify(values.candidate ?? null), values.acceptance ? JSON.stringify(values.acceptance) : null, values.next ?? null, id);
+    const record = async (id, values) => await seed(h.store, 'UPDATE task_records SET contract=?,candidate=?,acceptance=?,next_action=? WHERE task_id=?', JSON.stringify(contract), JSON.stringify(values.candidate ?? null), values.acceptance ? JSON.stringify(values.acceptance) : null, values.next ?? null, id);
     // Runs as /roles returns them: a QA run is kind acceptance; a delegated run names its assignment and actual harness.
-    const run = (id, task, role, status, harness = role === 'manager' ? 'pi' : 'native', assignment = null, snapshot = null) => h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role,harness,assignment_id,role_snapshot) VALUES(?,?,?,1,1,?,?,'{}','{}',?,?,?,?)",
+    const run = async (id, task, role, status, harness = role === 'manager' ? 'pi' : 'native', assignment = null, snapshot = null) => await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role,harness,assignment_id,role_snapshot) VALUES(?,?,?,1,1,?,?,'{}','{}',?,?,?,?)",
       id, task, role === 'qa' ? 'acceptance' : 'role', now, status, role, harness, assignment, snapshot);
-    const instance = (id, task, role, harness, snapshot = null) => h.store.run('INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id,config_revision,role_revision) VALUES(?,?,?,?,?,?,?,1,1)', id, task, role, '{}', harness, now, snapshot);
-    task('plain', 'review.issue', 11, 'model'); record('plain', { candidate: { ...candidate, artifacts: [{ kind: 'report', reference: 'task:plain:candidate', version: 'report123456789' }] } });
-    instance('plain-qa', 'plain', 'qa', 'native'); run('plain-qa-run', 'plain', 'qa', 'running');
-    task('coordinated', 'development.issue', 12, 'model');
-    record('coordinated', { candidate, next: 'Ask Reviewer to check the redirect', acceptance: { outcome: 'return', reason: 'The redirect drops the fragment', gaps: ['Keep #fragment as well'], residuals: [], candidate_id: candidate.id, revision: 1 } });
+    const instance = async (id, task, role, harness, snapshot = null) => seed(h.store, 'INSERT INTO role_instances(id,task_id,role,definition,harness,updated_at,snapshot_id,config_revision,role_revision) VALUES(?,?,?,?,?,?,?,1,1)', id, task, role, '{}', harness, now, snapshot);
+    await task('plain', 'review.issue', 11, 'model'); await record('plain', { candidate: { ...candidate, artifacts: [{ kind: 'report', reference: 'task:plain:candidate', version: 'report123456789' }] } });
+    await instance('plain-qa', 'plain', 'qa', 'native'); await run('plain-qa-run', 'plain', 'qa', 'running');
+    await task('coordinated', 'development.issue', 12, 'model');
+    await record('coordinated', { candidate, next: 'Ask Reviewer to check the redirect', acceptance: { outcome: 'return', reason: 'The redirect drops the fragment', gaps: ['Keep #fragment as well'], residuals: [], candidate_id: candidate.id, revision: 1 } });
     for (const [role, name, backend] of [['manager', 'Delivery lead', 'pi'], ['reviewer', 'Release reviewer', 'codex']]) {
-      h.store.run("INSERT INTO role_snapshots VALUES(?,'101',?,1,1,?,?)", 's-' + role, role,
+      await seed(h.store, "INSERT INTO role_snapshots VALUES(?,'101',?,1,1,?,?)", 's-' + role, role,
         JSON.stringify({ name, legacy: false, harness: { id: backend, source: 'role' } }), now);
     }
-    instance('c-manager', 'coordinated', 'manager', 'pi', 's-manager'); instance('c-dev', 'coordinated', 'dev', 'native'); instance('c-reviewer', 'coordinated', 'reviewer', 'codex', 's-reviewer'); instance('c-qa', 'coordinated', 'qa', 'native');
+    await instance('c-manager', 'coordinated', 'manager', 'pi', 's-manager'); await instance('c-dev', 'coordinated', 'dev', 'native'); await instance('c-reviewer', 'coordinated', 'reviewer', 'codex', 's-reviewer'); await instance('c-qa', 'coordinated', 'qa', 'native');
     for (const [id, owner, status, version] of [['a-dev', 'c-dev', 'completed', null], ['a-reviewer', 'c-reviewer', 'running', candidate.artifacts[0].version]])
-      h.store.run('INSERT INTO role_assignments VALUES(?,?,?,1,?,?,?,NULL)', id, 'coordinated', owner, version, status, 'input-' + id);
+      await seed(h.store, 'INSERT INTO role_assignments VALUES(?,?,?,1,?,?,?,NULL)', id, 'coordinated', owner, version, status, 'input-' + id);
     for (const [assignment, role, purpose] of [['a-dev', 'dev', 'Implement the redirect fix'], ['a-reviewer', 'reviewer', 'Check the redirect against both criteria']])
-      h.store.run("INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES('coordinated','role_handoff',?,?,'role:manager')", JSON.stringify({ assignment_id: assignment, role, purpose, refs: [], revision: 1 }), now);
-    run('c-manager-run', 'coordinated', 'manager', 'running', 'pi', null, 's-manager'); run('c-qa-run', 'coordinated', 'qa', 'succeeded');
-    run('c-dev-run', 'coordinated', 'dev', 'succeeded', 'native', 'a-dev'); run('c-reviewer-run', 'coordinated', 'reviewer', 'running', 'codex', 'a-reviewer', 's-reviewer');
+      await seed(h.store, "INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES('coordinated','role_handoff',?,?,'role:manager')", JSON.stringify({ assignment_id: assignment, role, purpose, refs: [], revision: 1 }), now);
+    await run('c-manager-run', 'coordinated', 'manager', 'running', 'pi', null, 's-manager'); await run('c-qa-run', 'coordinated', 'qa', 'succeeded');
+    await run('c-dev-run', 'coordinated', 'dev', 'succeeded', 'native', 'a-dev'); await run('c-reviewer-run', 'coordinated', 'reviewer', 'running', 'codex', 'a-reviewer', 's-reviewer');
 
     const side = page.locator('#task-side'), fact = name => side.locator(`.task-fact[data-fact="${name}"]`);
     await page.evaluate(() => openTask('plain'));
@@ -112,8 +113,8 @@ test('控制台按 Manager、角色、任务三层展示：没开协调时走原
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 
     // 7. At 390px a task with a long timeline still opens with its next step in view, without horizontal overflow.
-    task('logged', 'review.issue', 13, 'model'); record('logged', { next: 'Compare the redirect handler with the issue and reply' });
-    for (let n = 1; n <= 30; n++) h.store.run('INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'log-' + n, 'logged',
+    await task('logged', 'review.issue', 13, 'model'); await record('logged', { next: 'Compare the redirect handler with the issue and reply' });
+    for (let n = 1; n <= 30; n++) await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'log-' + n, 'logged',
       JSON.stringify({ type: 'model', step: n, content: `Step ${n}: read the redirect handler and the tests around it before deciding what to report.` }), now);
     await page.evaluate(() => openTask('logged'));
     await expect(page.locator('#timeline .step-model')).toHaveCount(30);

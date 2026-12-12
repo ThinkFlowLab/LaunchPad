@@ -6,6 +6,7 @@ import { type GitCache } from '../agent/git-cache.js';
 import { Redactor, safePath, TaskError } from '../agent/common.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import type { AssistantComputer } from './assistant-computers.js';
+import { readAccount } from '../tasks/repo/reads.js';
 
 const MAX_ASSISTANT_ARCHIVE_COMPRESSED_BYTES = 256 * 1024 * 1024;
 
@@ -185,7 +186,7 @@ export async function executeCheckoutRepository(options: CheckoutRepositoryOptio
   const destination = normalizeCheckoutDestination(args.destination, String(repository.full_name), computer.defaultCwd);
   const overwrite = args.overwrite === true;
 
-  const account = options.store.get('SELECT type FROM accounts WHERE id=?', repository.account_id);
+  const account = await readAccount(options.store, String(repository.account_id));
   const isApp = account?.type === 'github_app';
   const github = new GitHub(options.store, repository, options.redactor, options.guard, options.apiUrl);
   github.purpose = 'checkout_repository';

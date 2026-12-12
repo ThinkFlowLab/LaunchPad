@@ -1,8 +1,9 @@
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { githubWrite, writeRoute, githubWriteInstructions, withMergePolicy, githubWriteTool } from '../../../../dist/github/write.js';
 import { mergeBoundary, scopedMergeBoundary } from '../../../../dist/github/merge-policy.js';
@@ -13,18 +14,18 @@ import { defaultPermissions, githubWriteTier, updatePermissions } from '../../..
 // names it and the control plane checks who made it. The base branch's merge queue decides between PUT merge and enqueue.
 const head = 'a'.repeat(40), merged = 'b'.repeat(40);
 async function fixture(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  const store = await openStore(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
   // Direct branch writes are allowed here (#1540), so the default-branch moves below reach the auto-merge policy.
-  store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'merge',1)");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling,direct_branch_writes) VALUES('r',1,'merge',1)");
   // #8 is the bot's own pull request; #7 someone else's; #9 targets a branch whose ruleset requires a merge queue.
-  store.run("INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('r',8,'PR_8','900','r','bot/issue-1',?,'t')", head);
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('r',8,'PR_8','900','r','bot/issue-1',?,'t')", head);
   // The platform's collaborator cache (#1158): 501 writes, 502 only reads.
-  store.run("INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role) VALUES('i','r','501','maintainer','write'),('i','r','502','reader','read')");
+  await seed(store, "INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role) VALUES('i','r','501','maintainer','write'),('i','r','502','reader','read')");
   // Platform people: u1 administers the project (tasks.write), u2 has no grant there.
-  store.run("INSERT INTO users(id,username,password_hash,role) VALUES('u1','maintainer','x','project_admin'),('u2','visitor','x','project_admin')");
-  store.run("INSERT INTO project_admin_assignments VALUES('u1','r')");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role) VALUES('u1','maintainer','x','project_admin'),('u2','visitor','x','project_admin')");
+  await seed(store, "INSERT INTO project_admin_assignments VALUES('u1','r')");
   const comments = {
     11: { id: 11, user: { id: 501, login: 'maintainer', type: 'User' }, body: 'Please merge this.', issue_url: 'https://api.github.com/repos/fixture/r/issues/7', html_url: 'https://github.com/fixture/r/pull/7#issuecomment-11' },
     12: { id: 12, user: { id: 502, login: 'reader', type: 'User' }, body: 'Merge it!', issue_url: 'https://api.github.com/repos/fixture/r/issues/8', html_url: 'https://github.com/fixture/r/pull/8#issuecomment-12' },
@@ -64,7 +65,7 @@ async function fixture(t) {
     if ((match = /^\/repos\/fixture\/r\/issues\/comments\/(\d+)$/.exec(path)) && comments[match[1]]) return send(comments[match[1]]);
     if (path === '/repos/fixture/r/pulls/7/reviews/21') return send({ id: 21, user: { id: 501, login: 'maintainer', type: 'User' }, body: 'Approved, merge it.', pull_request_url: 'https://api.github.com/repos/fixture/r/pulls/7', html_url: 'https://github.com/fixture/r/pull/7#pullrequestreview-21' });
     if (path === '/repos/fixture/r/rules/branches/main') return send([]);
-    if (path === '/repos/fixture/r/rules/branches/late') { store.run("UPDATE policies SET auto_merge_policy='disallow' WHERE repository_id='r'"); return send([]); }
+    if (path === '/repos/fixture/r/rules/branches/late') { await seed(store, "UPDATE policies SET auto_merge_policy='disallow' WHERE repository_id='r'"); return send([]); }
     if (path === '/repos/fixture/r/branches/late') return send({ name: 'late', protected: false });
     if (path === '/repos/fixture/r/rules/branches/queued') return send([{ type: 'merge_queue', ruleset_id: 5 }]);
     if (path === '/repos/fixture/r/branches/main') return send({ name: 'main', protected: false });
@@ -74,7 +75,7 @@ async function fixture(t) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   let role = defaultPermissions('manager', 'controller'), speaker;
-  const repository = store.get("SELECT * FROM repositories WHERE id='r'");
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
   const write = (args, scope = 'task:merge') => githubWrite({ store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl: 'http://127.0.0.1:' + server.address().port,
     scope, actor: { kind: 'task', role: 'manager', task_id: 'merge' }, tier: () => githubWriteTier(role),
     ...(speaker !== undefined ? { speaker: () => speaker } : {}) }, args);
@@ -82,7 +83,7 @@ async function fixture(t) {
   const branchWrites = () => requests.filter(r => ['PUT', 'DELETE', 'PATCH'].includes(r.method) && /\/(contents|git\/refs)\//.test(r.path) || r.method === 'POST' && r.path.endsWith('/merges')).map(r => r.method + ' ' + r.path);
   const enqueues = () => requests.filter(r => r.path === '/graphql' && /enqueuePullRequest/.test(r.body?.query)).map(r => r.body.variables);
   return { store, write, merges, enqueues, requests, branchWrites, setRole: value => { role = value; }, setSpeaker: value => { speaker = value; },
-    setPolicy: level => store.run("UPDATE policies SET auto_merge_policy=? WHERE repository_id='r'", level) };
+    setPolicy: level => seed(store, "UPDATE policies SET auto_merge_policy=? WHERE repository_id='r'", level) };
 }
 const merge = (number, extra = {}) => ({ method: 'PUT', path: `/pulls/${number}/merge`, key: `merge-${number}-${Object.keys(extra).join('-')}`, body: { merge_method: 'rebase' }, ...extra });
 
@@ -98,12 +99,12 @@ test('the merge route is the one merge action; merge_request belongs to it alone
 
 test('disallow (the default) refuses a merge without a verified maintainer request and accepts one with it (#1170)', async t => {
   const f = await fixture(t);
-  assert.equal(f.store.get("SELECT auto_merge_policy FROM policies WHERE repository_id='r'").auto_merge_policy, 'disallow');
+  assert.equal(copyGet(f.store, "SELECT auto_merge_policy FROM policies WHERE repository_id='r'").auto_merge_policy, 'disallow');
   // Without a request: refused before any write token, naming the level; the ledger and audit keep the refusal.
   const bare = await f.write(merge(7));
   assert.deepEqual([bare.error, bare.policy, bare.bot_pull_request], ['auto_merge_not_allowed', 'disallow', false]);
   assert.match(bare.detail, /auto-merge policy is disallow/);
-  assert.equal(f.store.get("SELECT state FROM github_writes WHERE key=?", merge(7).key).state, 'refused');
+  assert.equal(copyGet(f.store, "SELECT state FROM github_writes WHERE key=?", merge(7).key).state, 'refused');
   // Requests that are not a maintainer's: another pull request's comment, a reader, the bot itself, a malformed link.
   for (const [number, request, reason] of [
     [7, 'https://github.com/fixture/r/pull/8#issuecomment-14', /pull request #7/],
@@ -123,7 +124,7 @@ test('disallow (the default) refuses a merge without a verified maintainer reque
   const byReview = await f.write(merge(7, { merge_request: 'https://github.com/fixture/r/pull/7#pullrequestreview-21' }), 'task:review');
   assert.equal(byReview.merge_request, 'https://github.com/fixture/r/pull/7#pullrequestreview-21');
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge', '/repos/fixture/r/pulls/7/merge']);
-  const sent = f.store.get("SELECT * FROM github_writes WHERE state='sent' ORDER BY rowid LIMIT 1");
+  const sent = copyGet(f.store, "SELECT * FROM github_writes WHERE state='sent' ORDER BY rowid LIMIT 1");
   assert.equal(sent.html_url, 'https://github.com/fixture/r/pull/7');
   assert.equal(JSON.parse(sent.response).merge_request, 'https://github.com/fixture/r/pull/7#issuecomment-11');
 });
@@ -141,13 +142,13 @@ test('a conversation request rests on its sender: a linked person with write aut
 
 test('non_bot_only merges other pull requests on its own but the bot\'s own only on request; allow_all merges both (#1170)', async t => {
   const f = await fixture(t);
-  f.setPolicy('non_bot_only');
+  await f.setPolicy('non_bot_only');
   assert.equal((await f.write(merge(7))).merged, true);
   const own = await f.write(merge(8));
   assert.deepEqual([own.error, own.policy, own.bot_pull_request], ['auto_merge_not_allowed', 'non_bot_only', true]);
   assert.match(own.detail, /#8 is the bot's own pull request/);
   assert.equal((await f.write(merge(8, { merge_request: 'https://github.com/fixture/r/pull/8#issuecomment-14' }))).merged, true);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   assert.equal((await f.write(merge(8), 'task:all')).merged, true);
   // Junk in an unneeded request is ignored rather than refused: the policy does not ask for one.
   assert.equal((await f.write(merge(8, { merge_request: 'whatever' }), 'task:all')).merged, true);
@@ -156,7 +157,7 @@ test('non_bot_only merges other pull requests on its own but the bot\'s own only
 
 test('a base branch that requires a merge queue gets the pull request enqueued instead of merged, under the same gate (#1170)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   const queued = await f.write(merge(9, { body: { sha: head, merge_method: 'squash' } }));
   assert.deepEqual(queued, { number: 9, merged: false, queued: true, sha: head, merge_queue: { id: 'MQE_9', position: 2, state: 'QUEUED' }, via: 'merge_queue', status: 200 });
   assert.deepEqual(f.enqueues(), [{ id: 'PR_9', head }]);
@@ -165,32 +166,32 @@ test('a base branch that requires a merge queue gets the pull request enqueued i
   assert.deepEqual(await f.write(merge(9, { body: { sha: head, merge_method: 'squash' } })), { ...queued, replayed: true });
   assert.equal(f.enqueues().length, 1);
   // The same policy refusal applies to enqueueing.
-  f.setPolicy('disallow');
+  await f.setPolicy('disallow');
   assert.equal((await f.write(merge(9), 'task:other')).error, 'auto_merge_not_allowed');
   assert.equal(f.enqueues().length, 1);
 });
 
 test('merging needs the merge tier from the role and the ceiling, and the token still takes Contents and Pull requests write (#1170, #1540)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   // A role that reads Contents is at develop (it opens pull requests), one below merge.
   f.setRole(updatePermissions(defaultPermissions('manager', 'controller'), { github_contents: 'read' }));
   const below = await f.write(merge(7));
   assert.deepEqual([below.error, below.needed, below.tier], ['github_write_tier_insufficient', 'merge', 'develop']);
   f.setRole(defaultPermissions('manager', 'controller'));
-  f.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='r'");
+  await seed(f.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='r'");
   const ceiling = await f.write(merge(7));
   assert.deepEqual([ceiling.error, ceiling.needed], ['capability_ceiling', 'merge']);
   assert.deepEqual(f.merges(), []);
-  f.store.run("UPDATE policies SET capability_ceiling='merge' WHERE repository_id='r'");
+  await seed(f.store, "UPDATE policies SET capability_ceiling='merge' WHERE repository_id='r'");
   assert.equal((await f.write(merge(7), 'task:allowed')).merged, true);
   assert.deepEqual(f.merges(), ['/repos/fixture/r/pulls/7/merge']);
 });
 
 test('merging does not depend on the direct-branch-write setting; default-branch moves do (#1540)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
-  f.store.run("UPDATE policies SET direct_branch_writes=0 WHERE repository_id='r'");
+  await f.setPolicy('allow_all');
+  await seed(f.store, "UPDATE policies SET direct_branch_writes=0 WHERE repository_id='r'");
   assert.equal((await f.write(merge(7))).merged, true);
   const file = await f.write({ method: 'PUT', path: '/contents/docs/a.md', key: 'file', body: { message: 'docs', content: 'aGk=' } });
   assert.equal(file.error, 'direct_branch_writes_disabled');
@@ -199,7 +200,7 @@ test('merging does not depend on the direct-branch-write setting; default-branch
 
 test('the bot\'s own pull request is known by its live author too, and an unreadable author counts as the bot\'s (#1170)', async t => {
   const f = await fixture(t);
-  f.setPolicy('non_bot_only');
+  await f.setPolicy('non_bot_only');
   // #10 was opened through github_write POST /pulls, so bot_pull_requests does not list it; its author is the bot account.
   const opened = await f.write(merge(10));
   assert.deepEqual([opened.error, opened.bot_pull_request], ['auto_merge_not_allowed', true]);
@@ -211,16 +212,16 @@ test('the bot\'s own pull request is known by its live author too, and an unread
 
 test('an unreadable merge-queue requirement refuses the merge instead of merging directly (#1170)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   const refused = await f.write(merge(13));
   assert.deepEqual([refused.error, refused.base], ['merge_queue_unknown', 'opaque']); assert.match(refused.detail, /Nothing was sent/);
   assert.deepEqual([f.merges(), f.enqueues()], [[], []]);
-  assert.equal(f.store.get("SELECT state FROM github_writes WHERE path='/pulls/13/merge'").state, 'refused');
+  assert.equal(copyGet(f.store, "SELECT state FROM github_writes WHERE path='/pulls/13/merge'").state, 'refused');
 });
 
 test('a policy tightened while the merge is prepared refuses it before sending (#1170)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   const refused = await f.write(merge(15));
   assert.deepEqual([refused.error, refused.policy], ['auto_merge_not_allowed', 'disallow']); assert.match(refused.detail, /policy changed while the merge was prepared/);
   assert.deepEqual(f.merges(), []);
@@ -237,7 +238,7 @@ test('writes that move the default branch without a pull request follow the same
   ];
   // disallow (and non_bot_only): a default-branch move needs a maintainer's request; nothing is sent without one.
   for (const level of ['disallow', 'non_bot_only']) {
-    f.setPolicy(level);
+    await f.setPolicy(level);
     for (const [i, move] of moves.entries()) {
       const refused = await f.write({ ...move, key: `${level}-${i}` });
       assert.deepEqual([refused.error, refused.policy, refused.default_branch], ['auto_merge_not_allowed', level, 'main'], move.method + ' ' + move.path);
@@ -245,7 +246,7 @@ test('writes that move the default branch without a pull request follow the same
     }
   }
   assert.deepEqual(f.branchWrites(), []);
-  f.setPolicy('disallow');
+  await f.setPolicy('disallow');
   // Other branches are ordinary Contents writes; a tag ref is not a branch.
   assert.equal((await f.write({ method: 'PUT', path: '/contents/docs/a.md', key: 'feature', body: { ...file, branch: 'feature' } })).status, 201);
   assert.equal((await f.write({ method: 'PATCH', path: '/git/refs/heads/feature', key: 'feature-ref', body: { sha: merged } })).status, 200);
@@ -256,7 +257,7 @@ test('writes that move the default branch without a pull request follow the same
   f.setSpeaker('u1');
   assert.equal((await f.write({ ...moves[2], key: 'conversation', merge_request: 'current_message' })).status, 200);
   // allow_all: the repository's own branch rules decide.
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   assert.equal((await f.write({ ...moves[0], key: 'all' })).status, 201);
   assert.deepEqual(f.branchWrites(), ['PUT /repos/fixture/r/contents/docs/a.md', 'PATCH /repos/fixture/r/git/refs/heads/feature', 'POST /repos/fixture/r/merges',
     'PATCH /repos/fixture/r/git/refs/heads/main', 'PUT /repos/fixture/r/contents/docs/a.md']);
@@ -286,7 +287,7 @@ test('every prompt that can merge states the current level instead of a fixed ba
 
 test('github_write refuses merging PRs that touch .github/workflows/ even under allow_all, and fails closed when PR files cannot be read (#1269)', async t => {
   const f = await fixture(t);
-  f.setPolicy('allow_all');
+  await f.setPolicy('allow_all');
   // #16 modifies .github/workflows/ci.yml; #18 renames out of .github/workflows/old.yml.
   for (const [number, expectedPath] of [[16, '.github/workflows/ci.yml'], [18, '.github/workflows/old.yml']]) {
     const refused = await f.write(merge(number));

@@ -736,7 +736,7 @@ export function createAgentApiHttpHandler(options: AgentHttpHandlerOptions) {
 
     let auth: AuthenticatedAgentToken;
     try {
-      auth = authenticateAgentToken(store, req.headers.authorization);
+      auth = await authenticateAgentToken(store, req.headers.authorization);
     } catch (error) {
       const err = formatErrorPayload(error);
       sendJson(res, err.status, err.body, {

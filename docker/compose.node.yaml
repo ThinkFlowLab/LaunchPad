@@ -16,7 +16,8 @@
 #     docker compose -f docker/compose.node.yaml up -d
 #
 # After the first successful pairing, the node persists its Ed25519 identity in `data` (/data/node-identity.json)
-# and no longer needs BOT_NODE_PAIRING_TOKEN on subsequent restarts.
+# and no longer needs BOT_NODE_PAIRING_TOKEN on subsequent restarts. The node keeps its computers' state in its own
+# PostgreSQL (database bot_manager, volume postgres-data); never add --volumes (-v) to `down`.
 services:
   node-agent:
     image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
@@ -24,6 +25,8 @@ services:
     depends_on:
       project-image:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8795/ready', { signal: AbortSignal.timeout(2000) }).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
@@ -32,13 +35,13 @@ services:
       retries: 3
     environment:
       TMPDIR: /tmp
-      SQLITE_TMPDIR: /tmp
       BOT_CENTER_URL: "${BOT_CENTER_URL:-}"
       BOT_NODE_PAIRING_TOKEN: "${BOT_NODE_PAIRING_TOKEN:-}"
       BOT_NODE_LABELS: "${BOT_NODE_LABELS:-}"
       BOT_NODE_TRANSPORT: "${BOT_NODE_TRANSPORT:-websocket}"
       BOT_NODE_DATA_DIR: /data
-      BOT_MANAGER_DATABASE: /data/manager.sqlite
+      MANAGER_DATABASE_URL: postgres://bot_manager@postgres:5432/bot_manager
+      MANAGER_DATABASE_PASSWORD_FILE: /run/database-keys/password
       BOT_SYNC_CACHE_DIR: /data/sync-cache
       BOT_PROJECT_IMAGE: ghcr.io/digmate-org/bot-project-computer:${BOT_IMAGE_TAG:-latest}
       BOT_IMAGE_TAG: "${BOT_IMAGE_TAG:-latest}"
@@ -60,6 +63,8 @@ services:
       - tool-results:/tool-results
       - model-gateway:/run/model-gateway
       - runner-sockets:/run/bot-runner
+      - database-keys:/run/database-keys:ro
+    networks: [default, database]
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -67,6 +72,52 @@ services:
     security_opt: [no-new-privileges:true]
     init: true
     stop_grace_period: 100s
+    restart: unless-stopped
+
+  # Writes the database password once (kept across restarts): postgres (uid 70) reads it as "other", node-agent as owner.
+  database-key:
+    image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
+    command: ["node", "-e", "const fs = require('node:fs'), file = '/database-keys/password'; try { fs.writeFileSync(file, require('node:crypto').randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o644 }); } catch (error) { if (error.code !== 'EEXIST') throw error; } fs.chmodSync(file, 0o644);"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - database-keys:/database-keys
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  # The node's PostgreSQL: only node-agent reaches it, over the internal database network.
+  postgres:
+    image: postgres:18.7-alpine
+    depends_on:
+      database-key:
+        condition: service_completed_successfully
+    # The image's postgres user; a new named volume takes the ownership of the image's /var/lib/postgresql.
+    user: "70:70"
+    environment:
+      POSTGRES_USER: bot_manager
+      POSTGRES_DB: bot_manager
+      POSTGRES_PASSWORD_FILE: /run/database-keys/password
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - database-keys:/run/database-keys:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bot_manager", "-d", "bot_manager", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      start_period: 5m
+      retries: 5
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:mode=1777
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # The image stops with SIGINT (fast shutdown); give a checkpoint time to finish.
+    stop_grace_period: 120s
     restart: unless-stopped
 
   # Pulls the matching project computer image into this node's local Docker daemon before node-agent starts.
@@ -88,3 +139,11 @@ volumes:
   tool-results:
   model-gateway:
   runner-sockets:
+  postgres-data:
+  database-keys:
+
+networks:
+  default:
+  # PostgreSQL and node-agent only; internal, so the database has no route out.
+  database:
+    internal: true

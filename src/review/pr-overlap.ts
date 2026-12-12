@@ -1,6 +1,9 @@
 import type { Store, Row } from '../storage/database.js';
 import type { Json } from '../core/security.js';
-import { isBotPrOpen, recordEvent, rootIssueOfBotPr, type EventInput } from '../dispatch/store.js';
+import { recordEvent, type EventInput } from '../dispatch/store.js';
+import { rootIssuesOfBotPrs } from '../dispatch/threads.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { isBotPr } from '../tasks/repo/reads.js';
 
 const ACTIVE_DEV_TASK_STATUSES = [
   'queued',
@@ -209,89 +212,72 @@ export function extractLinkedIssueNumbers(
   return out;
 }
 
-/** Queries compact summaries of active development tasks and open bot PRs in a repository. */
-export function queryRepositoryActiveWork(
+/**
+ * Queries compact summaries of active development tasks and open bot PRs in a repository: the tasks, the newest 40 bot
+ * PRs with their state, source task and root Issue, and the root Issues of the PRs the tasks name, one read each.
+ */
+export async function queryRepositoryActiveWork(
   store: Store,
   repositoryId: string,
   excludePrNumber?: number | null,
-): RepositoryActiveWork {
-  const statusMarks = ACTIVE_DEV_TASK_STATUSES.map(() => '?').join(',');
-  const taskRows = store.all(
-    `SELECT t.id, t.kind, t.status, t.summary, t.object_number, t.input, t.created_at
+): Promise<RepositoryActiveWork> {
+  const sql = store.pg.sql;
+  const taskRows = oldRows(await sql`SELECT t.id, t.kind, t.status, t.summary, t.object_number, t.input, t.created_at
      FROM tasks t
-     WHERE t.repository_id = ?
-       AND t.status IN (${statusMarks})
+     WHERE t.repository_id = ${repositoryId}
+       AND t.status = ANY(${[...ACTIVE_DEV_TASK_STATUSES]}::text[])
        AND (
          t.kind IN ('development.issue', 'development.pr', 'task.development')
-         OR (
-           t.kind = 'task.request'
-           AND EXISTS (
-             SELECT 1 FROM task_write_grants g
-             WHERE g.task_id = t.id
-               AND json_valid(g.writes)
-               AND EXISTS (SELECT 1 FROM json_each(g.writes) WHERE value = 'pull_request')
-           )
-         )
+         OR (t.kind = 'task.request' AND EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id = t.id
+           AND jsonb_typeof(g.writes) = 'array' AND g.writes ? 'pull_request'))
        )
-     ORDER BY t.created_at DESC, t.rowid DESC
-     LIMIT 20`,
-    repositoryId,
-    ...ACTIVE_DEV_TASK_STATUSES,
-  );
+     ORDER BY t.created_at DESC, t.id DESC
+     LIMIT 20`) as Row[];
 
   const openBotPrs: OpenBotPrSummary[] = [];
   const prBySourceTask = new Map<string, OpenBotPrSummary>();
-  const rootIssueByPr = new Map<number, number | null>();
 
-  if (store.hasTable('bot_pull_requests')) {
-    const hasStates = store.hasTable('bot_pr_states');
-    const prRows = hasStates
-      ? store.all(
-          `SELECT p.number, p.branch, p.sha, p.source_task_id,
-                  s.state AS pr_state, s.draft AS pr_draft, s.base_ref, s.head_sha, s.title, s.html_url,
-                  t.status AS source_task_status
-           FROM bot_pull_requests p
-           LEFT JOIN bot_pr_states s ON s.repository_id = p.repository_id AND s.number = p.number
-           LEFT JOIN tasks t ON t.id = p.source_task_id
-           WHERE p.repository_id = ?
-           ORDER BY p.number DESC
-           LIMIT 40`,
-          repositoryId,
-        )
-      : store.all(
-          `SELECT p.number, p.branch, p.sha, p.source_task_id,
-                  t.status AS source_task_status
-           FROM bot_pull_requests p
-           LEFT JOIN tasks t ON t.id = p.source_task_id
-           WHERE p.repository_id = ?
-           ORDER BY p.number DESC
-           LIMIT 40`,
-          repositoryId,
-        );
+  const prRows = await sql<Row[]>`SELECT p.number, p.branch, p.sha, p.source_task_id,
+       s.state AS pr_state, s.draft AS pr_draft, s.base_ref, s.head_sha, s.title, s.html_url, o.closed_at,
+       t.status AS source_task_status
+     FROM bot_pull_requests p
+     LEFT JOIN bot_pr_states s ON s.repository_id = p.repository_id AND s.number = p.number
+     LEFT JOIN review_objects o ON o.repository_id = p.repository_id AND o.kind = 'review.pr' AND o.object_number = p.number
+     LEFT JOIN tasks t ON t.id = p.source_task_id
+     WHERE p.repository_id = ${repositoryId}
+     ORDER BY p.number DESC
+     LIMIT 40`;
+  // Open as isBotPrOpen decides: no saved state other than open, and no closed review object.
+  const openRows = prRows.filter(row => {
+    const prNum = Number(row.number);
+    if (!Number.isSafeInteger(prNum) || prNum < 1) return false;
+    if (excludePrNumber != null && prNum === excludePrNumber) return false;
+    return !(row.pr_state && String(row.pr_state).toLowerCase() !== 'open') && row.closed_at == null;
+  });
+  const taskPrNumbers = taskRows.flatMap(row => {
+    const input = parseJson(row.input);
+    return [input?.pr_number, input?.bot_pr?.number, input?.target?.number, row.object_number].map(Number);
+  });
+  const rootIssueByPr = await rootIssuesOfBotPrs(store, repositoryId, [...openRows.map(row => Number(row.number)), ...taskPrNumbers]);
 
-    for (const row of prRows) {
-      const prNum = Number(row.number);
-      if (!Number.isSafeInteger(prNum) || prNum < 1) continue;
-      if (excludePrNumber != null && prNum === excludePrNumber) continue;
-      if (!isBotPrOpen(store, repositoryId, prNum)) continue;
-      const rootIssue = rootIssueOfBotPr(store, repositoryId, prNum);
-      rootIssueByPr.set(prNum, rootIssue);
-      const summary: OpenBotPrSummary = {
-        number: prNum,
-        branch: String(row.branch ?? ''),
-        head_sha: String(row.head_sha || row.sha || ''),
-        base_ref: row.base_ref ? String(row.base_ref) : null,
-        title: row.title ? clip(row.title, 200) : null,
-        html_url: row.html_url ? String(row.html_url) : null,
-        draft: Number(row.pr_draft || 0) === 1,
-        root_issue_number: rootIssue,
-        source_task_id: row.source_task_id ? String(row.source_task_id) : null,
-        source_task_status: row.source_task_status ? String(row.source_task_status) : null,
-      };
-      if (openBotPrs.length < 20) openBotPrs.push(summary);
-      if (summary.source_task_id && !prBySourceTask.has(summary.source_task_id)) {
-        prBySourceTask.set(summary.source_task_id, summary);
-      }
+  for (const row of openRows) {
+    const prNum = Number(row.number);
+    const rootIssue = rootIssueByPr.get(prNum) ?? null;
+    const summary: OpenBotPrSummary = {
+      number: prNum,
+      branch: String(row.branch ?? ''),
+      head_sha: String(row.head_sha || row.sha || ''),
+      base_ref: row.base_ref ? String(row.base_ref) : null,
+      title: row.title ? clip(row.title, 200) : null,
+      html_url: row.html_url ? String(row.html_url) : null,
+      draft: Number(row.pr_draft || 0) === 1,
+      root_issue_number: rootIssue,
+      source_task_id: row.source_task_id ? String(row.source_task_id) : null,
+      source_task_status: row.source_task_status ? String(row.source_task_status) : null,
+    };
+    if (openBotPrs.length < 20) openBotPrs.push(summary);
+    if (summary.source_task_id && !prBySourceTask.has(summary.source_task_id)) {
+      prBySourceTask.set(summary.source_task_id, summary);
     }
   }
 
@@ -325,9 +311,7 @@ export function queryRepositoryActiveWork(
         ? objectNumber
         : ownedPr?.root_issue_number ??
           (botPrNumber != null
-            ? (rootIssueByPr.has(botPrNumber)
-                ? rootIssueByPr.get(botPrNumber)!
-                : rootIssueOfBotPr(store, repositoryId, botPrNumber))
+            ? rootIssueByPr.get(botPrNumber) ?? null
             : null);
     const targetRef =
       typeof input?.target?.ref === 'string' && input.target.ref.trim()
@@ -378,14 +362,14 @@ function prFactsForOverlap(pr: any) {
  * explicitly links (`Closes/Fixes/Resolves #M`) an Issue that currently has an active development task or an open bot PR.
  * Returns `[]` with zero extra work when the repository has neither active dev tasks nor open bot PRs.
  */
-export function linkedIssuePullRequestEvents(
+export async function linkedIssuePullRequestEvents(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   delivery: string,
-  isBotOwnPr: (pr: any) => boolean,
-): EventInput[] {
+  isBotOwnPr: (pr: any) => boolean | Promise<boolean>,
+): Promise<EventInput[]> {
   if (event !== 'pull_request') return [];
   const p = payload as any;
   const action = String(p?.action ?? '');
@@ -399,12 +383,13 @@ export function linkedIssuePullRequestEvents(
   if (action === 'edited' && p?.changes && p.changes.body === undefined && p.changes.title === undefined) {
     return [];
   }
-  if (isBotOwnPr(pr)) return [];
+  if (await isBotOwnPr(pr)) return [];
 
-  const activeWork = queryRepositoryActiveWork(store, repositoryId, prNumber);
+  const activeWork = await queryRepositoryActiveWork(store, repositoryId, prNumber);
   if (!hasRepositoryActiveWork(activeWork)) return [];
 
-  const repoFullName = store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId)?.full_name ?? null;
+  const [repository] = await store.pg.sql`SELECT full_name FROM repositories WHERE id=${repositoryId}`;
+  const repoFullName = repository?.full_name ?? null;
   const linkedIssues = extractLinkedIssueNumbers(
     `${String(pr.title ?? '')}\n${String(pr.body ?? '')}`,
     repoFullName ? String(repoFullName) : null,
@@ -484,25 +469,23 @@ export function linkedIssuePullRequestEvents(
  * `post_review.overlapping_work`. Validates every reported item against live DB active development tasks and open
  * bot PRs so fabricated or already-closed references never wake the Manager.
  */
-export function emitReviewOverlapEvents(
+export async function emitReviewOverlapEvents(
   store: Store,
   task: Row,
   input: any,
   overlappingWork: ReadonlyArray<ReviewOverlapReport>,
-): number {
+): Promise<number> {
   if (!Array.isArray(overlappingWork) || !overlappingWork.length) return 0;
   const repositoryId = String(task.repository_id);
-  const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', repositoryId);
+  const [policy] = await store.pg.sql`SELECT enabled FROM policies WHERE repository_id=${repositoryId}`;
   if (!policy?.enabled) return 0;
 
   const pr = input?.object;
   const prNumber = Number(pr?.number ?? input?.target?.number ?? task.object_number);
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return 0;
-  if (store.hasTable('bot_pull_requests') && store.get('SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?', repositoryId, prNumber)) {
-    return 0;
-  }
+  if (await isBotPr(store, repositoryId, prNumber)) return 0;
 
-  const activeWork = queryRepositoryActiveWork(store, repositoryId, prNumber);
+  const activeWork = await queryRepositoryActiveWork(store, repositoryId, prNumber);
   if (!hasRepositoryActiveWork(activeWork)) return 0;
 
   type Group = {
@@ -637,7 +620,7 @@ export function emitReviewOverlapEvents(
       : g.botPrNumber != null
         ? `bot PR #${g.botPrNumber}`
         : `在研任务 ${[...g.tasks.keys()][0]}`;
-    created += recordEvent(store, {
+    created += await recordEvent(store, {
       repositoryId,
       key: g.key,
       type: 'issue.linked_pull_request',

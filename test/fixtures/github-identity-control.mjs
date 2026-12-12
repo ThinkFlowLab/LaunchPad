@@ -2,11 +2,17 @@ import { createServer } from 'node:http';
 import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { randomBytes, createHash, generateKeyPairSync } from 'node:crypto';
 import { Store } from '../../dist/storage/database.js';
+import { Database, databaseConfigFromEnv } from '../../dist/db/database.js';
+import { loadMigrations, migrate, migrationsDir } from '../../dist/db/migrate.js';
 import { GitHubIdentity } from '../../dist/identity/github.js';
 import { createControlPlane } from '../../dist/server.js';
+import { seed } from './store.mjs';
 
 const key = '/data/master.key'; if (!existsSync(key)) writeFileSync(key, randomBytes(32));
-const store = new Store('/data/identity.sqlite', readFileSync(key)), codes = new Map(); let owner = true;
+// Opened as src/main.ts opens it; PostgreSQL is a service beside this container (test/docker/identity/github-identity-docker.mjs).
+const database = new Database(databaseConfigFromEnv('BOT'));
+await migrate(database.pool, loadMigrations(migrationsDir('control')), line => console.log(line));
+const store = await Store.open('/data/identity.sqlite', readFileSync(key), { database }), codes = new Map(); let owner = true;
 const config = { clientId: 'docker-fixture', clientSecret: 'docker-fixture-secret', redirectUri: 'http://127.0.0.1/auth/github/callback',
   apiUrl: 'http://127.0.0.1:8080', webUrl: 'http://127.0.0.1:8080' };
 const identity = new GitHubIdentity(store, config);
@@ -21,12 +27,12 @@ const fixture = createServer(async (req, res) => {
   if (url.pathname === '/fixture/config') { config.redirectUri = body.origin + '/auth/github/callback'; browserFixtureOrigin = body.fixture; return send({ ok: true }); }
   if (url.pathname === '/fixture/owner') { owner = !!body.owner; return send({ ok: true }); }
   if (url.pathname === '/fixture/seed') {
-    store.run(`INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('fixture','fixture','github_app','123',?,'fixture')`, store.secrets.seal({ private_key: pem }, 'account:fixture'));
-    store.run("INSERT OR IGNORE INTO repositories VALUES('101','fixture/project-101','10','fixture')");
-    store.run("INSERT OR IGNORE INTO policies(repository_id) VALUES('101')");
-    store.run(`INSERT OR IGNORE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
+    await seed(store, `INSERT OR IGNORE INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('fixture','fixture','github_app','123',?,'fixture')`, store.secrets.seal({ private_key: pem }, 'account:fixture'));
+    await seed(store, "INSERT OR IGNORE INTO repositories VALUES('101','fixture/project-101','10','fixture')");
+    await seed(store, "INSERT OR IGNORE INTO policies(repository_id) VALUES('101')");
+    await seed(store, `INSERT OR IGNORE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
       repository_selection,status,completeness,revision,scope_pending,updated_at) VALUES('github.com/123/77','github.com','123','77','fixture','10','Organization','fixture','all','active','complete',1,0,'fixture')`);
-    store.run("INSERT OR IGNORE INTO installation_repositories VALUES('github.com/123/77','101','fixture/project-101','10','fixture',1,1,'fixture')"); return send({ ok: true });
+    await seed(store, "INSERT OR IGNORE INTO installation_repositories VALUES('github.com/123/77','101','fixture/project-101','10','fixture',1,1,'fixture')"); return send({ ok: true });
   }
   if (url.pathname === '/login/oauth/authorize') {
     const code = randomBytes(12).toString('hex'); codes.set(code, url.searchParams.get('code_challenge'));

@@ -9,9 +9,10 @@ import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { InstallationSync } from '../../../../dist/app/installations.js';
 import { appBucket, installationBucket, userBucket, bucketName, observe, record, refused, blockedUntil, rateLimitView } from '../../../../dist/github/rate-limits.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, pgStatements, seed } from '../../../fixtures/store.mjs';
 import { GitHub } from '../../../../dist/github/client.js';
 import { Redactor } from '../../../../dist/agent/common.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const head = 'a'.repeat(40), seconds = ms => Math.floor(ms / 1000);
 const windowHeaders = (remaining, reset, extra = {}) => ({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': String(remaining), 'x-ratelimit-used': String(5000 - remaining),
@@ -25,7 +26,7 @@ async function fixture(t, { computer = 'ready' } = {}) {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const path = decodeURIComponent(new URL(req.url, 'http://fixture').pathname), jwt = req.headers.authorization?.startsWith('Bearer eyJ');
     requests.push(`${req.method} ${path}`);
-    const send = (value, status = 200, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...windowHeaders(jwt ? 4990 : 4100, reset), ...headers }); res.end(JSON.stringify(value)); };
+    const send = (value, status = 200, headers = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', ...windowHeaders(jwt ? 4990 : 4400, reset), ...headers }); res.end(JSON.stringify(value)); };
     const repo = '/repos/fixture/project-101';
     // GET /rate_limit refuses a JWT, and its 401 carries the anonymous window, which must not be recorded for the App.
     if (path === '/rate_limit') return jwt ? send({ message: 'A JSON web token could not be decoded' }, 401, windowHeaders(60, reset, { 'x-ratelimit-limit': '60' })) : send({ resources: { core: { limit: 5000, remaining: 4321, used: 679, reset: seconds(reset) }, graphql: { limit: 5000, remaining: 4999, used: 1, reset: seconds(reset) } } });
@@ -59,11 +60,13 @@ async function fixture(t, { computer = 'ready' } = {}) {
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
   const id = 'rate-limit-pr-7';
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
     id, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: head }, request: 'Review PR #7' }));
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
-  const run = async () => { h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?', id); requests.length = 0; engine.tick(); await engine.active.get(id); return h.store.get('SELECT * FROM tasks WHERE id=?', id); };
-  return { h, admin, account: a, state, reset, requests, run, sync };
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+  const run = async () => { await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?', id); requests.length = 0; await engine.tick(); await engine.active.get(id); return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id); };
+  // A command such as a manual retry runs the task at once; this waits for that run to end.
+  const settle = async () => { await engine.active.get(id); };
+  return { h, admin, account: a, state, reset, requests, run, settle, sync };
 }
 
 test('every response updates its window; a used-up window is waited out until it resets, without using up retries', async t => {
@@ -74,14 +77,14 @@ test('every response updates its window; a used-up window is waited out until it
   // GitHub reports the reset in whole seconds.
   const resetAt = seconds(f.reset) * 1000;
   assert.ok(task.next_run_at >= resetAt && task.next_run_at <= resetAt + 6000, String(task.next_run_at - resetAt));
-  const installation = f.h.store.get("SELECT * FROM github_rate_limits WHERE bucket='installation:55' AND resource='core'");
+  const installation = copyGet(f.h.store, "SELECT * FROM github_rate_limits WHERE bucket='installation:55' AND resource='core'");
   assert.deepEqual([installation.kind, installation.owner, installation.quota, installation.remaining, installation.reset_at, installation.account_id], ['installation', 'fixture-org', 5000, 0, seconds(f.reset) * 1000, f.account.id]);
-  assert.equal(f.h.store.get("SELECT remaining FROM github_rate_limits WHERE bucket=?", 'app:' + f.account.id).remaining, 4990);
+  assert.equal(copyGet(f.h.store, "SELECT remaining FROM github_rate_limits WHERE bucket=?", 'app:' + f.account.id).remaining, 4990);
   // Retried early (as after a restart), nothing more is sent with the installation's token; only the App's own requests go.
   for (let attempt = 0; attempt < 6; attempt++) task = await f.run();
   assert.deepEqual([task.status, task.retry_count], ['retry_wait', 0]);
   assert.ok(f.requests.every(request => ['GET /repos/fixture/project-101/installation', 'POST /app/installations/55/access_tokens'].includes(request)), f.requests.join());
-  const fault = JSON.parse(f.h.store.get("SELECT content FROM task_logs WHERE task_id=? AND content LIKE '%未发送%' ORDER BY rowid DESC LIMIT 1", task.id).content);
+  const fault = JSON.parse(copyGet(f.h.store, "SELECT content FROM task_logs WHERE task_id=? AND content LIKE '%未发送%' ORDER BY rowid DESC LIMIT 1", task.id).content);
   assert.match(fault.detail, /^GitHub 流控：fixture-org 上的 App 安装（55）本小时的请求额度已用完，\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC 重置后继续（GET \/\S+ 未发送）。$/);
 });
 
@@ -90,7 +93,7 @@ test('a secondary rate limit pauses the installation for as long as GitHub asks'
   const started = Date.now(), task = await f.run();
   assert.deepEqual([task.error_code, task.retry_count], ['github_rate_limited', 0]);
   assert.ok(task.next_run_at >= started + 30_000 && task.next_run_at <= Date.now() + 36_000);
-  const until = blockedUntil(f.h.store, installationBucket(f.account.id, '55'));
+  const until = await blockedUntil(f.h.store, installationBucket(f.account.id, '55'));
   assert.ok(until >= started + 30_000 && until <= Date.now() + 30_000);
 });
 
@@ -99,12 +102,13 @@ test('the same wait repeated waits twice as long each time; another stop or a ma
   for (let attempt = 0; attempt < 4; attempt++) { const before = Date.now(), task = await f.run(); delays.push(Math.round((task.next_run_at - before) / 1000)); assert.equal(task.status, 'waiting_environment'); }
   assert.deepEqual(delays.map(d => [5, 10, 20, 40].includes(d) || [6, 11, 21, 41].includes(d)), [true, true, true, true], delays.join());
   assert.ok(delays[3] >= 40);
-  // A manual retry resets the counter.
-  assert.equal((await f.admin(`/api/tasks/${f.h.store.get('SELECT id FROM tasks').id}/retry`, 'POST', {})).status, 201);
-  assert.equal(f.h.store.get('SELECT wait_count FROM tasks').wait_count, 0);
+  // A manual retry resets the counter: the run it starts at once, while the computer is still failed, waits the first time.
+  assert.equal((await f.admin(`/api/tasks/${copyGet(f.h.store, 'SELECT id FROM tasks').id}/retry`, 'POST', {})).status, 201);
+  await f.settle();
+  assert.deepEqual(Object.values(copyGet(f.h.store, 'SELECT error_code,wait_count FROM tasks')), ['environment_not_ready', 0]);
   // A different stop starts over: after three waits for the computer, it is back and GitHub refuses the PR read without
   // saying for how long, so the task waits the first minute of that stop.
-  f.h.store.run("UPDATE tasks SET status='waiting_environment',error_code='environment_not_ready',wait_count=3");
+  await seed(f.h.store, "UPDATE tasks SET status='waiting_environment',error_code='environment_not_ready',wait_count=3");
   f.state.computer = 'ready'; f.state.secondary = 'silent';
   const before = Date.now(), task = await f.run(); assert.deepEqual([task.error_code, task.wait_count], ['github_rate_limited', 0]);
   assert.ok(task.next_run_at >= before + 60_000 && task.next_run_at <= Date.now() + 65_000, String(task.next_run_at - before));
@@ -114,7 +118,7 @@ test('a rate limit without a reset time waits a minute, then twice as long each 
   const f = await fixture(t); f.state.secondary = 'silent'; const delays = [];
   for (let attempt = 0; attempt < 5; attempt++) {
     // The minute the installation pauses has passed (the test does not wait for it).
-    f.h.store.run('UPDATE github_rate_limits SET limited_until=NULL');
+    await seed(f.h.store, 'UPDATE github_rate_limits SET limited_until=NULL');
     const before = Date.now(), task = await f.run(); delays.push(Math.floor((task.next_run_at - before) / 60_000));
     assert.deepEqual([task.status, task.retry_count], ['retry_wait', 0]);
   }
@@ -143,55 +147,63 @@ test('probing reads the App and installation windows without spending them, and 
 test('the view groups windows by account and counts the tasks waiting for each to reset', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin), now = Date.now();
   const headers = remaining => new Headers(windowHeaders(remaining, now + 600_000));
-  observe(h.store, appBucket(a.id), headers(4999));
-  observe(h.store, installationBucket(a.id, '77', 'org-a'), headers(12));
-  const { until, reported } = refused(h.store, installationBucket(a.id, '78', 'org-b'), new Headers(windowHeaders(0, now + 300_000)), now); assert.equal(reported, true);
+  await observe(h.store, appBucket(a.id), headers(4999));
+  await observe(h.store, installationBucket(a.id, '77', 'org-a'), headers(12));
+  const { until, reported } = await refused(h.store, installationBucket(a.id, '78', 'org-b'), new Headers(windowHeaders(0, now + 300_000)), now); assert.equal(reported, true);
   assert.equal(until, seconds(now + 300_000) * 1000);
-  assert.equal(blockedUntil(h.store, installationBucket(a.id, '78'), now), until); assert.equal(blockedUntil(h.store, installationBucket(a.id, '77'), now), null);
+  assert.equal(await blockedUntil(h.store, installationBucket(a.id, '78'), now), until); assert.equal(await blockedUntil(h.store, installationBucket(a.id, '77'), now), null);
   // A window whose reset has passed no longer blocks.
-  assert.equal(blockedUntil(h.store, installationBucket(a.id, '78'), until + 1), null);
+  assert.equal(await blockedUntil(h.store, installationBucket(a.id, '78'), until + 1), null);
   await repository(admin, a.id, '101');
-  h.store.run("UPDATE installed_repositories SET installation_id='78' WHERE repository_id='101'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,error_code) VALUES('w1','101','review.pr','retry_wait','',?)", 'github_rate_limited');
+  await seed(h.store, "UPDATE installed_repositories SET installation_id='78' WHERE repository_id='101'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,error_code) VALUES('w1','101','review.pr','retry_wait','',?)", 'github_rate_limited');
   // A task counts against the window that refused it: here the App's own, not the installation its repository is on.
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,error_code,rate_limit_bucket) VALUES('w2','101','review.pr','retry_wait','',?,?)", 'github_rate_limited', 'app:' + a.id);
-  const view = rateLimitView(h.store, now), buckets = view.accounts[0].buckets;
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,error_code,rate_limit_bucket) VALUES('w2','101','review.pr','retry_wait','',?,?)", 'github_rate_limited', 'app:' + a.id);
+  const view = await rateLimitView(h.store, now), buckets = view.accounts[0].buckets;
   assert.deepEqual(buckets.map(b => [b.kind, b.owner, b.windows[0].remaining, !!b.blocked_until, b.waiting_tasks]),
     [['app', null, 4999, false, 1], ['installation', 'org-a', 12, false, 0], ['installation', 'org-b', 0, true, 1]]);
 });
 
 // Production (#1401): every GitHub response upserted and committed its window, mostly with the same numbers; under IO
 // pressure 834 of those commits a day took 0.4 s or more, 370 s in all. A report is written when it changes what readers act on.
-test('a window is written again only when it changes what readers act on, or once the stored report is 30 s old', t => {
-  const store = new Store(':memory:', Buffer.alloc(32, 5)); t.after(() => store.close());
-  let writes = 0; const run = store.run.bind(store);
-  store.run = (sql, ...args) => { if (/INTO github_rate_limits/.test(sql)) writes++; return run(sql, ...args); };
+test('a window is written again only when it changes what readers act on, or once the stored report is 30 s old', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 5)); t.after(() => store.close());
+  const measure = async fn => (await pgStatements(store, fn)).seen.filter(sql => /INSERT INTO github_rate_limits/.test(sql)).length;
   const start = Math.floor(Date.now() / 1000) * 1000, bucket = installationBucket('a', '55', 'org');
   const report = (remaining, at, reset, { quota = 5000, to = bucket } = {}) => record(store, to, 'core', { quota, remaining, used: quota - remaining, reset_at: reset }, at);
-  const stored = (to = bucket) => store.get("SELECT quota,remaining,reset_at,owner,observed_at FROM github_rate_limits WHERE bucket=? AND resource='core'", to.key);
+  const stored = (to = bucket) => copyGet(store, "SELECT quota,remaining,reset_at,owner,observed_at FROM github_rate_limits WHERE bucket=? AND resource='core'", to.key);
   // An hour of one request a second was 3,600 writes: now one every 30 s.
   let reset = start + 3600_000;
-  for (let i = 0; i < 3600; i++) report(4999 - i, start + i * 1000, reset);
-  assert.equal(writes, 120);
+  assert.equal(await measure(async () => {
+    for (let i = 0; i < 3600; i++) await report(4999 - i, start + i * 1000, reset);
+  }), 120);
   // Ten a second for five minutes in the next window was 3,000 writes: now one per 50 requests (1% of the quota).
-  writes = 0; reset += 3600_000;
-  for (let i = 0; i < 3000; i++) report(4999 - i, start + 3600_000 + i * 100, reset);
-  assert.equal(writes, 60); assert.equal(stored().remaining, 2049);
-  // The window running out is written at once, however close the stored count was: requests stop until it resets.
-  let at = start + 3900_000; report(30, at, reset); report(1, at + 1, reset);
-  assert.equal(stored().remaining, 30); assert.equal(blockedUntil(store, bucket, at + 1), null);
-  report(0, at + 2, reset); assert.equal(stored().remaining, 0); assert.equal(blockedUntil(store, bucket, at + 2), reset);
+  reset += 3600_000;
+  assert.equal(await measure(async () => {
+    for (let i = 0; i < 3000; i++) await report(4999 - i, start + 3600_000 + i * 100, reset);
+  }), 60);
+  assert.equal(stored().remaining, 2049);
+  // Exhaustion changes what readers act on immediately.
+  let at = start + 3900_000;
+  await report(30, at, reset); await report(1, at + 1, reset);
+  assert.equal(stored().remaining, 30); assert.equal(await blockedUntil(store, bucket, at + 1), null);
+  await report(0, at + 2, reset); assert.equal(stored().remaining, 0); assert.equal(await blockedUntil(store, bucket, at + 2), reset);
   // A refused request still records its wait when its window report changed nothing.
-  writes = 0; const { until } = refused(store, bucket, new Headers(windowHeaders(0, reset, { 'retry-after': '30' })), at + 3);
-  assert.equal(writes, 1, 'only the wait'); assert.equal(blockedUntil(store, bucket, at + 3), Math.max(until, reset));
+  assert.equal(await measure(() => refused(store, bucket, new Headers(windowHeaders(0, reset, { 'retry-after': '30' })), at + 3)), 1);
+  assert.equal(await blockedUntil(store, bucket, at + 3), reset);
   // A new window, a new quota and a newly learned owner are written at once; the same numbers again only after 30 s.
-  writes = 0; at = reset + 1000; reset += 3600_000;
-  report(4999, at, reset); assert.deepEqual([stored().remaining, stored().reset_at, blockedUntil(store, bucket, at)], [4999, reset, null]);
-  report(4999, at + 1, reset, { quota: 15000 }); assert.equal(stored().quota, 15000);
+  at = reset + 1000; reset += 3600_000;
   const user = userBucket('u'), named = userBucket('u', 'dept-bot');
-  report(4999, at, reset, { to: user }); report(4999, at + 1, reset, { to: named }); assert.equal(stored(user).owner, 'dept-bot');
-  report(4999, at + 29_000, reset, { to: named }); assert.equal(writes, 4);
-  report(4999, at + 31_000, reset, { to: named }); assert.equal(writes, 5); assert.equal(stored(user).observed_at, new Date(at + 31_000).toISOString());
+  assert.equal(await measure(async () => {
+    await report(4999, at, reset);
+    assert.deepEqual([stored().remaining, stored().reset_at, await blockedUntil(store, bucket, at)], [4999, reset, null]);
+    await report(4999, at + 1, reset, { quota: 15000 }); assert.equal(stored().quota, 15000);
+    await report(4999, at, reset, { to: user });
+    await report(4999, at + 1, reset, { to: named }); assert.equal(stored(user).owner, 'dept-bot');
+    await report(4999, at + 29_000, reset, { to: named });
+  }), 4);
+  assert.equal(await measure(() => report(4999, at + 31_000, reset, { to: named })), 1);
+  assert.equal(stored(user).observed_at, new Date(at + 31_000).toISOString());
 });
 
 test('a window is named by whose requests share it: an App installation on an organization, or the GitHub user of a Token account', () => {
@@ -215,8 +227,8 @@ test('a Token account names its used-up window by the stored login, and probing 
   requests.length = 0; await f_probe(); assert.deepEqual(requests, ['/rate_limit']);
   async function f_probe() { assert.equal((await admin(`/api/accounts/${a.id}/rate-limits/probe`, 'POST', {})).status, 201); }
   // The window is used up: the task stops before GET /user, and the message still says whose window it is.
-  h.store.run("UPDATE github_rate_limits SET remaining=0,reset_at=? WHERE bucket=?", Date.now() + 600_000, 'user:' + a.id);
-  const github = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
+  await seed(h.store, "UPDATE github_rate_limits SET remaining=0,reset_at=? WHERE bucket=?", Date.now() + 600_000, 'user:' + a.id);
+  const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
   requests.length = 0;
   await assert.rejects(github.connect(false), error => { assert.match(error.detail, /^GitHub 流控：Token 用户 dept-bot本小时的请求额度已用完/); return true; });
   assert.deepEqual(requests, []);
@@ -236,12 +248,12 @@ test('GraphQL queries count against their own window: a used-up one stops querie
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => server.close(resolve)));
   const url = 'http://127.0.0.1:' + server.address().port;
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-  const github = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
+  const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, url);
   await github.connect(false);
   await assert.rejects(github.graphql('query{viewer{login}}', {}), error => { assert.equal(error.code, 'github_rate_limited'); assert.match(error.detail, /GraphQL 额度已用完/); return true; });
   const bucket = userBucket(a.id);
-  assert.equal(blockedUntil(h.store, bucket, Date.now(), 'graphql'), seconds(reset) * 1000);
-  assert.equal(blockedUntil(h.store, bucket, Date.now(), 'core'), null);
+  assert.equal(await blockedUntil(h.store, bucket, Date.now(), 'graphql'), seconds(reset) * 1000);
+  assert.equal(await blockedUntil(h.store, bucket, Date.now(), 'core'), null);
   // The next query is not sent; a REST read still is.
   requests.length = 0;
   await assert.rejects(github.graphql('query{viewer{login}}', {}), error => error.code === 'github_rate_limited');

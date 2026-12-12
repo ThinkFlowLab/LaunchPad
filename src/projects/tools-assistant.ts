@@ -90,15 +90,15 @@ export async function executeProjectToolsAssistantTool(
 ): Promise<Json> {
   await ctx.guard();
   const selected = text(args.repository, 240);
-  const project = ctx.store.all('SELECT id,full_name FROM repositories').find(r => r.id === selected || sameRepositoryName(r.full_name, selected));
+  const project = ctx.store.directory.projects().find(r => r.id === selected || sameRepositoryName(r.full_name, selected));
   if (!project) return fail(404, 'repository_not_found');
 
   if (name === projectToolsListName) {
     fields(args, ['repository']);
-    ctx.service.scope(ctx.actor, project.id, 'tasks.read');
+    await ctx.service.scope(ctx.actor, project.id, 'tasks.read');
     let canManage = false;
     try {
-      ctx.service.scope(ctx.actor, project.id, 'config.write');
+      await ctx.service.scope(ctx.actor, project.id, 'config.write');
       canManage = true;
     } catch {
       canManage = false;
@@ -110,7 +110,7 @@ export async function executeProjectToolsAssistantTool(
   }
 
   // Write tools require live project administrator write authority (config.write) on the target repository.
-  ctx.service.scope(ctx.actor, project.id, 'config.write');
+  await ctx.service.scope(ctx.actor, project.id, 'config.write');
 
   if (name === projectToolsRollbackName) {
     fields(args, ['repository', 'revision', 'clear']);
@@ -161,7 +161,7 @@ export async function executeProjectToolsAssistantTool(
     const file = await media.bytes(resourceId);
     await ctx.guard();
     // Re-verify config.write after async download.
-    ctx.service.scope(ctx.actor, project.id, 'config.write');
+    await ctx.service.scope(ctx.actor, project.id, 'config.write');
     const asArchive = extractArchive && !targetPath && isArchiveFilename(file.name);
     return {
       repository: project.full_name,
@@ -189,7 +189,7 @@ export async function executeProjectToolsAssistantTool(
     const packed = await computer.packArchiveStream(sourcePath, quotaBytes);
     try {
       await ctx.guard();
-      ctx.service.scope(ctx.actor, project.id, 'config.write');
+      await ctx.service.scope(ctx.actor, project.id, 'config.write');
       if (packed.kind === 'directory') {
         return {
           repository: project.full_name,

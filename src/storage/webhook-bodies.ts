@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir as mkdirAsync, open as openAsync, readFile as readFileAsync, rm as rmAsync } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { Row, Store } from './database.js';
-import { addColumns, segment } from './trajectories.js';
+import { segment } from './trajectories.js';
 
 // Bodies of accepted webhook deliveries (#1403), one file each beside the database: <webhook-bodies>/<project>/<first two
 // characters of the row id>/<row id>, the bytes as received. The deliveries row keeps an empty payload, the file in
@@ -33,11 +33,6 @@ export class DeliveryBodyError extends Error {
 /** A body file that could not be read for want of descriptors or memory, not because it is gone: worth trying again. */
 export function transientBodyError(error: unknown): boolean {
   return error instanceof DeliveryBodyError && ['EMFILE', 'ENFILE', 'ENOMEM', 'EAGAIN'].includes(String((error.cause as { code?: unknown } | undefined)?.code));
-}
-
-/** Columns of a body kept outside the row; adding a column does not read the table's rows. */
-export function webhookBodyStorage(store: Store): void {
-  addColumns(store.db, 'deliveries', { payload_sha256: 'TEXT', payload_bytes: 'INTEGER', payload_removed_at: 'TEXT', payload_ref: 'TEXT', payload_summary: 'TEXT', dispatch_payload_sha256: 'TEXT' });
 }
 
 export interface StoredBody { ref: string; sha256: string; bytes: number }

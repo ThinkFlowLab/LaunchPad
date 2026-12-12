@@ -918,7 +918,7 @@ export interface AgentToolManagerOptions {
   sources?: Partial<TrustedToolSources>;
   fetcher?: typeof fetch;
   timeoutMs?: number;
-  protectedVersions?: (cli: AgentToolProduct) => Iterable<string>;
+  protectedVersions?: (cli: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>;
   /** Executes Python/uv ACP product builds (WorkSwarm) inside an isolated installer container. */
   acpBuilder?: (req: AcpIsolatedBuildRequest) => Promise<void>;
   autoInstallEnabled?: boolean;
@@ -935,14 +935,14 @@ export class AgentToolManager {
   private readonly sources: TrustedToolSources;
   private readonly fetcher: typeof fetch;
   private readonly timeoutMs: number;
-  private readonly protectedVersions?: (cli: AgentToolProduct) => Iterable<string>;
+  private readonly protectedVersions?: (cli: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>;
   private readonly acpBuilder?: (req: AcpIsolatedBuildRequest) => Promise<void>;
   private readonly autoInstallEnabled?: boolean;
   private readonly autoInstallBackoffMs: readonly number[];
   private readonly clock: () => number;
   private readonly installing = new Set<AgentToolProduct>();
   private queue: Promise<unknown> = Promise.resolve();
-  private activeVersionProvider: (() => Iterable<string>) | null = null;
+  private activeVersionProvider: (() => Iterable<string> | Promise<Iterable<string>>) | null = null;
 
   constructor(options: AgentToolManagerOptions = {}) {
     this.volumeRoot = options.volumeRoot ?? DEFAULT_AGENT_TOOLS_ROOT;
@@ -1071,22 +1071,22 @@ export class AgentToolManager {
     }
   }
 
-  private activeVersions(): Set<string> {
+  private async activeVersions(): Promise<Set<string>> {
     const active = new Set<string>();
     const provider = this.activeVersionProvider;
     if (!provider) return active;
-    for (const version of provider()) {
+    for (const version of await provider()) {
       if (typeof version === 'string' && version.trim()) active.add(version.trim());
     }
     return active;
   }
 
-  private replaceVersionDir(
+  private async replaceVersionDir(
     stageDir: string,
     finalDir: string,
     target: { cli: AgentToolProduct | 'node' | 'uv'; version: string; rootReal: string; arch: AgentToolArch },
-  ): void {
-    const active = this.activeVersions();
+  ): Promise<void> {
+    const active = await this.activeVersions();
     const inUse = target.cli === 'node'
       ? this.activeClaudeDependsOnNode(target.rootReal, active, target.version, target.arch)
       : target.cli === 'uv'
@@ -1190,7 +1190,7 @@ export class AgentToolManager {
       const nodeParent = resolve(rootReal, 'node');
       mkdirSync(nodeParent, { recursive: true, mode: 0o755 });
       chmodSync(nodeParent, 0o755);
-      this.replaceVersionDir(stageDir, finalDir, { cli: 'node', version: nodeVer, rootReal, arch });
+      await this.replaceVersionDir(stageDir, finalDir, { cli: 'node', version: nodeVer, rootReal, arch });
       return { role: 'node_runtime', source_url: tarballUrl, sha256: actualSha256, bytes: archiveBytes.length };
     } finally {
       rmSync(stageDir, { recursive: true, force: true });
@@ -1262,7 +1262,7 @@ export class AgentToolManager {
       const uvParent = resolve(rootReal, 'uv');
       mkdirSync(uvParent, { recursive: true, mode: 0o755 });
       chmodSync(uvParent, 0o755);
-      this.replaceVersionDir(stageDir, finalDir, { cli: 'uv', version: uvVer, rootReal, arch });
+      await this.replaceVersionDir(stageDir, finalDir, { cli: 'uv', version: uvVer, rootReal, arch });
       return {
         hostBin: resolve(finalDir, 'bin', 'uv'),
         containerBin,
@@ -1373,7 +1373,7 @@ export class AgentToolManager {
       const claudeParent = dirname(finalDir);
       mkdirSync(claudeParent, { recursive: true, mode: 0o755 });
       chmodSync(claudeParent, 0o755);
-      this.replaceVersionDir(stageDir, finalDir, { cli: 'claude_code', version, rootReal, arch });
+      await this.replaceVersionDir(stageDir, finalDir, { cli: 'claude_code', version, rootReal, arch });
       return manifest;
     } finally {
       rmSync(stageDir, { recursive: true, force: true });
@@ -1460,7 +1460,7 @@ export class AgentToolManager {
       const codexParent = dirname(finalDir);
       mkdirSync(codexParent, { recursive: true, mode: 0o755 });
       chmodSync(codexParent, 0o755);
-      this.replaceVersionDir(stageDir, finalDir, { cli: 'codex', version, rootReal, arch });
+      await this.replaceVersionDir(stageDir, finalDir, { cli: 'codex', version, rootReal, arch });
       return manifest;
     } finally {
       rmSync(stageDir, { recursive: true, force: true });
@@ -1535,7 +1535,7 @@ export class AgentToolManager {
       const finalDir = resolve(rootReal, 'acp', icodeProductId, version);
       mkdirSync(dirname(finalDir), { recursive: true, mode: 0o755 });
       chmodSync(dirname(finalDir), 0o755);
-      this.replaceVersionDir(stageDir, finalDir, { cli: icodeProductId, version, rootReal, arch });
+      await this.replaceVersionDir(stageDir, finalDir, { cli: icodeProductId, version, rootReal, arch });
       this.writeAcpSelectedPointer(rootReal, icodeProductId, version, arch);
       return acpManifestToView(readAcpProduct(rootReal, icodeProductId, version, arch), icodeProductId, arch, this.containerRoot, finalDir);
     } finally {
@@ -1592,7 +1592,7 @@ export class AgentToolManager {
       const stagedHash = stageAcpSource(sourceDir);
       verifyDigestHex(stagedHash, expectedSourceSha, 'workswarm_source_bundle');
 
-      const active = this.activeVersions();
+      const active = await this.activeVersions();
       if (active.has(version)) {
         throw new TaskError('agent_tool_version_in_use', 'waiting_configuration', `${workswarmProductId}@${version}`);
       }
@@ -1636,7 +1636,7 @@ export class AgentToolManager {
     sha256?: string;
     nativeSha256?: string;
     retainCount?: number;
-    protectedVersions?: Iterable<string> | (() => Iterable<string>);
+    protectedVersions?: Iterable<string> | (() => Iterable<string> | Promise<Iterable<string>>);
     fromAutoInstall?: boolean;
   }): Promise<{
     installed: AgentToolManifest;
@@ -1679,11 +1679,11 @@ export class AgentToolManager {
         throw new TaskError('agent_tool_version_unverified', 'waiting_configuration', `${input.cli}@${parsed.raw}`);
       }
 
-      const supplied = input.protectedVersions;
+      const supplied = input.protectedVersions ?? (this.protectedVersions ? () => this.protectedVersions!(input.cli) : undefined);
       this.activeVersionProvider = typeof supplied === 'function' ? supplied : () => supplied ?? [];
       this.installing.add(input.cli);
       try {
-        const active = this.activeVersions();
+        const active = await this.activeVersions();
         if (active.has(parsed.raw)) {
           throw new TaskError('agent_tool_version_in_use', 'waiting_configuration', `${input.cli}@${parsed.raw}`);
         }
@@ -1714,9 +1714,9 @@ export class AgentToolManager {
           failed_attempts: 0,
         }));
 
-        const protectedSet = new Set<string>([installed.version, ...active]);
+        const protectedSet = new Set<string>([installed.version, ...await this.activeVersions()]);
         const sweep = input.retainCount !== undefined
-          ? this.pruneLocked(rootReal, arch, input.cli, input.retainCount, protectedSet)
+          ? await this.pruneLocked(rootReal, arch, input.cli, input.retainCount, protectedSet)
           : { removed: [], protectedInvalid: [] };
         return {
           installed,
@@ -1760,7 +1760,7 @@ export class AgentToolManager {
   remove(input: {
     cli: AgentToolProduct;
     version?: string;
-    protectedVersions?: Iterable<string> | (() => Iterable<string>);
+    protectedVersions?: Iterable<string> | (() => Iterable<string> | Promise<Iterable<string>>);
   }): Promise<{ removed: string[]; removed_agent: boolean; status: AgentToolsVolumeStatus }> {
     return this.serialized(async () => {
       if (!isAgentToolProduct(input.cli)) {
@@ -1774,7 +1774,7 @@ export class AgentToolManager {
       const supplied = input.protectedVersions ?? (this.protectedVersions ? () => this.protectedVersions!(input.cli) : undefined);
       this.activeVersionProvider = typeof supplied === 'function' ? supplied : () => supplied ?? [];
       try {
-        const active = this.activeVersions();
+        const active = await this.activeVersions();
         const targetVersion = input.version?.trim();
         const removed: string[] = [];
 
@@ -1874,7 +1874,7 @@ export class AgentToolManager {
   prune(options: {
     cli?: AgentToolProduct;
     retainCount?: number;
-    protectedVersions?: Partial<Record<AgentToolProduct, Iterable<string>>> | Iterable<string> | ((cli: AgentToolProduct) => Iterable<string>);
+    protectedVersions?: Partial<Record<AgentToolProduct, Iterable<string>>> | Iterable<string> | ((cli: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>);
   } = {}): Promise<{ pruned: Record<AgentToolProduct, string[]>; protected_invalid: Record<AgentToolProduct, string[]>; status: AgentToolsVolumeStatus }> {
     return this.serialized(async () => {
       const retainCount = options.retainCount ?? DEFAULT_CLI_RETAIN_COUNT;
@@ -1896,11 +1896,11 @@ export class AgentToolManager {
       for (const cli of targets) {
         if (!isAgentToolProduct(cli)) throw new TaskError('agent_tool_invalid', 'waiting_configuration', 'unsupported_cli');
         const extra = isFn
-          ? (options.protectedVersions as (c: AgentToolProduct) => Iterable<string>)(cli)
+          ? await (options.protectedVersions as (c: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>)(cli)
           : isIterable
             ? (options.protectedVersions as Iterable<string>)
-            : (options.protectedVersions as Partial<Record<AgentToolProduct, Iterable<string>>> | undefined)?.[cli];
-        const sweep = this.pruneLocked(rootReal, arch, cli, retainCount, extra);
+            : (options.protectedVersions as Partial<Record<AgentToolProduct, Iterable<string>>> | undefined)?.[cli] ?? await this.protectedVersions?.(cli);
+        const sweep = await this.pruneLocked(rootReal, arch, cli, retainCount, extra);
         pruned[cli] = sweep.removed;
         protectedInvalid[cli] = sweep.protectedInvalid;
       }
@@ -1908,7 +1908,7 @@ export class AgentToolManager {
     });
   }
 
-  private pruneLocked(rootReal: string, arch: AgentToolArch, cli: AgentToolProduct, retainCount: number, extraProtected?: Iterable<string>): { removed: string[]; protectedInvalid: string[] } {
+  private async pruneLocked(rootReal: string, arch: AgentToolArch, cli: AgentToolProduct, retainCount: number, extraProtected?: Iterable<string>): Promise<{ removed: string[]; protectedInvalid: string[] }> {
     if (!Number.isSafeInteger(retainCount) || retainCount < CLI_RETAIN_BOUNDS[0] || retainCount > CLI_RETAIN_BOUNDS[1]) {
       throw new TaskError('agent_tool_invalid', 'waiting_configuration', 'invalid_retain_count');
     }
@@ -1916,7 +1916,7 @@ export class AgentToolManager {
     mkdirSync(stagingTrash, { recursive: true, mode: 0o700 });
 
     const protectedNames = new Set<string>();
-    for (const name of [...(this.protectedVersions?.(cli) ?? []), ...(extraProtected ?? [])]) {
+    for (const name of [...(await this.protectedVersions?.(cli) ?? []), ...(extraProtected ?? [])]) {
       if (typeof name === 'string' && name.trim()) protectedNames.add(name.trim());
     }
 
@@ -2013,7 +2013,7 @@ export class AgentToolManager {
    */
   async reconcileAutoInstall(options: {
     retainCount?: () => number;
-    protectedVersions?: (cli: AgentToolProduct) => Iterable<string>;
+    protectedVersions?: (cli: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>;
     onInstalled?: (product: AgentToolProduct, version: string) => void;
     onFailed?: (product: AgentToolProduct, version: string, error: unknown) => void;
   } = {}): Promise<{ installed: string[]; skipped: string[]; failed: { product: AgentToolProduct; error: string }[] }> {
@@ -2075,7 +2075,7 @@ export class AgentToolsAutoInstaller {
     private readonly tools: AgentToolManager,
     private readonly options: {
       retainCount?: () => number;
-      protectedVersions?: (cli: AgentToolProduct) => Iterable<string>;
+      protectedVersions?: (cli: AgentToolProduct) => Iterable<string> | Promise<Iterable<string>>;
       onInstalled?: (product: AgentToolProduct, version: string) => void;
       onFailed?: (product: AgentToolProduct, version: string, error: unknown) => void;
       intervalMs?: number;

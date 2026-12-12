@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, testPassword } from '../../fixtures/helpers.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function fill(page,username,password) {await page.getByLabel('用户名',{exact:true}).fill(username);await page.getByLabel('密码',{exact:true}).fill(password);}
 const bounds=async page=>expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
@@ -18,7 +19,7 @@ test('first setup keeps one-time initialization and local recovery across screen
     await page.getByRole('button',{name:'显示密码',exact:true}).click();await expect(page.locator('#access-password')).toHaveAttribute('type','text');
     await page.getByRole('button',{name:'隐藏密码',exact:true}).click();await expect(page.locator('#access-password')).toHaveAttribute('type','password');
     const submit=page.getByRole('button',{name:'初始化并登录',exact:true});await submit.scrollIntoViewIfNeeded();await expect(submit).toBeInViewport();await submit.click();
-    await expect(page.locator('#workspace')).toBeVisible();expect(h.store.get('SELECT COUNT(*) AS n FROM users').n).toBe(1);
+    await expect(page.locator('#workspace')).toBeVisible();expect(copyGet(h.store, 'SELECT COUNT(*) AS n FROM users').n).toBe(1);
     expect((await h.client()('/api/setup','POST',{username:'second',password})).status).toBe(409);
     // #481: below the phone breakpoint sign-out moves into the account menu.
     // First setup routes to onboarding after showing the workspace. That route closes any open menu.
@@ -56,7 +57,7 @@ test('stale initialization returns to login without replacing the first administ
     const first=h.client();expect((await first('/api/setup','POST',{username:'first-admin',password})).status).toBe(201);
     await fill(page,'stale-admin',testPassword());await page.getByRole('button',{name:'初始化并登录',exact:true}).click();
     await expect(page.getByRole('heading',{name:'登录',exact:true})).toBeVisible();await expect(page.locator('#access-feedback #message')).toContainText('系统已经初始化');
-    expect(h.store.get('SELECT COUNT(*) AS n FROM users').n).toBe(1);expect(h.store.get('SELECT username FROM users').username).toBe('first-admin');
+    expect(copyGet(h.store, 'SELECT COUNT(*) AS n FROM users').n).toBe(1);expect(copyGet(h.store, 'SELECT username FROM users').username).toBe('first-admin');
     await fill(page,'first-admin',password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('#workspace')).toBeVisible();
   }finally{await h.stop();}
 });

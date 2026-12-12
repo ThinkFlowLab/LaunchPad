@@ -241,7 +241,7 @@ export function createSyncHttpHandler(options: SyncHttpHandlerOptions) {
       if (method !== 'GET') fail(405, 'method_not_allowed');
       const limitRaw = url.searchParams.get('limit');
       const limit = limitRaw === null || limitRaw === '' ? 50 : Number(limitRaw);
-      const conflicts = engine.listConflicts(route.namespace, route.scope, limit);
+      const conflicts = await engine.listConflicts(route.namespace, route.scope, limit);
       sendJson(res, 200, { namespace: route.namespace, scope: route.scope, conflicts });
       return true;
     }
@@ -264,21 +264,21 @@ export function createSyncHttpHandler(options: SyncHttpHandlerOptions) {
  * - `POST /api/sync/tokens` — issues a scoped `bsync_<id>.<secret>` token (returned once, audited)
  * - `DELETE /api/sync/tokens/:id` — revokes an active sync token immediately (audited)
  */
-export function syncTokensApi(
+export async function syncTokensApi(
   tokens: SyncTokenService,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
-): Json | undefined {
+): Promise<Json | undefined> {
   if (url.pathname === '/api/sync/tokens') {
     superAdmin(user);
     if (method === 'GET') {
       return {
-        tokens: tokens.list({
+        tokens: (await tokens.list({
           includeRevoked: url.searchParams.get('include_revoked') === '1',
           includeExpired: url.searchParams.get('include_expired') === '1',
-        }) as unknown as Json[],
+        })) as unknown as Json[],
       };
     }
     if (method === 'POST') {
@@ -296,7 +296,7 @@ export function syncTokensApi(
         if (!Number.isFinite(ms)) fail(400, 'sync_invalid_ttl');
         ttlMs = ms;
       }
-      const issued = tokens.issue({
+      const issued = await tokens.issue({
         actor: typeof input.actor === 'string' ? input.actor : '',
         actorTag: typeof input.actor_tag === 'string' ? input.actor_tag : undefined,
         grants: (Array.isArray(input.grants) ? input.grants : []) as unknown as SyncTokenGrant[],
@@ -313,8 +313,8 @@ export function syncTokensApi(
     superAdmin(user);
     if (method !== 'DELETE') return fail(405, 'method_not_allowed');
     const id = revokeMatch[1]!;
-    if (!tokens.exists(id)) return fail(404, 'sync_token_not_found');
-    tokens.revoke(id, user.id);
+    if (!(await tokens.exists(id))) return fail(404, 'sync_token_not_found');
+    await tokens.revoke(id, user.id);
     return { revoked: true, token_id: id };
   }
 

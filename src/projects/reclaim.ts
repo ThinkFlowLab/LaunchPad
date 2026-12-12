@@ -19,12 +19,13 @@ export interface NotesVolumes { notesVolumes(): Promise<{ name: string; reposito
  * The comparison is on timestamps, not on existence: a repository connected again, deleted again and failed again has a
  * new intent even though an older reclaim answered the previous one (#771).
  */
-export function notesOrphanIntents(store: Store): { repository_id: string; first_failed_at: string }[] {
-  return store.all(`SELECT f.repository_id repository_id, max(f.created_at) first_failed_at FROM audit f
-    WHERE f.action=? AND f.repository_id IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM audit r WHERE r.action=? AND r.repository_id=f.repository_id AND r.created_at >= f.created_at)
-    GROUP BY f.repository_id ORDER BY first_failed_at, f.repository_id`, notesRemovalFailed, notesVolumeReclaimed)
-    .map(row => ({ repository_id: String(row.repository_id), first_failed_at: String(row.first_failed_at) }));
+export async function notesOrphanIntents(store: Store): Promise<{ repository_id: string; first_failed_at: string }[]> {
+  await store.auditWritten();
+  const rows = await store.pg.sql`SELECT f.repository_id, max(f.created_at) AS first_failed_at FROM audit f
+    WHERE f.action=${notesRemovalFailed} AND f.repository_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM audit r WHERE r.action=${notesVolumeReclaimed} AND r.repository_id=f.repository_id AND r.created_at >= f.created_at)
+    GROUP BY f.repository_id ORDER BY first_failed_at, f.repository_id`;
+  return rows.map(row => ({ repository_id: String(row.repository_id), first_failed_at: (row.first_failed_at as Date).toISOString() }));
 }
 
 /**
@@ -32,8 +33,8 @@ export function notesOrphanIntents(store: Store): { repository_id: string; first
  * a volume stays findable after every row that referred to it is gone.
  */
 export async function orphanNotesVolumes(store: Store, projects: NotesVolumes): Promise<NotesOrphan[]> {
-  const intents = new Map(notesOrphanIntents(store).map(orphan => [orphan.repository_id, orphan.first_failed_at]));
-  const known = new Set(store.all('SELECT id FROM repositories').map(row => String(row.id)));
+  const intents = new Map((await notesOrphanIntents(store)).map(orphan => [orphan.repository_id, orphan.first_failed_at]));
+  const known = new Set(store.directory.projects().map(project => project.id));
   const volumes = await projects.notesVolumes();
   const byRepo = new Map<string, { repository_id: string; name: string; first_failed_at: string | null; node_id?: string }>();
   for (const volume of volumes) {
@@ -59,15 +60,15 @@ export async function orphanNotesVolumes(store: Store, projects: NotesVolumes): 
  * of one of them turning into a 503, and a caller can still tell an empty list from an unreadable one (#808).
  */
 export async function listNotesOrphans(store: Store, projects: NotesVolumes | undefined): Promise<{ orphans: NotesOrphan[]; unreadable: boolean }> {
-  const intents = () => notesOrphanIntents(store).map(intent => ({ ...intent, name: '' }));
-  if (!projects) return { orphans: intents(), unreadable: false };
+  const intents = async () => (await notesOrphanIntents(store)).map(intent => ({ ...intent, name: '' }));
+  if (!projects) return { orphans: await intents(), unreadable: false };
   try { return { orphans: await orphanNotesVolumes(store, projects), unreadable: false }; }
-  catch { return { orphans: intents(), unreadable: true }; }
+  catch { return { orphans: await intents(), unreadable: true }; }
 }
 
 /** Trajectory directories under this deployment's disk that no repository row claims. */
 export function orphanTrajectoryDirectories(store: Store): OrphanTrajectory[] {
-  const known = new Set(store.all('SELECT id FROM repositories').map(row => String(row.id)));
+  const known = new Set(store.directory.projects().map(project => project.id));
   // The root also holds the content-addressed blob store and the tool-result files, which are not per-project.
   const reserved = new Set(['.blobs', 'sha256', 'results', 'tmp', 'conversations']);
   return readdirSync(store.trajectories.root, { withFileTypes: true })

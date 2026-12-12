@@ -15,7 +15,9 @@ import {workspace} from '../../../runner/workspace.mjs';
 import {estimateTokens} from '../../../runner/node_modules/@earendil-works/pi-coding-agent/dist/index.js';
 import {subagentSystem} from '../../../dist/agent/runtime.js';
 import {TaskRecords} from '../../../dist/tasks/service.js';
-import {roleConfiguration,saveConfiguration} from '../../../dist/roles/definition.js';
+import {roleConfiguration,saveConfiguration, liveRoleConfiguration } from '../../../dist/roles/definition.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../fixtures/identity-copies.mjs';
 
 const text=message=>typeof message.content==='string'?message.content:message.content.map(block=>block.text||'').join('');
 const actor={type:'User',login:'alice',id:5};
@@ -67,10 +69,10 @@ async function live(t,options={}){
   }});
   t.after(async()=>{for(const {child,closed} of children.values()){child.kill('SIGKILL');await closed;}});
   h.setBranch('ready');
-  if(options.pr)h.store.run("UPDATE tasks SET kind='review.pr',head_sha=?,unique_key=?,input=? WHERE id=?",object.head.sha,'101:review.pr:1:'+object.head.sha,JSON.stringify({pull_request:object}),h.taskId);
+  if(options.pr)await seed(h.store, "UPDATE tasks SET kind='review.pr',head_sha=?,unique_key=?,input=? WHERE id=?",object.head.sha,'101:review.pr:1:'+object.head.sha,JSON.stringify({pull_request:object}),h.taskId);
   const model=(await h.admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,api_key:'session-fixture-key',model_name:'fixture'})).value.model;
   await h.admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  const run=async()=>{h.engine.tick();await Promise.all(h.engine.active.values());return h.store.all('SELECT * FROM tasks ORDER BY rowid');};
+  const run=async()=>{await h.engine.tick();await Promise.all(h.engine.active.values());return copyAll(h.store, 'SELECT * FROM tasks ORDER BY rowid');};
   return {h,base,requests,operations,update,pushHead,run,until,root:id=>join(base,id),object:()=>object};
 }
 
@@ -102,10 +104,10 @@ test('real Pi completes concurrent repository tools, keeps local reads parallel 
     return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:calls}}]}};
   }});
   const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'});
-  const repo=d.h.store.get("SELECT * FROM repositories WHERE id='101'");
-  d.h.store.run("UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?",d.h.store.secrets.seal({private_key:pem},'account:'+repo.account_id),repo.account_id);
+  const repo=copyGet(d.h.store, "SELECT * FROM repositories WHERE id='101'");
+  await seed(d.h.store, "UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?",d.h.store.secrets.seal({private_key:pem},'account:'+repo.account_id),repo.account_id);
   const [task]=await d.run();
-  assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.equal(d.requests.length,4);assert.ok(checkedParallel);assert.ok(d.operations.some(o=>o.type==='workspace_agent_tool'));
   assert.equal(d.operations.filter(o=>o.type==='workspace_agent_token').length,2,'both uncached token calls finish through per-request token files');
   assert.ok(grants.some(g=>g.permissions.contents==='read'&&g.permissions.issues==='read'&&Object.values(g.permissions).every(v=>v==='read')));
@@ -139,9 +141,9 @@ for(const siblings of [false,true])test(`real Pi checks repository results again
     const calls=n===1?[call('github_read_token',{})]:n===2?Array.from({length:siblings?2:1},(_,i)=>call('github_read',{path:'/git/trees/'+String(i).repeat(40)+'?recursive=1'})):[call('finish_review',result('Continued after the context tool error.'))];
     return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:calls}}]}};
   }});
-  const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}),repo=d.h.store.get("SELECT * FROM repositories WHERE id='101'");
-  d.h.store.run("UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?",d.h.store.secrets.seal({private_key:pem},'account:'+repo.account_id),repo.account_id);
-  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  const pem=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}),repo=copyGet(d.h.store, "SELECT * FROM repositories WHERE id='101'");
+  await seed(d.h.store, "UPDATE accounts SET type='github_app',app_id='123',credentials=? WHERE id=?",d.h.store.secrets.seal({private_key:pem},'account:'+repo.account_id),repo.account_id);
+  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.equal(d.requests.length,3);assert.ok(!d.requests.some(request=>JSON.stringify(request).includes('context-read-token')));
 });
 
@@ -184,7 +186,7 @@ test('real Pi keeps a large command output that fits after compaction and compac
       :[call('finish_review',result('Checked both outputs.'))];
     return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:calls}}]}};
   }});
-  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.ok(summaries>0,'Pi compacted before the third turn');
 });
 
@@ -217,21 +219,21 @@ test('real Pi fails with agent_context_too_large when compaction cannot fit the 
     assert.ok(fitsRequest(request),'every actual provider request stays inside the existing context limit');
     if(!request.tools?.length){summaries++;return {body:{choices:[{message:{role:'assistant',content:'Summary of the review so far.'}}]}};}
     assert.equal(n,1,'the turn over the limit never reaches the provider');
-    assert.equal(update('y'.repeat(600000)),0);
+    assert.equal(await update('y'.repeat(600000)),0);
     return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('run_command',{command:'printf checked'})]}}]}};
   }});
   const [task]=await d.run();assert.equal(task.status,'failed');assert.equal(task.error_code,'agent_context_too_large');
   assert.equal(summaries,1,'Pi tried one compaction before giving up');
-  const events=d.h.store.all('SELECT content FROM task_logs WHERE task_id=?',task.id).map(row=>JSON.parse(row.content));
+  const events=copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',task.id).map(row=>JSON.parse(row.content));
   assert.ok(!events.some(event=>event.type==='agent_nudge'),'a session that cannot fit is not asked to continue');
 });
 
 test('real Pi fails with agent_context_too_large when the first request is over the limit and there is nothing to compact',async t=>{
   // The start prompt carries the waiting update in full; a session of one message gives compaction nothing to cut.
   const d=await live(t,{model:async()=>assert.fail('no request reaches the provider')});
-  assert.equal(d.update('z'.repeat(600000)),0);
+  assert.equal(await d.update('z'.repeat(600000)),0);
   const [task]=await d.run();assert.equal(task.status,'failed');assert.equal(task.error_code,'agent_context_too_large');
-  const events=d.h.store.all('SELECT content FROM task_logs WHERE task_id=?',task.id).map(row=>JSON.parse(row.content));
+  const events=copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',task.id).map(row=>JSON.parse(row.content));
   assert.ok(!events.some(event=>event.type==='agent_nudge'),'a session that cannot fit is not asked to continue');
 });
 
@@ -245,10 +247,10 @@ test('real Pi starts a review whose earlier attempt left a candidate with refere
   }});
   // After a long attempt (109 commands) is interrupted, the next attempt of the same review starts from this record.
   const records=new TaskRecords(d.h.store);
-  records.contract(d.h.taskId,{goal:'Review the Issue.',scope:['review.issue'],criteria:['A review'],endpoint:'report',source:{kind:'review.issue'},completeness:'explicit'});
-  records.submit(d.h.taskId,[{kind:'report',reference:'report',version:'r1',content:'report body'}],
+  await records.contract(d.h.taskId,{goal:'Review the Issue.',scope:['review.issue'],criteria:['A review'],endpoint:'report',source:{kind:'review.issue'},completeness:'explicit'});
+  await records.submit(d.h.taskId,[{kind:'report',reference:'report',version:'r1',content:'report body'}],
     Array.from({length:109},(_,i)=>({source:'task_log:'+i,version:'v'+i,verified:true,result:{type:'tool',name:'run_command',output:'command output '.repeat(300)}})),{summary:'Earlier attempt.'});
-  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.ok(d.requests.length>=1);
 });
 
@@ -266,7 +268,7 @@ test('real Pi starts a sub-agent as a new session that sees only its own instruc
   }});
   // Every workflow may start agents without configuration; the main agent narrows what this one gets.
   const [task]=await d.run();
-  assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   const child=seen.filter(request=>text(request.messages[0]).startsWith(subagentSystem)),main=seen.filter(request=>!text(request.messages[0]).startsWith(subagentSystem));
   assert.equal(child.length,1);assert.equal(main.length,2);
   assert.deepEqual(child[0].messages.map(message=>message.role),['system','user']);
@@ -278,7 +280,7 @@ test('real Pi starts a sub-agent as a new session that sees only its own instruc
   assert.ok(tools.includes('read_file')&&tools.includes('github_read_token'));
   // The main agent continues its own conversation and gets the sub-agent's answer as a tool result.
   assert.match(JSON.stringify(main[1].messages),/README is consistent with the code\./);assert.match(JSON.stringify(main[1].messages),/First issue/);
-  const events=d.h.store.all('SELECT content FROM task_logs').map(row=>JSON.parse(row.content));
+  const events=copyAll(d.h.store, 'SELECT content FROM task_logs').map(row=>JSON.parse(row.content));
   assert.ok(events.some(event=>event.type==='agent_start'&&event.capabilities.workspace.shell===false&&event.capabilities.agents===false));
   assert.ok(events.some(event=>event.type==='model'&&event.agent));
 });
@@ -291,55 +293,55 @@ test('real Pi keeps 26 waiting updates and injects them after a model request an
     if(n===2){
       const last=request.messages.slice(-4);assert.deepEqual(last.map(m=>m.role),['tool','user','user','user']);
       assert.match(text(last[0]),/tool-finished/);assert.match(text(last[1]),/during HTTP/);assert.match(text(last[2]),/second during HTTP/);assert.match(text(last[3]),/during tool/);
-      const task=h.store.get("SELECT * FROM tasks WHERE status='running'");
+      const task=copyGet(h.store, "SELECT * FROM tasks WHERE status='running'");
       assert.match(await readFile(join(base,task.workspace_id,'context/comments.json'),'utf8'),/during tool/);
       return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('write_file',{path:'../notes/repository.md',content:'Stable project note'})]}}]}};
     }
   }});
-  for(let i=0;i<26;i++)assert.equal(d.update('waiting '+i,i%2===0),0);
+  for(let i=0;i<26;i++)assert.equal(await d.update('waiting '+i,i%2===0),0);
   const work=d.run();await requestSeen;
   assert.match(text(d.requests[0].messages.at(-1)),/Latest title waiting 25/);
   assert.equal(JSON.parse(text(d.requests[0].messages.at(-1))).merged_updates.length,26);
-  assert.equal(d.update('during HTTP'),0);assert.equal(d.update('second during HTTP',true),0);releaseRequest();
+  assert.equal(await d.update('during HTTP'),0);assert.equal(await d.update('second during HTTP',true),0);releaseRequest();
   await until(async()=>{
-    const task=d.h.store.get("SELECT * FROM tasks WHERE status='running'");
+    const task=copyGet(d.h.store, "SELECT * FROM tasks WHERE status='running'");
     const events=await readFile(join(d.base,task.workspace_id,'agent/events.jsonl'),'utf8').catch(()=>'');
     if(!events.includes('"name":"run_command"'))return false;
     releaseTool=()=>writeFile(join(d.base,task.workspace_id,'repo/release'),'');return true;
   });
-  assert.equal(d.update('during tool'),0);await releaseTool();
-  const [first]=await work;assert.equal(first.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
-  assert.equal(d.h.store.all('SELECT * FROM tasks').length,1);assert.equal(d.h.store.all('SELECT * FROM model_requests').length,3);
+  assert.equal(await d.update('during tool'),0);await releaseTool();
+  const [first]=await work;assert.equal(first.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
+  assert.equal(copyAll(d.h.store, 'SELECT * FROM tasks').length,1);assert.equal(copyAll(d.h.store, 'SELECT * FROM model_requests').length,3);
   // The conversation stays in Pi's session file (#1040); the control plane keeps no copy. A next round reopens it, see
   // test/st/src/roles/pi-controller.test.mjs.
   assert.equal(first.messages,null);
-  const bound=d.h.store.all('SELECT content FROM task_logs WHERE task_id=?',first.id).map(row=>JSON.parse(row.content)).find(event=>event.type==='session_bound');
+  const bound=copyAll(d.h.store, 'SELECT content FROM task_logs WHERE task_id=?',first.id).map(row=>JSON.parse(row.content)).find(event=>event.type==='session_bound');
   assert.match(await readFile(bound.transcript,'utf8'),/tool-finished/);
   assert.equal(await readFile(join(d.base,'project-notes/repository.md'),'utf8'),'Stable project note');
 });
 
 test('finish_review can be revised until the first GitHub write, and only the final result is posted',async t=>{
   let inserted=false;
-  const d=await live(t,{objectRead:({h,update})=>{
-    if(!h||inserted||!h.store.get("SELECT 1 FROM tasks WHERE phase='publish' AND publication_started=0"))return;
-    inserted=true;assert.equal(update('revise before writing',true),0);
+  const d=await live(t,{objectRead:async ({h,update})=>{
+    if(!h||inserted||!copyGet(h.store, "SELECT 1 FROM tasks WHERE phase='publish' AND publication_started=0"))return;
+    inserted=true;assert.equal(await update('revise before writing',true),0);
   }});
-  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  const [task]=await d.run();assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.equal(d.requests.length,2);assert.match(JSON.stringify(d.requests[1].messages.at(-1)),/revise before writing/);
   const published=d.h.comments.filter(comment=>comment.body.includes('dept-bot:'));
   assert.equal(published.length,1);assert.match(published[0].body,/Done 2/);assert.doesNotMatch(published[0].body,/Done 1/);
-  const events=d.h.store.all('SELECT content FROM task_logs').map(row=>JSON.parse(row.content));
+  const events=copyAll(d.h.store, 'SELECT content FROM task_logs').map(row=>JSON.parse(row.content));
   assert.equal(events.filter(event=>event.type==='tool_start'&&event.name==='finish_review').length,2,'resuming does not replay prior events');
   assert.ok(events.some(event=>event.type==='review_update'&&event.actor==='alice'));
 });
 
 test('resuming an unpublished review retains its pinned model configuration',async t=>{
   let inserted=false;
-  const d=await live(t,{objectRead:({h,update})=>{
-    if(!h||inserted||!h.store.get("SELECT 1 FROM tasks WHERE phase='publish' AND publication_started=0"))return;
+  const d=await live(t,{objectRead:async ({h,update})=>{
+    if(!h||inserted||!copyGet(h.store, "SELECT 1 FROM tasks WHERE phase='publish' AND publication_started=0"))return;
     inserted=true;
-    h.store.run("UPDATE models SET version=version+1,model_name='changed' WHERE repository_id='101'");
-    assert.equal(update('revise after model configuration changed',true),0);
+    await seed(h.store, "UPDATE models SET version=version+1,model_name='changed' WHERE repository_id='101'");
+    assert.equal(await update('revise after model configuration changed',true),0);
   }});
   const [task]=await d.run();
   assert.equal(task.status,'waiting_configuration');assert.equal(task.error_code,'model_configuration_changed');
@@ -349,10 +351,10 @@ test('resuming an unpublished review retains its pinned model configuration',asy
 
 test('an update during publication waits for completion and continues from that successful round',async t=>{
   let inserted=false;
-  const d=await live(t,{github:(path,send,res,body,{h,update})=>{
+  const d=await live(t,{github:async (path,send,res,body,{h,update})=>{
     if(!path.endsWith('/issues/1/comments')||!body.body||inserted)return false;
-    inserted=true;assert.equal(update('arrived during GitHub write'),1);
-    h.engine.tick();assert.equal(h.engine.active.size,1);
+    inserted=true;assert.equal(await update('arrived during GitHub write'),1);
+    await h.engine.tick();assert.equal(h.engine.active.size,1);
     const comment={id:100,body:body.body,user:{id:999},html_url:'https://github.invalid/comment/100'};h.comments.push(comment);send(comment,201);return true;
   }});
   await d.h.admin('/api/repositories/101/policy','PATCH',{task_concurrency:2});
@@ -364,13 +366,13 @@ test('an update during publication waits for completion and continues from that 
 test('a new PR head joins the running review, which restarts on it in a fresh checkout with the last successful history when it cannot move in place',async t=>{
   const head='b'.repeat(40);
   const d=await live(t,{pr:true,model:async(request,n,{pushHead})=>{
-    if(n===2){assert.equal(pushHead(head),0);return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('read_file',{path:'../context/object.json'})]}}]}};}
+    if(n===2){assert.equal(await pushHead(head),0);return {body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('read_file',{path:'../context/object.json'})]}}]}};}
   }});
-  const [first]=await d.run();assert.equal(first.status,'succeeded');d.update('old head follow-up');
+  const [first]=await d.run();assert.equal(first.status,'succeeded');await d.update('old head follow-up');
   // This harness copies files instead of using a Git cache, so the checkout cannot move in place: the same task starts over.
   const tasks=await d.run(),review=tasks[1];assert.equal(tasks.length,2);
   assert.deepEqual([review.status,review.error_code,review.attempt],['queued','pull_request_head_changed',2]);
-  d.h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?',review.id);
+  await seed(d.h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?',review.id);
   const current=(await d.run()).at(-1);assert.equal(current.id,review.id);assert.equal(current.status,'succeeded');assert.equal(current.head_sha,head);assert.notEqual(current.workspace_id,first.workspace_id);
   assert.match(text(d.requests.at(-1).messages.at(-1)),new RegExp('Current checkout/head: '+head));
   assert.match(JSON.stringify(d.requests.at(-1).messages),/Done 1/);
@@ -378,16 +380,16 @@ test('a new PR head joins the running review, which restarts on it in a fresh ch
 
 test('an update arriving after prepare but before the first request refreshes both the prompt and discussion files',async t=>{
   let inserted=false;
-  const d=await live(t,{execute:(request,{update})=>{
-    if(request.type==='workspace_agent_config'&&request.final&&!inserted){inserted=true;assert.equal(update('during prepare snapshot',true),0);}
+  const d=await live(t,{execute:async (request,{update})=>{
+    if(request.type==='workspace_agent_config'&&request.final&&!inserted){inserted=true;assert.equal(await update('during prepare snapshot',true),0);}
   },model:async(request,_n,{base,h})=>{
     assert.match(text(request.messages.at(-1)),/Latest title during prepare snapshot/);
-    const task=h.store.get("SELECT * FROM tasks WHERE status='running'");
+    const task=copyGet(h.store, "SELECT * FROM tasks WHERE status='running'");
     assert.match(await readFile(join(base,task.workspace_id,'context/comments.json'),'utf8'),/during prepare snapshot/);
     assert.match(await readFile(join(base,task.workspace_id,'context/object.json'),'utf8'),/Latest body during prepare snapshot/);
   }});
   const [task]=await d.run();assert.equal(task.status,'succeeded');assert.equal(d.requests.length,1);
-  assert.equal(d.h.store.get('SELECT count(*) n FROM tasks').n,1);
+  assert.equal(copyGet(d.h.store, 'SELECT count(*) n FROM tasks').n,1);
 });
 
 test('real Pi forwards github_write to the control plane: a role with Issues write files one Issue and the review still finishes',async t=>{
@@ -395,13 +397,13 @@ test('real Pi forwards github_write to the control plane: a role with Issues wri
   const d=await live(t,{model:async(request,n)=>n===1?{body:{choices:[{message:{role:'assistant',content:null,tool_calls:[call('github_write',{method:'POST',path:'/issues',key:'docs-follow-up',body:{title:'Follow-up for @alice',body:'Track the docs; ping @alice.'}})]}}]}}:undefined,
     github:async(path,send,_res,body)=>{if(path.endsWith('/issues')&&body?.title){filed.push(body);send({number:77,html_url:'https://github.invalid/issues/77',user:{id:999}},201);return true;}return false;}});
   // Direct writes follow the executing role's GitHub write tier (#381, #1540); the built-in dev role only reads until it is given the issue tier.
-  saveConfiguration(d.h.store,'101',{expected_revision:roleConfiguration(d.h.store,'101').revision,enabled:false,roles:[{role_id:'dev',permissions:{github_write:'issue'}}]},'fixture');
-  d.h.store.run('DELETE FROM task_execution_configs WHERE task_id=?',d.h.taskId);
+  await saveConfiguration(d.h.store,'101',{expected_revision:(await liveRoleConfiguration(d.h.store, '101')).revision,enabled:false,roles:[{role_id:'dev',permissions:{github_write:'issue'}}]},'fixture');
+  await seed(d.h.store, 'DELETE FROM task_execution_configs WHERE task_id=?',d.h.taskId);
   const [task]=await d.run();
-  assert.equal(task.status,'succeeded',JSON.stringify(d.h.store.all('SELECT content FROM task_logs')));
+  assert.equal(task.status,'succeeded',JSON.stringify(copyAll(d.h.store, 'SELECT content FROM task_logs')));
   assert.equal(filed.length,1);assert.match(filed[0].body,/ping @alice/);assert.equal(filed[0].title,'Follow-up for @alice');
   // Pi received the control plane's answer as the tool result, then finished the review as usual.
   assert.match(JSON.stringify(d.requests[1].messages),/"number\\":77/);
   assert.ok(d.requests[0].tools.some(tool=>tool.function.name==='github_write'));
-  assert.equal(d.h.store.get("SELECT count(*) n FROM github_writes WHERE state='sent'").n,1);
+  assert.equal(copyGet(d.h.store, "SELECT count(*) n FROM github_writes WHERE state='sent'").n,1);
 });

@@ -6,6 +6,8 @@ import { Onboarding } from '../../../dist/onboarding/service.js';
 import { publicBoardApi } from '../../../dist/public-board/api.js';
 import { resolvePrincipalActor } from '../../../dist/identity/authorization.js';
 import { repository, testPassword } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet, auditGet } from '../../fixtures/identity-copies.mjs';
 
 function rawRequest(origin, path, { method = 'GET', headers = {}, body } = {}) {
   const target = new URL(path, origin);
@@ -55,9 +57,9 @@ test('independent public board origin is strictly required (no single-domain fal
   // 3) Enabling a board or triggering manual collection fails with 409 board_origin_required (disabling stays allowed);
   // 4) Installations API reports board_state='origin_required', board_url=null, board_origin_configured=false.
   await f.hook('seed-before-origin');
-  boards.seed();
+  await boards.seed();
   await boards.drain();
-  assert.equal(h.store.get('SELECT count(*) n FROM public_board_jobs').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM public_board_jobs').n, 0);
   for (const blockedPath of ['/dashboard/', '/boards/', '/boards/octo/hello/', '/boards/octo/hello/apps/demo/index.html']) {
     assert.equal((await rawRequest(h.webhook, blockedPath)).status, 404, `unconfigured ${blockedPath}`);
   }
@@ -74,7 +76,7 @@ test('independent public board origin is strictly required (no single-domain fal
   assert.equal(listedBefore.board_origin_configured, false);
   // Turning off visibility stays allowed even without an independent board origin; clear explicit row afterwards to keep default public visibility.
   assert.equal((await admin('/api/installations/101/board', 'PATCH', { enabled: false })).status, 200);
-  h.store.run("DELETE FROM public_board_settings WHERE repository_id='101'");
+  await seed(h.store, "DELETE FROM public_board_settings WHERE repository_id='101'");
 
   // Set console verified public address via real HTTP API first.
   const setConsole = await admin('/api/onboarding/address', 'POST', { origin: 'https://bot.example.com' });
@@ -331,7 +333,7 @@ test('project administrators with config.write toggle project board visibility v
   const { h, boards, owner, admin, state, get } = f;
 
   await repository(admin, owner.id, '101');
-  const tenantId = String(h.store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', '101').tenant_id);
+  const tenantId = String(copyGet(h.store, 'SELECT tenant_id FROM identity_projects WHERE project_id=?', '101').tenant_id);
 
   // Seed human roles: project_admin (direct repo grant), org_admin (org grant), project_member (tasks.write only),
   // project_reader (tasks.read only), and outsider (no access to repo 101).
@@ -373,12 +375,10 @@ test('project administrators with config.write toggle project board visibility v
   });
 
   const now = Date.now();
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-member',?,?,'101','project','project_member',?,'console','super','direct','test',?)",
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-member',?,?,'101','project','project_member',?,'console','super','direct','test',?)",
     memberUser.id, tenantId, JSON.stringify(['tasks.read', 'tasks.write', 'tasks.manage_own']), now,
   );
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-reader',?,?,'101','project','project_reader',?,'console','super','direct','test',?)",
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-reader',?,?,'101','project','project_reader',?,'console','super','direct','test',?)",
     readerUser.id, tenantId, JSON.stringify(['tasks.read']), now,
   );
 
@@ -405,20 +405,17 @@ test('project administrators with config.write toggle project board visibility v
   assert.equal(disableNoOrigin.value.board.state, 'off');
   assert.equal(disableNoOrigin.value.board.url, null);
   assert.equal(disableNoOrigin.value.can_toggle_visibility, true);
-  const auditRow = h.store.get(
+  const auditRow = (await auditGet(h.store,
     "SELECT user_id, action, resource_id, repository_id FROM audit WHERE action='repository.board.updated' AND repository_id='101' ORDER BY rowid DESC LIMIT 1",
-  );
+  ));
   assert.equal(auditRow.user_id, projAdminUser.id);
   assert.equal(auditRow.resource_id, '101');
 
   // 2. Configure independent board origin; project_admin can explicitly enable even a private repository and trigger immediate collection.
   const localBoardOrigin = h.webhook.replace('://127.0.0.1:', '://localhost:');
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-    JSON.stringify({ origin: localBoardOrigin, checked_at: new Date().toISOString() }),
-  );
+  await h.store.settings.set('public_board.origin', { origin: localBoardOrigin, checked_at: new Date().toISOString() });
   state.private = true;
-  h.store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
 
   // Save custom config first to verify PATCH visibility toggle preserves custom config & revision.
   const cfgSaved = await projAdmin('/api/repositories/101/board', 'PUT', {
@@ -462,11 +459,11 @@ test('project administrators with config.write toggle project board visibility v
     assert.equal(res.status, 400);
     assert.equal(res.value.error, 'invalid_board_enabled');
   }
-  h.store.run("UPDATE installed_repositories SET installed=0 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installed_repositories SET installed=0 WHERE repository_id='101'");
   const uninstalledRes = await projAdmin('/api/repositories/101/board', 'PATCH', { enabled: false });
   assert.equal(uninstalledRes.status, 404);
   assert.equal(uninstalledRes.value.error, 'repository_not_installed');
-  h.store.run("UPDATE installed_repositories SET installed=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installed_repositories SET installed=1 WHERE repository_id='101'");
 
   // 4. Strict RBAC, CSRF, Origin, and super-admin boundary enforcement.
   assert.equal((await h.client()('/api/repositories/101/board', 'PATCH', { enabled: false })).status, 401);
@@ -497,29 +494,23 @@ test('project administrators with config.write toggle project board visibility v
   assert.equal(forgedOrigin.value.error, 'origin_forbidden');
 
   // Non-human service principal and Feishu group-assistant binding are rejected even if granted config.write.
-  h.store.run(
-    "INSERT INTO principals(id,kind,authorization_revision,active,project_id,tenant_id,maintenance) VALUES('p-board-svc','service',1,1,NULL,?,'feishu-group-binding')",
+  await seed(h.store, "INSERT INTO principals(id,kind,authorization_revision,active,project_id,tenant_id,maintenance) VALUES('p-board-svc','service',1,1,NULL,?,'feishu-group-binding')",
     tenantId,
   );
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-svc','p-board-svc',?,'101','project','service',?,'explicit_delegation','super','channel_service_binding','chat:1',?)",
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-svc','p-board-svc',?,'101','project','service',?,'explicit_delegation','super','channel_service_binding','chat:1',?)",
     tenantId, JSON.stringify(['tasks.read', 'config.write']), now,
   );
-  h.store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-board-group-bound','group-bound','h','project_admin',1)");
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-group-bound','u-board-group-bound',?,'101','project','project_admin',?,'console','super','direct','test',?)",
+  await seed(h.store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-board-group-bound','group-bound','h','project_admin',1)");
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-board-group-bound','u-board-group-bound',?,'101','project','project_admin',?,'console','super','direct','test',?)",
     tenantId, JSON.stringify(['tasks.read', 'config.write']), now,
   );
-  h.store.run(
-    "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at) VALUES('conn-board-1','feishu','cli_b1',?,'ou_b1','self_built','websocket','cred',1,1,?)",
+  await seed(h.store, "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at) VALUES('conn-board-1','feishu','cli_b1',?,'ou_b1','self_built','websocket','cred',1,1,?)",
     tenantId, now,
   );
-  h.store.run(
-    "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,state,revision,context_revision,created_at,last_received_at) VALUES('chat-board-1','feishu','cli_b1',?,'oc_b1','group','conn-board-1','active',1,1,?,?)",
+  await seed(h.store, "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,state,revision,context_revision,created_at,last_received_at) VALUES('chat-board-1','feishu','cli_b1',?,'oc_b1','group','conn-board-1','active',1,1,?,?)",
     tenantId, now, now,
   );
-  h.store.run(
-    "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,participation,enabled,revision,created_at,updated_at,owner_id) VALUES('bind-board-1','chat-board-1','group-assistant','repositories','u-board-group-bound','super','mentions',1,1,?,?,'super')",
+  await seed(h.store, "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,participation,enabled,revision,created_at,updated_at,owner_id) VALUES('bind-board-1','chat-board-1','group-assistant','repositories','u-board-group-bound','super','mentions',1,1,?,?,'super')",
     now, now,
   );
 

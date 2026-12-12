@@ -1,0 +1,178 @@
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import type { Database, TransactionSql } from '../database.js';
+import type { Migration } from '../migrate.js';
+
+// The one-time move of a service's SQLite file into PostgreSQL (design/postgresql, W1 §5), shared by the control plane
+// (control.ts) and the manager (manager.ts), run while the service is stopped. Each domain contributes a step that reads
+// its old tables and converts the rows; this module checks that the move may start, writes every step's rows in one
+// transaction, and reports per table what it read, wrote and skipped, after comparing a sample of the written rows with
+// what it meant to write.
+//
+// Conversion rules every step follows: ISO text and millisecond times become Date, 0/1 become booleans, JSON text is
+// parsed, sealed values move unchanged (their SecretBox scopes hold only ids, which stay). A value a step cannot
+// convert is never guessed: the step skips the row and says why.
+
+export interface ImportedTable {
+  /** The PostgreSQL table. */
+  table: string;
+  /** Its primary key, for the sample comparison. */
+  key: string[];
+  /** Columns of type jsonb; their values are plain JSON values. */
+  json?: string[];
+  /** Stream the table through PostgreSQL COPY in the same import transaction. */
+  copy?: boolean;
+  /** Rows the step read from SQLite for this table. */
+  sourceRows: number;
+  /** Rows to write, all with the same columns, valued as PostgreSQL returns them (Date for timestamptz). */
+  rows: Record<string, unknown>[];
+  /**
+   * For a table too large to hold at once (the task timeline): its rows read batch by batch while the import writes
+   * them, instead of `rows`. `skipped` fills as they are read.
+   */
+  batches?: () => Iterable<Record<string, unknown>[]>;
+  skipped: { row: string; reason: string }[];
+}
+export interface ImportStep {
+  name: string;
+  /**
+   * Keys of the SQLite `settings` table the source must have: markers the startup migrations of the last SQLite
+   * version write once done. Without them the file is older than the conversion assumes.
+   */
+  requires?: string[];
+  /** `earlier` holds the tables the steps before this one converted, for rows that reference them. */
+  read(source: DatabaseSync, earlier: ImportedTable[]): ImportedTable[];
+  /** Run in the import's transaction before and after the step's rows are written (a trigger set aside, sequences moved). */
+  start?(sql: TransactionSql): Promise<void>;
+  finish?(sql: TransactionSql): Promise<void>;
+}
+export interface TableReport { step: string; table: string; source_rows: number; written: number; skipped: { row: string; reason: string }[]; sampled: number }
+export interface ImportReport { source: string; tables: TableReport[] }
+
+const batchSize = 500;
+const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"';
+
+/** Detects NUL in SQLite itself: node:sqlite truncates the TEXT it returns to JavaScript at that byte. */
+function checkSourceText(source: DatabaseSync): void {
+  const utf8 = source.prepare('PRAGMA encoding').get()?.encoding === 'UTF-8';
+  const tables = source.prepare("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all() as { name: string }[];
+  for (const { name } of tables) {
+    const columns = source.prepare("SELECT name FROM pragma_table_xinfo(?, 'main') ORDER BY cid").all(name) as { name: string }[];
+    const matches = columns.map(({ name: column }) => {
+      const value = identifier(column);
+      const containsNul = utf8 ? `instr(CAST(${value} AS BLOB), x'00')` : `instr(${value}, char(0))`;
+      return `(typeof(${value}) = 'text' AND ${containsNul} > 0)`;
+    });
+    if (!matches.length) continue;
+    const row = source.prepare(`SELECT ${matches.map((match, i) => `${match} AS c${i}`).join(', ')}
+      FROM main.${identifier(name)} WHERE ${matches.join(' OR ')} LIMIT 1`).get();
+    if (!row) continue;
+    const column = columns.find((_, i) => row[`c${i}`] === 1)?.name;
+    throw new Error(`SQLite source contains a NUL character in ${JSON.stringify(name)}.${JSON.stringify(column)}; no data was imported`);
+  }
+}
+
+/** Imports `sourcePath` with `steps` into the empty database `db`, which must be at the last of `migrations`. */
+export async function importDatabase(sourcePath: string, db: Database, options: {
+  steps: ImportStep[]; migrations: Migration[]; sample?: number;
+  finish?: (sql: TransactionSql, report: ImportReport) => Promise<void>;
+}): Promise<ImportReport> {
+  const { steps, migrations } = options, sample = options.sample ?? 20;
+  const source = new DatabaseSync(sourcePath, { readOnly: true });
+  try {
+    source.exec('BEGIN');
+    checkSourceText(source);
+    const missing = steps.flatMap(step => (step.requires ?? []).filter(key => !source.prepare('SELECT 1 FROM settings WHERE key=?').get(key)));
+    if (missing.length) throw new Error(`the source has not run every startup migration of the last SQLite version; missing markers: ${missing.join(', ')}`);
+    const read: { step: ImportStep; tables: ImportedTable[] }[] = [];
+    for (const step of steps) read.push({ step, tables: step.read(source, read.flatMap(entry => entry.tables)) });
+    return await db.transaction(async sql => {
+      const [applied] = await sql<{ version: number | null }[]>`SELECT max(version) AS version FROM schema_migrations`;
+      const latest = migrations.at(-1)?.version ?? 0;
+      if (applied?.version !== latest) throw new Error(`the database is at migration ${applied?.version ?? 0}, not ${latest}: start the new version's migrations first`);
+      for (const table of new Set(read.flatMap(entry => entry.tables.map(table => table.table)))) {
+        const [row] = await sql<{ used: boolean }[]>`SELECT EXISTS (SELECT 1 FROM ${sql(table)}) AS used`;
+        if (row?.used) throw new Error(`table ${table} already has rows: the import only fills an empty database`);
+      }
+      const tables: TableReport[] = [];
+      for (const { step, tables: converted } of read) {
+        await step.start?.(sql);
+        for (const table of converted) {
+          // Every stride-th written row is read back; a streamed table strides by the rows it read.
+          const stride = Math.max(1, Math.ceil((table.batches ? table.sourceRows : table.rows.length) / sample)), picked: Record<string, unknown>[] = [];
+          let written = 0;
+          function* batches() {
+            for (const rows of table.batches ? table.batches() : [table.rows]) {
+              for (const row of rows) if ((written++) % stride === 0 && picked.length < sample) picked.push(row);
+              if (rows.length) yield rows;
+            }
+          }
+          if (table.copy) await copyTable(sql, table, batches());
+          else for (const rows of batches()) {
+            const values = rows.map(row => Object.fromEntries(Object.entries(row).map(([column, value]) =>
+              [column, table.json?.includes(column) && value !== null ? sql.json(value as never) : value])));
+            for (let start = 0; start < values.length; start += batchSize) {
+              const batch = values.slice(start, start + batchSize);
+              await sql`INSERT INTO ${sql(table.table)} ${sql(batch as never, Object.keys(batch[0]!))}`;
+            }
+          }
+          tables.push({ step: step.name, table: table.table, source_rows: table.sourceRows, written, skipped: table.skipped,
+            sampled: await compare(sql, table, picked) });
+        }
+        await step.finish?.(sql);
+      }
+      const report = { source: sourcePath, tables };
+      await options.finish?.(sql, report);
+      return report;
+    });
+  } finally { source.close(); }
+}
+
+/** Records completion only after every step and its readback have succeeded. The same transaction commits the rows. */
+export async function recordImport(sql: TransactionSql, report: ImportReport): Promise<void> {
+  const value = {
+    source: report.source,
+    imported_at: new Date().toISOString(),
+    rows: report.tables.reduce((total, table) => total + table.written, 0),
+  };
+  await sql`INSERT INTO settings (key, value) VALUES ('sqlite_import', ${sql.json(value)})`;
+}
+
+/** Reads back the `picked` written rows by key and fails the import (and so rolls it back) on any difference. */
+async function compare(sql: TransactionSql, table: ImportedTable, picked: Record<string, unknown>[]): Promise<number> {
+  for (const expected of picked) {
+    const where = table.key.map((column, index) => sql`${index ? sql`AND` : sql``} ${sql(column)} = ${expected[column] as never}`);
+    const [actual] = await sql`SELECT ${sql(Object.keys(expected))} FROM ${sql(table.table)} WHERE ${where}`;
+    const differs = Object.keys(expected).filter(column => !isDeepStrictEqual(comparable(actual?.[column]), comparable(expected[column])));
+    if (!actual || differs.length) throw new Error(`table ${table.table}, row ${JSON.stringify(table.key.map(column => expected[column]))}: written ${actual ? 'differently in ' + differs.join(', ') : 'nowhere'}`);
+  }
+  return picked.length;
+}
+const comparable = (value: unknown) => value instanceof Date ? value.toISOString() : value;
+
+/** Streams the rows through COPY: text and numbers as they are, times as ISO text, booleans as t/f, jsonb columns as JSON. */
+async function copyTable(sql: TransactionSql, table: ImportedTable, batches: IterableIterator<Record<string, unknown>[]>): Promise<void> {
+  const first = batches.next().value;
+  if (!first) return;
+  const columns = Object.keys(first[0]!);
+  const text = (column: string, value: unknown) => {
+    if (typeof value === 'string' || typeof value === 'number') return String(value);
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value === 'boolean') return value ? 't' : 'f';
+    if (table.json?.includes(column)) return JSON.stringify(value);
+    throw new Error(`COPY ${table.table}.${column}: expected text, a number, a time, a boolean or a jsonb value`);
+  };
+  function* encode() {
+    function encodeRows(rows: Record<string, unknown>[]) {
+      return rows.map(row => columns.map(column => {
+        const value = row[column];
+        return value == null ? '' : '"' + text(column, value).replaceAll('"', '""') + '"';
+      }).join(',') + '\n').join('');
+    }
+    yield encodeRows(first!);
+    for (const rows of batches) yield encodeRows(rows);
+  }
+  await pipeline(Readable.from(encode()), await sql`COPY ${sql(table.table)} (${sql(columns)}) FROM STDIN WITH (FORMAT csv)`.writable());
+}

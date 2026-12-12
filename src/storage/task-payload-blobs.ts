@@ -1,5 +1,5 @@
-import type { Store } from './database.js';
-import { resolvedDispatchUpdate, storedDispatchUpdate } from './dispatch-payloads.js';
+import type { Row, Store } from './database.js';
+import { storedDispatchUpdate } from './dispatch-payloads.js';
 
 /** Task input keys whose large values (a pull request's changed files, the repository's file list) are stored as blobs. */
 export const inputBlobKeys = ['files', 'snapshot_files', 'skipped_files'] as const;
@@ -65,14 +65,14 @@ function inputSummary(key: string, value: unknown): Record<string, unknown> {
  * The JSON text a task's input is stored as: every top-level value over 2 KiB replaced by a blob reference (with the
  * fields SQL reads). A value that already is a reference is kept as it is.
  */
-export function storedInput(store: Store, input: Record<string, any>, repositoryId: string): string {
+export async function storedInput(store: Store, input: Record<string, any>, repositoryId: string): Promise<string> {
   let stored: Record<string, any> | null = null;
   for (const [key, original] of Object.entries(input ?? {})) {
     const value = key === 'wake_events' && Array.isArray(original) ? original.map(storedDispatchUpdate)
       : key === 'wake_event' ? storedDispatchUpdate(original) : original;
     if (value !== original) (stored ??= { ...input })[key] = value;
     if (value === undefined || inputRef(value) || JSON.stringify(value).length <= inputBlobBytes) continue;
-    (stored ??= { ...input })[key] = { ...store.trajectories.putBlob(value, repositoryId), ...inputSummary(key, value) };
+    (stored ??= { ...input })[key] = { ...await store.trajectories.putBlob(value, repositoryId), ...inputSummary(key, value) };
   }
   return JSON.stringify(stored ?? input ?? {});
 }
@@ -86,10 +86,7 @@ export function taskInput(store: Store, text: unknown): Record<string, any> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
   let out: Record<string, any> | null = null;
   for (const [key, value] of Object.entries(input)) if (inputRef(value) && !lazyInputKeys.includes(key)) (out ??= { ...input })[key] = slotValue(store, value);
-  const wakeEvents = (out ?? input).wake_events, wakeEvent = (out ?? input).wake_event;
-  if (Array.isArray(wakeEvents)) (out ??= { ...input }).wake_events = wakeEvents.map(value => resolvedDispatchUpdate(store, value));
-  const resolved = resolvedDispatchUpdate(store, wakeEvent);
-  if (resolved !== wakeEvent) (out ??= { ...input }).wake_event = resolved;
+  // Wake events stay references to their dispatch events: the readers that show them resolve them (resolvedWakeEvents).
   return out ?? input;
 }
 
@@ -166,8 +163,16 @@ function slotValue(store: Store, ref: { $blob: string; bytes: number }): unknown
 }
 
 /** A candidate with every value over 2 KiB replaced by a blob reference; the same object when nothing is moved. */
-export function storedTaskCandidate<T>(store: Store, candidate: T, repositoryId: string): T {
-  return mapCandidateSlots(candidate, value => slotRef(value) || !largeValue(value) ? value : store.trajectories.putBlob(value, repositoryId));
+export async function storedTaskCandidate<T>(store: Store, candidate: T, repositoryId: string): Promise<T> {
+  const values = new Set<unknown>();
+  mapCandidateSlots(candidate, value => {
+    if (!slotRef(value) && largeValue(value)) values.add(value);
+    return value;
+  });
+  if (!values.size) return candidate;
+  const refs = new Map<unknown, { $blob: string; bytes: number }>();
+  for (const value of values) refs.set(value, await store.trajectories.putBlob(value, repositoryId));
+  return mapCandidateSlots(candidate, value => refs.get(value) ?? value);
 }
 
 /** A stored candidate with its bodies read back and its file lists left as references: what a task record holds. */
@@ -196,16 +201,16 @@ export function blobValue<T = any>(store: Store, value: T | { $blob: string }): 
  * The JSON text a development_candidates row is stored as: large file/snapshot lists become content-addressed blobs so
  * hot metadata reads (`base_sha`, `tree_sha`, `branch`, `published`, `remote_sha`) never parse multi-megabyte SQLite rows.
  */
-export function storedCandidate(store: Store, candidate: Record<string, any>, repositoryId: string): string {
+export async function storedCandidate(store: Store, candidate: Record<string, any>, repositoryId: string): Promise<string> {
   const stored = { ...candidate };
   const cached = candidateBlobRefs.get(candidate);
   for (const key of candidateBlobKeys) {
     const value = stored[key];
     if (!Array.isArray(value)) continue;
     const hit = cached?.get(key);
-    if (hit && hit.value === value) { stored[key] = hit.ref; continue; }
+    if (hit && hit.value === value && await store.trajectories.blobIndexed(repositoryId, hit.ref.$blob)) { stored[key] = hit.ref; continue; }
     if (JSON.stringify(value).length > inputBlobBytes) {
-      const ref = store.trajectories.putBlob(value, repositoryId);
+      const ref = await store.trajectories.putBlob(value, repositoryId);
       stored[key] = ref;
       let map = candidateBlobRefs.get(candidate);
       if (!map) { map = new Map(); candidateBlobRefs.set(candidate, map); }
@@ -216,17 +221,42 @@ export function storedCandidate(store: Store, candidate: Record<string, any>, re
 }
 
 /** Persists a development candidate with its large file arrays externalized to the blob store. */
-export function saveDevelopmentCandidate(store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string): void {
-  const repoId = repositoryId || String(store.get('SELECT repository_id FROM tasks WHERE id=?', taskId)?.repository_id ?? '');
-  const text = repoId ? storedCandidate(store, candidate, repoId) : JSON.stringify(candidate);
-  store.run('INSERT INTO development_candidates VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET data=excluded.data', taskId, text);
+export async function saveDevelopmentCandidate(
+  store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string, expected?: Row,
+): Promise<void> {
+  await store.pg.transaction(async sql => {
+    const [task] = await sql`SELECT repository_id,attempt,claim_token FROM tasks WHERE id=${taskId} FOR UPDATE`;
+    if (!task || (repositoryId && task.repository_id !== repositoryId)) throw new Error('development_candidate_task_missing');
+    if (expected && (task.attempt !== expected.attempt || task.claim_token !== (expected.claim_token ?? null))) {
+      throw new Error('development_candidate_claim_changed');
+    }
+    const [record] = await sql`SELECT revision FROM task_records WHERE task_id=${taskId}`;
+    const text = await storedCandidate(store, candidate, task.repository_id);
+    await sql`INSERT INTO development_candidates (task_id,data,branch,remote_sha,source_workspace_id,task_revision,task_attempt)
+      VALUES (${taskId},${text},${candidate.branch ?? null},${candidate.branch_confirmed?.sha ?? null},
+        ${candidate.source_workspace_id ?? null},${record?.revision ?? null},${task.attempt})
+      ON CONFLICT (task_id) DO UPDATE SET data=excluded.data,branch=excluded.branch,remote_sha=excluded.remote_sha,
+        source_workspace_id=excluded.source_workspace_id,task_revision=excluded.task_revision,task_attempt=excluded.task_attempt`;
+  });
 }
 
-/** Reads a development candidate and expands any externalized blob arrays, caching their refs for fast metadata saves. */
-export function loadDevelopmentCandidate(store: Store, taskId: string): any {
-  const row = store.get('SELECT data FROM development_candidates WHERE task_id=?', taskId);
-  if (!row?.data) return null;
-  const candidate = JSON.parse(String(row.data));
+/** Deletes a publication candidate within the task's state transition. */
+export async function deleteDevelopmentCandidate(store: Store, taskId: string): Promise<void> {
+  await store.pg.sql`DELETE FROM development_candidates WHERE task_id=${taskId}`;
+}
+
+/**
+ * Reads a development candidate: its lightweight metadata, or with `expand` its externalized blob arrays too (their refs
+ * cached for fast metadata saves).
+ */
+export async function readDevelopmentCandidate(store: Store, taskId: string, expand = false): Promise<any> {
+  const [row] = await store.pg.sql`SELECT data FROM development_candidates WHERE task_id=${taskId}`;
+  return expand ? expandDevelopmentCandidate(store, row?.data) : candidateMetadata(row?.data);
+}
+
+function expandDevelopmentCandidate(store: Store, data?: string): any {
+  if (!data) return null;
+  const candidate = JSON.parse(data);
   if (!candidate || typeof candidate !== 'object') return candidate;
   const refs = new Map<string, { value: unknown; ref: { $blob: string; bytes: number } }>();
   for (const key of candidateBlobKeys) {
@@ -242,13 +272,12 @@ export function loadDevelopmentCandidate(store: Store, taskId: string): any {
 }
 
 /**
- * Reads only the lightweight metadata of a development candidate without loading externalized blobs.
- * Strips raw `{ $blob }` placeholders from file-array keys so metadata-only callers can never treat a blob ref as an array.
+ * The lightweight metadata of a development candidate without loading externalized blobs. Strips raw `{ $blob }`
+ * placeholders from file-array keys so metadata-only callers can never treat a blob ref as an array.
  */
-export function loadDevelopmentCandidateMeta(store: Store, taskId: string): any {
-  const row = store.get('SELECT data FROM development_candidates WHERE task_id=?', taskId);
-  if (!row?.data) return null;
-  const candidate = JSON.parse(String(row.data));
+function candidateMetadata(data?: string): any {
+  if (!data) return null;
+  const candidate = JSON.parse(data);
   if (!candidate || typeof candidate !== 'object') return candidate;
   for (const key of candidateBlobKeys) {
     const raw = candidate[key];
@@ -258,8 +287,8 @@ export function loadDevelopmentCandidateMeta(store: Store, taskId: string): any 
 }
 
 /** Drops inline base64 file bodies from a confirmed-published candidate while keeping its path/sha/mode manifest. */
-export function stripPublishedCandidateBodies(store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string): void {
+export async function stripPublishedCandidateBodies(store: Store, taskId: string, candidate: Record<string, any>, repositoryId?: string, expected?: Row): Promise<void> {
   if (!Array.isArray(candidate?.files) || !candidate.files.some((f: any) => typeof f?.base64 === 'string')) return;
   const slim = { ...candidate, files: candidate.files.map(({ base64: _b, ...rest }: any) => rest) };
-  saveDevelopmentCandidate(store, taskId, slim, repositoryId);
+  await saveDevelopmentCandidate(store, taskId, slim, repositoryId, expected);
 }

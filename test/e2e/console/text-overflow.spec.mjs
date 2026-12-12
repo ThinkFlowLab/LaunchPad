@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { externalFixture } from '../../fixtures/external-helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 // #561: long titles and notes ellipsize; 390 keeps 设置 visible and 退出登录 reachable in the #481 account menu; 1440 does not over-truncate medium names.
 
@@ -64,8 +65,8 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     const a = await account(admin);
     await repository(admin, a.id, '101');
     const long = await repository(admin, a.id, '202');
-    h.store.run('UPDATE repositories SET full_name=? WHERE id=?', longName, '202');
-    h.store.run('UPDATE installed_repositories SET full_name=? WHERE repository_id=?', longName, '202');
+    await seed(h.store, 'UPDATE repositories SET full_name=? WHERE id=?', longName, '202');
+    await seed(h.store, 'UPDATE installed_repositories SET full_name=? WHERE repository_id=?', longName, '202');
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(h.admin + '/');

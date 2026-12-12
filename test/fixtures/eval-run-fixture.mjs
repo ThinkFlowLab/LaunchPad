@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fixtureStore } from './database-fixture.mjs';
+import { seed } from './store.mjs';
 import { evalUpstream } from './eval-upstream-fixture.mjs';
 import { evalApi } from '../../dist/eval/api.js';
 import { HttpError } from '../../dist/core/security.js';
@@ -19,18 +20,18 @@ export async function evalRunFixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'eval-run-'));
   const databasePath = join(directory, 'control.sqlite');
   const key = randomBytes(32);
-  const store = fixtureStore(databasePath, key);
+  const store = await fixtureStore(databasePath, key);
   t.after(() => store.close());
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', 'repo-1', 'owner/repo-1', 'owner-1', 'acct-1');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', 'repo-1', 'owner/repo-1', 'owner-1', 'acct-1');
   const upstream = await evalUpstream(t);
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'model-1', 'repo-1', upstream.url, 'fixture-model', store.secrets.seal({ value: 'sk-fixture-secret' }, 'model:model-1'), 1, new Date().toISOString());
-  store.run('INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
+  await seed(store, 'INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
     'model-1', 'USD', 3, 12, 1.5);
   // The repository's default model, so a run created without model_id resolves it.
-  store.run('INSERT INTO policies(repository_id,model_id,review_enabled,development_enabled) VALUES(?,?,0,1)', 'repo-1', 'model-1');
+  await seed(store, 'INSERT INTO policies(repository_id,model_id,review_enabled,development_enabled) VALUES(?,?,0,1)', 'repo-1', 'model-1');
   const call = (actor) => async (method, path, input = {}) =>
     evalApi(store, actor, method, new URL('http://control-plane.test' + path), input);
   return {

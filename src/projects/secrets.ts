@@ -1,7 +1,11 @@
 import { repository, type Actor } from '../app/auth.js';
 import { fail, fields, object, randomId, type Json } from '../core/security.js';
 import { requireProjectConfigWrite } from './service.js';
+import type { OldValue } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { lockProjectConfiguration } from './repo/configuration.js';
+import type { Queryable } from '../db/database.js';
 
 export const MAX_ENVIRONMENTS_PER_PROJECT = 50;
 export const MAX_VARIABLES_PER_ENVIRONMENT = 100;
@@ -93,48 +97,9 @@ export function projectSecretsConsolePath(repositoryId: string): string {
   return `#/projects/${repositoryId}/secrets`;
 }
 
-export function projectSecretsStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS project_secret_environments(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      name_lower TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      allow_untrusted_pr INTEGER NOT NULL DEFAULT 0,
-      version INTEGER NOT NULL DEFAULT 1,
-      created_by TEXT NOT NULL,
-      updated_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(repository_id, name_lower)
-    );
-    CREATE INDEX IF NOT EXISTS idx_project_secret_envs_repo
-      ON project_secret_environments(repository_id, name_lower);
-
-    CREATE TABLE IF NOT EXISTS project_secret_variables(
-      id TEXT PRIMARY KEY,
-      environment_id TEXT NOT NULL REFERENCES project_secret_environments(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      name_lower TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      is_secret INTEGER NOT NULL DEFAULT 0,
-      has_value INTEGER NOT NULL DEFAULT 0,
-      value_plain TEXT,
-      value_sealed TEXT,
-      created_by TEXT NOT NULL,
-      updated_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(environment_id, name_lower)
-    );
-    CREATE INDEX IF NOT EXISTS idx_project_secret_vars_env
-      ON project_secret_variables(environment_id, name_lower);
-    CREATE INDEX IF NOT EXISTS idx_project_secret_vars_repo
-      ON project_secret_variables(repository_id, is_secret, has_value);
-  `);
-}
+// The environments and variables live in PostgreSQL (design/postgresql W9a) and every write goes there (`writeSecrets`).
+// The readers below, the task's secret resolution and the credential redactor read their SQLite copies synchronously
+// (src/storage/repo/project-configuration-sqlite.ts), which follow each write before its transaction returns.
 
 export function validateSecretEnvironmentName(value: unknown, field = 'name'): string {
   if (typeof value !== 'string') return fail(400, 'invalid_secret_env_name', field);
@@ -257,8 +222,8 @@ function projectEnvironmentRow(envRow: Row, varRows: Row[]): ProjectSecretEnviro
   };
 }
 
-function loadEnvironmentView(store: Store, envRow: Row): ProjectSecretEnvironmentView {
-  const vars = store.all(
+async function loadEnvironmentView(db: SecretRows, envRow: Row): Promise<ProjectSecretEnvironmentView> {
+  const vars = await db.all(
     'SELECT * FROM project_secret_variables WHERE environment_id=? ORDER BY name_lower ASC, id ASC',
     String(envRow.id),
   );
@@ -266,42 +231,95 @@ function loadEnvironmentView(store: Store, envRow: Row): ProjectSecretEnvironmen
 }
 
 /**
+ * The writers' statements, in SQLite's syntax as before, run in their PostgreSQL transaction: rows come back in the old
+ * shape (ISO text for times), and an audit entry is written once the transaction commits.
+ */
+interface SecretRows {
+  get(text: string, ...params: OldValue[]): Promise<Row | undefined>;
+  all(text: string, ...params: OldValue[]): Promise<Row[]>;
+  run(text: string, ...params: OldValue[]): Promise<{ changes: number }>;
+  audit(actor: string, action: string, resource: string, repositoryId: string): Promise<void>;
+}
+
+/**
+ * Runs a write of a project's secret environments in one PostgreSQL transaction (design/postgresql W9a). It takes the
+ * project configuration lock first, so the writers of one project apply one at a time: the version checks, the name
+ * checks and the per-project limits read what the previous writer committed. The credential redactor refreshes once it
+ * commits.
+ */
+// `?` placeholders become `$n`; the statements hold no other question marks.
+function placeholders(sql: Queryable, text: string, params: OldValue[]) {
+  let n = 0;
+  return sql.unsafe(text.replace(/\?/g, () => '$' + ++n), params as never[]);
+}
+
+/**
+ * Runs the reads of one answer in a single snapshot, so an environment and its variables come from the same commit;
+ * rows have the same old shape as the writers'.
+ */
+function readSecrets<T>(store: Store, work: (db: Pick<SecretRows, 'get' | 'all'>) => Promise<T>): Promise<T> {
+  return store.pg.transaction(sql => {
+    const query = (text: string, params: OldValue[]) => placeholders(sql, text, params);
+    return work({
+      get: async (text, ...params) => oldRows(await query(text, params))[0] as Row | undefined,
+      all: async (text, ...params) => oldRows(await query(text, params)) as Row[],
+    });
+  }, { isolation: 'repeatable read', readOnly: true });
+}
+
+async function writeSecrets<T>(store: Store, repositoryId: string, work: (db: SecretRows) => Promise<T>): Promise<T> {
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const query = (text: string, params: OldValue[]) => placeholders(sql, text, params);
+    const result = await work({
+      get: async (text, ...params) => oldRows(await query(text, params))[0] as Row | undefined,
+      all: async (text, ...params) => oldRows(await query(text, params)) as Row[],
+      run: async (text, ...params) => ({ changes: (await query(text, params)).count }),
+      audit: async (actor, action, resource, repository) => store.audit(actor, action, resource, repository),
+    });
+    await store.changes.changed('project_secret_variables');
+    return result;
+  });
+}
+
+/**
  * Lists project secret environments and variable metadata (plain values included; secret values are NEVER returned).
  * When `options.trusted === false`, environments with `allow_untrusted_pr = 0` are omitted.
  */
-export function listProjectSecretEnvironments(
+export async function listProjectSecretEnvironments(
   store: Store,
   repositoryId: string,
   options: { trusted?: boolean; environment?: string } = {},
-): ProjectSecretEnvironmentView[] {
+): Promise<ProjectSecretEnvironmentView[]> {
+  return (await projectSecretEnvironments(store, [repositoryId], options)).get(repositoryId) ?? [];
+}
+
+/** The environments of several projects (an assistant's whole scope) in two queries, by project. */
+export async function projectSecretEnvironments(
+  store: Store,
+  repositoryIds: string[],
+  options: { trusted?: boolean; environment?: string } = {},
+): Promise<Map<string, ProjectSecretEnvironmentView[]>> {
+  const byProject = new Map<string, ProjectSecretEnvironmentView[]>();
+  if (!repositoryIds.length) return byProject;
   const trusted = options.trusted !== false;
   const envFilter = typeof options.environment === 'string' && options.environment.trim()
     ? options.environment.trim().toLowerCase()
     : null;
-
-  const envRows = envFilter
-    ? store.all(
+  // Byte order, as the SQLite copies sorted the names.
+  const [envRows, varRows] = await readSecrets(store, async db => {
+    const envRows = await db.all(
       `SELECT * FROM project_secret_environments
-       WHERE repository_id=? AND name_lower=? ${trusted ? '' : 'AND allow_untrusted_pr=1'}
-       ORDER BY name_lower ASC, id ASC`,
-      repositoryId,
-      envFilter,
-    )
-    : store.all(
-      `SELECT * FROM project_secret_environments
-       WHERE repository_id=? ${trusted ? '' : 'AND allow_untrusted_pr=1'}
-       ORDER BY name_lower ASC, id ASC`,
-      repositoryId,
+       WHERE repository_id=ANY(?::text[]) ${envFilter === null ? '' : 'AND name_lower=?'} ${trusted ? '' : 'AND allow_untrusted_pr=1'}
+       ORDER BY name_lower COLLATE "C", id COLLATE "C"`,
+      repositoryIds as never, ...(envFilter === null ? [] : [envFilter]),
     );
-
-  if (!envRows.length) return [];
-  const envIds = envRows.map(r => String(r.id));
-  const varRows = store.all(
-    `SELECT * FROM project_secret_variables
-     WHERE environment_id IN (${envIds.map(() => '?').join(',')})
-     ORDER BY name_lower ASC, id ASC`,
-    ...envIds,
-  );
+    if (!envRows.length) return [envRows, []];
+    return [envRows, await db.all(
+      `SELECT * FROM project_secret_variables WHERE environment_id=ANY(?::text[]) ORDER BY name_lower COLLATE "C", id COLLATE "C"`,
+      envRows.map(row => String(row.id)) as never,
+    )];
+  });
   const byEnv = new Map<string, Row[]>();
   for (const row of varRows) {
     const envId = String(row.environment_id);
@@ -312,14 +330,25 @@ export function listProjectSecretEnvironments(
     }
     list.push(row);
   }
-  return envRows.map(envRow => projectEnvironmentRow(envRow, byEnv.get(String(envRow.id)) ?? []));
+  for (const envRow of envRows) {
+    const project = String(envRow.repository_id);
+    let list = byProject.get(project);
+    if (!list) {
+      list = [];
+      byProject.set(project, list);
+    }
+    list.push(projectEnvironmentRow(envRow, byEnv.get(String(envRow.id)) ?? []));
+  }
+  return byProject;
 }
 
-export function getProjectSecretEnvironment(store: Store, repositoryId: string, envId: string): ProjectSecretEnvironmentView | null {
+export async function getProjectSecretEnvironment(store: Store, repositoryId: string, envId: string): Promise<ProjectSecretEnvironmentView | null> {
   if (!idPattern.test(envId)) return null;
-  const envRow = store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId);
-  if (!envRow) return null;
-  return loadEnvironmentView(store, envRow);
+  return readSecrets(store, async db => {
+    const envRow = await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId);
+    if (!envRow) return null;
+    return projectEnvironmentRow(envRow, await db.all('SELECT * FROM project_secret_variables WHERE environment_id=? ORDER BY name_lower COLLATE "C", id COLLATE "C"', envId));
+  });
 }
 
 function assertEnvVersion(envRow: Row | undefined, expectedVersion: number): Row {
@@ -479,12 +508,12 @@ function computeVariableUpdate(
   };
 }
 
-export function createProjectSecretEnvironment(
+export async function createProjectSecretEnvironment(
   store: Store,
   repositoryId: string,
   rawInput: unknown,
   actorId: string,
-): ProjectSecretEnvironmentView {
+): Promise<ProjectSecretEnvironmentView> {
   const input = object(rawInput);
   fields(input, ['name', 'description', 'allow_untrusted_pr', 'variables']);
   const name = validateSecretEnvironmentName(input.name, 'name');
@@ -509,12 +538,12 @@ export function createProjectSecretEnvironment(
     });
   }
 
-  return store.transaction(() => {
-    const count = Number(store.get('SELECT COUNT(*) AS count FROM project_secret_environments WHERE repository_id=?', repositoryId)?.count ?? 0);
+  return writeSecrets(store, repositoryId, async db => {
+    const count = Number((await db.get('SELECT COUNT(*) AS count FROM project_secret_environments WHERE repository_id=?', repositoryId))?.count ?? 0);
     if (count >= MAX_ENVIRONMENTS_PER_PROJECT) {
       return fail(400, 'project_secret_env_limit', 'name', { limit: MAX_ENVIRONMENTS_PER_PROJECT });
     }
-    const duplicate = store.get(
+    const duplicate = await db.get(
       'SELECT id FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
       repositoryId,
       nameLower,
@@ -523,7 +552,7 @@ export function createProjectSecretEnvironment(
 
     const envId = randomId();
     const ts = now();
-    store.run(
+    await db.run(
       `INSERT INTO project_secret_environments
         (id, repository_id, name, name_lower, description, allow_untrusted_pr, version, created_by, updated_by, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
@@ -539,7 +568,7 @@ export function createProjectSecretEnvironment(
       ts,
     );
     for (const v of preparedVars) {
-      store.run(
+      await db.run(
         `INSERT INTO project_secret_variables
           (id, environment_id, repository_id, name, name_lower, description, is_secret, has_value, value_plain, value_sealed, created_by, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -559,19 +588,19 @@ export function createProjectSecretEnvironment(
         ts,
       );
     }
-    store.audit(actorId, 'project_secret_env.created', envId, repositoryId);
-    const created = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    return loadEnvironmentView(store, created);
+    await db.audit(actorId, 'project_secret_env.created', envId, repositoryId);
+    const created = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    return await loadEnvironmentView(db, created);
   });
 }
 
-export function updateProjectSecretEnvironment(
+export async function updateProjectSecretEnvironment(
   store: Store,
   repositoryId: string,
   envId: string,
   rawInput: unknown,
   actorId: string,
-): ProjectSecretEnvironmentView {
+): Promise<ProjectSecretEnvironmentView> {
   if (!idPattern.test(envId)) return fail(404, 'project_secret_env_not_found');
   const input = object(rawInput);
   fields(input, ['expected_version', 'name', 'description', 'allow_untrusted_pr', 'variables']);
@@ -586,9 +615,9 @@ export function updateProjectSecretEnvironment(
     }
   }
 
-  return store.transaction(() => {
+  return writeSecrets(store, repositoryId, async db => {
     const existing = assertEnvVersion(
-      store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
+      await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
       expectedVersion,
     );
     const name = nextName ?? String(existing.name);
@@ -597,7 +626,7 @@ export function updateProjectSecretEnvironment(
     const allowUntrusted = nextAllowUntrusted !== undefined ? nextAllowUntrusted : existing.allow_untrusted_pr === 1;
 
     if (nameLower !== String(existing.name_lower)) {
-      const conflict = store.get(
+      const conflict = await db.get(
         'SELECT id FROM project_secret_environments WHERE repository_id=? AND name_lower=? AND id!=?',
         repositoryId,
         nameLower,
@@ -608,7 +637,7 @@ export function updateProjectSecretEnvironment(
 
     const ts = now();
     if (input.variables !== undefined) {
-      const existingVars = store.all('SELECT * FROM project_secret_variables WHERE environment_id=?', envId);
+      const existingVars = await db.all('SELECT * FROM project_secret_variables WHERE environment_id=?', envId);
       const byId = new Map(existingVars.map(row => [String(row.id), row]));
       const seenNames = new Set<string>();
       const keptIds = new Set<string>();
@@ -649,12 +678,12 @@ export function updateProjectSecretEnvironment(
       // Delete omitted variables first so renamed variables do not hit UNIQUE(environment_id, name_lower).
       for (const old of existingVars) {
         if (!keptIds.has(String(old.id))) {
-          store.run('DELETE FROM project_secret_variables WHERE id=?', String(old.id));
+          await db.run('DELETE FROM project_secret_variables WHERE id=?', String(old.id));
         }
       }
       // Temporarily park existing names if renaming in-place to avoid swap collisions.
       for (const entry of toUpdate) {
-        store.run(
+        await db.run(
           'UPDATE project_secret_variables SET name_lower=? WHERE id=?',
           `__tmp_${entry.id}`,
           entry.id,
@@ -662,7 +691,7 @@ export function updateProjectSecretEnvironment(
       }
       for (const entry of toUpdate) {
         const c = entry.computed;
-        store.run(
+        await db.run(
           `UPDATE project_secret_variables
            SET name=?, name_lower=?, description=?, is_secret=?, has_value=?, value_plain=?, value_sealed=?, updated_by=?, updated_at=?
            WHERE id=?`,
@@ -679,7 +708,7 @@ export function updateProjectSecretEnvironment(
         );
       }
       for (const v of toInsert) {
-        store.run(
+        await db.run(
           `INSERT INTO project_secret_variables
             (id, environment_id, repository_id, name, name_lower, description, is_secret, has_value, value_plain, value_sealed, created_by, updated_by, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -701,7 +730,7 @@ export function updateProjectSecretEnvironment(
       }
     }
 
-    const updated = store.run(
+    const updated = await db.run(
       `UPDATE project_secret_environments
        SET name=?, name_lower=?, description=?, allow_untrusted_pr=?, version=version+1, updated_by=?, updated_at=?
        WHERE id=? AND repository_id=? AND version=?`,
@@ -718,49 +747,49 @@ export function updateProjectSecretEnvironment(
     if (!updated.changes) {
       return fail(409, 'project_secret_version_conflict', 'expected_version');
     }
-    store.audit(actorId, 'project_secret_env.updated', envId, repositoryId);
-    const fresh = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    return loadEnvironmentView(store, fresh);
+    await db.audit(actorId, 'project_secret_env.updated', envId, repositoryId);
+    const fresh = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    return await loadEnvironmentView(db, fresh);
   });
 }
 
-export function deleteProjectSecretEnvironment(
+export async function deleteProjectSecretEnvironment(
   store: Store,
   repositoryId: string,
   envId: string,
   rawInput: unknown,
   actorId: string,
-): { deleted: true; id: string } {
+): Promise<{ deleted: true; id: string }> {
   if (!idPattern.test(envId)) return fail(404, 'project_secret_env_not_found');
   const input = object(rawInput);
   fields(input, ['expected_version']);
   const expectedVersion = validateExpectedVersion(input.expected_version);
 
-  return store.transaction(() => {
+  return writeSecrets(store, repositoryId, async db => {
     assertEnvVersion(
-      store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
+      await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
       expectedVersion,
     );
-    store.run('DELETE FROM project_secret_variables WHERE environment_id=?', envId);
-    const removed = store.run(
+    await db.run('DELETE FROM project_secret_variables WHERE environment_id=?', envId);
+    const removed = await db.run(
       'DELETE FROM project_secret_environments WHERE id=? AND repository_id=? AND version=?',
       envId,
       repositoryId,
       expectedVersion,
     );
     if (!removed.changes) return fail(409, 'project_secret_version_conflict', 'expected_version');
-    store.audit(actorId, 'project_secret_env.deleted', envId, repositoryId);
+    await db.audit(actorId, 'project_secret_env.deleted', envId, repositoryId);
     return { deleted: true, id: envId };
   });
 }
 
-export function createProjectSecretVariable(
+export async function createProjectSecretVariable(
   store: Store,
   repositoryId: string,
   envId: string,
   rawInput: unknown,
   actorId: string,
-): { environment: ProjectSecretEnvironmentView; variable: ProjectSecretVariableView } {
+): Promise<{ environment: ProjectSecretEnvironmentView; variable: ProjectSecretVariableView }> {
   if (!idPattern.test(envId)) return fail(404, 'project_secret_env_not_found');
   const input = object(rawInput);
   fields(input, ['expected_version', 'name', 'description', 'is_secret', 'value']);
@@ -772,16 +801,16 @@ export function createProjectSecretVariable(
     ...(input.value !== undefined ? { value: input.value } : {}),
   }, 'variable');
 
-  return store.transaction(() => {
+  return writeSecrets(store, repositoryId, async db => {
     assertEnvVersion(
-      store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
+      await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
       expectedVersion,
     );
-    const count = Number(store.get('SELECT COUNT(*) AS count FROM project_secret_variables WHERE environment_id=?', envId)?.count ?? 0);
+    const count = Number((await db.get('SELECT COUNT(*) AS count FROM project_secret_variables WHERE environment_id=?', envId))?.count ?? 0);
     if (count >= MAX_VARIABLES_PER_ENVIRONMENT) {
       return fail(400, 'project_secret_var_limit', 'name', { limit: MAX_VARIABLES_PER_ENVIRONMENT });
     }
-    const existing = store.get(
+    const existing = await db.get(
       'SELECT id FROM project_secret_variables WHERE environment_id=? AND name_lower=?',
       envId,
       prepared.nameLower,
@@ -789,7 +818,7 @@ export function createProjectSecretVariable(
     if (existing) return fail(409, 'project_secret_var_exists', 'name');
 
     const ts = now();
-    store.run(
+    await db.run(
       `INSERT INTO project_secret_variables
         (id, environment_id, repository_id, name, name_lower, description, is_secret, has_value, value_plain, value_sealed, created_by, updated_by, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -808,7 +837,7 @@ export function createProjectSecretVariable(
       ts,
       ts,
     );
-    const bumped = store.run(
+    const bumped = await db.run(
       'UPDATE project_secret_environments SET version=version+1, updated_by=?, updated_at=? WHERE id=? AND repository_id=? AND version=?',
       actorId,
       ts,
@@ -817,36 +846,36 @@ export function createProjectSecretVariable(
       expectedVersion,
     );
     if (!bumped.changes) return fail(409, 'project_secret_version_conflict', 'expected_version');
-    store.audit(actorId, 'project_secret_env.variable_created', `${envId}:${prepared.name}`, repositoryId);
-    const envRow = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    const varRow = store.get('SELECT * FROM project_secret_variables WHERE id=?', prepared.id)!;
+    await db.audit(actorId, 'project_secret_env.variable_created', `${envId}:${prepared.name}`, repositoryId);
+    const envRow = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    const varRow = (await db.get('SELECT * FROM project_secret_variables WHERE id=?', prepared.id))!;
     return {
-      environment: loadEnvironmentView(store, envRow),
+      environment: await loadEnvironmentView(db, envRow),
       variable: projectVariableRow(varRow),
     };
   });
 }
 
-export function updateProjectSecretVariable(
+export async function updateProjectSecretVariable(
   store: Store,
   repositoryId: string,
   envId: string,
   varId: string,
   rawInput: unknown,
   actorId: string,
-): { environment: ProjectSecretEnvironmentView; variable: ProjectSecretVariableView } {
+): Promise<{ environment: ProjectSecretEnvironmentView; variable: ProjectSecretVariableView }> {
   if (!idPattern.test(envId)) return fail(404, 'project_secret_env_not_found');
   if (!idPattern.test(varId)) return fail(404, 'project_secret_var_not_found');
   const input = object(rawInput);
   fields(input, ['expected_version', 'name', 'description', 'is_secret', 'value', 'clear_value']);
   const expectedVersion = validateExpectedVersion(input.expected_version);
 
-  return store.transaction(() => {
+  return writeSecrets(store, repositoryId, async db => {
     assertEnvVersion(
-      store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
+      await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
       expectedVersion,
     );
-    const existing = store.get(
+    const existing = await db.get(
       'SELECT * FROM project_secret_variables WHERE id=? AND environment_id=? AND repository_id=?',
       varId,
       envId,
@@ -856,7 +885,7 @@ export function updateProjectSecretVariable(
 
     const computed = computeVariableUpdate(store, existing, input);
     if (computed.nameLower !== String(existing.name_lower)) {
-      const conflict = store.get(
+      const conflict = await db.get(
         'SELECT id FROM project_secret_variables WHERE environment_id=? AND name_lower=? AND id!=?',
         envId,
         computed.nameLower,
@@ -866,7 +895,7 @@ export function updateProjectSecretVariable(
     }
 
     const ts = now();
-    store.run(
+    await db.run(
       `UPDATE project_secret_variables
        SET name=?, name_lower=?, description=?, is_secret=?, has_value=?, value_plain=?, value_sealed=?, updated_by=?, updated_at=?
        WHERE id=?`,
@@ -881,7 +910,7 @@ export function updateProjectSecretVariable(
       ts,
       varId,
     );
-    const bumped = store.run(
+    const bumped = await db.run(
       'UPDATE project_secret_environments SET version=version+1, updated_by=?, updated_at=? WHERE id=? AND repository_id=? AND version=?',
       actorId,
       ts,
@@ -890,50 +919,50 @@ export function updateProjectSecretVariable(
       expectedVersion,
     );
     if (!bumped.changes) return fail(409, 'project_secret_version_conflict', 'expected_version');
-    store.audit(
+    await db.audit(
       actorId,
       computed.rotatedSecret ? 'project_secret_env.secret_rotated' : 'project_secret_env.variable_updated',
       `${envId}:${computed.name}`,
       repositoryId,
     );
-    const envRow = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    const varRow = store.get('SELECT * FROM project_secret_variables WHERE id=?', varId)!;
+    const envRow = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    const varRow = (await db.get('SELECT * FROM project_secret_variables WHERE id=?', varId))!;
     return {
-      environment: loadEnvironmentView(store, envRow),
+      environment: await loadEnvironmentView(db, envRow),
       variable: projectVariableRow(varRow),
     };
   });
 }
 
-export function deleteProjectSecretVariable(
+export async function deleteProjectSecretVariable(
   store: Store,
   repositoryId: string,
   envId: string,
   varId: string,
   rawInput: unknown,
   actorId: string,
-): { environment: ProjectSecretEnvironmentView } {
+): Promise<{ environment: ProjectSecretEnvironmentView }> {
   if (!idPattern.test(envId)) return fail(404, 'project_secret_env_not_found');
   if (!idPattern.test(varId)) return fail(404, 'project_secret_var_not_found');
   const input = object(rawInput);
   fields(input, ['expected_version']);
   const expectedVersion = validateExpectedVersion(input.expected_version);
 
-  return store.transaction(() => {
+  return writeSecrets(store, repositoryId, async db => {
     assertEnvVersion(
-      store.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
+      await db.get('SELECT * FROM project_secret_environments WHERE id=? AND repository_id=?', envId, repositoryId),
       expectedVersion,
     );
-    const existing = store.get(
+    const existing = await db.get(
       'SELECT id, name FROM project_secret_variables WHERE id=? AND environment_id=? AND repository_id=?',
       varId,
       envId,
       repositoryId,
     );
     if (!existing) return fail(404, 'project_secret_var_not_found');
-    store.run('DELETE FROM project_secret_variables WHERE id=?', varId);
+    await db.run('DELETE FROM project_secret_variables WHERE id=?', varId);
     const ts = now();
-    const bumped = store.run(
+    const bumped = await db.run(
       'UPDATE project_secret_environments SET version=version+1, updated_by=?, updated_at=? WHERE id=? AND repository_id=? AND version=?',
       actorId,
       ts,
@@ -942,9 +971,9 @@ export function deleteProjectSecretVariable(
       expectedVersion,
     );
     if (!bumped.changes) return fail(409, 'project_secret_version_conflict', 'expected_version');
-    store.audit(actorId, 'project_secret_env.variable_deleted', `${envId}:${String(existing.name)}`, repositoryId);
-    const envRow = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    return { environment: loadEnvironmentView(store, envRow) };
+    await db.audit(actorId, 'project_secret_env.variable_deleted', `${envId}:${String(existing.name)}`, repositoryId);
+    const envRow = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    return { environment: await loadEnvironmentView(db, envRow) };
   });
 }
 
@@ -954,12 +983,12 @@ export function deleteProjectSecretVariable(
  * optionally fills existing pending placeholders (without downgrading secret->plain), and NEVER overwrites
  * already-filled variables.
  */
-export function addProjectSecretVariables(
+export async function addProjectSecretVariables(
   store: Store,
   repositoryId: string,
   rawInput: unknown,
   actorId: string,
-): AddProjectSecretsResult {
+): Promise<AddProjectSecretsResult> {
   const input = object(rawInput);
   fields(input, ['environment', 'description', 'variables']);
   const envName = validateSecretEnvironmentName(input.environment, 'environment');
@@ -991,24 +1020,24 @@ export function addProjectSecretVariables(
     return { name, nameLower, description, isSecret, hasValue, rawValue };
   });
 
-  return store.transaction(() => {
-    const repo = store.get('SELECT id FROM repositories WHERE id=?', repositoryId);
+  return writeSecrets(store, repositoryId, async db => {
+    const repo = await db.get('SELECT id FROM repositories WHERE id=?', repositoryId);
     if (!repo) return fail(404, 'repository_not_found');
 
     const ts = now();
-    let envRow = store.get(
+    let envRow = await db.get(
       'SELECT * FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
       repositoryId,
       envNameLower,
     );
     let createdEnvironment = false;
     if (!envRow) {
-      const envCount = Number(store.get('SELECT COUNT(*) AS count FROM project_secret_environments WHERE repository_id=?', repositoryId)?.count ?? 0);
+      const envCount = Number((await db.get('SELECT COUNT(*) AS count FROM project_secret_environments WHERE repository_id=?', repositoryId))?.count ?? 0);
       if (envCount >= MAX_ENVIRONMENTS_PER_PROJECT) {
         return fail(400, 'project_secret_env_limit', 'environment', { limit: MAX_ENVIRONMENTS_PER_PROJECT });
       }
       const envId = randomId();
-      store.run(
+      await db.run(
         `INSERT INTO project_secret_environments
           (id, repository_id, name, name_lower, description, allow_untrusted_pr, version, created_by, updated_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?)`,
@@ -1022,13 +1051,13 @@ export function addProjectSecretVariables(
         ts,
         ts,
       );
-      envRow = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
+      envRow = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
       createdEnvironment = true;
-      store.audit(actorId, 'project_secret_env.created', envId, repositoryId);
+      await db.audit(actorId, 'project_secret_env.created', envId, repositoryId);
     }
 
     const envId = String(envRow.id);
-    const existingVars = store.all('SELECT * FROM project_secret_variables WHERE environment_id=?', envId);
+    const existingVars = await db.all('SELECT * FROM project_secret_variables WHERE environment_id=?', envId);
     const existingByLower = new Map(existingVars.map(r => [String(r.name_lower), r]));
 
     // Validate conflicts and limits before writing.
@@ -1067,7 +1096,7 @@ export function addProjectSecretVariables(
           const valuePlain = isSecret ? null : item.rawValue;
           const valueSealed = isSecret ? sealSecretValue(store, varId, item.rawValue) : null;
           const desc = item.description || String(existing.description ?? '');
-          store.run(
+          await db.run(
             `UPDATE project_secret_variables
              SET description=?, is_secret=?, has_value=1, value_plain=?, value_sealed=?, updated_by=?, updated_at=?
              WHERE id=?`,
@@ -1089,7 +1118,7 @@ export function addProjectSecretVariables(
         const valueSealed = item.isSecret && item.hasValue && item.rawValue !== null
           ? sealSecretValue(store, varId, item.rawValue)
           : null;
-        store.run(
+        await db.run(
           `INSERT INTO project_secret_variables
             (id, environment_id, repository_id, name, name_lower, description, is_secret, has_value, value_plain, value_sealed, created_by, updated_by, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1113,17 +1142,17 @@ export function addProjectSecretVariables(
     }
 
     if (!createdEnvironment && (added.length || filled.length)) {
-      store.run(
+      await db.run(
         'UPDATE project_secret_environments SET version=version+1, updated_by=?, updated_at=? WHERE id=?',
         actorId,
         ts,
         envId,
       );
-      store.audit(actorId, 'project_secret_env.variables_added', envId, repositoryId);
+      await db.audit(actorId, 'project_secret_env.variables_added', envId, repositoryId);
     }
 
-    const freshEnv = store.get('SELECT * FROM project_secret_environments WHERE id=?', envId)!;
-    const view = loadEnvironmentView(store, freshEnv);
+    const freshEnv = (await db.get('SELECT * FROM project_secret_environments WHERE id=?', envId))!;
+    const view = await loadEnvironmentView(db, freshEnv);
     return {
       environment: view,
       created_environment: createdEnvironment,
@@ -1136,29 +1165,31 @@ export function addProjectSecretVariables(
   });
 }
 
-export function resolveProjectSecretValue(
+export async function resolveProjectSecretValue(
   store: Store,
   repositoryId: string,
   environmentName: unknown,
   variableName: unknown,
   options: { trusted: boolean },
-): ResolvedProjectSecretValue {
+): Promise<ResolvedProjectSecretValue> {
   const envName = validateSecretEnvironmentName(environmentName, 'environment');
   const varName = validateSecretVariableName(variableName, 'variable');
-  const envRow = store.get(
-    'SELECT * FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
-    repositoryId,
-    envName.toLowerCase(),
-  );
+  const [envRow, varRow] = await readSecrets(store, async db => {
+    const envRow = await db.get(
+      'SELECT * FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
+      repositoryId,
+      envName.toLowerCase(),
+    );
+    return [envRow, envRow && await db.get(
+      'SELECT * FROM project_secret_variables WHERE environment_id=? AND name_lower=?',
+      String(envRow.id),
+      varName.toLowerCase(),
+    )] as const;
+  });
   if (!envRow) return fail(404, 'project_secret_env_not_found');
   if (!options.trusted && envRow.allow_untrusted_pr !== 1) {
     return fail(403, 'secret_untrusted_denied');
   }
-  const varRow = store.get(
-    'SELECT * FROM project_secret_variables WHERE environment_id=? AND name_lower=?',
-    String(envRow.id),
-    varName.toLowerCase(),
-  );
   if (!varRow) return fail(404, 'project_secret_var_not_found');
   if (varRow.has_value !== 1) {
     return fail(409, 'secret_value_pending', 'variable', {
@@ -1178,12 +1209,12 @@ export function resolveProjectSecretValue(
   };
 }
 
-export function resolveProjectSecretEnv(
+export async function resolveProjectSecretEnv(
   store: Store,
   repositoryId: string,
   environmentName: unknown,
   options: { trusted: boolean; only?: unknown },
-): ResolvedProjectSecretEnv {
+): Promise<ResolvedProjectSecretEnv> {
   const envName = validateSecretEnvironmentName(environmentName, 'environment');
   let onlyFilter: string[] | null = null;
   if (options.only !== undefined && options.only !== null) {
@@ -1194,20 +1225,21 @@ export function resolveProjectSecretEnv(
     if (onlyFilter.length === 0) onlyFilter = null;
   }
 
-  const envRow = store.get(
-    'SELECT * FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
-    repositoryId,
-    envName.toLowerCase(),
-  );
+  const [envRow, varRows] = await readSecrets(store, async db => {
+    const envRow = await db.get(
+      'SELECT * FROM project_secret_environments WHERE repository_id=? AND name_lower=?',
+      repositoryId,
+      envName.toLowerCase(),
+    );
+    return [envRow, envRow ? await db.all(
+      'SELECT * FROM project_secret_variables WHERE environment_id=? ORDER BY name_lower COLLATE "C", id COLLATE "C"',
+      String(envRow.id),
+    ) : []] as const;
+  });
   if (!envRow) return fail(404, 'project_secret_env_not_found');
   if (!options.trusted && envRow.allow_untrusted_pr !== 1) {
     return fail(403, 'secret_untrusted_denied');
   }
-
-  const varRows = store.all(
-    'SELECT * FROM project_secret_variables WHERE environment_id=? ORDER BY name_lower ASC, id ASC',
-    String(envRow.id),
-  );
   const byLower = new Map(varRows.map(r => [String(r.name_lower), r]));
 
   let selected: Row[];
@@ -1285,14 +1317,14 @@ export function sanitizeProjectSecretsAddArguments(args: Json): Json {
  * Console REST API under `/api/repositories/:id/secrets`.
  * Requires `config.write` (super admin or project administrator) for every GET and mutation.
  */
-export function projectSecretsApi(
+export async function projectSecretsApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
   onMutate?: () => void,
-): Json | undefined {
+): Promise<Json | undefined> {
   const match = /^\/api\/repositories\/([1-9]\d{0,19})\/secrets(?:\/([a-f0-9]{48})(?:\/variables(?:\/([a-f0-9]{48}))?)?)?$/.exec(url.pathname);
   if (!match) return undefined;
   const [, projectId, envId, varId] = match;
@@ -1308,7 +1340,7 @@ export function projectSecretsApi(
       return {
         repository_id: projectId,
         can_configure: true,
-        environments: listProjectSecretEnvironments(store, projectId, { trusted: true }),
+        environments: await listProjectSecretEnvironments(store, projectId, { trusted: true }),
         limits: {
           max_environments: MAX_ENVIRONMENTS_PER_PROJECT,
           max_variables_per_environment: MAX_VARIABLES_PER_ENVIRONMENT,
@@ -1318,7 +1350,7 @@ export function projectSecretsApi(
       };
     }
     if (method === 'POST') {
-      const environment = createProjectSecretEnvironment(store, projectId, input, user.id);
+      const environment = await createProjectSecretEnvironment(store, projectId, input, user.id);
       onMutate?.();
       return { environment };
     }
@@ -1327,7 +1359,7 @@ export function projectSecretsApi(
 
   if (isVariablesCollection) {
     if (method === 'POST') {
-      const result = createProjectSecretVariable(store, projectId, envId, input, user.id);
+      const result = await createProjectSecretVariable(store, projectId, envId, input, user.id);
       onMutate?.();
       return result;
     }
@@ -1336,12 +1368,12 @@ export function projectSecretsApi(
 
   if (varId) {
     if (method === 'PUT') {
-      const result = updateProjectSecretVariable(store, projectId, envId, varId, input, user.id);
+      const result = await updateProjectSecretVariable(store, projectId, envId, varId, input, user.id);
       onMutate?.();
       return result;
     }
     if (method === 'DELETE') {
-      const result = deleteProjectSecretVariable(store, projectId, envId, varId, input, user.id);
+      const result = await deleteProjectSecretVariable(store, projectId, envId, varId, input, user.id);
       onMutate?.();
       return result;
     }
@@ -1350,17 +1382,17 @@ export function projectSecretsApi(
 
   // `/api/repositories/:id/secrets/:envId`
   if (method === 'GET') {
-    const environment = getProjectSecretEnvironment(store, projectId, envId);
+    const environment = await getProjectSecretEnvironment(store, projectId, envId);
     if (!environment) return fail(404, 'project_secret_env_not_found');
     return { environment };
   }
   if (method === 'PUT') {
-    const environment = updateProjectSecretEnvironment(store, projectId, envId, input, user.id);
+    const environment = await updateProjectSecretEnvironment(store, projectId, envId, input, user.id);
     onMutate?.();
     return { environment };
   }
   if (method === 'DELETE') {
-    const result = deleteProjectSecretEnvironment(store, projectId, envId, input, user.id);
+    const result = await deleteProjectSecretEnvironment(store, projectId, envId, input, user.id);
     onMutate?.();
     return result;
   }

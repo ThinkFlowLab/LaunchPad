@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { AssistantComputerService, assistantComputerTools, assistantSessionCwd, computerInstructions, ownerId } from '../../../../dist/service-roles/assistant-computers.js';
 import { assistantCommentMediaSchema } from '../../../../dist/github/pull-request-media.js';
@@ -14,7 +14,7 @@ import { assistantManager } from '../../../fixtures/assistant-computer-fixture.m
 
 const gib = 1024 ** 3;
 async function fixture(t) {
-  const m = await assistantManager(t), store = new Store(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
+  const m = await assistantManager(t), store = await openStore(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
   const service = new AssistantComputerService(store, m.manager, m.homes);
   let fence = 'a'.repeat(64);
   const notices = [];
@@ -187,7 +187,7 @@ test('commands run on the owner\'s computer, created at first use and reused by 
 test('HOME generations: a narrower scope, another binding or role seals the old one; members and a wider scope keep it', async t => {
   const f = await fixture(t);
   let facts = { binding: 'binding-1', role: 'role-1', repositories: ['101', '102'] };
-  const use = async (id, change) => { if (change) facts = { ...facts, ...change }; const turn = f.turn(id, { facts: () => facts }); await turn.execute('write_file', { path: `~/${id}.txt`, content: id }); await turn.close(); return f.store.get('SELECT * FROM assistant_homes WHERE owner=?', f.owner); };
+  const use = async (id, change) => { if (change) facts = { ...facts, ...change }; const turn = f.turn(id, { facts: () => facts }); await turn.execute('write_file', { path: `~/${id}.txt`, content: id }); await turn.close(); return copyGet(f.store, 'SELECT * FROM assistant_homes WHERE owner=?', f.owner); };
   assert.equal((await use('t1')).generation, 1);
   assert.equal((await use('t2', { repositories: ['101', '102', '103'] })).generation, 1, 'a wider scope keeps the HOME');
   f.setFence('c'.repeat(64));
@@ -195,7 +195,7 @@ test('HOME generations: a narrower scope, another binding or role seals the old 
   assert.equal((await use('t4', { repositories: ['101', '102'] })).generation, 2, 'a narrower scope starts a new generation');
   assert.equal((await use('t5', { role: 'role-2' })).generation, 3);
   assert.equal((await use('t6', { binding: 'binding-2' })).generation, 4);
-  assert.deepEqual(f.store.all('SELECT generation,reason FROM assistant_home_sealed WHERE owner=? ORDER BY generation', f.owner).map(r => ({ ...r })),
+  assert.deepEqual(copyAll(f.store, 'SELECT generation,reason FROM assistant_home_sealed WHERE owner=? ORDER BY generation', f.owner).map(r => ({ ...r })),
     [{ generation: 1, reason: 'scope_narrowed' }, { generation: 2, reason: 'service_role_changed' }, { generation: 3, reason: 'binding_changed' }]);
   // Only the current generation is visible (and mounted): earlier data stays sealed until retention removes it.
   const turn = f.turn('t7', { facts: () => facts });
@@ -214,7 +214,7 @@ test('the soft limit mounts an over-limit HOME read-only for the next turn; dele
   // Measured after the turn: pretend the HOME holds 6 GB.
   const usage = f.service.homes.usage.bind(f.service.homes); f.service.homes.usage = async () => ({ bytes: 6 * gib, files: 1, complete: true });
   await first.close(); await f.service.homes.measure(f.owner);
-  assert.equal(f.store.get('SELECT over_limit FROM assistant_homes WHERE owner=?', f.owner).over_limit, 1);
+  assert.equal(copyGet(f.store, 'SELECT over_limit FROM assistant_homes WHERE owner=?', f.owner).over_limit, 1);
   const second = f.turn('turn-2');
   const read = await second.execute('read_file', { path: '~/big.bin' });
   assert.deepEqual([read.content, read.home_read_only], ['x', true]);
@@ -315,10 +315,10 @@ test('the status of assistant computers and the start-up warning for assistants 
   const down = new AssistantComputerService(f.store, { call: async () => { throw new Error('connect ECONNREFUSED'); } }, f.homes);
   assert.deepEqual(await down.status(), { available: false, reason: 'manager_unavailable' });
   // Nobody enabled (no group bound, the management assistant turned off): nothing to warn about.
-  f.store.run("UPDATE service_roles SET enabled=0 WHERE id='management-assistant'");
+  await seed(f.store, "UPDATE service_roles SET enabled=0 WHERE id='management-assistant'");
   assert.equal(await down.warnIfRequired(log), null);
   // The management assistant on Pi, the default since #1255; every backend needs a computer since Native is gone (#1257).
-  f.store.run("UPDATE service_roles SET enabled=1 WHERE id='management-assistant'");
+  await seed(f.store, "UPDATE service_roles SET enabled=1 WHERE id='management-assistant'");
   assert.equal(await f.service.warnIfRequired(log), null, 'available: no warning');
   assert.match(await down.warnIfRequired(log), /the management assistant \(pi\) run on a harness that needs an assistant computer for every turn, but assistant computers are unavailable \(manager_unavailable\)/);
   // The manager without the HOME volume.
@@ -340,13 +340,13 @@ test('retention removes inactive HOMEs and sealed generations; the sweep removes
   await f.service.sweep(); await Promise.all([...f.computers.removing.values()]);
   assert.ok(!f.computers.leases.has(f.owner), 'a changed fence removes it');
   // 31 days without a turn: the HOME goes.
-  f.store.run('UPDATE assistant_homes SET active_at=?', Date.now() - 31 * day);
-  f.store.run("INSERT INTO assistant_home_sealed VALUES(?,7,?,'scope_narrowed',10)", f.owner, Date.now() - 31 * day);
+  await seed(f.store, 'UPDATE assistant_homes SET active_at=?', Date.now() - 31 * day);
+  await seed(f.store, "INSERT INTO assistant_home_sealed VALUES(?,7,?,'scope_narrowed',10)", f.owner, Date.now() - 31 * day);
   mkdirSync(join(f.homes, f.owner, 'home-7'));
   await f.service.retain();
   assert.ok(!existsSync(join(f.homes, f.owner)));
-  assert.equal(f.store.get('SELECT count(*) n FROM assistant_homes').n, 0);
-  assert.equal(f.store.get('SELECT count(*) n FROM assistant_home_sealed').n, 0);
+  assert.equal(copyGet(f.store, 'SELECT count(*) n FROM assistant_homes').n, 0);
+  assert.equal(copyGet(f.store, 'SELECT count(*) n FROM assistant_home_sealed').n, 0);
 });
 
 test('a full capacity queues the turn and tells the conversation once; a failed creation is an error, never a fallback', async t => {
@@ -383,7 +383,7 @@ test('a person\'s private chat and console turns share one HOME; another person 
   await assert.rejects(bob.execute('read_file', { path: '~/plan.md' }), { code: 'file_not_found' }); await bob.close();
   const group = f.turn('group-turn');
   await assert.rejects(group.execute('read_file', { path: '~/plan.md' }), { code: 'file_not_found' }); await group.close();
-  assert.equal(new Set(f.store.all('SELECT owner FROM assistant_homes').map(r => r.owner)).size, 3);
+  assert.equal(new Set(copyAll(f.store, 'SELECT owner FROM assistant_homes').map(r => r.owner)).size, 3);
 });
 
 test('a HOME cleared under a running turn turns its file calls into observations, not failures of the turn', async t => {
@@ -416,6 +416,7 @@ test('shutdown cancels startup maintenance and waits for an already running rete
 });
 
 import {ResultSession,resultScope} from '../../../../dist/agent/tool-results.js';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 test('assistant command results are copied before turn release and remain readable without starting a computer',async t=>{
   const f=await fixture(t),turn=f.turn('turn-pages'),source='HEAD\n'+'中😀'.repeat(300000)+'\nTAIL\n',data=Buffer.from(source),original=f.docker.runner.bind(f.docker);let commands=0,pages=0;
   f.docker.runner=async(name,input)=>{
@@ -523,7 +524,7 @@ test('concurrent same-owner turns share one container with isolated per-session 
   // Incompatible home_mode (ro after over-limit flip while rw holder runs) queues with owner_incompatible without killing the live turn.
   const liveRw = makeTurn('turn-rw-live', 'management:rw-live');
   await liveRw.execute('run_command', { command: 'true' });
-  f.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', ownerKey);
+  await seed(f.store, 'UPDATE assistant_homes SET over_limit=1 WHERE owner=?', ownerKey);
   const incompatNotices = [];
   const waitingRo = makeTurn('turn-ro-waiter', 'management:ro-waiter', { notify: text => incompatNotices.push(text) });
   const roRun = waitingRo.execute('run_command', { command: 'echo ro-ready' });

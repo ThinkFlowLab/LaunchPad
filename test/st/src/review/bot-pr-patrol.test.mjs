@@ -23,9 +23,11 @@ import {
 } from '../../../../dist/review/bot-pr-wake.js';
 import { appEvents, appPermissions } from '../../../../dist/github/client.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { botPrGraphql } from '../../../fixtures/bot-pr-graphql.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 const toolCall = (id, name, args) => ({
@@ -294,66 +296,68 @@ async function createPatrolFixture(t, { accountType = 'github_app', initialPermi
     model_id: mod.id,
     capability_ceiling: 'develop',
   });
-  h.store.run("UPDATE policies SET automation=? WHERE repository_id='101'", JSON.stringify({ pull_request_qa_gate: false }));
-  scriptedRoles(h.store, '101');
+  await seed(h.store, "UPDATE policies SET automation=? WHERE repository_id='101'", JSON.stringify({ pull_request_qa_gate: false }));
+  await scriptedRoles(h.store, '101');
   await localManager.call('PUT', '/v1/projects/101');
 
   const seedAt = '2026-11-20T08:00:00.000Z';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement #42',?,42,?,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement #42',?,42,?,?,?)",
     JSON.stringify({ generic: true, target: { type: 'issue', number: 42 } }),
     pr88Head1,
     seedAt,
     seedAt,
   );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-pr-89','101','task.request','pr_opened','Standalone #89',?,NULL,?,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-pr-89','101','task.request','pr_opened','Standalone #89',?,NULL,?,?,?)",
     JSON.stringify({ generic: true }),
     pr89Head1,
     seedAt,
     seedAt,
   );
-  h.store.run("INSERT INTO bot_branches VALUES('101','bot/issue-42','src-issue-42')");
-  h.store.run("INSERT INTO bot_branches VALUES('101','bot/standalone-89','src-pr-89')");
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',88,'5088',?,'101','bot/issue-42',?,'src-issue-42',0)", String(botActor.id), pr88Head1);
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',89,'5089',?,'101','bot/standalone-89',?,'src-pr-89',0)", String(botActor.id), pr89Head1);
-  h.store.run('INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, seedAt);
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/issue-42','src-issue-42')");
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/standalone-89','src-pr-89')");
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088',?,'101','bot/issue-42',?,'src-issue-42',0)", String(botActor.id), pr88Head1);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089',?,'101','bot/standalone-89',?,'src-pr-89',0)", String(botActor.id), pr89Head1);
+  await seed(h.store, 'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, seedAt);
 
   if (accountType === 'github_app') {
-    h.store.run(
-      `INSERT OR REPLACE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,status,completeness,permissions,events,revision,scope_version,permissions_version,scope_pending,updated_at)
+    await seed(h.store, `INSERT OR REPLACE INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,status,completeness,permissions,events,revision,scope_version,permissions_version,scope_pending,updated_at)
        VALUES('github.com/77/55','github.com','77','55',?,'10','Organization','fixture','active','complete',?,?,1,1,1,0,?)`,
       acc.id,
       JSON.stringify(state.installationPermissions),
       JSON.stringify(appEvents),
       seedAt,
     );
-    h.store.run(
-      `INSERT OR REPLACE INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
+    await seed(h.store, `INSERT OR REPLACE INTO installation_repositories(installation_ref,repository_id,full_name,owner_id,owner_login,private,present,last_success_at)
        VALUES('github.com/77/55','101','fixture/project-101','10','fixture',0,1,?)`,
       seedAt,
     );
   }
 
   // Register an active external notification subscription to prove patrol NEVER triggers external notifications.
-  h.store.run(
+  await seed(h.store,
     `INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,reason,event_cursor,created_at,updated_at)
      VALUES('sub-feishu-1','default','101','admin',?,1,'active',NULL,0,1,1)`,
     JSON.stringify({ name: 'Ops Group', destination_id: 'feishu:oc_test_group', events: ['ci.failed', 'task.failed'], projects: ['101'], aggregate_ms: 0, timezone: 'UTC', enabled: true }),
   );
+  // No channel serves its destination here, so the scheduler's next pass (every second) pauses it, which moves the
+  // project's revision. Wait for that, so it cannot land between the read and the check of a console write below.
+  for (const end = Date.now() + 10_000; copyGet(h.store, "SELECT state FROM notification_subscriptions WHERE id='sub-feishu-1'").state === 'active';) {
+    if (Date.now() > end) throw new Error('the scheduler never paused the fixture subscription');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
 
   const assertZeroExternalNotifications = label => {
-    assert.equal(h.store.get('SELECT count(*) n FROM schedule_events').n, 0, `${label}: zero schedule_events`);
-    assert.equal(h.store.get('SELECT count(*) n FROM notification_outbox').n, 0, `${label}: zero notification_outbox`);
+    assert.equal(copyGet(h.store, 'SELECT count(*) n FROM schedule_events').n, 0, `${label}: zero schedule_events`);
+    assert.equal(copyGet(h.store, 'SELECT count(*) n FROM notification_outbox').n, 0, `${label}: zero notification_outbox`);
     assert.equal(state.feishuRequests.length, 0, `${label}: zero Feishu/external requests`);
   };
 
   const drainDispatch = async () => {
     const until = Date.now() + 5000;
     while (Date.now() < until) {
-      engine.dispatcher.tick();
+      await engine.dispatcher.tick();
       await engine.dispatcher.idle();
-      if (!h.store.get("SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) break;
+      if (!copyGet(h.store, "SELECT 1 FROM dispatch_events WHERE repository_id='101' AND state IN ('pending','dispatching')")) break;
       await new Promise(r => setTimeout(r, 15));
     }
   };
@@ -394,12 +398,12 @@ test('pure green open bot PRs update persisted patrol metadata with zero events,
   // First patrol pass baselines clean green PRs #88 and #89.
   await engine.botPrWake.tick();
 
-  assert.equal(h.store.get('SELECT count(*) n FROM dispatch_events').n, 0, 'clean green PRs emit zero dispatch events');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM dispatch_events').n, 0, 'clean green PRs emit zero dispatch events');
   assert.equal(modelCalls.length, 0, 'clean green PRs trigger zero model calls');
   assert.equal(state.writes.length, 0, 'clean green PRs trigger zero GitHub writes/comments');
   assertZeroExternalNotifications('green PR baseline patrol');
 
-  const st88 = h.store.get("SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=88");
+  const st88 = copyGet(h.store, "SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=88");
   assert.equal(st88.last_patrol_at, '2026-11-24T00:00:00.000Z');
   assert.equal(st88.patrol_status, 'clean');
   assert.equal(st88.patrol_head_sha, state.pr88Head1);
@@ -408,31 +412,31 @@ test('pure green open bot PRs update persisted patrol metadata with zero events,
 
   // Volatile `ready` <-> `busy` project-computer transitions must NOT flip the patrol environment fingerprint,
   // whereas an actual `unavailable` -> `ready` recovery or generation bump MUST flip it.
-  h.store.run("INSERT OR REPLACE INTO project_environments(repository_id,generation,state,desired,revision) VALUES('101',1,'ready','running',1)");
-  const envReady = computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
-  h.store.run("UPDATE project_environments SET state='busy',revision=2 WHERE repository_id='101'");
-  const envBusy = computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
+  await seed(h.store, "INSERT OR REPLACE INTO project_environments(repository_id,generation,state,desired,revision) VALUES('101',1,'ready','running',1)");
+  const envReady = await computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
+  await seed(h.store, "UPDATE project_environments SET state='busy',revision=2 WHERE repository_id='101'");
+  const envBusy = await computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
   assert.equal(envReady.fingerprint, envBusy.fingerprint, 'ready <-> busy transition keeps identical fingerprint');
-  h.store.run("UPDATE project_environments SET state='unavailable',revision=3 WHERE repository_id='101'");
-  const envUnavailable = computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
+  await seed(h.store, "UPDATE project_environments SET state='unavailable',revision=3 WHERE repository_id='101'");
+  const envUnavailable = await computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
   assert.notEqual(envReady.fingerprint, envUnavailable.fingerprint, 'unavailable state changes fingerprint');
   assert.ok(diffPatrolEnvironments(envUnavailable.summary, envReady.summary).includes('environment.availability: unavailable -> available'));
-  h.store.run("UPDATE project_environments SET state='ready',generation=2,revision=4 WHERE repository_id='101'");
-  const envGen2 = computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
+  await seed(h.store, "UPDATE project_environments SET state='ready',generation=2,revision=4 WHERE repository_id='101'");
+  const envGen2 = await computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions);
   assert.notEqual(envReady.fingerprint, envGen2.fingerprint, 'project computer generation rebuild changes fingerprint');
   assert.ok(diffPatrolEnvironments(envReady.summary, envGen2.summary).includes('environment.generation: 1 -> 2'));
-  h.store.run("DELETE FROM project_environments WHERE repository_id='101'");
+  await seed(h.store, "DELETE FROM project_environments WHERE repository_id='101'");
 
   // Even when main advances AND env changes on a pure green PR with NO prior obstacle, patrol stays silent.
   const baseSha2 = state.putCommit({ 'main-note.txt': 'v2\n' }, [state.baseSha1], 'main v2');
   state.refs.main = baseSha2;
   state.pulls.get(88).base.sha = baseSha2;
   state.installationPermissions.workflows = 'write';
-  h.store.run("UPDATE github_installations SET permissions=?,permissions_version=permissions_version+1 WHERE ref='github.com/77/55'", JSON.stringify(state.installationPermissions));
+  await seed(h.store, "UPDATE github_installations SET permissions=?,permissions_version=permissions_version+1 WHERE ref='github.com/77/55'", JSON.stringify(state.installationPermissions));
 
   clockMs += 10 * 60_000;
   await engine.botPrWake.tick();
-  assert.equal(h.store.get('SELECT count(*) n FROM dispatch_events').n, 0, 'clean PR with no obstacle stays silent even after env/base change');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM dispatch_events').n, 0, 'clean PR with no obstacle stays silent even after env/base change');
   assert.equal(modelCalls.length, 0);
   assert.equal(state.writes.length, 0);
   assertZeroExternalNotifications('green PR after env/base change');
@@ -443,7 +447,7 @@ test('pure green open bot PRs update persisted patrol metadata with zero events,
   const restartedScanner = new BotPrWakeScanner(h.store, githubUrl);
   await restartedScanner.tick();
   assert.equal(state.reviewReads, readsBeforeRestart, 'restarted scanner honors persisted last_patrol_at and skips review API reads before intervalMs');
-  assert.equal(h.store.get('SELECT count(*) n FROM dispatch_events').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM dispatch_events').n, 0);
   assertZeroExternalNotifications('after restart before interval');
 
   // Verify `pull_request.patrol` is accepted in standing rules (while still rejecting `writes: ['pull_request']`).
@@ -460,8 +464,8 @@ test('pure green open bot PRs update persisted patrol metadata with zero events,
   assert.equal(okRuleRes.status, 200);
 
   // Project deletion cleans up extended bot_pr_states columns without foreign-key or SQL errors.
-  deleteProjectRecords(h.store, '101', { files: false });
-  assert.equal(h.store.get("SELECT count(*) n FROM bot_pr_states WHERE repository_id='101'").n, 0);
+  await removeProjectRecords(h.store, '101', { files: false });
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM bot_pr_states WHERE repository_id='101'").n, 0);
 });
 
 test('environment, permission, and capability changes wake previously blocked or report-degraded bot PRs (including legacy workflow_changes_not_confirmed and waiting_permission resume) with zero external notifications', async t => {
@@ -482,8 +486,7 @@ test('environment, permission, and capability changes wake previously blocked or
 
   // Seed PR #88 with a historical revision task that degraded to report (`completed` without pushing PR) like sciencediscovery#1325.
   const revAt = '2026-11-23T20:00:00.000Z';
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,error_code,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,error_code,created_at,updated_at)
      VALUES('rev-degraded-88','101','task.request','completed','Revise CI workflow on PR #88',?,?,88,?,'github_workflows_permission_missing',?,?)`,
     JSON.stringify({ generic: true, target: { type: 'pr', number: 88 }, contract: { endpoint: 'reviewable_pull_request' } }),
     JSON.stringify({ status: 'no_changes', delivery: 'report', summary: 'Blocked by missing workflows: write permission; closed as report.' }),
@@ -491,27 +494,15 @@ test('environment, permission, and capability changes wake previously blocked or
     revAt,
     revAt,
   );
-  setGrant(h.store, { id: 'rev-degraded-88', repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await setGrant(h.store, { id: 'rev-degraded-88', repository_id: '101' }, ['pull_request'], 'role:manager', null);
 
   // Baseline PR #88 patrol state at env1 (before workflows: write is granted).
-  const env1 = computePatrolEnvironmentSnapshot(h.store, '101', permsWithoutWorkflows, '2026-11-24.v1');
-  h.store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at,last_patrol_at,last_patrol_event_at,patrol_env_fingerprint,patrol_env_summary,patrol_head_sha,patrol_base_sha,patrol_status)
-     VALUES('101',88,'open',0,'main',?,?,1,'clean','feat: bot PR 88',?,?,?,?,?,?,?,'ignored')`,
-    state.baseSha1,
-    state.pr88Head1,
-    '2026-11-24T00:50:00.000Z',
-    '2026-11-24T00:50:00.000Z',
-    '2026-11-24T00:50:00.000Z',
-    env1.fingerprint,
-    JSON.stringify(env1.summary),
-    state.pr88Head1,
-    state.baseSha1,
-  );
+  const env1 = await computePatrolEnvironmentSnapshot(h.store, '101', permsWithoutWorkflows, '2026-11-24.v1');
+  await seed(h.store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at,last_patrol_at,last_patrol_event_at,patrol_env_fingerprint,patrol_env_summary,patrol_head_sha,patrol_base_sha,patrol_status)
+     VALUES('101',88,'open',0,'main',?,?,1,'clean','feat: bot PR 88',?,?,?,?,?,?,?,'ignored')`, state.baseSha1, state.pr88Head1, '2026-11-24T00:50:00.000Z', '2026-11-24T00:50:00.000Z', '2026-11-24T00:50:00.000Z', env1.fingerprint, JSON.stringify(env1.summary), state.pr88Head1, state.baseSha1);
 
   // Seed PR #89 with a legacy `workflow_changes_not_confirmed` task and NO prior patrol_env_fingerprint (upgrade scenario).
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,error_code,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,result,object_number,head_sha,error_code,created_at,updated_at)
      VALUES('rev-legacy-89','101','task.request','failed','Update workflow on PR #89',?,?,89,?,'workflow_changes_not_confirmed',?,?)`,
     JSON.stringify({ generic: true, target: { type: 'pr', number: 89 }, contract: { endpoint: 'reviewable_pull_request' } }),
     JSON.stringify({ summary: 'Stopped on legacy workflow_changes_not_confirmed gate.' }),
@@ -522,8 +513,8 @@ test('environment, permission, and capability changes wake previously blocked or
 
   // 1. Before permission change: PR #88 is within patrol interval & cooldown -> stays quiet; PR #89 wakes ONCE on legacy blocker!
   await engine.botPrWake.tick();
-  const pr88Before = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
-  const pr89Legacy = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'");
+  const pr88Before = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
+  const pr89Legacy = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'");
   assert.equal(pr88Before.length, 0, 'PR #88 does not wake before env/permission change');
   assert.equal(pr89Legacy.length, 1, 'PR #89 wakes on first patrol after upgrade when legacy workflow_changes_not_confirmed is retired');
   const pr89Facts = JSON.parse(pr89Legacy[0].facts);
@@ -534,18 +525,17 @@ test('environment, permission, and capability changes wake previously blocked or
 
   // 2. Now grant `workflows: write` on the installation -> PR #88 wakes IMMEDIATELY (bypassing 24h cooldown)!
   state.installationPermissions.workflows = 'write';
-  h.store.run(
-    "UPDATE github_installations SET permissions=?,permissions_version=permissions_version+1 WHERE ref='github.com/77/55'",
+  await seed(h.store, "UPDATE github_installations SET permissions=?,permissions_version=permissions_version+1 WHERE ref='github.com/77/55'",
     JSON.stringify(state.installationPermissions),
   );
-  const env2 = computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions, '2026-11-24.v1');
+  const env2 = await computePatrolEnvironmentSnapshot(h.store, '101', state.installationPermissions, '2026-11-24.v1');
   assert.notEqual(env2.fingerprint, env1.fingerprint);
   assert.ok(diffPatrolEnvironments(env1.summary, env2.summary).includes('installation.permissions.workflows: none -> write'));
 
   clockMs += BOT_PR_RECONCILE_MIN_MS; // the next read allowed, 5 minutes later (well inside 6h interval and 24h cooldown!)
   await engine.botPrWake.tick();
 
-  const pr88Patrol = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
+  const pr88Patrol = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
   assert.equal(pr88Patrol.length, 1, 'permission grant bypasses cooldown and immediately wakes blocked PR #88');
   assert.equal(pr88Patrol[0].source, 'control_plane');
   assert.equal(pr88Patrol[0].thread_key, '101:issue:42', 'patrol routes to root Issue Object Manager thread');
@@ -587,17 +577,29 @@ test('environment, permission, and capability changes wake previously blocked or
   const ev88Payload = observedEvents.find(e => e.object?.number === 88);
   assert.ok(ev88Payload, 'Manager processed PR #88 patrol event');
   assert.ok(ev88Payload.facts.environment_changes.includes('installation.permissions.workflows: none -> write'));
-  const createdDev = h.store.get("SELECT * FROM tasks WHERE repository_id='101' AND object_number=88 AND id NOT IN ('src-issue-42','rev-degraded-88')");
+  const createdDev = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' AND object_number=88 AND id NOT IN ('src-issue-42','rev-degraded-88')");
   assert.ok(createdDev, 'Manager created new dev revision task for PR #88');
   assert.ok(['queued', 'running', 'preparing', 'implementing', 'completed', 'pr_opened'].includes(createdDev.status), `unexpected task status: ${createdDev.status} (${createdDev.error_code})`);
-  const createdDev89 = h.store.get("SELECT * FROM tasks WHERE repository_id='101' AND object_number=89 AND id NOT IN ('src-pr-89','rev-legacy-89')");
+  const createdDev89 = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' AND object_number=89 AND id NOT IN ('src-pr-89','rev-legacy-89')");
   assert.ok(createdDev89, 'Manager created real dev revision task for PR #89');
   assertZeroExternalNotifications('after Manager dispatched dev for PR #88 and PR #89');
 
+  // The engine claims that queued task once its handoff is done and a slot is free, and a run in progress would overwrite
+  // the parked status below: the patrol would then see an executing task on PR #89 and skip it. This engine was never
+  // started, so it ticks only when driven: drive it until the run has finished, then park the task.
+  const executing = ['queued', 'running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready', 'waiting_coordination', 'waiting_event', 'waiting_pr_head', 'waiting_publication'];
+  const dev89Status = () => copyGet(h.store, 'SELECT status FROM tasks WHERE id=?', createdDev89.id).status;
+  for (const settleBy = Date.now() + 20_000; executing.includes(dev89Status()) && Date.now() < settleBy;) {
+    await drainDispatch();
+    await engine.tick();
+    await Promise.allSettled(engine.working('101'));
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.ok(!executing.includes(dev89Status()), `the dev task on PR #89 settles before it is parked (${dev89Status()})`);
+
   // 3. Park the real Manager-dispatched `dev` task on PR #89 in `waiting_permission` (`github_workflows_permission_missing`),
   //    then trigger an env/capability change patrol so Manager calls `continue_task` and resumes it!
-  h.store.run(
-    "UPDATE tasks SET status='waiting_permission',error_code='github_workflows_permission_missing',updated_at=? WHERE id=?",
+  await seed(h.store, "UPDATE tasks SET status='waiting_permission',error_code='github_workflows_permission_missing',updated_at=? WHERE id=?",
     new Date(clockMs).toISOString(),
     createdDev89.id,
   );
@@ -613,7 +615,7 @@ test('environment, permission, and capability changes wake previously blocked or
   clockMs += 5 * 60_000;
   await engine.botPrWake.tick();
 
-  const patrol89List = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol' ORDER BY created_at, rowid");
+  const patrol89List = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol' ORDER BY created_at, rowid");
   assert.equal(patrol89List.length, 2, 'env change wakes PR #89 even when task is parked in waiting_permission');
   let continuedWaitTask = false;
   setModelHandler(async body => {
@@ -636,10 +638,10 @@ test('environment, permission, and capability changes wake previously blocked or
   await Promise.allSettled(engine.working('101'));
 
   assert.equal(continuedWaitTask, true);
-  const resumed = h.store.get('SELECT status,error_code,next_run_at FROM tasks WHERE id=?', createdDev89.id);
+  const resumed = copyGet(h.store, 'SELECT status,error_code,next_run_at FROM tasks WHERE id=?', createdDev89.id);
   assert.notEqual(resumed.status, 'waiting_permission', 'continue_task on pull_request.patrol resumes waiting_permission task');
   assert.equal(resumed.error_code, null);
-  const resumedLog = h.store.get("SELECT 1 FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='resumed' AND json_extract(content,'$.reason')='bot_pr_patrol'", createdDev89.id);
+  const resumedLog = copyGet(h.store, "SELECT 1 FROM task_logs WHERE task_id=? AND json_extract(content,'$.type')='resumed' AND json_extract(content,'$.reason')='bot_pr_patrol'", createdDev89.id);
   assert.ok(resumedLog, 'task_logs records bot_pr_patrol resumption');
   assertZeroExternalNotifications('after resuming waiting_permission task via patrol');
 });
@@ -663,8 +665,7 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
   state.commitCheckSuites.set(state.pr88Head1, [
     { id: 7055, status: 'completed', conclusion: 'failure', run_attempt: 1, app: { name: 'GitHub Actions' } },
   ]);
-  h.store.run(
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,decision,reason,created_at,decided_at)
+  await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,decision,reason,created_at,decided_at)
      VALUES('prev-fail-88','101',?,'pull_request.checks_failed','github','pr',88,'prev fail',?,'[]','101:issue:42','decided','ignore','baseline issue',?,?)`,
     `101:pull_request.checks_failed:88:${state.pr88Head1}:run:77001:1`,
     JSON.stringify({ head_sha: state.pr88Head1, check: { workflow_run_id: 77001, check_suite_id: 7055, attempt: 1 } }),
@@ -672,20 +673,9 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
     '2026-11-23T12:00:05.000Z',
   );
   // Seed prior patrol at baseSha1 so advancing to baseSha2 is detected as `base_moved`.
-  const env0 = computePatrolEnvironmentSnapshot(h.store, '101');
-  h.store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at,last_patrol_at,patrol_env_fingerprint,patrol_env_summary,patrol_head_sha,patrol_base_sha,patrol_status)
-     VALUES('101',88,'open',0,'main',?,?,1,'clean','feat: bot PR 88',?,?,?,?,?,?,?)`,
-    state.baseSha1,
-    state.pr88Head1,
-    '2026-11-23T18:00:00.000Z',
-    '2026-11-23T18:00:00.000Z',
-    env0.fingerprint,
-    JSON.stringify(env0.summary),
-    state.pr88Head1,
-    state.baseSha1,
-    'ignored',
-  );
+  const env0 = await computePatrolEnvironmentSnapshot(h.store, '101');
+  await seed(h.store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at,last_patrol_at,patrol_env_fingerprint,patrol_env_summary,patrol_head_sha,patrol_base_sha,patrol_status)
+     VALUES('101',88,'open',0,'main',?,?,1,'clean','feat: bot PR 88',?,?,?,?,?,?,?)`, state.baseSha1, state.pr88Head1, '2026-11-23T18:00:00.000Z', '2026-11-23T18:00:00.000Z', env0.fingerprint, JSON.stringify(env0.summary), state.pr88Head1, state.baseSha1, 'ignored');
 
   // Advance `main` to baseSha2 (baseline fix landed!) while PR #88 stays mergeable (no conflict).
   const baseSha2 = state.putCommit({ 'app.mjs': 'export const ok = 1; // fixed ci\n' }, [state.baseSha1], 'fix baseline ci');
@@ -706,7 +696,7 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
   await engine.botPrWake.tick();
 
   // PR #88 woke with base_moved + checks_failed!
-  const patrol88 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
+  const patrol88 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
   assert.equal(patrol88.length, 1, 'baseline advance triggers patrol recheck for previously failed checks');
   const f88 = JSON.parse(patrol88[0].facts);
   assert.deepEqual(f88.changes_since_last_check, ['base_moved', 'checks_failed']);
@@ -716,7 +706,7 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
   assert.equal(f88.patrol.failed_checks[0].workflow_run_id, 77001);
 
   // PR #89 woke with ONLY bob's unresolved CHANGES_REQUESTED!
-  const patrol89 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'");
+  const patrol89 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'");
   assert.equal(patrol89.length, 1, 'unresolved CHANGES_REQUESTED triggers patrol');
   const f89 = JSON.parse(patrol89[0].facts);
   assert.ok(f89.changes_since_last_check.includes('unresolved_changes_requested'));
@@ -726,15 +716,14 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
   assertZeroExternalNotifications('baseline + unresolved review patrol');
 
   // Mark PR #89 patrol decided, advance past cooldown, and have bob APPROVE -> PR #89 is now clean -> 0 new patrol events!
-  h.store.run("UPDATE dispatch_events SET state='decided',decision='ignore',decided_at=? WHERE id=?", new Date(clockMs).toISOString(), patrol89[0].id);
+  await seed(h.store, "UPDATE dispatch_events SET state='decided',decision='ignore',decided_at=? WHERE id=?", new Date(clockMs).toISOString(), patrol89[0].id);
   state.reviews.get(89).push({ id: 306, state: 'APPROVED', commit_id: state.pr89Head1, submitted_at: '2026-11-24T03:00:00Z', body: 'Approved', user: { id: 801, login: 'bob', type: 'User' } });
   clockMs += 25 * 3600_000;
   await engine.botPrWake.tick();
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'").n, 1, 'approved review resolves CHANGES_REQUESTED so PR #89 stays quiet');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol'").n, 1, 'approved review resolves CHANGES_REQUESTED so PR #89 stays quiet');
 
   // 3. Long-stalled task (`retry_wait` older than stalledTaskAgeMs) triggers `stalled_task` patrol!
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,error_code,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,error_code,created_at,updated_at)
      VALUES('stalled-89','101','task.request','retry_wait','Stalled revision on #89',?,89,?,'environment_not_ready',?,?)`,
     JSON.stringify({ generic: true, target: { type: 'pr', number: 89 } }),
     state.pr89Head1,
@@ -743,7 +732,7 @@ test('baseline advance rechecks previously failed checks, unresolved CHANGES_REQ
   );
   clockMs += 25 * 3600_000;
   await engine.botPrWake.tick();
-  const patrol89After = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol' ORDER BY created_at, rowid");
+  const patrol89After = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.patrol' ORDER BY created_at, rowid");
   assert.equal(patrol89After.length, 2, 'long-stalled retry_wait task triggers stalled_task patrol');
   const f89Stalled = JSON.parse(patrol89After[1].facts);
   assert.ok(f89Stalled.changes_since_last_check.includes('stalled_task'));
@@ -773,7 +762,7 @@ for (const accountType of ['github_app', 'bot_account']) {
     state.pulls.get(88).mergeable_state = 'dirty';
 
     await engine.botPrWake.tick();
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1);
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1);
 
     // Manager investigates, posts a one-time retired-target comment, and calls ignore_event.
     setModelHandler(async body => {
@@ -794,7 +783,7 @@ for (const accountType of ['github_app', 'bot_account']) {
 
     const modelCallsAfterInitial = modelCalls.length;
     const writesAfterInitial = state.writes.length;
-    const suppressedState = h.store.get("SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=88");
+    const suppressedState = copyGet(h.store, "SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=88");
     assert.equal(suppressedState.conflict_suppressed_head_sha, state.pr88Head1);
     assert.ok(suppressedState.conflict_suppressed_env);
     assert.ok(suppressedState.conflict_suppressed_at);
@@ -841,8 +830,8 @@ for (const accountType of ['github_app', 'bot_account']) {
     await engine.botPrWake.tick();
     await drainDispatch();
 
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1, 'repeated main advances produced ZERO extra pull_request.conflicted events');
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'").n, 0, 'suppressed dirty PR produced ZERO patrol burn within cooldown');
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1, 'repeated main advances produced ZERO extra pull_request.conflicted events');
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'").n, 0, 'suppressed dirty PR produced ZERO patrol burn within cooldown');
     assert.equal(modelCalls.length, modelCallsAfterInitial, 'ZERO extra model calls during main advances');
     assert.equal(state.writes.length, writesAfterInitial, 'ZERO extra GitHub comments during main advances');
     assertZeroExternalNotifications('after repeated main advances on suppressed dirty PR');
@@ -858,7 +847,7 @@ for (const accountType of ['github_app', 'bot_account']) {
     clockMs += BOT_PR_RECONCILE_MIN_MS; // a PR is read at most every 5 minutes (#1396)
     await engine.botPrWake.tick();
 
-    const envPatrol = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
+    const envPatrol = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.patrol'");
     assert.equal(envPatrol.length, 1, 'capability change immediately wakes suppressed dirty PR via pull_request.patrol');
     const envPatrolFacts = JSON.parse(envPatrol[0].facts);
     assert.ok(envPatrolFacts.changes_since_last_check.includes('environment_or_policy_changed'));
@@ -868,7 +857,7 @@ for (const accountType of ['github_app', 'bot_account']) {
     // Manager ignores again under v2 -> re-suppressed under v2!
     setModelHandler(async () => toolCall('mgr_ignore_v2', 'ignore_event', { reason: '目标模块仍已退役，继续静默等待人工关闭。' }));
     await drainDispatch();
-    const reSuppressed = h.store.get("SELECT conflict_suppressed_env FROM bot_pr_states WHERE repository_id='101' AND number=88");
+    const reSuppressed = copyGet(h.store, "SELECT conflict_suppressed_env FROM bot_pr_states WHERE repository_id='101' AND number=88");
     assert.notEqual(reSuppressed.conflict_suppressed_env, suppressedState.conflict_suppressed_env);
 
     // 4. Real human comment arrives -> clears suppression so the next base advance wakes conflict handling again!
@@ -880,7 +869,7 @@ for (const accountType of ['github_app', 'bot_account']) {
       comment: { id: 9101, body: 'Please port it to the new module path and rebase.', user: { id: 800, login: 'alice', type: 'User' }, created_at: new Date(clockMs).toISOString() },
       sender: { id: 800, login: 'alice', type: 'User' },
     }, { 'X-GitHub-Event': 'issue_comment' });
-    const afterHuman = h.store.get("SELECT conflict_suppressed_head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88");
+    const afterHuman = copyGet(h.store, "SELECT conflict_suppressed_head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88");
     assert.equal(afterHuman.conflict_suppressed_head_sha, null, 'human comment immediately clears conflict suppression');
 
     const baseSha6 = state.putCommit({ 'app.mjs': 'export const ported = 6;\n' }, [prevBase], 'main advance 6');
@@ -888,19 +877,15 @@ for (const accountType of ['github_app', 'bot_account']) {
     state.pulls.get(88).base.sha = baseSha6;
     clockMs += BOT_PR_RECONCILE_MIN_MS;
     await engine.botPrWake.tick();
-    assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 2, 'after human comment clears suppression, next base advance resumes conflict wakeup');
+    assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 2, 'after human comment clears suppression, next base advance resumes conflict wakeup');
 
     // 5. Pushing a new head_sha also clears any conflict suppression!
-    h.store.run(
-      "UPDATE bot_pr_states SET conflict_suppressed_head_sha=?,conflict_suppressed_env='x',conflict_suppressed_at=? WHERE repository_id='101' AND number=88",
-      state.pr88Head1,
-      new Date(clockMs).toISOString(),
-    );
+    await seed(h.store, "UPDATE bot_pr_states SET conflict_suppressed_head_sha=?,conflict_suppressed_env='x',conflict_suppressed_at=? WHERE repository_id='101' AND number=88", state.pr88Head1, new Date(clockMs).toISOString());
     const pr88Head2 = state.putCommit({ 'app.mjs': 'export const ok = 99;\n' }, [baseSha6], 'pr 88 head 2');
     state.pulls.get(88).head.sha = pr88Head2;
     clockMs += BOT_PR_RECONCILE_MIN_MS;
     await engine.botPrWake.tick();
-    const afterHeadChange = h.store.get("SELECT conflict_suppressed_head_sha,head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88");
+    const afterHeadChange = copyGet(h.store, "SELECT conflict_suppressed_head_sha,head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88");
     assert.equal(afterHeadChange.head_sha, pr88Head2);
     assert.equal(afterHeadChange.conflict_suppressed_head_sha, null, 'new head_sha clears conflict suppression');
     assertZeroExternalNotifications(`end of ${accountType} suppression lifecycle`);

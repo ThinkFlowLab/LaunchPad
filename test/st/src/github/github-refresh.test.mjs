@@ -4,20 +4,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { testPassword } from '../../../fixtures/helpers.mjs';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { listEffectiveScopes } from '../../../../dist/identity/authorization.js';
 import { GitHubRefresh, fullRefreshInterval } from '../../../../dist/identity/github-refresh.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const userReads = (f, id = 42) => f.state.requests.filter(r => r.path === '/user' && r.authorization === 'Bearer fixture-user-' + id).length;
 const installationReads = f => f.state.requests.filter(r => r.path.startsWith('/app/installations/') || r.path.startsWith('/installation/') || r.path.startsWith('/orgs/') || r.path.includes('/collaborators')).length;
-const derived = (h, p) => h.store.all("SELECT id,verified_at,expires_at FROM scoped_grants WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL ORDER BY id", p);
+const derived = (h, p) => copyAll(h.store, "SELECT id,verified_at,expires_at FROM scoped_grants WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL ORDER BY id", p);
 const usable = (h, p) => listEffectiveScopes(h.store, p).filter(g => g.source === 'github_derived' && g.state === 'active');
-const identity = (h, p) => h.store.get("SELECT status,verified_at,verification_issues FROM external_identities WHERE principal_id=? AND provider='github'", p);
+const identity = (h, p) => copyGet(h.store, "SELECT status,verified_at,verification_issues FROM external_identities WHERE principal_id=? AND provider='github'", p);
 const write = (f, credentials, path = '/api/repositories/101/policy', method = 'PATCH', body = { review_enabled: true }) => fetch(f.h.admin + path, {
   method, body: JSON.stringify(body), headers: { Cookie: 'bot_session=' + credentials.token, 'X-CSRF-Token': credentials.csrf, 'Content-Type': 'application/json' } });
-const lapse = (h, p) => {
-  h.store.run("UPDATE external_identities SET verified_at=? WHERE principal_id=? AND provider='github'", Date.now() - 31 * 60_000, p);
-  h.store.run("UPDATE scoped_grants SET expires_at=? WHERE principal_id=? AND source='github_derived'", Date.now() - 60_000, p);
+const lapse = async (h, p) => {
+  await seed(h.store, "UPDATE external_identities SET verified_at=? WHERE principal_id=? AND provider='github'", Date.now() - 31 * 60_000, p);
+  await seed(h.store, "UPDATE scoped_grants SET expires_at=? WHERE principal_id=? AND source='github_derived'", Date.now() - 60_000, p);
 };
 
 test('cold sign-in warms the member cache, warm sign-in and daily writes make zero installation calls', async t => {
@@ -35,7 +37,7 @@ test('cold sign-in warms the member cache, warm sign-in and daily writes make ze
   assert.equal(installationReads(f), warmBefore, 'warm sign-in hits local member cache with zero installation requests');
   assert.ok(usable(h, p2).length > 0);
 
-  const credentials = session(h.store, p, login.result.identity_id), sent = f.state.requests.length;
+  const credentials = await createSession(h.store, p, login.result.identity_id), sent = f.state.requests.length;
   for (const enabled of [true, false, true]) assert.equal((await write(f, credentials, undefined, undefined, { review_enabled: enabled })).status, 200);
   assert.equal(f.state.requests.length, sent);
 });
@@ -58,7 +60,7 @@ test('cold-start GitHub sign-in opens the session before the member-cache sync e
   assert.match(callback.headers.get('location'), /github_auth=1/);
   const cookie = { base: h.admin, value: callback.headers.getSetCookie().find(c => c.startsWith('bot_session=')).split(';')[0] };
   assert.deepEqual(await progress(cookie), { checked: 0, total: 1 });
-  const p = h.store.get("SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
+  const p = copyGet(h.store, "SELECT principal_id FROM external_identities WHERE provider='github'").principal_id;
   assert.deepEqual(usable(h, p), []);
   hold.release();
   await until(async () => (await progress(cookie)) === null);
@@ -80,7 +82,7 @@ test('password sign-in of a bound local account uses cached grants directly, and
   assert.ok(usable(h, user.id).length > 0);
 
   // Pending grant (e.g. invalidated by configuration change): reconciles in background without blocking sign-in.
-  lapse(h, user.id); assert.deepEqual(usable(h, user.id), []);
+  await lapse(h, user.id); assert.deepEqual(usable(h, user.id), []);
   let releaseUser, reachedUser;
   const heldUser = new Promise(resolve => { releaseUser = resolve; }), arrivedUser = new Promise(resolve => { reachedUser = resolve; });
   state.apiGate = async path => { if (path === '/user') { reachedUser(); await heldUser; } };
@@ -98,8 +100,8 @@ test('password sign-in of a bound local account uses cached grants directly, and
 
 test('a write whose proof is pending checks once, concurrent writes share that check, and a failing GitHub pauses retries', async t => {
   const f = await identityFixture(t), { h, state } = f, login = await f.login(), p = login.result.principal_id;
-  const credentials = session(h.store, p, login.result.identity_id);
-  lapse(h, p);
+  const credentials = await createSession(h.store, p, login.result.identity_id);
+  await lapse(h, p);
   let release, reached; const held = new Promise(resolve => { release = resolve; }), arrived = new Promise(resolve => { reached = resolve; });
   state.apiGate = async path => { if (path === '/user') { reached(); await held; } };
   const before = userReads(f), writes = [true, false, true].map(enabled => write(f, credentials, undefined, undefined, { review_enabled: enabled }));
@@ -108,7 +110,7 @@ test('a write whose proof is pending checks once, concurrent writes share that c
   assert.equal(userReads(f) - before, 1);
   state.apiGate = undefined;
   let sent = f.state.requests.length; assert.equal((await write(f, credentials)).status, 200); assert.equal(f.state.requests.length, sent);
-  lapse(h, p); state.failure = 500; sent = userReads(f);
+  await lapse(h, p); state.failure = 500; sent = userReads(f);
   assert.equal((await write(f, credentials)).status, 403); assert.equal(userReads(f) - sent, 1);
   assert.equal((await write(f, credentials)).status, 403); assert.equal(userReads(f) - sent, 1);
 });
@@ -141,8 +143,8 @@ test('the background refresh syncs installation member caches once per installat
   // Super administrators with a bound GitHub identity still derive real tenant/project grants from the local member cache
   // (so org-owned Feishu apps confined via confineActor see their actual GitHub permissions), while console writes stay
   // exempt from OAuth checks. Non-super-admin accounts with independent explicit delegation keep no derived grants.
-  const sessionA = session(h.store, A, a.result.identity_id), sessionB = session(h.store, B, b.result.identity_id);
-  h.store.run("UPDATE users SET role='super_admin' WHERE id=?", A);
+  const sessionA = await createSession(h.store, A, a.result.identity_id), sessionB = await createSession(h.store, B, b.result.identity_id);
+  await seed(h.store, "UPDATE users SET role='super_admin' WHERE id=?", A);
   assert.equal((await admin('/api/identity/grants', 'POST', { principal_id: B, tenant_id: 'github.com:20', project_id: '201', capabilities: ['tasks.read'] })).status, 201);
   const superAdminUserReadsBefore = userReads(f, 42);
   await refresh.run();
@@ -151,7 +153,7 @@ test('the background refresh syncs installation member caches once per installat
   assert.deepEqual(derived(h, B), [], 'independent explicit delegation drops derived grants');
 
   // Even when a super_admin's derived grant is lapsed, unconfined console writes never wait on GitHub.
-  lapse(h, A);
+  await lapse(h, A);
   const sent = state.requests.length;
   assert.equal((await write(f, sessionA, '/api/identity/tenant', 'POST', { tenant_id: null })).status, 201);
   assert.equal((await write(f, sessionB, '/api/identity/tenant', 'POST', { tenant_id: null })).status, 201);
@@ -205,7 +207,7 @@ test('GitHub rate limits and 5xx outages pause the refresh and retain the last c
 
 test('webhook revocations still take effect at once, without asking GitHub', async t => {
   const f = await identityFixture(t), { h, state } = f, login = await f.login(), p = login.result.principal_id;
-  const credentials = session(h.store, p, login.result.identity_id);
+  const credentials = await createSession(h.store, p, login.result.identity_id);
   const hook = (event, delivery, payload) => h.hook(f.a.path, f.a.secret, delivery, payload, { 'X-GitHub-Event': event });
   assert.equal((await write(f, credentials)).status, 200);
   const sent = state.requests.length;
@@ -252,11 +254,11 @@ test('the full member-cache round is an eight-hour fallback, and an installation
   await refresh.runChanged();
   assert.equal(state.requests.length, sent);
   // A sync that changed the installation (its revision moved) refreshes it.
-  f.snapshot();
-  const revision = h.store.get("SELECT revision FROM github_installations WHERE ref='github.com/123/77'").revision;
+  await f.snapshot();
+  const revision = copyGet(h.store, "SELECT revision FROM github_installations WHERE ref='github.com/123/77'").revision;
   await refresh.runChanged();
   assert.equal(lookups(f) - before, 2);
-  assert.equal(h.store.get('SELECT installation_revision FROM github_installation_member_cache').installation_revision, revision);
+  assert.equal(copyGet(h.store, 'SELECT installation_revision FROM github_installation_member_cache').installation_revision, revision);
   await refresh.close();
 });
 
@@ -293,12 +295,12 @@ test('member-cache rounds reuse the read-only installation token while it lives,
   state.refused.add('fixture-installation-2');
   await refresh.run();
   assert.equal(minted(f), 3); assert.equal(revoked(f).length, 1, 'a refused token is not revoked');
-  assert.equal(h.store.get('SELECT last_error FROM github_installation_member_cache').last_error, null);
+  assert.equal(copyGet(h.store, 'SELECT last_error FROM github_installation_member_cache').last_error, null);
   assert.ok(usable(h, p).length > 0);
 
   // New account credentials retire the cached token: it is revoked, and the round mints from the new credentials.
-  const account = h.store.get('SELECT id,credentials FROM accounts WHERE id=?', f.a.id), aad = `account:${account.id}`;
-  h.store.run('UPDATE accounts SET credentials=? WHERE id=?', h.store.secrets.seal(h.store.secrets.open(account.credentials, aad), aad), account.id);
+  const account = copyGet(h.store, 'SELECT id,credentials FROM accounts WHERE id=?', f.a.id), aad = `account:${account.id}`;
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?', h.store.secrets.seal(h.store.secrets.open(account.credentials, aad), aad), account.id);
   sent = state.requests.length;
   await refresh.run();
   assert.equal(minted(f), 4); assert.deepEqual(revoked(f).slice(1), ['Bearer fixture-installation-3']);

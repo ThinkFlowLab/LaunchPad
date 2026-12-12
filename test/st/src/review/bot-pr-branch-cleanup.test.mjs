@@ -1,3 +1,4 @@
+import { copyGet, auditAll } from '../../../fixtures/identity-copies.mjs';
 // #1424: Controlled automatic cleanup of remote `bot/*` temporary branches after a Bot PR is merged
 // (immediate async deletion, non-blocking webhook) or closed unmerged (48-hour retention, cancelled on reopen),
 // driven by both webhooks and background reconcile/scanner sweeps, enforcing all strict ownership & live-check gates
@@ -23,7 +24,8 @@ import {
 import { githubWrite } from '../../../../dist/github/write.js';
 import { defaultPermissions, githubWriteTier } from '../../../../dist/roles/permissions.js';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
+import { seed } from '../../../fixtures/store.mjs';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -232,15 +234,15 @@ async function createCleanupFixture(t, { accountType = 'github_app', installatio
     : { type: 'bot_account' };
   const acc = await account(admin, accOverrides);
   await repository(admin, acc.id, '101');
-  h.store.run("UPDATE policies SET enabled=1,capability_ceiling=?,base_branch='main' WHERE repository_id='101'", ceiling);
-  h.store.run('INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, new Date(clock).toISOString());
+  await seed(h.store, "UPDATE policies SET enabled=1,capability_ceiling=?,base_branch='main' WHERE repository_id='101'", ceiling);
+  await seed(h.store, 'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, String(botActor.id), botActor.login, new Date(clock).toISOString());
 
   t.after(async () => {
     await awaitPendingBranchCleanups(h.store);
     await engine?.close();
   });
 
-  const seedBotPr = (number, {
+  const seedBotPr = async (number, {
     branch = `bot/issue-${number}`,
     headSha = oid('head', number, 1),
     baseRef = 'main',
@@ -275,25 +277,16 @@ async function createCleanupFixture(t, { accountType = 'github_app', installatio
     state.pulls.set(number, pr);
     if (headRepoId === 101) state.refs.set(branch, headSha);
     if (registerBotPr) {
-      h.store.run(
-        "INSERT OR REPLACE INTO bot_pull_requests VALUES('101',?,?,?,?,?,?,?,0)",
-        number,
-        String(pr.id),
-        String(author.id),
-        String(headRepoId),
-        branch,
-        headSha,
-        sourceTaskId,
-      );
+      await seed(h.store, "INSERT OR REPLACE INTO bot_pull_requests VALUES('101',?,?,?,?,?,?,?,0)", number, String(pr.id), String(author.id), String(headRepoId), branch, headSha, sourceTaskId);
     }
     if (registerBotBranch) {
-      h.store.run("INSERT OR REPLACE INTO bot_branches VALUES('101',?,?)", branch, sourceTaskId);
+      await seed(h.store, "INSERT OR REPLACE INTO bot_branches VALUES('101',?,?)", branch, sourceTaskId);
     }
     return pr;
   };
 
-  const prStateRow = number => h.store.get("SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=?", number);
-  const audits = () => h.store.all("SELECT action,resource_id FROM audit WHERE repository_id='101' AND action LIKE 'bot_pr.branch_%' ORDER BY rowid ASC").map(r => ({ ...r }));
+  const prStateRow = number => copyGet(h.store, "SELECT * FROM bot_pr_states WHERE repository_id='101' AND number=?", number);
+  const audits = async () => (await auditAll(h.store, "SELECT action,resource_id FROM audit WHERE repository_id='101' AND action LIKE 'bot_pr.branch_%' ORDER BY rowid ASC")).map(r => ({ ...r }));
 
   return {
     h,
@@ -312,8 +305,8 @@ async function createCleanupFixture(t, { accountType = 'github_app', installatio
 
 test('merged Bot PR deletes remote bot/* branch immediately & asynchronously without blocking webhook, mints single-use contents:write token and revokes it (github_app)', async t => {
   const f = await createCleanupFixture(t, { accountType: 'github_app' });
-  const pr = f.seedBotPr(88, { branch: 'bot/issue-42' });
-  syncBotPullRequestState(f.h.store, '101', pr);
+  const pr = await f.seedBotPr(88, { branch: 'bot/issue-42' });
+  await syncBotPullRequestState(f.h.store, '101', pr);
 
   // Hold GitHub DELETE open until after webhook HTTP 200 returns to prove webhook is never blocked.
   let releaseDelete;
@@ -376,20 +369,20 @@ test('merged Bot PR deletes remote bot/* branch immediately & asynchronously wit
   assert.ok(f.state.revokedTokens.includes(readMint.token), 'read installation token revoked in finally');
 
   // Local state: bot_pull_requests preserved, bot_branches cleaned, bot_pr_states updated, audit logged.
-  assert.ok(f.h.store.get("SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=88"), 'bot_pull_requests history preserved');
-  assert.equal(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-42'"), undefined, 'unreferenced bot_branches cleaned');
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=88"), 'bot_pull_requests history preserved');
+  assert.equal(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-42'"), undefined, 'unreferenced bot_branches cleaned');
   const st = f.prStateRow(88);
   assert.equal(st.state, 'closed');
   assert.equal(st.merged, 1);
   assert.equal(st.branch_cleanup_status, 'deleted');
   assert.equal(st.branch_cleanup_reason, 'merged');
   assert.equal(st.branch_delete_due_at, null);
-  assert.deepEqual(f.audits(), [{ action: 'bot_pr.branch_deleted', resource_id: 'pr#88:bot/issue-42' }]);
+  assert.deepEqual((await f.audits()), [{ action: 'bot_pr.branch_deleted', resource_id: 'pr#88:bot/issue-42' }]);
 });
 
 test('merged Bot PR deletes remote bot/* branch under bot_account without installation token revocation', async t => {
   const f = await createCleanupFixture(t, { accountType: 'bot_account' });
-  const pr = f.seedBotPr(91, { branch: 'bot/issue-91' });
+  const pr = await f.seedBotPr(91, { branch: 'bot/issue-91' });
   pr.state = 'closed';
   pr.merged = true;
   pr.merged_at = new Date(f.clock).toISOString();
@@ -414,7 +407,7 @@ test('merged Bot PR deletes remote bot/* branch under bot_account without instal
 test('unmerged closed Bot PR retains remote branch for exact 48h, survives restart, enforces live pr.closed_at, and deletes on expiry', async t => {
   const f = await createCleanupFixture(t, { accountType: 'github_app' });
   const closedAt = new Date(f.clock).toISOString();
-  const pr = f.seedBotPr(102, { branch: 'bot/issue-102' });
+  const pr = await f.seedBotPr(102, { branch: 'bot/issue-102' });
   pr.state = 'closed';
   pr.merged = false;
   pr.closed_at = closedAt;
@@ -443,7 +436,7 @@ test('unmerged closed Bot PR retains remote branch for exact 48h, survives resta
   assert.equal(f.state.refs.has('bot/issue-102'), true);
 
   // Even if local branch_delete_due_at is skewed earlier than live GitHub closed_at + 48h, live check refuses early delete and fixes due time.
-  f.h.store.run("UPDATE bot_pr_states SET branch_delete_due_at=? WHERE repository_id='101' AND number=102", f.clock - 1000);
+  await seed(f.h.store, "UPDATE bot_pr_states SET branch_delete_due_at=? WHERE repository_id='101' AND number=102", f.clock - 1000);
   await f.scanner.tick();
   assert.equal(f.state.deletes.length, 0, 'live closed_at check must prevent early deletion');
   assert.equal(f.prStateRow(102).branch_cleanup_status, 'pending');
@@ -463,8 +456,8 @@ test('unmerged closed Bot PR retains remote branch for exact 48h, survives resta
   assert.equal(f.state.deletes[0].branch, 'bot/issue-102');
   assert.equal(f.prStateRow(102).branch_cleanup_status, 'deleted');
   assert.equal(f.prStateRow(102).branch_cleanup_reason, 'closed_48h_expired');
-  assert.equal(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-102'"), undefined);
-  assert.ok(f.h.store.get("SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=102"));
+  assert.equal(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-102'"), undefined);
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=102"));
 });
 
 test('reopening a closed Bot PR within 48h cancels deletion via webhook AND via live check if reopen webhook was missed', async t => {
@@ -472,7 +465,7 @@ test('reopening a closed Bot PR within 48h cancels deletion via webhook AND via 
   const closedAt = new Date(f.clock).toISOString();
 
   // Case A: Reopen webhook arrives within 48h.
-  const prA = f.seedBotPr(110, { branch: 'bot/issue-110' });
+  const prA = await f.seedBotPr(110, { branch: 'bot/issue-110' });
   prA.state = 'closed';
   prA.merged = false;
   prA.closed_at = closedAt;
@@ -495,7 +488,7 @@ test('reopening a closed Bot PR within 48h cancels deletion via webhook AND via 
   assert.equal(stA.branch_cleanup_status, null);
 
   // Case B: Reopen webhook missed -> live check at 48h catches open state and cancels without deleting.
-  const prB = f.seedBotPr(111, { branch: 'bot/issue-111' });
+  const prB = await f.seedBotPr(111, { branch: 'bot/issue-111' });
   prB.state = 'closed';
   prB.merged = false;
   prB.closed_at = new Date(f.clock).toISOString();
@@ -514,16 +507,16 @@ test('reopening a closed Bot PR within 48h cancels deletion via webhook AND via 
   assert.equal(f.prStateRow(111).state, 'open');
   assert.equal(f.prStateRow(111).branch_cleanup_status, null);
   assert.equal(f.prStateRow(111).branch_delete_due_at, null);
-  const cancelAudits = f.audits().filter(a => a.action === 'bot_pr.branch_cleanup_cancelled');
+  const cancelAudits = (await f.audits()).filter(a => a.action === 'bot_pr.branch_cleanup_cancelled');
   assert.equal(cancelAudits.length, 2);
 });
 
 test('reconcile fallback detects missed close/merge webhooks and schedules or executes remote branch cleanup', async t => {
   const f = await createCleanupFixture(t);
-  const prMerged = f.seedBotPr(120, { branch: 'bot/issue-120' });
-  const prClosed = f.seedBotPr(121, { branch: 'bot/issue-121' });
-  syncBotPullRequestState(f.h.store, '101', prMerged);
-  syncBotPullRequestState(f.h.store, '101', prClosed);
+  const prMerged = await f.seedBotPr(120, { branch: 'bot/issue-120' });
+  const prClosed = await f.seedBotPr(121, { branch: 'bot/issue-121' });
+  await syncBotPullRequestState(f.h.store, '101', prMerged);
+  await syncBotPullRequestState(f.h.store, '101', prClosed);
 
   // Both PRs transition on GitHub WITHOUT delivering webhooks.
   prMerged.state = 'closed';
@@ -556,7 +549,7 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   const f = await createCleanupFixture(t);
 
   // 1. Human / non-Bot PR (not in bot_pull_requests): webhook ignored, zero deletes.
-  const humanPr = f.seedBotPr(200, {
+  const humanPr = await f.seedBotPr(200, {
     branch: 'alice/feature',
     author: f.state.humanActor,
     registerBotPr: false,
@@ -573,39 +566,39 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   assert.equal(f.state.refs.has('alice/feature'), true);
 
   // 2. Non-`bot/` branch even if somehow listed in bot_pull_requests.
-  const nonBotBranchPr = f.seedBotPr(201, { branch: 'feature/human-branch', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', nonBotBranchPr);
+  const nonBotBranchPr = await f.seedBotPr(201, { branch: 'feature/human-branch', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', nonBotBranchPr);
   const res201 = await cleanupBotPrBranch(f.h.store, '101', 201, { apiUrl: f.githubUrl });
   assert.equal(res201.status, 'skipped');
   assert.equal(res201.reason, 'invalid_or_protected_branch');
   assert.equal(f.state.refs.has('feature/human-branch'), true);
 
   // 3. Default branch (`main`) and PR base branch (even with `bot/` prefix).
-  const baseBranchPr = f.seedBotPr(202, { branch: 'bot/release-base', baseRef: 'bot/release-base', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', baseBranchPr);
+  const baseBranchPr = await f.seedBotPr(202, { branch: 'bot/release-base', baseRef: 'bot/release-base', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', baseBranchPr);
   const res202 = await cleanupBotPrBranch(f.h.store, '101', 202, { apiUrl: f.githubUrl });
   assert.equal(res202.status, 'skipped');
   assert.equal(res202.reason, 'invalid_or_protected_branch');
   assert.equal(f.state.refs.has('bot/release-base'), true);
 
   // 4. Cross-repository fork PR (`head_repository_id !== repository_id`).
-  const forkPr = f.seedBotPr(203, { branch: 'bot/fork-branch', headRepoId: 9999, prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', forkPr);
+  const forkPr = await f.seedBotPr(203, { branch: 'bot/fork-branch', headRepoId: 9999, prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', forkPr);
   const res203 = await cleanupBotPrBranch(f.h.store, '101', 203, { apiUrl: f.githubUrl });
   assert.equal(res203.status, 'skipped');
   assert.equal(res203.reason, 'cross_repository_head');
 
   // 5. Live author mismatch & live head_ref mismatch on GET /pulls/{n}.
-  const authorMismatchPr = f.seedBotPr(204, { branch: 'bot/issue-204', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', authorMismatchPr);
+  const authorMismatchPr = await f.seedBotPr(204, { branch: 'bot/issue-204', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', authorMismatchPr);
   authorMismatchPr.user = f.state.humanActor; // live GitHub says a human authored it
   const res204 = await cleanupBotPrBranch(f.h.store, '101', 204, { apiUrl: f.githubUrl });
   assert.equal(res204.status, 'skipped');
   assert.equal(res204.reason, 'pr_author_mismatch');
   assert.equal(f.state.refs.has('bot/issue-204'), true);
 
-  const headRefMismatchPr = f.seedBotPr(210, { branch: 'bot/issue-210', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', headRefMismatchPr);
+  const headRefMismatchPr = await f.seedBotPr(210, { branch: 'bot/issue-210', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', headRefMismatchPr);
   headRefMismatchPr.head = { ...headRefMismatchPr.head, ref: 'bot/renamed-210' };
   const res210 = await cleanupBotPrBranch(f.h.store, '101', 210, { apiUrl: f.githubUrl });
   assert.equal(res210.status, 'skipped');
@@ -613,21 +606,21 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   assert.equal(f.state.refs.has('bot/issue-210'), true);
 
   // 6. Remote HEAD SHA moved after PR closed (new commit pushed).
-  const movedHeadPr = f.seedBotPr(205, { branch: 'bot/issue-205', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', movedHeadPr);
+  const movedHeadPr = await f.seedBotPr(205, { branch: 'bot/issue-205', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', movedHeadPr);
   f.state.refs.set('bot/issue-205', oid('new-commit-after-close'));
   const res205 = await cleanupBotPrBranch(f.h.store, '101', 205, { apiUrl: f.githubUrl });
   assert.equal(res205.status, 'skipped');
   assert.equal(res205.reason, 'head_sha_changed');
   assert.equal(f.state.refs.has('bot/issue-205'), true);
-  assert.ok(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-205'"), 'bot_branches retained when skipped');
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-205'"), 'bot_branches retained when skipped');
 
   // 7. Another open PR on GitHub still uses the same branch (`GET /pulls?state=open&head=fixture:bot/issue-206`).
   const sharedHead = oid('shared-head-206');
-  const closedPr206 = f.seedBotPr(206, { branch: 'bot/issue-206', headSha: sharedHead, prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', closedPr206);
+  const closedPr206 = await f.seedBotPr(206, { branch: 'bot/issue-206', headSha: sharedHead, prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', closedPr206);
   // Open human/other PR on the same branch (not registered in bot_pull_requests so local check passes, live check catches it!).
-  f.seedBotPr(207, {
+  await f.seedBotPr(207, {
     branch: 'bot/issue-206',
     headSha: sharedHead,
     prState: 'open',
@@ -639,16 +632,15 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   assert.equal(res206.status, 'skipped');
   assert.equal(res206.reason, 'other_open_pr_exists');
   assert.equal(f.state.refs.has('bot/issue-206'), true);
-  assert.ok(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-206'"));
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-206'"));
 
   // 8. Active non-terminal local task bound to branch -> deferred, zero deletes; once task terminates -> deletes!
-  const activeTaskPr = f.seedBotPr(208, { branch: 'bot/issue-208', prState: 'closed', merged: true, sourceTaskId: 'task-active-208' });
-  f.h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at) VALUES('task-active-208','101','task.request','implementing','still active',208,'{}',?,?)",
+  const activeTaskPr = await f.seedBotPr(208, { branch: 'bot/issue-208', prState: 'closed', merged: true, sourceTaskId: 'task-active-208' });
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,created_at,updated_at) VALUES('task-active-208','101','task.request','implementing','still active',208,'{}',?,?)",
     new Date(f.clock).toISOString(),
     new Date(f.clock).toISOString(),
   );
-  syncBotPullRequestState(f.h.store, '101', activeTaskPr);
+  await syncBotPullRequestState(f.h.store, '101', activeTaskPr);
   const res208Deferred = await cleanupBotPrBranch(f.h.store, '101', 208, { apiUrl: f.githubUrl });
   assert.equal(res208Deferred.status, 'deferred');
   assert.equal(res208Deferred.reason, 'active_task_bound');
@@ -658,7 +650,7 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   assert.equal(f.state.deletes.length, 0, `expected zero deletes for unsafe cases, got: ${JSON.stringify(f.state.deletes)}`);
 
   // Now task-active-208 finishes and backoff elapses -> branch is cleanly deleted!
-  f.h.store.run("UPDATE tasks SET status='completed' WHERE id='task-active-208'");
+  await seed(f.h.store, "UPDATE tasks SET status='completed' WHERE id='task-active-208'");
   f.advance(2 * MINUTE);
   await f.scanner.tick();
   assert.equal(f.state.deletes.length, 1);
@@ -666,15 +658,15 @@ test('strict security boundaries block every unsafe deletion: non-bot PR, non-bo
   assert.equal(f.prStateRow(208).branch_cleanup_status, 'deleted');
 
   // 9. Remote branch already deleted (404 on GET /git/ref/heads/...) -> gracefully marked already_deleted & cleans bot_branches.
-  const gonePr = f.seedBotPr(209, { branch: 'bot/issue-209', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', gonePr);
+  const gonePr = await f.seedBotPr(209, { branch: 'bot/issue-209', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', gonePr);
   f.state.refs.delete('bot/issue-209');
   const res209 = await cleanupBotPrBranch(f.h.store, '101', 209, { apiUrl: f.githubUrl });
   assert.equal(res209.status, 'already_deleted');
   assert.equal(res209.reason, 'remote_branch_missing');
   assert.equal(f.prStateRow(209).branch_cleanup_status, 'already_deleted');
-  assert.equal(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-209'"), undefined);
-  assert.ok(f.h.store.get("SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=209"));
+  assert.equal(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/issue-209'"), undefined);
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_pull_requests WHERE repository_id='101' AND number=209"));
 });
 
 test('missing contents:write, disabled project, lowered capability_ceiling, and 422 protected branch record blocked status without infinite retries', async t => {
@@ -683,8 +675,8 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
     accountType: 'github_app',
     installationPermissions: { ...appPermissions, contents: 'read' },
   });
-  const prA = fNoWrite.seedBotPr(301, { branch: 'bot/issue-301', prState: 'closed', merged: true });
-  syncBotPullRequestState(fNoWrite.h.store, '101', prA);
+  const prA = await fNoWrite.seedBotPr(301, { branch: 'bot/issue-301', prState: 'closed', merged: true });
+  await syncBotPullRequestState(fNoWrite.h.store, '101', prA);
   await fNoWrite.scanner.tick();
   assert.equal(fNoWrite.state.deletes.length, 0);
   assert.equal(fNoWrite.prStateRow(301).branch_cleanup_status, 'blocked');
@@ -697,9 +689,9 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
 
   // B. Disabled project -> blocked with zero GitHub API calls.
   const fDisabled = await createCleanupFixture(t);
-  const prB = fDisabled.seedBotPr(302, { branch: 'bot/issue-302', prState: 'closed', merged: true });
-  fDisabled.h.store.run("UPDATE policies SET enabled=0 WHERE repository_id='101'");
-  syncBotPullRequestState(fDisabled.h.store, '101', prB);
+  const prB = await fDisabled.seedBotPr(302, { branch: 'bot/issue-302', prState: 'closed', merged: true });
+  await seed(fDisabled.h.store, "UPDATE policies SET enabled=0 WHERE repository_id='101'");
+  await syncBotPullRequestState(fDisabled.h.store, '101', prB);
   const reqBeforeDisabled = fDisabled.state.requests.length;
   await fDisabled.scanner.tick();
   assert.equal(fDisabled.state.requests.length, reqBeforeDisabled, 'disabled project must make zero GitHub calls');
@@ -708,8 +700,8 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
 
   // C. Lowered capability_ceiling ('comment') -> blocked with zero GitHub API calls.
   const fCeiling = await createCleanupFixture(t, { ceiling: 'comment' });
-  const prC = fCeiling.seedBotPr(303, { branch: 'bot/issue-303', prState: 'closed', merged: true });
-  syncBotPullRequestState(fCeiling.h.store, '101', prC);
+  const prC = await fCeiling.seedBotPr(303, { branch: 'bot/issue-303', prState: 'closed', merged: true });
+  await syncBotPullRequestState(fCeiling.h.store, '101', prC);
   const reqBeforeCeiling = fCeiling.state.requests.length;
   await fCeiling.scanner.tick();
   assert.equal(fCeiling.state.requests.length, reqBeforeCeiling, 'insufficient ceiling must make zero GitHub calls');
@@ -718,8 +710,8 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
 
   // D. Protected branch (HTTP 422 on DELETE) -> blocked cleanly, write token still revoked, no infinite retries.
   const f422 = await createCleanupFixture(t);
-  const prD = f422.seedBotPr(304, { branch: 'bot/issue-304', prState: 'closed', merged: true });
-  syncBotPullRequestState(f422.h.store, '101', prD);
+  const prD = await f422.seedBotPr(304, { branch: 'bot/issue-304', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f422.h.store, '101', prD);
   f422.state.deleteStatusOverride = () => ({ status: 422, body: { message: 'Reference cannot be updated (protected branch)' } });
   await f422.scanner.tick();
   assert.equal(f422.prStateRow(304).branch_cleanup_status, 'blocked');
@@ -730,8 +722,8 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
 
   // E. bot_account HTTP 403 on DELETE -> blocked as missing_contents_write without infinite retries.
   const fPat403 = await createCleanupFixture(t, { accountType: 'bot_account' });
-  const prE = fPat403.seedBotPr(305, { branch: 'bot/issue-305', prState: 'closed', merged: true });
-  syncBotPullRequestState(fPat403.h.store, '101', prE);
+  const prE = await fPat403.seedBotPr(305, { branch: 'bot/issue-305', prState: 'closed', merged: true });
+  await syncBotPullRequestState(fPat403.h.store, '101', prE);
   fPat403.state.deleteStatusOverride = () => ({ status: 403, body: { message: 'Must have push access to delete refs' } });
   await fPat403.scanner.tick();
   assert.equal(fPat403.prStateRow(305).branch_cleanup_status, 'blocked');
@@ -740,8 +732,8 @@ test('missing contents:write, disabled project, lowered capability_ceiling, and 
 
 test('transient 503 and rate-limit failures retry with backoff and succeed once recovered', async t => {
   const f = await createCleanupFixture(t);
-  const pr = f.seedBotPr(401, { branch: 'bot/issue-401', prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', pr);
+  const pr = await f.seedBotPr(401, { branch: 'bot/issue-401', prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', pr);
 
   let deleteCalls = 0;
   f.state.deleteStatusOverride = () => {
@@ -781,7 +773,7 @@ test('transient 503 and rate-limit failures retry with backoff and succeed once 
   assert.ok(after2.branch_delete_due_at >= f.clock + 5 * MINUTE);
 
   // Clear local rate-limit block window & advance past backoff -> Attempt 3 succeeds!
-  f.h.store.run("DELETE FROM github_rate_limits WHERE resource='core'");
+  await seed(f.h.store, "DELETE FROM github_rate_limits WHERE resource='core'");
   f.advance(5 * MINUTE);
   await f.scanner.tick();
   assert.equal(deleteCalls, 3);
@@ -794,11 +786,11 @@ test('transient 503 and rate-limit failures retry with backoff and succeed once 
 test('github_write PATCH close and PUT merge sync branch cleanup schedule, and deleteProjectRecords cleans extended rows', async t => {
   const f = await createCleanupFixture(t, { accountType: 'bot_account' });
   // Merging needs the merge tier (#1540).
-  f.h.store.run("UPDATE policies SET auto_merge_policy='allow_all',capability_ceiling='merge' WHERE repository_id='101'");
-  f.seedBotPr(501, { branch: 'bot/issue-501', prState: 'open' });
-  f.seedBotPr(502, { branch: 'bot/issue-502', prState: 'open' });
+  await seed(f.h.store, "UPDATE policies SET auto_merge_policy='allow_all',capability_ceiling='merge' WHERE repository_id='101'");
+  await f.seedBotPr(501, { branch: 'bot/issue-501', prState: 'open' });
+  await f.seedBotPr(502, { branch: 'bot/issue-502', prState: 'open' });
 
-  const repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   const role = defaultPermissions('manager', 'controller');
   const write = args => githubWrite({
     store: f.h.store,
@@ -834,82 +826,76 @@ test('github_write PATCH close and PUT merge sync branch cleanup schedule, and d
   assert.equal(f.state.refs.has('bot/issue-501'), true, 'PR #501 branch retained during 48h window');
 
   // 3. Project deletion cleans up bot_pr_states, bot_pull_requests, and bot_branches cleanly.
-  deleteProjectRecords(f.h.store, '101', { files: false });
-  assert.equal(f.h.store.get("SELECT count(*) n FROM bot_pr_states WHERE repository_id='101'").n, 0);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM bot_branches WHERE repository_id='101'").n, 0);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM bot_pull_requests WHERE repository_id='101'").n, 0);
+  await removeProjectRecords(f.h.store, '101', { files: false });
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM bot_pr_states WHERE repository_id='101'").n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM bot_branches WHERE repository_id='101'").n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM bot_pull_requests WHERE repository_id='101'").n, 0);
 });
 
 test('F1 bounded legacy backfill deletes pre-existing closed/merged Bot PR branches in one pass, respects 48h retention, caps per-tick batch size, and handles missing state rows safely', async t => {
   const f = await createCleanupFixture(t, { accountType: 'github_app' });
-  const seedLegacyClosedRow = (pr, { baseRef = 'main' } = {}) => {
+  const seedLegacyClosedRow = async (pr, { baseRef = 'main' } = {}) => {
     // Simulate a pre-#1424 closed row in bot_pr_states (branch_cleanup_status IS NULL, merged = 0, closed_at = NULL).
-    f.h.store.run(
-      `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at)
-       VALUES('101',?,'closed',0,?,?,?,0,'clean',?,?)`,
-      pr.number,
-      baseRef,
-      f.state.baseSha,
-      pr.head.sha,
-      pr.title,
-      new Date(f.clock - 72 * HOUR).toISOString(),
-    );
+    await seed(f.h.store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,updated_at)
+       VALUES('101',?,'closed',0,?,?,?,0,'clean',?,?)`, pr.number, baseRef, f.state.baseSha, pr.head.sha, pr.title, new Date(f.clock - 72 * HOUR).toISOString());
   };
 
   // 1. Legacy closed & merged PR (like production lingering bot/* branches): must be backfilled AND deleted in ONE scanner.tick()!
-  const legacyMerged = f.seedBotPr(601, {
+  const legacyMerged = await f.seedBotPr(601, {
     branch: 'bot/legacy-merged-601',
     prState: 'closed',
     merged: true,
     closedAt: new Date(f.clock - 10 * 24 * HOUR).toISOString(),
   });
-  seedLegacyClosedRow(legacyMerged);
+  await seedLegacyClosedRow(legacyMerged);
 
   // 2. Legacy closed unmerged PR closed only 10h ago: must be backfilled with closed_at + 48h and retained for remaining 38h.
   const closed10hAgo = new Date(f.clock - 10 * HOUR).toISOString();
-  const legacyRecentClosed = f.seedBotPr(602, {
+  const legacyRecentClosed = await f.seedBotPr(602, {
     branch: 'bot/legacy-recent-602',
     prState: 'closed',
     merged: false,
     closedAt: closed10hAgo,
   });
-  seedLegacyClosedRow(legacyRecentClosed);
+  await seedLegacyClosedRow(legacyRecentClosed);
 
   // 3. Legacy closed unmerged PR closed 72h ago (>48h): must be backfilled AND deleted in ONE pass.
   const closed72hAgo = new Date(f.clock - 72 * HOUR).toISOString();
-  const legacyOldClosed = f.seedBotPr(603, {
+  const legacyOldClosed = await f.seedBotPr(603, {
     branch: 'bot/legacy-old-603',
     prState: 'closed',
     merged: false,
     closedAt: closed72hAgo,
   });
-  seedLegacyClosedRow(legacyOldClosed);
+  await seedLegacyClosedRow(legacyOldClosed);
 
   // 4. Legacy closed PR whose live author is a human (ownership mismatch): safely skipped, branch preserved.
-  const legacyMismatch = f.seedBotPr(604, {
+  const legacyMismatch = await f.seedBotPr(604, {
     branch: 'bot/legacy-mismatch-604',
     prState: 'closed',
     merged: true,
   });
-  seedLegacyClosedRow(legacyMismatch);
+  await seedLegacyClosedRow(legacyMismatch);
   legacyMismatch.user = f.state.humanActor;
 
   // 5. Legacy closed PR on a non-bot branch: skipped locally with zero GitHub calls.
-  const legacyNonBot = f.seedBotPr(605, {
+  const legacyNonBot = await f.seedBotPr(605, {
     branch: 'feature/human-legacy-605',
     prState: 'closed',
     merged: true,
   });
-  seedLegacyClosedRow(legacyNonBot);
+  await seedLegacyClosedRow(legacyNonBot);
 
   // Enforce bounded per-tick cap = 2 so the 5 legacy rows drain over 3 ticks (2 + 2 + 1).
   setBotPrBranchCleanupConfigForTest({ now: () => f.clock, legacyBatchLimit: 2 });
 
   // Tick 1: processes #601 and #602 only; #603..#605 remain untouched (NULL).
   await f.scanner.tick();
-  assert.equal(f.state.refs.has('bot/legacy-merged-601'), false, '#601 legacy merged branch deleted in one pass');
+  assert.equal(f.state.refs.has('bot/legacy-merged-601'), false, '#601 legacy merged branch deleted in one pass: ' + JSON.stringify({
+    state: f.prStateRow(601)?.branch_cleanup_status, reason: f.prStateRow(601)?.branch_cleanup_reason,
+  }));
   assert.equal(f.prStateRow(601).branch_cleanup_status, 'deleted');
-  assert.equal(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/legacy-merged-601'"), undefined);
+  assert.equal(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/legacy-merged-601'"), undefined);
   assert.equal(f.state.refs.has('bot/legacy-recent-602'), true, '#602 retained within 48h window');
   assert.equal(f.prStateRow(602).branch_cleanup_status, 'pending');
   assert.equal(f.prStateRow(602).branch_delete_due_at, Date.parse(closed10hAgo) + 48 * HOUR);
@@ -947,7 +933,7 @@ test('F1 bounded legacy backfill deletes pre-existing closed/merged Bot PR branc
   assert.equal(f.prStateRow(602).branch_cleanup_status, 'deleted');
 
   // Verify audit trail recorded legacy backfill events.
-  const backfillAudits = f.audits().filter(a => a.action === 'bot_pr.branch_cleanup_backfilled');
+  const backfillAudits = (await f.audits()).filter(a => a.action === 'bot_pr.branch_cleanup_backfilled');
   assert.deepEqual(backfillAudits.map(a => a.resource_id), [
     'pr#601:bot/legacy-merged-601:merged',
     'pr#602:bot/legacy-recent-602:closed_retention_wait',
@@ -956,8 +942,8 @@ test('F1 bounded legacy backfill deletes pre-existing closed/merged Bot PR branc
 
   // 6. Legacy bot_pull_requests rows with MISSING bot_pr_states row (s.number IS NULL) on standalone cleanupDueBotPrBranches:
   //    merged PR is backfilled & deleted in one call; still-open PR is synced as state='open' and never deleted.
-  f.seedBotPr(606, { branch: 'bot/legacy-missing-merged-606', prState: 'closed', merged: true });
-  f.seedBotPr(607, { branch: 'bot/legacy-missing-open-607', prState: 'open', merged: false });
+  await f.seedBotPr(606, { branch: 'bot/legacy-missing-merged-606', prState: 'closed', merged: true });
+  await f.seedBotPr(607, { branch: 'bot/legacy-missing-open-607', prState: 'open', merged: false });
   assert.equal(f.prStateRow(606), undefined);
   assert.equal(f.prStateRow(607), undefined);
 
@@ -969,9 +955,9 @@ test('F1 bounded legacy backfill deletes pre-existing closed/merged Bot PR branc
   assert.equal(f.prStateRow(607).branch_cleanup_status, null);
 
   // 7. Sub-`develop` ceiling repo makes zero GitHub calls during legacy backfill.
-  f.h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
-  const legacyBlockedRepoPr = f.seedBotPr(608, { branch: 'bot/legacy-ceiling-608', prState: 'closed', merged: true });
-  seedLegacyClosedRow(legacyBlockedRepoPr);
+  await seed(f.h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  const legacyBlockedRepoPr = await f.seedBotPr(608, { branch: 'bot/legacy-ceiling-608', prState: 'closed', merged: true });
+  await seedLegacyClosedRow(legacyBlockedRepoPr);
   const reqsBeforeCeilingSkip = f.state.requests.length;
   const skippedSummary = await backfillLegacyBotPrBranchCleanup(f.h.store, f.githubUrl, { now: () => f.clock });
   assert.equal(skippedSummary.inspected, 0);
@@ -981,11 +967,11 @@ test('F1 bounded legacy backfill deletes pre-existing closed/merged Bot PR branc
 
 test('F2 refuses deleting a closed Bot PR branch that is the base of another open stacked PR', async t => {
   const f = await createCleanupFixture(t, { accountType: 'github_app' });
-  const parentPr = f.seedBotPr(701, { branch: 'bot/stacked-parent-701', prState: 'closed', merged: false, closedAt: new Date(f.clock - 72 * HOUR).toISOString() });
-  syncBotPullRequestState(f.h.store, '101', parentPr);
+  const parentPr = await f.seedBotPr(701, { branch: 'bot/stacked-parent-701', prState: 'closed', merged: false, closedAt: new Date(f.clock - 72 * HOUR).toISOString() });
+  await syncBotPullRequestState(f.h.store, '101', parentPr);
 
   // Stacked open human PR targeting `bot/stacked-parent-701` as its base (not in bot_pull_requests so live check must catch it).
-  f.seedBotPr(702, {
+  await f.seedBotPr(702, {
     branch: 'alice/stacked-child-702',
     baseRef: 'bot/stacked-parent-701',
     author: f.state.humanActor,
@@ -1002,7 +988,7 @@ test('F2 refuses deleting a closed Bot PR branch that is the base of another ope
   assert.equal(f.state.tokenMints.some(m => m.permissions.contents === 'write'), false, 'no write token minted when live base check fails');
   assert.equal(f.prStateRow(701).branch_cleanup_status, 'skipped');
   assert.equal(f.prStateRow(701).branch_cleanup_reason, 'other_open_pr_uses_branch_as_base');
-  assert.ok(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/stacked-parent-701'"));
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/stacked-parent-701'"));
 });
 
 test('F3 post-delete read-only verification detects a racing push recreating the branch and defers retry instead of falsely marking deleted', async t => {
@@ -1010,8 +996,8 @@ test('F3 post-delete read-only verification detects a racing push recreating the
 
   // Case A: Racing push recreates branch with the SAME head SHA right after DELETE -> stays pending, then cleanly deleted on retry.
   const sameShaHead = oid('race-same-sha', 801);
-  const prA = f.seedBotPr(801, { branch: 'bot/race-same-801', headSha: sameShaHead, prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', prA);
+  const prA = await f.seedBotPr(801, { branch: 'bot/race-same-801', headSha: sameShaHead, prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', prA);
 
   let recreatedOnceA = false;
   f.state.onAfterDelete = branch => {
@@ -1028,7 +1014,7 @@ test('F3 post-delete read-only verification detects a racing push recreating the
   assert.equal(afterRaceA.branch_cleanup_reason, 'branch_recreated_after_delete');
   assert.equal(afterRaceA.branch_cleanup_attempts, 1);
   assert.equal(afterRaceA.branch_delete_due_at, f.clock + MINUTE);
-  assert.ok(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/race-same-801'"), 'bot_branches retained while pending');
+  assert.ok(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/race-same-801'"), 'bot_branches retained while pending');
 
   // After 1m backoff, second pass deletes and post-delete GET returns 404 -> terminal deleted!
   f.advance(MINUTE);
@@ -1036,11 +1022,11 @@ test('F3 post-delete read-only verification detects a racing push recreating the
   assert.equal(f.state.deletes.filter(d => d.branch === 'bot/race-same-801').length, 2);
   assert.equal(f.state.refs.has('bot/race-same-801'), false);
   assert.equal(f.prStateRow(801).branch_cleanup_status, 'deleted');
-  assert.equal(f.h.store.get("SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/race-same-801'"), undefined);
+  assert.equal(copyGet(f.h.store, "SELECT * FROM bot_branches WHERE repository_id='101' AND branch='bot/race-same-801'"), undefined);
 
   // Case B: Racing push pushes a NEW commit SHA right after DELETE -> stays pending, then safely skipped (`head_sha_changed`) on retry!
-  const prB = f.seedBotPr(802, { branch: 'bot/race-new-802', headSha: oid('race-old', 802), prState: 'closed', merged: true });
-  syncBotPullRequestState(f.h.store, '101', prB);
+  const prB = await f.seedBotPr(802, { branch: 'bot/race-new-802', headSha: oid('race-old', 802), prState: 'closed', merged: true });
+  await syncBotPullRequestState(f.h.store, '101', prB);
 
   const newerSha = oid('race-new-commit', 802);
   let recreatedOnceB = false;

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Projects } from '../../../manager/projects.mjs';
 import { AssistantComputers } from '../../../manager/assistant-computers.mjs';
+import { managerDatabase } from '../../fixtures/manager-database.mjs';
 
 function makeDockerMock({ volumeNameByTarget = {} } = {}) {
   const containers = new Map();
@@ -111,23 +112,25 @@ test('manager mounts project-tools read-only subpath, reports tools_pending, rot
 
   const docker = makeDockerMock({ volumeNameByTarget: { [ptRoot]: 'bot_project-tools' } });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'testdep',
     image: 'test/project:local',
     tools: null,
     projectTools: ptRoot,
   });
+  projects.db.beforeClose(() => projects.trajectories.settle());
 
   await projects.register('101');
-  let desc = projects.describe('101');
+  let desc = (await projects.describe('101'));
   assert.equal(desc.computer.tools_revision, null);
   assert.equal(desc.computer.applied_tools_revision, null);
   assert.equal(desc.computer.tools_pending, false);
   assert.equal(docker.createdConfigs.at(-1).body.HostConfig.Mounts.some(m => m.Target === '/opt/project-tools'), false);
 
   // Set desired tools revision 1 without interrupting running container
-  desc = projects.setToolsRevision('101', 1);
+  desc = (await projects.setToolsRevision('101', 1));
   assert.equal(desc.computer.tools_revision, 1);
   assert.equal(desc.computer.applied_tools_revision, null);
   assert.equal(desc.computer.tools_pending, true);
@@ -135,7 +138,7 @@ test('manager mounts project-tools read-only subpath, reports tools_pending, rot
 
   // Idle refresh switches container to rev-1 read-only subpath mount
   await projects.operate('101', 'refresh', { operation_id: 'a'.repeat(48), generation: 1 });
-  desc = projects.describe('101');
+  desc = (await projects.describe('101'));
   assert.equal(desc.computer.applied_tools_revision, 1);
   assert.equal(desc.computer.tools_pending, false);
   const m1 = docker.createdConfigs.at(-1).body.HostConfig.Mounts.find(m => m.Target === '/opt/project-tools');
@@ -146,25 +149,25 @@ test('manager mounts project-tools read-only subpath, reports tools_pending, rot
     ReadOnly: true,
     VolumeOptions: { NoCopy: true, Subpath: '101/rev-1' },
   });
-  assert.deepEqual(projects.activeProjectToolMounts().mounts, [{ repository_id: '101', revision: 1, kind: 'project' }]);
+  assert.deepEqual((await projects.activeProjectToolMounts()).mounts, [{ repository_id: '101', revision: 1, kind: 'project' }]);
 
   // Rotate to rev-2 on idle refresh
-  projects.setToolsRevision('101', 2);
-  assert.equal(projects.describe('101').computer.tools_pending, true);
+  await projects.setToolsRevision('101', 2);
+  assert.equal((await projects.describe('101')).computer.tools_pending, true);
   await projects.operate('101', 'refresh', { operation_id: 'b'.repeat(48), generation: 1 });
   const m2 = docker.createdConfigs.at(-1).body.HostConfig.Mounts.find(m => m.Target === '/opt/project-tools');
   assert.equal(m2.VolumeOptions.Subpath, '101/rev-2');
 
   // Clear revision -> unmount /opt/project-tools on idle refresh
-  projects.setToolsRevision('101', null);
-  assert.equal(projects.describe('101').computer.tools_pending, true);
+  await projects.setToolsRevision('101', null);
+  assert.equal((await projects.describe('101')).computer.tools_pending, true);
   await projects.operate('101', 'refresh', { operation_id: 'c'.repeat(48), generation: 1 });
-  assert.equal(projects.describe('101').computer.tools_pending, false);
+  assert.equal((await projects.describe('101')).computer.tools_pending, false);
   assert.equal(docker.createdConfigs.at(-1).body.HostConfig.Mounts.some(m => m.Target === '/opt/project-tools'), false);
 
   // Symlinked rev dir must be refused
   await symlink(join(ptRoot, '101', 'rev-1'), join(ptRoot, '101', 'rev-9'));
-  projects.setToolsRevision('101', 9);
+  await projects.setToolsRevision('101', 9);
   await assert.rejects(
     () => projects.operate('101', 'refresh', { operation_id: 'd'.repeat(48), generation: 1 }),
     err => err?.message === 'project_tools_revision_missing',
@@ -189,13 +192,15 @@ test('group assistant mounts authorized project tools read-only and rotates only
     },
   });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'testdep',
     image: 'test/project:local',
     tools: null,
     projectTools: ptRoot,
   });
+  projects.db.beforeClose(() => projects.trajectories.settle());
   const assistants = new AssistantComputers({
     docker,
     db: projects.db,
@@ -224,7 +229,7 @@ test('group assistant mounts authorized project tools read-only and rotates only
     ReadOnly: true,
     VolumeOptions: { NoCopy: true, Subpath: '101/rev-1' },
   });
-  assert.deepEqual(projects.activeProjectToolMounts(assistants).mounts, [
+  assert.deepEqual((await projects.activeProjectToolMounts(assistants)).mounts, [
     { repository_id: '101', revision: 1, kind: 'assistant', owner },
   ]);
 
@@ -285,7 +290,7 @@ test('group assistant mounts authorized project tools read-only and rotates only
   });
   assert.equal(acqDegraded.state, 'ready');
   assert.equal(docker.createdConfigs.at(-1).body.HostConfig.Mounts.some(m => m.Target.startsWith('/opt/project-tools/')), false);
-  assert.deepEqual(projects.activeProjectToolMounts(degradedAssistants).mounts, []);
+  assert.deepEqual((await projects.activeProjectToolMounts(degradedAssistants)).mounts, []);
 });
 
 test('manager mounts model-gateway read-only on project and assistant computers and recreates stale containers missing it', async t => {
@@ -305,13 +310,15 @@ test('manager mounts model-gateway read-only on project and assistant computers 
     },
   });
   const projects = new Projects({
-    database: join(dir, 'manager.sqlite'),
+    db: await managerDatabase(t),
+    data: dir,
     docker,
     deployment: 'testdep',
     image: 'test/project:local',
     tools: null,
     modelGateway: mgwRoot,
   });
+  projects.db.beforeClose(() => projects.trajectories.settle());
 
   // 1. Project computer gets read-only /run/model-gateway mount.
   await projects.register('101');

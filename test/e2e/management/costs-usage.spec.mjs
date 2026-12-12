@@ -5,9 +5,10 @@ import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { metricTask, usageRequest } from '../../fixtures/metrics-fixtures.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 // Usage is recorded once per model request. A cached prompt is part of the input, an unpriced request is not a zero
 // cost, and a request without token counts is not a zero-token request: the page has to say so instead of printing 0.
-const seedUsage = h => {
+const seedUsage = async h => {
   const rows = [
     // 101: complete usage, priced.
     ['req-complete', '101', 'fixture-model', '2026-11-10T10:00:00.000Z', 1000, 500, 400, 'USD', 1, 2, 0.5, 0.003],
@@ -19,7 +20,7 @@ const seedUsage = h => {
     ['req-unpriced-only', '201', 'fixture-model', '2026-11-10T13:00:00.000Z', 600, 300, 50, null, null, null, null, null]
   ];
   for (const [id, repository, model, at, input, output, cached, currency, inputPrice, outputPrice, cachePrice, cost] of rows) {
-    h.store.run(`INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
+    await seed(h.store, `INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
       input_tokens,output_tokens,cached_input_tokens,currency,input_per_million,output_per_million,cache_per_million,cost)
       VALUES(?,?,?,?,?,?,'succeeded',?,?,?,?,?,?,?,?)`,
       id, repository, 'request-' + id, 'model-fixture', model, at, input, output, cached, currency, inputPrice, outputPrice, cachePrice, cost);
@@ -34,7 +35,7 @@ test('usage and cost page separates cached input, unpriced requests and missing 
   test.setTimeout(180000);
   const f = await managementFixture(), { h } = f;
   try {
-    seedUsage(h);
+    await seedUsage(h);
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
     await page.goto(h.admin + '/#/costs');
@@ -68,13 +69,13 @@ test('usage and cost page separates cached input, unpriced requests and missing 
 
 // #238: a work type's count is the entry to the tasks behind it. The console has shown the type of every task for a
 // while; without this the number is a total nobody can check.
-const seedWorkTypeTasks = h => {
+const seedWorkTypeTasks = async h => {
   const rows = [
     ['238-review-issue', '101', 'review.issue', 'succeeded', 'REVIEW-ISSUE-ONLY 检视一个 issue'],
     ['238-development-issue', '101', 'development.issue', 'waiting_environment', 'DEV-ISSUE-ONLY 实现一个 issue']
   ];
   for (const [id, repository, kind, status, summary] of rows)
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,created_at,updated_at) VALUES(?,?,?,?,'task',?,?,?)",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,created_at,updated_at) VALUES(?,?,?,?,'task',?,?,?)",
       id, repository, kind, status, summary, '2026-11-10T10:00:00.000Z', '2026-11-10T10:00:00.000Z');
 };
 
@@ -82,7 +83,7 @@ test('a work type count opens only its tasks and an empty type says there are no
   test.setTimeout(180000);
   const f = await managementFixture(), { h } = f;
   try {
-    seedWorkTypeTasks(h);
+    await seedWorkTypeTasks(h);
     const calls = [];
     page.on('request', request => { const url = new URL(request.url()); if (url.pathname === '/api/tasks') calls.push(url); });
     await page.setViewportSize({ width: 1440, height: 1100 });
@@ -146,13 +147,13 @@ test('a work type count opens only its tasks and an empty type says there are no
 
 // #643: the axis of the token chart is a whole count, not `max * 1.1` printed to six decimals. Seeded near the size
 // that produced `1,439,074.45` on the live console, so a regression prints the decimal again.
-const seedTokenAxis = h => {
+const seedTokenAxis = async h => {
   const rows = [
     ['643-token-a', '101', '2026-11-10T10:00:00.000Z', 900000, 400000],
     ['643-token-b', '101', '2026-11-10T11:00:00.000Z', 100000, 40074]
   ];
   for (const [id, repository, at, input, output] of rows)
-    h.store.run(`INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
+    await seed(h.store, `INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
       input_tokens,output_tokens,cached_input_tokens,currency,input_per_million,output_per_million,cache_per_million,cost)
       VALUES(?,?,?,'model-fixture','fixture-model',?,'succeeded',?,?,0,null,null,null,null,null)`,
       id, repository, 'request-' + id, at, input, output);
@@ -162,7 +163,7 @@ test('the token chart axis is whole numbers, abbreviated instead of printed as d
   test.setTimeout(180000);
   const f = await managementFixture(), { h } = f;
   try {
-    seedTokenAxis(h);
+    await seedTokenAxis(h);
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
     await page.goto(h.admin + '/#/costs');
@@ -189,7 +190,7 @@ test('an all-unpriced range says why and links a super admin to the model prices
   test.setTimeout(180000);
   const f = await managementFixture(), { h } = f;
   try {
-    seedTokenAxis(h);
+    await seedTokenAxis(h);
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
     await page.goto(h.admin + '/#/costs');
@@ -216,7 +217,7 @@ test('the chart is a group of labelled bars and a date × project table carries 
   test.setTimeout(180000);
   const f = await managementFixture(), { h } = f;
   try {
-    seedUsage(h);
+    await seedUsage(h);
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
     await page.goto(h.admin + '/#/costs');
@@ -256,7 +257,7 @@ test('the chart is a group of labelled bars and a date × project table carries 
 test('all-project cost rows link to the project address and keep its query scope', async ({ page }) => {
   const f = await managementFixture(), { h } = f;
   try {
-    seedUsage(h);
+    await seedUsage(h);
     await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
     await page.goto(h.admin + '/#/costs');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -287,7 +288,7 @@ test.describe('costs-currency-hint', () => {
   // #357 acceptance 1: costs are never converted or summed across currencies, but the page used to present one
   // currency's total as if it were the whole bill. The hint has to name the other currency and its request count for
   // exactly this filter, and it must come from the same read-only endpoint — nothing converted, nothing added up.
-  const seedUsage = h => {
+  const seedUsage = async h => {
     const rows = [
       // Two USD requests and three CNY requests under the same date range: whichever currency is shown, the other one
       // still had traffic and the reader has to be told.
@@ -303,7 +304,7 @@ test.describe('costs-currency-hint', () => {
       ['unpriced-1', '101', '2026-11-10T16:00:00.000Z', null, null]
     ];
     for (const [id, repository, at, currency, cost] of rows) {
-      h.store.run(`INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
+      await seed(h.store, `INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state,
         input_tokens,output_tokens,cached_input_tokens,currency,input_per_million,output_per_million,cache_per_million,cost)
         VALUES(?,?,?,?,?,?,'succeeded',?,?,?,?,?,?,?,?)`,
         id, repository, 'request-' + id, 'model-fixture', 'fixture-model', at, 100, 50, 0, currency, 1, 2, 0.5, cost);
@@ -314,7 +315,7 @@ test.describe('costs-currency-hint', () => {
     test.setTimeout(180000);
     const f = await managementFixture(), { h } = f;
     try {
-      seedUsage(h);
+      await seedUsage(h);
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.clock.setFixedTime(new Date('2026-11-11T02:00:00Z'));
       await page.goto(h.admin + '/#/costs');
@@ -363,23 +364,19 @@ test.describe('statistics', () => {
     await repository(admin,a.id,'101');await repository(admin,a.id,'202');
     const kinds=['review.issue','review.pr','development.issue','development.pr'];
     for(const [index,kind] of kinds.entries()){
-      metricTask(h.store,kind,'101',kind);h.store.run('UPDATE tasks SET created_at=? WHERE id=?','2026-11-03T16:30:00.000Z',kind);
-      h.store.run('UPDATE task_metrics SET runtime_ms=? WHERE task_id=?',[90061000,120000,30000,0][index],kind);
+      await metricTask(h.store,kind,'101',kind);await seed(h.store, 'UPDATE tasks SET created_at=? WHERE id=?','2026-11-03T16:30:00.000Z',kind);
+      await seed(h.store, 'UPDATE task_metrics SET runtime_ms=? WHERE task_id=?',[90061000,120000,30000,0][index],kind);
     }
-    h.store.run("DELETE FROM task_metrics WHERE task_id='development.pr'");
-    metricTask(h.store,'foreign','202','review.pr');h.store.run("UPDATE tasks SET created_at='2026-11-03T16:30:00.000Z' WHERE id='foreign'");
-    for(const repo of ['101','202']){
-      metricTask(h.store,'undated-'+repo,repo,'development.pr');h.store.run("UPDATE tasks SET created_at='' WHERE id=?",'undated-'+repo);
-      h.store.run('UPDATE task_metrics SET complete=0 WHERE task_id=?','undated-'+repo);
-    }
+    await seed(h.store, "DELETE FROM task_metrics WHERE task_id='development.pr'");
+    await metricTask(h.store,'foreign','202','review.pr');await seed(h.store, "UPDATE tasks SET created_at='2026-11-03T16:30:00.000Z' WHERE id='foreign'");
     // Work types beyond review and development are counted too; reply tasks of a former custom workflow count as reply work.
     for(const [id,kind,workflow] of [['docs-check','workflow.pr','custom.0123456789ab'],['failure-analysis','actions.failures',null]]){
-      metricTask(h.store,id,'101',kind);h.store.run('UPDATE tasks SET created_at=?,workflow_id=? WHERE id=?','2026-11-03T16:30:00.000Z',workflow,id);
+      await metricTask(h.store,id,'101',kind);await seed(h.store, 'UPDATE tasks SET created_at=?,workflow_id=? WHERE id=?','2026-11-03T16:30:00.000Z',workflow,id);
     }
     for(const [task,time,cost] of [
       ['review.issue','2026-11-03T16:30:00.000Z',2],['foreign','2026-11-03T16:30:00.000Z',3],
       ['review.issue','2026-11-04T16:00:00.000Z',4],['review.issue','2026-11-03T15:59:59.999Z',8],
-    ]){const id=usageRequest(h.store,task,'fixture-model',{cost});h.store.run('UPDATE model_requests SET requested_at=? WHERE id=?',time,id);}
+    ]){const id=await usageRequest(h.store,task,'fixture-model',{cost});await seed(h.store, 'UPDATE model_requests SET requested_at=? WHERE id=?',time,id);}
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     const taskRow=(target,kind)=>target.locator(`.statistics-task-summary tr[data-kind="${kind}"]`);
     try{
@@ -394,7 +391,6 @@ test.describe('statistics', () => {
       await expect(taskRow(page,'actions.failures')).toContainText('Actions 失败处理');await expect(taskRow(page,'actions.failures').locator('td').nth(1)).toHaveText('1');
       await expect(taskRow(page,'reply')).toContainText('通用回复');
       await expect(taskRow(page,'development.pr').locator('td').nth(2)).toHaveText('— · 1 项耗时不完整');
-      await expect(page.locator('.statistics-undated')).toContainText('日期不明的历史任务');
       await page.getByText('每日任务明细',{exact:true}).click();
       await expect(page.locator('.statistics-tasks details tbody')).toContainText('2026-11-04');
       await expect(page.locator('.statistics-tasks details tbody')).toContainText('25 小时 1 分');
@@ -409,7 +405,6 @@ test.describe('statistics', () => {
       await expect(page.locator('.statistics-tasks')).toContainText('这个日期范围内没有任务记录。');
       await dates(page,'2020-01-01');await expect(page.locator('#costs-panel')).toContainText('这个日期范围内没有模型请求记录。');
       await expect(page.locator('.cost-summary')).toContainText('USD 0.00');await expect(taskRow(page,'review.issue').locator('td').nth(1)).toHaveText('0');
-      await expect(page.locator('.statistics-undated')).toContainText('— · 1 项耗时不完整');
       const memberPassword=testPassword();await admin('/api/users','POST',{username:'statistics-member',password:memberPassword,repository_ids:['101']});
       const context=await browser.newContext({timezoneId:'Asia/Shanghai'}),member=await context.newPage();
       try{

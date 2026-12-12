@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { managementFixture, command } from '../../fixtures/management-fixture.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #355 slice A: a receipt page that says what a repeat submission would do (the idempotency key), what the command
 // affects, and keeps the outcome of a successful, a failed and an unconfirmed command in their own sections instead of
 // one block that means all three. Read-only, like the page itself: nothing here re-runs or reconciles a command.
@@ -67,7 +69,7 @@ test('a receipt shows the idempotency key with what a repeat submission does, an
 test('a failed command keeps its refusal in the failure section, apart from the success words', async ({ page }) => {
   const f = await managementFixture();
   try {
-    f.h.store.run("UPDATE tasks SET status='completed' WHERE id='blocked'");
+    await seed(f.h.store, "UPDATE tasks SET status='completed' WHERE id='blocked'");
     const receipt = (await command(f.admin, 'task.pause', { project_id: '101', task_id: 'blocked' }, {})).value;
     expect(receipt.state).toBe('failed');
     await login(page, f);
@@ -89,7 +91,7 @@ test('an unconfirmed command has its own section, and a recorded impact is shown
   const f = await managementFixture();
   try {
     const unknown = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Unconfirmed prompt.' })).value;
-    f.h.store.run("UPDATE management_commands SET state='unknown', result=? WHERE id=?", JSON.stringify({ error: 'external_result_unknown', effect: 'future_tasks', impact: '之后的新任务会使用这段提示词。', notice: '这条 notice 应该让位给 result.impact。' }), unknown.id);
+    await seed(f.h.store, "UPDATE management_commands SET state='unknown', result=? WHERE id=?", JSON.stringify({ error: 'external_result_unknown', effect: 'future_tasks', impact: '之后的新任务会使用这段提示词。', notice: '这条 notice 应该让位给 result.impact。' }), unknown.id);
     await login(page, f);
     const panel = await open(page, f, unknown.id);
     const result = panel.locator('[data-receipt-result]');
@@ -118,10 +120,10 @@ test('a notice without an effect statement stays out of the impact row', async (
     // (src/management/storage.ts) and a configuration PR that is still pending merge (src/management/configuration-pr.ts).
     const retiredNotice = '审批流程已取消，这条等待审批的命令没有执行；需要时请重新发起。';
     const retired = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Retired prompt.' })).value;
-    f.h.store.run("UPDATE management_commands SET state='failed', result=? WHERE id=?", JSON.stringify({ error: 'approval_retired', notice: retiredNotice }), retired.id);
+    await seed(f.h.store, "UPDATE management_commands SET state='failed', result=? WHERE id=?", JSON.stringify({ error: 'approval_retired', notice: retiredNotice }), retired.id);
     const pendingNotice = '待合入默认分支；当前实际行为尚未改变。';
     const pending = (await command(f.admin, 'manager.update', { project_id: '101' }, { prompt: 'Pending prompt.' })).value;
-    f.h.store.run("UPDATE management_commands SET state='succeeded', result=? WHERE id=?", JSON.stringify({ state: 'pending_merge', effective: false, notice: pendingNotice }), pending.id);
+    await seed(f.h.store, "UPDATE management_commands SET state='succeeded', result=? WHERE id=?", JSON.stringify({ state: 'pending_merge', effective: false, notice: pendingNotice }), pending.id);
     await login(page, f);
     for (const [id, notice] of [[retired.id, retiredNotice], [pending.id, pendingNotice]]) {
       const panel = await open(page, f, id);
@@ -169,7 +171,7 @@ test.describe('receipt-source', () => {
       // The fixture's own command helper records source_conversation=fixture-conversation and source_message=<key>.
       const key = 'receipt-source-message';
       await command(admin, 'task.pause', { project_id: '101', task_id: 'blocked' }, {}, key);
-      const receipt = h.store.get('SELECT id,source_conversation,source_message FROM management_commands WHERE source_message=?', key);
+      const receipt = copyGet(h.store, 'SELECT id,source_conversation,source_message FROM management_commands WHERE source_message=?', key);
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.goto(h.admin + '/#/management');
       await page.getByLabel('用户名', { exact: true }).fill('administrator');

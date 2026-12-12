@@ -12,6 +12,7 @@ import { tenantId } from '../identity/storage.js';
 import { trustedOrganization } from './trusted-organizations.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
 import { cleanupDisabledGithubLoginAccountRef, isAccountUsedForGithubLogin } from '../identity/github-login.js';
+import { deleteAccount } from './accounts.js';
 
 /** Maximum number of organization-scoped GitHub Apps allowed per trusted organization. */
 export const MAX_ORG_GITHUB_APPS = 5;
@@ -32,54 +33,50 @@ export function accountMatchesOwner(account: { scope_owner_id?: unknown } | null
   return String(scope) === String(ownerId);
 }
 
-/** Best-known GitHub login for a numeric owner_id from trusted orgs, installations, installed repos, or tenants. */
-export function resolveScopeOwnerLogin(store: Store, ownerId: string | null | undefined): string | null {
-  if (ownerId === null || ownerId === undefined || ownerId === '') return null;
-  const id = String(ownerId);
-  const trusted = store.hasTable('trusted_organizations')
-    ? store.get('SELECT owner_login FROM trusted_organizations WHERE owner_id=?', id)?.owner_login
-    : null;
-  if (typeof trusted === 'string' && trusted.trim()) return trusted.trim();
-  const inst = store.hasTable('github_installations')
-    ? store.get("SELECT target_login FROM github_installations WHERE target_id=? AND target_login IS NOT NULL AND target_login<>'' ORDER BY updated_at DESC LIMIT 1", id)?.target_login
-    : null;
-  if (typeof inst === 'string' && inst.trim()) return inst.trim();
-  const repo = store.hasTable('installed_repositories')
-    ? store.get("SELECT owner_login FROM installed_repositories WHERE owner_id=? AND owner_login<>'' ORDER BY synced_at DESC LIMIT 1", id)?.owner_login
-    : null;
-  if (typeof repo === 'string' && repo.trim()) return repo.trim();
-  const tenant = store.hasTable('tenants')
-    ? store.get("SELECT display_name FROM tenants WHERE github_host='github.com' AND github_account_id=? LIMIT 1", id)?.display_name
-    : null;
-  if (typeof tenant === 'string' && tenant.trim()) return tenant.trim().split('/')[0]!;
-  return id;
-}
-
-/** Best-known GitHub owner type ('Organization' or 'User') for a numeric owner_id. */
-export function resolveScopeOwnerType(store: Store, ownerId: string): 'Organization' | 'User' {
-  if (store.hasTable('github_installations')) {
-    const row = store.get(
-      "SELECT target_type FROM github_installations WHERE target_id=? AND target_type IN ('Organization','User') ORDER BY updated_at DESC LIMIT 1",
-      ownerId,
-    );
-    if (row?.target_type === 'User') return 'User';
-    if (row?.target_type === 'Organization') return 'Organization';
+export interface OwnerName { login: string; type: 'Organization' | 'User' }
+/**
+ * The best-known GitHub login and type of each numeric owner id, in one read: the login from trusted organizations,
+ * installations, installed repositories or tenants (the first that has one), else the id; the type from the newest
+ * installation on the owner, else Organization.
+ */
+export async function ownerNames(store: Store, ownerIds: readonly (string | null | undefined)[]): Promise<Map<string, OwnerName>> {
+  const ids = [...new Set(ownerIds.filter((id): id is string => id !== null && id !== undefined && id !== '').map(String))];
+  if (!ids.length) return new Map();
+  const rows = await store.pg.sql`SELECT o.id,
+      (SELECT owner_login FROM trusted_organizations WHERE owner_id = o.id) AS trusted,
+      (SELECT target_login FROM github_installations WHERE target_id = o.id AND target_login IS NOT NULL AND target_login <> ''
+        ORDER BY updated_at DESC LIMIT 1) AS installation,
+      (SELECT owner_login FROM installed_repositories WHERE owner_id = o.id AND owner_login <> '' ORDER BY synced_at DESC LIMIT 1) AS repository,
+      (SELECT target_type FROM github_installations WHERE target_id = o.id AND target_type IN ('Organization', 'User')
+        ORDER BY updated_at DESC LIMIT 1) AS type
+    FROM unnest(${ids}::text[]) AS o(id)`;
+  const tenants = store.directory.tenants(), names = new Map<string, OwnerName>();
+  for (const row of rows) {
+    const id = String(row.id), tenant = tenants.find(t => t.github_host === 'github.com' && t.github_account_id === id)?.display_name;
+    const login = [row.trusted, row.installation, row.repository].map(value => typeof value === 'string' ? value.trim() : '').find(Boolean)
+      || (typeof tenant === 'string' && tenant.trim() ? tenant.trim().split('/')[0]! : id);
+    names.set(id, { login, type: row.type === 'User' ? 'User' : 'Organization' });
   }
-  return 'Organization';
+  return names;
+}
+/** Best-known GitHub login for a numeric owner_id (ownerNames). */
+export async function resolveScopeOwnerLogin(store: Store, ownerId: string | null | undefined): Promise<string | null> {
+  if (ownerId === null || ownerId === undefined || ownerId === '') return null;
+  return (await ownerNames(store, [ownerId])).get(String(ownerId))!.login;
+}
+/** Best-known GitHub owner type ('Organization' or 'User') for a numeric owner_id (ownerNames). */
+export async function resolveScopeOwnerType(store: Store, ownerId: string): Promise<'Organization' | 'User'> {
+  return (await ownerNames(store, [ownerId])).get(String(ownerId))?.type ?? 'Organization';
 }
 
 /** Display name of a user/principal for audit/metadata summaries without leaking opaque placeholders. */
 export function resolvePrincipalDisplayName(store: Store, principalId: string | null | undefined): string | null {
   if (!principalId) return null;
   const id = String(principalId);
-  if (store.hasTable('external_identities')) {
-    const ext = store.get(
-      "SELECT display_name FROM external_identities WHERE principal_id=? AND provider='github' AND status<>'revoked' ORDER BY verified_at DESC LIMIT 1",
-      id,
-    );
-    if (typeof ext?.display_name === 'string' && ext.display_name.trim()) return ext.display_name.trim();
-  }
-  const user = store.get('SELECT username FROM users WHERE id=?', id);
+  const ext = store.directory.identities(id).filter(i => i.provider === 'github' && i.status !== 'revoked')
+    .sort((a, b) => b.verified_at - a.verified_at)[0];
+  if (typeof ext?.display_name === 'string' && ext.display_name.trim()) return ext.display_name.trim();
+  const user = store.directory.user(id);
   if (typeof user?.username === 'string' && user.username.trim()) {
     const placeholder = user.username.match(/^github:(\d+):/);
     return placeholder ? `账号 #${placeholder[1]}` : user.username;
@@ -88,7 +85,7 @@ export function resolvePrincipalDisplayName(store: Store, principalId: string | 
 }
 
 /** Whether `principalId` currently holds an active derived GitHub admin grant covering an installed repo in `ownerId`. */
-function holdsDerivedOrgAdmin(store: Store, principalId: string, ownerId: string): boolean {
+async function holdsDerivedOrgAdmin(store: Store, principalId: string, ownerId: string): Promise<boolean> {
   const tenant = tenantId(ownerId);
   const active = listEffectiveScopes(store, principalId).filter(
     g => g.source === 'github_derived'
@@ -98,34 +95,28 @@ function holdsDerivedOrgAdmin(store: Store, principalId: string, ownerId: string
       && (g.capabilities.includes('*') || g.capabilities.includes('config.write')),
   );
   if (!active.length) return false;
-  for (const grant of active) {
-    if (grant.scope === 'tenant') return true;
-    const row = store.get('SELECT installation_ref,project_id FROM scoped_grants WHERE id=?', grant.grant_id);
-    if (!row?.installation_ref) continue;
-    const present = store.get(
-      `SELECT 1 FROM installation_repositories r
-       WHERE r.installation_ref=? AND r.owner_id=? AND r.present=1 AND (? IS NULL OR r.repository_id=?) LIMIT 1`,
-      row.installation_ref,
-      ownerId,
-      row.project_id,
-      row.project_id,
-    );
-    if (present) return true;
-  }
-  return false;
+  if (active.some(grant => grant.scope === 'tenant')) return true;
+  // The installations of the other grants, with the project each one is limited to: one read for all of them.
+  const covered = active.map(grant => store.directory.grant(grant.grant_id)).filter(row => !!row?.installation_ref);
+  if (!covered.length) return false;
+  return (await store.pg.sql`SELECT 1 FROM installation_repositories r
+    JOIN unnest(${covered.map(row => row!.installation_ref!)}::text[], ${covered.map(row => row!.project_id ?? '')}::text[]) AS g(ref, project)
+      ON r.installation_ref = g.ref AND (g.project = '' OR r.repository_id = g.project)
+    WHERE r.owner_id = ${ownerId} AND r.present LIMIT 1`).length > 0;
 }
 
 /**
  * Checks whether `principalId` holds effective administrative authority (`config.write` at tenant level,
  * over at least one started project in `ownerId`, or via an active GitHub-derived admin grant on an installed repo in `ownerId`).
- * Used both for interactive HTTP actors (with tenant confinement) and offline manifest callback re-verification.
+ * Used both for interactive HTTP actors (with tenant confinement) and offline manifest callback re-verification. Inside a
+ * transaction the installation read is the transaction's.
  */
-export function principalHasOrgAdminAuthority(
+export async function principalHasOrgAdminAuthority(
   store: Store,
   principalId: string,
   ownerId: string,
   context?: ActorContext,
-): boolean {
+): Promise<boolean> {
   const tenant = tenantId(ownerId);
   if (context) {
     try { assertCurrent(context); } catch { return false; }
@@ -140,19 +131,19 @@ export function principalHasOrgAdminAuthority(
     return holdsDerivedOrgAdmin(store, principalId, ownerId);
   }
   // Background / callback re-verification without an HTTP session ActorContext.
-  const user = store.get('SELECT id,role,active FROM users WHERE id=? AND active=1', principalId);
-  if (!user) return false;
+  const user = store.directory.user(principalId);
+  if (!user?.active) return false;
   if (user.role === 'super_admin') return true;
   const scopes = listEffectiveScopes(store, principalId).filter(g => g.state === 'active');
   if (scopes.some(g => g.scope === 'platform')) return true;
   if (scopes.some(g => g.tenant_id === tenant && g.scope === 'tenant' && (g.capabilities.includes('*') || g.capabilities.includes('config.write')))) {
     return true;
   }
-  const hasProjectAdmin = store.all('SELECT project_id FROM identity_projects WHERE tenant_id=?', tenant).some(p =>
+  const hasProjectAdmin = store.directory.projects().filter(p => p.tenant_id === tenant).some(p =>
     scopes.some(
       g => g.tenant_id === tenant
         && g.scope === 'project'
-        && g.project_id === p.project_id
+        && g.project_id === p.id
         && (g.capabilities.includes('*') || g.capabilities.includes('config.write')),
     ),
   );
@@ -167,12 +158,12 @@ export function principalHasOrgAdminAuthority(
  * 2) `user.context` is active and not confined/pinned to a different tenant;
  * 3) `user` holds effective admin authority (`config.write`) in `ownerId`.
  */
-export function requireTrustedOrgAppAccess(
+export async function requireTrustedOrgAppAccess(
   store: Store,
   user: Actor,
   ownerId: string,
   options: { requireTrusted?: boolean } = {},
-): void {
+): Promise<void> {
   const requireTrusted = options.requireTrusted !== false;
   if (!/^[1-9]\d*$/.test(ownerId)) fail(400, 'invalid_organization');
   const tenant = tenantId(ownerId);
@@ -182,80 +173,92 @@ export function requireTrustedOrgAppAccess(
     if (confined && confined !== tenant) fail(403, 'tenant_forbidden');
     if (user.context.tenant_id && user.context.tenant_id !== tenant) fail(403, 'tenant_forbidden');
   }
-  const isTrusted = !!trustedOrganization(store, ownerId);
+  const isTrusted = !!await trustedOrganization(store, ownerId);
   if (user.role === 'super_admin') {
     if (requireTrusted && !isTrusted) fail(403, 'organization_not_trusted');
     return;
   }
   if (!isTrusted) fail(403, 'organization_not_trusted');
-  if (!user.context || !principalHasOrgAdminAuthority(store, user.context.principal_id, ownerId, user.context)) {
+  if (!user.context || !await principalHasOrgAdminAuthority(store, user.context.principal_id, ownerId, user.context)) {
     fail(403, 'org_github_app_forbidden');
   }
 }
 
-/** Trusted organizations in which `user` is currently authorized to create and manage org-scoped GitHub Apps. */
-export function manageableTrustedOrganizations(store: Store, user: Actor): ManageableTrustedOrg[] {
-  if (!store.hasTable('trusted_organizations')) return [];
-  const rows = store.all('SELECT owner_id,owner_login FROM trusted_organizations ORDER BY lower(owner_login),owner_id');
-  const result: ManageableTrustedOrg[] = [];
+/** The trusted organizations `user` may manage Apps of, in login order; `first` stops at the first one. */
+async function manageableOwners(store: Store, user: Actor, first = false): Promise<Row[]> {
+  const rows = await store.pg.sql`SELECT owner_id, owner_login FROM trusted_organizations ORDER BY lower(owner_login) COLLATE "C", owner_id COLLATE "C"`;
+  const result: Row[] = [];
   for (const row of rows) {
     const ownerId = String(row.owner_id);
     if (user.role !== 'super_admin') {
-      if (!user.context || !principalHasOrgAdminAuthority(store, user.context.principal_id, ownerId, user.context)) continue;
+      if (!user.context || !await principalHasOrgAdminAuthority(store, user.context.principal_id, ownerId, user.context)) continue;
     } else if (user.context?.tenant_id && user.context.tenant_id !== tenantId(ownerId)) {
       continue;
     }
-    const appCount = Number(
-      store.get('SELECT count(*) AS n FROM accounts WHERE scope_owner_id=?', ownerId)?.n ?? 0,
-    );
-    result.push({
-      owner_id: ownerId,
-      owner_login: String(row.owner_login || resolveScopeOwnerLogin(store, ownerId) || ownerId),
-      owner_type: resolveScopeOwnerType(store, ownerId),
-      app_count: appCount,
-      app_limit: MAX_ORG_GITHUB_APPS,
-    });
+    result.push(row as Row);
+    if (first) break;
   }
   return result;
 }
 
-/** Fast check for whether the signed-in actor may access the Organization GitHub App console. */
-export function canManageAnyOrgGithubApp(store: Store, user: Actor): boolean {
-  if (user.role === 'super_admin') {
-    if (!store.hasTable('trusted_organizations')) return false;
-    if (user.context?.tenant_id) return manageableTrustedOrganizations(store, user).length > 0;
-    return !!store.get('SELECT 1 FROM trusted_organizations LIMIT 1');
-  }
-  return manageableTrustedOrganizations(store, user).length > 0;
-}
-
-/** Shared transactional account deletion used by both global super-admin settings and org-scoped self-service removal. */
-export function deleteAccountRecord(store: Store, userId: string, id: string, auditAction = 'account.deleted'): Json {
-  return store.transaction(() => {
-    if (!store.get('SELECT 1 FROM accounts WHERE id=?', id)) fail(404, 'account_not_found');
-    if (store.get('SELECT 1 FROM repositories WHERE account_id=?', id)) fail(409, 'account_has_projects');
-    if (isAccountUsedForGithubLogin(store, id)) fail(409, 'account_used_for_github_login');
-    for (const table of ['endpoints', 'installation_syncs', 'installed_repositories', 'processed_deliveries', 'github_actors']) {
-      store.run(`DELETE FROM ${table} WHERE account_id=?`, id);
-    }
-    if (store.hasTable('app_manifest_states')) store.run('DELETE FROM app_manifest_states WHERE account_id=?', id);
-    store.run("DELETE FROM settings WHERE key='onboarding.app' AND json_valid(value) AND json_extract(value,'$.account_id')=?", id);
-    store.run('DELETE FROM settings WHERE key=?', `github_app.settings:${id}`);
-    cleanupDisabledGithubLoginAccountRef(store, id);
-    dropUninstalledIntegrations(store);
-    store.run('DELETE FROM accounts WHERE id=?', id);
-    store.audit(userId, auditAction, id);
-    return { deleted: true, id };
+/** Trusted organizations in which `user` is currently authorized to create and manage org-scoped GitHub Apps. */
+export async function manageableTrustedOrganizations(store: Store, user: Actor): Promise<ManageableTrustedOrg[]> {
+  const rows = await manageableOwners(store, user), ids = rows.map(row => String(row.owner_id));
+  if (!ids.length) return [];
+  const [counts, names] = await Promise.all([
+    store.pg.sql`SELECT scope_owner_id, count(*)::int AS n FROM accounts WHERE scope_owner_id = ANY(${ids}::text[]) GROUP BY scope_owner_id`
+      .then(found => new Map(found.map(row => [String(row.scope_owner_id), Number(row.n)]))),
+    ownerNames(store, ids),
+  ]);
+  return rows.map(row => {
+    const ownerId = String(row.owner_id), name = names.get(ownerId);
+    return { owner_id: ownerId, owner_login: String(row.owner_login || name?.login || ownerId), owner_type: name?.type ?? 'Organization',
+      app_count: counts.get(ownerId) ?? 0, app_limit: MAX_ORG_GITHUB_APPS };
   });
 }
 
-/** Returns count of org-scoped accounts for `ownerId`. */
-export function orgGithubAppCount(store: Store, ownerId: string): number {
-  return Number(store.get('SELECT count(*) AS n FROM accounts WHERE scope_owner_id=?', ownerId)?.n ?? 0);
+/** Fast check for whether the signed-in actor may access the Organization GitHub App console: stops at the first one. */
+export async function canManageAnyOrgGithubApp(store: Store, user: Actor): Promise<boolean> {
+  if (user.role === 'super_admin') {
+    // A super administrator acting in one organization's context (an org-confined Feishu app) manages only its Apps.
+    if (user.context?.tenant_id) return (await manageableOwners(store, user, true)).length > 0;
+    return (await store.pg.sql`SELECT 1 FROM trusted_organizations LIMIT 1`).length > 0;
+  }
+  // Without an actor context nothing is manageable, so a session of one reads nothing.
+  if (!user.context) return false;
+  return (await manageableOwners(store, user, true)).length > 0;
 }
 
-/** Formats scope metadata shared across account views and candidate listings. */
-export function accountScopeSummary(store: Store, row: Row): {
+/** Shared transactional account deletion used by both global super-admin settings and org-scoped self-service removal. */
+export async function deleteAccountRecord(store: Store, userId: string, id: string, auditAction = 'account.deleted'): Promise<Json> {
+  // Its webhook entries, actor, listing and sync state go with the account in PostgreSQL, and with them the cached status
+  // of repositories no other account lists.
+  const deleted = await store.pg.transaction(async sql => {
+    const removed = await deleteAccount(store, id, () => {
+      // The account the GitHub login signs in with stays until the login is switched to another App.
+      if (isAccountUsedForGithubLogin(store, id)) fail(409, 'account_used_for_github_login');
+    });
+    if (!removed) return false;
+    await dropUninstalledIntegrations(sql);
+    await sql`DELETE FROM app_manifest_states WHERE account_id=${id}`;
+    // The onboarding wizard must not keep offering an App that is gone.
+    await store.settings.remove('onboarding.app', value => !!value && typeof value === 'object' && !Array.isArray(value) && value.account_id === id);
+    await store.settings.remove(`github_app.settings:${id}`);
+    await cleanupDisabledGithubLoginAccountRef(store, id);
+    return true;
+  });
+  if (!deleted) return fail(404, 'account_not_found');
+  store.audit(userId, auditAction, id);
+  return { deleted: true, id };
+}
+
+/** Returns count of org-scoped accounts for `ownerId`. */
+export async function orgGithubAppCount(store: Store, ownerId: string): Promise<number> {
+  return Number((await store.pg.sql`SELECT count(*)::int AS n FROM accounts WHERE scope_owner_id = ${ownerId}`)[0]?.n ?? 0);
+}
+
+/** Formats scope metadata shared across account views and candidate listings; `names` from ownerNames. */
+export function accountScopeSummary(store: Store, row: Row, names: Map<string, OwnerName>): {
   scope_owner_id: string | null;
   scope_owner_login: string | null;
   created_by: string | null;
@@ -265,7 +268,7 @@ export function accountScopeSummary(store: Store, row: Row): {
   const createdBy = row.created_by ? String(row.created_by) : null;
   return {
     scope_owner_id: scopeOwnerId,
-    scope_owner_login: resolveScopeOwnerLogin(store, scopeOwnerId),
+    scope_owner_login: scopeOwnerId === null ? null : names.get(scopeOwnerId)?.login ?? scopeOwnerId,
     created_by: createdBy,
     created_by_name: resolvePrincipalDisplayName(store, createdBy),
   };

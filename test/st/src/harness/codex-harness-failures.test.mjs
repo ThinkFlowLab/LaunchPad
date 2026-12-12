@@ -22,6 +22,7 @@ import {
   TERMINAL_GRACE_MS,
   HANG_MS,
 } from '../../../fixtures/codex-harness-fixture.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('Codex failures and version, model, tool or ownership mismatches are explicit and never complete the role', async t => {
   const cases = [
@@ -37,22 +38,22 @@ test('Codex failures and version, model, tool or ownership mismatches are explic
   ];
   for (const [env, code, config] of cases) {
     await t.test(code + ' ' + JSON.stringify(env), async t => {
-      const f = fixture(t, env, config);
+      const f = await fixture(t, env, config);
       await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code });
       assert.equal(results(f.s), 0);
-      assert.equal(f.s.get("SELECT status FROM tasks WHERE id='t'").status, 'running');
+      assert.equal(copyGet(f.s, "SELECT status FROM tasks WHERE id='t'").status, 'running');
       if (code === 'codex_submission_required') assert.equal(f.lines('prompts.jsonl').length, 3, 'two repair turns, then refusal');
       if (code === 'codex_authentication_failed') assert.equal(f.events().filter(e => e.type === 'turn').at(-1).status, 'failed');
     });
   }
   await t.test('resume under another configured model is refused', async t => {
-    const f = fixture(t, {}, { model: 'gpt-fixture' });
+    const f = await fixture(t, {}, { model: 'gpt-fixture' });
     await runRole(f.spec, 'dev', undefined, 'codex');
     f.configure({}, { model: 'gpt-other' });
     await assert.rejects(runRole(f.spec, 'dev'), { code: 'codex_resume_incompatible' });
   });
   await t.test('a resumed thread from another session directory is refused', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     await runRole(f.spec, 'dev', undefined, 'codex');
     f.configure({ FIXTURE_FOREIGN_CWD: 'true' });
     await assert.rejects(runRole(f.spec, 'dev'), { code: 'codex_thread_ownership_mismatch' });
@@ -70,7 +71,7 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
       // a tools/call), which under load outlast the file's 800 ms grace. The cases expecting it get a grace that only a
       // missing terminal would use up; a run that really ignores the interrupt keeps the short grace and still reports
       // 'timeout'.
-      const f = fixture(t, env, receipt === 'terminal' ? { cancelGraceMs: TERMINAL_GRACE_MS } : {});
+      const f = await fixture(t, env, receipt === 'terminal' ? { cancelGraceMs: TERMINAL_GRACE_MS } : {});
       let cancel = false;
       const run = runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex');
       // The prompt file is written before the start reply; wait until the client records its turn (or fallback to prompts.jsonl).
@@ -82,7 +83,7 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
       const turns = f.events().filter(e => e.type === 'turn');
       assert.deepEqual(turns.filter(e => e.phase === 'interrupt_receipt').map(e => e.receipt), [receipt]);
       assert.equal(results(f.s), 0);
-      assert.equal(f.s.get('SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1').status, 'fault');
+      assert.equal(copyGet(f.s, 'SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1').status, 'fault');
     });
   }
 });
@@ -91,7 +92,7 @@ test('Codex cancel interrupts the turn, waits for the terminal receipt, then rec
 // than the 5 s default. Both timestamps are taken in the harness around that wait, so process start-up and teardown do
 // not count.
 function graceStop(f) {
-  const rows = f.s.all("SELECT created_at,data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => ({ at: Date.parse(r.created_at), ...JSON.parse(r.data) }));
+  const rows = copyAll(f.s, "SELECT created_at,data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => ({ at: Date.parse(r.created_at), ...JSON.parse(r.data) }));
   const requested = rows.filter(e => e.phase === 'interrupt_requested'), receipts = rows.filter(e => e.phase === 'interrupt_receipt');
   assert.equal(requested.length, 1);
   assert.deepEqual(receipts.map(e => [e.turnId, e.receipt]), [[requested[0].turnId, 'timeout']], 'the interrupted turn was given up on at the grace timeout');
@@ -109,12 +110,12 @@ async function stopped(f) {
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'process reclaimed');
   assert.deepEqual(f.lines('late-tools.jsonl').map(l => l.accepted), [false], 'tool call after the stop refused');
   assert.equal(results(f.s), 0);
-  assert.equal(f.s.get('SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1').status, 'fault');
+  assert.equal(copyGet(f.s, 'SELECT status FROM task_runs ORDER BY rowid DESC LIMIT 1').status, 'fault');
 }
 
 test('Codex container policy enables native workspace tools, verifies feature/sandbox state before first turn, and stops unapproved dynamic/web/MCP tools immediately', async t => {
   await t.test('thread policy and its verification', async t => {
-    const f = fixture(t);
+    const f = await fixture(t);
     await runRole(f.spec, 'dev', undefined, 'codex');
     assert.deepEqual(f.lines('thread-params.jsonl'), [{
       method: 'thread/start',
@@ -135,7 +136,7 @@ test('Codex container policy enables native workspace tools, verifies feature/sa
     { FIXTURE_APPROVAL_IGNORED: 'true' },
   ]) {
     await t.test('server did not apply ' + JSON.stringify(env), async t => {
-      const f = fixture(t, env);
+      const f = await fixture(t, env);
       await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code: 'codex_builtin_tools_enabled' });
       assert.equal(f.lines('requests.jsonl').filter(r => r.method === 'turn/start').length, 0, 'no turn starts');
     });
@@ -147,10 +148,10 @@ test('Codex container policy enables native workspace tools, verifies feature/sa
     [{ FIXTURE_SAME_CHUNK: 'true' }, 'codex_builtin_tool_refused', 'codex:dynamicToolCall'],
   ]) {
     await t.test(code + ' ' + toolName + ' ' + Object.keys(env)[0], { timeout: HANG_MS }, async t => {
-      const f = fixture(t, { ...env, FIXTURE_IGNORE_INTERRUPT: 'true' });
+      const f = await fixture(t, { ...env, FIXTURE_IGNORE_INTERRUPT: 'true' });
       await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code });
       graceStop(f);
-      const denied = f.s.all("SELECT data FROM task_history WHERE type='capability_denied'").map(r => JSON.parse(r.data));
+      const denied = copyAll(f.s, "SELECT data FROM task_history WHERE type='capability_denied'").map(r => JSON.parse(r.data));
       assert.ok(denied.some(d => d.tool === toolName), toolName);
       assert.equal(f.lines('responses.jsonl').length, 0, 'no approval request was involved');
       assert.equal(f.lines('interrupts.jsonl').length, 1);
@@ -160,14 +161,14 @@ test('Codex container policy enables native workspace tools, verifies feature/sa
 });
 
 test('Codex model reroute stops the run within the grace period even when the interrupt is ignored', { timeout: HANG_MS }, async t => {
-  const f = fixture(t, { FIXTURE_REROUTE: 'true', FIXTURE_IGNORE_INTERRUPT: 'true' });
+  const f = await fixture(t, { FIXTURE_REROUTE: 'true', FIXTURE_IGNORE_INTERRUPT: 'true' });
   await assert.rejects(runRole(f.spec, 'dev', undefined, 'codex'), { code: 'codex_model_rerouted' });
   graceStop(f);
   await stopped(f);
 });
 
 test('legacy absolute Harness timeout no longer kills active execution; explicit cancellation still interrupts', async t => {
-  const f = fixture(t, { FIXTURE_WAIT: 'true' }, { timeoutMs: 1000 });
+  const f = await fixture(t, { FIXTURE_WAIT: 'true' }, { timeoutMs: 1000 });
   let cancel = false, settled = false;
   const run = runRole({ ...f.spec, guard: async () => { if (cancel) throw new TaskError('task_cancelled', 'cancelled'); } }, 'dev', undefined, 'codex');
   const observed = run.finally(() => { settled = true; });

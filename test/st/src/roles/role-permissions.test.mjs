@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed, seedRoleHead } from '../../../fixtures/store.mjs';
 import { validPermissionInput, normalizePermissions, permissionItems, permissionTools, permitsManagement, permitsTool, resourceAllowed, updatePermissions, fullPermissions, defaultPermissions, githubWriteAllowed, githubWriteTier, narrowPermissions } from '../../../../dist/roles/permissions.js';
 import { OwnTasks } from '../../../../dist/service-roles/own-tasks.js';
-import { roleConfiguration, resetBuiltinRolePermissions, actionsWriteFollowsIssues } from '../../../../dist/roles/definition.js';
+import { roleConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { assertTaskExternalEffect, taskReadScopes, withTaskPermissions } from '../../../../dist/tasks/management.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('legacy GitHub and coordination subsets survive reads and identical saves without gaining resource actions; computer is always allowed (#1206)',()=>{
   const policy=normalizePermissions({repository:'read',commands:'deny',github:'none',issues:'allow',pull_request:'deny',submission:'deny',coordination:'write',project_tasks:'none'});
@@ -24,19 +25,19 @@ test('legacy GitHub and coordination subsets survive reads and identical saves w
   assert.equal(resourceAllowed(oldClient,'contents','publish'),false);assert.equal(githubWriteTier(oldClient,'assistant'),'merge');
 });
 
-test('framework deliveries follow the work type, not the executing role\'s GitHub write (#381)',t=>{
-  const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
-  s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.pr','queued','Inspect')");
-  const config=roleConfiguration(s,'r'),dev=config.roles.find(r=>r.role_id==='dev');
-  const save=permissions=>{dev.permissions=updatePermissions(dev.permissions,permissions);s.run("INSERT INTO settings VALUES('roles:r',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",JSON.stringify(config));};
-  const task=s.get("SELECT * FROM tasks WHERE id='t'");
+test('framework deliveries follow the work type, not the executing role\'s GitHub write (#381)',async t=>{
+  const s=await openStore(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
+  await seed(s, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.pr','queued','Inspect')");
+  const config=(await liveRoleConfiguration(s, 'r')),dev=config.roles.find(r=>r.role_id==='dev');
+  const save=async permissions=>{dev.permissions=updatePermissions(dev.permissions,permissions);await seedRoleHead(s, 'r', config);};
+  const task=copyGet(s, "SELECT * FROM tasks WHERE id='t'");
   // The built-in executor reads only, yet its review comment, labels and a tested PR are still delivered.
   for(const resource of ['issues','pull_requests','contents'])assert.equal(dev.permissions['github_'+resource],'read');
-  for(const kind of ['comment','label','review','pull_request','branch','resolve'])assert.doesNotThrow(()=>assertTaskExternalEffect(s,task,kind),kind);
-  save({github_issues:'none',github_pull_requests:'none',github_contents:'none'});
-  assert.doesNotThrow(()=>assertTaskExternalEffect(s,task,'comment'),'no GitHub permission at all still delivers the framework result');
+  for(const kind of ['comment','label','review','pull_request','branch','resolve'])await assert.doesNotReject(()=>assertTaskExternalEffect(s,task,kind),kind);
+  await save({github_issues:'none',github_pull_requests:'none',github_contents:'none'});
+  await assert.doesNotReject(()=>assertTaskExternalEffect(s,task,'comment'),'no GitHub permission at all still delivers the framework result');
 });
 
 test('only the Manager writes by default; write offers github_write on its resource and narrowing keeps the ceiling (#381)',()=>{
@@ -78,58 +79,8 @@ test('a role saves one GitHub write tier; a write saved per resource before may 
   assert.equal(githubWriteTier(narrowPermissions(saved,['github_read','github_write'])),'develop');
 });
 
-test('saved built-in roles take the new default permissions once; settings and custom roles stay (#381)',t=>{
-  const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
-  s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  const config=roleConfiguration(s,'r');delete config.legacy;config.revision=4;
-  const role=id=>config.roles.find(r=>r.role_id===id);
-  role('dev').permissions=updatePermissions(role('dev').permissions,{github_issues:'write',github_contents:'write'});role('dev').harness_ref={id:'process',version:'pinned'};role('dev').persona_prompt='Keep my persona.';
-  role('manager').permissions=updatePermissions(role('manager').permissions,{github_issues:'none',delegation:'deny'});
-  config.roles.push({...role('reviewer'),role_id:'auditor',permissions:updatePermissions(role('reviewer').permissions,{github_issues:'write'})});
-  s.run("INSERT INTO settings VALUES('roles:r',?)",JSON.stringify(config));
-  // A database upgraded with this change runs the reset at start-up; this one already did (empty), so run it again.
-  s.run("DELETE FROM settings WHERE key='migration:381:builtin-role-permissions'");
-  resetBuiltinRolePermissions(s);
-  const after=roleConfiguration(s,'r'),find=id=>after.roles.find(r=>r.role_id===id);
-  assert.equal(after.revision,5);assert.equal(after.updated_by,'migration:381');
-  assert.deepEqual(find('dev').permissions,defaultPermissions('dev','writer'));assert.deepEqual(find('manager').permissions,defaultPermissions('manager','controller'));
-  assert.deepEqual([find('dev').harness_ref,find('dev').persona_prompt],[{id:'process',version:'pinned'},'Keep my persona.']);
-  assert.equal(find('dev').revision,role('dev').revision+1);
-  assert.equal(find('auditor').permissions.github_issues,'write','a custom role keeps its saved permissions');
-  assert.equal(s.get("SELECT actor FROM role_config_revisions WHERE repository_id='r' AND revision=5").actor,'migration:381');
-  // Once: a later change by an administrator is never reset again.
-  const saved=JSON.parse(s.get("SELECT value FROM settings WHERE key='roles:r'").value);saved.roles.find(r=>r.role_id==='dev').permissions.github_issues='write';
-  s.run("UPDATE settings SET value=? WHERE key='roles:r'",JSON.stringify(saved));resetBuiltinRolePermissions(s);
-  assert.equal(roleConfiguration(s,'r').roles.find(r=>r.role_id==='dev').permissions.github_issues,'write');
-});
-
-test('saved roles that write Issues and read Actions take Actions write once; the others keep theirs (#1072)',t=>{
-  const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",s.secrets.seal({token:'fixture'},'account:a'));
-  s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  const config=roleConfiguration(s,'r');delete config.legacy;config.revision=7;
-  const role=id=>config.roles.find(r=>r.role_id===id);
-  // As saved before #1072: Actions had no write mode.
-  role('manager').permissions=updatePermissions(role('manager').permissions,{github_actions:'read'});
-  role('dev').permissions=updatePermissions(role('dev').permissions,{github_issues:'write'});
-  config.roles.push({...role('reviewer'),role_id:'auditor',permissions:updatePermissions(role('reviewer').permissions,{github_issues:'write',github_actions:'none'})});
-  s.run("INSERT INTO settings VALUES('roles:r',?)",JSON.stringify(config));
-  s.run("DELETE FROM settings WHERE key='migration:1072:actions-write'");
-  actionsWriteFollowsIssues(s);
-  const after=roleConfiguration(s,'r'),find=id=>after.roles.find(r=>r.role_id===id);
-  assert.deepEqual([after.revision,after.updated_by],[8,'migration:1072']);
-  assert.deepEqual(['manager','dev','reviewer','auditor'].map(id=>find(id).permissions.github_actions),['write','write','read','none']);
-  assert.deepEqual(['manager','reviewer'].map(id=>find(id).revision-role(id).revision),[1,0]);
-  assert.equal(s.get("SELECT actor FROM role_config_revisions WHERE repository_id='r' AND revision=8").actor,'migration:1072');
-  // Once: an administrator who sets it back to read keeps that.
-  const saved=JSON.parse(s.get("SELECT value FROM settings WHERE key='roles:r'").value);saved.roles.find(r=>r.role_id==='manager').permissions.github_actions='read';
-  s.run("UPDATE settings SET value=? WHERE key='roles:r'",JSON.stringify(saved));actionsWriteFollowsIssues(s);
-  assert.equal(roleConfiguration(s,'r').roles.find(r=>r.role_id==='manager').permissions.github_actions,'read');
-});
-
 test('own-task controls are isolated by conversation, principal and authorization fence; retired read_role_memory is not permitted',async t=>{
-  const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
+  const s=await openStore(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
   const tasks=new OwnTasks(s),owner={service_role_id:'repository-assistant',kind:'channel',owner_id:'chat-a',principal_id:'binding-a',fence:'v1'};
   assert.equal(permitsTool(fullPermissions(),'read_role_memory'),false);
   const host={owner,system:'Scope',tools:()=>[],check(){},redact:v=>v,execute(){throw Error('Unexpected tool');},run:async()=>'Verified conclusion'};
@@ -143,27 +94,27 @@ test('own-task controls are isolated by conversation, principal and authorizatio
   assert.equal((await tasks.invoke('continue_own_task',{task_id:own.task_id,instruction:'Continue'},host)).conclusion,'Verified conclusion');
   await tasks.invoke('manage_own_task',{task_id:own.task_id,operation:'cancel'},host);
   assert.equal((await tasks.invoke('continue_own_task',{task_id:own.task_id,instruction:'Retry'},host)).error,'own_task_cancelled');
-  assert.equal(s.get('SELECT count(*) n FROM tasks').n,0);
+  assert.equal(copyGet(s, 'SELECT count(*) n FROM tasks').n,0);
   assert.equal(permitsManagement(fullPermissions(),'task.create',true),true);
 });
 
 
 test('a resource grant cannot widen a running snapshot, including two concurrent role contexts',async t=>{
-  const s=new Store(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");s.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.issue','running','Inspect')");
-  const task=s.get("SELECT * FROM tasks WHERE id='t'"),config=roleConfiguration(s,'r');
+  const s=await openStore(':memory:',Buffer.alloc(32,2));t.after(()=>s.close());
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");await seed(s, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('t','r','review.issue','running','Inspect')");
+  const task=copyGet(s, "SELECT * FROM tasks WHERE id='t'"),config=(await liveRoleConfiguration(s, 'r'));
   const onlyIssue=updatePermissions(fullPermissions(),{github_pull_requests:'none',github_actions:'none',github_checks:'none',github_statuses:'none',github_contents:'none'});
   const onlyPr=updatePermissions(onlyIssue,{github_issues:'none',github_pull_requests:'read'});
   let ready=0,release;const gate=new Promise(resolve=>{release=resolve;});
   const scopes=await Promise.all([onlyIssue,onlyPr].map(p=>withTaskPermissions(s,task,'dev',[p],async()=>{
     if(++ready===2)release();await gate;
     config.roles.find(r=>r.role_id==='dev').permissions=fullPermissions();
-    s.run("INSERT INTO settings VALUES('roles:r',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",JSON.stringify(config));
-    await Promise.resolve();return taskReadScopes(s,task).filter(scope=>scope!=='metadata');
+    await seedRoleHead(s, 'r', config);
+    await Promise.resolve();return (await taskReadScopes(s,task)).filter(scope=>scope!=='metadata');
   })));
   assert.deepEqual(scopes,[['issues'],['pull_requests']]);
-  assert.ok(taskReadScopes(s,task).includes('pull_requests'),'a later independent run may use the new grant');
+  assert.ok((await taskReadScopes(s,task)).includes('pull_requests'),'a later independent run may use the new grant');
 });
 
 test('a project role editor offers no item that does nothing for project roles, and lists each role\'s defaults (#850)', async t => {

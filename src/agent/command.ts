@@ -3,7 +3,7 @@ import type { Workspace } from './workspace.js';
 import type { Store } from '../storage/database.js';
 import { resolveExecutionConfig } from '../storage/execution-configs.js';
 
-type CommandBudgetStore = Pick<Store, 'get'> & Partial<Pick<Store, 'hasTable' | 'trajectories'>>;
+type CommandBudgetStore = Partial<Pick<Store, 'trajectories' | 'pg'>>;
 
 // The command length contract and its transport backstop are shared with the manager (runner/command-policy.mjs), so
 // the schema, the runner, the control plane and the manager always state and enforce the same numbers.
@@ -28,35 +28,41 @@ export function commandTimeoutLimit() {
  * Resolves the optional command timeout budget configured on the role (`budget_policy_ref.command_timeout_seconds`) or
  * project (`policies.command_timeout_seconds`). Returns null when neither is set so entry defaults apply unchanged.
  */
-export function configuredCommandTimeout(
+export async function configuredCommandTimeout(
   store?: CommandBudgetStore,
   task?: Record<string, any>,
   role?: string,
-): number | null {
-  if (!store || !task?.repository_id) return null;
+): Promise<number | null> {
+  if (!store?.pg || !task?.repository_id) return null;
+  // The task's frozen configuration, the project's current roles (for a task without one) and the project's timeout, in
+  // one statement.
+  const sql = store.pg.sql, repositoryId = String(task.repository_id);
+  let found: Record<string, any> | undefined;
+  try {
+    [found] = await sql`SELECT ${role && task.id ? sql`(SELECT snapshot FROM task_execution_configs WHERE task_id=${String(task.id)})` : sql`NULL`} AS snapshot,
+      ${role ? sql`(SELECT config FROM role_config_heads WHERE repository_id=${repositoryId})` : sql`NULL`} AS roles,
+      (SELECT command_timeout_seconds FROM policies WHERE repository_id=${repositoryId}) AS timeout`;
+  } catch { return null; }
   if (role) {
     try {
-      const snap = task.id && store.hasTable?.('task_execution_configs') ? store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', task.id)?.snapshot : null;
-      const raw = snap ? resolveExecutionConfig(store, JSON.parse(String(snap)), ['roles'])?.roles
-        : (() => { const s = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + task.repository_id)?.value; return s ? JSON.parse(String(s)) : null; })();
+      const raw = found?.snapshot ? resolveExecutionConfig(store, JSON.parse(String(found.snapshot)), ['roles'])?.roles
+        : found?.roles ? JSON.parse(String(found.roles)) : null;
       const b = Array.isArray(raw?.roles) ? raw.roles.find((r: any) => r?.role_id === role)?.budget_policy_ref : null;
       if (b && (b.id === 'bounded' || b.id === 'metered') && Number.isSafeInteger(b.command_timeout_seconds) && b.command_timeout_seconds >= 10) return Number(b.command_timeout_seconds);
     } catch {}
   }
-  try {
-    const p = store.get('SELECT command_timeout_seconds FROM policies WHERE repository_id=?', task.repository_id)?.command_timeout_seconds;
-    if (Number.isSafeInteger(p) && p >= 10) return Number(p);
-  } catch {}
+  const p = found?.timeout == null ? null : Number(found.timeout);
+  if (p !== null && Number.isSafeInteger(p) && p >= 10) return p;
   return null;
 }
 
-export function resolveCommandTimeout(
+export async function resolveCommandTimeout(
   store: CommandBudgetStore | undefined,
   task: Record<string, any> | undefined,
   role: string | undefined,
   fallbackDefault: number | null,
-): { defaultSeconds: number | null; maxSeconds: number } {
-  const configured = configuredCommandTimeout(store, task, role);
+): Promise<{ defaultSeconds: number | null; maxSeconds: number }> {
+  const configured = await configuredCommandTimeout(store, task, role);
   const envCap = process.env.BOT_COMMAND_TIMEOUT_MAX_SECONDS !== undefined ? commandTimeoutLimit() : null;
   const maxSeconds = envCap ?? Math.min(maxTimerSeconds, Math.max(commandTimeoutLimit(), configured ?? 0));
   return { defaultSeconds: configured ?? fallbackDefault, maxSeconds };
@@ -85,7 +91,7 @@ export function retimeCommandTool(tool: { function: { description?: string } }, 
   return commandTool(defaultSeconds, (cut >= 0 ? description.slice(0, cut) : description) || undefined, maxSeconds);
 }
 export async function runCommand(workspace: Pick<Workspace, 'call'> & { store?: any; task?: any }, key: string, args: any, defaultSeconds: number | null, role?: string) {
-  const budget = resolveCommandTimeout(workspace.store, workspace.task, role ?? workspace.task?.active_role, defaultSeconds);
+  const budget = await resolveCommandTimeout(workspace.store, workspace.task, role ?? workspace.task?.active_role, defaultSeconds);
   const options = commandOptions(args, budget.defaultSeconds, budget.maxSeconds);
   if (!options.request) return { error: options.error, message: options.message };
   const result = await workspace.call(key, options.request);

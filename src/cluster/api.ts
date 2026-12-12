@@ -5,12 +5,12 @@ import { buildRelayCommands, type RelayBinariesService, type RelayPlatform } fro
 import type { ClusterManager } from './manager.js';
 import { DEFAULT_DRAIN_TIMEOUT_MS, type ComputeNodeRecord } from './storage.js';
 
-function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
+async function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Promise<Json> {
   const connected = node.kind === 'local' ? node.status !== 'offline' : cluster.hub.isNodeConnected(node.id);
   const wsConnected = node.kind === 'local' ? node.status !== 'offline' : cluster.hub.isNodeWsConnected(node.id);
   const boundRepoIds = cluster.clusterStore.listRepositoriesOnNode(node.id);
   const boundProjects = boundRepoIds.map(repoId => {
-    const repo = cluster.store.get('SELECT id, full_name FROM repositories WHERE id=?', repoId);
+    const repo = cluster.store.directory.project(repoId);
     const binding = cluster.clusterStore.getRepositoryBinding(repoId);
     return {
       repository_id: repoId,
@@ -19,7 +19,7 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
       binding_epoch: binding.binding_epoch,
     };
   });
-  const placements = cluster.clusterStore.listAssistantPlacements(node.id).map(p => ({
+  const placements = (await cluster.clusterStore.listAssistantPlacements(node.id)).map(p => ({
     owner: p.owner,
     state: p.state,
     generation: p.generation,
@@ -27,33 +27,24 @@ function nodeView(cluster: ClusterManager, node: ComputeNodeRecord): Json {
     turn: p.turn,
     turns: p.turns,
   }));
-  const work = cluster.activeWorkOnNode(node.id);
-  const sshTargets = node.driver === 'relay' && cluster.store.hasTable('ssh_targets')
-    ? cluster.store
-        .all(
-          cluster.store.hasTable('installed_repositories')
-            ? `SELECT t.id, t.alias, t.owner_project, t.verified,
-                 COALESCE(r.full_name,
-                   (SELECT ir.full_name FROM installed_repositories ir WHERE ir.repository_id=t.owner_project ORDER BY ir.installed DESC, ir.synced_at DESC LIMIT 1),
-                   t.owner_project) AS owner_project_name
-               FROM ssh_targets t
-               LEFT JOIN repositories r ON r.id=t.owner_project
-               WHERE t.relay_node=?
-               ORDER BY CASE WHEN t.owner_project IS NULL THEN 0 ELSE 1 END, t.alias COLLATE NOCASE`
-            : `SELECT t.id, t.alias, t.owner_project, t.verified,
-                 COALESCE(r.full_name, t.owner_project) AS owner_project_name
-               FROM ssh_targets t
-               LEFT JOIN repositories r ON r.id=t.owner_project
-               WHERE t.relay_node=?
-               ORDER BY CASE WHEN t.owner_project IS NULL THEN 0 ELSE 1 END, t.alias COLLATE NOCASE`,
-          node.id,
-        )
+  const work = await cluster.activeWorkOnNode(node.id);
+  // The SSH targets a relay node carries, shared ones first, by alias without case; a project gone from the
+  // registration is named as an account last saw it.
+  const sshTargets = node.driver === 'relay'
+    ? (await cluster.store.pg.sql`SELECT t.id, t.alias, t.owner_project, t.verified,
+          coalesce(r.full_name,
+            (SELECT ir.full_name FROM installed_repositories ir WHERE ir.repository_id=t.owner_project ORDER BY ir.installed DESC, ir.synced_at DESC LIMIT 1),
+            t.owner_project) AS owner_project_name
+        FROM ssh_targets t
+        LEFT JOIN repositories r ON r.id=t.owner_project
+        WHERE t.relay_node=${node.id}
+        ORDER BY t.owner_project IS NOT NULL, lower(t.alias) COLLATE "C", t.id COLLATE "C"`)
         .map(row => ({
           id: String(row.id),
           alias: String(row.alias),
           owner_project: row.owner_project ? String(row.owner_project) : null,
           owner_project_name: row.owner_project_name ? String(row.owner_project_name) : null,
-          verified: row.verified === 1,
+          verified: Number(row.verified) === 1,
         }))
     : [];
   return {
@@ -188,12 +179,12 @@ export async function clusterApi(
 
   if (path === '/api/nodes') {
     if (method === 'GET') {
-      cluster.hub.sweepStaleNodes();
+      await cluster.hub.sweepStaleNodes();
       const includeRevoked = url.searchParams.get('include_revoked') === '1';
-      const nodes = cluster.clusterStore
+      const nodes = await Promise.all(cluster.clusterStore
         .listNodes()
         .filter(n => includeRevoked || n.status !== 'revoked')
-        .map(n => nodeView(cluster, n));
+        .map(n => nodeView(cluster, n)));
       return {
         protocol_version: NODE_AGENT_PROTOCOL_VERSION,
         nodes,
@@ -213,7 +204,7 @@ export async function clusterApi(
         if (!Number.isFinite(m)) fail(400, 'invalid_pairing_ttl');
         ttlMs = m * 60_000;
       }
-      const created = cluster.clusterStore.createRemoteNode({
+      const created = await cluster.clusterStore.createRemoteNode({
         id: typeof input.id === 'string' && input.id.trim() ? input.id.trim() : undefined,
         name,
         driver: typeof input.driver === 'string' ? input.driver : 'docker',
@@ -227,7 +218,7 @@ export async function clusterApi(
       const isRelay = created.node.driver === 'relay';
       const relayChecksums = isRelay && created.pairing_token ? await relayChecksumsMap(options.relayBinaries) : undefined;
       return {
-        node: nodeView(cluster, created.node),
+        node: await nodeView(cluster, created.node),
         pairing_token: created.pairing_token,
         pairing_expires_at: created.pairing_expires_at,
         join_command: isRelay ? null : buildJoinCommand(origin, created.node.id, created.pairing_token, options.imageTag),
@@ -252,23 +243,23 @@ export async function clusterApi(
     if (method === 'GET') {
       const node = cluster.clusterStore.getNode(nodeId);
       if (!node) fail(404, 'node_not_found');
-      return { node: nodeView(cluster, node!) };
+      return { node: await nodeView(cluster, node!) };
     }
     if (method === 'PATCH') {
       fields(input, ['name', 'labels', 'direct_url']);
-      const updated = cluster.clusterStore.updateNode(nodeId, {
+      const updated = await cluster.clusterStore.updateNode(nodeId, {
         name: typeof input.name === 'string' ? input.name : undefined,
         labels: input.labels as Record<string, string> | undefined,
         directUrl: input.direct_url === null ? null : typeof input.direct_url === 'string' ? input.direct_url : undefined,
         actor: user.id,
       });
-      return { node: nodeView(cluster, updated) };
+      return { node: await nodeView(cluster, updated) };
     }
     if (method === 'DELETE') {
       fields(input, ['confirm', 'force']);
       if (input.confirm !== true) fail(400, 'confirmation_required');
       const revoked = await cluster.revokeNode(nodeId, { force: input.force === true, actor: user.id });
-      return { node: nodeView(cluster, revoked), revoked: true };
+      return { node: await nodeView(cluster, revoked), revoked: true };
     }
     return fail(405, 'method_not_allowed');
   }
@@ -288,12 +279,12 @@ export async function clusterApi(
       if (!Number.isFinite(m)) fail(400, 'invalid_pairing_ttl');
       ttlMs = m * 60_000;
     }
-    const reissued = cluster.clusterStore.reissuePairingToken(nodeId, { ttlMs, actor: user.id });
+    const reissued = await cluster.clusterStore.reissuePairingToken(nodeId, { ttlMs, actor: user.id });
     const origin = options.origin || 'https://<your-control-plane>';
     const isRelay = reissued.node.driver === 'relay';
     const relayChecksums = isRelay ? await relayChecksumsMap(options.relayBinaries) : undefined;
     return {
-      node: nodeView(cluster, reissued.node),
+      node: await nodeView(cluster, reissued.node),
       pairing_token: reissued.pairing_token,
       pairing_expires_at: reissued.pairing_expires_at,
       join_command: isRelay ? null : buildJoinCommand(origin, reissued.node.id, reissued.pairing_token, options.imageTag),
@@ -316,21 +307,21 @@ export async function clusterApi(
       timeoutMs = ms;
     }
     const result = await cluster.drainNode(nodeId, { timeoutMs, actor: user.id });
-    return { node: nodeView(cluster, result.node), active_work: result.active_work };
+    return { node: await nodeView(cluster, result.node), active_work: result.active_work };
   }
 
   if (action === 'undrain') {
     fields(input, []);
     const resumed = await cluster.undrainNode(nodeId, user.id);
     options.onRebound?.();
-    return { node: nodeView(cluster, resumed) };
+    return { node: await nodeView(cluster, resumed) };
   }
 
   if (action === 'revoke') {
     fields(input, ['confirm', 'force']);
     if (input.confirm !== true) fail(400, 'confirmation_required');
     const revoked = await cluster.revokeNode(nodeId, { force: input.force === true, actor: user.id });
-    return { node: nodeView(cluster, revoked), revoked: true };
+    return { node: await nodeView(cluster, revoked), revoked: true };
   }
 
   return fail(404, 'not_found');

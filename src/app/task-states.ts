@@ -5,7 +5,8 @@
 // over. `waiting_configuration` and `waiting_environment` stay here even though the engine retries them on a later
 // tick: until the cause is fixed the work cannot go on, and the Issue asks for them to stay (#655). The board column,
 // the inbox and the overview count these states, and only these, so they agree on one set.
-export const actionStatuses = "('failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication','needs_replan','needs_help')";
+export const actionStatusList = ['failed', 'paused', 'waiting_configuration', 'waiting_environment', 'waiting_permission', 'waiting_publication', 'needs_replan', 'needs_help'] as const;
+export const actionStatuses = `(${actionStatusList.map(status => `'${status}'`).join(',')})`;
 export const actionStatusSQL = (status: string) => `${status} IN ${actionStatuses}`;
 // The stop the bot makes by itself, kept apart from the states that ask a person for something.
 export const autoStoppedSQL = (status: string) => `${status}='cancelled'`;

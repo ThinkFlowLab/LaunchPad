@@ -1,17 +1,19 @@
+import { installationSyncs } from '../installations/mirror.js';
 import type { Row, Store } from '../storage/database.js';
 import type { Actor } from './auth.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { appJwt } from '../github/client.js';
 import { anonymousBucket, appBucket, type Bucket } from '../github/rate-limits.js';
 import { storeGithubGateway } from '../github/gateway.js';
-import { recordAccountActor } from '../github/mentions.js';
+import { accountRow, createAccount, deleteAccount, recordAccountActor, scopedAccountCount, updateAccount, updateEndpointSecret } from './accounts.js';
 import { numericId } from '../installations/archive.js';
 import { accountInstallUrl } from '../onboarding/installation-target.js';
 import { githubAppInstallUrl } from '../github/app-install-url.js';
 import type { Onboarding } from '../onboarding/service.js';
 import type { InstallationSync } from './installations.js';
 import type { InstallationSetup } from '../installations/setup.js';
-import { accountView, credential } from './management.js';
+import { accountViews, credential } from './management.js';
+import { oldShape } from '../db/old-sql.js';
 import {
   migrateOrganizationProjects,
   organizationManagedProjects,
@@ -42,9 +44,15 @@ function publicOriginFromOnboarding(onboarding: Onboarding): string | null {
   return typeof origin === 'string' && origin.startsWith('https://') ? origin : null;
 }
 
-function orgAccountView(store: Store, row: Row, publicOrigin: string | null): Json {
-  const base = accountView(store, row);
-  const sync = store.get('SELECT synced_at,error,repositories FROM installation_syncs WHERE account_id=?', row.id);
+/** The organization's view of its Apps: accountViews with each one's install link, webhook URLs and last sync. */
+async function orgAccountViews(store: Store, rows: Row[], publicOrigin: string | null): Promise<Json[]> {
+  if (!rows.length) return [];
+  const [views, syncs] = await Promise.all([accountViews(store, rows),
+    installationSyncs(store.pg.sql, rows.length === 1 ? String(rows[0]!.id) : undefined)]);
+  return rows.map((row, index) => orgAccountView(row, views[index]!, syncs.find(sync => sync.account_id === row.id), publicOrigin));
+}
+const orgAccountViewOf = async (store: Store, row: Row, publicOrigin: string | null) => (await orgAccountViews(store, [row], publicOrigin))[0]!;
+function orgAccountView(row: Row, base: Json, sync: Row | undefined, publicOrigin: string | null): Json {
   const slug = typeof base.app_slug === 'string' && base.app_slug ? base.app_slug : null;
   const scopeOwnerId = row.scope_owner_id ? String(row.scope_owner_id) : null;
   const installUrl = slug
@@ -121,11 +129,11 @@ async function verifyOrgAppOwnership(
   };
 }
 
-function loadOwnedOrgAccount(store: Store, user: Actor, id: string): Row {
-  const row = store.get('SELECT * FROM accounts WHERE id=?', id);
+async function loadOwnedOrgAccount(store: Store, user: Actor, id: string): Promise<Row> {
+  const row = await accountRow(store, id);
   if (!row) return fail(404, 'account_not_found');
   if (!row.scope_owner_id || row.type !== 'github_app') return fail(403, 'org_github_app_forbidden');
-  requireTrustedOrgAppAccess(store, user, String(row.scope_owner_id), { requireTrusted: true });
+  await requireTrustedOrgAppAccess(store, user, String(row.scope_owner_id), { requireTrusted: true });
   return row;
 }
 
@@ -150,28 +158,26 @@ export async function orgGithubAppsApi(
   const fetcher = options.fetcher || options.onboarding.options.fetcher || fetch;
 
   if (path === '/api/org-github-apps' && method === 'GET') {
-    const organizations = manageableTrustedOrganizations(store, user);
+    const organizations = await manageableTrustedOrganizations(store, user);
     const ownerIds = organizations.map(o => o.owner_id);
-    const accounts = ownerIds.length
-      ? store.all(
-        `SELECT * FROM accounts WHERE type='github_app' AND scope_owner_id IN (${ownerIds.map(() => '?').join(',')}) ORDER BY created_at, id`,
-        ...ownerIds,
-      ).map(row => orgAccountView(store, row, publicOrigin))
-      : [];
+    const rows = ownerIds.length ? oldShape(await store.pg.sql`SELECT id, name, type, app_id, credentials, created_at, scope_owner_id, created_by
+      FROM accounts WHERE type='github_app' AND scope_owner_id = ANY(${ownerIds}::text[]) ORDER BY created_at, id COLLATE "C"`) as Row[] : [];
+    const views = await orgAccountViews(store, rows, publicOrigin);
     const orgProjectsByOwner: Record<string, Json[]> = {};
     const orgTargetsByOwner: Record<string, Json[]> = {};
-    for (const org of organizations) {
-      const projects = organizationManagedProjects(store, user, org.owner_id);
+    // A handful of reads per organization; a person manages few organizations.
+    await Promise.all(organizations.map(async org => {
+      const projects = await organizationManagedProjects(store, user, org.owner_id);
       orgProjectsByOwner[org.owner_id] = projects;
-      orgTargetsByOwner[org.owner_id] = organizationMigrationTargets(store, org.owner_id, projects);
-    }
+      orgTargetsByOwner[org.owner_id] = await organizationMigrationTargets(store, org.owner_id, projects);
+    }));
     return {
       can_manage: organizations.length > 0,
       public_origin_configured: Boolean(publicOrigin),
       public_origin: publicOrigin,
       limit_per_organization: MAX_ORG_GITHUB_APPS,
       organizations,
-      accounts,
+      accounts: views,
       org_projects: orgProjectsByOwner,
       org_migration_targets: orgTargetsByOwner,
     };
@@ -185,8 +191,8 @@ export async function orgGithubAppsApi(
   if (path === '/api/org-github-apps' && method === 'POST') {
     fields(input, ['owner_id', 'name', 'app_id', 'private_key', 'webhook_secret']);
     const ownerId = text(input.owner_id, 64);
-    requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
-    if (orgGithubAppCount(store, ownerId) >= MAX_ORG_GITHUB_APPS) {
+    await requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
+    if (await orgGithubAppCount(store, ownerId) >= MAX_ORG_GITHUB_APPS) {
       return fail(409, 'org_github_app_limit_reached');
     }
     const appId = text(input.app_id, 64);
@@ -196,26 +202,22 @@ export async function orgGithubAppsApi(
     const requestedName = input.name === undefined ? '' : text(input.name, 100);
     const verified = await verifyOrgAppOwnership(store, appId, privateKey, ownerId, githubUrl, fetcher);
     const id = randomId(), endpoint = randomId();
-    const account = store.transaction(() => {
-      requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
-      if (orgGithubAppCount(store, ownerId) >= MAX_ORG_GITHUB_APPS) fail(409, 'org_github_app_limit_reached');
-      store.run(
-        'INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id,created_by) VALUES(?,?,?,?,?,?,?,?)',
-        id,
-        requestedName || verified.name,
-        'github_app',
-        appId,
-        store.secrets.seal({ private_key: privateKey }, `account:${id}`),
-        new Date().toISOString(),
-        ownerId,
-        user.id,
-      );
-      store.run('INSERT INTO endpoints VALUES(?,?,?)', endpoint, id, store.secrets.seal({ value: webhookSecret }, `endpoint:${endpoint}`));
-      recordAccountActor(store, id, `${verified.slug}[bot]`);
-      store.audit(user.id, 'org_github_app.created', id);
-      return store.get('SELECT * FROM accounts WHERE id=?', id)!;
+    // The organization's Apps are counted against its limit in the transaction that adds this one.
+    await createAccount(store, { id, name: requestedName || verified.name, type: 'github_app', app_id: appId,
+      credentials: store.secrets.seal({ private_key: privateKey }, `account:${id}`), scope_owner_id: ownerId, created_by: user.id },
+    [{ id: endpoint, secret: store.secrets.seal({ value: webhookSecret }, `endpoint:${endpoint}`) }], async sql => {
+      await requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
+      if (await scopedAccountCount(sql, ownerId) >= MAX_ORG_GITHUB_APPS) fail(409, 'org_github_app_limit_reached');
     });
-    return { account: orgAccountView(store, account, publicOrigin) };
+    try {
+      await recordAccountActor(store, id, `${verified.slug}[bot]`);
+      store.audit(user.id, 'org_github_app.created', id);
+    } catch (error) {
+      // Nothing refers to the new App yet: take it back, so a failed registration leaves no account behind.
+      await deleteAccount(store, id, () => {}).catch(() => {});
+      throw error;
+    }
+    return { account: await orgAccountViewOf(store, (await accountRow(store, id))!, publicOrigin) };
   }
 
   const orgMigrate = /^\/api\/org-github-apps\/organizations\/([1-9]\d*)\/migrate-projects$/.exec(path);
@@ -228,12 +230,12 @@ export async function orgGithubAppsApi(
   if (orgProjects) {
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const ownerId = orgProjects[1]!;
-    requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
-    const projects = organizationManagedProjects(store, user, ownerId);
+    await requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
+    const projects = await organizationManagedProjects(store, user, ownerId);
     return {
       owner_id: ownerId,
       projects,
-      migration_targets: organizationMigrationTargets(store, ownerId, projects),
+      migration_targets: await organizationMigrationTargets(store, ownerId, projects),
     };
   }
 
@@ -241,37 +243,31 @@ export async function orgGithubAppsApi(
   const id = parts[3] || '';
   if (!id) return fail(404, 'not_found');
 
-  const row = loadOwnedOrgAccount(store, user, id);
+  const row = await loadOwnedOrgAccount(store, user, id);
   const ownerId = String(row.scope_owner_id);
 
   if (path === `/api/org-github-apps/${id}` && method === 'GET') {
-    const projects = organizationManagedProjects(store, user, ownerId, id);
-    const totalProjects = Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', id)?.n ?? 0);
+    const projects = await organizationManagedProjects(store, user, ownerId, id);
+    const totalProjects = store.directory.projects().filter(project => project.account_id === id).length;
     return {
-      account: orgAccountView(store, row, publicOrigin),
+      account: await orgAccountViewOf(store, row, publicOrigin),
       projects,
       total_project_count: totalProjects,
-      migration_targets: organizationMigrationTargets(store, ownerId, projects, id),
+      migration_targets: await organizationMigrationTargets(store, ownerId, projects, id),
     };
   }
 
   if (path === `/api/org-github-apps/${id}` && method === 'PATCH') {
     fields(input, ['name', 'private_key']);
-    const secrets = store.secrets.open(row.credentials, `account:${id}`);
-    if (input.private_key !== undefined && !(typeof input.private_key === 'string' && !input.private_key.trim())) {
-      secrets.private_key = credential('github_app', input.private_key);
-    }
-    const nextName = input.name === undefined ? row.name : text(input.name, 100);
-    return store.transaction(() => {
-      store.run(
-        'UPDATE accounts SET name=?,credentials=? WHERE id=?',
-        nextName,
-        store.secrets.seal(secrets, `account:${id}`),
-        id,
-      );
-      store.audit(user.id, 'org_github_app.updated', id);
-      return { account: orgAccountView(store, store.get('SELECT * FROM accounts WHERE id=?', id)!, publicOrigin) };
-    });
+    const replaced = input.private_key !== undefined && !(typeof input.private_key === 'string' && !input.private_key.trim())
+      ? credential('github_app', input.private_key) : undefined;
+    const name = input.name === undefined ? undefined : text(input.name, 100);
+    // The other sealed fields are merged from the value as it is when the row is locked.
+    const updated = await updateAccount(store, id, current => ({ name,
+      credentials: replaced === undefined ? undefined : store.secrets.seal({ ...store.secrets.open(current.credentials, `account:${id}`), private_key: replaced }, `account:${id}`) }));
+    if (!updated) return fail(404, 'account_not_found');
+    store.audit(user.id, 'org_github_app.updated', id);
+    return { account: await orgAccountViewOf(store, (await accountRow(store, id))!, publicOrigin) };
   }
 
   if (path === `/api/org-github-apps/${id}` && method === 'DELETE') {
@@ -282,18 +278,16 @@ export async function orgGithubAppsApi(
 
   if (path === `/api/org-github-apps/${id}/credentials/revoke` && method === 'POST') {
     fields(input, []);
-    return store.transaction(() => {
-      store.run('UPDATE accounts SET credentials=? WHERE id=?', store.secrets.seal({}, `account:${id}`), id);
-      store.audit(user.id, 'org_github_app.credentials_revoked', id);
-      return { revoked: true };
-    });
+    if (!await updateAccount(store, id, () => ({ credentials: store.secrets.seal({}, `account:${id}`) }))) return fail(404, 'account_not_found');
+    store.audit(user.id, 'org_github_app.credentials_revoked', id);
+    return { revoked: true };
   }
 
   const endpointMatch = /^\/api\/org-github-apps\/([^/]+)\/endpoints\/([^/]+)$/.exec(path);
   if (endpointMatch && method === 'PATCH') {
     const endpointId = endpointMatch[2]!;
     fields(input, ['webhook_secret', 'revoke']);
-    if (!store.get('SELECT id FROM endpoints WHERE id=? AND account_id=?', endpointId, id)) {
+    if (!(await store.pg.sql`SELECT 1 FROM endpoints WHERE id = ${endpointId} AND account_id = ${id}`).length) {
       return fail(404, 'endpoint_not_found');
     }
     if (input.revoke !== undefined && input.revoke !== true) fail(400, 'invalid_revoke');
@@ -303,13 +297,9 @@ export async function orgGithubAppsApi(
       : typeof input.webhook_secret === 'string' && !input.webhook_secret.trim()
         ? null
         : text(input.webhook_secret, 32768);
-    return store.transaction(() => {
-      if (value !== null) {
-        store.run('UPDATE endpoints SET secret=? WHERE id=?', store.secrets.seal({ value }, `endpoint:${endpointId}`), endpointId);
-      }
-      store.audit(user.id, 'org_github_app.endpoint_updated', endpointId);
-      return { ok: true };
-    });
+    if (value !== null && !await updateEndpointSecret(store, id, endpointId, store.secrets.seal({ value }, `endpoint:${endpointId}`))) return fail(404, 'endpoint_not_found');
+    store.audit(user.id, 'org_github_app.endpoint_updated', endpointId);
+    return { ok: true };
   }
 
   if (path === `/api/org-github-apps/${id}/sync` && method === 'POST') {
@@ -319,7 +309,7 @@ export async function orgGithubAppsApi(
     try { options.onSynced?.(id); } catch {}
     return {
       result,
-      account: orgAccountView(store, store.get('SELECT * FROM accounts WHERE id=?', id)!, publicOrigin),
+      account: await orgAccountViewOf(store, (await accountRow(store, id))!, publicOrigin),
     };
   }
 
@@ -330,21 +320,21 @@ export async function orgGithubAppsApi(
 
   if (path === `/api/org-github-apps/${id}/install-link` && method === 'POST') {
     fields(input, []);
-    let view = orgAccountView(store, row, publicOrigin);
+    let view = await orgAccountViewOf(store, row, publicOrigin);
     let slug = typeof view.app_slug === 'string' && view.app_slug ? view.app_slug : null;
     if (!slug) {
       const secrets = store.secrets.open(row.credentials, `account:${id}`);
       if (!secrets.private_key) return fail(409, 'github_credentials_missing');
       const verified = await verifyOrgAppOwnership(store, String(row.app_id), String(secrets.private_key), ownerId, githubUrl, fetcher, appBucket(id));
-      recordAccountActor(store, id, `${verified.slug}[bot]`);
+      await recordAccountActor(store, id, `${verified.slug}[bot]`);
       slug = verified.slug;
-      view = orgAccountView(store, row, publicOrigin);
+      view = await orgAccountViewOf(store, row, publicOrigin);
     }
     const targetUrl = new URL(accountInstallUrl(slug, Number(ownerId)));
     const sessionRef = options.identitySessionRef?.();
     if (options.installationSetup && sessionRef) {
-      const intent = options.installationSetup.begin(id, ownerId);
-      options.installationSetup.bindIdentity(intent.state, sessionRef);
+      const intent = await options.installationSetup.begin(id, ownerId);
+      await options.installationSetup.bindIdentity(intent.state, sessionRef);
       targetUrl.searchParams.set('state', intent.state);
     }
     return { url: targetUrl.href, account: view };

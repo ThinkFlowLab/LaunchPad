@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credentialExamples, maskedExamples } from '../../../fixtures/public-credentials.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed, pgFault } from '../../../fixtures/store.mjs';
 import { ChannelLedger } from '../../../../dist/channels/ledger.js';
 import { ChannelHistorySync } from '../../../../dist/channels/history-sync.js';
 import { ChannelHistoryError, ChannelRateLimitError } from '../../../../dist/channels/feishu.js';
@@ -11,119 +11,121 @@ import { WSClient } from '@larksuiteoapi/node-sdk';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+import { channelGet } from '../../../../dist/channels/repo.js';
 
 const event = (overrides = {}) => ({ provider: 'feishu', connector_id: 'connector', connector_revision: 1, app_id: 'app', installation_tenant: 'tenant',
   actor_tenant: 'tenant', actor_id: 'alice', chat_id: 'group', chat_type: 'group', kind: 'message', event_id: 'event', message_id: 'm1',
   thread_id: '', content: 'first', created_at: Date.now(), ...overrides });
 const message = (id, time = Date.now(), extras = {}) => ({ message_id: id, sender_id: 'alice', sender_tenant: 'tenant', sender_type: 'user', message_type: 'text',
   created_at: time, updated_at: time, content: id, raw_content: JSON.stringify({ text: id }), parent_id: '', root_id: '', thread_id: '', deleted: false, ...extras });
-function fixture(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 1)), ledger = new ChannelLedger(store);
+async function fixture(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 1)), ledger = new ChannelLedger(store);
   t.after(() => store.close());
-  store.run(`INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at)
+  await seed(store, `INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at)
     VALUES('connector','feishu','app','tenant','bot','enterprise','http','secret',1,1,0)`);
-  const chat = ledger.chat(event()); return { store, ledger, chat };
+  const chat = await ledger.chat(event()); return { store, ledger, chat };
 }
 
-test('ledger has a stable installation/chat key across speakers, threads, projects, dates and connector revisions; chats and tenants stay isolated', t => {
-  const { store, ledger, chat } = fixture(t);
-  for (let i = 0; i < 140; i++) ledger.accept(event({ message_id: 'message-' + i, actor_id: 'user-' + i % 3,
+test('ledger has a stable installation/chat key across speakers, threads, projects, dates and connector revisions; chats and tenants stay isolated', async t => {
+  const { store, ledger, chat } = await fixture(t);
+  for (let i = 0; i < 140; i++) await ledger.accept(event({ message_id: 'message-' + i, actor_id: 'user-' + i % 3,
     connector_revision: i + 2, thread_id: 'thread-' + i % 2, created_at: 1000 + i * 86400000 }));
-  assert.equal(store.get('SELECT count(*) n FROM channel_chats').n, 1);
-  assert.equal(store.get('SELECT count(*) n FROM channel_messages').n, 140);
-  assert.equal(ledger.chat(event({ connector_id: 'rotated' })).id, chat.id);
-  assert.notEqual(ledger.chat(event({ chat_id: 'dm', chat_type: 'p2p' })).id, chat.id);
-  assert.notEqual(ledger.chat(event({ installation_tenant: 'other' })).id, chat.id);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_chats')).n, 1);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_messages')).n, 140);
+  assert.equal((await ledger.chat(event({ connector_id: 'rotated' }))).id, chat.id);
+  assert.notEqual((await ledger.chat(event({ chat_id: 'dm', chat_type: 'p2p' }))).id, chat.id);
+  assert.notEqual((await ledger.chat(event({ installation_tenant: 'other' }))).id, chat.id);
 });
 
-test('live edit and recall win over delayed history, recalls received before originals stay tombstoned and only affected topic shards are marked dirty', t => {
-  const { store, ledger, chat } = fixture(t);
-  ledger.merge(chat, message('m', 10), 'history');
-  store.run('INSERT INTO channel_chat_summaries VALUES(?,1,1,10,?, ?,?)', chat.id, 'm', '[]', 'sealed-placeholder');
+test('live edit and recall win over delayed history, recalls received before originals stay tombstoned and only affected topic shards are marked dirty', async t => {
+  const { store, ledger, chat } = await fixture(t);
+  await ledger.merge(chat, message('m', 10), 'history');
+  await seed(store, 'INSERT INTO channel_chat_summaries VALUES(?,1,1,10,?, ?,?)', chat.id, 'm', '[]', 'sealed-placeholder');
   const seal = (id, title) => store.secrets.seal({ title, summary: title, key_points: [], decisions: [], open_questions: [], participants: [], message_ids: [] }, 'channel-topic-summary:' + chat.id + ':' + id);
-  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('s1',?,'w1','f1','2026-06-01',5,20,'m','m',5,20,'m','m',1,0,1,1,?),
           ('s2',?,'w2','f1','2026-06-01',100,200,'m2','m2',100,200,'m2','m2',1,0,1,1,?)`, chat.id, seal('s1', 'window 1'), chat.id, seal('s2', 'window 2'));
-  ledger.merge(chat, message('m', 10, { updated_at: 30, content: 'edited' }), 'live');
-  assert.equal(store.get('SELECT count(*) n FROM channel_chat_summaries').n, 0);
-  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'edited' });
-  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'") }, { needs_refresh: 0, refresh_reason: null });
-  ledger.merge(chat, message('m', 10, { updated_at: 20, content: 'old' }), 'history');
-  assert.equal(ledger.query(chat.id).messages[0].content, 'edited');
-  ledger.merge(chat, message('m', 10, { updated_at: 40, deleted: true }), 'live');
-  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'recalled' });
-  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'") }, { needs_refresh: 0, refresh_reason: null });
-  ledger.merge(chat, message('m', 10, { updated_at: 90 }), 'history');
-  ledger.merge(chat, message('not-yet-seen', 50, { deleted: true, sender_id: '', sender_tenant: '' }), 'live');
-  ledger.merge(chat, message('not-yet-seen', 30, { sender_id: 'original-sender', thread_id: 'thread' }), 'history');
-  const recalled = store.get("SELECT * FROM channel_messages WHERE message_id='not-yet-seen'");
+  await ledger.merge(chat, message('m', 10, { updated_at: 30, content: 'edited' }), 'live');
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_chat_summaries')).n, 0);
+  assert.deepEqual({ ...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'")) }, { needs_refresh: 1, refresh_reason: 'edited' });
+  assert.deepEqual({ ...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'")) }, { needs_refresh: 0, refresh_reason: null });
+  await ledger.merge(chat, message('m', 10, { updated_at: 20, content: 'old' }), 'history');
+  assert.equal((await ledger.query(chat.id)).messages[0].content, 'edited');
+  await ledger.merge(chat, message('m', 10, { updated_at: 40, deleted: true }), 'live');
+  assert.deepEqual({ ...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'")) }, { needs_refresh: 1, refresh_reason: 'recalled' });
+  assert.deepEqual({ ...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s2'")) }, { needs_refresh: 0, refresh_reason: null });
+  await ledger.merge(chat, message('m', 10, { updated_at: 90 }), 'history');
+  await ledger.merge(chat, message('not-yet-seen', 50, { deleted: true, sender_id: '', sender_tenant: '' }), 'live');
+  await ledger.merge(chat, message('not-yet-seen', 30, { sender_id: 'original-sender', thread_id: 'thread' }), 'history');
+  const recalled = (await channelGet(store, "SELECT * FROM channel_messages WHERE message_id='not-yet-seen'"));
   assert.equal(recalled.sender_id, 'original-sender'); assert.equal(recalled.created_at, 30); assert.equal(recalled.thread_id, 'thread');
   const payload = store.secrets.open(recalled.payload, 'channel-message:' + chat.id + ':not-yet-seen');
   assert.equal(payload.content, ''); assert.equal(payload.raw_content, ''); assert.equal(payload.deleted, true);
-  assert.ok(ledger.query(chat.id).messages.every(m => m.deleted && !m.resources));
-  assert.equal(ledger.query(chat.id).messages[0].content, '[消息已撤回]');
+  assert.ok((await ledger.query(chat.id)).messages.every(m => m.deleted && !m.resources));
+  assert.equal((await ledger.query(chat.id)).messages[0].content, '[消息已撤回]');
 });
 
-test('edits, recalls, roster changes and backfill preserve the existing authorization revision and scope topic summary invalidation',t=>{
-  const {store,ledger,chat}=fixture(t);
+test('edits, recalls, roster changes and backfill preserve the existing authorization revision and scope topic summary invalidation',async t=>{
+  const {store,ledger,chat}=await fixture(t);
   // An upgraded deployment may already have any revision; resetting it would orphan fence-keyed private resources.
-  store.run('UPDATE channel_chats SET context_revision=37 WHERE id=?',chat.id);
-  const revision=()=>store.get('SELECT context_revision FROM channel_chats WHERE id=?',chat.id).context_revision;
+  await seed(store, 'UPDATE channel_chats SET context_revision=37 WHERE id=?',chat.id);
+  const revision=async ()=>(await channelGet(store, 'SELECT context_revision FROM channel_chats WHERE id=?',chat.id)).context_revision;
   const seal=(id,title)=>store.secrets.seal({title,summary:title,key_points:[],decisions:[],open_questions:[],participants:[],message_ids:[]},'channel-topic-summary:'+chat.id+':'+id);
-  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('t1',?,'w1','f1','2026-06-01',10,100,'m1','m10',10,100,'m1','m10',2,0,1,1,?),
           ('t2',?,'w2','f1','2026-06-01',200,300,'m20','m30',200,300,'m20','m30',2,0,1,1,?)`,chat.id,seal('t1','early'),chat.id,seal('t2','later'));
-  ledger.merge(chat,message('original',10),'live');
-  ledger.merge(chat,message('original',10,{updated_at:30,content:'edited'}),'live');assert.equal(revision(),37);
-  ledger.merge(chat,message('original',10,{updated_at:40,deleted:true}),'live');assert.equal(revision(),37);
+  await ledger.merge(chat,message('original',10),'live');
+  await ledger.merge(chat,message('original',10,{updated_at:30,content:'edited'}),'live');assert.equal((await revision()),37);
+  await ledger.merge(chat,message('original',10,{updated_at:40,deleted:true}),'live');assert.equal((await revision()),37);
   // Roster changes must not rotate context_revision or clear/dirty topic summaries (#1508).
-  ledger.accept(event({kind:'audience_changed'}));assert.equal(revision(),37);
-  assert.equal(store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id).n,2);
-  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'").needs_refresh,0);
+  await ledger.accept(event({kind:'audience_changed'}));assert.equal((await revision()),37);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id)).n,2);
+  assert.equal((await channelGet(store, "SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'")).needs_refresh,0);
   // Reset t1 clean and check backfill dirties only t1, leaving t2 untouched.
-  store.run("UPDATE channel_topic_summaries SET needs_refresh=0,refresh_reason=NULL WHERE id='t1'");
-  ledger.merge(chat,message('backfill',20),'history');assert.equal(revision(),37);
-  assert.deepEqual({...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='t1'")},{needs_refresh:1,refresh_reason:'backfill'});
-  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'").needs_refresh,0);
-  ledger.merge(chat,message('early-recall',90,{deleted:true,sender_id:'',sender_tenant:''}),'live');
-  ledger.merge(chat,message('early-recall',50),'history');assert.equal(revision(),37);
+  await seed(store, "UPDATE channel_topic_summaries SET needs_refresh=0,refresh_reason=NULL WHERE id='t1'");
+  await ledger.merge(chat,message('backfill',20),'history');assert.equal((await revision()),37);
+  assert.deepEqual({...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='t1'"))},{needs_refresh:1,refresh_reason:'backfill'});
+  assert.equal((await channelGet(store, "SELECT needs_refresh FROM channel_topic_summaries WHERE id='t2'")).needs_refresh,0);
+  await ledger.merge(chat,message('early-recall',90,{deleted:true,sender_id:'',sender_tenant:''}),'live');
+  await ledger.merge(chat,message('early-recall',50),'history');assert.equal((await revision()),37);
   // Hard boundary (bot_removed) rotates context_revision and purges all topic summaries.
-  ledger.accept(event({kind:'bot_removed'}));assert.equal(revision(),38);
-  assert.equal(store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id).n,0);
+  await ledger.accept(event({kind:'bot_removed'}));assert.equal((await revision()),38);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?',chat.id)).n,0);
 });
 
-test('history catch-up update_time jitter on untouched text, image and post messages produces zero false-positive source updates (#1508)', t => {
-  const { store, ledger, chat } = fixture(t);
+test('history catch-up update_time jitter on untouched text, image and post messages produces zero false-positive source updates (#1508)', async t => {
+  const { store, ledger, chat } = await fixture(t);
   const seal = store.secrets.seal({ title: 'Active', summary: 'Active', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: ['txt-1'] }, 'channel-topic-summary:' + chat.id + ':s1');
-  store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('s1',?,'w1','f1','2026-06-01',1000,4000,'txt-1','post-1',1000,4000,'txt-1','post-1',3,0,1,1,?)`, chat.id, seal);
-  ledger.merge(chat, message('txt-1', 1000, { content: 'hello world', raw_content: JSON.stringify({ text: 'hello world', extra: 1 }) }), 'live');
-  ledger.merge(chat, message('img-1', 2000, { message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'live');
-  ledger.merge(chat, message('post-1', 3000, { message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ zh_cn: { title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] } }) }), 'live');
-  const revBefore = store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision;
-  assert.equal(ledger.sourceVersion(chat.id), 0);
+  await ledger.merge(chat, message('txt-1', 1000, { content: 'hello world', raw_content: JSON.stringify({ text: 'hello world', extra: 1 }) }), 'live');
+  await ledger.merge(chat, message('img-1', 2000, { message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'live');
+  await ledger.merge(chat, message('post-1', 3000, { message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ zh_cn: { title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] } }) }), 'live');
+  const revBefore = (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision;
+  assert.equal((await ledger.sourceVersion(chat.id)), 0);
 
   // Feishu history catch-up returns later update_time (+180ms text, +2500ms image) and unwrapped single-locale post JSON.
-  assert.equal(ledger.merge(chat, message('txt-1', 1000, { updated_at: 1180, content: 'hello world', raw_content: JSON.stringify({ extra: 1, text: 'hello world' }) }), 'history'), false);
-  assert.equal(ledger.merge(chat, message('img-1', 2000, { updated_at: 4500, message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'history'), false);
-  assert.equal(ledger.merge(chat, message('post-1', 3000, { updated_at: 3220, message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] }) }), 'history'), false);
+  assert.equal(await ledger.merge(chat, message('txt-1', 1000, { updated_at: 1180, content: 'hello world', raw_content: JSON.stringify({ extra: 1, text: 'hello world' }) }), 'history'), false);
+  assert.equal(await ledger.merge(chat, message('img-1', 2000, { updated_at: 4500, message_type: 'image', content: '[图片]', raw_content: JSON.stringify({ image_key: 'img_v3_123' }) }), 'history'), false);
+  assert.equal(await ledger.merge(chat, message('post-1', 3000, { updated_at: 3220, message_type: 'post', content: 'Post Title\nPost Body', raw_content: JSON.stringify({ title: 'Post Title', content: [[{ tag: 'text', text: 'Post Body' }]] }) }), 'history'), false);
 
-  assert.equal(ledger.sourceVersion(chat.id), 0);
-  assert.equal(store.get('SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id).n, 0);
-  assert.equal(store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision, revBefore);
-  assert.equal(store.get("SELECT needs_refresh FROM channel_topic_summaries WHERE id='s1'").needs_refresh, 0);
+  assert.equal((await ledger.sourceVersion(chat.id)), 0);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id)).n, 0);
+  assert.equal((await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision, revBefore);
+  assert.equal((await channelGet(store, "SELECT needs_refresh FROM channel_topic_summaries WHERE id='s1'")).needs_refresh, 0);
   // Metadata (updated_at) is still silently refreshed.
-  assert.equal(store.get("SELECT updated_at FROM channel_messages WHERE chat_id=? AND message_id='img-1'", chat.id).updated_at, 4500);
+  assert.equal((await channelGet(store, "SELECT updated_at FROM channel_messages WHERE chat_id=? AND message_id='img-1'", chat.id)).updated_at, 4500);
 
   // Real visible content edit DOES record a source update and marks only the overlapping shard dirty.
-  assert.equal(ledger.merge(chat, message('txt-1', 1000, { updated_at: 5000, content: 'hello edited', raw_content: JSON.stringify({ text: 'hello edited' }) }), 'history'), true);
-  assert.ok(ledger.sourceVersion(chat.id) > 0);
-  assert.equal(store.get('SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id).n, 1);
-  assert.deepEqual({ ...store.get("SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'") }, { needs_refresh: 1, refresh_reason: 'edited' });
+  assert.equal(await ledger.merge(chat, message('txt-1', 1000, { updated_at: 5000, content: 'hello edited', raw_content: JSON.stringify({ text: 'hello edited' }) }), 'history'), true);
+  assert.ok((await ledger.sourceVersion(chat.id)) > 0);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_source_updates WHERE chat_id=?', chat.id)).n, 1);
+  assert.deepEqual({ ...(await channelGet(store, "SELECT needs_refresh,refresh_reason FROM channel_topic_summaries WHERE id='s1'")) }, { needs_refresh: 1, refresh_reason: 'edited' });
 });
 
 test('history walks every chat and thread page without replaying instructions; cursor and fixed boundary survive a worker restart', async t => {
-  const { store, ledger, chat } = fixture(t), calls = [];
+  const { store, ledger, chat } = await fixture(t), calls = [];
   const adapter = () => ({ history: async job => {
     calls.push({ ...job });
     if (job.container_type === 'thread') return { items: [message('thread-reply', 99, { thread_id: 'thread', parent_id: 'root' })], has_more: false, page_token: '' };
@@ -132,84 +134,84 @@ test('history walks every chat and thread page without replaying instructions; c
     return { items, has_more: page < 2, page_token: String(page + 1) };
   } });
   await new ChannelHistorySync(store, ledger, adapter).tick();
-  const checkpoint = store.get("SELECT * FROM channel_sync_jobs WHERE container_type='chat'");
+  const checkpoint = (await channelGet(store, "SELECT * FROM channel_sync_jobs WHERE container_type='chat'"));
   assert.equal(checkpoint.page_token, '1'); assert.equal(checkpoint.pages, 1);
   const restarted = new ChannelHistorySync(store, ledger, adapter);
   await restarted.tick(); await restarted.tick();
-  assert.equal(store.get('SELECT count(*) n FROM channel_messages').n, 151);
-  assert.equal(store.get('SELECT count(*) n FROM channel_inbox').n, 0);
-  assert.equal(store.get('SELECT count(*) n FROM tasks').n, 0);
-  assert.equal(store.get('SELECT count(*) n FROM channel_outbox').n, 0);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_messages')).n, 151);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_inbox')).n, 0);
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM tasks').n, 0);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_outbox')).n, 0);
   assert.ok(calls.filter(c => c.container_type === 'chat').every(c => c.end_time === checkpoint.end_time && c.start_time === 0));
-  assert.equal(ledger.diagnostics(chat.id).sync_state, 'visible_range_complete');
-  assert.ok(ledger.diagnostics(chat.id).gaps.some(g => g.reason === 'thread_time_boundary_unsupported'));
+  assert.equal((await ledger.diagnostics(chat.id)).sync_state, 'visible_range_complete');
+  assert.ok((await ledger.diagnostics(chat.id)).gaps.some(g => g.reason === 'thread_time_boundary_unsupported'));
 });
 
 test('page content and cursor commit atomically; a failed cursor write rolls back message and thread discovery', async t => {
-  const { store, ledger, chat } = fixture(t);
-  store.db.exec("CREATE TRIGGER reject_cursor BEFORE UPDATE OF page_token ON channel_sync_jobs WHEN NEW.page_token='next' BEGIN SELECT RAISE(ABORT,'fixture crash'); END");
+  const { store, ledger, chat } = await fixture(t);
+  const crash = await pgFault(store, 'reject_cursor', 'UPDATE OF page_token ON channel_sync_jobs', 'fixture crash', "NEW.page_token='next'");
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => ({ items: [message('page', 1, { thread_id: 'thread' })], has_more: true, page_token: 'next' }) }));
   await sync.tick();
-  assert.equal(ledger.query(chat.id).messages.length, 0);
-  assert.equal(store.get('SELECT count(*) n FROM channel_sync_jobs').n, 1);
-  assert.equal(store.get('SELECT page_token FROM channel_sync_jobs').page_token, '');
-  assert.equal(store.get('SELECT count(*) n FROM channel_sync_cursors').n, 0);
-  store.db.exec('DROP TRIGGER reject_cursor'); store.run('UPDATE channel_sync_jobs SET next_attempt=0');
+  assert.equal((await ledger.query(chat.id)).messages.length, 0);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_sync_jobs')).n, 1);
+  assert.equal((await channelGet(store, 'SELECT page_token FROM channel_sync_jobs')).page_token, '');
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_sync_cursors')).n, 0);
+  await crash(); await seed(store, 'UPDATE channel_sync_jobs SET next_attempt=0');
   await sync.tick();
-  assert.equal(ledger.query(chat.id).messages.length, 1);
-  assert.equal(store.get("SELECT page_token FROM channel_sync_jobs WHERE container_type='chat'").page_token, 'next');
+  assert.equal((await ledger.query(chat.id)).messages.length, 1);
+  assert.equal((await channelGet(store, "SELECT page_token FROM channel_sync_jobs WHERE container_type='chat'")).page_token, 'next');
 });
 
 test('expired leases recover after a crash; active leases cannot be stolen by another worker', async t => {
-  const { store, ledger } = fixture(t);
+  const { store, ledger } = await fixture(t);
   let calls = 0;
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => { calls++; return { items: [], has_more: false, page_token: '' }; } }));
-  store.run("UPDATE channel_sync_jobs SET state='running',lease_token='crashed',lease_until=?", Date.now() + 60000);
+  await seed(store, "UPDATE channel_sync_jobs SET state='running',lease_token='crashed',lease_until=?", Date.now() + 60000);
   await sync.tick(); assert.equal(calls, 0);
-  store.run('UPDATE channel_sync_jobs SET lease_until=0');
+  await seed(store, 'UPDATE channel_sync_jobs SET lease_until=0');
   await sync.tick(); assert.equal(calls, 1);
-  assert.equal(store.get('SELECT state FROM channel_sync_jobs').state, 'complete');
+  assert.equal((await channelGet(store, 'SELECT state FROM channel_sync_jobs')).state, 'complete');
 });
 
 test('database reopen preserves the exact cursor, boundary, messages and expired lease instead of starting over', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'feishu-history-restart-')), path = join(directory, 'state.sqlite');
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const key = Buffer.alloc(32, 1);
-  let store = new Store(path, key), ledger = new ChannelLedger(store);
-  store.run(`INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at)
+  let store = await openStore(path, key), ledger = new ChannelLedger(store);
+  await seed(store, `INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at)
     VALUES('connector','feishu','app','tenant','bot','enterprise','http','secret',1,1,0)`);
-  const chat = ledger.chat(event());
+  const chat = await ledger.chat(event());
   await new ChannelHistorySync(store, ledger, () => ({ history: async () => ({ items: [message('before-crash')], has_more: true, page_token: 'persisted' }) })).tick();
-  const original = store.get('SELECT * FROM channel_sync_jobs');
-  store.run("UPDATE channel_sync_jobs SET state='running',lease_token='crash',lease_until=1"); store.close();
-  store = new Store(path, key); ledger = new ChannelLedger(store); t.after(() => store.close());
+  const original = (await channelGet(store, 'SELECT * FROM channel_sync_jobs'));
+  await seed(store, "UPDATE channel_sync_jobs SET state='running',lease_token='crash',lease_until=1"); store.close();
+  store = await openStore(path, key); ledger = new ChannelLedger(store); t.after(() => store.close());
   await new ChannelHistorySync(store, ledger, () => ({ history: async job => {
     assert.equal(job.page_token, 'persisted'); assert.equal(job.end_time, original.end_time);
     return { items: [message('before-crash'), message('after-restart')], has_more: false, page_token: '' };
   } })).tick();
-  assert.equal(ledger.query(chat.id).messages.length, 2);
-  assert.equal(store.get('SELECT pages FROM channel_sync_jobs').pages, 2);
+  assert.equal((await ledger.query(chat.id)).messages.length, 2);
+  assert.equal((await channelGet(store, 'SELECT pages FROM channel_sync_jobs')).pages, 2);
 });
 
 test('429 honors Retry-After, transient failures retry, permanent visibility errors remain blocked without false coverage', async t => {
-  const { store, ledger, chat } = fixture(t);
+  const { store, ledger, chat } = await fixture(t);
   let failure = new ChannelRateLimitError(7000), calls = 0;
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => { calls++; if (failure) throw failure; return { items: [], has_more: false, page_token: '' }; } }));
   const now = Date.now(); await sync.tick();
-  let job = store.get('SELECT * FROM channel_sync_jobs');
+  let job = (await channelGet(store, 'SELECT * FROM channel_sync_jobs'));
   assert.equal(job.state, 'retry'); assert.ok(job.next_attempt >= now + 7000); assert.equal(job.covered_until, 0);
   await sync.tick(); assert.equal(calls, 1);
-  failure = new Error('network'); store.run('UPDATE channel_sync_jobs SET next_attempt=0'); await sync.tick();
-  assert.equal(store.get('SELECT state FROM channel_sync_jobs').state, 'retry');
-  failure = new ChannelHistoryError('channel_thread_invisible', true); store.run('UPDATE channel_sync_jobs SET next_attempt=0'); await sync.tick();
-  assert.equal(ledger.diagnostics(chat.id).sync_state, 'blocked');
-  assert.equal(ledger.diagnostics(chat.id).coverage[0].to, 0);
+  failure = new Error('network'); await seed(store, 'UPDATE channel_sync_jobs SET next_attempt=0'); await sync.tick();
+  assert.equal((await channelGet(store, 'SELECT state FROM channel_sync_jobs')).state, 'retry');
+  failure = new ChannelHistoryError('channel_thread_invisible', true); await seed(store, 'UPDATE channel_sync_jobs SET next_attempt=0'); await sync.tick();
+  assert.equal((await ledger.diagnostics(chat.id)).sync_state, 'blocked');
+  assert.equal((await ledger.diagnostics(chat.id)).coverage[0].to, 0);
   failure = null; await sync.tick(); assert.equal(calls, 3);
-  ledger.resync(chat.id); await sync.tick(); assert.equal(calls, 4);
+  await ledger.resync(chat.id); await sync.tick(); assert.equal(calls, 4);
 });
 
 test('an unparsable history item time blocks the sync job instead of retrying that page hourly', async t => {
-  const { store, ledger, chat } = fixture(t);
+  const { store, ledger, chat } = await fixture(t);
   let calls = 0;
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => {
     calls++;
@@ -217,81 +219,82 @@ test('an unparsable history item time blocks the sync job instead of retrying th
     throw new ChannelHistoryError('channel_history_invalid', true);
   } }));
   await sync.tick();
-  const job = store.get('SELECT * FROM channel_sync_jobs');
+  const job = (await channelGet(store, 'SELECT * FROM channel_sync_jobs'));
   assert.equal(job.state, 'blocked');
   assert.equal(job.last_error, 'channel_history_invalid');
-  assert.equal(ledger.diagnostics(chat.id).sync_state, 'blocked');
-  store.run('UPDATE channel_sync_jobs SET next_attempt=0');
+  assert.equal((await ledger.diagnostics(chat.id)).sync_state, 'blocked');
+  await seed(store, 'UPDATE channel_sync_jobs SET next_attempt=0');
   await sync.tick();
   assert.equal(calls, 1, 'a blocked job is never retried');
 });
 
 test('repeated and cycling pagination tokens stop the job instead of looping or importing a suspect page', async t => {
   for (const sequence of [['x', 'x'], ['x', 'y', 'x'], ['']]) {
-    const { store, ledger, chat } = fixture(t); let n = 0;
+    const { store, ledger, chat } = await fixture(t); let n = 0;
     const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => ({ items: [message('m' + n)], has_more: true, page_token: sequence[n++] }) }));
     for (let i = 0; i < sequence.length + 1; i++) await sync.tick();
-    assert.equal(store.get('SELECT last_error FROM channel_sync_jobs').last_error, 'channel_history_cursor_stalled');
-    assert.equal(ledger.query(chat.id).messages.length, sequence.length - 1);
+    assert.equal((await channelGet(store, 'SELECT last_error FROM channel_sync_jobs')).last_error, 'channel_history_cursor_stalled');
+    assert.equal((await ledger.query(chat.id)).messages.length, sequence.length - 1);
     assert.equal(n, sequence.length);
   }
 });
 
 test('a removed bot or changed connector while HTTP is in flight cannot commit a page or advance coverage', async t => {
-  const { store, ledger, chat } = fixture(t);
+  const { store, ledger, chat } = await fixture(t);
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => {
-    ledger.accept(event({ kind: 'bot_removed' }));
+    await ledger.accept(event({ kind: 'bot_removed' }));
     return { items: [message('late')], has_more: false, page_token: '' };
   } }));
   await sync.tick();
-  assert.equal(ledger.query(chat.id).messages.length, 0);
-  assert.equal(store.get('SELECT state FROM channel_sync_jobs').state, 'paused');
-  assert.equal(ledger.diagnostics(chat.id).sync_state, 'removed');
+  assert.equal((await ledger.query(chat.id)).messages.length, 0);
+  assert.equal((await channelGet(store, 'SELECT state FROM channel_sync_jobs')).state, 'paused');
+  assert.equal((await ledger.diagnostics(chat.id)).sync_state, 'removed');
 });
 
-test('local pagination searches decrypted safe text and metadata, hides sensitive payloads, preserves gaps and cleans derived state', t => {
-  const { store, ledger, chat } = fixture(t);
-  for (let i = 1; i <= 130; i++) ledger.merge(chat, message('m' + String(i).padStart(3, '0'), i, { content: i % 2 ? 'old decision' : 'discussion', sender_id: i % 2 ? 'alice' : 'bob', parent_id: 'root' }), 'history');
-  ledger.merge(chat, message('secret', 131, { content: '确认绑定 fixture-confirmation', raw_content: JSON.stringify({ text: '确认绑定 fixture-confirmation' }) }), 'live');
-  ledger.merge(chat, message('key', 132, { content: 'password: fixture-password', raw_content: '{"password":"fixture-password"}' }), 'live');
-  const first = ledger.query(chat.id, { limit: 50 }), second = ledger.query(chat.id, { limit: 50, cursor: first.next_cursor });
+test('local pagination searches decrypted safe text and metadata, hides sensitive payloads, preserves gaps and cleans derived state', async t => {
+  const { store, ledger, chat } = await fixture(t);
+  for (let i = 1; i <= 130; i++) await ledger.merge(chat, message('m' + String(i).padStart(3, '0'), i, { content: i % 2 ? 'old decision' : 'discussion', sender_id: i % 2 ? 'alice' : 'bob', parent_id: 'root' }), 'history');
+  await ledger.merge(chat, message('secret', 131, { content: '确认绑定 fixture-confirmation', raw_content: JSON.stringify({ text: '确认绑定 fixture-confirmation' }) }), 'live');
+  await ledger.merge(chat, message('key', 132, { content: 'password: fixture-password', raw_content: '{"password":"fixture-password"}' }), 'live');
+  const first = (await ledger.query(chat.id, { limit: 50 })), second = (await ledger.query(chat.id, { limit: 50, cursor: first.next_cursor }));
   assert.equal(first.messages.length, 50); assert.equal(second.messages[0].message_id, 'm051');
-  assert.throws(() => ledger.query(chat.id, { keyword: 'decision', cursor: first.next_cursor }), /invalid_pagination/);
-  assert.equal(ledger.query(chat.id, { keyword: 'decision', from: 100, to: 130, sender_id: 'alice', reply_to: 'root' }).messages.length, 15);
-  assert.equal(ledger.query(chat.id, { message_id: 'secret' }).messages[0].sensitive, true);
-  assert.doesNotMatch(JSON.stringify(ledger.query(chat.id, { from: 131 })), /fixture-confirmation/);
-  assert.equal(ledger.query(chat.id, { keyword: 'fixture-password' }).messages.length, 1);
-  assert.ok(ledger.query(chat.id).gaps.length);
-  const revision = store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision;
-  ledger.cleanup(chat.id, 100, revision);
-  assert.equal(ledger.query(chat.id).messages[0].created_at, 100);
-  const current = store.get('SELECT * FROM channel_chats WHERE id=?', chat.id);
-  assert.equal(ledger.merge(current, message('m001', 1), 'history'), false);
-  assert.ok(ledger.query(chat.id).gaps.some(g => g.reason === 'retention'));
+  await assert.rejects(async () => ledger.query(chat.id, { keyword: 'decision', cursor: first.next_cursor }), /invalid_pagination/);
+  assert.equal((await ledger.query(chat.id, { keyword: 'decision', from: 100, to: 130, sender_id: 'alice', reply_to: 'root' })).messages.length, 15);
+  assert.equal((await ledger.query(chat.id, { message_id: 'secret' })).messages[0].sensitive, true);
+  assert.doesNotMatch(JSON.stringify((await ledger.query(chat.id, { from: 131 }))), /fixture-confirmation/);
+  assert.equal((await ledger.query(chat.id, { keyword: 'fixture-password' })).messages.length, 1);
+  assert.ok((await ledger.query(chat.id)).gaps.length);
+  const revision = (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision;
+  await ledger.cleanup(chat.id, 100, revision);
+  assert.equal((await ledger.query(chat.id)).messages[0].created_at, 100);
+  const current = (await channelGet(store, 'SELECT * FROM channel_chats WHERE id=?', chat.id));
+  assert.equal(await ledger.merge(current, message('m001', 1), 'history'), false);
+  assert.ok((await ledger.query(chat.id)).gaps.some(g => g.reason === 'retention'));
 });
 
-test('a failure inside cleanup rolls the rows back and keeps the selected conversations\' trajectory files on disk', t => {
-  const { store, ledger, chat } = fixture(t);
-  ledger.merge(chat, message('old', 10), 'live');
+test('a failure inside cleanup rolls the rows back and keeps the selected conversations\' trajectory files on disk', async t => {
+  const { store, ledger, chat } = await fixture(t);
+  await ledger.merge(chat, message('old', 10), 'live');
   // A management conversation selected from the inbox, with a trajectory file of its own.
-  store.run(`INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,conversation_id,created_at,context_revision)
+  await seed(store, `INSERT INTO channel_inbox(id,connector_id,event_id,dedup_key,payload,state,conversation_id,created_at,context_revision)
     VALUES('inbox-1','connector','event-1','dedup-1',?,'completed','conversation-1',10,1)`,
     store.secrets.seal({ chat_id: 'group', installation_tenant: 'tenant', app_id: 'app', created_at: 10 }, 'channel-event:inbox-1'));
-  store.trajectories.append(store.trajectories.scopeOf({ id: 'turn', conversation_id: 'conversation-1' }), 'log', 'record', {});
-  const file = join(store.trajectories.root, store.get("SELECT path FROM trajectory_files WHERE conversation_id='conversation-1'").path);
+  const ref = store.trajectories.append(store.trajectories.scopeOf({ id: 'turn', conversation_id: 'conversation-1' }), 'log', 'record', {});
+  await store.trajectories.indexed(ref);
+  const file = join(store.trajectories.root, (await store.pg.sql`SELECT path FROM trajectory_files WHERE conversation_id='conversation-1'`)[0].path);
   assert.equal(existsSync(file), true);
   // An unreadable outbox payload fails the transaction after the conversation was selected.
-  store.run("INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,attempts,next_attempt,created_at) VALUES('outbox-1','connector','key-1','not-sealed','pending',0,0,10)");
-  assert.throws(() => ledger.cleanup(chat.id, 100, store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision), /invalid ciphertext/);
-  assert.equal(store.get("SELECT count(*) n FROM channel_messages WHERE chat_id=? AND created_at<100", chat.id).n, 1, 'the message rows rolled back');
-  assert.equal(store.get("SELECT count(*) n FROM trajectory_files WHERE conversation_id='conversation-1'").n, 1, 'the trajectory row rolled back');
+  await seed(store, "INSERT INTO channel_outbox(id,connector_id,idempotency_key,payload,state,attempts,next_attempt,created_at) VALUES('outbox-1','connector','key-1','not-sealed','pending',0,0,10)");
+  await assert.rejects(async () => ledger.cleanup(chat.id, 100, (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision), /invalid ciphertext/);
+  assert.equal((await channelGet(store, "SELECT count(*) n FROM channel_messages WHERE chat_id=? AND created_at<100", chat.id)).n, 1, 'the message rows rolled back');
+  assert.equal((await store.pg.sql`SELECT count(*)::int AS n FROM trajectory_files WHERE conversation_id='conversation-1'`)[0].n, 1, 'the trajectory row rolled back');
   assert.equal(existsSync(file), true, 'the trajectory file was never removed');
-  assert.equal(store.get('SELECT retained_after FROM channel_chats WHERE id=?', chat.id).retained_after, 0, 'the chat row rolled back');
+  assert.equal((await channelGet(store, 'SELECT retained_after FROM channel_chats WHERE id=?', chat.id)).retained_after, 0, 'the chat row rolled back');
 });
 
 test('explicit cleanup during an awaited history page fences that page and later full-resync pages', async t => {
-  const { store, ledger, chat } = fixture(t); let release, requested, calls = 0;
-  ledger.merge(chat, message('old', 10), 'live');
+  const { store, ledger, chat } = await fixture(t); let release, requested, calls = 0;
+  await ledger.merge(chat, message('old', 10), 'live');
   const waiting = new Promise(r => { requested = r; });
   const response = new Promise(r => { release = r; });
   const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => {
@@ -299,11 +302,32 @@ test('explicit cleanup during an awaited history page fences that page and later
     return { items: [message('old-' + calls, 20), message('retained-' + calls, 120)], has_more: calls === 1, page_token: calls === 1 ? 'second-page' : '' };
   } }));
   const work = sync.tick(); await waiting;
-  ledger.cleanup(chat.id, 100, store.get('SELECT revision FROM channel_chats WHERE id=?', chat.id).revision);
+  await ledger.cleanup(chat.id, 100, (await channelGet(store, 'SELECT revision FROM channel_chats WHERE id=?', chat.id)).revision);
   release(); await work; await sync.tick();
-  assert.equal(calls, 2); assert.equal(store.get('SELECT state FROM channel_sync_jobs').state, 'complete');
-  assert.deepEqual(ledger.query(chat.id).messages.map(m => m.message_id), ['retained-1', 'retained-2']);
-  assert.equal(store.get('SELECT count(*) n FROM channel_messages WHERE created_at<100').n, 0);
+  assert.equal(calls, 2); assert.equal((await channelGet(store, 'SELECT state FROM channel_sync_jobs')).state, 'complete');
+  assert.deepEqual((await ledger.query(chat.id)).messages.map(m => m.message_id), ['retained-1', 'retained-2']);
+  assert.equal((await channelGet(store, 'SELECT count(*) n FROM channel_messages WHERE created_at<100')).n, 0);
+});
+
+test('a resync while the first history page is awaited restarts the job for the request instead of committing that page', async t => {
+  const { store, ledger, chat } = await fixture(t); let release, requested, calls = 0;
+  const waiting = new Promise(r => { requested = r; }), response = new Promise(r => { release = r; });
+  const sync = new ChannelHistorySync(store, ledger, () => ({ history: async () => {
+    // The first page was asked for before the message existed; the sync requested afterwards must see it.
+    if (++calls === 1) { requested(); await response; return { items: [], has_more: false, page_token: '' }; }
+    return { items: [message('later', 50)], has_more: false, page_token: '' };
+  } }));
+  const work = sync.tick(); await waiting;
+  await ledger.resync(chat.id, true);
+  release(); await work;
+  assert.deepEqual({ ...(await channelGet(store, 'SELECT state,pages,generation FROM channel_sync_jobs')) }, { state: 'pending', pages: 0, generation: 2 });
+  await sync.tick();
+  assert.equal(calls, 2); assert.equal((await channelGet(store, 'SELECT state FROM channel_sync_jobs')).state, 'complete');
+  assert.deepEqual((await ledger.query(chat.id)).messages.map(m => m.message_id), ['later']);
+  // A job past its first page keeps its cursor: a resync asked for meanwhile leaves it to finish.
+  await seed(store, "UPDATE channel_sync_jobs SET state='pending',page_token='second-page'");
+  await ledger.resync(chat.id, true);
+  assert.equal((await channelGet(store, 'SELECT page_token FROM channel_sync_jobs')).page_token, 'second-page');
 });
 
 test('HTTP and SDK commit inbox, non-text/quiet/bot messages and sync discovery before ACK; a database error rolls everything back', async t => {
@@ -311,23 +335,23 @@ test('HTTP and SDK commit inbox, non-text/quiet/bot messages and sync discovery 
   const attachment = envelope('', { message: { message_type: 'image', content: '{"image_key":"img_fixture"}', chat_type: 'group', chat_id: 'oc_media' } });
   const receipt = await post(h, id, attachment);
   assert.equal(receipt.status, 200); assert.equal(receipt.value.state, 'completed');
-  const chat = h.store.get("SELECT id FROM channel_chats WHERE chat_id='oc_media'");
-  assert.equal(h.store.get('SELECT message_type FROM channel_messages WHERE chat_id=?', chat.id).message_type, 'image');
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_sync_jobs WHERE chat_id=?', chat.id).n, 1);
+  const chat = (await channelGet(h.store, "SELECT id FROM channel_chats WHERE chat_id='oc_media'"));
+  assert.equal((await channelGet(h.store, 'SELECT message_type FROM channel_messages WHERE chat_id=?', chat.id)).message_type, 'image');
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_sync_jobs WHERE chat_id=?', chat.id)).n, 1);
   assert.equal(wire.sent.length, 0);
-  h.store.db.exec("CREATE TRIGGER ledger_disk_full BEFORE INSERT ON channel_messages BEGIN SELECT RAISE(ABORT,'fixture disk full'); END");
-  const before = h.store.get('SELECT count(*) n FROM channel_inbox').n;
+  const diskFull = await pgFault(h.store, 'ledger_disk_full', 'INSERT ON channel_messages', 'fixture disk full');
+  const before = (await channelGet(h.store, 'SELECT count(*) n FROM channel_inbox')).n;
   const failed = await post(h, id, envelope('not-committed'));
-  assert.ok(failed.status >= 500); assert.equal(h.store.get('SELECT count(*) n FROM channel_inbox').n, before);
-  h.store.run("UPDATE channel_connectors SET transport='websocket' WHERE id=?", id);
+  assert.ok(failed.status >= 500); assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_inbox')).n, before);
+  await seed(h.store, "UPDATE channel_connectors SET transport='websocket' WHERE id=?", id);
   let dispatcher;
   const sockets = new ChannelConnections(service, () => ({ start: async options => { dispatcher = options.eventDispatcher; }, close() {}, getConnectionStatus: () => ({ state: 'connected' }) }));
-  t.after(() => sockets.close()); sockets.reconcile();
+  t.after(() => sockets.close()); await sockets.reconcile();
   await assert.rejects(dispatcher.invoke(envelope('not-acked'), { needCheck: false }), /fixture disk full/);
   // Nothing of the event is committed; only its failure is recorded (#1399).
-  assert.equal(h.store.get("SELECT count(*) n FROM channel_inbox WHERE state<>'failed'").n, before);
-  assert.equal(h.store.get("SELECT error FROM channel_inbox WHERE state='failed'").error, 'channel_processing_failed');
-  h.store.db.exec('DROP TRIGGER ledger_disk_full');
+  assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_inbox WHERE state<>'failed'")).n, before);
+  assert.equal((await channelGet(h.store, "SELECT error FROM channel_inbox WHERE state='failed'")).error, 'channel_processing_failed');
+  await diskFull();
   const accepted = await dispatcher.invoke(envelope('', { message: { message_type: 'file', content: '{"file_key":"file_fixture"}' } }), { needCheck: false });
   assert.equal(accepted.state, 'queued');
 });
@@ -368,23 +392,23 @@ test('binding commands adjacent to self mentions stay sensitive in live and hist
     const mentions = [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'LaunchPad-Test' }];
     const live = adapter.normalize(envelope('', { message: { chat_id: 'oc_binding_mentions', message_type: type, content: raw, mentions } }));
     assert.equal(live.command_text, text);
-    const chat = f.service.ledger.accept(live);
+    const chat = await f.service.ledger.accept(live);
     f.wire.state.history = () => Response.json({ code: 0, data: { items: [{ message_id: 'history-' + live.message_id, msg_type: type,
       body: { content: raw }, mentions: [{ key: '@_user_1', id: 'ou_bot', id_type: 'open_id', name: 'LaunchPad-Test' }],
       sender: { id: live.actor_id, sender_type: 'user', tenant_key: live.actor_tenant }, create_time: String(live.created_at) }], has_more: false } });
     const history = await adapter.history({ container_type: 'chat', container_id: chat.chat_id, start_time: 0, end_time: Date.now() });
     assert.equal(history.items[0].command_text, text);
-    f.service.ledger.merge(chat, history.items[0], 'history');
+    await f.service.ledger.merge(chat, history.items[0], 'history');
     for (const id of [live.message_id, history.items[0].message_id]) {
-      const stored = f.h.store.get('SELECT sensitive FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, id);
+      const stored = (await channelGet(f.h.store, 'SELECT sensitive FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, id));
       assert.equal(stored.sensitive, 1, type + ' ' + command + ' ' + id);
-      const view = f.service.ledger.query(chat.id, { message_id: id }).messages[0];
+      const view = (await f.service.ledger.query(chat.id, { message_id: id })).messages[0];
       assert.equal(view.content, '[敏感消息已隐藏]');
       assert.equal(view.mentions, undefined); assert.equal(view.command_text, undefined);
     }
-    f.service.ledger.merge(chat, { ...history.items[0], deleted: true }, 'live');
+    await f.service.ledger.merge(chat, { ...history.items[0], deleted: true }, 'live');
     const id = history.items[0].message_id;
-    const sealed = f.h.store.get('SELECT payload FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, id).payload;
+    const sealed = (await channelGet(f.h.store, 'SELECT payload FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, id)).payload;
     const recalled = f.h.store.secrets.open(sealed, 'channel-message:' + chat.id + ':' + id);
     assert.equal(recalled.command_text, ''); assert.equal(recalled.raw_content, ''); assert.deepEqual(recalled.mentions, []);
   }
@@ -398,15 +422,15 @@ test('history mentions use the same names as live ingress and disappear from rec
     sender: { id: 'ou_alice', sender_type: 'user', tenant_key: 'actor-tenant' }, create_time: String(Date.now()) }], has_more: false } });
   const history = await adapter.history({ container_type: 'chat', container_id: 'oc_mentions', start_time: 0, end_time: Date.now() });
   assert.equal(history.items[0].content, '@LaunchPad-Test'); assert.equal(history.items[0].mentions[0].is_self, true);
-  const chat = f.service.ledger.chat(adapter.normalize(envelope('seed', { message: { chat_id: 'oc_mentions', chat_type: 'group' } })));
-  f.service.ledger.merge(chat, history.items[0], 'history');
-  assert.equal(f.service.ledger.query(chat.id, { message_id: 'history-mention' }).messages[0].mentions[0].name, 'LaunchPad-Test');
-  f.service.ledger.merge(chat, { ...history.items[0], message_id: 'sensitive-mention', content: '/confirm fixture-confirmation', raw_content: JSON.stringify({ text: '/confirm fixture-confirmation' }) }, 'history');
-  assert.equal(f.service.ledger.query(chat.id, { message_id: 'sensitive-mention' }).messages[0].mentions, undefined);
-  f.service.ledger.merge(chat, { ...history.items[0], deleted: true }, 'live');
-  const recalled = f.service.ledger.query(chat.id, { message_id: 'history-mention' }).messages[0];
+  const chat = await f.service.ledger.chat(adapter.normalize(envelope('seed', { message: { chat_id: 'oc_mentions', chat_type: 'group' } })));
+  await f.service.ledger.merge(chat, history.items[0], 'history');
+  assert.equal((await f.service.ledger.query(chat.id, { message_id: 'history-mention' })).messages[0].mentions[0].name, 'LaunchPad-Test');
+  await f.service.ledger.merge(chat, { ...history.items[0], message_id: 'sensitive-mention', content: '/confirm fixture-confirmation', raw_content: JSON.stringify({ text: '/confirm fixture-confirmation' }) }, 'history');
+  assert.equal((await f.service.ledger.query(chat.id, { message_id: 'sensitive-mention' })).messages[0].mentions, undefined);
+  await f.service.ledger.merge(chat, { ...history.items[0], deleted: true }, 'live');
+  const recalled = (await f.service.ledger.query(chat.id, { message_id: 'history-mention' })).messages[0];
   assert.equal(recalled.content, '[消息已撤回]'); assert.equal(recalled.mentions, undefined);
-  const payload = f.h.store.get('SELECT payload FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, 'history-mention').payload;
+  const payload = (await channelGet(f.h.store, 'SELECT payload FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, 'history-mention')).payload;
   assert.deepEqual(f.h.store.secrets.open(payload, 'channel-message:' + chat.id + ':history-mention').mentions, []);
 });
 
@@ -415,8 +439,8 @@ test('official history protocol uses max pages and thread containers; queries ma
   service.close();
   const e = envelope('local only', { message: { chat_type: 'group', chat_id: 'oc_history', thread_id: 'omt_thread' } });
   await post(h, id, e);
-  const chat = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_history'");
-  const job = h.store.get("SELECT * FROM channel_sync_jobs WHERE chat_id=? AND container_type='chat'", chat.id);
+  const chat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_history'"));
+  const job = (await channelGet(h.store, "SELECT * FROM channel_sync_jobs WHERE chat_id=? AND container_type='chat'", chat.id));
   const plainReply = service.adapter(service.connector(id)).normalize(envelope('ordinary reply', { message: { root_id: 'om_root', parent_id: 'om_parent' } }));
   assert.equal(plainReply.root_id, 'om_root'); assert.equal(plainReply.thread_id, '');
   const rich = service.adapter(service.connector(id)).normalize(envelope('', { message: { message_type: 'post', content: '{"zh_cn":{"title":"Decision","content":[[{"tag":"text","text":"Use the approved plan"}]]}}' } }));
@@ -427,7 +451,7 @@ test('official history protocol uses max pages and thread containers; queries ma
   const request = new URL(wire.state.historyRequests[0]);
   assert.equal(request.searchParams.get('page_size'), '50'); assert.equal(request.searchParams.get('sort_type'), 'ByCreateTimeAsc');
   assert.equal(Number(request.searchParams.get('end_time')), job.end_time);
-  const thread = h.store.get("SELECT * FROM channel_sync_jobs WHERE chat_id=? AND container_type='thread'", chat.id);
+  const thread = (await channelGet(h.store, "SELECT * FROM channel_sync_jobs WHERE chat_id=? AND container_type='thread'", chat.id));
   await service.adapter(service.connector(id)).history(thread);
   const threadRequest = new URL(wire.state.historyRequests[1]);
   assert.equal(threadRequest.searchParams.get('container_id_type'), 'thread'); assert.equal(threadRequest.searchParams.has('end_time'), false);
@@ -441,42 +465,42 @@ test('official history protocol uses max pages and thread containers; queries ma
 
 test('official SDK frame ACK is 500 on transaction failure and 200 only after ledger and inbox are committed', async t => {
   const { h, id, service } = await channelFixture(t); service.close();
-  h.store.run("UPDATE channel_connectors SET transport='websocket' WHERE id=?", id);
+  await seed(h.store, "UPDATE channel_connectors SET transport='websocket' WHERE id=?", id);
   let sdk; const replies = [];
   const sockets = new ChannelConnections(service, options => {
     sdk = new WSClient(options);
     sdk.start = async args => { sdk.eventDispatcher = args.eventDispatcher; };
     sdk.sendMessage = data => replies.push(JSON.parse(new TextDecoder().decode(data.payload)));
     return sdk;
-  }); t.after(() => sockets.close()); sockets.reconcile();
+  }); t.after(() => sockets.close()); await sockets.reconcile();
   const e = envelope('persist-before-ack', { message: { chat_type: 'group' } });
   const frame = { headers: Object.entries({ message_id: 'frame-1', sum: '1', seq: '0', type: 'event', trace_id: 'trace-fixture' }).map(([key, value]) => ({ key, value })),
     payload: new TextEncoder().encode(JSON.stringify(e)) };
-  h.store.db.exec("CREATE TRIGGER frame_disk_full BEFORE INSERT ON channel_messages BEGIN SELECT RAISE(ABORT,'fixture disk full'); END");
+  const diskFull = await pgFault(h.store, 'frame_disk_full', 'INSERT ON channel_messages', 'fixture disk full');
   await sdk.handleEventData(frame);
   // Only the failure is recorded (#1399), under its own key: the redelivered frame below is still accepted.
-  assert.equal(replies[0].code, 500); assert.equal(h.store.get("SELECT count(*) n FROM channel_inbox WHERE state<>'failed'").n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM channel_inbox WHERE state='failed'").n, 1);
-  h.store.db.exec('DROP TRIGGER frame_disk_full');
+  assert.equal(replies[0].code, 500); assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_inbox WHERE state<>'failed'")).n, 0);
+  assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_inbox WHERE state='failed'")).n, 1);
+  await diskFull();
   await sdk.handleEventData(frame);
-  assert.equal(replies[1].code, 200); assert.equal(h.store.get("SELECT count(*) n FROM channel_inbox WHERE state<>'failed'").n, 1);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_messages').n, 1);
+  assert.equal(replies[1].code, 200); assert.equal((await channelGet(h.store, "SELECT count(*) n FROM channel_inbox WHERE state<>'failed'")).n, 1);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_messages')).n, 1);
 });
 
 test('bot join starts only local recording and visible-history work; project access alone cannot read a chat', async t => {
   const { h, id, service, wire, admin, member, requests } = await channelFixture(t);
   service.historySync.close();
-  const before = h.store.get('SELECT count(*) n FROM scoped_grants').n;
+  const before = copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n;
   const joined = envelope(); joined.header.event_type = 'im.chat.member.bot.added_v1'; joined.event = { chat_id: 'oc_joined' };
   const receipt = await post(h, id, joined);
   assert.equal(receipt.status, 200);
-  const chat = h.store.get("SELECT * FROM channel_chats WHERE chat_id='oc_joined'");
-  assert.equal(h.store.get('SELECT state FROM channel_sync_jobs WHERE chat_id=?', chat.id).state, 'pending');
+  const chat = (await channelGet(h.store, "SELECT * FROM channel_chats WHERE chat_id='oc_joined'"));
+  assert.equal((await channelGet(h.store, 'SELECT state FROM channel_sync_jobs WHERE chat_id=?', chat.id)).state, 'pending');
   await finished(h, receipt.value.operation_id);
   await until(() => wire.sent.length > 0);
   assert.equal(requests.length, 0);
-  assert.equal(h.store.get('SELECT count(*) n FROM scoped_grants').n, before);
-  assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM scoped_grants').n, before);
+  assert.equal((await channelGet(h.store, 'SELECT count(*) n FROM channel_service_bindings')).n, 0);
   assert.ok(JSON.stringify(wire.sent[0].content).includes('另行启用'));
   // #21: the join card carries a deep link to this group's binding page, not just a hint to find the page.
   const sentText = JSON.stringify(wire.sent[0].content);
@@ -504,7 +528,7 @@ test('ordinary binding questions and JSON remain visible while actual binding co
   const f=await channelFixture(t),adapter=f.service.adapter(f.service.connector(f.id));
   for(const [index,text] of ['@bot 绑定','绑定 是什么意思','重新认证 失败了怎么办','How do I pass a bearer token to the API?','This adds basic validation','const token = readToken();','max_tokens: 8192','{\n  "analysis": "ordinary",\n  "token": "word"\n}'].entries()) {
     const incoming=adapter.normalize(envelope('',{message:{message_id:'ordinary-'+index,content:JSON.stringify({text})}}));
-    const chat=f.service.ledger.accept(incoming),view=f.service.ledger.query(chat.id,{message_id:incoming.message_id}).messages[0];
+    const chat=await f.service.ledger.accept(incoming),view=(await f.service.ledger.query(chat.id,{message_id:incoming.message_id})).messages[0];
     assert.equal(view.sensitive,false,text);assert.equal(view.content,text);
   }
 });

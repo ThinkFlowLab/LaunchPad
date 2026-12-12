@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { resolveRole } from '../../../../dist/roles/definition.js';
 import { systemInstructions, rolePrompts } from '../../../../dist/roles/pool.js';
 import { workspaceProfile } from '../../../../dist/agent/profiles.js';
@@ -52,18 +52,18 @@ test('docs/prompts files with human decision points require background, recommen
   assert.match(readPrompt('late-schedules.md').replace(/\s+/g, ' '), /Recommend one plan with two parts that go together, not alternatives/);
 });
 
-test('resolved project roles, workspace profiles, and delivery tool schemas enforce structured human-decision guidance', t => {
-  const store = new Store(':memory:', randomBytes(32));
+test('resolved project roles, workspace profiles, and delivery tool schemas enforce structured human-decision guidance', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','o','a')");
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','o','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m','r','http://127.0.0.1:9/v1','fixture',?,'now')", store.secrets.seal({ value: 'fixture-key' }, 'model:m'));
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
 
   assertDecisionClause(systemInstructions, 'roles/pool.ts systemInstructions');
   assert.match(systemInstructions, singlePathDistinction, 'systemInstructions must distinguish single-path blockers');
   for (const roleId of ['manager', 'dev', 'reviewer', 'test', 'ux', 'qa']) {
-    const resolved = resolveRole(store, 'r', roleId, 'task.request', { persist: false });
+    const resolved = await resolveRole(store, 'r', roleId, 'task.request', { persist: false });
     assertDecisionClause(resolved.system, `resolveRole(${roleId}).system`);
   }
   // Role templates stay cohesive without duplicating the full shared systemInstructions clause.

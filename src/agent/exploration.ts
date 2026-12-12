@@ -1,4 +1,5 @@
 import { boundedResult, batchBytes } from './tool-context.js';
+import { readAccount } from '../tasks/repo/reads.js';
 import { preserveToolResult } from './tool-results.js';
 import { stripVTControlCharacters } from 'node:util';
 import { clip, TaskError, validWorkspaceToolPath, type Redactor } from './common.js';
@@ -92,15 +93,14 @@ export class RepositoryExplorer {
     readonly media?: WorkspaceMediaWriter,
   ) {}
   async connect() {
-    const key=this.tokens.allowedScopes().slice().sort().join(',');
+    const key=(await this.tokens.allowedScopes()).slice().sort().join(',');
     if (!this.client || this.scopeKey!==key) { this.client = await this.tokens.issueRepository();this.scopeKey=key; }
     // Renewed with fifteen minutes left, so a Pi session asking again with ten left gets a new token (#711).
     else await this.client.fresh();
     return this.client;
   }
   private async connectForMedia(): Promise<GitHub> {
-    const accountType = this.tokens.store.get('SELECT type FROM accounts WHERE id=?', this.tokens.repository.account_id)?.type;
-    if (accountType === 'github_app') return this.connect();
+    if ((await readAccount(this.tokens.store, String(this.tokens.repository.account_id)))?.type === 'github_app') return this.connect();
     // Control-plane-only read client for bot_account repositories; credentials never leave the control plane.
     if (!this.mediaClient) {
       const gh = new GitHub(this.tokens.store, this.tokens.repository, this.redactor, this.guard, this.tokens.apiUrl);
@@ -118,7 +118,7 @@ export class RepositoryExplorer {
       const result = await this.read(name, args);
       await this.guard();
       const cleaned = this.redactor.clean(result);
-      if (Buffer.byteLength(JSON.stringify(cleaned)) > 2 * 1024 * 1024) return boundedResult(cleaned,batchBytes,value=>preserveToolResult(value,name));
+      if (Buffer.byteLength(JSON.stringify(cleaned)) > 2 * 1024 * 1024) return await boundedResult(cleaned,batchBytes,value=>preserveToolResult(value,name));
       return cleaned;
     } catch (error) {
       await this.guard();
@@ -173,7 +173,7 @@ export class RepositoryExplorer {
       const path = readPath(args.path);
       if (Object.keys(args).some(key => key !== 'path') || !path) return { error: 'invalid_arguments' };
       if (!this.client) return { error: 'github_read_token_required' };
-      const scopes=this.tokens.allowedScopes();let resource=readResource(path);
+      const scopes=await this.tokens.allowedScopes();let resource=readResource(path);
       // Repository-wide comment routes mix Issue and PR discussions without identifying their parent kind.
       if(/^\/issues\/(?:comments|events)(?:[/?]|$)/.test(path)&&(!scopes.includes('issues')||!scopes.includes('pull_requests')))return {error:'github_resource_forbidden'};
       const shared=/^\/issues\/(\d+)\/(?:comments|labels)(?:\?|$)/.exec(path);
@@ -206,7 +206,7 @@ export class RepositoryExplorer {
       const page = args.page ?? 1;
       if (Object.keys(args).some(key => !['query', 'page'].includes(key)) || typeof args.query !== 'string' || !args.query.trim() || /\b(?:repo|org|user):/i.test(args.query) || !Number.isSafeInteger(page) || page < 1) return { error: 'invalid_arguments' };
       if (!this.client) return { error: 'github_read_token_required' };
-      const scopes=this.tokens.allowedScopes();
+      const scopes=await this.tokens.allowedScopes();
       if(!scopes.includes('issues')&&!scopes.includes('pull_requests'))return {error:'github_resource_forbidden'};
       await this.connect();
       const restriction=scopes.includes('issues')&&scopes.includes('pull_requests')?'':scopes.includes('issues')?' is:issue':' is:pr';
@@ -220,7 +220,7 @@ export class RepositoryExplorer {
     }
     if (name === 'download_artifact') {
       if (!this.artifacts) return { error: 'tool_not_allowed' };
-      if (!this.tokens.allowedScopes().includes('actions')) return { error: 'github_resource_forbidden' };
+      if (!(await this.tokens.allowedScopes()).includes('actions')) return { error: 'github_resource_forbidden' };
       if (Object.keys(args).some(key => !['artifact_id', 'path'].includes(key)) || !Number.isSafeInteger(args.artifact_id) || args.artifact_id < 1 || (args.path !== undefined && (typeof args.path !== 'string' || !args.path.trim()))) {
         return { error: 'invalid_arguments' };
       }
@@ -258,7 +258,7 @@ export class RepositoryExplorer {
     }
     if (name === 'fetch_github_media') {
       if (!this.media) return { error: 'tool_not_allowed' };
-      const scopes = this.tokens.allowedScopes();
+      const scopes = await this.tokens.allowedScopes();
       if (!['issues', 'pull_requests', 'contents'].some(scope => scopes.includes(scope))) {
         return { error: 'github_resource_forbidden' };
       }
@@ -289,7 +289,7 @@ export class RepositoryExplorer {
       );
     }
     if (name !== 'read_job_log') return { error: 'tool_not_allowed' };
-    if(!this.tokens.allowedScopes().includes('actions'))return {error:'github_resource_forbidden'};
+    if(!(await this.tokens.allowedScopes()).includes('actions'))return {error:'github_resource_forbidden'};
     if(this.client)await this.connect();
     const start = args.start_line ?? 1, count = args.max_lines ?? 200;
     if (Object.keys(args).some(key => !['job_id', 'start_line', 'max_lines'].includes(key)) || !Number.isSafeInteger(args.job_id) || args.job_id < 1 || !Number.isSafeInteger(start) || start < 1 || !Number.isSafeInteger(count) || count < 1 || count > 500) return { error: 'invalid_arguments' };

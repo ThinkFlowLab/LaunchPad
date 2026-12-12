@@ -1,5 +1,6 @@
 import { randomId } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
+import type { Database, Sql } from '../db/database.js';
 import type { Store } from '../storage/database.js';
 
 /**
@@ -10,10 +11,11 @@ import type { Store } from '../storage/database.js';
  * in the same workspace and native session. A run still inside a tool call when the limit passes keeps today's
  * interrupted handling.
  *
- * The running control plane is the only writer of the status row (`safe_shutdown`). The deploy's CLI
- * (src/safe-shutdown.ts) runs in another process and writes requests into their own row (`safe_shutdown:request`), which
- * the control plane reads every second, so one process never overwrites what the other wrote. The admin API runs in the
- * control plane itself and starts or lifts the pause directly.
+ * Both rows live in PostgreSQL's `settings` table, beside the platform settings but outside their snapshot. The running
+ * control plane is the only writer of the status row (`safe_shutdown`). The deploy's CLI (src/safe-shutdown.ts) runs in
+ * another process and writes requests into their own row (`safe_shutdown:request`), which the control plane reads every
+ * second, so one process never overwrites what the other wrote. The admin API runs in the control plane itself and
+ * starts or lifts the pause directly.
  */
 export const maintenancePaused = 'maintenance_paused';
 export const statusKey = 'safe_shutdown', requestKey = 'safe_shutdown:request';
@@ -40,28 +42,36 @@ export const pausedError = (detail = 'Paused for maintenance at a safe point; co
   new TaskError(maintenancePaused, 'queued', detail);
 export const isPaused = (error: unknown) => error instanceof TaskError && error.code === maintenancePaused;
 
-const read = <T>(store: Store, key: string): T | null => {
-  try { const value = store.get('SELECT value FROM settings WHERE key=?', key)?.value; return value ? JSON.parse(String(value)) as T : null; }
-  catch { return null; }
-};
-const write = (store: Store, key: string, value: unknown) =>
-  store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));
-export const readPauseStatus = (store: Store) => read<PauseStatus>(store, statusKey);
-export const readPauseRequest = (store: Store) => read<PauseRequest>(store, requestKey);
-/** Asks the running control plane to pause (or to lift its pause); used by the admin API. The CLI writes the same row. */
-export function requestPause(store: Store, request: Omit<PauseRequest, 'id' | 'at'>): PauseRequest {
+/** A pause row; null when there is none. Always on the pool: a caller's transaction never holds or hides it. */
+export async function readPauseRow<T>(sql: Sql, key: typeof statusKey | typeof requestKey): Promise<T | null> {
+  const [row] = await sql<{ value: T }[]>`SELECT value FROM settings WHERE key = ${key}`;
+  return row?.value ?? null;
+}
+export async function writePauseRow(sql: Sql, key: typeof statusKey | typeof requestKey, value: PauseStatus | PauseRequest): Promise<void> {
+  await sql`INSERT INTO settings (key, value, updated_by) VALUES (${key}, ${sql.json(value as never)}, 'safe-shutdown')
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = now(), updated_by = excluded.updated_by`;
+}
+export const readPauseStatus = (store: Store) => readPauseRow<PauseStatus>(store.pg.pool, statusKey);
+export const readPauseRequest = (store: Store) => readPauseRow<PauseRequest>(store.pg.pool, requestKey);
+/** Asks the running control plane to pause (or to lift its pause), as the CLI does. */
+export async function requestPause(store: Store, request: Omit<PauseRequest, 'id' | 'at'>): Promise<PauseRequest> {
   const value = { id: randomId(), at: Date.now(), ...request };
-  write(store, requestKey, value);
+  await writePauseRow(store.pg.pool, requestKey, value);
   return value;
 }
 
 export class SafeShutdown {
-  private store: Store | null = null;
+  private db: Database | null = null;
   private status: PauseStatus | null = null;
   private handled: string | null = null;
   private startedAt = Date.now();
   private timer: ReturnType<typeof setInterval> | undefined;
   private written = '';
+  // Status writes run one after the other, in the order the state changed; `ready` is the start-up's reads.
+  private writes: Promise<void> = Promise.resolve();
+  private ready: Promise<void> = Promise.resolve();
+  private polling = false;
+  private readFailing = false;
   private readonly providers = new Map<string, () => WorkItem[]>();
   private readonly cuts = new Set<() => void>();
   private readonly listeners = new Set<() => void>();
@@ -75,19 +85,28 @@ export class SafeShutdown {
 
   /**
    * Watches the request row of this database. A new process never starts paused: a status left by the previous process
-   * is closed and logged, and a request written before this process started is ignored.
+   * is closed and logged (before any status of this process is written), and a request written before this process
+   * started is ignored. Resolves once those reads are done; it never rejects.
    */
-  attach(store: Store, intervalMs = 1000) {
-    this.store = store; this.startedAt = Date.now();
-    const previous = readPauseStatus(store);
-    if (previous && previous.state !== 'ended') {
-      this.log(`previous pause ${previous.id} (${previous.state}, by ${previous.by}) ended by start-up: ${previous.paused?.length ?? 0} paused, ${previous.working?.length ?? 0} not paused`);
-      write(store, statusKey, { ...previous, state: 'ended', reason: 'process_restarted', updated_at: Date.now() });
-    }
-    this.handled = readPauseRequest(store)?.id ?? null;
-    this.timer = setInterval(() => this.tick(), intervalMs); this.timer.unref?.();
+  attach(store: Store, intervalMs = 1000): Promise<void> {
+    const db = this.db = store.pg;
+    this.startedAt = Date.now();
+    this.ready = this.writes = (async () => {
+      const previous = await readPauseRow<PauseStatus>(db.pool, statusKey);
+      if (previous && previous.state !== 'ended') {
+        this.log(`previous pause ${previous.id} (${previous.state}, by ${previous.by}) ended by start-up: ${previous.paused?.length ?? 0} paused, ${previous.working?.length ?? 0} not paused`);
+        await writePauseRow(db.pool, statusKey, { ...previous, state: 'ended', reason: 'process_restarted', updated_at: Date.now() });
+      }
+      const request = await readPauseRow<PauseRequest>(db.pool, requestKey);
+      if (this.db === db) this.handled ??= request?.id ?? null;
+    })().catch(error => this.log(`reading the previous pause failed: ${(error as Error)?.message}`));
+    this.timer = setInterval(() => void this.poll(), intervalMs); this.timer.unref?.();
+    return this.ready;
   }
-  close() { if (this.timer) clearInterval(this.timer); this.timer = undefined; }
+  /** Stops watching; resolves when the status writes already asked for are done. */
+  close(): Promise<void> { if (this.timer) clearInterval(this.timer); this.timer = undefined; return this.writes; }
+  /** Resolves when the status writes asked for so far are done (they never reject). */
+  saved(): Promise<void> { return this.writes; }
 
   /** Sources of active work; a pause ends when every source is empty. Returns the unregistration. */
   provide(name: string, work: () => WorkItem[]) { this.providers.set(name, work); return () => { if (this.providers.get(name) === work) this.providers.delete(name); }; }
@@ -132,9 +151,23 @@ export class SafeShutdown {
     return new Promise(resolve => this.waiters.add(resolve));
   }
 
-  /** One round: read a new request, then check the work left, the limit and the release of a forgotten pause. */
+  /** One timer round: read a new request, then tick. Rounds never overlap; a failed read is logged once until one works. */
+  async poll(now?: number): Promise<void> {
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      await this.ready;
+      await this.intake();
+      if (this.readFailing) { this.readFailing = false; this.log('reading pause requests works again'); }
+    } catch (error) {
+      if (!this.readFailing) this.log(`reading pause requests failed: ${(error as Error)?.message}`);
+      this.readFailing = true;
+    } finally { this.polling = false; }
+    this.tick(now);
+  }
+
+  /** Checks the work left, the limit and the release of a forgotten pause; the status is written in the background. */
   tick(now = Date.now()) {
-    if (this.store) this.intake();
     const status = this.status;
     if (!status || !this.pausing) return;
     // A source that cannot say what it runs counts as still working: a broken report never reads as "everything paused".
@@ -167,9 +200,12 @@ export class SafeShutdown {
     this.save();
   }
 
-  private intake() {
-    const request = readPauseRequest(this.store!);
-    if (!request || request.id === this.handled) return;
+  private async intake() {
+    const db = this.db;
+    if (!db) return;
+    const request = await readPauseRow<PauseRequest>(db.pool, requestKey);
+    // A reset while reading (tests) leaves the request to the next attach.
+    if (db !== this.db || !request || request.id === this.handled) return;
     this.handled = request.id;
     if (request.at < this.startedAt) return;
     if (request.action === 'cancel') this.cancel(request.by, 'cancelled', request.id);
@@ -177,16 +213,19 @@ export class SafeShutdown {
   }
   private settle(state: PauseState) { for (const waiter of this.waiters) waiter(state); this.waiters.clear(); }
   private save(force = false) {
-    if (!this.store || !this.status) return;
+    const db = this.db;
+    if (!db || !this.status) return;
     const value = JSON.stringify({ ...this.status, updated_at: 0 });
     // Progress is written when it changes, and at least every few seconds so a reader sees the process is alive.
     if (!force && value === this.written && Date.now() - this.status.updated_at < 5000) return;
     this.written = value; this.status.updated_at = Date.now();
-    try { write(this.store, statusKey, this.status); } catch (error) { this.log(`status write failed: ${(error as Error)?.message}`); }
+    const row = structuredClone(this.status);
+    this.writes = this.writes.then(() => writePauseRow(db.pool, statusKey, row))
+      .catch(error => this.log(`status write failed: ${(error as Error)?.message}`));
   }
   private log(line: string) { (this.options.log ?? (text => console.log('[safe-shutdown] ' + text)))(line); }
   /** Tests start from a clean state; production has one process-wide instance. */
-  reset() { this.close(); this.store = null; this.status = null; this.handled = null; this.written = ''; this.cutAt = 0; this.providers.clear(); this.cuts.clear(); this.listeners.clear(); this.settle('ended'); }
+  reset() { void this.close(); this.db = null; this.status = null; this.handled = null; this.written = ''; this.cutAt = 0; this.readFailing = false; this.providers.clear(); this.cuts.clear(); this.listeners.clear(); this.settle('ended'); }
 }
 
 /** The control plane's one safe shutdown: the engine, the gateway hold and the channels read the same pause. */

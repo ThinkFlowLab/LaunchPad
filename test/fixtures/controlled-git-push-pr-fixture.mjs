@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { LocalManager } from '../../dist/projects/local-manager.js';
 import { GitCache } from '../../dist/agent/git-cache.js';
 import { fixtureStore } from './database-fixture.mjs';
+import { seed } from './store.mjs';
 import { gitServer, git } from './git-server.mjs';
 import { scriptedRoles } from './scripted-roles.mjs';
 
@@ -223,7 +224,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
   api.listen(0, '127.0.0.1');
   await once(api, 'listening');
 
-  const store = fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
+  const store = await fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
   const computer = new LocalManager('101', join(root, 'computer'));
   const gitCache = new GitCache(join(root, 'cache'));
 
@@ -238,13 +239,13 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
   if (app) {
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     const pem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
-    store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture-app', 'github_app', '77', store.secrets.seal({ private_key: pem }, 'account:a'), 'now');
+    await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture-app', 'github_app', '77', store.secrets.seal({ private_key: pem }, 'account:a'), 'now');
   } else {
-    store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-token' }, 'account:a'), 'now');
+    await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'fixture-token' }, 'account:a'), 'now');
   }
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101',1,1,'develop','exit 1')");
-  scriptedRoles(store, '101');
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling,test_command) VALUES('101',1,1,'develop','exit 1')");
+  await scriptedRoles(store, '101');
 
   return { root, bareDir, seedDir, mainSha, cloneUrl, apiUrl, store, computer, gitCache, state, readRef };
 }

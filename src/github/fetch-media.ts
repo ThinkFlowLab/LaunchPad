@@ -754,7 +754,7 @@ export async function fetchGitHubMedia(context: FetchGitHubMediaContext, args: F
     if ('invalid' in localHosted) {
       return { error: 'hosted_media_not_found', detail: 'Invalid hosted /pr-media/ URL.' };
     }
-    const record = readHostedMediaForRepository(context.store, String(context.repository.id), localHosted.token);
+    const record = await readHostedMediaForRepository(context.store, String(context.repository.id), localHosted.token);
     if (!record || !bytesMatch(record.bytes, record.format)) {
       return { error: 'hosted_media_not_found', detail: 'Hosted media token was not found for this repository or is no longer available.' };
     }

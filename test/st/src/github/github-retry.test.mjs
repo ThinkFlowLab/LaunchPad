@@ -7,16 +7,18 @@ import {GitHub} from '../../../../dist/github/client.js';
 import {Redactor,blobSha} from '../../../../dist/agent/common.js';
 import {emptyRepositoryFixture} from '../../../fixtures/empty-repository-helpers.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // Let tick claim a different task normally, then hold its execution to exercise the concurrency gate.
 async function withBusyComputer(h,check){
   const run=h.engine.run.bind(h.engine);let release;
   const held=new Promise(resolve=>{release=resolve;});
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('other-task','101','task.request','queued','other task')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('other-task','101','task.request','queued','other task')");
   h.engine.run=async(id,token)=>{
     if(id!=='other-task')return run(id,token);
-    await held;h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?",id);
+    await held;await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?",id);
   };
-  pinLegacyTaskConfiguration(h.store);h.engine.tick();const work=h.engine.active.get('other-task');
+  await pinLegacyTaskConfiguration(h.store);await h.engine.tick();const work=h.engine.active.get('other-task');
   try{assert.ok(work);await check();}finally{release();await work;h.engine.run=run;}
 }
 
@@ -82,7 +84,7 @@ test('a review comment that GitHub answers with a server error waits for retry a
   const task=await h.run();assert.equal(task.status,'retry_wait');assert.equal(task.error_code,'github_response_unknown');
   const detail=(await h.admin('/api/tasks/'+h.taskId)).value.task.error_detail;
   assert.equal(detail,'GitHub 请求 POST /repos/fixture/project-101/issues/1/comments 返回 HTTP 500，写入结果尚未确认：Server Error（GitHub 请求 ID：C5D4:3A2B:1）');
-  assert.equal(h.store.get("SELECT state FROM github_effects WHERE task_id=? AND kind='comment'",h.taskId).state,'unknown');
+  assert.equal(copyGet(h.store, "SELECT state FROM github_effects WHERE task_id=? AND kind='comment'",h.taskId).state,'unknown');
 });
 
 test('rate limits are waited out without using up retries, as long as GitHub asks, and nothing is sent before the pause ends',async t=>{
@@ -92,11 +94,11 @@ test('rate limits are waited out without using up retries, as long as GitHub ask
     blobReads++;if(retryAfter)res.setHeader('Retry-After',retryAfter);
     send({message:'You have exceeded a secondary rate limit.'},403);return true;
   }});h.setBranch('ready');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,summary) VALUES('old-pause','101','review.issue','waiting_permission','github_permission_403','old')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,error_code,summary) VALUES('old-pause','101','review.issue','waiting_permission','github_permission_403','old')");
   // The pause GitHub asked for has passed (the test does not wait for it).
-  const elapse=()=>h.store.run('UPDATE github_rate_limits SET limited_until=NULL');
+  const elapse=()=>seed(h.store, 'UPDATE github_rate_limits SET limited_until=NULL');
   const attempt=async(least,most)=>{
-    h.due();const before=Date.now(),task=await h.run(),after=Date.now();
+    await h.due();const before=Date.now(),task=await h.run(),after=Date.now();
     assert.deepEqual([task.status,task.error_code,task.retry_count],['retry_wait','github_rate_limited',0]);
     assert.ok(task.next_run_at>=before+least&&task.next_run_at<=after+most,String(task.next_run_at-before));
     return (await h.admin('/api/tasks/'+h.taskId)).value.task.error_detail;
@@ -104,15 +106,15 @@ test('rate limits are waited out without using up retries, as long as GitHub ask
   assert.match(await attempt(60000,65000),/secondary rate limit/);
   // Retried early (as after a restart), nothing is sent: the task waits out the rest of the pause.
   const reads=blobReads;assert.match(await attempt(50000,65000),/未发送/);assert.equal(blobReads,reads);
-  elapse();retryAfter='120';await attempt(120000,125000);
-  elapse();retryAfter='901';await attempt(901000,906000);
+  await elapse();retryAfter='120';await attempt(120000,125000);
+  await elapse();retryAfter='901';await attempt(901000,906000);
   // However often it happens, a rate limit never fails the task. Without a time from GitHub the wait doubles from a minute;
   // after four stops in a row it is at its 15-minute cap.
-  for(let more=0;more<3;more++){elapse();retryAfter=undefined;assert.match(await attempt(900000,905000),/GitHub 未给出恢复时间/);}
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='old-pause'").status,'waiting_permission');
+  for(let more=0;more<3;more++){await elapse();retryAfter=undefined;assert.match(await attempt(900000,905000),/GitHub 未给出恢复时间/);}
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='old-pause'").status,'waiting_permission');
   await withBusyComputer(h,async()=>{
     assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);
-    const queued=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(queued.status,'queued');assert.equal(queued.error_code,null);assert.equal(queued.retry_count,0);assert.equal(queued.next_run_at,0);
+    const queued=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);assert.equal(queued.status,'queued');assert.equal(queued.error_code,null);assert.equal(queued.retry_count,0);assert.equal(queued.next_run_at,0);
   });
 });
 
@@ -125,29 +127,29 @@ test('a permission failure remains paused and its task detail contains the safe 
 
 test('retry queues behind another task in the same repository and rejects only the task already queued or running',async t=>{
   const h=await emptyRepositoryFixture(t);h.setBranch('ready');
-  h.store.run("UPDATE tasks SET status='failed',error_code='github_unavailable',next_run_at=9999999999999 WHERE id=?",h.taskId);
+  await seed(h.store, "UPDATE tasks SET status='failed',error_code='github_unavailable',next_run_at=9999999999999 WHERE id=?",h.taskId);
   const retry=()=>h.admin('/api/tasks/'+h.taskId+'/retry','POST',{});
   // A failed status can be visible before the same execution has finished releasing its computer.
   h.engine.active.set(h.taskId,Promise.resolve());
   try{const result=await retry();assert.equal(result.status,409);assert.equal(result.value.error,'task_already_running');}
   finally{h.engine.active.delete(h.taskId);}
   await withBusyComputer(h,async()=>{
-    assert.equal((await retry()).status,201);const task=h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId);
+    assert.equal((await retry()).status,201);const task=copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId);
     assert.equal(task.status,'queued');assert.equal(task.error_code,null);assert.equal(task.next_run_at,0);assert.equal(h.operations.length,0);
-    pinLegacyTaskConfiguration(h.store);h.engine.tick();assert.equal(h.operations.length,0);
-    for(const status of ['queued','running']){h.store.run('UPDATE tasks SET status=? WHERE id=?',status,h.taskId);assert.deepEqual((await retry()).value,{error:'task_already_running'});assert.equal((await retry()).status,409);}
-    for(const status of ['succeeded','completed','pr_opened','cancelled','superseded']){h.store.run('UPDATE tasks SET status=? WHERE id=?',status,h.taskId);const result=await retry();assert.equal(result.status,409);assert.equal(result.value.error,'task_not_retryable');}
-    h.store.run("UPDATE tasks SET status='waiting_pr_head' WHERE id=?",h.taskId);assert.equal((await retry()).status,201);
+    await pinLegacyTaskConfiguration(h.store);await h.engine.tick();assert.equal(h.operations.length,0);
+    for(const status of ['queued','running']){await seed(h.store, 'UPDATE tasks SET status=? WHERE id=?',status,h.taskId);assert.deepEqual((await retry()).value,{error:'task_already_running'});assert.equal((await retry()).status,409);}
+    for(const status of ['succeeded','completed','pr_opened','cancelled','superseded']){await seed(h.store, 'UPDATE tasks SET status=? WHERE id=?',status,h.taskId);const result=await retry();assert.equal(result.status,409);assert.equal(result.value.error,'task_not_retryable');}
+    await seed(h.store, "UPDATE tasks SET status='waiting_pr_head' WHERE id=?",h.taskId);assert.equal((await retry()).status,201);
   });
   const task=await h.run();assert.equal(task.status,'succeeded');assert.equal(h.comments.length,1);
 });
 
 test('retry starts alongside another task when the repository concurrency has room',async t=>{
-  const h=await emptyRepositoryFixture(t);h.setBranch('ready');h.store.run("UPDATE tasks SET status='failed' WHERE id=?",h.taskId);
+  const h=await emptyRepositoryFixture(t);h.setBranch('ready');await seed(h.store, "UPDATE tasks SET status='failed' WHERE id=?",h.taskId);
   await h.admin('/api/repositories/101/policy','PATCH',{task_concurrency:2});
   await withBusyComputer(h,async()=>{
     assert.equal((await h.admin('/api/tasks/'+h.taskId+'/retry','POST',{})).status,201);
     const work=h.engine.active.get(h.taskId);assert.ok(work);assert.equal(h.engine.active.size,2);await work;
-    assert.equal(h.store.get('SELECT status FROM tasks WHERE id=?',h.taskId).status,'succeeded');assert.ok(h.engine.active.has('other-task'));
+    assert.equal(copyGet(h.store, 'SELECT status FROM tasks WHERE id=?',h.taskId).status,'succeeded');assert.ok(h.engine.active.has('other-task'));
   });
 });

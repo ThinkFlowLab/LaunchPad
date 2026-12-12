@@ -8,6 +8,8 @@ import { harness, setup, account } from '../../fixtures/helpers.mjs';
 import { InstallationSync } from '../../../dist/app/installations.js';
 import { appBucket, installationBucket, observe, refused } from '../../../dist/github/rate-limits.js';
 import { classifyGithubRequest, storeGithubPacer } from '../../../dist/github/pacer.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 // #356 片 A: the account detail page names the installations this credential actually reaches and what each one is short
 // of. Everything comes from the account view the page already reads (no extra request); an installation GitHub removed
@@ -19,14 +21,14 @@ async function login(page, f, hash) {
   await page.getByRole('button', { name: '登录', exact: true }).click();
 }
 // Installation sync records which installation listed each repository; the console-side fixture starts without that.
-const bound = (f, installed = 1) => f.h.store.run("UPDATE installed_repositories SET installation_id='77', installed=? WHERE account_id=? AND repository_id='101'", installed, f.a.id);
+const bound = async (f, installed = 1) => await seed(f.h.store, "UPDATE installed_repositories SET installation_id='77', installed=? WHERE account_id=? AND repository_id='101'", installed, f.a.id);
 
 test('an account detail page names its installation and reaches the archive without a new request', async ({ page }) => {
   const f = await identityFixture(), errors = [], reads = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => { const url = new URL(request.url()); if (url.pathname.startsWith('/api/')) reads.push(url.pathname); });
   try {
-    bound(f);
+    await bound(f);
     await login(page, f, '/#/settings/accounts/' + encodeURIComponent(f.a.id));
     const panel = page.locator('#settings-panel');
     // The project count is the server's own count, and the installation is named with the account it was installed on.
@@ -58,7 +60,7 @@ test('an installation GitHub no longer lists stays on the account as history', a
   const f = await identityFixture(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
-    bound(f, 0);
+    await bound(f, 0);
     await login(page, f, '/#/settings/accounts/' + encodeURIComponent(f.a.id));
     const panel = page.locator('#settings-panel');
     const row = panel.locator('tr', { has: page.getByRole('link', { name: '安装 77', exact: true }) });
@@ -89,10 +91,10 @@ test('a user token account states that it has no installation at all', async ({ 
 test('a grant read without the event table says which half of the gap is missing', async ({ page }) => {
   const f = await identityFixture();
   try {
-    bound(f);
+    await bound(f);
     // The sync recorded the grant but never read the event table: the gap cannot be judged yet, and the page says which
     // half is missing instead of calling a grant it did read "unread".
-    f.h.store.run("UPDATE installed_repositories SET permissions=?, permissions_at=? WHERE account_id=? AND repository_id='101'",
+    await seed(f.h.store, "UPDATE installed_repositories SET permissions=?, permissions_at=? WHERE account_id=? AND repository_id='101'",
       JSON.stringify({ metadata: 'read', contents: 'read' }), new Date().toISOString(), f.a.id);
     await login(page, f, '/#/settings/accounts/' + encodeURIComponent(f.a.id));
     const panel = page.locator('#settings-panel');
@@ -145,7 +147,7 @@ test.describe('account-detail', () => {
       await panel.getByLabel('账号名称').fill('Renamed account');
       await panel.getByRole('button', { name: '保存名称', exact: true }).click();
       await expect(panel).toContainText('名称已保存');
-      expect(f.h.store.get('SELECT name FROM accounts WHERE id=?', f.a.id).name).toBe('Renamed account');
+      expect(copyGet(f.h.store, 'SELECT name FROM accounts WHERE id=?', f.a.id).name).toBe('Renamed account');
 
       // An empty field never reaches the server: the API ignores an empty credential and answers 200 with the account
       // unchanged, so letting it through would report a rotation that did not happen.
@@ -166,7 +168,7 @@ test.describe('account-detail', () => {
       await dialog.getByRole('button', { name: '删除', exact: true }).click();
       await expect(dialog.locator('.confirm-status')).toContainText('项目');
       await dialog.getByRole('button', { name: '取消', exact: true }).click();
-      expect(f.h.store.get('SELECT count(*) AS c FROM accounts WHERE id=?', f.a.id).c).toBe(1);
+      expect(copyGet(f.h.store, 'SELECT count(*) AS c FROM accounts WHERE id=?', f.a.id).c).toBe(1);
 
       // #344 non-blocking: the re-sync failure is reported in the error tone, not the success tone.
       await page.route('**/api/installations/archive/**/sync', route => route.fulfill({ status: 503, json: { error: 'sync_unavailable' } }));
@@ -264,9 +266,9 @@ test.describe('github-rate-limits', () => {
       const headers = remaining => new Headers({ 'x-ratelimit-limit': '5000', 'x-ratelimit-remaining': String(remaining), 'x-ratelimit-used': String(5000 - remaining), 'x-ratelimit-reset': seconds(reset), 'x-ratelimit-resource': 'core' });
       const instOk = installationBucket(app.id, '175700149', 'openJiuwen-ai');
       const instBlocked = installationBucket(app.id, '175700150', 'example-org');
-      observe(h.store, appBucket(app.id), headers(4990));
-      observe(h.store, instOk, headers(300));
-      refused(h.store, instBlocked, headers(0));
+      await observe(h.store, appBucket(app.id), headers(4990));
+      await observe(h.store, instOk, headers(300));
+      await refused(h.store, instBlocked, headers(0));
       // Record live pacer activity on the installation buckets so both numeric KPIs and SVG charts render real values.
       const pacer = storeGithubPacer(h.store);
       await pacer.run(instOk, classifyGithubRequest('POST', '/repos/openJiuwen-ai/demo/issues/1/comments'), async () => ({ ok: true }));
@@ -311,7 +313,7 @@ test.describe('github-rate-limits', () => {
       await expect(card).toContainText('已读取 部门机器人 的请求额度');
       await expect(rows).toHaveCount(5); await expect(card).toContainText('Token 用户 dept-bot · REST'); await expect(card).toContainText('4321');
       await expect(pacingCard.locator('.pacing-bucket-card')).toHaveCount(4);
-      expect(h.store.get("SELECT remaining FROM github_rate_limits WHERE bucket=?", 'user:' + bot.id).remaining).toBe(4321);
+      expect(copyGet(h.store, "SELECT remaining FROM github_rate_limits WHERE bucket=?", 'user:' + bot.id).remaining).toBe(4321);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
       // 3. Mobile 390x844 layout stays clean with zero horizontal overflow.

@@ -26,12 +26,12 @@ export class ResultSession {
     for (const secret of this.secrets) redactor.addExact(secret);
     return redactor;
   }
-  preserve = (value: unknown, name = 'tool'): any => {
+  preserve = async (value: unknown, name = 'tool'): Promise<any> => {
     const session = active.getStore() ?? this;
     const redactor = session.outputRedactor();
     const text = JSON.stringify(redactor.clean(value)) ?? 'null';
     try {
-      const ref = session.store.trajectories.results.saveText(session.owner(), session.scope, name + ':' + createHash('sha256').update(text).digest('hex'), text);
+      const ref = await session.store.trajectories.results.saveText(session.owner(), session.scope, name + ':' + createHash('sha256').update(text).digest('hex'), text);
       const fields: Record<string,unknown> = {};
       for (const [key,item] of Object.entries(value && typeof value === 'object' && !Array.isArray(value) ? redactor.clean(value) : {})) {
         if (['output','head','tail','content'].includes(key) || item !== null && typeof item === 'object' || Buffer.byteLength(JSON.stringify(item) ?? 'null') > 256) continue;
@@ -43,9 +43,9 @@ export class ResultSession {
   reference<T extends { file: string; notice?: string }>(value: T) {
     return { ...value, ...(this.mounted() && process.env.BOT_TOOL_RESULTS_DIR ? { path: '/results/' + value.file.slice(7) + '.utf8', notice: (value.notice ?? '') + ' You may also process this read-only path on your computer; write derived data to HOME or your working directory.' } : {}) };
   }
-  recent() {
+  async recent() {
     const recent: unknown[] = [];
-    for (const row of this.store.trajectories.results.recent(this.owner())) {
+    for (const row of await this.store.trajectories.results.recent(this.owner())) {
       const entry = { ...row, ...(this.mounted() && process.env.BOT_TOOL_RESULTS_DIR ? {path:'/results/'+row.file.slice(7)+'.utf8'} : {}) }; if (Buffer.byteLength(JSON.stringify([...recent,entry])) > 2048) break; recent.push(entry);
     }
     return recent;
@@ -58,11 +58,11 @@ export class ResultSession {
   async read(args:any) {
     const session=active.getStore()??this;await session.guard();
     if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(k => !['file','position','length'].includes(k))) return { error: 'tool_result_range_invalid' };
-    const result=session.store.trajectories.results.read(session.owner(),args.file,args.position,args.length);
+    const result=await session.store.trajectories.results.read(session.owner(),args.file,args.position,args.length);
     await session.guard();return result;
   }
   execute(name:string,args:any,execute:()=>Promise<any>,interceptRead=true):Promise<any> {
-    return this.run(async()=>{await (active.getStore()??this).guard();const raw=await (name==='read_tool_result'&&interceptRead?this.read(args):execute()); const value=this.outputRedactor().clean(raw);await (active.getStore()??this).guard(); return boundedResult(value, batchBytes, value => this.preserve(value, name));},true);
+    return this.run(async()=>{await (active.getStore()??this).guard();const raw=await (name==='read_tool_result'&&interceptRead?this.read(args):execute()); const value=this.outputRedactor().clean(raw);await (active.getStore()??this).guard(); return await boundedResult(value, batchBytes, value => this.preserve(value, name));},true);
   }
 }
 export function resultSpec<T>(spec: AgentSpec<T>, owner: () => string = () => taskResultOwner(spec.task), mounted?: () => boolean): AgentSpec<T> {
@@ -113,4 +113,4 @@ export function taskResultOwner(task: Record<string, any>) {
   return projectResultOwner(task.repository_id);
 }
 
-export function preserveToolResult(value: unknown, name?: string) { return active.getStore()?.preserve(value,name) ?? {error:'tool_result_storage_unavailable'}; }
+export async function preserveToolResult(value: unknown, name?: string) { return await active.getStore()?.preserve(value,name) ?? {error:'tool_result_storage_unavailable'}; }

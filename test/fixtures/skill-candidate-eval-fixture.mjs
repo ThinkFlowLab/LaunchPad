@@ -1,3 +1,4 @@
+import { seed } from './store.mjs';
 // Shared scenario for paired skill-variant evaluation tests: a store with one repository, a
 // console-authored baseline skill, one visible project model on a loopback upstream (with
 // pricing), the repository default policy, an eval API caller and both candidate-surface callers
@@ -32,28 +33,26 @@ export function proposalFiles(description) {
 
 export async function pairingFixture(t, { switches = 'both' } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'skill-candidate-evals-api-'));
-  const store = fixtureStore(join(directory, 'control.sqlite'), randomBytes(32));
+  const store = await fixtureStore(join(directory, 'control.sqlite'), randomBytes(32));
   t.after(() => store.close());
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '102', 'acme/beta', 'owner-1', 'acct-1');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '102', 'acme/beta', 'owner-1', 'acct-1');
   const upstream = await evalUpstream(t);
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'model-1', '101', upstream.url, 'fixture-model', store.secrets.seal({ value: 'sk-fixture-secret' }, 'model:model-1'), 1, new Date().toISOString());
-  store.run('INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
+  await seed(store, 'INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
     'model-1', 'USD', 3, 12, 1.5);
   // The repository's default model, so a pairing started without model_id resolves it.
-  store.run('INSERT INTO policies(repository_id,model_id,review_enabled,development_enabled) VALUES(?,?,0,1)', '101', 'model-1');
-  const created = createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
+  await seed(store, 'INSERT INTO policies(repository_id,model_id,review_enabled,development_enabled) VALUES(?,?,0,1)', '101', 'model-1');
+  const created = await createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
   if (switches === 'both' || switches === 'candidates' || switches === 'candidates-only') {
-    store.run("INSERT INTO settings VALUES('eval.skill_candidates_ui','1') ON CONFLICT(key) DO UPDATE SET value='1'");
+    await store.settings.set('eval.skill_candidates_ui', true, 'admin');
   }
   if (switches === 'both' || switches === 'pairing-only') {
-    store.run("INSERT INTO settings VALUES('eval.skill_variants_pairing','1') ON CONFLICT(key) DO UPDATE SET value='1'");
+    await store.settings.set('eval.skill_variants_pairing', true, 'admin');
   }
-  // All wrapped APIs normalize to promises: some surfaces (the candidate API) are synchronous
-  // functions that throw on failure, others await model calls.
   const call = api => actor => async (method, path, input = {}) =>
     api(store, actor, method, new URL('http://control-plane.test' + path), input);
   return {

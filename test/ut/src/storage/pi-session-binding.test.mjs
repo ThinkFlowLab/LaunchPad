@@ -4,10 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { roleHarness } from '../../../../dist/roles/harness.js';
 import { persistentCliStateWorkspaceId } from '../../../../dist/harness/container-session.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const hex48 = () => randomBytes(24).toString('hex');
 const runAccess = () => { const token = 'rrt_' + randomBytes(16).toString('hex'); return { token, check(presented) { if (presented !== token) throw new TaskError('run_token_invalid', 'failed'); } }; };
@@ -15,12 +16,12 @@ const runAccess = () => { const token = 'rrt_' + randomBytes(16).toString('hex')
 // One Pi role run whose runner reports `events` and then `final` (a runner state). Returns what the control plane sent and
 // recorded.
 async function run(t, { binding = {}, events = [], final }) {
-  const store = new Store(':memory:', randomBytes(32)); t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  const store = await openStore(':memory:', randomBytes(32)); t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','test','github_app','1','{}','now')"); await seed(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
   const workspace_id = hex48();
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','review.issue','running','review','{}',1,1,?)", workspace_id);
-  store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role_instance_id,role,recovery_mode) VALUES('run-1','t1','role',1,1,'now','running','{}','{}','inst-1','dev','rebuilt_from_task_records')");
-  const task = { ...store.get("SELECT * FROM tasks WHERE id='t1'"), trace_run_id: 'run-1' };
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','review.issue','running','review','{}',1,1,?)", workspace_id);
+  await seed(store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role_instance_id,role,recovery_mode) VALUES('run-1','t1','role',1,1,'now','running','{}','{}','inst-1','dev','rebuilt_from_task_records')");
+  const task = { ...copyGet(store, "SELECT * FROM tasks WHERE id='t1'"), trace_run_id: 'run-1' };
   const saved = [], logs = [], config = [];
   let polled = false;
   const poll = () => { if (polled) return final; polled = true; return { state: 'running', events, offset: events.length }; };
@@ -49,10 +50,10 @@ test('a Pi role run opens its bound session from the instance\'s own task direct
   assert.deepEqual(r.config.native_session, { id: 's1', file }); assert.equal(r.config.session_store, store); assert.equal(r.config.session_key, 'inst-1');
   assert.notEqual(r.config.session_store, r.workspace_id);
   // The session directory is the task's: workspace cleanup keeps it as long as the task's other directories.
-  assert.ok(r.store.get("SELECT 1 FROM task_workspaces WHERE task_id='t1' AND workspace_id=?", store));
+  assert.ok(copyGet(r.store, "SELECT 1 FROM task_workspaces WHERE task_id='t1' AND workspace_id=?", store));
   // The binding is saved again with the session the runner opened, and the run records native_resume.
   assert.deepEqual(r.saved.at(-1), { harness: 'pi', sessionId: 's1', transcript: file, recoveryMode: 'native_resume', workspaceId: r.workspace_id, stateWorkspaceId: store });
-  assert.equal(r.store.get("SELECT recovery_mode FROM task_runs WHERE id='run-1'").recovery_mode, 'native_resume');
+  assert.equal(copyGet(r.store, "SELECT recovery_mode FROM task_runs WHERE id='run-1'").recovery_mode, 'native_resume');
 });
 
 test('a run without a binding starts a new session and binds it; a run whose session file is gone records the rebuild', async t => {
@@ -60,7 +61,7 @@ test('a run without a binding starts a new session and binds it; a run whose ses
   assert.equal(first.config.native_session, undefined);
   assert.equal(first.saved.at(-1).sessionId, 's2');
   // A new session keeps the start mode the run was prepared with (here a later run of the instance: rebuilt).
-  assert.equal(first.store.get("SELECT recovery_mode FROM task_runs WHERE id='run-1'").recovery_mode, 'rebuilt_from_task_records');
+  assert.equal(copyGet(first.store, "SELECT recovery_mode FROM task_runs WHERE id='run-1'").recovery_mode, 'rebuilt_from_task_records');
   const gone = await run(t, { binding: { harness: 'pi', sessionId: 's1', transcript: '/x/s1.jsonl' }, events: [bound('s3', '/x/s3.jsonl', 'rebuilt_from_task_records')], final: { state: 'completed', result: { submitted: true }, offset: 1 } });
   assert.deepEqual([gone.saved.at(-1).sessionId, gone.saved.at(-1).recoveryMode], ['s3', 'rebuilt_from_task_records']);
   // Another backend's state on the instance is no Pi binding.

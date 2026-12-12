@@ -102,21 +102,19 @@ export class PrecompiledImageBuilder {
     this.active = null;
     this.queue = [];
     this.jobsByKey = new Map();
-    this.db.exec(`CREATE TABLE IF NOT EXISTS precompiled_images(
-      image_key TEXT PRIMARY KEY,
-      tag TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      parent_image_id TEXT,
-      base_image_id TEXT NOT NULL,
-      spec_json TEXT NOT NULL,
-      state TEXT NOT NULL,
-      output TEXT,
-      size_bytes INTEGER,
-      last_used_at TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      finished_at TEXT
-    )`);
+    // Row writes in the order the jobs change: the build's callbacks are synchronous, and a later state must never be
+    // overtaken by an earlier one sent on another connection of the pool. Builds run one at a time, so one chain is enough.
+    this.persisting = Promise.resolve();
   }
+
+  /** Queues a write of precompiled_images after the ones before it; a failed write is logged and the chain goes on. */
+  persist(write) {
+    const done = this.persisting.then(write).catch(error => this.logFailure('saving a precompiled image row failed', error));
+    this.persisting = done;
+    return done;
+  }
+  /** Resolves once every queued row write has been sent. */
+  persisted() { return this.persisting; }
 
   buildNetworkName() { return `dbot-${this.deployment}-build-egress`; }
   buildNetworkLabels() { return { 'department.bot.deployment': this.deployment, 'department.bot.kind': 'build' }; }
@@ -163,27 +161,24 @@ export class PrecompiledImageBuilder {
 
   upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state, output = null, sizeBytes = null, finishedAt = null }) {
     const now = nowIso();
-    this.db.prepare(`INSERT INTO precompiled_images(image_key,tag,kind,parent_image_id,base_image_id,spec_json,state,output,size_bytes,last_used_at,created_at,finished_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(image_key) DO UPDATE SET
-        tag=excluded.tag,
-        kind=excluded.kind,
-        parent_image_id=excluded.parent_image_id,
-        base_image_id=excluded.base_image_id,
-        spec_json=excluded.spec_json,
-        state=excluded.state,
-        output=COALESCE(excluded.output, precompiled_images.output),
-        size_bytes=COALESCE(excluded.size_bytes, precompiled_images.size_bytes),
-        last_used_at=excluded.last_used_at,
-        finished_at=excluded.finished_at`).run(
-      imageKey, tag, kind, parentImageId ?? null, baseImageId, JSON.stringify(spec),
-      state, output, sizeBytes, now, now, finishedAt,
-    );
+    return this.persist(() => this.db.sql`INSERT INTO precompiled_images (image_key, tag, kind, parent_image_id, base_image_id, spec, state, output, size_bytes, last_used_at, created_at, finished_at)
+      VALUES (${imageKey}, ${tag}, ${kind}, ${parentImageId ?? null}, ${baseImageId}, ${JSON.stringify(spec)}::text::jsonb, ${state}, ${output}, ${sizeBytes}, ${now}, ${now}, ${finishedAt})
+      ON CONFLICT (image_key) DO UPDATE SET
+        tag = excluded.tag,
+        kind = excluded.kind,
+        parent_image_id = excluded.parent_image_id,
+        base_image_id = excluded.base_image_id,
+        spec = excluded.spec,
+        state = excluded.state,
+        output = COALESCE(excluded.output, precompiled_images.output),
+        size_bytes = COALESCE(excluded.size_bytes, precompiled_images.size_bytes),
+        last_used_at = excluded.last_used_at,
+        finished_at = excluded.finished_at`);
   }
 
   touchRow(imageKey, sizeBytes = null) {
     const now = nowIso();
-    this.db.prepare('UPDATE precompiled_images SET last_used_at=?, size_bytes=COALESCE(?, size_bytes) WHERE image_key=?').run(now, sizeBytes, imageKey);
+    return this.persist(() => this.db.sql`UPDATE precompiled_images SET last_used_at = ${now}, size_bytes = COALESCE(${sizeBytes}::bigint, size_bytes) WHERE image_key = ${imageKey}`);
   }
 
   queuePosition(job) {
@@ -272,7 +267,8 @@ export class PrecompiledImageBuilder {
     if (!forceRebuild) {
       const existing = await this.docker.request('GET', `/images/${encodeURIComponent(tag)}/json`);
       if (existing?.Id) {
-        const row = this.db.prepare('SELECT output FROM precompiled_images WHERE image_key=?').get(imageKey);
+        await this.persisted();
+        const [row] = await this.db.sql`SELECT output FROM precompiled_images WHERE image_key = ${imageKey}`;
         if (row) this.touchRow(imageKey, existing.Size ?? null);
         else this.upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state: 'ready', sizeBytes: existing.Size ?? null, finishedAt: nowIso() });
         const buildId = newBuildId();
@@ -470,7 +466,8 @@ export class PrecompiledImageBuilder {
           const now = Date.now();
           if (now - job.lastPersistAt >= 1000) {
             job.lastPersistAt = now;
-            this.db.prepare('UPDATE precompiled_images SET output=?, last_used_at=? WHERE image_key=?').run(job.output, job.updatedAt, job.imageKey);
+            const { output, updatedAt, imageKey } = job;
+            this.persist(() => this.db.sql`UPDATE precompiled_images SET output = ${output}, last_used_at = ${updatedAt} WHERE image_key = ${imageKey}`);
           }
           this.notifySubscribers(job);
         },
@@ -639,22 +636,18 @@ export class PrecompiledImageBuilder {
     return { build_id: buildId, promise, cancel };
   }
 
-  reconcileInterrupted() {
-    const activeKeys = new Set([...this.jobsByKey.values()].map(job => job.imageKey));
-    const stale = this.db.prepare("SELECT image_key, output FROM precompiled_images WHERE state IN ('queued','building','cancelling')").all();
-    const now = nowIso();
-    let count = 0;
-    for (const row of stale) {
-      if (activeKeys.has(row.image_key)) continue;
-      const nextOutput = `${row.output ? row.output + '\n' : ''}[interrupted by manager restart]`.slice(-OUTPUT_LIMIT);
-      this.db.prepare("UPDATE precompiled_images SET state='failed', output=?, finished_at=?, last_used_at=? WHERE image_key=?").run(nextOutput, now, now, row.image_key);
-      count++;
-    }
-    return count;
+  /** Marks the builds a stopped manager left queued or running as failed; returns how many. */
+  async reconcileInterrupted() {
+    const activeKeys = [...this.jobsByKey.values()].map(job => job.imageKey), now = nowIso();
+    await this.persisted();
+    return (await this.db.sql`UPDATE precompiled_images
+      SET state = 'failed', output = right(coalesce(output || E'\n', '') || '[interrupted by manager restart]', ${OUTPUT_LIMIT}), finished_at = ${now}, last_used_at = ${now}
+      WHERE state IN ('queued', 'building', 'cancelling') AND image_key <> ALL(${activeKeys}::text[])`).count;
   }
 
   async listImages({ protectedImageIds = new Set(), protectedTags = new Set() } = {}) {
-    const rows = this.db.prepare('SELECT * FROM precompiled_images ORDER BY last_used_at DESC').all();
+    await this.persisted();
+    const rows = await this.db.sql`SELECT * FROM precompiled_images ORDER BY last_used_at DESC`;
     const tagToId = new Map();
     for (const row of rows) {
       if (row.state === 'ready') {
@@ -684,7 +677,7 @@ export class PrecompiledImageBuilder {
       const id = tagToId.get(row.tag);
       if (protectedTags.has(row.tag) || (id && protectedImageIds.has(id))) markKey(row.image_key);
     }
-    const safeSpec = raw => { try { return JSON.parse(raw || '{}'); } catch { return {}; } };
+    const iso = value => value instanceof Date ? value.toISOString() : value ?? null;
 
     return {
       queue_length: this.queue.length,
@@ -695,14 +688,14 @@ export class PrecompiledImageBuilder {
         kind: row.kind,
         parent_image_id: row.parent_image_id,
         base_image_id: row.base_image_id,
-        spec: safeSpec(row.spec_json),
+        spec: row.spec ?? {},
         state: row.state,
         size_bytes: row.size_bytes ?? null,
         present: tagToId.has(row.tag),
         protected: protectedKeys.has(row.image_key),
-        last_used_at: row.last_used_at,
-        created_at: row.created_at,
-        finished_at: row.finished_at,
+        last_used_at: iso(row.last_used_at),
+        created_at: iso(row.created_at),
+        finished_at: iso(row.finished_at),
       })),
     };
   }
@@ -719,7 +712,7 @@ export class PrecompiledImageBuilder {
     for (const img of toRemove) {
       try {
         if (img.present) await this.docker.request('DELETE', `/images/${encodeURIComponent(img.tag)}`);
-        this.db.prepare('DELETE FROM precompiled_images WHERE image_key=?').run(img.image_key);
+        await this.db.sql`DELETE FROM precompiled_images WHERE image_key = ${img.image_key}`;
         removed.push({ image_key: img.image_key, tag: img.tag, size_bytes: img.size_bytes });
       } catch (error) {
         this.logFailure(`pruning precompiled image ${img.tag} failed`, error);
@@ -736,5 +729,6 @@ export class PrecompiledImageBuilder {
       for (const sub of [...this.active.subscribers]) this.cancelSubscriber(this.active, sub);
     }
     await this.removeBuildNetwork();
+    await this.persisted();
   }
 }

@@ -1,7 +1,10 @@
 import type { Row, Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { fail, randomId, type Json } from '../core/security.js';
 import { installationExecutionDenied } from '../installations/archive.js';
 import { covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { resolveBotIdentity } from '../github/identity.js';
 import {
   buildWorkflowRecommendations,
   formatEventBranchMismatchJobs,
@@ -178,124 +181,6 @@ export interface GuardWorkflowView {
   latest_dispatch: GuardDispatchRecordView | null;
 }
 
-export function actionsScheduleGuardStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS actions_schedule_guard_settings(
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      grace_minutes INTEGER NOT NULL DEFAULT 15,
-      cancel_late_duplicate INTEGER NOT NULL DEFAULT 1,
-      excluded_workflows TEXT NOT NULL DEFAULT '[]',
-      revision INTEGER NOT NULL DEFAULT 1,
-      updated_by TEXT,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS actions_schedule_guard_state(
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      activated_at_ms INTEGER NOT NULL,
-      default_branch TEXT,
-      last_scanned_sha TEXT,
-      last_scanned_at_ms INTEGER NOT NULL DEFAULT 0,
-      next_scan_at_ms INTEGER NOT NULL DEFAULT 0,
-      scan_needed INTEGER NOT NULL DEFAULT 1,
-      account_type TEXT,
-      actions_permission TEXT,
-      contents_permission TEXT,
-      has_workflow_run_webhook INTEGER,
-      has_push_webhook INTEGER,
-      last_error TEXT,
-      lease TEXT,
-      lease_until INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS actions_schedule_guard_workflows(
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      workflow_basename TEXT NOT NULL,
-      workflow_name TEXT NOT NULL,
-      crons_json TEXT NOT NULL,
-      invalid_crons_json TEXT NOT NULL DEFAULT '[]',
-      has_workflow_dispatch INTEGER NOT NULL DEFAULT 0,
-      required_inputs_missing_default_json TEXT NOT NULL DEFAULT '[]',
-      event_branch_mismatch_jobs_json TEXT NOT NULL DEFAULT '[]',
-      has_concurrency INTEGER NOT NULL DEFAULT 0,
-      concurrency_group TEXT,
-      cancel_in_progress TEXT NOT NULL DEFAULT 'unset',
-      has_schedule_guard INTEGER NOT NULL DEFAULT 0,
-      parse_error TEXT,
-      first_seen_at_ms INTEGER NOT NULL,
-      last_seen_sha TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, workflow_path)
-    );
-    CREATE TABLE IF NOT EXISTS actions_schedule_guard_dispatches(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      workflow_basename TEXT NOT NULL,
-      default_branch TEXT NOT NULL,
-      cycle_key TEXT NOT NULL,
-      cycle_at_ms INTEGER NOT NULL,
-      next_cycle_at_ms INTEGER NOT NULL,
-      grace_minutes INTEGER NOT NULL,
-      state TEXT NOT NULL CHECK(state IN ('inflight','dispatched','skipped','failed','unknown')),
-      reason TEXT,
-      bot_dispatch_id TEXT,
-      dispatch_run_id INTEGER,
-      dispatch_html_url TEXT,
-      observed_run_id INTEGER,
-      dispatched_at_ms INTEGER,
-      dispatched_at TEXT,
-      last_late_check_at_ms INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(repository_id, workflow_path, cycle_key)
-    );
-    CREATE INDEX IF NOT EXISTS idx_asg_dispatches_repo_created
-      ON actions_schedule_guard_dispatches(repository_id, cycle_at_ms DESC, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_asg_dispatches_repo_wf_active
-      ON actions_schedule_guard_dispatches(repository_id, workflow_path, state, next_cycle_at_ms);
-    CREATE TABLE IF NOT EXISTS actions_schedule_guard_cancels(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      dispatch_id TEXT NOT NULL REFERENCES actions_schedule_guard_dispatches(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      cycle_key TEXT NOT NULL,
-      late_run_id INTEGER NOT NULL,
-      late_run_created_at TEXT NOT NULL,
-      late_run_html_url TEXT,
-      dispatch_run_id INTEGER,
-      dispatch_run_status TEXT,
-      dispatch_run_conclusion TEXT,
-      decision TEXT NOT NULL CHECK(decision IN (
-        'pending',
-        'cancelled',
-        'preserved_run_a_cancelled',
-        'preserved_run_a_failed',
-        'preserved_run_a_unconfirmed',
-        'preserved_cancel_disabled',
-        'preserved_permission_missing',
-        'already_completed',
-        'cancel_failed'
-      )),
-      detail TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(repository_id, late_run_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_asg_cancels_repo_created
-      ON actions_schedule_guard_cancels(repository_id, created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_asg_cancels_pending
-      ON actions_schedule_guard_cancels(decision, updated_at);
-  `);
-  const wfCols = store.all('PRAGMA table_info(actions_schedule_guard_workflows)').map(c => String(c.name));
-  if (!wfCols.includes('event_branch_mismatch_jobs_json')) {
-    store.db.exec("ALTER TABLE actions_schedule_guard_workflows ADD COLUMN event_branch_mismatch_jobs_json TEXT NOT NULL DEFAULT '[]'");
-    // Force upgraded instances to re-scan default-branch workflows immediately so event-branch divergence is populated.
-    store.db.exec('UPDATE actions_schedule_guard_state SET scan_needed=1, last_scanned_sha=NULL, next_scan_at_ms=0');
-  }
-}
-
 function parseJsonStringArray(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw) return [];
   try {
@@ -325,20 +210,8 @@ export function normalizeExcludedWorkflows(list: readonly unknown[], field = 'ex
   return out;
 }
 
-export function getActionsScheduleGuardSettings(store: Store, repositoryId: string): ActionsScheduleGuardSettings {
-  if (!store.hasTable('actions_schedule_guard_settings')) {
-    return {
-      repository_id: repositoryId,
-      enabled: ACTIONS_SCHEDULE_GUARD_DEFAULTS.enabled,
-      grace_minutes: ACTIONS_SCHEDULE_GUARD_DEFAULTS.grace_minutes,
-      cancel_late_duplicate: ACTIONS_SCHEDULE_GUARD_DEFAULTS.cancel_late_duplicate,
-      excluded_workflows: [],
-      revision: 0,
-      updated_by: null,
-      updated_at: null,
-    };
-  }
-  const row = store.get('SELECT * FROM actions_schedule_guard_settings WHERE repository_id=?', repositoryId);
+export async function getActionsScheduleGuardSettings(store: Store, repositoryId: string): Promise<ActionsScheduleGuardSettings> {
+  const row = await oldSql(store.pg).get('SELECT * FROM actions_schedule_guard_settings WHERE repository_id=?', repositoryId);
   if (!row) {
     return {
       repository_id: repositoryId,
@@ -372,17 +245,33 @@ export interface UpdateActionsScheduleGuardInput {
   include_workflow?: string;
 }
 
-export function updateActionsScheduleGuardSettings(
+export async function updateActionsScheduleGuardSettings(
   store: Store,
   repositoryId: string,
   input: UpdateActionsScheduleGuardInput,
   actorId: string,
   nowMs = Date.now(),
-): ActionsScheduleGuardSettings {
+): Promise<ActionsScheduleGuardSettings> {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return fail(400, 'invalid_actions_schedule_guard_settings');
   }
-  const current = getActionsScheduleGuardSettings(store, repositoryId);
+  // One update of a project's settings at a time, from the settings it read to the revision it writes: a concurrent
+  // exclude_workflow is never lost, also before the project has a settings row to lock.
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'actions_schedule_guard_settings:' + repositoryId}, 0))`;
+    return writeActionsScheduleGuardSettings(store, repositoryId, input, actorId, nowMs, await getActionsScheduleGuardSettings(store, repositoryId));
+  });
+}
+
+async function writeActionsScheduleGuardSettings(
+  store: Store,
+  repositoryId: string,
+  input: UpdateActionsScheduleGuardInput,
+  actorId: string,
+  nowMs: number,
+  current: ActionsScheduleGuardSettings,
+): Promise<ActionsScheduleGuardSettings> {
+  const db = oldSql(store.pg);
 
   let enabled = current.enabled;
   if (input.enabled !== undefined) {
@@ -433,7 +322,7 @@ export function updateActionsScheduleGuardSettings(
 
   const nowIso = new Date(nowMs).toISOString();
   const nextRevision = current.revision + 1;
-  store.run(
+  await db.run(
     `INSERT INTO actions_schedule_guard_settings
       (repository_id, enabled, grace_minutes, cancel_late_duplicate, excluded_workflows, revision, updated_by, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -456,8 +345,8 @@ export function updateActionsScheduleGuardSettings(
   );
 
   // Re-arming from disabled -> enabled advances the baseline so stale pre-enable cycles never burst-fire.
-  if (enabled && !current.enabled && store.hasTable('actions_schedule_guard_state')) {
-    store.run(
+  if (enabled && !current.enabled) {
+    await db.run(
       `INSERT INTO actions_schedule_guard_state(repository_id, activated_at_ms, scan_needed, next_scan_at_ms, updated_at)
        VALUES (?, ?, 1, 0, ?)
        ON CONFLICT(repository_id) DO UPDATE SET activated_at_ms=excluded.activated_at_ms, scan_needed=1, next_scan_at_ms=0, updated_at=excluded.updated_at`,
@@ -476,24 +365,24 @@ export function updateActionsScheduleGuardSettings(
   return getActionsScheduleGuardSettings(store, repositoryId);
 }
 
-export function ensureScheduleGuardState(store: Store, repositoryId: string, nowMs = Date.now()): ActionsScheduleGuardStateRow {
-  const existing = store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
+export async function ensureScheduleGuardState(store: Store, repositoryId: string, nowMs = Date.now()): Promise<ActionsScheduleGuardStateRow> {
+  const db = oldSql(store.pg);
+  const existing = await db.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
   if (existing) return existing as unknown as ActionsScheduleGuardStateRow;
   const nowIso = new Date(nowMs).toISOString();
-  store.run(
-    `INSERT OR IGNORE INTO actions_schedule_guard_state(repository_id, activated_at_ms, scan_needed, next_scan_at_ms, updated_at)
-     VALUES (?, ?, 1, 0, ?)`,
+  await db.run(
+    `INSERT INTO actions_schedule_guard_state(repository_id, activated_at_ms, scan_needed, next_scan_at_ms, updated_at)
+     VALUES (?, ?, 1, 0, ?) ON CONFLICT DO NOTHING`,
     repositoryId,
     nowMs,
     nowIso,
   );
-  return store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as unknown as ActionsScheduleGuardStateRow;
+  return await db.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as unknown as ActionsScheduleGuardStateRow;
 }
 
-export function requestScheduleGuardScan(store: Store, repositoryId: string, nowMs = Date.now(), resetBaseline = false): void {
-  if (!store.hasTable('actions_schedule_guard_state')) return;
+export async function requestScheduleGuardScan(store: Store, repositoryId: string, nowMs = Date.now(), resetBaseline = false): Promise<void> {
   const nowIso = new Date(nowMs).toISOString();
-  store.run(
+  await oldSql(store.pg).run(
     `INSERT INTO actions_schedule_guard_state(repository_id, activated_at_ms, scan_needed, next_scan_at_ms, updated_at)
      VALUES (?, ?, 1, 0, ?)
      ON CONFLICT(repository_id) DO UPDATE SET
@@ -507,28 +396,20 @@ export function requestScheduleGuardScan(store: Store, repositoryId: string, now
   );
 }
 
-export function saveScannedScheduledWorkflows(
+export async function saveScannedScheduledWorkflows(
   store: Store,
   repositoryId: string,
   commitSha: string | null,
   workflows: readonly ParsedScheduledWorkflow[],
   nowMs = Date.now(),
-): void {
+): Promise<void> {
   const nowIso = new Date(nowMs).toISOString();
-  const keptPaths = new Set(workflows.map(w => w.workflow_path));
-  store.transaction(() => {
-    const existingRows = store.all('SELECT workflow_path FROM actions_schedule_guard_workflows WHERE repository_id=?', repositoryId);
-    for (const row of existingRows) {
-      if (!keptPaths.has(String(row.workflow_path))) {
-        store.run(
-          'DELETE FROM actions_schedule_guard_workflows WHERE repository_id=? AND workflow_path=?',
-          repositoryId,
-          row.workflow_path,
-        );
-      }
-    }
+  const db = oldSql(store.pg);
+  await store.pg.transaction(async sql => {
+    await sql`DELETE FROM actions_schedule_guard_workflows
+      WHERE repository_id=${repositoryId} AND workflow_path <> ALL(${workflows.map(w => w.workflow_path)}::text[])`;
     for (const wf of workflows) {
-      store.run(
+      await db.run(
         `INSERT INTO actions_schedule_guard_workflows
           (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
            has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
@@ -572,50 +453,35 @@ export function saveScannedScheduledWorkflows(
   });
 }
 
-function parseJsonObject(raw: unknown): Record<string, unknown> | null {
-  if (typeof raw !== 'string' || !raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
+const jsonObject = (raw: unknown): Record<string, unknown> | null =>
+  raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+const stringList = (raw: unknown): string[] => Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
 
-function readCachedInstallationGrants(store: Store, repo: Row): {
+async function readCachedInstallationGrants(store: Store, repositoryId: string): Promise<{
   accountType: string | null;
   actionsPermission: string | null;
   contentsPermission: string | null;
   workflowRunWebhook: boolean | null;
   pushWebhook: boolean | null;
-} {
-  const account = store.get('SELECT type FROM accounts WHERE id=?', repo.account_id);
-  const accountType = account?.type ? String(account.type) : null;
+}> {
+  // The account, the repository's listing and its installation, from PostgreSQL in one read.
+  const [row] = await store.pg.sql`SELECT a.type, i.repository_id IS NOT NULL AS listed, i.permissions, i.events,
+      g.found IS NOT NULL AS installed, g.permissions AS installation_permissions, g.events AS installation_events
+    FROM repositories r LEFT JOIN accounts a ON a.id = r.account_id
+    LEFT JOIN installed_repositories i ON i.account_id = r.account_id AND i.repository_id = r.id
+    LEFT JOIN LATERAL (SELECT true AS found, permissions, events FROM github_installations
+      WHERE account_id = r.account_id AND installation_id = i.installation_id ORDER BY ref LIMIT 1) g ON true
+    WHERE r.id = ${repositoryId}`;
+  const accountType = row?.type ? String(row.type) : null;
   let perms: Record<string, unknown> | null = null;
   let events: string[] | null = null;
-
-  if (store.hasTable('installed_repositories')) {
-    const ir = store.get(
-      'SELECT installation_id, permissions, events FROM installed_repositories WHERE account_id=? AND repository_id=? LIMIT 1',
-      repo.account_id,
-      repo.id,
-    );
-    if (ir) {
-      perms = parseJsonObject(ir.permissions);
-      const parsedEvents = parseJsonStringArray(ir.events);
-      if (ir.events) events = parsedEvents;
-      if (ir.installation_id && store.hasTable('github_installations')) {
-        const gi = store.get(
-          'SELECT permissions, events FROM github_installations WHERE account_id=? AND installation_id=? LIMIT 1',
-          repo.account_id,
-          ir.installation_id,
-        );
-        if (gi) {
-          const giPerms = parseJsonObject(gi.permissions);
-          if (giPerms && Object.keys(giPerms).length) perms = giPerms;
-          if (gi.events && gi.events !== '[]') events = parseJsonStringArray(gi.events);
-        }
-      }
+  if (row?.listed) {
+    perms = jsonObject(row.permissions);
+    if (row.events) events = stringList(row.events);
+    if (row.installed) {
+      const giPerms = jsonObject(row.installation_permissions);
+      if (giPerms && Object.keys(giPerms).length) perms = giPerms;
+      if (stringList(row.installation_events).length) events = stringList(row.installation_events);
     }
   }
 
@@ -643,20 +509,19 @@ function readCachedInstallationGrants(store: Store, repo: Row): {
   };
 }
 
-export function computeScheduleGuardPreflight(store: Store, repositoryId: string): ActionsScheduleGuardPreflight {
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
-  const settings = getActionsScheduleGuardSettings(store, repositoryId);
-  const state = store.hasTable('actions_schedule_guard_state')
-    ? store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as ActionsScheduleGuardStateRow | undefined
-    : undefined;
+export async function computeScheduleGuardPreflight(store: Store, repositoryId: string): Promise<ActionsScheduleGuardPreflight> {
+  const repo = store.directory.project(repositoryId);
+  const policy = await readPolicy(store, repositoryId);
+  const settings = await getActionsScheduleGuardSettings(store, repositoryId);
+  const state = await oldSql(store.pg).get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as
+    ActionsScheduleGuardStateRow | undefined;
 
   const projectEnabled = Boolean(policy?.enabled);
   const ceiling = projectCeiling(store, repositoryId, policy);
   const ceilingOk = covers(ceiling, ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING);
-  const installationDenied = repo ? Boolean(installationExecutionDenied(store, String(repo.account_id), repositoryId)) : true;
+  const installationDenied = repo ? await installationExecutionDenied(store, repo.account_id, repositoryId) : true;
   const cached = repo
-    ? readCachedInstallationGrants(store, repo)
+    ? await readCachedInstallationGrants(store, repositoryId)
     : { accountType: null, actionsPermission: null, contentsPermission: null, workflowRunWebhook: null, pushWebhook: null };
 
   const accountType = state?.account_type ?? cached.accountType;
@@ -805,7 +670,7 @@ export function formatCancelRecord(row: Row): GuardCancelRecordView {
   };
 }
 
-export function buildActionsScheduleGuardView(
+export async function buildActionsScheduleGuardView(
   store: Store,
   repositoryId: string,
   revision: string,
@@ -813,26 +678,26 @@ export function buildActionsScheduleGuardView(
 ) {
   const nowMs = options.nowMs ?? Date.now();
   const limit = Math.max(1, Math.min(100, options.limit ?? 20));
-  const settings = getActionsScheduleGuardSettings(store, repositoryId);
-  const preflight = computeScheduleGuardPreflight(store, repositoryId);
-  const state = store.hasTable('actions_schedule_guard_state')
-    ? store.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as ActionsScheduleGuardStateRow | undefined
-    : undefined;
+  const db = oldSql(store.pg);
+  const settings = await getActionsScheduleGuardSettings(store, repositoryId);
+  const preflight = await computeScheduleGuardPreflight(store, repositoryId);
+  const state = await db.get('SELECT * FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId) as
+    ActionsScheduleGuardStateRow | undefined;
 
   const excludedSet = new Set(settings.excluded_workflows.map(w => w.toLowerCase()));
-  const workflowRows = store.hasTable('actions_schedule_guard_workflows')
-    ? store.all('SELECT * FROM actions_schedule_guard_workflows WHERE repository_id=? ORDER BY workflow_path ASC', repositoryId)
-    : [];
+  // COLLATE "C": SQLite ordered the paths by their bytes.
+  const workflowRows = await db.all(
+    'SELECT * FROM actions_schedule_guard_workflows WHERE repository_id=? ORDER BY workflow_path COLLATE "C" ASC',
+    repositoryId,
+  );
 
   const latestByWorkflow = new Map<string, GuardDispatchRecordView>();
-  if (store.hasTable('actions_schedule_guard_dispatches')) {
-    for (const row of store.all(
-      'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT 200',
-      repositoryId,
-    )) {
-      const wfKey = String(row.workflow_path).toLowerCase();
-      if (!latestByWorkflow.has(wfKey)) latestByWorkflow.set(wfKey, formatDispatchRecord(row));
-    }
+  for (const row of await db.all(
+    'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT 200',
+    repositoryId,
+  )) {
+    const wfKey = String(row.workflow_path).toLowerCase();
+    if (!latestByWorkflow.has(wfKey)) latestByWorkflow.set(wfKey, formatDispatchRecord(row));
   }
 
   const workflows: GuardWorkflowView[] = workflowRows.map(row => {
@@ -914,20 +779,16 @@ export function buildActionsScheduleGuardView(
     };
   });
 
-  const dispatches = store.hasTable('actions_schedule_guard_dispatches')
-    ? store.all(
-        'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT ?',
-        repositoryId,
-        limit,
-      ).map(formatDispatchRecord)
-    : [];
-  const cancels = store.hasTable('actions_schedule_guard_cancels')
-    ? store.all(
-        'SELECT * FROM actions_schedule_guard_cancels WHERE repository_id=? ORDER BY created_at DESC LIMIT ?',
-        repositoryId,
-        limit,
-      ).map(formatCancelRecord)
-    : [];
+  const dispatches = (await db.all(
+    'SELECT * FROM actions_schedule_guard_dispatches WHERE repository_id=? ORDER BY cycle_at_ms DESC, created_at DESC LIMIT ?',
+    repositoryId,
+    limit,
+  )).map(formatDispatchRecord);
+  const cancels = (await db.all(
+    'SELECT * FROM actions_schedule_guard_cancels WHERE repository_id=? ORDER BY created_at DESC LIMIT ?',
+    repositoryId,
+    limit,
+  )).map(formatCancelRecord);
 
   return {
     project_id: repositoryId,
@@ -954,39 +815,36 @@ export function buildActionsScheduleGuardView(
   };
 }
 
-export function pruneScheduleGuardHistory(store: Store, repositoryId: string, nowMs = Date.now()): void {
+export async function pruneScheduleGuardHistory(store: Store, repositoryId: string, nowMs = Date.now()): Promise<void> {
   const minKeepAgeMs = nowMs - 7 * 86_400_000;
-  if (store.hasTable('actions_schedule_guard_dispatches')) {
-    store.run(
-      `DELETE FROM actions_schedule_guard_dispatches
-       WHERE repository_id=? AND next_cycle_at_ms < ?
-         AND id NOT IN (
-           SELECT id FROM actions_schedule_guard_dispatches
-           WHERE repository_id=?
-           ORDER BY cycle_at_ms DESC, created_at DESC
-           LIMIT ?
-         )`,
-      repositoryId,
-      minKeepAgeMs,
-      repositoryId,
-      ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_dispatches_retained,
-    );
-  }
-  if (store.hasTable('actions_schedule_guard_cancels')) {
-    store.run(
-      `DELETE FROM actions_schedule_guard_cancels
-       WHERE repository_id=? AND decision <> 'pending'
-         AND id NOT IN (
-           SELECT id FROM actions_schedule_guard_cancels
-           WHERE repository_id=?
-           ORDER BY created_at DESC
-           LIMIT ?
-         )`,
-      repositoryId,
-      repositoryId,
-      ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_cancels_retained,
-    );
-  }
+  const db = oldSql(store.pg);
+  await db.run(
+    `DELETE FROM actions_schedule_guard_dispatches
+     WHERE repository_id=? AND next_cycle_at_ms < ?
+       AND id NOT IN (
+         SELECT id FROM actions_schedule_guard_dispatches
+         WHERE repository_id=?
+         ORDER BY cycle_at_ms DESC, created_at DESC
+         LIMIT ?
+       )`,
+    repositoryId,
+    minKeepAgeMs,
+    repositoryId,
+    ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_dispatches_retained,
+  );
+  await db.run(
+    `DELETE FROM actions_schedule_guard_cancels
+     WHERE repository_id=? AND decision <> 'pending'
+       AND id NOT IN (
+         SELECT id FROM actions_schedule_guard_cancels
+         WHERE repository_id=?
+         ORDER BY created_at DESC
+         LIMIT ?
+       )`,
+    repositoryId,
+    repositoryId,
+    ACTIONS_SCHEDULE_GUARD_DEFAULTS.max_cancels_retained,
+  );
 }
 
 function pushTouchesWorkflows(payload: any): boolean {
@@ -1006,7 +864,7 @@ function pushTouchesWorkflows(payload: any): boolean {
   return false;
 }
 
-function resolveWebhookWorkflowPath(store: Store, repositoryId: string, payload: any): string | null {
+async function resolveWebhookWorkflowPath(store: Store, repositoryId: string, payload: any): Promise<string | null> {
   const rawPath = payload?.workflow?.path || payload?.workflow_run?.path;
   const direct = normalizeGuardWorkflowPath(rawPath);
   if (direct) return direct;
@@ -1015,8 +873,8 @@ function resolveWebhookWorkflowPath(store: Store, repositoryId: string, payload:
     : typeof payload?.workflow_run?.name === 'string'
       ? payload.workflow_run.name.trim()
       : '';
-  if (!name || !store.hasTable('actions_schedule_guard_workflows')) return null;
-  const matches = store.all(
+  if (!name) return null;
+  const matches = await oldSql(store.pg).all(
     'SELECT workflow_path FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_name)=lower(?)',
     repositoryId,
     name,
@@ -1038,20 +896,20 @@ export interface ScheduleGuardFallbackMatch {
  * as scheduled cycle runs (never blocked by `exclude_bot_dispatched` and compatible with
  * `trigger_events: ["schedule"]`).
  */
-export function findScheduleGuardFallbackByRunId(
+export async function findScheduleGuardFallbackByRunId(
   store: Store,
   repositoryId: string,
   runId: number | null,
-): ScheduleGuardFallbackMatch | null {
+): Promise<ScheduleGuardFallbackMatch | null> {
   if (runId === null || !Number.isSafeInteger(runId) || runId < 1) return null;
-  if (!store.hasTable('actions_schedule_guard_dispatches')) return null;
-  const row = store.get(
+  // NULLS LAST: SQLite sorted a dispatch without a time last.
+  const row = await oldSql(store.pg).get(
     `SELECT id, workflow_path, cycle_key, cycle_at_ms, dispatched_at
        FROM actions_schedule_guard_dispatches
       WHERE repository_id=?
         AND dispatch_run_id=?
         AND state IN ('inflight','dispatched','unknown')
-      ORDER BY dispatched_at_ms DESC
+      ORDER BY dispatched_at_ms DESC NULLS LAST
       LIMIT 1`,
     repositoryId,
     runId,
@@ -1067,23 +925,24 @@ export function findScheduleGuardFallbackByRunId(
 }
 
 /**
- * Synchronous Phase-B webhook handler executed inside `processWebhookDelivery`'s SQLite transaction.
+ * Phase-B webhook handler run by `processWebhookDelivery` before the delivery's own transaction.
  * Never performs outbound HTTP: marks default-branch workflow rescans, records observed `schedule` runs,
  * backfills `dispatch_run_id`, and enqueues pending late-duplicate cancel evaluations for async processing.
+ * Its rows are keyed by run and cycle, so a retried delivery writes nothing twice.
  */
-export function scheduleGuardWebhook(
+export async function scheduleGuardWebhook(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   nowMs = Date.now(),
-): { wake: boolean } {
-  if (!store.hasTable('actions_schedule_guard_state')) return { wake: false };
-  const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', repositoryId);
+): Promise<{ wake: boolean }> {
+  const policy = await readPolicy(store, repositoryId);
   if (!policy?.enabled) return { wake: false };
 
   const p = payload as any;
-  const state = store.get('SELECT default_branch FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
+  const db = oldSql(store.pg);
+  const state = await db.get('SELECT default_branch FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
   const payloadDefaultBranch = typeof p?.repository?.default_branch === 'string' && p.repository.default_branch.trim()
     ? p.repository.default_branch.trim()
     : null;
@@ -1093,7 +952,7 @@ export function scheduleGuardWebhook(
     const ref = typeof p?.ref === 'string' ? p.ref : '';
     if (!defaultBranch || ref !== `refs/heads/${defaultBranch}`) return { wake: false };
     if (!pushTouchesWorkflows(p)) return { wake: false };
-    requestScheduleGuardScan(store, repositoryId, nowMs, false);
+    await requestScheduleGuardScan(store, repositoryId, nowMs, false);
     return { wake: true };
   }
 
@@ -1107,7 +966,7 @@ export function scheduleGuardWebhook(
   const triggerEvent = typeof run?.event === 'string' ? run.event.toLowerCase() : '';
   if (triggerEvent !== 'schedule' && triggerEvent !== 'workflow_dispatch') return { wake: false };
 
-  const workflowPath = resolveWebhookWorkflowPath(store, repositoryId, p);
+  const workflowPath = await resolveWebhookWorkflowPath(store, repositoryId, p);
   if (!workflowPath) return { wake: false };
 
   const createdStr = typeof run?.created_at === 'string' ? run.created_at : '';
@@ -1117,27 +976,25 @@ export function scheduleGuardWebhook(
 
   // Backfill dispatch_run_id when GitHub previously answered 204 without workflow_run_id.
   if (triggerEvent === 'workflow_dispatch') {
-    const claimedByOtherDispatch = store.hasTable('bot_workflow_dispatches')
-      && Boolean(store.get(
-        `SELECT 1 FROM bot_workflow_dispatches
-          WHERE repository_id=? AND run_id=?
-            AND source <> 'schedule_guard' AND dispatch_key NOT LIKE 'schedule_guard:%'
-          LIMIT 1`,
-        repositoryId,
-        runId,
-      ));
+    // ILIKE: SQLite's LIKE ignored the case of ASCII letters.
+    const claimedByOtherDispatch = Boolean(await db.get(
+      `SELECT 1 FROM bot_workflow_dispatches
+        WHERE repository_id=? AND run_id=?
+          AND source <> 'schedule_guard' AND dispatch_key NOT ILIKE 'schedule_guard:%'
+        LIMIT 1`,
+      repositoryId,
+      runId,
+    ));
     if (claimedByOtherDispatch) {
       return { wake: false };
     }
-    const repoRow = store.get('SELECT account_id FROM repositories WHERE id=?', repositoryId);
-    const botActorId = repoRow && store.hasTable('github_actors')
-      ? store.get('SELECT actor_id FROM github_actors WHERE account_id=?', repoRow.account_id)?.actor_id
-      : null;
+    // The bot's actor id is known once GitHub reported it (null until then: no comparison).
+    const botActorId = (await resolveBotIdentity(store, repositoryId)).bot_actor_id;
     const webhookActorId = run?.triggering_actor?.id ?? run?.actor?.id ?? p?.sender?.id ?? null;
     if (botActorId && webhookActorId != null && String(botActorId) !== String(webhookActorId)) {
       return { wake: false };
     }
-    const unmatched = store.get(
+    const unmatched = await db.get(
       `SELECT id, bot_dispatch_id FROM actions_schedule_guard_dispatches
        WHERE repository_id=?
          AND lower(workflow_path)=lower(?)
@@ -1153,33 +1010,36 @@ export function scheduleGuardWebhook(
       runCreatedMs + 60_000,
     );
     if (unmatched) {
-      store.run(
-        `UPDATE actions_schedule_guard_dispatches
-         SET dispatch_run_id=?, dispatch_html_url=COALESCE(dispatch_html_url, ?),
-             state=CASE WHEN state='unknown' THEN 'dispatched' ELSE state END,
-             updated_at=?
-         WHERE id=? AND dispatch_run_id IS NULL`,
-        runId,
-        htmlUrl,
-        nowIso,
-        unmatched.id,
-      );
-      if (unmatched.bot_dispatch_id && store.hasTable('bot_workflow_dispatches')) {
-        store.run(
-          'UPDATE bot_workflow_dispatches SET run_id=?, html_url=COALESCE(html_url, ?), updated_at=? WHERE id=? AND run_id IS NULL',
+      // The run goes to the dispatch only if no other delivery's run took it meanwhile, and to its bot record with it.
+      await store.pg.transaction(async () => {
+        const claimed = await db.run(
+          `UPDATE actions_schedule_guard_dispatches
+           SET dispatch_run_id=?, dispatch_html_url=COALESCE(dispatch_html_url, ?),
+               state=CASE WHEN state='unknown' THEN 'dispatched' ELSE state END,
+               updated_at=?
+           WHERE id=? AND dispatch_run_id IS NULL`,
           runId,
           htmlUrl,
           nowIso,
-          unmatched.bot_dispatch_id,
+          String(unmatched.id),
         );
-      }
+        if (claimed.changes && unmatched.bot_dispatch_id) {
+          await db.run(
+            'UPDATE bot_workflow_dispatches SET run_id=?, html_url=COALESCE(html_url, ?), updated_at=? WHERE id=? AND run_id IS NULL',
+            runId,
+            htmlUrl,
+            nowIso,
+            unmatched.bot_dispatch_id,
+          );
+        }
+      });
     }
     return { wake: false };
   }
 
   // triggerEvent === 'schedule':
   // 1. Check whether this schedule run belongs to a logical cycle [cycleAt, nextCycleAt) that LaunchPad already fallback-dispatched.
-  const matchedDispatch = store.get(
+  const matchedDispatch = await db.get(
     `SELECT * FROM actions_schedule_guard_dispatches
      WHERE repository_id=?
        AND lower(workflow_path)=lower(?)
@@ -1195,16 +1055,14 @@ export function scheduleGuardWebhook(
     runCreatedMs,
   );
   if (matchedDispatch && Number(matchedDispatch.dispatch_run_id || 0) !== runId) {
-    const settings = getActionsScheduleGuardSettings(store, repositoryId);
+    const settings = await getActionsScheduleGuardSettings(store, repositoryId);
     const excluded = settings.excluded_workflows.some(w => w.toLowerCase() === workflowPath.toLowerCase());
     if (excluded) return { wake: false };
-    const wfMeta = store.hasTable('actions_schedule_guard_workflows')
-      ? store.get(
-          'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
-          repositoryId,
-          workflowPath,
-        )
-      : undefined;
+    const wfMeta = await db.get(
+      'SELECT event_branch_mismatch_jobs_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
+      repositoryId,
+      workflowPath,
+    );
     if (wfMeta && parseEventBranchMismatchJobsJson(wfMeta.event_branch_mismatch_jobs_json).length > 0) {
       return { wake: false };
     }
@@ -1221,16 +1079,16 @@ export function scheduleGuardWebhook(
     }
 
     const cancelId = `asgc_${randomId().slice(0, 16)}`;
-    const inserted = store.run(
-      `INSERT OR IGNORE INTO actions_schedule_guard_cancels
+    const inserted = await db.run(
+      `INSERT INTO actions_schedule_guard_cancels
         (id, repository_id, dispatch_id, workflow_path, cycle_key, late_run_id, late_run_created_at, late_run_html_url,
          dispatch_run_id, decision, detail, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
       cancelId,
       repositoryId,
-      matchedDispatch.id,
-      matchedDispatch.workflow_path,
-      matchedDispatch.cycle_key,
+      String(matchedDispatch.id),
+      String(matchedDispatch.workflow_path),
+      String(matchedDispatch.cycle_key),
       runId,
       new Date(runCreatedMs).toISOString(),
       htmlUrl,
@@ -1244,7 +1102,7 @@ export function scheduleGuardWebhook(
   }
 
   // 2. Otherwise record this on-time schedule run against its logical cycle so the grace check needs 0 GitHub calls.
-  const wfRow = store.get(
+  const wfRow = await db.get(
     'SELECT workflow_path, workflow_basename, crons_json FROM actions_schedule_guard_workflows WHERE repository_id=? AND lower(workflow_path)=lower(?)',
     repositoryId,
     workflowPath,
@@ -1253,12 +1111,12 @@ export function scheduleGuardWebhook(
     const crons = parseJsonStringArray(wfRow.crons_json);
     const cycle = resolveWorkflowCycle(crons, runCreatedMs);
     if (cycle) {
-      const settings = getActionsScheduleGuardSettings(store, repositoryId);
-      store.run(
-        `INSERT OR IGNORE INTO actions_schedule_guard_dispatches
+      const settings = await getActionsScheduleGuardSettings(store, repositoryId);
+      await db.run(
+        `INSERT INTO actions_schedule_guard_dispatches
           (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
            cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, observed_run_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', 'schedule_observed', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'skipped', 'schedule_observed', ?, ?, ?) ON CONFLICT DO NOTHING`,
         `asgd_${randomId().slice(0, 16)}`,
         repositoryId,
         String(wfRow.workflow_path),

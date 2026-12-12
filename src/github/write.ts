@@ -1,8 +1,9 @@
+import { readPolicy } from '../projects/repo/configuration.js';
 import type { Store, Row } from '../storage/database.js';
 import { GitHub } from './client.js';
 import { registeredRedactor, publicText } from '../core/redaction.js';
 import { Redactor, TaskError } from '../agent/common.js';
-import { digest, randomId } from '../core/security.js';
+import { digest } from '../core/security.js';
 import { ceilingTitles, covers, projectCeiling, type WriteTier } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, githubMaintainer, isBotPullRequest, mergeBoundary, mergeNeedsRequest, principalMaintainer, type AutoMergePolicy } from './merge-policy.js';
 import { mergeQueue } from './merge-queue.js';
@@ -11,6 +12,9 @@ import { assistantCommentMediaSchema, commentMediaSchema, planMarkdownMedia, pub
 import { formatWorkflowPaths, isWorkflowPath } from './workflow-changes.js';
 import { syncBotPullRequestAfterWrite } from './bot-pr-write-sync.js';
 import { recordBotWorkflowDispatch } from '../tasks/workflow-dispatch.js';
+import { claimWrite, confirmWrite, finishUnconfirmedWrite, priorWriteClaim, recordWrite } from './write-repo.js';
+
+export { writesForScope as earlierWrites } from './write-repo.js';
 
 /**
  * github_write: one GitHub write tool for every agent, shaped like the GitHub REST API (#381).
@@ -60,12 +64,12 @@ export interface WriteContext {
    * The caller's live tier before the project's ceiling: the lowest of its role, its group's binding and the sources of its
    * task. A route is allowed when it covers the route's tier; read before and right before sending.
    */
-  tier: () => WriteTier;
+  tier: () => WriteTier | Promise<WriteTier>;
   /**
    * Optional: decides a route instead of tier(), for a caller whose grant differs on some routes (a task's own bot pull
    * request, a scheduled check's Issue flag). The ceiling and the route's own gates still apply.
    */
-  allowed?: (check: WriteCheck) => boolean;
+  allowed?: (check: WriteCheck) => boolean | Promise<boolean>;
   /**
    * The person who sent the message this turn answers (a management or group conversation), as the caller verified it: a
    * platform principal, or null when the sender is not linked to one. Absent where no person's message drives the call.
@@ -199,15 +203,6 @@ export const scopedGithubWriteTool = fn('github_write', writeDescription('of the
   + ' The repository argument selects one repository you may use; any other is refused.',
   { repository: { type: 'string', description: 'Repository full name (owner/name).' }, ...properties, media: assistantCommentMediaSchema }, ['repository', 'method', 'path', 'key']);
 
-export function githubWriteStorage(store: Store) {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS github_writes(id TEXT PRIMARY KEY,scope TEXT NOT NULL,key TEXT NOT NULL,repository_id TEXT NOT NULL,actor TEXT NOT NULL,
-      method TEXT NOT NULL,path TEXT NOT NULL,request_digest TEXT NOT NULL,state TEXT NOT NULL,status INTEGER,html_url TEXT,response TEXT,error TEXT,
-      created_at TEXT NOT NULL,updated_at TEXT NOT NULL,marker TEXT NOT NULL DEFAULT '');
-    CREATE INDEX IF NOT EXISTS github_writes_key ON github_writes(scope,key);
-    CREATE INDEX IF NOT EXISTS github_writes_repository ON github_writes(repository_id,created_at);
-    CREATE INDEX IF NOT EXISTS github_writes_marker ON github_writes(marker) WHERE marker<>'';`);
-}
-
 /** A repository-relative REST path without a query, traversal or encoded separators; null when it is not one. */
 function writePath(path: unknown): string | null {
   if (typeof path !== 'string' || path.length > 1024 || !path.startsWith('/') || path.startsWith('//') || /[?#\\\s\u0000-\u001f]/.test(path)) return null;
@@ -328,7 +323,6 @@ function applyHumanMediaTexts(entry: Route, body: unknown, rendered: string[]): 
   return out;
 }
 
-const now = () => new Date().toISOString();
 /**
  * One github_write call. Returns what the agent sees: GitHub's useful answer, or an error it can act on. A rate limit is
  * thrown so the caller waits the same way it waits for reads.
@@ -346,16 +340,14 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   const redactor = registeredRedactor(store);
   for (const value of base.values) redactor.add(value);
   const entry = writeRoute(method, path), marker = digest(context.scope + '\n' + key).slice(0, 24);
-  const record = (state: string, fields: { request_digest?: string; status?: number | null; html_url?: string | null; response?: unknown; error?: string | null } = {}) => {
-    const id = randomId(), time = now();
-    store.run('INSERT INTO github_writes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', id, context.scope, key, String(repository.id), JSON.stringify(context.actor), method, path,
-      fields.request_digest ?? '', state, fields.status ?? null, fields.html_url ?? null, fields.response === undefined ? null : JSON.stringify(fields.response), fields.error ?? null, time, time, marker);
-    audit(state, fields.status ?? null, fields.html_url ?? null);
-    return id;
-  };
+  const request = { scope: context.scope, key, repository: String(repository.id), actor: JSON.stringify(context.actor), method, path, marker, digest: '' };
   const audit = (state: string, status: number | null, url: string | null) => store.audit(auditActor(context.actor), 'github.write.' + state,
     `${method} ${path}${status ? ' ' + status : ''}${url ? ' ' + url : ''}`, String(repository.id));
-  const refuse = (error: string, detail?: string, extra: Record<string, unknown> = {}) => { record('refused', { error }); return { error, ...extra, ...(detail ? { detail } : {}) }; };
+  const refuse = async (error: string, detail?: string, extra: Record<string, unknown> = {}) => {
+    await recordWrite(store, request, 'refused', error);
+    audit('refused', null, null);
+    return { error, ...extra, ...(detail ? { detail } : {}) };
+  };
   if (!entry) return refuse('github_write_route_unsupported', `${method} ${path} is not a supported repository write. Supported: Issues, comments, labels, assignees, milestones, pull requests, reviews, review comments, files and Git refs, merges, workflow dispatches, and Actions run/job reruns or cancellations.`);
   if (input.merge_request !== undefined && !entry.merge && !entry.move) return { error: 'invalid_arguments', detail: 'merge_request goes only with PUT /pulls/{n}/merge or a write that moves the default branch.' };
   // CI changes are bot pull requests that people review and merge. github_write's token never has the Workflows
@@ -369,16 +361,18 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   // The ladder (#1540): the project's capability ceiling and the caller's own tier must both reach the route's tier, and a
   // direct branch write needs the project to allow it. All three are read live, here and again right before sending.
   const needed = routeTier(entry, input.body), repositoryId = String(repository.id);
-  const aboveCeiling = () => {
-    const ceiling = projectCeiling(store, repositoryId);
+  const aboveCeiling = async () => {
+    const policy = await readPolicy(store, repositoryId);
+    if (!policy?.enabled) return refuse('project_disabled', 'This project was disabled. Nothing was sent.');
+    const ceiling = projectCeiling(store, repositoryId, policy);
     return covers(ceiling, needed) ? null : refuse('capability_ceiling', `This project's capability ceiling is ${ceiling} (${ceilingTitles[ceiling]}); ${method} ${path} needs ${needed} (${ceilingTitles[needed]}). Nothing was sent; a project administrator can raise the ceiling.`, { needed, ceiling });
   };
-  const permits = (resource: WriteResource) => context.allowed ? context.allowed({ resource, operation: entry.operation, needed, method, path }) : covers(context.tier(), needed);
-  const belowTier = (detail?: string) => {
-    const tier = context.tier();
+  const permits = async (resource: WriteResource) => context.allowed ? await context.allowed({ resource, operation: entry.operation, needed, method, path }) : covers(await context.tier(), needed);
+  const belowTier = async (detail?: string) => {
+    const tier = await context.tier();
     return refuse('github_write_tier_insufficient', detail ?? `Your GitHub write tier is ${tier} (${ceilingTitles[tier]}); ${method} ${path} needs ${needed} (${ceilingTitles[needed]}). Nothing was sent.`, { needed, tier });
   };
-  const directlyRefused = () => entry.direct && !directBranchWrites(store, repositoryId)
+  const directlyRefused = async () => entry.direct && !directBranchWrites(store, repositoryId, await readPolicy(store, repositoryId) ?? {})
     ? refuse('direct_branch_writes_disabled', `This project does not allow direct branch writes, so ${method} ${path} was not sent. Deliver code changes as a bot branch and pull request (push_bot_branch, then open the pull request); a project administrator can allow direct branch writes in the project settings.`)
     : null;
   const mediaMode: MediaPlanMode = (context.actor.kind === 'service' || context.actor.kind === 'management') && context.mediaMode === 'assistant'
@@ -402,26 +396,27 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   let body: unknown;
   try { body = sanitize(entry, input.body, redactor, `<!-- dept-bot-write:${marker} -->`); }
   catch (error) { if (error instanceof Unsendable) return refuse(error.code, error.detail); throw error; }
-  const requestDigest = mediaPlan?.paths.length
+  request.digest = mediaPlan?.paths.length
     ? digest(JSON.stringify([String(repository.id), method, path, body ?? null, mediaPlan.paths]))
     : digest(JSON.stringify([String(repository.id), method, path, body ?? null]));
-  // Answered from the ledger: a key that already reached GitHub (or may have) is never sent again.
-  const earlier = () => {
-    const row = store.get("SELECT * FROM github_writes WHERE scope=? AND key=? AND state IN ('sent','inflight','unknown') ORDER BY rowid DESC LIMIT 1", context.scope, key);
-    if (!row) return null;
-    if (row.request_digest !== requestDigest) return { error: 'github_write_key_conflict', detail: `Key "${key}" was already used for ${row.method} ${row.path} with another body. Use a new key for a different write.` };
-    if (row.state === 'sent') return { ...JSON.parse(String(row.response ?? 'null')), status: row.status, replayed: true };
-    return { error: 'github_write_unknown', detail: `An earlier call with key "${key}" may have reached GitHub without a confirmed answer. Read GitHub to check; write again only with a new key.` };
+  const responseFields = (response: any) => response && typeof response === 'object' && !Array.isArray(response) ? response : { result: response };
+  const unverified = () => ({ error: 'github_write_unknown', detail: `An earlier call with key "${key}" may have reached GitHub. Verify its result before taking another action.` });
+  const settleEarlier = (row: NonNullable<Awaited<ReturnType<typeof priorWriteClaim>>>) => {
+    if (row.frozen) return { error: 'github_write_unknown', detail: `Multiple earlier writes with key "${key}" may have reached GitHub. The key is frozen for verification.` };
+    if (row.request_digest !== request.digest) return { error: 'github_write_key_conflict', detail: `Key "${key}" was already used for ${row.method} ${row.path} with another body. Use a new key for a different write.` };
+    if (row.state === 'sent') return { ...responseFields(JSON.parse(String(row.response ?? 'null'))), status: row.status, replayed: true };
+    return null;
   };
-  const previous = earlier();
-  if (previous) return previous;
-  const ceilingRefusal = aboveCeiling();
+  const previous = await priorWriteClaim(store, request.scope, key);
+  if (previous) { const settled = settleEarlier(previous); if (settled) return settled; }
+  const ceilingRefusal = await aboveCeiling();
   if (ceilingRefusal) return ceilingRefusal;
   // The resources this caller may write for the route; an Issue-or-PR route is narrowed to its object's kind below.
   const candidates: WriteResource[] = entry.resource === 'shared' || entry.resource === 'comment' ? ['issues', 'pull_requests'] : [entry.resource];
-  const permitted = candidates.filter(permits);
+  const permitted: WriteResource[] = [];
+  for (const candidate of candidates) if (await permits(candidate)) permitted.push(candidate);
   if (!permitted.length) return belowTier();
-  const directRefusal = directlyRefused();
+  const directRefusal = await directlyRefused();
   if (directRefusal) return directRefusal;
   // A merge's token also takes Pull requests write (#1170): GitHub's merge queue is a pull request operation.
   const writing: WriteResource[] = entry.merge ? ['contents', 'pull_requests'] : [];
@@ -430,12 +425,33 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     { policy, bot_pull_request: own });
   const issued: GitHub[] = [];
   let sending = false;
+  let reconciling = !!previous;
   // identify: also learn the bot's own GitHub account (actorId), which tells the bot's pull requests apart.
   const client = async (permissions: Record<string, string>, requested = false, identify = false) => {
     const github = new GitHub(store, repository, redactor, context.guard, context.apiUrl);github.purpose = 'github_write';
     issued.push(github);
     await github.connect(false, requested ? undefined : { ...permissions, metadata: 'read' }, requested ? { ...permissions, metadata: 'read' } : undefined, identify);
     return github;
+  };
+  const recover = async (row: NonNullable<Awaited<ReturnType<typeof priorWriteClaim>>>, resource: WriteResource) => {
+    const settled = settleEarlier(row);
+    if (settled) return settled;
+    if (!row.frozen && row.marker && entry.human) {
+      const reader = await client({ [resource]: 'read' }, true, true);
+      const value = await findWriteMarker(reader, method, path, row.marker);
+      if (value) {
+        const response = summarize(value), url = urlOf(value), status = method === 'POST' ? 201 : 200;
+        const committed = await store.pg.transaction(async () => {
+          if (!await confirmWrite(store, row.id, status, url, response)) return false;
+          await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value);
+          return true;
+        });
+        if (committed) audit('sent', status, url);
+        const current = await priorWriteClaim(store, request.scope, key);
+        if (current) { const replay = settleEarlier(current); if (replay) return replay; }
+      }
+    }
+    return unverified();
   };
   try {
     let resource: WriteResource = permitted[0]!;
@@ -446,13 +462,14 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
       if (entry.comment) {
         const comment = await reader.request('GET', reader.path('/issues/comments/' + entry.comment), undefined, true);
         number = Number(/\/issues\/(\d+)$/.exec(String(comment?.issue_url ?? ''))?.[1]);
-        if (!comment || !Number.isSafeInteger(number)) return refuse('github_write_target_missing', `Comment ${entry.comment} was not found in this repository.`);
+        if (!comment || !Number.isSafeInteger(number)) return await refuse('github_write_target_missing', `Comment ${entry.comment} was not found in this repository.`);
       }
       const object = await reader.request('GET', reader.path('/issues/' + number), undefined, true);
-      if (!object) return refuse('github_write_target_missing', `Issue or pull request #${number} was not found in this repository.`);
+      if (!object) return await refuse('github_write_target_missing', `Issue or pull request #${number} was not found in this repository.`);
       resource = object.pull_request ? 'pull_requests' : 'issues';
-      if (!permitted.includes(resource)) return belowTier(`#${number} is ${resource === 'pull_requests' ? 'a pull request' : 'an Issue'}; this write is not allowed on it for you. Nothing was sent.`);
+      if (!permitted.includes(resource)) return await belowTier(`#${number} is ${resource === 'pull_requests' ? 'a pull request' : 'an Issue'}; this write is not allowed on it for you. Nothing was sent.`);
     }
+    if (previous) return await recover(previous, resource);
     // A merge (#1170): read the pull request, apply the auto-merge policy (checking the maintainer's request where it needs
     // one) and learn whether its base branch requires a merge queue, all before any write token exists.
     let merging: { number: number; pr: any; own: boolean; request: string | null; queued: boolean } | null = null;
@@ -461,37 +478,37 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     if (entry.merge) {
       const reader = await client({ pull_requests: 'read', issues: 'read', contents: 'read' }, true, true), number = entry.number!;
       const pr = await reader.request('GET', reader.path('/pulls/' + number), undefined, true);
-      if (!pr) return refuse('github_write_target_missing', `Pull request #${number} was not found in this repository.`);
+      if (!pr) return await refuse('github_write_target_missing', `Pull request #${number} was not found in this repository.`);
       // Workflow changes must always be reviewed and merged by a human maintainer on GitHub, never through github_write
       // (even under auto_merge_policy=allow_all or on a PAT bot account). Fail closed if PR files cannot be verified.
       const prFiles = await reader.pages(reader.path(`/pulls/${number}/files`)).catch(() => null);
       if (!prFiles || prFiles.length >= 3000) {
-        return refuse('github_workflow_merge_check_unavailable', `Could not verify whether pull request #${number} modifies .github/workflows/ (${!prFiles ? 'failed to list PR files' : 'PR exceeds 3000-file API limit'}). Nothing was sent; a human maintainer must review and merge it on GitHub.`);
+        return await refuse('github_workflow_merge_check_unavailable', `Could not verify whether pull request #${number} modifies .github/workflows/ (${!prFiles ? 'failed to list PR files' : 'PR exceeds 3000-file API limit'}). Nothing was sent; a human maintainer must review and merge it on GitHub.`);
       }
       const touchedWorkflows = [...new Set(prFiles.flatMap((f: any) =>
         [f?.filename, f?.previous_filename].filter(isWorkflowPath).map(String),
       ))].sort();
       if (touchedWorkflows.length) {
-        return refuse('github_workflow_write_forbidden', `Pull request #${number} modifies .github/workflows/ (${formatWorkflowPaths(touchedWorkflows)}). Workflow changes are never merged through github_write (even under auto_merge_policy=allow_all); a human maintainer must review and merge this pull request on GitHub.`, { files: touchedWorkflows });
+        return await refuse('github_workflow_write_forbidden', `Pull request #${number} modifies .github/workflows/ (${formatWorkflowPaths(touchedWorkflows)}). Workflow changes are never merged through github_write (even under auto_merge_policy=allow_all); a human maintainer must review and merge this pull request on GitHub.`, { files: touchedWorkflows });
       }
-      const own = isBotPullRequest(store, repositoryId, number, pr.user ?? null, reader.actorId), policy = autoMergePolicy(store, repositoryId);
+      const own = await isBotPullRequest(store, repositoryId, number, pr.user ?? null, reader.actorId), policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
       let request: string | null = null;
       if (mergeNeedsRequest(policy, own)) {
         const checked = await verifyMergeRequest(context, reader, number, input.merge_request);
-        if ('reason' in checked) return policyRefusal(policy, own, number, checked.reason);
+        if ('reason' in checked) return await policyRefusal(policy, own, number, checked.reason);
         request = checked.source;
       }
       const base = String(pr.base?.ref ?? '');
       const queue = await mergeQueue({ get: path => reader.request('GET', path, undefined, true), graphql: async (query, variables) => ({ data: await reader.graphql(query, variables) }) }, reader.fullName, base);
       // Not knowing whether the base branch requires a queue never becomes a direct merge GitHub may refuse halfway.
-      if (queue.state === 'unknown') return refuse('merge_queue_unknown', `Could not read whether ${base} requires a merge queue (its rules, branch protection and GitHub's mergeQueue were unreadable with this installation's token). Nothing was sent; a person can merge it, or try again once the repository's rules can be read.`, { base });
+      if (queue.state === 'unknown') return await refuse('merge_queue_unknown', `Could not read whether ${base} requires a merge queue (its rules, branch protection and GitHub's mergeQueue were unreadable with this installation's token). Nothing was sent; a person can merge it, or try again once the repository's rules can be read.`, { base });
       merging = { number, pr, own, request, queued: queue.state === 'enabled' };
     } else if (entry.move) {
       const reader = await client({ contents: 'read', issues: 'read', pull_requests: 'read' }, true);
-      const branch = movedBranch(entry, path, input.body, reader.defaultBranch), policy = autoMergePolicy(store, repositoryId);
+      const branch = movedBranch(entry, path, input.body, reader.defaultBranch), policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
       if (branch === reader.defaultBranch && mergeNeedsRequest(policy, true)) {
         const checked = await verifyMergeRequest(context, reader, null, input.merge_request);
-        if ('reason' in checked) return refuse('auto_merge_not_allowed', moveRefusal(policy, branch, checked.reason), { policy, default_branch: branch });
+        if ('reason' in checked) return await refuse('auto_merge_not_allowed', moveRefusal(policy, branch, checked.reason), { policy, default_branch: branch });
         moving = { branch, request: checked.source };
       } else if (branch === reader.defaultBranch) moving = { branch, request: null };
     }
@@ -499,46 +516,27 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
     const wanted = writing.length ? writing : [resource];
     const github = await client(Object.fromEntries(wanted.map(name => [name, 'write'])));
     if (github.expiresAt && Object.entries(github.permissions).some(([name, level]) => name !== 'metadata' && !(wanted as string[]).includes(name) || (wanted as string[]).includes(name) && level !== 'write'))
-      return refuse('github_write_token_scope_invalid', 'GitHub returned a token with other permissions than the one write requested; nothing was sent.');
-    await context.guard();
-    // Authority is live: a tier, ceiling or setting lowered while the token was issued refuses the write.
-    const lowered = aboveCeiling();
-    if (lowered) return lowered;
-    if (!permits(resource)) return belowTier();
-    const closed = directlyRefused();
-    if (closed) return closed;
-    // So is the auto-merge policy: a stricter level saved meanwhile refuses a merge that rested on the looser one.
-    if (merging && !merging.request) {
-      const policy = autoMergePolicy(store, repositoryId);
-      if (mergeNeedsRequest(policy, merging.own)) return policyRefusal(policy, merging.own, merging.number, 'The policy changed while the merge was prepared.');
-    }
-    if (moving && !moving.request) {
-      const policy = autoMergePolicy(store, repositoryId);
-      if (mergeNeedsRequest(policy, true)) return refuse('auto_merge_not_allowed', moveRefusal(policy, moving.branch, 'The policy changed while the write was prepared.'), { policy, default_branch: moving.branch });
-    }
+      return await refuse('github_write_token_scope_invalid', 'GitHub returned a token with other permissions than the one write requested; nothing was sent.');
     let collectedMedia: StoredMedia[] | undefined;
     if (mediaPlan?.paths.length) {
       try { collectedMedia = await context.collectMedia!(mediaPlan.paths); }
       catch (error) {
-        if (error instanceof TaskError) return refuse(error.code, error.detail);
+        if (error instanceof TaskError) return await refuse(error.code, error.detail);
         throw error;
       }
     }
-    // No await between this check and the inflight record: one key reaches GitHub at most once.
-    const again = earlier();
-    if (again) return again;
     let effectiveBody: unknown = input.body;
     if (collectedMedia?.length && mediaPlan) {
       const formatsBySource = new Map(collectedMedia.map(file => [file.source, file.path.slice(file.path.lastIndexOf('.') + 1)]));
       try { mediaPlan.assertFormats(formatsBySource); }
       catch (error) {
-        if (error instanceof TaskError) return refuse(error.code, error.detail);
+        if (error instanceof TaskError) return await refuse(error.code, error.detail);
         throw error;
       }
       let hosted;
-      try { hosted = publishHostedMedia(github, collectedMedia); }
+      try { hosted = await publishHostedMedia(github, collectedMedia); }
       catch (error) {
-        if (error instanceof TaskError) return refuse(error.code, error.detail);
+        if (error instanceof TaskError) return await refuse(error.code, error.detail);
         throw error;
       }
       const bySource = new Map(collectedMedia.map(file => [file.source, file.path]));
@@ -548,17 +546,32 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         if (!url) { missingUrl = true; return ''; }
         return url;
       });
-      if (missingUrl) return refuse('pull_request_media_unconfirmed', 'The hosted media has no confirmed URL.');
+      if (missingUrl) return await refuse('pull_request_media_unconfirmed', 'The hosted media has no confirmed URL.');
       effectiveBody = applyHumanMediaTexts(entry, input.body, rendered);
     }
-    const id = randomId(), time = now();
-    store.run('INSERT INTO github_writes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', id, context.scope, key, String(repository.id), JSON.stringify(context.actor), method, path,
-      requestDigest, 'inflight', null, null, null, null, time, time, marker);
+    await context.guard();
+    const lowered = await aboveCeiling();
+    if (lowered) return lowered;
+    if (!await permits(resource)) return await belowTier();
+    const closed = await directlyRefused();
+    if (closed) return closed;
+    if (merging && !merging.request) {
+      const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
+      if (mergeNeedsRequest(policy, merging.own)) return await policyRefusal(policy, merging.own, merging.number, 'The policy changed while the merge was prepared.');
+    }
+    if (moving && !moving.request) {
+      const policy = autoMergePolicy(store, repositoryId, await readPolicy(store, repositoryId) ?? {});
+      if (mergeNeedsRequest(policy, true)) return await refuse('auto_merge_not_allowed', moveRefusal(policy, moving.branch, 'The policy changed while the write was prepared.'), { policy, default_branch: moving.branch });
+    }
+    const claimed = await claimWrite(store, request);
+    if ('previous' in claimed) { reconciling = true; return await recover(claimed.previous, resource); }
+    const { id } = claimed;
     sending = true;
+    let remoteReturned = false;
     try {
       // Token issuance may have registered a new exact value since the idempotency digest was computed.
       const outgoing = () => sanitize(entry, effectiveBody, registeredRedactor(store, redactor), `<!-- dept-bot-write:${marker} -->`);
-      let response: any, url: string | null = null;
+      let response: any, url: string | null = null, value: unknown;
       if (merging?.queued) {
         // The base branch requires a merge queue: the same merge is GitHub's enqueuePullRequest, pinned to the head the agent
         // named (sha) or the one it read. The queue's own settings choose the merge method.
@@ -568,18 +581,23 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         const queued = value?.enqueuePullRequest?.mergeQueueEntry;
         response = { number: merging.number, merged: false, queued: true, sha: head, merge_queue: { id: queued?.id ?? null, position: queued?.position ?? null, state: queued?.state ?? null } };
       } else {
-        const value = await github.request(method, github.path(path), outgoing);
-        syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value);
+        value = await github.request(method, github.path(path), outgoing);
         response = summarize(value); url = urlOf(value);
       }
+      remoteReturned = true;
       if (moving?.request && response && typeof response === 'object' && !Array.isArray(response)) response = { ...response, merge_request: moving.request };
       if (merging) {
         response = { ...response, via: merging.queued ? 'merge_queue' : 'merge', ...(merging.request ? { merge_request: merging.request } : {}) };
         url = typeof merging.pr.html_url === 'string' && /^https:\/\//.test(merging.pr.html_url) ? merging.pr.html_url : null;
       }
       const status = github.status || 200;
-      store.run("UPDATE github_writes SET state='sent',status=?,html_url=?,response=?,updated_at=? WHERE id=?", status, url, JSON.stringify(response), now(), id);
-      if (entry.dispatch) {
+      const committed = await store.pg.transaction(async () => {
+        if (!await confirmWrite(store, id, status, url, response)) return false;
+        await syncBotPullRequestAfterWrite(store, repository, context.actor, method, path, value);
+        return true;
+      });
+      // A workflow dispatch is remembered once its write is confirmed, so its run can be matched later.
+      if (committed && entry.dispatch) {
         const wfMatch = /^\/actions\/workflows\/([^/]+)\/dispatches$/.exec(path);
         const rawRef = typeof (input.body as any)?.ref === 'string' ? String((input.body as any).ref) : '';
         const runIdVal = Number.isSafeInteger(Number(response?.workflow_run_id)) && Number(response.workflow_run_id) > 0
@@ -588,14 +606,14 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
         if (wfMatch && rawRef) {
           let decodedWf = wfMatch[1]!;
           try { decodedWf = decodeURIComponent(decodedWf); } catch { /* keep raw */ }
-          recordBotWorkflowDispatch(store, {
+          await recordBotWorkflowDispatch(store, {
             repositoryId,
             taskId: context.actor.task_id ?? null,
             source: 'github_write',
             dispatchKey: `github_write:${key}`,
             workflow: decodedWf,
             ref: rawRef,
-            inputsDigest: requestDigest,
+            inputsDigest: request.digest,
             state: 'sent',
             runId: runIdVal,
             htmlUrl: url,
@@ -603,17 +621,18 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
           });
         }
       }
-      audit('sent', status, url);
-      return { ...(response && typeof response === 'object' && !Array.isArray(response) ? response : { result: response }), status };
+      if (committed) audit('sent', status, url);
+      return { ...responseFields(response), status };
     } catch (error) {
       if (error instanceof Unsendable) {
-        store.run("UPDATE github_writes SET state='refused',error=?,updated_at=? WHERE id=?", error.code, now(), id);
+        await finishUnconfirmedWrite(store, id, 'refused', null, error.code);
         audit('refused', null, null);
         return { error: error.code, detail: error.detail };
       }
-      if (!(error instanceof TaskError)) throw error;
-      const unknown = error.code === 'github_response_unknown', status = Number(/^github_(?:http|permission)_(\d+)$/.exec(error.code)?.[1]) || null;
-      store.run('UPDATE github_writes SET state=?,status=?,error=?,updated_at=? WHERE id=?', unknown ? 'unknown' : 'failed', status, error.code, now(), id);
+      if (!(error instanceof TaskError)) { await finishUnconfirmedWrite(store, id, 'unknown', null, 'github_response_unknown'); throw error; }
+      const unknown = remoteReturned || ['github_response_unknown', 'github_invalid_response', 'github_response_too_large', 'github_http_408', 'github_graphql_error'].includes(error.code);
+      const status = Number(/^github_(?:http|permission)_(\d+)$/.exec(error.code)?.[1]) || null;
+      await finishUnconfirmedWrite(store, id, unknown ? 'unknown' : 'failed', status, error.code);
       audit(unknown ? 'unknown' : 'failed', status, null);
       // A stopped caller (cancelled task, revoked binding) ends; a rate limit waits like reads do; GitHub's refusals are observations.
       if (error.code === 'github_rate_limited') throw error;
@@ -624,7 +643,13 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   } catch (error) {
     // Failures before anything was sent: a missing installation permission, a revoked installation, an unreachable GitHub.
     if (sending || !(error instanceof TaskError)) throw error;
-    record('failed', { request_digest: requestDigest, error: error.code });
+    if (reconciling) {
+      if (error.code === 'github_rate_limited') throw error;
+      await context.guard();
+      return unverified();
+    }
+    await recordWrite(store, request, 'failed', error.code);
+    audit('failed', null, null);
     if (error.code === 'github_rate_limited') throw error;
     await context.guard();
     return { error: error.code, detail: redactor.text(error.detail || 'The write could not be prepared; nothing was sent.') };
@@ -670,18 +695,26 @@ async function verifyMergeRequest(context: WriteContext, reader: GitHub, number:
   if (!item || Number(on) !== linked) return { reason: `${text} was not found on ${number === null ? `#${linked}` : `pull request #${number}`}.` };
   // The bot writes as an ordinary user under a bot account; its own account (live, else as last recorded) and its marker
   // both say it was the bot.
-  const author = item.user, bot = reader.actorId || store.get('SELECT actor_id FROM github_actors WHERE account_id=?', repository.account_id)?.actor_id;
+  const author = item.user, bot = reader.actorId || (await store.pg.sql`SELECT actor_id FROM github_actors WHERE account_id=${String(repository.account_id)}`)[0]?.actor_id;
   if (!/^[1-9]\d*$/.test(String(author?.id ?? '')) || author.type === 'Bot' || String(author.id) === String(bot ?? '') || /<!-- dept-bot[:-]/.test(String(item.body ?? '')))
     return { reason: `${text} was written by a bot, not by a maintainer.` };
-  if (!githubMaintainer(store, repositoryId, String(author.id)))
+  if (!await githubMaintainer(store, repositoryId, String(author.id)))
     return { reason: `@${author.login ?? author.id} has no write access to ${full} in the platform's record of the repository's collaborators, so their request does not allow this merge.` };
   return { source: typeof item.html_url === 'string' && /^https:\/\//.test(item.html_url) ? item.html_url : text };
 }
 const auditActor = (actor: WriteActor) => actor.principal_id ? String(actor.principal_id)
   : actor.service_role_id ? 'service:' + actor.service_role_id : 'role:' + (actor.role ?? actor.kind);
 
-/** The writes a scope already made, for an agent that resumes it (a retried dispatch). */
-export function earlierWrites(store: Store, scope: string) {
-  return store.all("SELECT key,method,path,state,status,html_url FROM github_writes WHERE scope=? AND state IN ('sent','inflight','unknown') ORDER BY rowid", scope)
-    .map(row => ({ key: row.key, method: row.method, path: row.path, state: row.state, status: row.status, html_url: row.html_url }));
+/** Positive evidence of this operation. Absence, including an incomplete list, never frees the key. */
+async function findWriteMarker(reader: GitHub, method: string, path: string, marker: string): Promise<any> {
+  let lookup: string;
+  if (method === 'PATCH' || method === 'PUT') lookup = path;
+  else if (path === '/issues' || path === '/pulls') lookup = path + '?state=all&sort=created&direction=desc&per_page=100';
+  else if (/^\/(?:issues\/\d+\/comments|pulls\/\d+\/(?:reviews|comments))$/.test(path)) lookup = path + '?per_page=100';
+  else return;
+  const found = await reader.request('GET', reader.path(lookup), undefined, true);
+  if (!reader.actorId) return;
+  const matches = (Array.isArray(found) ? found : [found]).filter(item => item &&
+    String(item.user?.id) === String(reader.actorId) && String(item.body ?? '').includes(`<!-- dept-bot-write:${marker} -->`));
+  if (matches.length === 1) return matches[0];
 }

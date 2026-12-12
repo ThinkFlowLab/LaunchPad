@@ -33,7 +33,7 @@ export const chatContextBytes = 384 * 1024;
  * still fits whole; anything larger is saved as a result file with a preview. */
 export const batchBytes = 256 * 1024;
 const resultBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(JSON.stringify(value) ?? 'null'));
-export type PreserveResult = (value: unknown, name?: string) => any;
+export type PreserveResult = (value: unknown, name?: string) => Promise<any> | undefined;
 
 /** Structural check of the tool calls in one model message, without any count limit. Returns what is wrong, or null.
  * Ids must be unique because every result answers its call by id in the next request. */
@@ -61,9 +61,9 @@ export function toolArguments(call: { function: { arguments?: string } }): unkno
 }
 
 /** Save a result before replacing it with a preview. Count JSON escaping in the actual tool-message string. */
-export function boundedResult(value: unknown, bytes: number, preserve?: PreserveResult): any {
+export async function boundedResult(value: unknown, bytes: number, preserve?: PreserveResult): Promise<any> {
   if (resultBytes(value) <= bytes) return value;
-  const v: any = value && typeof value === 'object' && String((value as any).file).startsWith('result:') ? value : preserve?.(value);
+  const v: any = value && typeof value === 'object' && String((value as any).file).startsWith('result:') ? value : await preserve?.(value);
   if (!v?.file) return { error: 'tool_result_storage_failed', notice: 'The complete result could not be saved. Inspect result storage before querying the source again.' };
   const status = { ...v.fields, ...Object.fromEntries(['file','path','bytes','encoding','expires_at','notice','exit_code','signal','timed_out','error','output_bytes','log_path','running','position','next_position','eof','fields'].filter(k => Object.hasOwn(v,k)).map(k => [k,v[k]])) };
   let head = String(v.head ?? v.content ?? v.output ?? ''), tail = String(v.tail ?? '');

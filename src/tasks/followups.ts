@@ -1,3 +1,4 @@
+import { reviewObject } from '../review/repo.js';
 import type {Store,Row} from '../storage/database.js';
 import { taskInput } from '../storage/payloads.js';
 import type {Candidate,Verdict,Residual} from './service.js';
@@ -7,9 +8,10 @@ import type {Workspace} from '../agent/workspace.js';
 import {priorityInstructions,priorities} from './priority.js';
 import {traceEvent} from './trace.js';
 import {Redactor} from '../agent/common.js';
-import {roleConfiguration} from '../roles/definition.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
 import {permitsTool,githubWriteTier} from '../roles/permissions.js';
-import {covers,projectCeiling} from '../projects/ceiling.js';
+import {covers,currentCeiling} from '../projects/ceiling.js';
+import {oldRow,oldRows} from './repo/shape.js';
 
 type ObjectRef={type:'issue'|'pull_request';number:number};
 /** What a follow-up's executor must be able to do to finish it; each maps to permissions the control plane can check. */
@@ -56,19 +58,19 @@ const words=(text:unknown)=>String(text??'').replace(/\s+/g,' ').trim();
  * What the control plane received from GitHub about one issue or PR of the repository: whether the bot opened it, who did,
  * whether it is closed, and the words its author wrote in it (title, body, and the comments or reviews that started tasks).
  */
-export function objectFacts(s:Store,repo:string,target:ObjectRef){
+export async function objectFacts(s:Store,repo:string,target:ObjectRef){
  const pr=target.type==='pull_request',kinds=pr?['review.pr','workflow.pr','development.pr','task.request']:['review.issue','workflow.issue','development.issue','task.request'];
- const owned=!!s.get(pr?'SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?':'SELECT 1 FROM actions_failure_issues WHERE repository_id=? AND number=?',repo,target.number);
+ const owned=(await (pr?s.pg.sql`SELECT 1 FROM bot_pull_requests WHERE repository_id=${repo} AND number=${target.number}`
+  :s.pg.sql`SELECT 1 FROM actions_failure_issues WHERE repository_id=${repo} AND number=${target.number}`)).length>0;
  // Only the parts that matter are extracted: a task input can be large, and this runs inside the acceptance transaction.
- // `+created_at` keeps SQLite (no statistics) on board_task_object instead of the repository's tasks in created order (#1457).
- const rows=s.all(`SELECT json_extract(input,'$.object') object,json_extract(input,'$.pull_request') pull_request,json_extract(input,'$.issue') issue,
-  json_extract(input,'$.comment') comment,json_extract(input,'$.review') review FROM tasks
-  WHERE repository_id=? AND object_number=? AND kind IN (?,?,?,?) AND json_valid(input) ORDER BY +created_at DESC,id LIMIT 20`,repo,target.number,...kinds);
- const parse=(value:unknown)=>{try{return typeof value==='string'?JSON.parse(value):null;}catch{return null;}};
+ const rows=await s.pg.sql`SELECT input->'object' AS object,input->'pull_request' AS pull_request,input->'issue' AS issue,
+  input->'comment' AS comment,input->'review' AS review FROM tasks
+  WHERE repository_id=${repo} AND object_number=${target.number} AND kind=ANY(${kinds}) ORDER BY created_at DESC,id LIMIT 20`;
+ const parse=(value:unknown)=>value&&typeof value==='object'?value:null;
  let latest:any=null;const authored:string[]=[];
  for(const row of rows){
   // A value over 2 KiB is a blob reference in the row (#1403): read back like the task's own readers do.
-  const input=taskInput(s,{object:parse(row.object),pull_request:parse(row.pull_request),issue:parse(row.issue),comment:parse(row.comment),review:parse(row.review)});
+  const input:any=taskInput(s,{object:parse(row.object),pull_request:parse(row.pull_request),issue:parse(row.issue),comment:parse(row.comment),review:parse(row.review)});
   // The engine stores the object it read when preparing (object); webhook inputs carry the event's own copy (a comment
   // on a pull request names it as an issue).
   const object=input.object??(pr?input.pull_request??(input.issue?.pull_request?input.issue:null):input.issue);
@@ -78,7 +80,7 @@ export function objectFacts(s:Store,repo:string,target:ObjectRef){
   authored.push(String(object.title??''),String(object.body??''));
   for(const said of [input.comment,input.review])if(said?.user&&author(said.user)===author(object.user))authored.push(String(said.body??''));
  }
- const seen=s.get('SELECT closed_at FROM review_objects WHERE repository_id=? AND kind=? AND object_number=?',repo,pr?'review.pr':'review.issue',target.number);
+ const seen=await reviewObject(s,repo,pr?'review.pr':'review.issue',target.number);
  const merged=latest?.merged===true||!!latest?.merged_at;
  return {owned,author:latest?.user?.login?String(latest.user.login):null,merged,closed:merged||(seen?seen.closed_at!==null:!!latest&&latest.state!=='open'),authored:authored.map(words).filter(Boolean)};
 }
@@ -86,9 +88,9 @@ export function objectFacts(s:Store,repo:string,target:ObjectRef){
  * What the follow-up's executor may do. The dev role carries it out, in a new ordinary request (task.request) or in the
  * existing task it supplements, whose work type decides whether files may change.
  */
-export function followupExecutor(s:Store,repo:string,target:ObjectRef|null,kind='task.request'):Record<FollowupNeed,boolean>{
- const dev=roleConfiguration(s,repo).roles.find(role=>role.role_id==='dev'&&role.enabled),p=dev?.permissions??{};
- const canEditCode=covers(projectCeiling(s,repo),'develop')&&!/^(review|workflow)\./.test(kind);
+export async function followupExecutor(s:Store,repo:string,target:ObjectRef|null,kind='task.request'):Promise<Record<FollowupNeed,boolean>>{
+ const dev=(await liveRoleConfiguration(s,repo)).roles.find(role=>role.role_id==='dev'&&role.enabled),p=dev?.permissions??{};
+ const canEditCode=covers(await currentCeiling(s,repo),'develop')&&!/^(review|workflow)\./.test(kind);
  return {edit_files:!!dev&&canEditCode&&permitsTool(p,'write_file'),
   run_commands:!!dev&&permitsTool(p,'run_command'),
   github_write:!!dev&&covers(githubWriteTier(p),'comment')};
@@ -98,25 +100,28 @@ export function followupExecutor(s:Store,repo:string,target:ObjectRef|null,kind=
  * work (a maintainer's acceptance) are taken as given; the one that allows work, the author's request, must be found in
  * that author's own words.
  */
-export function followupRefusal(s:Store,parent:Row,decision:FollowupDecision,supplemented?:Row):FollowupRefusal[]{
+export async function followupRefusal(s:Store,parent:Row,decision:FollowupDecision,supplemented?:Row):Promise<FollowupRefusal[]>{
  const reasons:FollowupRefusal[]=[],target=changedObject(parent,decision);
  if(decision.maintainer_acceptance)reasons.push({code:'followup_maintainer_accepted',detail:'A maintainer accepted this finding: '+decision.maintainer_acceptance.slice(0,500)});
  if(target){
-  const facts=objectFacts(s,parent.repository_id,target),name=(target.type==='pull_request'?'pull request #':'issue #')+target.number;
+  const facts=await objectFacts(s,parent.repository_id,target),name=(target.type==='pull_request'?'pull request #':'issue #')+target.number;
   if(facts.closed)reasons.push({code:'followup_object_closed',detail:`${name} is already ${facts.merged?'merged':'closed'}.`});
   const quote=words(decision.author_request);
   if(!facts.owned&&!(quote.length>=12&&facts.authored.some(text=>text.includes(quote))))
    reasons.push({code:'followup_others_work',detail:`${name} was opened by ${facts.author?'@'+facts.author:'someone the control plane cannot confirm'}, not the bot, and the plan quotes no request from that author in it.`});
  }
- const can=followupExecutor(s,parent.repository_id,target,supplemented?String(supplemented.kind):undefined),missing=(decision.needs??[]).filter(need=>!can[need]);
+ const can=await followupExecutor(s,parent.repository_id,target,supplemented?String(supplemented.kind):undefined),missing=(decision.needs??[]).filter(need=>!can[need]);
  if(missing.length)reasons.push({code:'followup_executor_unauthorized',detail:`The follow-up executor (dev) cannot ${missing.join(', ')} under the project's permissions.`});
  return reasons;
 }
-export function projectTaskIndex(s:Store,repo:string,query='',offset=0){
- const pattern='%'+query.slice(0,200)+'%';const rows=s.all(`SELECT t.id,t.kind,t.object_number,t.status,t.priority,t.summary,t.source_task_id,substr(r.contract,1,2000) contract_excerpt FROM tasks t LEFT JOIN task_records r ON r.task_id=t.id WHERE t.repository_id=? AND (t.summary LIKE ? OR r.contract LIKE ?) ORDER BY t.created_at DESC,t.id LIMIT 21 OFFSET ?`,repo,pattern,pattern,offset);
+export async function projectTaskIndex(s:Store,repo:string,query='',offset=0){
+ // ILIKE keeps SQLite's case-insensitive LIKE; the contract is matched as its JSON text, as the copy held it.
+ const pattern='%'+query.slice(0,200)+'%';const rows=oldRows(await s.pg.sql`SELECT t.id,t.kind,t.object_number,t.status,t.priority,t.summary,t.source_task_id,substr(r.contract::text,1,2000) contract_excerpt
+  FROM tasks t LEFT JOIN task_records r ON r.task_id=t.id WHERE t.repository_id=${repo} AND (t.summary ILIKE ${pattern} OR r.contract::text ILIKE ${pattern})
+  ORDER BY t.created_at DESC,t.id LIMIT 21 OFFSET ${offset}`);
  return {tasks:rows.slice(0,20),next_offset:rows.length>20?offset+20:null};
 }
-export function validateFollowupPlan(s:Store,task:Row,candidate:Candidate,residuals:Residual[],value:any):FollowupDecision[]{
+export async function validateFollowupPlan(s:Store,task:Row,candidate:Candidate,residuals:Residual[],value:any):Promise<FollowupDecision[]>{
  if(!Array.isArray(value?.items)||value.items.length!==residuals.length)throw Error('invalid_followup_plan');
  const keys=new Set<string>();
  for(const item of value.items){
@@ -126,18 +131,19 @@ export function validateFollowupPlan(s:Store,task:Row,candidate:Candidate,residu
  if(target!==undefined&&(!target||typeof target!=='object'||Array.isArray(target)||(target.type==='none'?Object.keys(target).length!==1
   :!['issue','pull_request'].includes(target.type)||!Number.isSafeInteger(target.number)||target.number<1||Object.keys(target).length!==2)))throw Error('followup_target_invalid');
  for(const field of ['author_request','maintainer_acceptance'])if(item[field]!==undefined&&(typeof item[field]!=='string'||!item[field].trim()||item[field].length>2000))throw Error('followup_target_invalid');
- if(item.task_id){if(item.task_id===task.id||!s.get('SELECT id FROM tasks WHERE id=? AND repository_id=?',item.task_id,task.repository_id))throw Error('followup_task_out_of_scope');}
+ if(item.task_id){if(item.task_id===task.id||typeof item.task_id!=='string'||!(await s.pg.sql`SELECT id FROM tasks WHERE id=${item.task_id} AND repository_id=${String(task.repository_id)}`).length)throw Error('followup_task_out_of_scope');}
  if(['new','none'].includes(item.action)&&(item.task_id||item.issue_url))throw Error('followup_new_has_reference');
  if(!['new','none'].includes(item.action)&&!item.task_id&&!item.issue_url)throw Error('followup_reference_required');
- if(item.issue_url){const repo=s.get('SELECT full_name FROM repositories WHERE id=?',task.repository_id)!.full_name;const prefix='https://github.com/'+repo+'/issues/';if(typeof item.issue_url!=='string'||!item.issue_url.startsWith(prefix)||!/^\d+$/.test(item.issue_url.slice(prefix.length)))throw Error('followup_issue_out_of_scope');}
+ if(item.issue_url){const repo=(await s.pg.sql`SELECT full_name FROM repositories WHERE id=${String(task.repository_id)}`)[0]!.full_name;const prefix='https://github.com/'+repo+'/issues/';if(typeof item.issue_url!=='string'||!item.issue_url.startsWith(prefix)||!/^\d+$/.test(item.issue_url.slice(prefix.length)))throw Error('followup_issue_out_of_scope');}
  }
  return value.items;
 }
 /** QA facts are immutable. A separate Manager run plans follow-up scheduling, never acceptance. */
 export async function assessFollowups(s:Store,task:Row,candidate:Candidate,verdict:Verdict,workspace:Workspace,guard:()=>Promise<void>,redactor:Redactor,qaReference?:string){
  if(verdict.outcome!=='pass_with_issues')return;
- s.run('DELETE FROM task_followup_plans WHERE task_id=? AND candidate_id=?',task.id,candidate.id);
- const reviewed=changedObject(task,{});
+ const sql=s.pg.sql;
+ await sql`DELETE FROM task_followup_plans WHERE task_id=${task.id} AND candidate_id=${candidate.id}`;
+ const reviewed=changedObject(task,{}),reviewedFacts=reviewed?await objectFacts(s,task.repository_id,reviewed):null;
  const tools=[{type:'function',function:{name:'search_project_tasks',description:'Search same-project tasks and associations before deciding whether to supplement or create a related task. task_id reads a specific current record.',parameters:{type:'object',properties:{query:{type:'string'},offset:{type:'integer'},task_id:{type:'string'}},additionalProperties:false}}},
  {type:'function',function:{name:'submit_followup_plan',description:'Task Manager chooses follow-up priority and association based on independent QA facts, or keeps a residual as a suggestion (action none). Does not change acceptance, create an issue or grant authority. The control plane refuses, and records why, a follow-up that would change an issue or pull request someone else opened without its author\'s quoted request, targets a merged or closed one, carries a maintainer\'s acceptance or needs more than its executor may do.',parameters:{type:'object',properties:{items:{type:'array',items:{type:'object',properties:{key:{type:'string'},priority:{type:'string',enum:[...priorities]},reason:{type:'string'},evidence_refs:{type:'array',items:{type:'string'}},action:{type:'string',enum:['new','supplement','related','recurrence','none'],description:'none keeps the residual as a suggestion in the recorded review and creates no work.'},task_id:{type:'string'},issue_url:{type:'string'},
  target:{type:'object',description:'The existing issue or pull request of this repository the work would change, or {type:"none"} when it changes none. Omitted: reviewed_object in the input, if any.',properties:{type:{type:'string',enum:['issue','pull_request','none']},number:{type:'integer'}},required:['type'],additionalProperties:false},
@@ -147,39 +153,47 @@ export async function assessFollowups(s:Store,task:Row,candidate:Candidate,verdi
  required:['key','priority','reason','evidence_refs','action','needs'],additionalProperties:false}}},required:['items'],additionalProperties:false}}}];
  try{
  const result=await runRole({store:s,task,guard,redactor,system:planningInstructions,
- prompt:JSON.stringify({instructions:planningInstructions,candidate_id:candidate.id,revision:candidate.revision,qa_ref:qaReference??null,qa:verdict,reviewed_object:reviewed?(({owned,author,merged,closed})=>({...reviewed,opened_by_bot:owned,author,merged,closed}))(objectFacts(s,task.repository_id,reviewed)):null,executor:{role:'dev',can:followupExecutor(s,task.repository_id,reviewed)},project_tasks:projectTaskIndex(s,task.repository_id)}),tools,maxTurns:8,maxOutputTokens:8192,finish:{name:'submit_followup_plan',validate:value=>validateFollowupPlan(s,task,candidate,verdict.residuals,value)},finalizationTools:['submit_followup_plan'],repairInvalid:e=>String((e as any).message).startsWith('followup_')||String((e as any).message)==='invalid_followup_plan'?'Correct the follow-up plan only. Exactly one item for each offered residual key; P0-P3, reason and evidence_refs required. Related task/issue must be in this project; never reference the source task itself. action=new or none cannot include task_id or issue_url: use supplement to reuse existing work, or related/recurrence to explicitly create linked work. needs is required (empty when none applies); target is {type:issue|pull_request,number} or {type:none}. Preserve QA facts.':undefined,
- execute:async(name,args)=>{if(name!=='search_project_tasks')return {error:'tool_not_allowed'};if(args?.task_id){const t=s.get('SELECT id,status,summary,priority FROM tasks WHERE id=? AND repository_id=?',args.task_id,task.repository_id);if(!t)return {error:'followup_task_out_of_scope'};return {task:t,record:s.get('SELECT revision,contract,acceptance FROM task_records WHERE task_id=?',t.id),priority_reason:s.get("SELECT data FROM task_history WHERE task_id=? AND type IN ('priority_changed','priority_assessed','priority_defaulted') ORDER BY id DESC LIMIT 1",t.id),relations:s.all('SELECT * FROM task_relations WHERE source_task_id=? OR target_task_id=?',t.id,t.id)};}return projectTaskIndex(s,task.repository_id,args?.query??'',Number.isSafeInteger(args?.offset)&&args.offset>=0?args.offset:0);}},roleConfig(s,task).controller.role,undefined,undefined,{rebuildContext:true,prepare:roleBackendWorkspace(workspace)});
- await guard();s.run('INSERT INTO task_followup_plans VALUES(?,?,?,?,?,?) ON CONFLICT(task_id,candidate_id) DO UPDATE SET revision=excluded.revision,plan=excluded.plan,manager_ref=excluded.manager_ref,created_at=excluded.created_at',task.id,candidate.id,candidate.revision,JSON.stringify(result.result),result.reference,new Date().toISOString());
- traceEvent(s,task.id,'followup_plan',{candidate_id:candidate.id,manager_ref:result.reference,items:result.result},task.trace_run_id,'role:manager');
- }catch(error){await guard();s.run('INSERT OR REPLACE INTO task_followup_plans VALUES(?,?,?,?,?,?)',task.id,candidate.id,candidate.revision,JSON.stringify(verdict.residuals.map(defaultDecision)),'framework:default-P2',new Date().toISOString());traceEvent(s,task.id,'followup_plan_deferred',{candidate_id:candidate.id,reason:String((error as any).code??(error as any).message),default_priority:'P2',instruction:'QA decision retained. Follow-ups enter the queue at P2; their Task Manager can refine priority from the recorded impact.'},task.trace_run_id,'framework');}
+ prompt:JSON.stringify({instructions:planningInstructions,candidate_id:candidate.id,revision:candidate.revision,qa_ref:qaReference??null,qa:verdict,reviewed_object:reviewed&&reviewedFacts?(({owned,author,merged,closed})=>({...reviewed,opened_by_bot:owned,author,merged,closed}))(reviewedFacts):null,executor:{role:'dev',can:await followupExecutor(s,task.repository_id,reviewed)},project_tasks:await projectTaskIndex(s,task.repository_id)}),tools,maxTurns:8,maxOutputTokens:8192,finish:{name:'submit_followup_plan',validate:value=>validateFollowupPlan(s,task,candidate,verdict.residuals,value)},finalizationTools:['submit_followup_plan'],repairInvalid:e=>String((e as any).message).startsWith('followup_')||String((e as any).message)==='invalid_followup_plan'?'Correct the follow-up plan only. Exactly one item for each offered residual key; P0-P3, reason and evidence_refs required. Related task/issue must be in this project; never reference the source task itself. action=new or none cannot include task_id or issue_url: use supplement to reuse existing work, or related/recurrence to explicitly create linked work. needs is required (empty when none applies); target is {type:issue|pull_request,number} or {type:none}. Preserve QA facts.':undefined,
+ execute:async(name,args)=>{if(name!=='search_project_tasks')return {error:'tool_not_allowed'};if(args?.task_id){const [t]=oldRows(await sql`SELECT id,status,summary,priority FROM tasks WHERE id=${String(args.task_id)} AND repository_id=${task.repository_id}`);if(!t)return {error:'followup_task_out_of_scope'};
+  return {task:t,record:oldRows(await sql`SELECT revision,contract,acceptance FROM task_records WHERE task_id=${String(t.id)}`)[0],priority_reason:oldRows(await sql`SELECT data FROM task_history WHERE task_id=${String(t.id)} AND type IN ('priority_changed','priority_assessed','priority_defaulted') ORDER BY id DESC LIMIT 1`)[0],
+   relations:oldRows(await sql`SELECT * FROM task_relations WHERE source_task_id=${String(t.id)} OR target_task_id=${String(t.id)}`)};}return await projectTaskIndex(s,task.repository_id,args?.query??'',Number.isSafeInteger(args?.offset)&&args.offset>=0?args.offset:0);}},(await roleConfig(s,task)).controller.role,undefined,undefined,{rebuildContext:true,prepare:roleBackendWorkspace(workspace)});
+ await guard();await savePlan(s,task,candidate,JSON.stringify(result.result),result.reference);
+ await traceEvent(s,task.id,'followup_plan',{candidate_id:candidate.id,manager_ref:result.reference,items:result.result},task.trace_run_id,'role:manager');
+ }catch(error){await guard();await savePlan(s,task,candidate,JSON.stringify(verdict.residuals.map(defaultDecision)),'framework:default-P2');await traceEvent(s,task.id,'followup_plan_deferred',{candidate_id:candidate.id,reason:String((error as any).code??(error as any).message),default_priority:'P2',instruction:'QA decision retained. Follow-ups enter the queue at P2; their Task Manager can refine priority from the recorded impact.'},task.trace_run_id,'framework');}
 }
+const savePlan=async(s:Store,task:Row,candidate:Candidate,plan:string,managerRef:string)=>{await s.pg.sql`INSERT INTO task_followup_plans (task_id,candidate_id,revision,plan,manager_ref,created_at)
+ VALUES (${task.id},${candidate.id},${candidate.revision},${plan},${managerRef},now()) ON CONFLICT (task_id,candidate_id) DO UPDATE SET revision=excluded.revision,plan=excluded.plan,manager_ref=excluded.manager_ref,created_at=excluded.created_at`;};
 const done=['completed','succeeded','pr_opened','cancelled','superseded'];
-export function followupDecision(s:Store,task:Row,candidate:Candidate,residual:Residual):FollowupDecision{
- const row=s.get('SELECT * FROM task_followup_plans WHERE task_id=? AND candidate_id=? AND revision=?',task.id,candidate.id,candidate.revision);
+export async function followupDecision(s:Store,task:Row,candidate:Candidate,residual:Residual):Promise<FollowupDecision>{
+ const [row]=await s.pg.sql`SELECT * FROM task_followup_plans WHERE task_id=${task.id} AND candidate_id=${candidate.id} AND revision=${candidate.revision}`;
  return row?JSON.parse(row.plan).find((i:FollowupDecision)=>i.key===residual.key)??defaultDecision(residual):defaultDecision(residual);
 }
 const defaultDecision=(r:Residual):FollowupDecision=>({key:r.key,priority:'P2',action:'new',reason:'Default P2 pending Task Manager assessment; no evidence-based urgency decision has been recorded.',evidence_refs:[r.evidence]});
-export function recordFollowupRelation(s:Store,parent:Row,candidate:Candidate,residual:Residual,decision:FollowupDecision,target:string){
- s.run('INSERT INTO task_relations VALUES(?,?,?,?,?,?,?,?,?)',parent.id,candidate.id,residual.key,target,decision.action,decision.reason,JSON.stringify({impact:residual.impact,conditions:(residual as any).conditions??null,workaround:(residual as any).workaround??null,delivery_impact:(residual as any).delivery_impact??null,evidence:residual.evidence,refs:decision.evidence_refs,source_versions:candidate.artifacts.map(a=>a.version)}),decision.issue_url??null,new Date().toISOString());
- traceEvent(s,parent.id,'followup_linked',{candidate_id:candidate.id,residual_key:residual.key,target_task_id:target,decision},parent.trace_run_id,'role:manager');
+export async function recordFollowupRelation(s:Store,parent:Row,candidate:Candidate,residual:Residual,decision:FollowupDecision,target:string){
+ await s.pg.sql`INSERT INTO task_relations (source_task_id,candidate_id,residual_key,target_task_id,relationship,reason,evidence,issue_url)
+  VALUES (${parent.id},${candidate.id},${residual.key},${target},${decision.action},${decision.reason},${JSON.stringify({impact:residual.impact,conditions:(residual as any).conditions??null,workaround:(residual as any).workaround??null,delivery_impact:(residual as any).delivery_impact??null,evidence:residual.evidence,refs:decision.evidence_refs,source_versions:candidate.artifacts.map(a=>a.version)})},${decision.issue_url??null})`;
+ await traceEvent(s,parent.id,'followup_linked',{candidate_id:candidate.id,residual_key:residual.key,target_task_id:target,decision},parent.trace_run_id,'role:manager');
 }
-export function followupTarget(s:Store,parent:Row,candidate:Candidate,residual:Residual,decision:FollowupDecision):Row|undefined{
- let target=decision.task_id?s.get('SELECT * FROM tasks WHERE id=? AND repository_id=?',decision.task_id,parent.repository_id):undefined;
- if(!target&&decision.issue_url)target=s.get(`SELECT t.* FROM tasks t JOIN task_relations r ON r.target_task_id=t.id WHERE t.repository_id=? AND r.issue_url=? AND t.status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY t.created_at,t.id LIMIT 1`,parent.repository_id,decision.issue_url);
- // `+created_at`: board_task_object for the Issue's tasks, not the repository's tasks in created order (#1457).
- if(!target&&decision.issue_url){const number=Number(decision.issue_url.split('/').at(-1));target=s.get("SELECT * FROM tasks WHERE repository_id=? AND object_number=? AND (kind LIKE 'development.%' OR kind='task.request') AND status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY +created_at,id LIMIT 1",parent.repository_id,number);}
- return target;
+export async function followupTarget(s:Store,parent:Row,candidate:Candidate,residual:Residual,decision:FollowupDecision):Promise<Row|undefined>{
+ const sql=s.pg.sql;
+ let [target]=decision.task_id?await sql`SELECT * FROM tasks WHERE id=${decision.task_id} AND repository_id=${parent.repository_id}`:[];
+ if(!target&&decision.issue_url)[target]=await sql`SELECT t.* FROM tasks t JOIN task_relations r ON r.target_task_id=t.id WHERE t.repository_id=${parent.repository_id} AND r.issue_url=${decision.issue_url}
+  AND t.status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY t.created_at,t.id LIMIT 1`;
+ if(!target&&decision.issue_url){const number=Number(decision.issue_url.split('/').at(-1));[target]=await sql`SELECT * FROM tasks WHERE repository_id=${parent.repository_id} AND object_number=${number}
+  AND (kind LIKE 'development.%' OR kind='task.request') AND status NOT IN ('completed','succeeded','pr_opened','cancelled','superseded') ORDER BY created_at,id LIMIT 1`;}
+ return target?oldRow(target):undefined;
 }
 export const completedFollowupTarget=(target:Row)=>done.includes(target.status);
 
 /** Agent-selected associations; records the relationship without pausing tasks or triggering GitHub side effects. */
-export function relateTasks(s:Store,source:Row,args:any,actor='role:manager'){
+export async function relateTasks(s:Store,source:Row,args:any,actor='role:manager'){
  if(!args||typeof args.key!=='string'||!args.key.trim()||typeof args.reason!=='string'||!args.reason.trim()||!['same_problem','related','recurrence'].includes(args.relationship)||typeof args.evidence!=='string'||!args.evidence.trim())throw Error('invalid_task_relation');
- const target=s.get('SELECT * FROM tasks WHERE id=? AND repository_id=?',args.task_id??'',source.repository_id);
+ const [target]=await s.pg.sql`SELECT id FROM tasks WHERE id=${String(args.task_id??'')} AND repository_id=${source.repository_id}`;
  if(!target||target.id===source.id)throw Error('followup_task_out_of_scope');
- return s.transaction(()=>{const candidate=s.get('SELECT candidate,revision FROM task_records WHERE task_id=?',source.id)!;const id=JSON.parse(candidate.candidate||'null')?.id??'contract:'+candidate.revision;
- const old=s.get('SELECT * FROM task_relations WHERE source_task_id=? AND candidate_id=? AND residual_key=?',source.id,id,args.key);
+ return s.pg.transaction(async sql=>{const [candidate]=await sql`SELECT candidate,revision FROM task_records WHERE task_id=${source.id}`;const id=JSON.parse(candidate!.candidate||'null')?.id??'contract:'+candidate!.revision;
+ const [old]=oldRows(await sql`SELECT * FROM task_relations WHERE source_task_id=${source.id} AND candidate_id=${id} AND residual_key=${args.key}`);
  if(old){if(old.target_task_id!==target.id||old.relationship!==args.relationship||old.reason!==args.reason)throw Error('task_relation_key_conflict');return {relation:old,reused:true};}
- s.run('INSERT INTO task_relations VALUES(?,?,?,?,?,?,?,?,?)',source.id,id,args.key,target.id,args.relationship,args.reason,JSON.stringify({evidence:args.evidence}),null,new Date().toISOString());
- traceEvent(s,source.id,'task_related',{...args},source.trace_run_id,actor);return {target_task_id:target.id};});
+ await sql`INSERT INTO task_relations (source_task_id,candidate_id,residual_key,target_task_id,relationship,reason,evidence,issue_url)
+  VALUES (${source.id},${id},${args.key},${target.id},${args.relationship},${args.reason},${JSON.stringify({evidence:args.evidence})},NULL)`;
+ await traceEvent(s,source.id,'task_related',{...args},source.trace_run_id,actor);return {target_task_id:target.id};});
 }

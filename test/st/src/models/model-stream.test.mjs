@@ -6,6 +6,8 @@ import { runAgent } from '../../../../dist/agent/runtime.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { readModelResponse } from '../../../../dist/agent/model-stream.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const key = 'stream-fixture-credential';
 const sse = (delta, extra = {}) => 'data: ' + JSON.stringify({ choices: [{ index: 0, delta, ...extra }] }) + '\n\n';
 const flush = async () => { for (let i = 0; i < 5; i++) await turn(); };
@@ -19,8 +21,8 @@ async function fixture(t, { failures = 0 } = {}) {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: key, model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id });
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('stream','101','review.pr','running','fixture')");
-  pinLegacyTaskConfiguration(h.store, 'stream');
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES('stream','101','review.pr','running','fixture')");
+  await pinLegacyTaskConfiguration(h.store, 'stream');
   let source, signal;
   const retries = [];
   const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -39,7 +41,7 @@ async function fixture(t, { failures = 0 } = {}) {
   const redactor = new Redactor();
   const running = runAgent({
     store: h.store,
-    task: h.store.get("SELECT * FROM tasks WHERE id='stream'"),
+    task: copyGet(h.store, "SELECT * FROM tasks WHERE id='stream'"),
     redactor,
     guard: async () => {},
     system: 'system',
@@ -70,10 +72,10 @@ test('90 seconds without tokens fails even with comments, role, empty content an
   let failure;
   await assert.rejects(f.running, error => { failure = error; return error.code === 'model_unavailable' && error.state === 'retry_wait' && /连续 90 秒没有 token 输出/.test(error.detail); });
   assert.equal(f.signal.aborted, true);
-  assert.equal(f.h.store.get('SELECT state FROM model_requests').state, 'transport_error');
+  assert.equal(copyGet(f.h.store, 'SELECT state FROM model_requests').state, 'transport_error');
   f.restore();
-  f.h.store.run("UPDATE tasks SET status='retry_wait',error_code='model_unavailable' WHERE id='stream'");
-  f.h.store.run('INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)', 'idle', 'stream', JSON.stringify({ type: 'fault', code: failure.code, state: failure.state, detail: failure.detail }));
+  await seed(f.h.store, "UPDATE tasks SET status='retry_wait',error_code='model_unavailable' WHERE id='stream'");
+  await seed(f.h.store, 'INSERT INTO task_logs(id,task_id,content) VALUES(?,?,?)', 'idle', 'stream', JSON.stringify({ type: 'fault', code: failure.code, state: failure.state, detail: failure.detail }));
   const detail = (await f.admin('/api/tasks/stream')).value.task, list = (await f.admin('/api/tasks')).value.tasks[0], log = (await f.admin('/api/tasks/stream/logs')).value.logs[0];
   for (const cause of [detail.error_cause, list.error_cause, log.cause]) {
     assert.equal(cause.cause, 'external', 'other model_unavailable causes retain their classification');
@@ -110,7 +112,7 @@ test('text, reasoning and tool arguments keep stream alive beyond 120 seconds an
   assert.equal(message.content, '可见文本'); assert.equal(message.reasoning_content, '推理文本');
   assert.equal(message.tool_calls[0].function.name, 'write_file');
   assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { path: '../notes/repository.md', content: 'safe note' });
-  const usage = f.h.store.get('SELECT * FROM model_requests');
+  const usage = copyGet(f.h.store, 'SELECT * FROM model_requests');
   assert.deepEqual([usage.state, usage.input_tokens, usage.output_tokens, usage.cached_input_tokens], ['received', 1000, 200, 750]);
   f.restore();
 });
@@ -135,7 +137,7 @@ test('fragmented credentials are redacted in note writes as well as text and rea
   assert.equal(JSON.parse(message.tool_calls[0].function.arguments).content, '[REDACTED]');
   assert.equal(message.content, '[REDACTED]');
   assert.equal(message.reasoning_content, '[REDACTED]');
-  const row = f.h.store.get('SELECT response_snapshot FROM model_requests');
+  const row = copyGet(f.h.store, 'SELECT response_snapshot FROM model_requests');
   assert.ok(!String(row.response_snapshot).includes(key), 'persisted model response snapshot must redact fragmented key');
   f.restore();
 });
@@ -149,7 +151,7 @@ test('a retried model request backs off on 503 and succeeds on the third attempt
   await f.close();
   const res = await f.running;
   assert.equal(res.value.choices[0].message.content, 'done');
-  assert.deepEqual(f.h.store.all('SELECT state,http_status FROM model_requests ORDER BY rowid').map(r => [r.state, r.http_status]), [['http_error', 503], ['http_error', 503], ['received', 200]]);
+  assert.deepEqual(copyAll(f.h.store, 'SELECT state,http_status FROM model_requests ORDER BY rowid').map(r => [r.state, r.http_status]), [['http_error', 503], ['http_error', 503], ['received', 200]]);
   f.restore();
 });
 

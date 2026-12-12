@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { ScopedReadTokens } from '../../../../dist/harness/container-session.js';
@@ -16,7 +16,9 @@ import { executeCheckoutRepository, normalizeCheckoutDestination } from '../../.
 import { AssistantComputers, assistantDefaults } from '../../../../manager/assistant-computers.mjs';
 import { Projects, resourceBounds } from '../../../../manager/projects.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
 import { assistantFile } from '../../../../runner/assistant-files.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const appPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
@@ -135,22 +137,20 @@ function createMockGitHub(t, repos) {
   });
 }
 
-function seedStore(t, accounts, repositories) {
+async function seedStore(t, accounts, repositories) {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-checkout-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
   t.after(() => store.close());
   for (const acc of accounts) {
-    store.run(
-      'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)',
+    await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)',
       acc.id, acc.name, acc.type, acc.app_id ?? null,
       store.secrets.seal(acc.credentials, `account:${acc.id}`),
       '2026-01-01T00:00:00.000Z',
     );
   }
   for (const repo of repositories) {
-    store.run(
-      'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)',
+    await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)',
       repo.id, repo.full_name, repo.owner_id, repo.account_id,
     );
   }
@@ -165,7 +165,7 @@ test('ScopedReadTokens issues per-repo short-lived tokens for multi-repo assista
     { id: '104', full_name: 'other/secret', owner_id: '600', account_id: 'acc-app' },
   ];
   const gh = await createMockGitHub(t, repos);
-  const { store } = seedStore(t, [
+  const { store } = await seedStore(t, [
     { id: 'acc-app', name: 'App', type: 'github_app', app_id: '42', credentials: { private_key: appPem } },
     { id: 'acc-pat', name: 'PAT', type: 'bot_account', credentials: { token: 'ghp_super_secret_pat_value_999999' } },
   ], repos);
@@ -187,13 +187,13 @@ test('ScopedReadTokens issues per-repo short-lived tokens for multi-repo assista
       githubApiUrl: gh.url,
       resolveGithubRepository: name => {
         if (!name || !allowedNames.has(name.toLowerCase())) return null;
-        return store.get('SELECT * FROM repositories WHERE lower(full_name)=?', name.toLowerCase()) ?? null;
+        return copyGet(store, 'SELECT * FROM repositories WHERE lower(full_name)=?', name.toLowerCase()) ?? null;
       },
       githubReadScopes: () => liveScopes,
     },
   });
 
-  assert.equal(broker.available, true);
+  assert.equal(await broker.open(), broker);
 
   // Missing repository in multi-repo mode asks caller to specify repository.
   const missingRepo = await broker.issue('git');
@@ -273,7 +273,7 @@ test('checkout_repository checks out default branch, PR ref, and PAT repo via Gi
     },
   ];
   const gh = await createMockGitHub(t, repos);
-  const { dir, store } = seedStore(t, [
+  const { dir, store } = await seedStore(t, [
     { id: 'acc-app', name: 'App', type: 'github_app', app_id: '42', credentials: { private_key: appPem } },
     { id: 'acc-pat', name: 'PAT', type: 'bot_account', credentials: { token: patSecret } },
   ], repos);
@@ -309,7 +309,7 @@ test('checkout_repository checks out default branch, PR ref, and PAT repo via Gi
   };
 
   const resolveRepo = name => {
-    const row = store.get('SELECT * FROM repositories WHERE lower(full_name)=?', String(name).toLowerCase());
+    const row = copyGet(store, 'SELECT * FROM repositories WHERE lower(full_name)=?', String(name).toLowerCase());
     if (!row) throw Object.assign(new Error('repository_not_found'), { status: 404, code: 'repository_not_found' });
     return row;
   };
@@ -432,11 +432,11 @@ test('global and assistant computer resource defaults are 16 GB RAM and 20 GB ep
   docker.homesMount = homes;
   docker.info = { NCPU: 16, MemTotal: 64 * 1024 ** 3 };
 
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
+  const db = await managerDatabase(t), projects = new Projects({ db, data: dir, docker, deployment: 'fixture', image: 'approved' });
+  db.beforeClose(() => projects.trajectories.settle());
   const assistants = new AssistantComputers({
     docker,
-    db: projects.db,
+    db,
     deployment: 'fixture',
     image: 'approved',
     homes,
@@ -450,8 +450,8 @@ test('global and assistant computer resource defaults are 16 GB RAM and 20 GB ep
   assert.equal(assistantDefaults.workspace_mb, 20480);
 
   // Global defaults have 16 GB RAM and RAM-safe 4 GB tmpfs; assistant settings inherit 16 GB RAM and keep 20 GB disk-backed /workspace & /tmp.
-  assert.deepEqual(projects.resourceDefaults(), { cpus: 2, memory_mb: 16384, pids: 1024, tmp_mb: 4096 });
-  const effective = assistants.settings();
+  assert.deepEqual(await projects.resourceDefaults(), { cpus: 2, memory_mb: 16384, pids: 1024, tmp_mb: 4096 });
+  const effective = await assistants.settings();
   assert.equal(effective.memory_mb, 16384);
   assert.equal(effective.tmp_mb, 20480);
   assert.equal(effective.workspace_mb, 20480);
@@ -616,7 +616,7 @@ test('runner assistant_archive_stage and assistant_archive_extract unpack safely
   assert.ok(gzipSync(Buffer.alloc(0)).length > 0);
 });
 
-test('assistant computers enforce small-host memory clamping, aggregate admission, DiskGuard refusal, archive timeout, and legacy default migration (#1279)', async t => {
+test('assistant computers enforce small-host memory clamping, aggregate admission, DiskGuard refusal and archive timeout (#1279)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'assistant-guards-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const homes = join(dir, 'homes');
@@ -626,18 +626,16 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
   // Simulate an 8 GiB host with 4 CPUs.
   docker.info = { NCPU: 4, MemTotal: 8192 * 1024 * 1024 };
 
-  const projects = new Projects({ database: join(dir, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => projects.db.close());
-  // Seed legacy saved assistant settings before constructing AssistantComputers to verify one-time migration.
-  projects.db.exec('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)');
-  projects.db.prepare("INSERT INTO settings VALUES('assistant_computers',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-    .run(JSON.stringify({ idle_minutes: 15, memory_mb: 2048, tmp_mb: 512, workspace_mb: 512, cpus: 2 }));
+  const db = await managerDatabase(t), projects = new Projects({ db, data: dir, docker, deployment: 'fixture', image: 'approved' });
+  db.beforeClose(() => projects.trajectories.settle());
+  // A custom idle time saved earlier; the legacy defaults and baseline keys of older versions were dropped by the import.
+  await db.sql`INSERT INTO settings VALUES ('assistant_computers', ${JSON.stringify({ idle_minutes: 15 })}::text::jsonb)`;
 
   let diskLow = false;
   const fakeDisk = { check: () => ({ free_bytes: diskLow ? 100 : 200 * 1024 ** 3, total_bytes: 500 * 1024 ** 3, reserve_bytes: 25 * 1024 ** 3, low: diskLow }) };
   const assistants = new AssistantComputers({
     docker,
-    db: projects.db,
+    db,
     deployment: 'fixture',
     image: 'approved',
     homes,
@@ -645,18 +643,13 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
     globalEnvironment: () => projects.assistantGlobalEnvironment(),
   });
 
-  // 1. One-time migrations drop legacy 2048/512/512 defaults and per-assistant baseline keys (cpus/memory_mb/pids/egress)
-  // while preserving custom idle_minutes=15; assistant computers inherit unified global computer_defaults (#1279, #1555).
-  const raw = assistants.settings();
+  // 1. The custom idle_minutes=15 stays; assistant computers inherit unified global computer_defaults (#1279, #1555).
+  const raw = await assistants.settings();
   assert.equal(raw.idle_minutes, 15);
   assert.equal(raw.cpus, 2);
   assert.equal(raw.memory_mb, 16384);
   assert.equal(raw.tmp_mb, 20480);
   assert.equal(raw.workspace_mb, 20480);
-  assert.deepEqual(
-    JSON.parse(projects.db.prepare("SELECT value FROM settings WHERE key='assistant_unified_computer_defaults'").get().value).migrated_overrides,
-    { cpus: 2 },
-  );
 
   // 2. Small host (8 GiB) clamps effective memory_mb to 6144 MiB (75% reserve); baseline limits are validated via unified projects.setDefaults().
   const view = await assistants.settingsView();
@@ -702,7 +695,7 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
       }
       return origColdReq(method, path, body, raw, timeout);
     };
-    const coldAssistants = new AssistantComputers({ docker: coldDocker, db: projects.db, deployment: `cold-${mode}`, image: 'approved', homes });
+    const coldAssistants = new AssistantComputers({ docker: coldDocker, db, deployment: `cold-${mode}`, image: 'approved', homes });
     const coldView = await coldAssistants.settingsView();
     assert.equal(coldView.settings.memory_mb, 4096, mode);
     await assert.rejects(coldAssistants.setSettings({ memory_mb: 8192 }), /invalid_assistant_settings/);
@@ -721,7 +714,7 @@ test('assistant computers enforce small-host memory clamping, aggregate admissio
   tightDocker.info = { NCPU: 4, MemTotal: 16384 * 1024 * 1024 }; // hostCap = 12288, 2x = 24576
   const tightAssistants = new AssistantComputers({
     docker: tightDocker,
-    db: projects.db,
+    db,
     deployment: 'tight',
     image: 'approved',
     homes,

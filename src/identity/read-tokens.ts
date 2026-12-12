@@ -70,10 +70,15 @@ export async function acquireReadToken(store: Store, apiUrl: string, account: Ro
   mint: () => Promise<Json | null>): Promise<ReadTokenLease> {
   const { tokens, minting } = pool(store), now = Date.now();
   const key = JSON.stringify([apiUrl, String(account.id), installationId, Object.entries(permissions).sort()]);
-  // Expired tokens are gone on GitHub already; a token whose account credentials changed or vanished is revoked.
-  for (const entry of [...tokens.values()]) {
+  // Expired tokens are gone on GitHub already; a token whose account credentials changed or vanished is revoked. One read
+  // covers the credentials of every cached account.
+  const entries = [...tokens.values()];
+  const accountIds = [...new Set(entries.filter(entry => entry.expiresAt > now).map(entry => entry.accountId))];
+  const credentials = new Map(accountIds.length ? (await store.pg.sql`SELECT id, credentials FROM accounts WHERE id = ANY(${accountIds}::text[])`)
+    .map(row => [String(row.id), String(row.credentials)]) : []);
+  for (const entry of entries) {
     if (entry.expiresAt <= now) await retire(store, entry, true);
-    else if (store.get('SELECT credentials FROM accounts WHERE id=?', entry.accountId)?.credentials !== entry.credentials) await retire(store, entry);
+    else if (credentials.get(entry.accountId) !== entry.credentials) await retire(store, entry);
   }
   const cached = tokens.get(key);
   if (cached && cached.credentials === account.credentials && cached.expiresAt - now >= renewBeforeMs) return lease(store, cached, true);

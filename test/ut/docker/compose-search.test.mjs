@@ -14,7 +14,7 @@ test('searxng is a pinned, unpublished service on its own network shared only wi
   assert.deepEqual(searxng.networks, ['search']);
   // A bridge network (not internal): SearXNG queries the search engines itself.
   assert.deepEqual(compose.networks.search, { driver: 'bridge' });
-  assert.deepEqual(bot.networks, ['control', 'search', 'webread']);
+  assert.deepEqual(bot.networks, ['control', 'search', 'webread', 'database']);
   for (const [name, service] of Object.entries(compose.services)) {
     if (name !== 'bot' && name !== 'searxng') assert.ok(!JSON.stringify(service.networks ?? []).includes('search'), name + ' stays off the search network');
   }

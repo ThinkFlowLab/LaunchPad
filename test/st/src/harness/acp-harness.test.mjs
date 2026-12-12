@@ -21,11 +21,12 @@ import { harnesses, registerRoleHarness, roleHarness } from '../../../../dist/ro
 import { acpHarness } from '../../../../dist/harness/acp.js';
 import { SubmissionError } from '../../../../dist/roles/submission-error.js';
 import { serviceRolesApi } from '../../../../dist/service-roles/api.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { icodeTestedVersion, readAcpProduct, workswarmLaunch, workswarmRelease } from '../../../../runner/acp-products.mjs';
 import { configureWorkSwarm } from '../../../../runner/workswarm.mjs';
 import { configureICode, icodeAnswer } from '../../../../runner/icode.mjs';
 import { writeICodeProduct } from '../../../fixtures/icode-product.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 // The shared ACP session code runs iCode and WorkSwarm, which both need a project computer. These tests drive it in local
 // mode through a test-only product registered like them but unlisted (#1339: there is no generic ACP backend to use).
@@ -72,7 +73,7 @@ async function fixture(t) {
     const parsed = JSON.parse(stdout);
     return parsed.ok ? parsed.result : parsed;
   };
-  const store = new Store(join(root, 'db'), randomBytes(32));
+  const store = await openStore(join(root, 'db'), randomBytes(32));
   const requests = [];
   const provider = createServer(async (req, res) => {
     let json = '';
@@ -94,19 +95,19 @@ async function fixture(t) {
   const prior = process.env.BOT_AGENT_TOOLS_DIR;
   process.env.BOT_AGENT_TOOLS_DIR = tools;
   t.after(() => { if (prior === undefined) delete process.env.BOT_AGENT_TOOLS_DIR; else process.env.BOT_AGENT_TOOLS_DIR = prior; });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('1','fixture/ACP','o','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('task','1','task.request','running','ACP fixture','{}')");
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('model','1',?,'acp-model',?,'now')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('1','fixture/ACP','o','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('task','1','task.request','running','ACP fixture','{}')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('model','1',?,'acp-model',?,'now')",
     `http://127.0.0.1:${provider.address().port}/v1`, store.secrets.seal({ value: 'fixture-provider-key' }, 'model:model'));
-  store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('1',1,'model')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,model_id) VALUES('1',1,'model')");
   const events = [], checked = [], submissions = [];
   let binding = {}, revoked = false;
   const runToken = 'rrt_' + newId();
   const spec = {
-    store, task: store.get("SELECT * FROM tasks WHERE id='task'"),
+    store, task: copyGet(store, "SELECT * FROM tasks WHERE id='task'"),
     roleWorkspace: { task: { workspace_id: workspace }, deliver, deliverCleanup: deliver },
-    model: openModel(store, store.get("SELECT * FROM models WHERE id='model'")),
+    model: openModel(store, copyGet(store, "SELECT * FROM models WHERE id='model'")),
     redactor: new Redactor(), guard: async () => {}, system: 'Fixture system', prompt: 'Fixture task records',
     tools: [tool('read_fact'), tool('finish')], execute: async () => ({ fact: 'verified fact' }),
     finish: { name: 'finish', validate(args) {
@@ -369,20 +370,20 @@ for (const mode of ['wrong-protocol', 'wrong-version', 'no-http', 'no-close']) {
   });
 }
 
-test('iCode and WorkSwarm are the ACP backends: their role kinds are declared in project configuration and refused for service roles', () => {
-  const store = new Store(':memory:', randomBytes(32));
+test('iCode and WorkSwarm are the ACP backends: their role kinds are declared in project configuration and refused for service roles', async () => {
+  const store = await openStore(':memory:', randomBytes(32));
   try {
-    const backends = agentBackends();
+    const backends = await agentBackends();
     const actor = { id: 'admin', role: 'super_admin' };
     for (const backend of ['icode', 'workswarm']) {
       const metadata = backends.find(item => item.id === backend);
       for (const role of ['dev', 'test', 'reviewer', 'ux', 'custom']) assert.ok(metadata.kinds.includes(roleKind(role)));
       for (const role of ['manager', 'qa']) {
         assert.ok(!metadata.kinds.includes(roleKind(role)));
-        assert.throws(() => resolveRole(store, '1', role, 'development.issue', { harness: backend }), error => error.code === 'harness_role_unsupported');
+        await assert.rejects(() => resolveRole(store, '1', role, 'development.issue', { harness: backend }), error => error.code === 'harness_role_unsupported');
       }
       assert.deepEqual(metadata.supported_model_sources, ['gateway']);
-      assert.throws(() => serviceRolesApi(store, actor, 'PATCH', '/api/service-roles/management-assistant', { expected_revision: 1, harness: backend }), /unknown_role_harness/);
+      await assert.rejects(serviceRolesApi(store, actor, 'PATCH', '/api/service-roles/management-assistant', { expected_revision: 1, harness: backend }), /unknown_role_harness/);
     }
     assert.equal(backends.find(item => item.id === 'icode').runtime_status.source, 'tool_volume');
     // The generic container ACP backend (#1339), the older ACP backend (#705) and the unlisted test product are not offered.
@@ -408,7 +409,7 @@ test('ACP negotiates, streams, answers requests, validates HTTP MCP submissions,
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].path, '/v1/chat/completions');
   assert.equal(f.requests[0].auth, 'Bearer fixture-provider-key');
-  const [usage] = f.store.all('SELECT input_tokens, output_tokens FROM model_requests');
+  const [usage] = copyAll(f.store, 'SELECT input_tokens, output_tokens FROM model_requests');
   assert.deepEqual({ ...usage }, { input_tokens: 19, output_tokens: 7 });
   assert.equal(JSON.stringify(f.events).includes(f.runToken), false);
   assert.equal(json(join(f.runs()[0], 'close.json')), true);

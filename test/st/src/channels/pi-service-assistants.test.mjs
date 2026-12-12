@@ -1,3 +1,4 @@
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -8,6 +9,8 @@ import { Workspace } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
 // The management assistant and group assistants on Pi (#1253) work their turns as the native loop does: the console shows
 // the answer as it is written, the group's context is the native one, merged messages join the turn and stay_silent ends it.
 const piSkip = !existsSync('runner/node_modules/@earendil-works/pi-coding-agent/package.json') && process.env.BOT_REQUIRE_PI !== '1'
@@ -25,12 +28,14 @@ const text = m => typeof m.content === 'string' ? m.content : (m.content ?? []).
 const users = body => body.messages.filter(m => m.role === 'user').map(text);
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(text);
 const sent = f => f.wire.sent.map(s => JSON.stringify(s.content));
-const row = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const row = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => row(f, receipt), r => ['completed', 'failed'].includes(r?.state), 60000);
 const ambient = (content, actor = 'ou_bob') => { const message = inGroup(content, actor); message.event.message.mentions = []; return message; };
 // A management message once it has ended; a Pi turn first starts its session on the computer.
 const settled = (f, conversation, message) => until(async () => (await f.admin('/api/management/conversations/' + conversation + '/events')).value,
   value => value.messages?.some(m => m.id === message && !['pending', 'running'].includes(m.state)), 60000);
+// Create gates before the fixture: t.after hooks run in the order they were added, so a release then runs before the
+// fixture's teardown, which would otherwise wait forever for the work a held gate blocks after a failed assertion.
 function gate(t) { let release; const wait = new Promise(r => { release = r; }); t.after(() => release()); return { wait, release }; }
 
 // Each conversation owner's computer is a workspace of a local project computer running this checkout's runner and Pi SDK.
@@ -56,10 +61,10 @@ async function piManagement(t, f, options) {
 }
 async function piGroup(t, options) {
   const f = await channelFixture(t); await repositoryAssistant(f); f.chat = await boundGroup(f); await piComputers(t, f, options);
-  const binding = f.service.serviceBindings.get(f.chat.id);
+  const binding = (await f.service.serviceBindings.get(f.chat.id));
   const saved = await f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
     scope: { kind: 'repositories', repositories: ['101'] }, participation: 'all', harness: 'pi', enabled: true, expected_revision: binding.revision });
-  assert.equal(saved.status, 200); assert.equal(f.service.serviceBindings.get(f.chat.id).harness, 'pi');
+  assert.equal(saved.status, 200); assert.equal((await f.service.serviceBindings.get(f.chat.id)).harness, 'pi');
   return f;
 }
 
@@ -113,13 +118,13 @@ test('a Pi management turn records its native commands as bounded, redacted step
   assert.match(ended.data.result.tail, /^\[REDACTED\] build ok\n/); assert.match(ended.data.result.tail, /Command exited with code 3$/);
   // Payloads are small, and no credential of the command reaches the conversation.
   for (const event of events.filter(e => e.data.native)) assert.ok(JSON.stringify(event.data).length < 1024, JSON.stringify(event.data));
-  const stored = JSON.stringify(f.h.store.all('SELECT data FROM management_events WHERE message_id=?', message.id));
+  const stored = JSON.stringify(copyAll(f.h.store, 'SELECT data FROM management_events WHERE message_id=?', message.id));
   for (const secret of [token, 's3cr3t-value-0001', 'pa55word-0001', 'pa55word-0002', 'never-shown-second-line']) assert.ok(!stored.includes(secret), secret);
   const types = events.map(e => e.type);
   assert.ok(types.lastIndexOf('model_start') < types.indexOf('text') && types.lastIndexOf('text') < types.indexOf('reply'));
   assert.equal(events.find(e => e.type === 'reply').data.text, '命令以退出码 3 结束。');
   // Once the turn has ended nothing more is recorded for it.
-  const count = () => f.h.store.get('SELECT count(*) n FROM management_events WHERE message_id=?', message.id).n, before = count();
+  const count = () => copyGet(f.h.store, 'SELECT count(*) n FROM management_events WHERE message_id=?', message.id).n, before = count();
   const late = f.service.management.piSteps(message.id);
   late.record({ kind: 'model_step', step: 3 }); late.record({ kind: 'tool_started', call_id: 'late', name: 'bash', preview: 'echo late' }); late.close();
   assert.equal(count(), before);
@@ -130,14 +135,14 @@ test('a stopped Pi management turn records no more progress, though its command 
   f.modelState.respond = async (body, res) => { requests++; return requests === 1 ? call(res, 'bash', { command: 'sleep 2; echo finished-after-stop' }) : say(res, '不该出现'); };
   const conversation = (await f.admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
   const message = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'pi-stop', content: '等一会儿' })).value;
-  const running = () => f.h.store.get("SELECT 1 FROM management_events WHERE message_id=? AND type='tool_call' AND json_extract(data,'$.native')", message.id);
+  const running = () => copyGet(f.h.store, "SELECT 1 FROM management_events WHERE message_id=? AND type='tool_call' AND json_extract(data,'$.native')", message.id);
   await until(running, Boolean, 60000);
   assert.equal((await f.admin('/api/management/conversations/' + conversation + '/messages/' + message.id + '/stop', 'POST', {})).value.state, 'stopped');
-  const stoppedAt = f.h.store.get("SELECT sequence FROM management_events WHERE message_id=? AND type='stopped'", message.id).sequence;
+  const stoppedAt = copyGet(f.h.store, "SELECT sequence FROM management_events WHERE message_id=? AND type='stopped'", message.id).sequence;
   // The command ends on the computer after the stop: its end, and anything after it, is not recorded.
   await new Promise(resolve => setTimeout(resolve, 3000));
-  assert.deepEqual(f.h.store.all('SELECT type FROM management_events WHERE message_id=? AND sequence>?', message.id, stoppedAt), []);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM management_events WHERE message_id=? AND type='tool_result'", message.id).n, 0);
+  assert.deepEqual(copyAll(f.h.store, 'SELECT type FROM management_events WHERE message_id=? AND sequence>?', message.id, stoppedAt), []);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM management_events WHERE message_id=? AND type='tool_result'", message.id).n, 0);
   assert.equal(requests, 1);
 });
 
@@ -147,8 +152,8 @@ test('a Pi group turn lists its native commands and model steps among its steps,
   const asked = await post(f.h, f.id, inGroup('帮我在电脑上看一下'));
   assert.equal((await done(f, asked)).state, 'completed');
   assert.ok(bodies[0].tools.some(tool => tool.function.name === 'bash'));
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns');
-  assert.deepEqual(f.h.store.all("SELECT type,name FROM channel_service_events WHERE turn_id=? AND type IN ('model_start','tool_call','tool_result','tool_error') ORDER BY sequence", turn.id)
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns'));
+  assert.deepEqual((await channelAll(f.h.store, "SELECT type,name FROM channel_service_events WHERE turn_id=? AND type IN ('model_start','tool_call','tool_result','tool_error') ORDER BY sequence", turn.id))
     .map(e => [e.type, e.name]), [['model_start', ''], ['tool_call', 'bash'], ['tool_result', 'bash'], ['model_start', '']]);
   await until(() => sent(f).some(s => s.includes('电脑上看过了')));
 });
@@ -160,8 +165,8 @@ test('two Pi calls of one tool keep identities of their own, not the provider id
   f.modelState.respond = async (body, res) => { bodies.push(body); return bodies.length <= 2 ? call(res, 'bash', { command: `echo run-${bodies.length}` }) : say(res, '两次都跑完了。'); };
   const asked = await post(f.h, f.id, inGroup('在电脑上跑两次'));
   assert.equal((await until(() => row(f, asked), r => ['completed', 'failed'].includes(r?.state), 180000)).state, 'completed');
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns');
-  const calls = f.h.store.all("SELECT call_id,started_at FROM channel_service_events WHERE turn_id=? AND type='tool_call' ORDER BY sequence", turn.id);
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns'));
+  const calls = (await channelAll(f.h.store, "SELECT call_id,started_at FROM channel_service_events WHERE turn_id=? AND type='tool_call' ORDER BY sequence", turn.id));
   assert.equal(calls.length, 2);
   assert.ok(calls.every(c => c.call_id && c.started_at !== null));
   assert.notEqual(calls[0].call_id, calls[1].call_id, 'one provider id for two invocations must not become one identity');
@@ -179,9 +184,9 @@ test('a Pi group turn starts from the native context and ends silently through s
   const seed = JSON.parse(users(bodies[0])[0]);
   assert.match(seed.request, /大家中午吃什么？/); assert.equal(seed.context.bot_identity.open_id, 'ou_bot');
   assert.equal(seed.context.current_message.is_direct_mention, false); assert.ok(Array.isArray(seed.context.recent_messages));
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_outbox WHERE source_event=?', lunch.value.operation_id).n, 0);
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns');
-  assert.deepEqual(f.h.store.all('SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%').map(e => [e.type, e.name]),
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_outbox WHERE source_event=?', lunch.value.operation_id)).n, 0);
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns'));
+  assert.deepEqual((await channelAll(f.h.store, 'SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%')).map(e => [e.type, e.name]),
     [['tool_call', 'stay_silent'], ['tool_result', 'stay_silent']]);
   const view = (await f.admin(`/api/channels/chats/${f.chat.id}/timeline`)).value.conversation.turns[0];
   assert.equal(view.reply, ''); assert.equal(view.silent, true); assert.equal(view.silent_reason, '群友在闲聊午饭');
@@ -189,7 +194,7 @@ test('a Pi group turn starts from the native context and ends silently through s
 });
 
 test('a mention merged into a Pi group turn joins after the tool batch, refuses stay_silent and is answered (#1253, #458)', { skip: piSkip, timeout: 120000 }, async t => {
-  const f = await piGroup(t), held = gate(t), bodies = []; let executing = false;
+  const held = gate(t), f = await piGroup(t), bodies = []; let executing = false;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '没有相关内容' }; };
   f.modelState.respond = async (body, res) => {
     bodies.push(body);
@@ -198,26 +203,26 @@ test('a mention merged into a Pi group turn joins after the tool batch, refuses 
     return say(res, '王成照：最近一次失败是 lint。');
   };
   const chat = await post(f.h, f.id, ambient('今天天气怎么样'));
-  await until(() => executing || f.h.store.get("SELECT state,error FROM channel_service_turns WHERE state<>'running'"), undefined, 60000);
-  assert.ok(executing, JSON.stringify(f.h.store.all('SELECT state,error,error_detail FROM channel_service_turns')));
-  const mention = await post(f.h, f.id, inGroup('最近一次失败是什么？', 'ou_alice')); assert.equal(row(f, mention).state, 'merged');
+  await until(async () => executing || (await channelGet(f.h.store, "SELECT state,error FROM channel_service_turns WHERE state<>'running'")), undefined, 60000);
+  assert.ok(executing, JSON.stringify((await channelAll(f.h.store, 'SELECT state,error,error_detail FROM channel_service_turns'))));
+  const mention = await post(f.h, f.id, inGroup('最近一次失败是什么？', 'ou_alice')); assert.equal((await row(f, mention)).state, 'merged');
   held.release(); await done(f, chat); await done(f, mention);
   assert.equal(bodies.length, 3);
   assert.match(users(bodies[1]).at(-1), /incoming_during_turn/); assert.match(users(bodies[1]).at(-1), /最近一次失败是什么/);
   assert.match(toolResults(bodies[2]).at(-1), /reply_required/);
   const delivered = await until(() => sent(f).find(s => s.includes('最近一次失败是 lint')));
   assert.ok(delivered);
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns ORDER BY created_at LIMIT 1');
-  assert.deepEqual(f.h.store.all('SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%').map(e => [e.type, e.name]),
+  const turn = (await channelGet(f.h.store, 'SELECT * FROM channel_service_turns ORDER BY created_at LIMIT 1'));
+  assert.deepEqual((await channelAll(f.h.store, 'SELECT type,name FROM channel_service_events WHERE turn_id=? AND type LIKE ?', turn.id, 'tool_%')).map(e => [e.type, e.name]),
     [['tool_call', 'start_own_task'], ['tool_result', 'start_own_task'], ['tool_call', 'stay_silent'], ['tool_error', 'stay_silent']]);
   const view = (await f.admin(`/api/channels/chats/${f.chat.id}/timeline`)).value.conversation.turns[0];
   assert.equal(view.silent, undefined); assert.match(view.reply, /最近一次失败是 lint/);
 });
 
 test('an edit during a Pi private chat turn starts it again from the current source; the late answer is never sent (#1253)', { skip: piSkip, timeout: 120000 }, async t => {
-  const f = await channelFixture(t);
+  const waiting = gate(t), release = gate(t), f = await channelFixture(t);
   await piManagement(t, f);
-  const waiting = gate(t), release = gate(t), early = '引用 old-source-unique 的早期回答'; let calls = 0, last;
+  const early = '引用 old-source-unique 的早期回答'; let calls = 0, last;
   f.modelState.respond = async (body, res) => {
     calls++;
     if (calls === 1) return say(res, early);
@@ -226,10 +231,10 @@ test('an edit during a Pi private chat turn starts it again from the current sou
   };
   const send = content => post(f.h, f.id, envelope(content));
   const first = await send('old-source-unique'); assert.equal((await done(f, first)).state, 'completed');
-  const event = f.service.turnMessages.event(row(f, first));
+  const event = f.service.turnMessages.event((await row(f, first)));
   await until(() => sent(f).some(s => s.includes('old-source-unique')));
   const next = await send('现在继续'); await waiting.wait;
-  f.service.ledger.accept({ ...event, content: 'new-source-unique', raw_content: JSON.stringify({ text: 'new-source-unique' }), updated_at: Date.now() + 1 });
+  await f.service.ledger.accept({ ...event, content: 'new-source-unique', raw_content: JSON.stringify({ text: 'new-source-unique' }), updated_at: Date.now() + 1 });
   release.release(); assert.equal((await done(f, next)).state, 'completed');
   assert.equal(calls, 3);
   const seen = JSON.stringify(last);
@@ -243,7 +248,7 @@ test('Pi group session feeds incrementally, survives roster changes and live edi
   const f = await piGroup(t);
   const bodies = [];
   const latestSessionState = () => {
-    const rows = f.h.store.all('SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
+    const rows = copyAll(f.h.store, 'SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
     return rows.length ? { id: rows[0].id, state: JSON.parse(rows[0].state) } : null;
   };
   let turnPhase = 1;
@@ -270,16 +275,16 @@ test('Pi group session feeds incrementally, survives roster changes and live edi
   assert.ok(Array.isArray(firstPrompt.context.recent_messages));
   const s1 = latestSessionState();
   assert.ok(s1?.state?.sessionId && s1?.state?.transcript && s1?.state?.cursor?.last_message_id);
-  const firstEvent = f.service.turnMessages.event(row(f, first));
-  const fence1 = f.service.serviceBindings.fence(f.chat.id);
+  const firstEvent = f.service.turnMessages.event((await row(f, first)));
+  const fence1 = (await f.service.serviceBindings.fence(f.chat.id));
   const seal = f.h.store.secrets.seal({ title: 'Keep across roster', summary: 'Should survive roster change', key_points: [], decisions: [], open_questions: [], participants: [], message_ids: [firstEvent.message_id] }, 'channel-topic-summary:' + f.chat.id + ':ts-keep');
-  f.h.store.run(`INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
+  await seed(f.h.store, `INSERT INTO channel_topic_summaries(id,chat_id,window_id,authorization_fence,topic_date,start_time,end_time,first_message_id,last_message_id,window_start_time,window_end_time,window_first_message_id,window_last_message_id,message_count,needs_refresh,created_at,updated_at,payload)
     VALUES('ts-keep',?,'w-keep',?,'2026-06-01',1,2,'m0','m0',1,2,'m0','m0',1,0,1,1,?)`, f.chat.id, fence1, seal);
 
   // Roster change must NOT clear Pi session or topic summaries.
   const roster = await post(f.h, f.id, { header: { ...envelope().header, event_type: 'im.chat.member.user.added_v1' }, event: { chat_id: 'oc_group' } });
   assert.equal(roster.status, 200);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id).n, 1);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id)).n, 1);
 
   // Turn 2: warm incremental resume on the SAME Pi sessionId
   turnPhase = 2;
@@ -298,16 +303,19 @@ test('Pi group session feeds incrementally, survives roster changes and live edi
   turnPhase = 3;
   const origQuery = f.service.serviceBindings.reach.bind(f.service.serviceBindings);
   let intercepted = false;
+  // The edit lands through the ledger's own transaction; the tool call it races with reads the chat after it commits.
+  let edited = Promise.resolve();
   f.service.serviceBindings.reach = (...args) => {
     const out = origQuery(...args);
     if (!intercepted && turnPhase === 3.5) {
       intercepted = true;
-      f.service.ledger.accept({ ...firstEvent, content: 'edited-first-msg-live', raw_content: JSON.stringify({ text: 'edited-first-msg-live' }), updated_at: Date.now() + 5 });
+      edited = f.service.ledger.accept({ ...firstEvent, content: 'edited-first-msg-live', raw_content: JSON.stringify({ text: 'edited-first-msg-live' }), updated_at: Date.now() + 5 });
     }
     return out;
   };
   const third = await post(f.h, f.id, inGroup('第三轮执行工具并观察编辑'));
   assert.equal((await done(f, third)).state, 'completed');
+  await edited;
   f.service.serviceBindings.reach = origQuery;
   const s3 = latestSessionState();
   assert.equal(s3.state.sessionId, s1.state.sessionId, 'live edit during group turn must NOT wipe or restart Pi session');
@@ -329,9 +337,13 @@ test('Pi group session feeds incrementally, survives roster changes and live edi
   assert.ok(coldFallbackPrompt.context.topic_summaries_index?.some(item => item.title === 'Keep across roster'));
 
   // Hard boundary: admin cleanup rotates fence, purges topic summaries, and forces a fresh Pi session
-  const chatRev = f.h.store.get('SELECT revision FROM channel_chats WHERE id=?', f.chat.id).revision;
-  f.service.ledger.cleanup(f.chat.id, Date.now() - 10, chatRev);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id).n, 0);
+  // Delivering an answer records the sent message in the ledger, which moves the chat's revision: read it once the fourth
+  // answer is out.
+  await until(async () => (await channelAll(f.h.store, 'SELECT state FROM channel_outbox WHERE source_event=?', fourth.value.operation_id)),
+    rows => rows.length > 0 && rows.every(r => r.state === 'sent'), 60000);
+  const chatRev = Number((await f.h.store.pg.sql`SELECT revision FROM channel_chats WHERE id=${f.chat.id}`)[0].revision);
+  await f.service.ledger.cleanup(f.chat.id, Date.now() - 10, chatRev);
+  assert.equal((await channelGet(f.h.store, 'SELECT count(*) n FROM channel_topic_summaries WHERE chat_id=?', f.chat.id)).n, 0);
   await new Promise(r => setTimeout(r, 15));
   turnPhase = 5;
   const fifth = await post(f.h, f.id, inGroup('第五轮清理后新会话'));
@@ -347,7 +359,7 @@ test('a maintenance-paused Pi group turn resumed after an earlier message is edi
   const f = await piGroup(t);
   const bodies = [];
   const latestSessionState = () => {
-    const rows = f.h.store.all('SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
+    const rows = copyAll(f.h.store, 'SELECT id,state FROM service_harness_sessions ORDER BY updated_at DESC');
     return rows.length ? { id: rows[0].id, state: JSON.parse(rows[0].state) } : null;
   };
   let phase = 1, armPause = false;
@@ -376,21 +388,21 @@ test('a maintenance-paused Pi group turn resumed after an earlier message is edi
   assert.equal((await done(f, first)).state, 'completed');
   const s1 = latestSessionState();
   assert.ok(s1?.state?.sessionId && s1?.state?.cursor?.last_message_id);
-  const firstEvent = f.service.turnMessages.event(row(f, first));
+  const firstEvent = f.service.turnMessages.event((await row(f, first)));
 
   // Turn 2 executes list_projects and pauses for maintenance before the post-tool model request.
   phase = 2;
   const second = await post(f.h, f.id, inGroup('第二轮将在工具调用后暂停'));
-  await until(() => {
-    const inbox = row(f, second);
-    const turn = f.h.store.get('SELECT state,error FROM channel_service_turns WHERE source_message=?', second.value.operation_id);
+  await until(async () => {
+    const inbox = (await row(f, second));
+    const turn = (await channelGet(f.h.store, 'SELECT state,error FROM channel_service_turns WHERE source_message=?', second.value.operation_id));
     return inbox?.state === 'queued' && inbox?.error === 'maintenance_paused' && turn?.state === 'paused';
   }, Boolean, 60000);
   f.service.serviceBindings.reach = origReach;
   assert.equal(bodies.length, 2, 'post-tool request was held during maintenance pause');
 
   // Edit the earlier message while the turn is paused.
-  f.service.ledger.accept({
+  await f.service.ledger.accept({
     ...firstEvent,
     content: '暂停期间被编辑后的正文 edited-during-pause-token',
     raw_content: JSON.stringify({ text: '暂停期间被编辑后的正文 edited-during-pause-token' }),
@@ -418,11 +430,11 @@ test('a private timer on Pi with nothing to report ends silently; nothing is sen
   f.modelState.respond = async (body, res) => { bodies.push(body); return call(res, 'stay_silent', { reason: '没有失败的任务' }); };
   const schedule = (await f.admin(`/api/channels/chats/${chat.id}/schedules`, 'POST', { name: '每日汇总', prompt: '有失败的任务才告诉我。', timezone: 'UTC', interval_minutes: 60 })).value.schedule;
   await f.admin(`/api/channels/schedules/${schedule.id}/run`, 'POST', {});
-  const run = await until(() => f.h.store.get('SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id), r => r && r.state !== 'running', 60000);
+  const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running', 60000);
   assert.equal(run.state, 'silent', run.error);
   assert.equal(bodies.length, 1); assert.ok(bodies[0].tools.some(tool => tool.function.name === 'stay_silent'));
   assert.ok(!bodies[0].tools.some(tool => tool.function.name === 'send_message'));
-  const reply = JSON.parse(f.h.store.get("SELECT data FROM management_events WHERE message_id=? AND type='reply'", run.message_id).data);
+  const reply = JSON.parse(copyGet(f.h.store, "SELECT data FROM management_events WHERE message_id=? AND type='reply'", run.message_id).data);
   assert.equal(reply.text, ''); assert.equal(reply.silent, true); assert.equal(reply.reason, '没有失败的任务');
   await f.service.tick(); assert.deepEqual(sent(f).filter(s => s.includes('每日汇总') || s.includes('没有失败')), []);
 });
@@ -433,7 +445,7 @@ for (const personal of [false, true]) test(`#1359 Feishu ${personal ? 'private' 
     await privateChat(f);
     await piManagement(t, f, { commands: true });
   } else {
-    const binding = f.service.serviceBindings.get(f.chat.id);
+    const binding = (await f.service.serviceBindings.get(f.chat.id));
     const saved = await f.admin(`/api/channels/chats/${f.chat.id}/service-binding`, 'PUT', {
       scope: { kind: 'repositories', repositories: ['101'] },
       participation: 'all',
@@ -471,7 +483,7 @@ test('a Pi group turn hitting upstream HTTP 422 records model_http_422 + redacte
   const asked = await post(f.h, f.id, inGroup('帮我查下最近的 PR', 'ou_bob'));
   const failed = await done(f, asked);
   assert.deepEqual([failed.state, failed.error], ['failed', 'model_http_422']);
-  const turn = f.h.store.get('SELECT * FROM channel_service_turns WHERE source_message=?', asked.value.operation_id);
+  const turn = await channelGet(f.h.store, 'SELECT * FROM channel_service_turns WHERE source_message=?', asked.value.operation_id);
   assert.equal(turn.state, 'failed');
   assert.equal(turn.error, 'model_http_422');
   assert.match(turn.error_detail, /返回 HTTP 422：model not found: deepseek-flash/);

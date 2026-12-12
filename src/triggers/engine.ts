@@ -1,13 +1,17 @@
 import type { Row, Store } from '../storage/database.js';
+import type { TransactionSql } from '../db/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { randomId, type Json } from '../core/security.js';
 import { matchesBranchPattern, matchesWorkflowPattern } from '../public-board/extension-triggers.js';
 import { matchBotDispatchedWebhook } from '../tasks/workflow-dispatch.js';
 import { findScheduleGuardFallbackByRunId, type ScheduleGuardFallbackMatch } from '../actions/schedule-guard-storage.js';
 import { captureTaskConfiguration } from '../tasks/configuration.js';
 import { projectRefusal, setGrant } from '../tasks/grants.js';
+import { insertTask, updateTask } from '../tasks/repo/tasks.js';
 import { TaskRecords } from '../tasks/service.js';
 import { summarizeTaskTitle } from '../tasks/summary.js';
-import { storedInput } from '../storage/payloads.js';
+import { insertTaskLog, storedInput } from '../storage/payloads.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { getBoardTaskDataRule } from '../public-board/task-data.js';
 import {
   EVENT_TRIGGER_LIMITS,
@@ -36,8 +40,9 @@ function notifyEngine(): void {
   if (wakeEngineCallback) queueMicrotask(() => wakeEngineCallback?.());
 }
 
-function pruneTriggerRuns(store: Store, projectId: string): void {
-  store.run(
+// Keeps a project's newest runs. Housekeeping, run after the firing commits so it takes no row locks inside it.
+async function pruneTriggerRuns(store: Store, projectId: string): Promise<void> {
+  await oldSql(store.pg).run(
     `DELETE FROM project_event_trigger_runs
       WHERE project_id=?
         AND id NOT IN (
@@ -52,7 +57,8 @@ function pruneTriggerRuns(store: Store, projectId: string): void {
   );
 }
 
-function recordTriggerRun(
+/** Records a firing's outcome in the caller's transaction; false when the trigger already has a run for the event. */
+async function recordTriggerRun(
   store: Store,
   input: {
     triggerId: string;
@@ -66,13 +72,14 @@ function recordTriggerRun(
     facts: Record<string, unknown>;
     nowMs: number;
   },
-): boolean {
+): Promise<boolean> {
   const id = `etr_${randomId().slice(0, 16)}`;
   const day = Math.floor(input.nowMs / 86_400_000);
-  const res = store.run(
-    `INSERT OR IGNORE INTO project_event_trigger_runs
+  const res = await oldSql(store.pg).run(
+    `INSERT INTO project_event_trigger_runs
       (id, trigger_id, project_id, dedup_key, event_type, delivery_id, task_id, status, reason, facts_json, day, created_at_ms, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (trigger_id, dedup_key) DO NOTHING`,
     id,
     input.triggerId,
     input.projectId,
@@ -88,7 +95,7 @@ function recordTriggerRun(
     new Date(input.nowMs).toISOString(),
   );
   if (res.changes > 0) {
-    pruneTriggerRuns(store, input.projectId);
+    await store.pg.afterCommit(() => pruneTriggerRuns(store, input.projectId));
     return true;
   }
   return false;
@@ -136,16 +143,11 @@ function buildTriggerCriteria(spec: EventTriggerSpec): string[] {
   return criteria;
 }
 
-function activeTriggerTaskCount(store: Store, triggerId: string): number {
-  return Number(
-    store.get(
-      `SELECT COUNT(*) AS count
-         FROM project_event_trigger_runs r
-         JOIN tasks t ON t.id = r.task_id
-        WHERE r.trigger_id=? AND r.status='created' AND t.status IN ${ACTIVE_TRIGGER_TASK_STATUSES}`,
-      triggerId,
-    )?.count ?? 0,
-  );
+async function activeTriggerTaskCount(store: Store, triggerId: string): Promise<number> {
+  const sql = store.pg.sql;
+  const [row] = await sql`SELECT count(*)::int AS count FROM project_event_trigger_runs r JOIN tasks t ON t.id = r.task_id
+    WHERE r.trigger_id = ${triggerId} AND r.status = 'created' AND r.task_id IS NOT NULL AND t.status IN ${sql.unsafe(ACTIVE_TRIGGER_TASK_STATUSES)}`;
+  return Number(row?.count ?? 0);
 }
 
 function resolveTaskTarget(
@@ -166,29 +168,72 @@ function resolveTaskTarget(
   return { type: 'branch', ref: configured };
 }
 
-function fireSingleTrigger(
+type TriggerHit = { dedupKey: string; facts: Record<string, unknown> };
+type BotDispatchMatch = { dispatch_id: string; task_id: string | null; trigger_id: string | null; matched_by: string } | null;
+type FireOutcome = { createdTaskId: string | null; status: EventTriggerRunStatus; reason: string | null };
+
+/**
+ * Fires one trigger for one event in a transaction (a savepoint of the caller's) holding the trigger's row lock: firings
+ * of one trigger take turns, so the dedup, cooldown, daily budget and concurrency checks each see what an earlier firing
+ * committed, and the task, its run and last_triggered_at commit together with them. `match` and `bot` see the locked
+ * row's spec; null when the trigger stopped being active or matching meanwhile.
+ */
+async function fireSingleTrigger(
   store: Store,
-  row: Row,
-  spec: EventTriggerSpec,
+  triggerId: string,
   input: {
-    dedupKey: string;
     eventType: string;
     deliveryId: string | null;
-    facts: Record<string, unknown>;
-    botDispatchMatch: { dispatch_id: string; task_id: string | null; trigger_id: string | null; matched_by: string } | null;
+    match: (spec: EventTriggerSpec) => TriggerHit | null;
+    bot: (spec: EventTriggerSpec) => Promise<BotDispatchMatch> | BotDispatchMatch;
     nowMs: number;
   },
-): { createdTaskId: string | null; status: EventTriggerRunStatus; reason: string | null } {
+): Promise<FireOutcome | null> {
+  return store.pg.transaction(async sql => {
+    const row = await oldSql(store.pg).get('SELECT * FROM project_event_triggers WHERE id=? FOR UPDATE', triggerId);
+    if (!row || row.state !== 'active') return null;
+    let spec: EventTriggerSpec;
+    try {
+      spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+    } catch {
+      return null;
+    }
+    if (!spec.enabled) return null;
+    const hit = input.match(spec);
+    if (!hit) return null;
+    return fireLocked(store, sql, row, spec, { ...hit, eventType: input.eventType, deliveryId: input.deliveryId, botDispatchMatch: await input.bot(spec), nowMs: input.nowMs });
+  });
+}
+
+async function fireLocked(
+  store: Store,
+  sql: TransactionSql,
+  row: Row,
+  spec: EventTriggerSpec,
+  input: TriggerHit & { eventType: string; deliveryId: string | null; botDispatchMatch: BotDispatchMatch; nowMs: number },
+): Promise<FireOutcome> {
   const triggerId = String(row.id);
   const projectId = String(row.project_id);
   const day = Math.floor(input.nowMs / 86_400_000);
+  const skip = async (status: EventTriggerRunStatus, reason: string): Promise<FireOutcome> => {
+    await recordTriggerRun(store, {
+      triggerId,
+      projectId,
+      dedupKey: input.dedupKey,
+      eventType: input.eventType,
+      deliveryId: input.deliveryId,
+      taskId: null,
+      status,
+      reason,
+      facts: input.facts,
+      nowMs: input.nowMs,
+    });
+    return { createdTaskId: null, status, reason };
+  };
 
   // 1. Idempotency check: same (trigger_id, dedup_key) never fires twice.
-  const existingRun = store.get(
-    'SELECT status, task_id, reason FROM project_event_trigger_runs WHERE trigger_id=? AND dedup_key=?',
-    triggerId,
-    input.dedupKey,
-  );
+  const [existingRun] = await sql`SELECT status, task_id, reason FROM project_event_trigger_runs
+    WHERE trigger_id=${triggerId} AND dedup_key=${input.dedupKey}`;
   if (existingRun) {
     return {
       createdTaskId: null,
@@ -199,118 +244,63 @@ function fireSingleTrigger(
 
   // 2. Anti-self-recursion guardrail: always block direct self-triggering, and exclude bot-dispatched runs when enabled.
   if (input.botDispatchMatch && (input.botDispatchMatch.matched_by === 'self_trigger' || spec.guardrails.exclude_bot_dispatched)) {
-    const reason = `bot_dispatched:${input.botDispatchMatch.dispatch_id} (${input.botDispatchMatch.matched_by})`;
-    recordTriggerRun(store, {
-      triggerId,
-      projectId,
-      dedupKey: input.dedupKey,
-      eventType: input.eventType,
-      deliveryId: input.deliveryId,
-      taskId: null,
-      status: 'skipped_bot_dispatched',
-      reason,
-      facts: input.facts,
-      nowMs: input.nowMs,
-    });
-    return { createdTaskId: null, status: 'skipped_bot_dispatched', reason };
+    return skip('skipped_bot_dispatched', `bot_dispatched:${input.botDispatchMatch.dispatch_id} (${input.botDispatchMatch.matched_by})`);
   }
 
   // 3. Re-verify project enabled + service principal delegation live.
   try {
-    verifyTriggerExecutionActor(store, row, spec);
+    await verifyTriggerExecutionActor(store, row, spec);
   } catch (err) {
     const code = reasonCodeOf(err);
-    const status: EventTriggerRunStatus = code === 'event_trigger_project_disabled' ? 'skipped_disabled' : 'skipped_auth';
-    recordTriggerRun(store, {
-      triggerId,
-      projectId,
-      dedupKey: input.dedupKey,
-      eventType: input.eventType,
-      deliveryId: input.deliveryId,
-      taskId: null,
-      status,
-      reason: code,
-      facts: input.facts,
-      nowMs: input.nowMs,
-    });
-    return { createdTaskId: null, status, reason: code };
+    return skip(code === 'event_trigger_project_disabled' ? 'skipped_disabled' : 'skipped_auth', code);
   }
 
-  // 4. Cooldown guardrail.
+  // 4. Cooldown guardrail, from the locked row: an earlier firing's last_triggered_at has committed.
   const lastAt = row.last_triggered_at != null ? Number(row.last_triggered_at) : 0;
   if (lastAt > 0 && spec.guardrails.cooldown_ms > 0 && input.nowMs - lastAt < spec.guardrails.cooldown_ms) {
     const remainingMs = spec.guardrails.cooldown_ms - (input.nowMs - lastAt);
-    const reason = `cooldown_active (${Math.ceil(remainingMs / 1000)}s remaining)`;
-    recordTriggerRun(store, {
-      triggerId,
-      projectId,
-      dedupKey: input.dedupKey,
-      eventType: input.eventType,
-      deliveryId: input.deliveryId,
-      taskId: null,
-      status: 'skipped_cooldown',
-      reason,
-      facts: input.facts,
-      nowMs: input.nowMs,
-    });
-    return { createdTaskId: null, status: 'skipped_cooldown', reason };
+    return skip('skipped_cooldown', `cooldown_active (${Math.ceil(remainingMs / 1000)}s remaining)`);
   }
 
   // 5. Daily budget guardrail.
-  const usedToday = Number(
-    store.get(
-      "SELECT COUNT(*) AS count FROM project_event_trigger_runs WHERE trigger_id=? AND day=? AND status='created'",
-      triggerId,
-      day,
-    )?.count ?? 0,
-  );
+  const [budget] = await sql`SELECT count(*)::int AS count FROM project_event_trigger_runs
+    WHERE trigger_id=${triggerId} AND day=${day} AND status='created'`;
+  const usedToday = Number(budget?.count ?? 0);
   if (usedToday >= spec.guardrails.max_runs_per_day) {
-    const reason = `daily_budget_exhausted (${usedToday}/${spec.guardrails.max_runs_per_day})`;
-    recordTriggerRun(store, {
-      triggerId,
-      projectId,
-      dedupKey: input.dedupKey,
-      eventType: input.eventType,
-      deliveryId: input.deliveryId,
-      taskId: null,
-      status: 'skipped_budget',
-      reason,
-      facts: input.facts,
-      nowMs: input.nowMs,
-    });
-    return { createdTaskId: null, status: 'skipped_budget', reason };
+    return skip('skipped_budget', `daily_budget_exhausted (${usedToday}/${spec.guardrails.max_runs_per_day})`);
   }
 
   // 6. Concurrency / overlap guardrail.
-  const activeCount = activeTriggerTaskCount(store, triggerId);
+  const activeCount = await activeTriggerTaskCount(store, triggerId);
   if (activeCount >= spec.guardrails.concurrency && spec.guardrails.overlap_policy === 'skip') {
-    const reason = `concurrency_busy (${activeCount}/${spec.guardrails.concurrency})`;
-    recordTriggerRun(store, {
+    return skip('skipped_overlap', `concurrency_busy (${activeCount}/${spec.guardrails.concurrency})`);
+  }
+
+  // 7. Create generic task.request with structured trigger context & narrow write grants. A task that has the run's unique
+  // key but no run (pruned, or from a version that committed the task before its run) gets the run recorded, not a twin.
+  const uniqueKey = `${projectId}:event_trigger:${triggerId}:${input.dedupKey}`;
+  const [known] = await sql`SELECT id FROM tasks WHERE unique_key=${uniqueKey}`;
+  if (known) {
+    await recordTriggerRun(store, {
       triggerId,
       projectId,
       dedupKey: input.dedupKey,
       eventType: input.eventType,
       deliveryId: input.deliveryId,
-      taskId: null,
-      status: 'skipped_overlap',
-      reason,
+      taskId: String(known.id),
+      status: 'created',
+      reason: 'duplicate_task_key',
       facts: input.facts,
       nowMs: input.nowMs,
     });
-    return { createdTaskId: null, status: 'skipped_overlap', reason };
-  }
-
-  // 7. Create generic task.request with structured trigger context & narrow write grants.
-  const uniqueKey = `${projectId}:event_trigger:${triggerId}:${input.dedupKey}`;
-  if (store.get('SELECT 1 FROM tasks WHERE unique_key=?', uniqueKey)) {
     return { createdTaskId: null, status: 'created', reason: 'duplicate_task_key' };
   }
 
   // Only grant writes currently allowed by project ceiling (narrowing gracefully if ceiling dropped after rule save).
-  const initialWrites = spec.task.writes.filter(w => !projectRefusal(store, projectId, w));
+  const policy = await readPolicy(store, projectId);
+  const initialWrites = spec.task.writes.filter(w => !projectRefusal(store, projectId, w, policy));
   const boardRules = Array.isArray(spec.task.board_data_rule_ids)
-    ? spec.task.board_data_rule_ids
-        .map(id => getBoardTaskDataRule(store, projectId, id))
+    ? (await Promise.all(spec.task.board_data_rule_ids.map(id => getBoardTaskDataRule(store, projectId, id))))
         .filter((r): r is NonNullable<typeof r> => Boolean(r && r.enabled))
     : [];
 
@@ -372,52 +362,31 @@ function fireSingleTrigger(
 
   const taskId = randomId();
   const nowIso = new Date(input.nowMs).toISOString();
-  store.run(
-    `INSERT INTO tasks(id, repository_id, kind, status, summary, unique_key, input, object_number, head_sha, source_delivery_id, next_run_at, created_at, updated_at)
-     VALUES(?, ?, 'task.request', 'queued', ?, ?, ?, NULL, ?, ?, 0, ?, ?)`,
-    taskId,
-    projectId,
-    summary,
-    uniqueKey,
-    storedInput(store, taskPayload, projectId),
-    headSha,
-    input.deliveryId,
-    nowIso,
-    nowIso,
-  );
+  if (!await insertTask(store, {
+    id: taskId, repository_id: projectId, kind: 'task.request', status: 'queued', summary, unique_key: uniqueKey,
+    input: await storedInput(store, taskPayload, projectId), head_sha: headSha, source_delivery_id: input.deliveryId,
+    created_at: nowIso, updated_at: nowIso,
+  }, { ignoreConflict: true })) {
+    // Unreachable while the trigger's row lock is held (the unique key was free above); kept as the insert's contract.
+    return { createdTaskId: null, status: 'created', reason: 'duplicate_task_key' };
+  }
   const records = new TaskRecords(store);
-  records.contract(taskId, contract as any);
-  store.run(
-    'UPDATE tasks SET input=? WHERE id=?',
-    storedInput(store, { ...taskPayload, contract: records.get(taskId).contract }, projectId),
-    taskId,
-  );
-  setGrant(store, { id: taskId, repository_id: projectId }, initialWrites, `service:${row.actor_id}`, `event_trigger:${triggerId}`);
-  store.run(
-    'INSERT INTO task_authorizations VALUES(?, ?, ?, ?, ?)',
-    taskId,
-    row.actor_id,
-    row.tenant_id,
-    projectId,
-    'tasks.write',
-  );
-  captureTaskConfiguration(store, taskId);
-  store.run(
-    'INSERT INTO task_logs(id, task_id, content, created_at) VALUES(?, ?, ?, ?)',
-    randomId(),
-    taskId,
-    JSON.stringify({
-      type: 'queued',
-      repository_id: projectId,
-      trigger_id: triggerId,
-      trigger_name: spec.name,
-      event: input.eventType,
-      detail: `事件触发器「${spec.name}」命中 ${input.eventType}，已排队创建 AI 分析任务…`,
-    }),
-    nowIso,
-  );
+  await records.contract(taskId, contract as any);
+  await updateTask(store, taskId, { input: await storedInput(store, { ...taskPayload, contract: (await records.get(taskId)).contract }, projectId) });
+  await setGrant(store, { id: taskId, repository_id: projectId }, initialWrites, `service:${row.actor_id}`, `event_trigger:${triggerId}`);
+  await sql`INSERT INTO task_authorizations (task_id, principal_id, tenant_id, project_id, capability)
+    VALUES (${taskId}, ${String(row.actor_id)}, ${String(row.tenant_id)}, ${projectId}, 'tasks.write')`;
+  await captureTaskConfiguration(store, taskId);
+  await insertTaskLog(store, { id: taskId, repository_id: projectId }, JSON.stringify({
+    type: 'queued',
+    repository_id: projectId,
+    trigger_id: triggerId,
+    trigger_name: spec.name,
+    event: input.eventType,
+    detail: `事件触发器「${spec.name}」命中 ${input.eventType}，已排队创建 AI 分析任务…`,
+  }), nowIso);
 
-  recordTriggerRun(store, {
+  await recordTriggerRun(store, {
     triggerId,
     projectId,
     dedupKey: input.dedupKey,
@@ -429,9 +398,9 @@ function fireSingleTrigger(
     facts: input.facts,
     nowMs: input.nowMs,
   });
-  store.run('UPDATE project_event_triggers SET last_triggered_at=? WHERE id=?', input.nowMs, triggerId);
+  await sql`UPDATE project_event_triggers SET last_triggered_at=${input.nowMs} WHERE id=${triggerId}`;
   store.audit(`service:${row.actor_id}`, 'event_trigger.fired', `${triggerId} -> task:${taskId} (${input.dedupKey})`, projectId);
-  notifyEngine();
+  await store.pg.afterCommit(notifyEngine);
   return { createdTaskId: taskId, status: 'created', reason: null };
 }
 
@@ -561,29 +530,25 @@ export interface EvaluateTriggersResult {
 
 /**
  * Evaluates active project event triggers for an accepted GitHub webhook delivery
- * (`workflow_run` or `workflow_job`). Must run inside the webhook delivery's SQLite transaction.
+ * (`workflow_run` or `workflow_job`), before the delivery's own transaction: the tasks it creates commit in PostgreSQL,
+ * and a retried delivery finds them again by trigger and dedup key.
  */
-export function evaluateWebhookEventTriggers(
+export async function evaluateWebhookEventTriggers(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   deliveryId: string | null,
   options: { now?: number } = {},
-): EvaluateTriggersResult {
+): Promise<EvaluateTriggersResult> {
   const result: EvaluateTriggersResult = { matched: 0, createdTaskIds: [], skipped: [] };
   if (event !== 'workflow_run' && event !== 'workflow_job') return result;
   const nowMs = options.now ?? Date.now();
   if (event === 'workflow_run') {
-    recordWorkflowRunMetadata(store, repositoryId, event, payload, nowMs);
+    await recordWorkflowRunMetadata(store, repositoryId, event, payload, nowMs);
   }
-  if (!store.hasTable('project_event_triggers')) return result;
 
-  const rows = store.all(
-    "SELECT * FROM project_event_triggers WHERE project_id=? AND state='active' AND event_type=? ORDER BY created_at ASC, id ASC",
-    repositoryId,
-    event,
-  );
+  const rows = await activeTriggers(store, repositoryId, event);
   if (!rows.length) return result;
 
   const payloadObj = payload as any;
@@ -591,121 +556,120 @@ export function evaluateWebhookEventTriggers(
   const webhookRunId = Number.isSafeInteger(Number(webhookRunIdRaw)) && Number(webhookRunIdRaw) > 0
     ? Number(webhookRunIdRaw)
     : null;
-  const scheduleGuardFallback = findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
+  const scheduleGuardFallback = await findScheduleGuardFallbackByRunId(store, repositoryId, webhookRunId);
   const resolvedJobMeta = event === 'workflow_job'
-    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
     : null;
 
   // Resolve bot-dispatched status once per webhook delivery (and backfill run_id if correlated).
-  let botMatchResolved = false;
-  let botDispatchMatch: ReturnType<typeof matchBotDispatchedWebhook> = null;
-  const getBotMatch = () => {
-    if (scheduleGuardFallback) return null;
-    if (!botMatchResolved) {
-      botMatchResolved = true;
-      botDispatchMatch = matchBotDispatchedWebhook(store, repositoryId, event, payload, nowMs);
-    }
-    return botDispatchMatch;
+  let botMatch: Promise<BotDispatchMatch> | null = null;
+  const getBotMatch = (): Promise<BotDispatchMatch> => {
+    if (scheduleGuardFallback) return Promise.resolve(null);
+    botMatch ??= matchBotDispatchedWebhook(store, repositoryId, event, payload, nowMs);
+    return botMatch;
   };
+  const match = (spec: EventTriggerSpec) => matchWebhookTrigger(spec, event, payload, scheduleGuardFallback, resolvedJobMeta);
 
-  for (const row of rows) {
-    let spec: EventTriggerSpec;
-    try {
-      spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
-    } catch {
-      continue;
-    }
-    if (!spec.enabled) continue;
-    const hit = matchWebhookTrigger(spec, event, payload, scheduleGuardFallback, resolvedJobMeta);
-    if (!hit) continue;
-    result.matched++;
-
-    const outcome = fireSingleTrigger(store, row, spec, {
-      dedupKey: hit.dedupKey,
+  // Each trigger fires in its own transaction (a delivery's webhook processing has none around this).
+  for (const { row, spec } of rows) {
+    if (!match(spec)) continue;
+    // Resolved before the trigger's lock is taken; inside it only a spec that changed meanwhile asks again.
+    if (spec.guardrails.exclude_bot_dispatched) await getBotMatch();
+    const outcome = await fireSingleTrigger(store, String(row.id), {
       eventType: event,
       deliveryId,
-      facts: hit.facts,
-      botDispatchMatch: spec.guardrails.exclude_bot_dispatched ? getBotMatch() : null,
+      match,
+      bot: locked => locked.guardrails.exclude_bot_dispatched ? getBotMatch() : null,
       nowMs,
     });
-    if (outcome.createdTaskId) {
-      result.createdTaskIds.push(outcome.createdTaskId);
-    } else if (outcome.status !== 'created') {
-      result.skipped.push({ triggerId: String(row.id), status: outcome.status, reason: outcome.reason });
-    }
+    collectOutcome(result, String(row.id), outcome);
   }
   return result;
+}
+
+/** A project's enabled active triggers for an event, oldest first so that concurrent evaluations lock them in one order. */
+async function activeTriggers(store: Store, projectId: string, eventType: string): Promise<Array<{ row: Row; spec: EventTriggerSpec }>> {
+  const rows = await oldSql(store.pg).all(
+    "SELECT * FROM project_event_triggers WHERE project_id=? AND state='active' AND event_type=? ORDER BY created_at ASC, id ASC",
+    projectId,
+    eventType,
+  );
+  const triggers: Array<{ row: Row; spec: EventTriggerSpec }> = [];
+  for (const row of rows) {
+    try {
+      const spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
+      if (spec.enabled) triggers.push({ row, spec });
+    } catch { /* an unreadable spec never fires */ }
+  }
+  return triggers;
+}
+
+function collectOutcome(result: EvaluateTriggersResult, triggerId: string, outcome: FireOutcome | null): void {
+  if (!outcome) return;
+  result.matched++;
+  if (outcome.createdTaskId) {
+    result.createdTaskIds.push(outcome.createdTaskId);
+  } else if (outcome.status !== 'created') {
+    result.skipped.push({ triggerId, status: outcome.status, reason: outcome.reason });
+  }
 }
 
 /**
  * Evaluates active `board_data.uploaded` project event triggers when data is written via
  * GitHub Actions OIDC ingest or an authorized task's `write_board_data`.
  */
-export function evaluateBoardDataUploadedTriggers(
+export async function evaluateBoardDataUploadedTriggers(
   store: Store,
   notice: BoardDataUploadedTriggerEvent,
-): EvaluateTriggersResult {
+): Promise<EvaluateTriggersResult> {
   const result: EvaluateTriggersResult = { matched: 0, createdTaskIds: [], skipped: [] };
-  if (!store.hasTable('project_event_triggers')) return result;
-
-  const rows = store.all(
-    "SELECT * FROM project_event_triggers WHERE project_id=? AND state='active' AND event_type='board_data.uploaded' ORDER BY created_at ASC, id ASC",
-    notice.repository_id,
-  );
+  const rows = await activeTriggers(store, notice.repository_id, 'board_data.uploaded');
   if (!rows.length) return result;
 
   const pathMatchesPrefix = (p: string, prefix: string): boolean => p === prefix || p.startsWith(`${prefix}/`);
-
-  for (const row of rows) {
-    let spec: EventTriggerSpec;
-    try {
-      spec = JSON.parse(String(row.spec)) as EventTriggerSpec;
-    } catch {
-      continue;
-    }
-    if (!spec.enabled) continue;
+  const facts: Record<string, unknown> = {
+    event: 'board_data.uploaded',
+    upload_id: notice.upload_id,
+    source: notice.source,
+    rule_id: notice.rule_id,
+    rule_name: notice.rule_name,
+    paths: notice.paths,
+    total_bytes: notice.total_bytes,
+    sha256: notice.sha256,
+    ...(notice.task_id ? { source_task_id: notice.task_id } : {}),
+    ...(notice.workflow_ref ? { workflow_ref: notice.workflow_ref } : {}),
+    ...(notice.git_ref ? { git_ref: notice.git_ref } : {}),
+    ...(notice.commit_sha ? { head_sha: notice.commit_sha } : {}),
+    ...(notice.event_name ? { trigger_event: notice.event_name } : {}),
+    ...(notice.run_id ? { run_id: Number(notice.run_id) || notice.run_id } : {}),
+    ...(notice.run_attempt ? { run_attempt: Number(notice.run_attempt) || notice.run_attempt } : {}),
+    ...(notice.actor ? { actor: notice.actor } : {}),
+  };
+  const match = (spec: EventTriggerSpec): TriggerHit | null => {
     const sources = spec.filters.sources?.length ? spec.filters.sources : ['oidc'];
-    if (!sources.includes(notice.source)) continue;
-    if (spec.filters.rule_ids?.length && !spec.filters.rule_ids.includes(notice.rule_id)) continue;
-    if (spec.filters.path_prefix && !notice.paths.some(p => pathMatchesPrefix(p, spec.filters.path_prefix!))) continue;
+    if (!sources.includes(notice.source)) return null;
+    if (spec.filters.rule_ids?.length && !spec.filters.rule_ids.includes(notice.rule_id)) return null;
+    if (spec.filters.path_prefix && !notice.paths.some(p => pathMatchesPrefix(p, spec.filters.path_prefix!))) return null;
+    return { dedupKey: `board_data:${notice.upload_id}`, facts };
+  };
 
+  // Inside the caller's transaction (the upload's receipt) each trigger is a savepoint of it, so the tasks commit with
+  // the upload that caused them.
+  for (const { row, spec } of rows) {
+    if (!match(spec)) continue;
+    const triggerId = String(row.id);
     // Hard anti-self-recursion: a task created by trigger X writing board data NEVER re-triggers X.
-    const selfTriggered = Boolean(notice.source_trigger_id && notice.source_trigger_id === String(row.id));
-    result.matched++;
-    const facts: Record<string, unknown> = {
-      event: 'board_data.uploaded',
-      upload_id: notice.upload_id,
-      source: notice.source,
-      rule_id: notice.rule_id,
-      rule_name: notice.rule_name,
-      paths: notice.paths,
-      total_bytes: notice.total_bytes,
-      sha256: notice.sha256,
-      ...(notice.task_id ? { source_task_id: notice.task_id } : {}),
-      ...(notice.workflow_ref ? { workflow_ref: notice.workflow_ref } : {}),
-      ...(notice.git_ref ? { git_ref: notice.git_ref } : {}),
-      ...(notice.commit_sha ? { head_sha: notice.commit_sha } : {}),
-      ...(notice.event_name ? { trigger_event: notice.event_name } : {}),
-      ...(notice.run_id ? { run_id: Number(notice.run_id) || notice.run_id } : {}),
-      ...(notice.run_attempt ? { run_attempt: Number(notice.run_attempt) || notice.run_attempt } : {}),
-      ...(notice.actor ? { actor: notice.actor } : {}),
-    };
-
-    const outcome = fireSingleTrigger(store, row, spec, {
-      dedupKey: `board_data:${notice.upload_id}`,
+    const selfTriggered = Boolean(notice.source_trigger_id && notice.source_trigger_id === triggerId);
+    const outcome = await fireSingleTrigger(store, triggerId, {
       eventType: 'board_data.uploaded',
       deliveryId: null,
-      facts,
-      botDispatchMatch: selfTriggered
+      match,
+      bot: () => selfTriggered
         ? { dispatch_id: notice.upload_id, task_id: notice.task_id ?? null, trigger_id: notice.source_trigger_id ?? null, matched_by: 'self_trigger' }
         : null,
       nowMs: notice.created_at_ms,
     });
-    if (outcome.createdTaskId) {
-      result.createdTaskIds.push(outcome.createdTaskId);
-    } else if (outcome.status !== 'created') {
-      result.skipped.push({ triggerId: String(row.id), status: outcome.status, reason: outcome.reason });
-    }
+    collectOutcome(result, triggerId, outcome);
   }
   return result;
 }

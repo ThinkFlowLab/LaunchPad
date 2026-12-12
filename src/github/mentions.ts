@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import { onboardingObject } from '../onboarding/settings.js';
 
 export const DEFAULT_BOT_MENTION_NAMES = 'bot,agent-ci-infra-bot';
 
@@ -16,63 +17,47 @@ export function stripBotSuffix(login: string): string {
   return login.trim().replace(/\[bot\]$/i, '').trim();
 }
 
-/**
- * Persists an account's GitHub login (and optional numeric actor ID) into `github_actors` as early as possible
- * (during onboarding, App permission check, installation sync, or live GitHub client identification).
- * Never overwrites an existing non-empty numeric `actor_id` with an empty string.
- */
-export function recordAccountActor(store: Store, accountId: string, login: string, actorId = ''): void {
-  const id = String(accountId || '').trim();
-  const cleanLogin = String(login || '').trim();
-  const cleanActorId = String(actorId || '').trim();
-  if (!id || !cleanLogin || !store.hasTable('github_actors')) return;
-  const now = new Date().toISOString();
-  store.run(
-    `INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES(?,?,?,?)
-     ON CONFLICT(account_id) DO UPDATE SET
-       actor_id=CASE WHEN excluded.actor_id<>'' THEN excluded.actor_id ELSE github_actors.actor_id END,
-       login=excluded.login,
-       updated_at=excluded.updated_at
-     WHERE (excluded.actor_id<>'' AND github_actors.actor_id<>excluded.actor_id)
-       OR github_actors.login<>excluded.login`,
-    id,
-    cleanActorId,
-    cleanLogin,
-    now,
-  );
-}
+export type ActorSummary = { actor_login: string | null; app_slug: string | null };
 
-/** Resolves the persisted GitHub login and App slug for a single account. */
-export function accountActorSummary(store: Store, accountId: string, accountType?: string): { actor_login: string | null; app_slug: string | null } {
-  const id = String(accountId || '').trim();
-  if (!id) return { actor_login: null, app_slug: null };
-  const type = accountType ?? (store.hasTable('accounts') ? String(store.get('SELECT type FROM accounts WHERE id=?', id)?.type || '') : '');
-  const actorRow = store.hasTable('github_actors')
-    ? store.get('SELECT login FROM github_actors WHERE account_id=?', id)
-    : undefined;
-  let actorLogin = typeof actorRow?.login === 'string' && actorRow.login.trim() ? actorRow.login.trim() : null;
+/** The GitHub login and App slug of an account from its recorded actor login, or the onboarding App before its first sync. */
+function actorSummary(store: Store, id: string, type: string, login: unknown): ActorSummary {
+  let actorLogin = typeof login === 'string' && login.trim() ? login.trim() : null;
   let appSlug: string | null = null;
   if (type === 'github_app') {
     if (actorLogin) {
       const stripped = stripBotSuffix(actorLogin);
       if (stripped) appSlug = stripped;
     }
-    if (!appSlug && store.hasTable('settings')) {
-      const raw = store.get("SELECT value FROM settings WHERE key='onboarding.app'")?.value;
-      if (typeof raw === 'string' && raw) {
-        try {
-          const parsed = JSON.parse(raw) as { account_id?: unknown; slug?: unknown };
-          if (String(parsed?.account_id || '') === id && typeof parsed?.slug === 'string' && parsed.slug.trim()) {
-            appSlug = stripBotSuffix(parsed.slug);
-            actorLogin ??= `${appSlug}[bot]`;
-          }
-        } catch {
-          /* Ignore malformed onboarding.app setting. */
-        }
+    if (!appSlug) {
+      const parsed = onboardingObject(store, 'app');
+      if (String(parsed?.account_id || '') === id && typeof parsed?.slug === 'string' && parsed.slug.trim()) {
+        appSlug = stripBotSuffix(parsed.slug);
+        actorLogin ??= `${appSlug}[bot]`;
       }
     }
   }
   return { actor_login: actorLogin, app_slug: appSlug };
+}
+
+/** The persisted GitHub login and App slug of some accounts (their types as listed), read from PostgreSQL in one query. */
+export async function accountActorSummaries(store: Store, accounts: readonly { id?: unknown; type?: unknown }[]): Promise<Map<string, ActorSummary>> {
+  const ids = [...new Set(accounts.map(account => String(account.id || '').trim()).filter(Boolean))];
+  const logins = new Map<string, unknown>();
+  if (ids.length) for (const row of await store.pg.sql`SELECT account_id, login FROM github_actors WHERE account_id = ANY(${ids}::text[])`)
+    logins.set(String(row.account_id), row.login);
+  return new Map(accounts.map(account => {
+    const id = String(account.id || '').trim();
+    return [id, id ? actorSummary(store, id, String(account.type || ''), logins.get(id)) : { actor_login: null, app_slug: null }];
+  }));
+}
+
+/** Resolves the persisted GitHub login and App slug for a single account. */
+export async function accountActorSummary(store: Store, accountId: string, accountType?: string): Promise<ActorSummary> {
+  const id = String(accountId || '').trim();
+  if (!id) return { actor_login: null, app_slug: null };
+  const [row] = await store.pg.sql`SELECT a.type, g.login FROM (VALUES (${id}::text)) AS k(id) LEFT JOIN accounts a ON a.id = k.id
+    LEFT JOIN github_actors g ON g.account_id = k.id`;
+  return actorSummary(store, id, accountType ?? String(row?.type || ''), row?.login);
 }
 
 /**
@@ -81,7 +66,7 @@ export function accountActorSummary(store: Store, accountId: string, accountType
  * - Otherwise preserves configured global mention names (default `bot,agent-ci-infra-bot`) and merges the repository's
  *   bound GitHub account handle (GitHub App slug without `[bot]`, or bot_account login), deduplicated case-insensitively.
  */
-export function resolveMentionSpec(store?: Store, repositoryId?: string): ResolvedMentionSpec {
+export async function resolveMentionSpec(store?: Store, repositoryId?: string): Promise<ResolvedMentionSpec> {
   const configured = process.env.BOT_MENTION_NAMES ?? DEFAULT_BOT_MENTION_NAMES;
   if (configured.trim().toLowerCase() === 'off') return { names: [], appSlug: null };
   const names: string[] = [];
@@ -97,16 +82,12 @@ export function resolveMentionSpec(store?: Store, repositoryId?: string): Resolv
   for (const part of configured.split(',')) add(part);
 
   let appSlug: string | null = null;
-  if (store && repositoryId && store.hasTable('repositories') && store.hasTable('accounts')) {
-    const bound = store.get(
-      `SELECT r.account_id, a.type
-       FROM repositories r
-       JOIN accounts a ON a.id = r.account_id
-       WHERE r.id = ?`,
-      repositoryId,
-    );
+  if (store && repositoryId) {
+    // The repository's account and its recorded actor, in one read.
+    const [bound] = await store.pg.sql`SELECT r.account_id, a.type, g.login FROM repositories r JOIN accounts a ON a.id = r.account_id
+      LEFT JOIN github_actors g ON g.account_id = r.account_id WHERE r.id = ${repositoryId}`;
     if (bound?.account_id) {
-      const summary = accountActorSummary(store, String(bound.account_id), String(bound.type || ''));
+      const summary = actorSummary(store, String(bound.account_id), String(bound.type || ''), bound.login);
       if (String(bound.type) === 'github_app') {
         if (summary.app_slug) {
           appSlug = summary.app_slug;
@@ -121,8 +102,8 @@ export function resolveMentionSpec(store?: Store, repositoryId?: string): Resolv
 }
 
 /** Canonical list of `@` mention names active for a repository (shared by webhook matching and Manager UI). */
-export function resolveMentionNames(store?: Store, repositoryId?: string): string[] {
-  return resolveMentionSpec(store, repositoryId).names;
+export async function resolveMentionNames(store?: Store, repositoryId?: string): Promise<string[]> {
+  return (await resolveMentionSpec(store, repositoryId)).names;
 }
 
 /**

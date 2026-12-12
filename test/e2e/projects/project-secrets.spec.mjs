@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
-import { session } from '../../../dist/app/auth.js';
+import { createSession } from '../../../dist/identity/users.js';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function login(page, f, path, username = 'administrator', password = f.password) {
   await page.goto(f.h.admin + path);
@@ -86,14 +87,14 @@ test('project secrets page manages environments, pending values, secret rotation
     expect(await page.content()).not.toContain(secretPendingFilled);
 
     // 4. Rotate existing secret DEPLOY_TOKEN and verify ciphertext changes in DB while never appearing in DOM/API.
-    const sealedBefore = f.h.store.get("SELECT value_sealed FROM project_secret_variables WHERE repository_id='101' AND name='DEPLOY_TOKEN'").value_sealed;
+    const sealedBefore = copyGet(f.h.store, "SELECT value_sealed FROM project_secret_variables WHERE repository_id='101' AND name='DEPLOY_TOKEN'").value_sealed;
     const deployRow = envCard.locator('tr[data-var-name="DEPLOY_TOKEN"]');
     await deployRow.getByRole('button', { name: /轮换密钥/ }).click();
     const rotateForm = envCard.locator('.secret-inline-editor form');
     await rotateForm.locator('input[name="var_value"]').fill(secretRotated);
     await rotateForm.getByRole('button', { name: '保存修改', exact: true }).click();
     await expect(page.locator('.secrets-header-card .flash')).toContainText('已轮换密钥 DEPLOY_TOKEN');
-    const sealedAfter = f.h.store.get("SELECT value_sealed FROM project_secret_variables WHERE repository_id='101' AND name='DEPLOY_TOKEN'").value_sealed;
+    const sealedAfter = copyGet(f.h.store, "SELECT value_sealed FROM project_secret_variables WHERE repository_id='101' AND name='DEPLOY_TOKEN'").value_sealed;
     expect(sealedAfter).not.toBe(sealedBefore);
     expect(await page.content()).not.toContain(secretRotated);
 
@@ -152,7 +153,7 @@ test('project secrets page manages environments, pending values, secret rotation
     const roPage = await roContext.newPage();
     try {
       const roLogin = await f.login();
-      const roCred = session(f.h.store, roLogin.result.principal_id, roLogin.result.identity_id);
+      const roCred = await createSession(f.h.store, roLogin.result.principal_id, roLogin.result.identity_id);
       await roContext.addCookies([{ name: 'bot_session', value: roCred.token, url: f.h.admin }]);
       await roPage.goto(f.h.admin + '/#/projects/101/secrets');
       await expect(roPage.getByText('无权管理环境与密钥')).toBeVisible();

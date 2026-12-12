@@ -5,9 +5,9 @@ import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
-import { identityProjection } from '../../../../dist/identity/storage.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import {
   createBoardTaskDataRule,
@@ -18,46 +18,44 @@ import { createBoardExtension } from '../../../../dist/public-board/extensions.j
 import { saveEventTrigger, controlEventTrigger, listEventTriggers, listEventTriggerRuns } from '../../../../dist/triggers/service.js';
 import { evaluateWebhookEventTriggers, evaluateBoardDataUploadedTriggers } from '../../../../dist/triggers/engine.js';
 import { recordWorkflowRunMetadata, resolveWorkflowJobMetadata } from '../../../../dist/triggers/storage.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import {
   executeTaskWorkflowDispatch,
   matchBotDispatchedWebhook,
   recordBotWorkflowDispatch,
   validateWorkflowDispatchPolicy,
-  workflowDispatchStorage,
 } from '../../../../dist/tasks/workflow-dispatch.js';
 import {
   executeTaskSubscriptionTool,
   matchWebhookSubscriptions,
 } from '../../../../dist/tasks/event-subscriptions.js';
 import { grantedWrites, grantView, grantTaskWrites, setGrant } from '../../../../dist/tasks/grants.js';
-import { roleConfiguration } from '../../../../dist/roles/definition.js';
+import { liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { storedInput } from '../../../../dist/storage/payloads.js';
 
-function createFixture(t, ceiling = 'issue') {
+async function createFixture(t, ceiling = 'issue') {
   const boardDir = mkdtempSync(join(tmpdir(), 'ut-ev-trig-'));
   t.after(() => rmSync(boardDir, { recursive: true, force: true }));
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
 
-  store.run(
+  await seed(store,
     "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','bot_account',NULL,?,'2026-12-01T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_fixturetoken1234567890abcdef' }, 'account:acc-1'),
   );
-  store.run("INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-1','openJiuwen-ai/DigitalMate','9001','acc-1')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc-1','repo-1',NULL,'openJiuwen-ai/DigitalMate','9001','openJiuwen-ai',0,1,'2026-12-01T00:00:00Z')");
-  store.run(
+  await seed(store, "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('repo-1','openJiuwen-ai/DigitalMate','9001','acc-1')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES('acc-1','repo-1',NULL,'openJiuwen-ai/DigitalMate','9001','openJiuwen-ai',0,1,'2026-12-01T00:00:00Z')");
+  await seed(store,
     "INSERT INTO policies(repository_id,enabled,development_enabled,capability_ceiling) VALUES('repo-1',1,0,?)",
     ceiling,
   );
-  store.run("INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acc-1','77777','launchpad[bot]','2026-12-01T00:00:00Z')");
-  store.run("INSERT INTO settings(key,value) VALUES('public_board.origin',?)", JSON.stringify({ origin: 'https://boards.example.test', checked_at: '2026-12-01T00:00:00Z' }));
-  store.run("INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision,updated_at,updated_by) VALUES('repo-1',1,1,'{}',1,'2026-12-01T00:00:00Z','u-admin')");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','admin','hash','super_admin',1)");
-  store.run("INSERT INTO project_admin_assignments(user_id,repository_id) VALUES('u-admin','repo-1')");
-  identityProjection(store);
+  await seed(store, "INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('acc-1','77777','launchpad[bot]','2026-12-01T00:00:00Z')");
+  await store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: '2026-12-01T00:00:00Z' });
+  await seed(store, "INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision,updated_at,updated_by) VALUES('repo-1',1,1,'{}',1,'2026-12-01T00:00:00Z','u-admin')");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','admin','hash','super_admin',1)");
+  await seed(store, "INSERT INTO project_admin_assignments(user_id,repository_id) VALUES('u-admin','repo-1')");
   const adminActor = resolvePrincipalActor(store, 'u-admin', 'github.com:9001');
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', 'repo-1');
+  const repo = copyGet(store, 'SELECT * FROM repositories WHERE id=?', 'repo-1');
   return { store, boardDir, adminActor, repo };
 }
 
@@ -110,9 +108,9 @@ function makeWorkflowJobPayload(overrides = {}) {
   };
 }
 
-test('event triggers match workflow_run/workflow_job/board_data.uploaded and enforce dedup, anti-self-recursion, cooldown, daily cap, and concurrency', t => {
-  const { store, adminActor } = createFixture(t, 'issue');
-  const rule = createBoardTaskDataRule(store, 'repo-1', {
+test('event triggers match workflow_run/workflow_job/board_data.uploaded and enforce dedup, anti-self-recursion, cooldown, daily cap, and concurrency', async t => {
+  const { store, adminActor } = await createFixture(t, 'issue');
+  const rule = await createBoardTaskDataRule(store, 'repo-1', {
     name: 'GAIA Analysis',
     path_prefix: 'gaia-analysis',
     allowed_extensions: ['.json', '.md'],
@@ -121,14 +119,14 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   }, 'u-admin');
 
   // Cannot grant pull_request in an event trigger rule.
-  assert.throws(() => saveEventTrigger(store, adminActor, 'repo-1', {
+  await assert.rejects(() => saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'Bad Trigger',
     event: 'workflow_run',
     actor_id: 'auto',
     task: { instruction: 'Nope', writes: ['pull_request'] },
   }), err => err.code === 'invalid_event_trigger_writes');
 
-  const saved = saveEventTrigger(store, adminActor, 'repo-1', {
+  const saved = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA-165 Daily Diagnosis',
     event: 'workflow_run',
     actor_id: 'auto',
@@ -166,25 +164,25 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
 
   // Non-matching branch / event / conclusion are ignored.
   assert.equal(
-    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ head_branch: 'main' }), 'del-1', { now: baseNow }).matched,
+    (await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ head_branch: 'main' }), 'del-1', { now: baseNow })).matched,
     0,
   );
   assert.equal(
-    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ conclusion: 'cancelled' }), 'del-2', { now: baseNow }).matched,
+    (await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ conclusion: 'cancelled' }), 'del-2', { now: baseNow })).matched,
     0,
   );
   assert.equal(
-    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ event: 'push' }), 'del-3', { now: baseNow }).matched,
+    (await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ event: 'push' }), 'del-3', { now: baseNow })).matched,
     0,
   );
 
   // Matching run creates a generic task with narrow grants (NO pull_request) and structured trigger facts.
-  const hit1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1', { now: baseNow });
+  const hit1 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1', { now: baseNow });
   assert.equal(hit1.matched, 1);
   assert.equal(hit1.createdTaskIds.length, 1);
-  const task1 = store.get('SELECT * FROM tasks WHERE id=?', hit1.createdTaskIds[0]);
+  const task1 = copyGet(store, 'SELECT * FROM tasks WHERE id=?', hit1.createdTaskIds[0]);
   assert.equal(task1.kind, 'task.request');
-  assert.deepEqual(grantedWrites(store, task1.id), ['workflow_dispatch', 'board_data']);
+  assert.deepEqual(await grantedWrites(store, task1.id), ['workflow_dispatch', 'board_data']);
   const parsed1 = JSON.parse(task1.input);
   assert.equal(parsed1.trigger.run_id, 50001);
   assert.equal(parsed1.trigger.branch, 'bench-nullius');
@@ -192,29 +190,29 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   assert.deepEqual(parsed1.target, { type: 'branch', ref: 'bench-nullius' });
 
   // Duplicate webhook for same (run_id, run_attempt) is idempotent (no second task).
-  const dup = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1-dup', { now: baseNow + 1000 });
+  const dup = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50001 }), 'del-hit-1-dup', { now: baseNow + 1000 });
   assert.equal(dup.createdTaskIds.length, 0);
 
   // Cooldown blocks a second distinct run within 60s.
-  const cool = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50002 }), 'del-cool', { now: baseNow + 10_000 });
+  const cool = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50002 }), 'del-cool', { now: baseNow + 10_000 });
   assert.equal(cool.createdTaskIds.length, 0);
   assert.equal(cool.skipped[0].status, 'skipped_cooldown');
 
   // Concurrency overlap blocks after cooldown while task1 is still queued or waiting_event.
-  const overlap = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50003 }), 'del-overlap', { now: baseNow + 120_000 });
+  const overlap = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50003 }), 'del-overlap', { now: baseNow + 120_000 });
   assert.equal(overlap.createdTaskIds.length, 0);
   assert.equal(overlap.skipped[0].status, 'skipped_overlap');
 
-  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", task1.id);
-  const overlapWaitingEvent = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50004 }), 'del-overlap-event', { now: baseNow + 125_000 });
+  await seed(store, "UPDATE tasks SET status='waiting_event' WHERE id=?", task1.id);
+  const overlapWaitingEvent = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50004 }), 'del-overlap-event', { now: baseNow + 125_000 });
   assert.equal(overlapWaitingEvent.createdTaskIds.length, 0);
   assert.equal(overlapWaitingEvent.skipped[0].status, 'skipped_overlap');
 
   // Mark task1 completed -> now test anti-self-recursion!
-  store.run("UPDATE tasks SET status='completed' WHERE id=?", task1.id);
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", task1.id);
 
   // Case A: Exact run_id recorded in bot_workflow_dispatches -> skipped_bot_dispatched!
-  recordBotWorkflowDispatch(store, {
+  await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: task1.id,
     triggerId,
@@ -225,7 +223,7 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     runId: 50010,
     dispatchedAtMs: baseNow + 130_000,
   });
-  const selfExact = evaluateWebhookEventTriggers(
+  const selfExact = await evaluateWebhookEventTriggers(
     store,
     'repo-1',
     'workflow_run',
@@ -237,7 +235,7 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   assert.equal(selfExact.skipped[0].status, 'skipped_bot_dispatched');
 
   // Case B: 204 fallback (run_id was NULL at dispatch time) + bot actor -> matched by correlation & backfills run_id!
-  const dispatch204 = recordBotWorkflowDispatch(store, {
+  const dispatch204 = await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: task1.id,
     triggerId,
@@ -248,7 +246,7 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     runId: null,
     dispatchedAtMs: baseNow + 200_000,
   });
-  const self204 = evaluateWebhookEventTriggers(
+  const self204 = await evaluateWebhookEventTriggers(
     store,
     'repo-1',
     'workflow_run',
@@ -263,10 +261,10 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   );
   assert.equal(self204.createdTaskIds.length, 0);
   assert.equal(self204.skipped[0].status, 'skipped_bot_dispatched');
-  assert.equal(store.get('SELECT run_id FROM bot_workflow_dispatches WHERE id=?', dispatch204).run_id, 50011);
+  assert.equal(copyGet(store, 'SELECT run_id FROM bot_workflow_dispatches WHERE id=?', dispatch204).run_id, 50011);
 
   // Case C: Human manual workflow_dispatch MUST NOT be excluded by anti-self-recursion!
-  const humanDispatch = evaluateWebhookEventTriggers(
+  const humanDispatch = await evaluateWebhookEventTriggers(
     store,
     'repo-1',
     'workflow_run',
@@ -280,10 +278,10 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     { now: baseNow + 360_000 },
   );
   assert.equal(humanDispatch.createdTaskIds.length, 1);
-  store.run("UPDATE tasks SET status='completed' WHERE id=?", humanDispatch.createdTaskIds[0]);
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", humanDispatch.createdTaskIds[0]);
 
   // Daily budget cap (2/day reached: task1 + humanDispatch) -> 3rd eligible run skipped_budget!
-  const overBudget = evaluateWebhookEventTriggers(
+  const overBudget = await evaluateWebhookEventTriggers(
     store,
     'repo-1',
     'workflow_run',
@@ -296,15 +294,15 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
 
   // Next day: a parked task (waiting_permission) must NOT permanently jam concurrency overlap.
   const day2 = baseNow + 86_400_000;
-  const day2Run1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50020 }), 'del-day2-1', { now: day2 });
+  const day2Run1 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50020 }), 'del-day2-1', { now: day2 });
   assert.equal(day2Run1.createdTaskIds.length, 1);
-  store.run("UPDATE tasks SET status='waiting_permission', error_code='github_permission_403' WHERE id=?", day2Run1.createdTaskIds[0]);
-  const day2Run2 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50021 }), 'del-day2-2', { now: day2 + 120_000 });
+  await seed(store, "UPDATE tasks SET status='waiting_permission', error_code='github_permission_403' WHERE id=?", day2Run1.createdTaskIds[0]);
+  const day2Run2 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 50021 }), 'del-day2-2', { now: day2 + 120_000 });
   assert.equal(day2Run2.createdTaskIds.length, 1, 'waiting_permission task does not block next trigger event as skipped_overlap');
-  store.run("UPDATE tasks SET status='completed' WHERE id=?", day2Run2.createdTaskIds[0]);
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", day2Run2.createdTaskIds[0]);
 
   // workflow_job trigger matching.
-  const jobTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+  const jobTrig = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Job Failure',
     event: 'workflow_job',
     actor_id: 'auto',
@@ -314,13 +312,13 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     guardrails: { cooldown_ms: 0 },
     task: { instruction: 'Diagnose job failure' },
   });
-  const jobHit = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload(), 'del-job-1', { now: baseNow + 600_000 });
+  const jobHit = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload(), 'del-job-1', { now: baseNow + 600_000 });
   assert.equal(jobHit.createdTaskIds.length, 1);
-  const jobTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', jobHit.createdTaskIds[0]).input);
+  const jobTask = JSON.parse(copyGet(store, 'SELECT input FROM tasks WHERE id=?', jobHit.createdTaskIds[0]).input);
   assert.equal(jobTask.trigger.job_name, 'bench-gaia-release');
 
   // board_data.uploaded trigger matching + unconditional self-trigger block!
-  const boardTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+  const boardTrig = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'On Board Upload',
     event: 'board_data.uploaded',
     actor_id: 'auto',
@@ -331,7 +329,7 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
     task: { instruction: 'React to new board data' },
   });
   // Self-triggered write from the same trigger MUST be blocked even when exclude_bot_dispatched is false.
-  const selfBoard = evaluateBoardDataUploadedTriggers(store, {
+  const selfBoard = await evaluateBoardDataUploadedTriggers(store, {
     repository_id: 'repo-1',
     upload_id: 'btw_self_1',
     source: 'task',
@@ -348,7 +346,7 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   assert.equal(selfBoard.skipped[0].status, 'skipped_bot_dispatched');
 
   // External OIDC upload fires cleanly!
-  const oidcBoard = evaluateBoardDataUploadedTriggers(store, {
+  const oidcBoard = await evaluateBoardDataUploadedTriggers(store, {
     repository_id: 'repo-1',
     upload_id: 'bup_oidc_1',
     source: 'oidc',
@@ -363,31 +361,31 @@ test('event triggers match workflow_run/workflow_job/board_data.uploaded and enf
   assert.equal(oidcBoard.createdTaskIds.length, 1);
 
   // Pause & list checks.
-  controlEventTrigger(store, adminActor, 'repo-1', 'pause', jobTrig.trigger.id);
-  const listed = listEventTriggers(store, 'repo-1');
+  await controlEventTrigger(store, adminActor, 'repo-1', 'pause', jobTrig.trigger.id);
+  const listed = await listEventTriggers(store, 'repo-1');
   assert.equal(listed.triggers.length, 3);
   assert.equal(listed.triggers.find(x => x.id === jobTrig.trigger.id).state, 'paused');
-  assert.ok(listEventTriggerRuns(store, 'repo-1', { triggerId }).runs.length >= 5);
+  assert.ok((await listEventTriggerRuns(store, 'repo-1', { triggerId })).runs.length >= 5);
 });
 
 test('controlled dispatch_workflow works at issue ceiling without develop, enforces allowlist/budget/idempotency/secret-refusal, and blocks AI role self-grant', async t => {
-  const { store, repo } = createFixture(t, 'issue');
+  const { store, repo } = await createFixture(t, 'issue');
 
   // Verify AI roles cannot grant workflow_dispatch or board_data via grant_writes or see them in grantView.
-  const managerPerms = roleConfiguration(store, 'repo-1').roles.find(r => r.role_id === 'manager').permissions;
-  store.run(
+  const managerPerms = (await liveRoleConfiguration(store, 'repo-1')).roles.find(r => r.role_id === 'manager').permissions;
+  await seed(store,
     "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-plain','repo-1','task.request','running','Plain','{}')",
   );
-  setGrant(store, { id: 't-plain', repository_id: 'repo-1' }, [], 'user:u-admin', 'init');
-  const view = grantView(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), [managerPerms]);
+  await setGrant(store, { id: 't-plain', repository_id: 'repo-1' }, [], 'user:u-admin', 'init');
+  const view = await grantView(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', 't-plain'), [managerPerms]);
   assert.ok(!view.grantable.includes('workflow_dispatch'));
   assert.ok(!view.grantable.includes('board_data'));
-  assert.throws(
-    () => grantTaskWrites(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['board_data'], reason: 'escalate' }, 'role:manager', [managerPerms]),
+  await assert.rejects(
+    () => grantTaskWrites(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['board_data'], reason: 'escalate' }, 'role:manager', [managerPerms]),
     err => err.code === 'task_external_write_forbidden',
   );
-  assert.throws(
-    () => grantTaskWrites(store, store.get('SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['workflow_dispatch'], reason: 'escalate' }, 'role:manager', [managerPerms]),
+  await assert.rejects(
+    () => grantTaskWrites(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', 't-plain'), { writes: ['workflow_dispatch'], reason: 'escalate' }, 'role:manager', [managerPerms]),
     err => err.code === 'task_external_write_forbidden',
   );
 
@@ -455,10 +453,10 @@ test('controlled dispatch_workflow works at issue ceiling without develop, enfor
 
   // Create task with narrow workflow_dispatch grant (at 'issue' ceiling — NO develop / NO pull_request!).
   const taskId = 't-dispatch-1';
-  store.run(
+  await seed(store,
     "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Bench rerun',?)",
     taskId,
-    storedInput(store, {
+    await storedInput(store, {
       generic: true,
       workflow_dispatch_policy: {
         allowed_workflows: ['.github/workflows/bench.yml'],
@@ -467,8 +465,8 @@ test('controlled dispatch_workflow works at issue ceiling without develop, enfor
       },
     }, 'repo-1'),
   );
-  setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['workflow_dispatch'], 'service:svc-1', 'event_trigger');
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  await setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['workflow_dispatch'], 'service:svc-1', 'event_trigger');
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
   const redactor = new Redactor();
   redactor.add('ghp_supersecret_value_12345');
 
@@ -525,18 +523,18 @@ test('controlled dispatch_workflow works at issue ceiling without develop, enfor
   assert.equal(dispatchedCalls.length, 2);
 
   // 6. Verify matchBotDispatchedWebhook recognizes both 77001 and 77002.
-  assert.ok(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77001, event: 'workflow_dispatch' }), t2));
-  assert.ok(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77002, event: 'workflow_dispatch' }), t2));
+  assert.ok(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77001, event: 'workflow_dispatch' }), t2));
+  assert.ok(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id: 77002, event: 'workflow_dispatch' }), t2));
 });
 
-test('subscribe_event filters by job_name, trigger_event, created_after (with clock skew tolerance), and supports multi-round waiting_event wakeups', t => {
-  const { store } = createFixture(t, 'issue');
+test('subscribe_event filters by job_name, trigger_event, created_after (with clock skew tolerance), and supports multi-round waiting_event wakeups', async t => {
+  const { store } = await createFixture(t, 'issue');
   const taskId = 't-sub-multi';
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Multi-round','{}')", taskId);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Multi-round','{}')", taskId);
 
   const dispatchedAt = '2026-12-06T06:00:00.000Z';
-  assert.throws(
-    () => executeTaskSubscriptionTool(store, store.get('SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
+  await assert.rejects(
+    () => executeTaskSubscriptionTool(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
       events: ['workflow_run'],
       workflow: 'bench.yml',
       branch: 'bench-nullius',
@@ -547,10 +545,10 @@ test('subscribe_event filters by job_name, trigger_event, created_after (with cl
     err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
   );
   // TaskEngine transitions the task to waiting_event upon catching TaskError('event_subscription_pending', 'waiting_event').
-  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
+  await seed(store, "UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
 
   // An older run (created 10 minutes before dispatchedAt) must NOT match!
-  const oldWake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+  const oldWake = await matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
     id: 80001,
     event: 'workflow_dispatch',
     created_at: '2026-12-06T05:50:00.000Z',
@@ -558,7 +556,7 @@ test('subscribe_event filters by job_name, trigger_event, created_after (with cl
   assert.equal(oldWake.tasksWoken.length, 0);
 
   // A schedule run (wrong trigger_event) must NOT match!
-  const wrongEvWake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+  const wrongEvWake = await matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
     id: 80002,
     event: 'schedule',
     created_at: '2026-12-06T06:01:00.000Z',
@@ -566,18 +564,18 @@ test('subscribe_event filters by job_name, trigger_event, created_after (with cl
   assert.equal(wrongEvWake.tasksWoken.length, 0);
 
   // Matching workflow_dispatch run created after dispatchedAt wakes the task!
-  const hit1 = matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
+  const hit1 = await matchWebhookSubscriptions(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({
     id: 80003,
     event: 'workflow_dispatch',
     created_at: '2026-12-06T06:00:05.000Z',
   }), 'del-hit-1');
   assert.deepEqual(hit1.tasksWoken, [taskId]);
-  assert.equal(store.get('SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
+  assert.equal(copyGet(store, 'SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
 
   // Round 2: task subscribes to workflow_job with job_name wildcard and wakes again!
-  store.run("UPDATE tasks SET status='running' WHERE id=?", taskId);
-  assert.throws(
-    () => executeTaskSubscriptionTool(store, store.get('SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
+  await seed(store, "UPDATE tasks SET status='running' WHERE id=?", taskId);
+  await assert.rejects(
+    () => executeTaskSubscriptionTool(store, copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId), 'subscribe_event', {
       events: ['workflow_job'],
       workflow: 'bench.yml',
       job_name: 'bench-gaia-*',
@@ -586,22 +584,22 @@ test('subscribe_event filters by job_name, trigger_event, created_after (with cl
     }, { actor: 'role:manager' }),
     err => err.code === 'event_subscription_pending' && err.state === 'waiting_event',
   );
-  store.run("UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
+  await seed(store, "UPDATE tasks SET status='waiting_event' WHERE id=?", taskId);
 
   assert.equal(
-    matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99001, name: 'lint-only' }), 'del-job-miss').tasksWoken.length,
+    (await matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99001, name: 'lint-only' }), 'del-job-miss')).tasksWoken.length,
     0,
   );
-  const hit2 = matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99002, name: 'bench-gaia-release' }), 'del-job-hit');
+  const hit2 = await matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', makeWorkflowJobPayload({ id: 99002, name: 'bench-gaia-release' }), 'del-job-hit');
   assert.deepEqual(hit2.tasksWoken, [taskId]);
-  assert.equal(store.get('SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
+  assert.equal(copyGet(store, 'SELECT status FROM tasks WHERE id=?', taskId).status, 'queued');
 });
 
 test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size/fail-closed secrets, audits writes, and triggers extension rebuild', async t => {
-  const { store, boardDir } = createFixture(t, 'read');
+  const { store, boardDir } = await createFixture(t, 'read');
 
   // Create custom board extension 'bench' so trigger_extensions can enqueue it.
-  createBoardExtension(store, 'repo-1', {
+  await createBoardExtension(store, 'repo-1', {
     slug: 'bench',
     title: 'GAIA Benchmark',
     command: 'python3 build.py',
@@ -611,16 +609,16 @@ test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size
   }, 'u-admin');
 
   // Rule validation rejects empty path_prefix and executable extensions like .html/.js/.sh.
-  assert.throws(
+  await assert.rejects(
     () => createBoardTaskDataRule(store, 'repo-1', { name: 'Bad Prefix', path_prefix: '' }, 'u-admin'),
     err => err.code === 'invalid_board_task_data_prefix',
   );
-  assert.throws(
+  await assert.rejects(
     () => createBoardTaskDataRule(store, 'repo-1', { name: 'Bad Ext', path_prefix: 'gaia', allowed_extensions: ['.html'] }, 'u-admin'),
     err => err.code === 'invalid_board_task_data_extensions',
   );
 
-  const rule = createBoardTaskDataRule(store, 'repo-1', {
+  const rule = await createBoardTaskDataRule(store, 'repo-1', {
     name: 'GAIA Analysis',
     path_prefix: 'gaia-analysis',
     allowed_extensions: ['.json', '.md'],
@@ -630,13 +628,13 @@ test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size
   }, 'u-admin');
 
   const taskId = 't-board-write';
-  store.run(
+  await seed(store,
     "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'repo-1','task.request','running','Board write',?)",
     taskId,
-    storedInput(store, { generic: true, board_data_rule_ids: [rule.id] }, 'repo-1'),
+    await storedInput(store, { generic: true, board_data_rule_ids: [rule.id] }, 'repo-1'),
   );
-  setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['board_data'], 'user:u-admin', 'init');
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  await setGrant(store, { id: taskId, repository_id: 'repo-1' }, ['board_data'], 'user:u-admin', 'init');
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
 
   let poked = 0;
   let uploadedNotice = null;
@@ -672,7 +670,7 @@ test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size
   assert.deepEqual(uploadedNotice?.paths, ['gaia-analysis/2026-12-06.json']);
   assert.equal(readFileSync(join(boardDir, 'data', 'repo-1', 'gaia-analysis', '2026-12-06.json'), 'utf8'), payload);
 
-  const extRow = store.get("SELECT pending_trigger_json FROM public_board_extensions WHERE repository_id='repo-1' AND slug='bench'");
+  const [extRow] = await store.pg.sql`SELECT pending_trigger_json FROM public_board_extensions WHERE repository_id='repo-1' AND slug='bench'`;
   const pending = JSON.parse(extRow.pending_trigger_json);
   assert.equal(pending.triggerKind, 'task_board_data');
 
@@ -680,14 +678,14 @@ test('write_board_data works at read ceiling, enforces prefix/ext/overwrite/size
   const overwrite = await runWrite({ path: 'gaia-analysis/2026-12-06.json', content: '{"v":2}' });
   assert.equal(overwrite.error, 'board_data_already_exists');
 
-  const writes = listBoardTaskDataWrites(store, 'repo-1').writes;
+  const writes = (await listBoardTaskDataWrites(store, 'repo-1')).writes;
   assert.equal(writes.length, 3);
   assert.deepEqual(writes.map(w => w.status), ['rejected', 'written', 'rejected']);
 });
 
-test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI analysis even with exclude_bot_dispatched and trigger_events=["schedule"], while task reruns remain blocked', t => {
-  const { store, adminActor } = createFixture(t, 'issue');
-  const rule = createBoardTaskDataRule(store, 'repo-1', {
+test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI analysis even with exclude_bot_dispatched and trigger_events=["schedule"], while task reruns remain blocked', async t => {
+  const { store, adminActor } = await createFixture(t, 'issue');
+  const rule = await createBoardTaskDataRule(store, 'repo-1', {
     name: 'GAIA Daily Board',
     path_prefix: 'gaia-daily',
     allowed_extensions: ['.json', '.md'],
@@ -696,7 +694,7 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   }, 'u-admin');
 
   // Trigger 1: workflow_run with exclude_bot_dispatched: true AND trigger_events strictly ['schedule'].
-  const runTrig = saveEventTrigger(store, adminActor, 'repo-1', {
+  const runTrig = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Schedule-Only AI Analysis',
     event: 'workflow_run',
     actor_id: 'auto',
@@ -724,7 +722,7 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   });
 
   // Trigger 2: workflow_run strictly filtering ['push'] -> must NOT match schedule_guard fallback.
-  saveEventTrigger(store, adminActor, 'repo-1', {
+  await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'Push-Only Trigger',
     event: 'workflow_run',
     actor_id: 'auto',
@@ -741,7 +739,7 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   });
 
   // Trigger 3: workflow_job with exclude_bot_dispatched: true.
-  saveEventTrigger(store, adminActor, 'repo-1', {
+  await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Job AI Analysis',
     event: 'workflow_job',
     actor_id: 'auto',
@@ -758,7 +756,7 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   });
 
   const baseNow = Date.parse('2026-12-08T02:15:00Z');
-  const bwdId = recordBotWorkflowDispatch(store, {
+  const bwdId = await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: null,
     triggerId: null,
@@ -770,9 +768,9 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
     runId: 61001,
     dispatchedAtMs: baseNow,
   });
-  assert.equal(store.get('SELECT source FROM bot_workflow_dispatches WHERE id=?', bwdId).source, 'schedule_guard');
+  assert.equal(copyGet(store, 'SELECT source FROM bot_workflow_dispatches WHERE id=?', bwdId).source, 'schedule_guard');
 
-  store.run(
+  await seed(store,
     `INSERT INTO actions_schedule_guard_dispatches
       (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
        cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, bot_dispatch_id,
@@ -804,30 +802,30 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
     head_branch: 'main',
     conclusion: 'failure',
   });
-  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', runPayload, baseNow + 60_000), null);
-  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', jobPayload, baseNow + 60_000), null);
+  assert.equal(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', runPayload, baseNow + 60_000), null);
+  assert.equal(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', jobPayload, baseNow + 60_000), null);
 
   // 2. workflow_run trigger (trigger_events=['schedule'] + exclude_bot_dispatched=true) FIRES; push-only trigger does NOT.
-  const runOutcome = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', runPayload, 'del-sg-run', { now: baseNow + 60_000 });
+  const runOutcome = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', runPayload, 'del-sg-run', { now: baseNow + 60_000 });
   assert.equal(runOutcome.matched, 1);
   assert.equal(runOutcome.createdTaskIds.length, 1);
-  const runTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', runOutcome.createdTaskIds[0]).input);
+  const runTask = JSON.parse(copyGet(store, 'SELECT input FROM tasks WHERE id=?', runOutcome.createdTaskIds[0]).input);
   assert.equal(runTask.trigger.trigger_event, 'workflow_dispatch');
   assert.equal(runTask.trigger.schedule_guard_fallback, true);
   assert.equal(runTask.trigger.schedule_guard_dispatch_id, 'asgd_ut_1');
   assert.equal(runTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
-  assert.deepEqual(grantedWrites(store, runOutcome.createdTaskIds[0]), ['workflow_dispatch', 'board_data']);
+  assert.deepEqual(await grantedWrites(store, runOutcome.createdTaskIds[0]), ['workflow_dispatch', 'board_data']);
 
   // 3. workflow_job trigger (exclude_bot_dispatched=true) ALSO FIRES with schedule_guard_fallback metadata.
-  const jobOutcome = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', jobPayload, 'del-sg-job', { now: baseNow + 61_000 });
+  const jobOutcome = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', jobPayload, 'del-sg-job', { now: baseNow + 61_000 });
   assert.equal(jobOutcome.matched, 1);
   assert.equal(jobOutcome.createdTaskIds.length, 1);
-  const jobTask = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', jobOutcome.createdTaskIds[0]).input);
+  const jobTask = JSON.parse(copyGet(store, 'SELECT input FROM tasks WHERE id=?', jobOutcome.createdTaskIds[0]).input);
   assert.equal(jobTask.trigger.schedule_guard_fallback, true);
   assert.equal(jobTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
 
   // 4. Unmatched 204 schedule_guard dispatch (run_id IS NULL) MUST NOT trigger fallback bot-dispatch suppression either.
-  recordBotWorkflowDispatch(store, {
+  await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: null,
     triggerId: null,
@@ -846,11 +844,11 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
     created_at: new Date(baseNow + 86_402_000).toISOString(),
     actor: { id: 77777, login: 'launchpad[bot]', type: 'Bot' },
   });
-  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', unmatchedPayload, baseNow + 86_410_000), null);
+  assert.equal(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_run', unmatchedPayload, baseNow + 86_410_000), null);
 
   // 5. AI task rerun (source='task') MUST STILL be blocked by exclude_bot_dispatched: true!
-  store.run("UPDATE tasks SET status='completed' WHERE id IN (?,?)", runOutcome.createdTaskIds[0], jobOutcome.createdTaskIds[0]);
-  recordBotWorkflowDispatch(store, {
+  await seed(store, "UPDATE tasks SET status='completed' WHERE id IN (?,?)", runOutcome.createdTaskIds[0], jobOutcome.createdTaskIds[0]);
+  await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: runOutcome.createdTaskIds[0],
     triggerId: runTrig.trigger.id,
@@ -862,7 +860,7 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
     runId: 61002,
     dispatchedAtMs: baseNow + 120_000,
   });
-  const rerunJobOutcome = evaluateWebhookEventTriggers(
+  const rerunJobOutcome = await evaluateWebhookEventTriggers(
     store,
     'repo-1',
     'workflow_job',
@@ -872,41 +870,10 @@ test('schedule_guard fallback dispatches trigger workflow_run/workflow_job AI an
   );
   assert.equal(rerunJobOutcome.createdTaskIds.length, 0);
   assert.equal(rerunJobOutcome.skipped[0].status, 'skipped_bot_dispatched');
-
-  // 6. Legacy migration backfills source='schedule_guard' and source='github_write' from dispatch_key.
-  const legacyStore = new Store(':memory:', Buffer.alloc(32, 9));
-  t.after(() => legacyStore.close());
-  legacyStore.db.exec('DROP TABLE bot_workflow_dispatches');
-  legacyStore.db.exec(`
-    CREATE TABLE bot_workflow_dispatches(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL,
-      task_id TEXT,
-      trigger_id TEXT,
-      dispatch_key TEXT NOT NULL,
-      workflow TEXT NOT NULL,
-      workflow_basename TEXT NOT NULL,
-      ref TEXT NOT NULL,
-      inputs_digest TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL,
-      run_id INTEGER,
-      html_url TEXT,
-      dispatched_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    INSERT INTO bot_workflow_dispatches VALUES
-      ('b1','r1',NULL,NULL,'schedule_guard:.github/workflows/a.yml:2026-12-08T02:00:00.000Z','.github/workflows/a.yml','a.yml','main','','sent',100,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z'),
-      ('b2','r1','t1',NULL,'github_write:k1','.github/workflows/a.yml','a.yml','main','','sent',101,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z'),
-      ('b3','r1','t2','evt_1','rerun-1','.github/workflows/a.yml','a.yml','main','','sent',102,NULL,1000,'2026-12-08T00:00:00Z','2026-12-08T00:00:00Z');
-  `);
-  workflowDispatchStorage(legacyStore);
-  const sources = Object.fromEntries(legacyStore.all('SELECT id, source FROM bot_workflow_dispatches').map(r => [r.id, r.source]));
-  assert.deepEqual(sources, { b1: 'schedule_guard', b2: 'github_write', b3: 'task' });
 });
 
-test('real GitHub workflow_job payloads (without payload.workflow) resolve .github/workflows/*.yml across event triggers, subscribe_event, and matchBotDispatchedWebhook', t => {
-  const { store, adminActor } = createFixture(t, 'issue');
+test('real GitHub workflow_job payloads (without payload.workflow) resolve .github/workflows/*.yml across event triggers, subscribe_event, and matchBotDispatchedWebhook', async t => {
+  const { store, adminActor } = await createFixture(t, 'issue');
   const baseNow = Date.parse('2026-12-09T02:00:00Z');
 
   // Authentic GitHub workflow_job payloads NEVER include a top-level `workflow` object.
@@ -929,7 +896,7 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     sender: { id: 77777, login: 'digitalmate-bot[bot]', type: 'Bot' },
   });
 
-  saveEventTrigger(store, adminActor, 'repo-1', {
+  await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Nightly Path Trigger',
     event: 'workflow_job',
     actor_id: 'auto',
@@ -945,7 +912,7 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     task: { instruction: 'Analyze Nightly GAIA job.' },
   });
 
-  saveEventTrigger(store, adminActor, 'repo-1', {
+  await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Main Bench Path Trigger',
     event: 'workflow_job',
     actor_id: 'auto',
@@ -962,7 +929,7 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
   });
 
   // 1. Resolution via workflow_run_metadata populated from an earlier workflow_run.in_progress webhook.
-  recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
+  await recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
     action: 'in_progress',
     workflow: { id: 101, name: 'Nightly', path: '.github/workflows/nightly.yml' },
     workflow_run: {
@@ -977,19 +944,19 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
 
   const realJob1 = makeRealGitHubJobPayload({ id: 99001, run_id: 70001, workflow_name: 'Nightly' });
   assert.equal('workflow' in realJob1, false);
-  const resolved1 = resolveWorkflowJobMetadata(store, 'repo-1', realJob1);
+  const resolved1 = await resolveWorkflowJobMetadata(store, 'repo-1', realJob1);
   assert.equal(resolved1.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(resolved1.trigger_event, 'schedule');
   assert.equal(resolved1.source, 'workflow_run_metadata');
 
-  const out1 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob1, 'del-real-1', { now: baseNow + 1000 });
+  const out1 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob1, 'del-real-1', { now: baseNow + 1000 });
   assert.equal(out1.createdTaskIds.length, 1);
-  const task1 = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', out1.createdTaskIds[0]).input);
+  const task1 = JSON.parse(copyGet(store, 'SELECT input FROM tasks WHERE id=?', out1.createdTaskIds[0]).input);
   assert.equal(task1.trigger.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(task1.trigger.trigger_event, 'schedule');
 
   // 2. Resolution via actions_schedule_guard_dispatches (even if no workflow_run webhook arrived first).
-  store.run(
+  await seed(store,
     `INSERT INTO actions_schedule_guard_dispatches
       (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
        cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id,
@@ -1005,18 +972,18 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     new Date(baseNow - 2700_000).toISOString(),
   );
   const realJob2 = makeRealGitHubJobPayload({ id: 99002, run_id: 70002, workflow_name: 'Nightly' });
-  const resolved2 = resolveWorkflowJobMetadata(store, 'repo-1', realJob2);
+  const resolved2 = await resolveWorkflowJobMetadata(store, 'repo-1', realJob2);
   assert.equal(resolved2.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(resolved2.source, 'schedule_guard_dispatch');
-  const out2 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob2, 'del-real-2', { now: baseNow + 2000 });
+  const out2 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob2, 'del-real-2', { now: baseNow + 2000 });
   assert.equal(out2.createdTaskIds.length, 1);
-  const task2 = JSON.parse(store.get('SELECT input FROM tasks WHERE id=?', out2.createdTaskIds[0]).input);
+  const task2 = JSON.parse(copyGet(store, 'SELECT input FROM tasks WHERE id=?', out2.createdTaskIds[0]).input);
   assert.equal(task2.trigger.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(task2.trigger.schedule_guard_fallback, true);
 
   // 3. Resolution via unambiguous workflow_name in actions_schedule_guard_workflows; ambiguous duplicates stay fail-closed.
   const nowIso = new Date(baseNow).toISOString();
-  store.run(
+  await seed(store,
     `INSERT INTO actions_schedule_guard_workflows
       (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
        has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
@@ -1036,27 +1003,27 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     workflow_name: 'Bench Nullius GAIA (main)',
     name: 'Bench Nullius GAIA (main)',
   });
-  assert.equal(resolveWorkflowJobMetadata(store, 'repo-1', realJob3).source, 'schedule_guard_workflow_name');
-  const out3 = evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob3, 'del-real-3', { now: baseNow + 3000 });
+  assert.equal((await resolveWorkflowJobMetadata(store, 'repo-1', realJob3)).source, 'schedule_guard_workflow_name');
+  const out3 = await evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_job', realJob3, 'del-real-3', { now: baseNow + 3000 });
   assert.equal(out3.createdTaskIds.length, 1);
 
   const ambiguousJob = makeRealGitHubJobPayload({ id: 99004, run_id: 70004, workflow_name: 'Shared CI', name: 'lint' });
-  const ambiguousResolved = resolveWorkflowJobMetadata(store, 'repo-1', ambiguousJob);
+  const ambiguousResolved = await resolveWorkflowJobMetadata(store, 'repo-1', ambiguousJob);
   assert.equal(ambiguousResolved.workflow_path, null);
   assert.equal(ambiguousResolved.source, 'none');
 
   // 4. subscribe_event wakes cleanly on real GitHub workflow_job payload (no payload.workflow) using workflow_run_metadata.
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,summary,input,status,phase,attempt,wait_count,next_run_at,created_at,updated_at)
      VALUES('task-sub-wfj','repo-1','task.request','wait job',?,'waiting_event','model',1,0,0,?,?)`,
-    storedInput(store, { target: { type: 'repo' } }, 'repo-1'),
+    await storedInput(store, { target: { type: 'repo' } }, 'repo-1'),
     nowIso,
     nowIso,
   );
-  assert.throws(
+  await assert.rejects(
     () => executeTaskSubscriptionTool(
       store,
-      store.get("SELECT * FROM tasks WHERE id='task-sub-wfj'"),
+      copyGet(store, "SELECT * FROM tasks WHERE id='task-sub-wfj'"),
       'subscribe_event',
       {
         events: ['workflow_job'],
@@ -1069,15 +1036,15 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     ),
     err => err.code === 'event_subscription_pending',
   );
-  store.run("UPDATE tasks SET status='waiting_event' WHERE id='task-sub-wfj'");
-  const wake = matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', realJob1, 'del-sub-wfj');
+  await seed(store, "UPDATE tasks SET status='waiting_event' WHERE id='task-sub-wfj'");
+  const wake = await matchWebhookSubscriptions(store, 'repo-1', 'workflow_job', realJob1, 'del-sub-wfj');
   assert.equal(wake.matched.length, 1);
   assert.deepEqual(wake.tasksWoken, ['task-sub-wfj']);
-  const wokenInput = JSON.parse(store.get("SELECT input FROM tasks WHERE id='task-sub-wfj'").input);
+  const wokenInput = JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='task-sub-wfj'").input);
   assert.equal(wokenInput.event_wakeups[0].payload_excerpt.workflow_job.workflow_path, '.github/workflows/nightly.yml');
 
   // 5. matchBotDispatchedWebhook fallback (run_id IS NULL) resolves real workflow_job path AND skips when trigger_event is 'schedule'.
-  recordBotWorkflowDispatch(store, {
+  await recordBotWorkflowDispatch(store, {
     repositoryId: 'repo-1',
     taskId: out1.createdTaskIds[0],
     triggerId: null,
@@ -1090,9 +1057,9 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     dispatchedAtMs: baseNow + 10_000,
   });
   // Run 70001 has cached trigger_event='schedule' -> must NOT be false-positive suppressed as bot workflow_dispatch!
-  assert.equal(matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', realJob1, baseNow + 20_000), null);
+  assert.equal(await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', realJob1, baseNow + 20_000), null);
   // Run 70005 has cached trigger_event='workflow_dispatch' and path='.github/workflows/nightly.yml' -> matched & correlated!
-  recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
+  await recordWorkflowRunMetadata(store, 'repo-1', 'workflow_run', {
     action: 'requested',
     workflow: { id: 101, name: 'Nightly', path: '.github/workflows/nightly.yml' },
     workflow_run: {
@@ -1109,33 +1076,33 @@ test('real GitHub workflow_job payloads (without payload.workflow) resolve .gith
     workflow_name: 'Nightly',
     started_at: new Date(baseNow + 16_000).toISOString(),
   });
-  const botMatch = matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', rerunRealJob, baseNow + 25_000);
+  const botMatch = await matchBotDispatchedWebhook(store, 'repo-1', 'workflow_job', rerunRealJob, baseNow + 25_000);
   assert.ok(botMatch, '204 fallback must correlate real workflow_job payload via cached workflow_run_metadata');
   assert.equal(botMatch.task_id, out1.createdTaskIds[0]);
 
   // 6. deleteProjectRecords cleans up workflow_run_metadata rows for the deleted project.
-  assert.ok(store.get("SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n >= 2);
-  deleteProjectRecords(store, 'repo-1');
-  assert.equal(store.get("SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n, 0);
+  assert.ok(copyGet(store, "SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n >= 2);
+  await removeProjectRecords(store, 'repo-1');
+  assert.equal(copyGet(store, "SELECT COUNT(*) n FROM workflow_run_metadata WHERE repository_id='repo-1'").n, 0);
 });
 
-test('event trigger preflight reports missing workflow_job and workflow_run GitHub App webhook subscriptions and clears once subscribed', t => {
-  const { store, adminActor } = createFixture(t, 'issue');
-  store.run("UPDATE accounts SET type='github_app', app_id='6067921' WHERE id='acc-1'");
-  store.run(
+test('event trigger preflight reports missing workflow_job and workflow_run GitHub App webhook subscriptions and clears once subscribed', async t => {
+  const { store, adminActor } = await createFixture(t, 'issue');
+  await seed(store, "UPDATE accounts SET type='github_app', app_id='6067921' WHERE id='acc-1'");
+  await seed(store,
     "UPDATE installed_repositories SET installation_id='189231147', events=? WHERE account_id='acc-1' AND repository_id='repo-1'",
     JSON.stringify(['push', 'workflow_run']),
   );
 
   // Before any active workflow_job trigger exists, capability flag is false and warnings list is empty.
-  const initial = listEventTriggers(store, 'repo-1');
+  const initial = await listEventTriggers(store, 'repo-1');
   assert.equal(initial.preflight.account_type, 'github_app');
   assert.equal(initial.preflight.workflow_run_webhook_ok, true);
   assert.equal(initial.preflight.workflow_job_webhook_ok, false);
   assert.deepEqual(initial.preflight.warnings, []);
 
   // Saving an enabled workflow_job trigger immediately returns workflow_job_webhook_missing warning.
-  const savedJob = saveEventTrigger(store, adminActor, 'repo-1', {
+  const savedJob = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Job Trigger',
     event: 'workflow_job',
     actor_id: 'auto',
@@ -1147,17 +1114,17 @@ test('event trigger preflight reports missing workflow_job and workflow_run GitH
   assert.equal(savedJob.preflight.workflow_job_webhook_ok, false);
   assert.deepEqual(savedJob.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
 
-  const afterSave = listEventTriggers(store, 'repo-1');
+  const afterSave = await listEventTriggers(store, 'repo-1');
   assert.deepEqual(afterSave.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
 
   // Pausing clears active-trigger warning; resuming surfaces it again.
-  const paused = controlEventTrigger(store, adminActor, 'repo-1', 'pause', savedJob.trigger.id, savedJob.trigger.revision);
+  const paused = await controlEventTrigger(store, adminActor, 'repo-1', 'pause', savedJob.trigger.id, savedJob.trigger.revision);
   assert.deepEqual(paused.preflight.warnings, []);
-  const resumed = controlEventTrigger(store, adminActor, 'repo-1', 'resume', savedJob.trigger.id, paused.trigger.revision);
+  const resumed = await controlEventTrigger(store, adminActor, 'repo-1', 'resume', savedJob.trigger.id, paused.trigger.revision);
   assert.deepEqual(resumed.preflight.warnings.map(w => w.code), ['workflow_job_webhook_missing']);
 
   // Once the GitHub App installation subscribes to workflow_job (in github_installations), warning clears.
-  store.run(
+  await seed(store,
     `INSERT INTO github_installations
       (ref, github_host, app_id, installation_id, account_id, target_id, target_type, target_login,
        repository_selection, permissions, events, status, completeness, scope_pending, updated_at)
@@ -1166,21 +1133,21 @@ test('event trigger preflight reports missing workflow_job and workflow_run GitH
     JSON.stringify({ actions: 'write', contents: 'read' }),
     JSON.stringify(['push', 'workflow_run', 'workflow_job']),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO installation_repositories
       (installation_ref, repository_id, full_name, owner_id, owner_login, private, present, last_success_at)
      VALUES('github.com:6067921:189231147','repo-1','openJiuwen-ai/DigitalMate','9001','openJiuwen-ai',0,1,'2026-12-09T01:16:04Z')`,
   );
-  const afterSubscribe = listEventTriggers(store, 'repo-1');
+  const afterSubscribe = await listEventTriggers(store, 'repo-1');
   assert.equal(afterSubscribe.preflight.workflow_job_webhook_ok, true);
   assert.deepEqual(afterSubscribe.preflight.warnings, []);
 
   // Missing workflow_run warning triggers when workflow_run is removed from installation events.
-  store.run(
+  await seed(store,
     "UPDATE github_installations SET events=? WHERE account_id='acc-1' AND installation_id='189231147'",
     JSON.stringify(['push', 'workflow_job']),
   );
-  const savedRun = saveEventTrigger(store, adminActor, 'repo-1', {
+  const savedRun = await saveEventTrigger(store, adminActor, 'repo-1', {
     name: 'GAIA Run Trigger',
     event: 'workflow_run',
     actor_id: 'auto',
@@ -1191,4 +1158,53 @@ test('event trigger preflight reports missing workflow_job and workflow_run GitH
   });
   assert.equal(savedRun.preflight.workflow_run_webhook_ok, false);
   assert.deepEqual(savedRun.preflight.warnings.map(w => w.code), ['workflow_run_webhook_missing']);
+});
+
+test('concurrent firings of one trigger take turns: a daily budget of one and a concurrency of one each let one task through', async t => {
+  const { store, adminActor } = await createFixture(t, 'issue');
+  const save = async (name, guardrails) => (await saveEventTrigger(store, adminActor, 'repo-1', {
+    name,
+    event: 'workflow_run',
+    actor_id: 'auto',
+    owner_id: 'self',
+    maintainer_id: 'self',
+    filters: { workflow: 'bench.yml' },
+    guardrails: { exclude_bot_dispatched: false, cooldown_ms: 0, ...guardrails },
+    task: { instruction: 'Diagnose the run' },
+  })).trigger.id;
+  const budget = await save('Budget of one', { max_runs_per_day: 1, concurrency: 10 });
+  const overlap = await save('Concurrency of one', { max_runs_per_day: 10, concurrency: 1, overlap_policy: 'skip' });
+
+  // Both deliveries queue on the triggers' rows, so they decide one after the other however their reads interleaved.
+  let release, entered;
+  const held = new Promise(resolve => { release = resolve; }), inside = new Promise(resolve => { entered = resolve; });
+  const holder = store.pg.transaction(async sql => {
+    await sql`SELECT id FROM project_event_triggers WHERE id IN (${budget}, ${overlap}) FOR UPDATE`;
+    entered();
+    await held;
+  });
+  await inside;
+  const now = Date.parse('2026-12-10T03:00:00Z');
+  const firings = [60001, 60002].map(id =>
+    evaluateWebhookEventTriggers(store, 'repo-1', 'workflow_run', makeWorkflowRunPayload({ id }), `del-race-${id}`, { now }));
+  const waiting = async () => Number((await store.pg.sql`SELECT count(*) AS n FROM pg_stat_activity
+    WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0].n);
+  for (const end = Date.now() + 5_000; await waiting() < 2;) {
+    if (Date.now() > end) throw new Error('the firings never waited for the trigger');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  release();
+  await holder;
+  const results = await Promise.all(firings);
+
+  assert.deepEqual(results.map(r => r.matched), [2, 2]);
+  assert.equal(results.flatMap(r => r.createdTaskIds).length, 2);
+  assert.deepEqual(
+    results.flatMap(r => r.skipped).map(s => `${s.triggerId}:${s.status}`).sort(),
+    [`${budget}:skipped_budget`, `${overlap}:skipped_overlap`].sort(),
+  );
+  const created = await store.pg.sql`SELECT trigger_id, count(*)::int AS n FROM project_event_trigger_runs
+    WHERE status = 'created' GROUP BY trigger_id ORDER BY trigger_id`;
+  assert.deepEqual(Object.fromEntries(created.map(r => [r.trigger_id, r.n])), { [budget]: 1, [overlap]: 1 });
+  assert.equal((await store.pg.sql`SELECT count(*)::int AS n FROM tasks WHERE repository_id = 'repo-1'`)[0].n, 2);
 });

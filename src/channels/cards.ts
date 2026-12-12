@@ -4,8 +4,10 @@ import { cardText } from './format.js';
 import { MentionGate, mentionLimit, mentionTarget } from './mentions.js';
 import { cardSpecFileMarker, readEncryptedCardSpec, removeCardSpecFile, removeCardSpecFiles, writeEncryptedCardSpec } from './card-storage.js';
 import { formatReplyTargetObservation, replyTargetProperties, replyTargetToolName, type ReplyTargetTurn } from './reply-target.js';
+import { channelRun, channelTransaction } from './repo.js';
+import { channelAll, channelGet } from './repo.js';
 
-export { cardSpecFileMarker, channelCardPath, interactiveCardStorage, removeCardSpecFile, removeCardSpecFiles, sweepOrphanChannelCards } from './card-storage.js';
+export { cardSpecFileMarker, channelCardPath, removeCardSpecFile, removeCardSpecFiles, sweepOrphanChannelCards } from './card-storage.js';
 
 export const feishuCardToolName = 'set_feishu_card';
 export const feishuCardMaxBytes = 28_000;
@@ -1512,11 +1514,11 @@ export class FeishuCardTurn {
     private readonly clean: (s: string) => string = s => s,
     private readonly replyTarget?: ReplyTargetTurn,
     // Who this chat's cards may mention (#1529), read at each staging; without it every mention shows as plain text.
-    private readonly mentionable?: () => (id: string) => string | undefined,
+    private readonly mentionable?: () => ((id: string) => string | undefined) | Promise<(id: string) => string | undefined>,
   ) {}
   get staged(): StagedFeishuCard | null { return this.current; }
   reset(): void { this.current = null; }
-  execute(args: unknown): Json {
+  async execute(args: unknown): Promise<Json> {
     if (!args || typeof args !== 'object' || Array.isArray(args)) {
       return { error: 'invalid_arguments', detail: 'set_feishu_card takes a JSON object.' };
     }
@@ -1538,13 +1540,13 @@ export class FeishuCardTurn {
       this.current = null;
       return { staged: false, cleared: true, notice: 'Staged Feishu card cleared; this turn will reply with normal Markdown.' };
     }
-    let resolvedTarget: ReturnType<ReplyTargetTurn['resolve']> | undefined;
+    let resolvedTarget: Awaited<ReturnType<ReplyTargetTurn['resolve']>> | undefined;
     if (hasTargetField && this.replyTarget) {
-      resolvedTarget = this.replyTarget.resolve(input);
+      resolvedTarget = await this.replyTarget.resolve(input);
       if ('error' in resolvedTarget) return resolvedTarget;
     }
     try {
-      const mentions = new MentionGate(this.mentionable?.());
+      const mentions = new MentionGate(await this.mentionable?.());
       const staged = buildFeishuCard(input, { origin: this.origin, clean: this.clean, mentions });
       this.current = staged;
       if (resolvedTarget && !('error' in resolvedTarget) && resolvedTarget.target) {
@@ -1623,12 +1625,12 @@ export function applyInteractiveCardAction(
 
 export class ChannelInteractiveCards {
   constructor(private readonly store: Store) {}
-  create(input: {
+  async create(input: {
     connector_id: string; chat_id: string; chat_type: 'p2p' | 'group';
     owner_kind: 'personal' | 'group'; owner_id: string; fence: string;
     spec: SanitizedCardSpec; state: InteractiveCardState;
     footer_note?: string; console_url?: string; now?: number;
-  }): { id: string; rendered: Json; summary: string } {
+  }): Promise<{ id: string; rendered: Json; summary: string }> {
     const id = randomId(), now = input.now ?? Date.now();
     const { card, summary } = renderFeishuCard(input.spec, input.state, id, { footerNote: input.footer_note, consoleUrl: input.console_url });
     // Write and fdatasync the immutable sealed spec file before committing the lightweight SQLite row so DB rows
@@ -1639,7 +1641,7 @@ export class ChannelInteractiveCards {
       ...(input.console_url !== undefined ? { console_url: input.console_url } : {}),
     });
     try {
-      this.store.run(
+      await channelRun(this.store,
         `INSERT INTO channel_interactive_cards(id,connector_id,chat_id,chat_type,owner_kind,owner_id,fence,spec,state,revision,expires_at,created_at,updated_at)
          VALUES(?,?,?,?,?,?,?,?,?,1,?,?,?)`,
         id, input.connector_id, input.chat_id, input.chat_type, input.owner_kind, input.owner_id, input.fence,
@@ -1652,12 +1654,12 @@ export class ChannelInteractiveCards {
     }
     return { id, rendered: card, summary };
   }
-  attachMessage(id: string, remoteMessageId: string, outboxId?: string): void {
-    this.store.run('UPDATE channel_interactive_cards SET remote_message_id=?,outbox_id=coalesce(outbox_id,?),updated_at=? WHERE id=?',
+  async attachMessage(id: string, remoteMessageId: string, outboxId?: string): Promise<void> {
+    await channelRun(this.store, 'UPDATE channel_interactive_cards SET remote_message_id=?,outbox_id=coalesce(outbox_id,?),updated_at=? WHERE id=?',
       remoteMessageId, outboxId ?? null, Date.now(), id);
   }
-  get(id: string, connectorId: string): Row | undefined {
-    return this.store.get('SELECT * FROM channel_interactive_cards WHERE id=? AND connector_id=?', id, connectorId);
+  async get(id: string, connectorId: string): Promise<Row | undefined> {
+    return (await channelGet(this.store, 'SELECT * FROM channel_interactive_cards WHERE id=? AND connector_id=?', id, connectorId));
   }
   openSpec(row: Row): { spec: SanitizedCardSpec; footer_note?: string; console_url?: string } {
     if (String(row.spec) === cardSpecFileMarker) {
@@ -1668,23 +1670,23 @@ export class ChannelInteractiveCards {
     // Backward-compatible fallback for pre-upgrade rows whose sealed spec still lives inline in SQLite.
     return this.store.secrets.open(row.spec, 'channel-interactive-card:' + row.id) as unknown as { spec: SanitizedCardSpec; footer_note?: string; console_url?: string };
   }
-  saveState(id: string, expectedRevision: number, state: InteractiveCardState): number | null {
+  async saveState(id: string, expectedRevision: number, state: InteractiveCardState): Promise<number | null> {
     const next = expectedRevision + 1;
-    const changed = this.store.run('UPDATE channel_interactive_cards SET state=?,revision=?,updated_at=? WHERE id=? AND revision=?',
-      JSON.stringify(state), next, Date.now(), id, expectedRevision).changes;
+    const changed = (await channelRun(this.store, 'UPDATE channel_interactive_cards SET state=?,revision=?,updated_at=? WHERE id=? AND revision=?',
+      JSON.stringify(state), next, Date.now(), id, expectedRevision)).changes;
     return changed ? next : null;
   }
-  prune(now = Date.now()): { count: number; files: number; bytes: number; failed: number } {
+  async prune(now = Date.now()): Promise<{ count: number; files: number; bytes: number; failed: number }> {
     const cutoff = now - 7 * 24 * 3600_000;
     const result = { count: 0, files: 0, bytes: 0, failed: 0 };
-    const rows = this.store.all('SELECT id, spec FROM channel_interactive_cards WHERE expires_at<?', cutoff);
+    const rows = (await channelAll(this.store, 'SELECT id, spec FROM channel_interactive_cards WHERE expires_at<?', cutoff));
     if (!rows.length) return result;
     const fileIds = rows.filter(r => String(r.spec) === cardSpecFileMarker).map(r => String(r.id));
     result.count = rows.length;
-    this.store.transaction(() => {
-      this.store.run('DELETE FROM channel_interactive_cards WHERE expires_at<?', cutoff);
+    await channelTransaction(this.store, async () => {
+      await channelRun(this.store, 'DELETE FROM channel_interactive_cards WHERE expires_at<?', cutoff);
       if (fileIds.length) {
-        this.store.afterCommit(() => {
+        await this.store.pg.afterCommit(() => {
           const removed = removeCardSpecFiles(this.store, fileIds);
           result.files += removed.removed;
           result.bytes += removed.bytes;

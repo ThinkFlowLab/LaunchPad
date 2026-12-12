@@ -1,12 +1,13 @@
+import { seed } from '../../fixtures/store.mjs';
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { setCurrentOperationForTest } from '../../../dist/agent/workspace.js';
 
-function seedCollaborationFixture(store) {
+async function seedCollaborationFixture(store) {
   const now = Date.now();
   const iso = msAgo => new Date(now - msAgo).toISOString();
-  const seedObj = (repo, type, num, title, { state = 'open', draft = null, at = iso(60 * 60_000) } = {}) => {
-    store.run(
+  const seedObj = async (repo, type, num, title, { state = 'open', draft = null, at = iso(60 * 60_000) } = {}) => {
+    await seed(store,
       `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
        VALUES(?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET title=excluded.title,github_state=excluded.github_state,draft=excluded.draft,last_seen=excluded.last_seen`,
@@ -16,8 +17,8 @@ function seedCollaborationFixture(store) {
 
   // Repo 101:
   // 1. Decision card (needs_help) with structured options -> supports inline respond-decision
-  seedObj('101', 'issue', 101, '支持 webhook 签名多密钥平滑轮换', { at: iso(2 * 3600_000) });
-  store.run(
+  await seedObj('101', 'issue', 101, '支持 webhook 签名多密钥平滑轮换', { at: iso(2 * 3600_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,input,result,object_number,created_at,updated_at)
      VALUES('t-wb-help','101','task.request','needs_help','P0','开发 Issue #101',?,?,101,?,?)`,
     JSON.stringify({ target: { type: 'issue', number: 101 }, intent: 'development' }),
@@ -38,8 +39,8 @@ function seedCollaborationFixture(store) {
   );
 
   // 2. Decision card from Issue review (human_decision_required -> GitHub confirm / assistant discuss)
-  seedObj('101', 'issue', 102, '调整历史日志归档默认保留天数', { at: iso(5 * 3600_000) });
-  store.run(
+  await seedObj('101', 'issue', 102, '调整历史日志归档默认保留天数', { at: iso(5 * 3600_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,result,object_number,created_at,updated_at)
      VALUES('t-wb-rev-dec','101','review.issue','succeeded','P1','检视 Issue #102',?,102,?,?)`,
     JSON.stringify({
@@ -54,28 +55,28 @@ function seedCollaborationFixture(store) {
   // 3. Bot PR ready for human review (workflows_touched + CI passed)
   const sha301 = 'a'.repeat(40);
   const sha302 = 'b'.repeat(40);
-  seedObj('101', 'pr', 301, '补齐夜间构建超时保护工作流', { draft: 0, at: iso(70 * 60_000) });
-  store.run(
+  await seedObj('101', 'pr', 301, '补齐夜间构建超时保护工作流', { draft: 0, at: iso(70 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-wb-botpr','101','development.issue','pr_opened','开发 Issue #88 并交付 PR #301',?,88,?,?)`,
     JSON.stringify({ pr_number: 301, pr_url: 'https://github.com/fixture/project-101/pull/301', diff_files_count: 3, workflows_touched: true }),
     iso(90 * 60_000),
     iso(70 * 60_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',301,'pr-301','999','101','bot/issue-88',?,'t-wb-botpr',0)`,
     sha301,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:unit','unit-tests','completed','success','',?)`,
     sha301, iso(65 * 60_000),
   );
 
   // 4. Human PR reviewed by AI
-  seedObj('101', 'pr', 302, '优化队列查询索引覆盖', { draft: 0, at: iso(40 * 60_000) });
-  store.run(
+  await seedObj('101', 'pr', 302, '优化队列查询索引覆盖', { draft: 0, at: iso(40 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
      VALUES('t-wb-humanpr','101','review.pr','succeeded','检视 PR #302',?,302,?,?,?)`,
     JSON.stringify({
@@ -87,38 +88,38 @@ function seedCollaborationFixture(store) {
   );
 
   // 5. Running task with live operation + queued task
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,phase,priority,summary,object_number,created_at,updated_at)
      VALUES('t-wb-run','101','development.issue','implementing','implement','P1','修复并发重入锁竞态',105,?,?)`,
     iso(12 * 60_000), iso(20_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO task_runs(id,task_id,kind,role,harness,attempt,revision,started_at,status,context_snapshot,config_snapshot,lease_scope)
      VALUES('run-wb-dev','t-wb-run','role','dev','pi',1,1,?,'running','{}','{}','scope-wb')`,
     iso(10 * 60_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,queue_seq,summary,object_number,created_at,updated_at)
      VALUES('t-wb-queued','101','review.issue','queued','P2',1,'排队检视 Issue #106',106,?,?)`,
     iso(4 * 60_000), iso(4 * 60_000),
   );
 
   // 6. Ignored dispatch event for recent activity skipped filter
-  store.run(
+  await seed(store,
     `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at)
      VALUES('ev-wb-skip','101','k-wb-skip','issues.opened','github','issue',109,'Issue #109 opened','{}','[]','decided','ignore','已被维护者手动认领，跳过自动开发',?,?)`,
     iso(15 * 60_000), iso(15 * 60_000),
   );
 
   // 7. System blocker (separate collapsed fold on workbench; group 3 on #/inbox)
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
      VALUES('t-wb-blocker','101','review.issue','waiting_configuration','P1','项目模型配置缺失','model_not_configured',?,?)`,
     iso(90 * 60_000), iso(90 * 60_000),
   );
 
   // Repo 202: one blocker to test cross-project inbox filtering
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
      VALUES('t-wb-202-blk','202','review.issue','failed','P0','项目 202 执行失败','model_unavailable',?,?)`,
     iso(3 * 3600_000), iso(3 * 3600_000),
@@ -138,14 +139,14 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     const acc = await account(admin);
     await repository(admin, acc.id, '101');
     await repository(admin, acc.id, '202');
-    seedCollaborationFixture(h.store);
+    await h.store.pg.transaction(() => seedCollaborationFixture(h.store));
     setCurrentOperationForTest('t-wb-run', { id: 'op-e2e-1', request: { type: 'workspace_command', command: 'npm test -- test/ut/lock.test.mjs' } });
 
     // Read-only viewer for boundary verification
     const viewerPw = testPassword();
     const viewerUser = (await admin('/api/users', 'POST', { username: 'wb-ro-viewer', password: viewerPw, repository_ids: ['101'] })).value.user;
-    const viewerPrincipal = h.store.get('SELECT id FROM principals WHERE user_id=?', viewerUser.id);
-    h.store.run("UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
+    const viewerPrincipal = (await h.store.pg.sql`SELECT id FROM principals WHERE user_id=${viewerUser.id}`)[0];
+    await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
 
     await page.setViewportSize({ width: 1440, height: 920 });
     await page.goto(h.admin + '/#/projects/101/overview');
@@ -228,7 +229,7 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await expect(replyForm).toBeVisible();
     await replyForm.locator('textarea').fill('采用方案 A 并加审计日志');
     await replyForm.getByRole('button', { name: '回复并继续执行', exact: true }).click();
-    await expect.poll(() => h.store.get("SELECT status FROM tasks WHERE id='t-wb-help'").status).toBe('queued');
+    await expect.poll(() => copyGet(h.store, "SELECT status FROM tasks WHERE id='t-wb-help'").status).toBe('queued');
     await expect(decSec.locator('[data-task-id="t-wb-help"]')).toHaveCount(0);
 
     // 4. Tab switching (角色视图, Issue 与 PR, 交付指标, AI 评估与路线图) & legacy overview/summary compatibility
@@ -273,7 +274,7 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
 
     // 6. Read-only viewer sees decisions & PRs cleanly but no direct-respond button or + 新建任务
     // Re-seed one needs_help task so we verify viewer cannot see respond button on it
-    h.store.run("UPDATE tasks SET status='needs_help' WHERE id='t-wb-help'");
+    await seed(h.store, "UPDATE tasks SET status='needs_help' WHERE id='t-wb-help'");
     await page.setViewportSize({ width: 1440, height: 920 });
     await page.locator('#logout').click();
     await page.getByLabel('用户名', { exact: true }).fill('wb-ro-viewer');

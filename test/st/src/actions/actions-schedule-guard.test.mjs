@@ -2,18 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { ActionsScheduleGuard } from '../../../../dist/actions/schedule-guard.js';
-import { actionsScheduleGuardStorage } from '../../../../dist/actions/schedule-guard-storage.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import { GitCache } from '../../../../dist/agent/git-cache.js';
 import { appEvents } from '../../../../dist/github/client.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { permitsManagement, fullPermissions } from '../../../../dist/roles/permissions.js';
 import { recordBotWorkflowDispatch } from '../../../../dist/tasks/workflow-dispatch.js';
 import { createBoardTaskDataRule } from '../../../../dist/public-board/task-data.js';
@@ -381,15 +381,15 @@ test('auto-discovers trusted default-branch scheduled workflows, skips non-dispa
   assert.deepEqual(f.state.dispatches[0].body, { ref: 'main', return_run_details: true });
 
   // Zero AI tasks and zero dispatch_events created!
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 0);
-  assert.equal(f.h.store.get('SELECT count(*) n FROM dispatch_events').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM dispatch_events').n, 0);
 
   // Recorded in both actions_schedule_guard_dispatches and bot_workflow_dispatches anti-self-recursion ledger!
-  const guardDispatch = f.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  const guardDispatch = copyGet(f.h.store, 'SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
   assert.equal(guardDispatch.state, 'dispatched');
   assert.equal(guardDispatch.cycle_key, '2026-12-08T02:00:00.000Z');
   assert.equal(guardDispatch.dispatch_run_id, 5001);
-  const bwd = f.h.store.get('SELECT * FROM bot_workflow_dispatches WHERE run_id=5001');
+  const bwd = copyGet(f.h.store, 'SELECT * FROM bot_workflow_dispatches WHERE run_id=5001');
   assert.ok(bwd);
   assert.equal(bwd.source, 'schedule_guard');
   assert.equal(bwd.state, 'sent');
@@ -529,7 +529,7 @@ test('skips fallback dispatch when schedule webhook was already observed or live
   // a-webhook.yml made 0 GitHub runs-list calls because the webhook already recorded the cycle!
   assert.equal(f.state.requests.filter(r => r.path.includes('a-webhook.yml/runs')).length, runsReqsBefore);
 
-  const dispatches = f.h.store.all('SELECT workflow_basename, state, reason FROM actions_schedule_guard_dispatches ORDER BY workflow_basename');
+  const dispatches = copyAll(f.h.store, 'SELECT workflow_basename, state, reason FROM actions_schedule_guard_dispatches ORDER BY workflow_basename');
   assert.deepEqual(
     dispatches.map(d => ({ w: d.workflow_basename, s: d.state, r: d.reason })),
     [
@@ -585,56 +585,56 @@ test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confir
   runA.conclusion = 'cancelled';
   await sendLateSchedule(8001, '2026-12-08T02:20:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8001), false);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8001').decision, 'preserved_run_a_cancelled');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8001').decision, 'preserved_run_a_cancelled');
 
   // Case 2: runA failed -> MUST NOT cancel runB!
   runA.status = 'completed';
   runA.conclusion = 'failure';
   await sendLateSchedule(8002, '2026-12-08T02:21:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8002), false);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8002').decision, 'preserved_run_a_failed');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8002').decision, 'preserved_run_a_failed');
 
   // Case 3: runA timed_out -> MUST NOT cancel runB!
   runA.status = 'completed';
   runA.conclusion = 'timed_out';
   await sendLateSchedule(8003, '2026-12-08T02:22:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8003), false);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8003').decision, 'preserved_run_a_failed');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8003').decision, 'preserved_run_a_failed');
 
   // Case 4: runA status unconfirmed (GitHub 500 on live re-check) -> MUST NOT cancel runB!
   f.state.runAOverrides.set(5001, { statusCode: 500, message: 'Server Error' });
   await sendLateSchedule(8004, '2026-12-08T02:23:00.000Z');
   f.state.runAOverrides.delete(5001);
   assert.equal(f.state.cancels.some(c => c.runId === 8004), false);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8004').decision, 'preserved_run_a_unconfirmed');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8004').decision, 'preserved_run_a_unconfirmed');
 
   // Case 5: runB belongs to NEXT cycle (2026-12-09T02:01:00Z >= nextCycleAt) -> MUST NOT cancel runB!
   runA.status = 'completed';
   runA.conclusion = 'success';
   await sendLateSchedule(8005, '2026-12-09T02:01:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8005), false);
-  assert.equal(f.h.store.get('SELECT * FROM actions_schedule_guard_cancels WHERE late_run_id=8005'), undefined);
+  assert.equal(copyGet(f.h.store, 'SELECT * FROM actions_schedule_guard_cancels WHERE late_run_id=8005'), undefined);
 
   // Case 6: runA is live-confirmed in_progress -> SAFE TO CANCEL runB!
   runA.status = 'in_progress';
   runA.conclusion = null;
   await sendLateSchedule(8006, '2026-12-08T02:24:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8006), true);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8006').decision, 'cancelled');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8006').decision, 'cancelled');
 
   // Case 7: runA is live-confirmed queued -> SAFE TO CANCEL runB!
   runA.status = 'queued';
   runA.conclusion = null;
   await sendLateSchedule(8007, '2026-12-08T02:25:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8007), true);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8007').decision, 'cancelled');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8007').decision, 'cancelled');
 
   // Case 8: runA is live-confirmed completed + success -> SAFE TO CANCEL runB!
   runA.status = 'completed';
   runA.conclusion = 'success';
   await sendLateSchedule(8008, '2026-12-08T02:26:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8008), true);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8008').decision, 'cancelled');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8008').decision, 'cancelled');
 
   // Case 9: cancel_late_duplicate switched OFF -> preserves runB without calling cancel!
   const offRes = await f.command('actions_schedule_guard.update', { cancel_late_duplicate: false });
@@ -642,7 +642,7 @@ test('late duplicate schedule safe-cancel: cancels ONLY when runA is live-confir
   assert.equal(offRes.value.state, 'succeeded');
   await sendLateSchedule(8009, '2026-12-08T02:27:00.000Z');
   assert.equal(f.state.cancels.some(c => c.runId === 8009), false);
-  assert.equal(f.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8009').decision, 'preserved_cancel_disabled');
+  assert.equal(copyGet(f.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=8009').decision, 'preserved_cancel_disabled');
 });
 
 test('degrades quietly when ceiling < issue or actions: write is missing, supports exclude/include & management API, and cleans up on deleteProjectRecords', async t => {
@@ -703,8 +703,8 @@ test('degrades quietly when ceiling < issue or actions: write is missing, suppor
   assert.equal(permitsManagement({ schedules: 'write' }, 'actions_schedule_guard.update', true), true);
   assert.equal(permitsManagement(fullPermissions(), 'actions_schedule_guard.scan', true), true);
 
-  // deleteProjectRecords removes all guard tables cleanly without FK errors.
-  f.h.store.transaction(() => deleteProjectRecords(f.h.store, '101', { files: false }));
+  // Removing the project removes all guard tables cleanly without FK errors.
+  await removeProjectRecords(f.h.store, '101', { files: false });
   for (const table of [
     'actions_schedule_guard_settings',
     'actions_schedule_guard_state',
@@ -712,7 +712,7 @@ test('degrades quietly when ceiling < issue or actions: write is missing, suppor
     'actions_schedule_guard_dispatches',
     'actions_schedule_guard_cancels',
   ]) {
-    assert.equal(f.h.store.get(`SELECT count(*) n FROM ${table}`).n, 0, `${table} must be empty after deleteProjectRecords`);
+    assert.equal(copyGet(f.h.store, `SELECT count(*) n FROM ${table}`).n, 0, `${table} must be empty after deleteProjectRecords`);
   }
 });
 
@@ -726,7 +726,7 @@ test('correlates runA after 204 dispatch without workflow_run_id and preserves r
   await f1.guard.tick();
   f1.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
   await f1.guard.tick();
-  const d1 = f1.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  const d1 = copyGet(f1.h.store, 'SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
   assert.equal(d1.state, 'dispatched');
   assert.equal(d1.dispatch_run_id, 5001);
 
@@ -739,7 +739,7 @@ test('correlates runA after 204 dispatch without workflow_run_id and preserves r
   await f2.guard.tick();
   f2.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
   await f2.guard.tick();
-  const d2 = f2.h.store.get('SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
+  const d2 = copyGet(f2.h.store, 'SELECT * FROM actions_schedule_guard_dispatches WHERE workflow_path=?', '.github/workflows/nightly.yml');
   assert.equal(d2.state, 'dispatched');
   assert.equal(d2.dispatch_run_id, null);
 
@@ -765,7 +765,7 @@ test('correlates runA after 204 dispatch without workflow_run_id and preserves r
   await f2.guard.tick();
   assert.equal(f2.state.cancels.length, 0);
   assert.equal(
-    f2.h.store.get('SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=9101').decision,
+    copyGet(f2.h.store, 'SELECT decision FROM actions_schedule_guard_cancels WHERE late_run_id=9101').decision,
     'preserved_run_a_unconfirmed',
   );
 });
@@ -780,7 +780,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
 
   // Configure a board task-data rule + two downstream event triggers (workflow_run with trigger_events=['schedule'] and workflow_job),
   // both with default exclude_bot_dispatched: true.
-  const boardRule = createBoardTaskDataRule(f.h.store, '101', {
+  const boardRule = await createBoardTaskDataRule(f.h.store, '101', {
     name: 'Nightly AI Board',
     path_prefix: 'nightly-ai',
     allowed_extensions: ['.json', '.md'],
@@ -811,7 +811,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   assert.equal(runTriggerRes.status, 201);
   const runTriggerId = runTriggerRes.value.result.trigger.id;
 
-  f.h.store.run(
+  await seed(f.h.store,
     "UPDATE installed_repositories SET events=? WHERE account_id=? AND repository_id='101'",
     JSON.stringify(f.state.events),
     f.a.id,
@@ -843,7 +843,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
   f.setNow(Date.parse('2026-12-08T02:16:00.000Z'));
   await f.guard.tick();
   assert.equal(f.state.dispatches.length, 1);
-  assert.equal(f.h.store.get("SELECT source FROM bot_workflow_dispatches WHERE repository_id='101'").source, 'schedule_guard');
+  assert.equal(copyGet(f.h.store, "SELECT source FROM bot_workflow_dispatches WHERE repository_id='101'").source, 'schedule_guard');
 
   // 2. Fallback runA (#5001, event=workflow_dispatch) starts -> scheduleGuardWebhook backfills run_id=5001.
   const runA = {
@@ -901,7 +901,7 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
     workflow: { path: '.github/workflows/nightly.yml', name: 'Nightly Suite' },
     workflow_run: { ...runB, status: 'completed', conclusion: 'cancelled' },
   });
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 0);
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, 0);
 
   // 4. Fallback runA completes (job failed, overall failure) -> BOTH workflow_job (real GitHub payload WITHOUT top-level workflow object!) AND workflow_run (trigger_events=['schedule']) triggers FIRE!
   await f.deliverHook('workflow_job', {
@@ -926,22 +926,25 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
     workflow_run: { ...runA, status: 'completed', conclusion: 'failure' },
   });
 
-  const createdTasks = f.h.store.all('SELECT id, input FROM tasks ORDER BY rowid ASC');
+  const createdTasks = copyAll(f.h.store, 'SELECT id, input FROM tasks');
   assert.equal(createdTasks.length, 2, 'both workflow_job and schedule-filtered workflow_run event triggers must fire on fallback runA');
-  const jobTask = JSON.parse(createdTasks[0].input);
-  const runTask = JSON.parse(createdTasks[1].input);
+  // One task per trigger, told apart by the event that fired it.
+  const byEvent = Object.fromEntries(createdTasks.map(row => [JSON.parse(row.input).trigger.event, row]));
+  assert.deepEqual(Object.keys(byEvent).sort(), ['workflow_job', 'workflow_run']);
+  const jobTask = JSON.parse(byEvent.workflow_job.input);
+  const runTask = JSON.parse(byEvent.workflow_run.input);
   assert.equal(jobTask.trigger.workflow_path, '.github/workflows/nightly.yml');
   assert.equal(jobTask.trigger.schedule_guard_fallback, true);
   assert.equal(runTask.trigger.schedule_guard_fallback, true);
   assert.equal(runTask.trigger.trigger_event, 'workflow_dispatch');
   assert.equal(runTask.trigger.schedule_guard_cycle_key, '2026-12-08T02:00:00.000Z');
-  assert.deepEqual(grantedWrites(f.h.store, createdTasks[1].id), ['workflow_dispatch', 'board_data']);
+  assert.deepEqual(await grantedWrites(f.h.store, byEvent.workflow_run.id), ['workflow_dispatch', 'board_data']);
 
   // 5. AI task reruns nightly.yml via dispatch_workflow (source='task', run_id=5003) -> MUST STILL be skipped by exclude_bot_dispatched!
-  f.h.store.run("UPDATE tasks SET status='completed'");
-  recordBotWorkflowDispatch(f.h.store, {
+  await seed(f.h.store, "UPDATE tasks SET status='completed'");
+  await recordBotWorkflowDispatch(f.h.store, {
     repositoryId: '101',
-    taskId: createdTasks[1].id,
+    taskId: byEvent.workflow_run.id,
     triggerId: runTriggerId,
     source: 'task',
     dispatchKey: 'ai-rerun-1',
@@ -965,8 +968,8 @@ test('schedule guard fallback runs seamlessly trigger downstream workflow_run/wo
       conclusion: 'failure',
     },
   });
-  assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n, 2, 'AI task rerun must still be blocked against self-recursion');
-  const skipped = f.h.store.get("SELECT status FROM project_event_trigger_runs WHERE dedup_key='workflow_job:88103'");
+  assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n, 2, 'AI task rerun must still be blocked against self-recursion');
+  const skipped = copyGet(f.h.store, "SELECT status FROM project_event_trigger_runs WHERE dedup_key='workflow_job:88103'");
   assert.equal(skipped?.status, 'skipped_bot_dispatched');
 });
 
@@ -1075,7 +1078,7 @@ jobs:
   assert.deepEqual(f.state.dispatches.map(d => d.workflow), ['nightly.yml']);
 
   // Even if a pre-upgrade dispatched row existed for ci-operations.yml, a real schedule webhook must NEVER be cancelled.
-  f.h.store.run(
+  await seed(f.h.store,
     `INSERT INTO actions_schedule_guard_dispatches
       (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
        cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id,
@@ -1098,66 +1101,4 @@ jobs:
   });
   await f.guard.tick();
   assert.deepEqual(f.state.cancels, [], 'event_branch_mismatch workflow must never cancel native schedule runs');
-});
-
-test('upgrading legacy actions_schedule_guard_workflows schema adds event_branch_mismatch_jobs_json and triggers immediate rescan', t => {
-  const store = new Store(':memory:', randomBytes(32));
-  t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
-
-  // Simulate legacy pre-migration tables without event_branch_mismatch_jobs_json.
-  store.db.exec('DROP TABLE IF EXISTS actions_schedule_guard_cancels; DROP TABLE IF EXISTS actions_schedule_guard_dispatches; DROP TABLE IF EXISTS actions_schedule_guard_workflows; DROP TABLE IF EXISTS actions_schedule_guard_state;');
-  store.db.exec(`
-    CREATE TABLE actions_schedule_guard_state(
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      activated_at_ms INTEGER NOT NULL,
-      default_branch TEXT,
-      last_scanned_sha TEXT,
-      last_scanned_at_ms INTEGER NOT NULL DEFAULT 0,
-      next_scan_at_ms INTEGER NOT NULL DEFAULT 0,
-      scan_needed INTEGER NOT NULL DEFAULT 1,
-      account_type TEXT,
-      actions_permission TEXT,
-      contents_permission TEXT,
-      has_workflow_run_webhook INTEGER,
-      has_push_webhook INTEGER,
-      last_error TEXT,
-      lease TEXT,
-      lease_until INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE actions_schedule_guard_workflows(
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      workflow_basename TEXT NOT NULL,
-      workflow_name TEXT NOT NULL,
-      crons_json TEXT NOT NULL,
-      invalid_crons_json TEXT NOT NULL DEFAULT '[]',
-      has_workflow_dispatch INTEGER NOT NULL DEFAULT 0,
-      required_inputs_missing_default_json TEXT NOT NULL DEFAULT '[]',
-      has_concurrency INTEGER NOT NULL DEFAULT 0,
-      concurrency_group TEXT,
-      cancel_in_progress TEXT NOT NULL DEFAULT 'unset',
-      has_schedule_guard INTEGER NOT NULL DEFAULT 0,
-      parse_error TEXT,
-      first_seen_at_ms INTEGER NOT NULL,
-      last_seen_sha TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, workflow_path)
-    );
-  `);
-  store.run(
-    "INSERT INTO actions_schedule_guard_state(repository_id, activated_at_ms, default_branch, last_scanned_sha, last_scanned_at_ms, next_scan_at_ms, scan_needed, updated_at) VALUES('101', 1000, 'main', ?, 2000, 999999999, 0, 'now')",
-    SHA_A,
-  );
-
-  actionsScheduleGuardStorage(store);
-
-  const cols = store.all('PRAGMA table_info(actions_schedule_guard_workflows)').map(c => c.name);
-  assert.ok(cols.includes('event_branch_mismatch_jobs_json'));
-  const migratedState = store.get("SELECT scan_needed, last_scanned_sha, next_scan_at_ms FROM actions_schedule_guard_state WHERE repository_id='101'");
-  assert.equal(migratedState.scan_needed, 1);
-  assert.equal(migratedState.last_scanned_sha, null);
-  assert.equal(migratedState.next_scan_at_ms, 0);
 });

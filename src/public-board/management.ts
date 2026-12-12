@@ -10,7 +10,7 @@ import {
   BOARD_MANAGEMENT_COMMAND_SET,
   BOARD_MANAGEMENT_QUERIES,
   BOARD_MANAGEMENT_QUERY_SET,
-  readProjectBoardSettings,
+  readProjectBoardRows,
 } from './config.js';
 export {
   BOARD_MANAGEMENT_COMMANDS,
@@ -66,6 +66,7 @@ import {
   updateBoardTaskDataRule,
 } from './task-data.js';
 import type { PublicBoards } from './service.js';
+import { channelGet } from '../channels/repo.js';
 
 export function boardConsolePath(projectId: string): string {
   return `#/projects/${projectId}/integrations?tab=board`;
@@ -76,15 +77,10 @@ export function boardConsolePath(projectId: string): string {
  * never a service principal or Feishu group-assistant binding, may read/write board scripts or mutate
  * public-board config and custom static-site tabs.
  */
-export function assertHumanBoardAdminActor(store: Store, actor: ActorContext): void {
-  const principal = store.get('SELECT kind FROM principals WHERE id=?', actor.principal_id);
+export async function assertHumanBoardAdminActor(store: Store, actor: ActorContext): Promise<void> {
+  const principal = store.directory.principal(actor.principal_id);
   if (!principal || principal.kind !== 'human') fail(403, 'capability_forbidden');
-  if (
-    store.hasTable('channel_service_bindings')
-    && store.get('SELECT 1 FROM channel_service_bindings WHERE principal_id=?', actor.principal_id)
-  ) {
-    fail(403, 'capability_forbidden');
-  }
+  if (await channelGet(store, 'SELECT 1 FROM channel_service_bindings WHERE principal_id=?', actor.principal_id)) fail(403, 'capability_forbidden');
 }
 
 function canConfigureBoard(actor: ActorContext, repositoryId: string): boolean {
@@ -137,29 +133,18 @@ export async function runBoardManagementQuery(
   projectRevision: string,
   boards?: PublicBoards,
 ): Promise<Json> {
-  assertHumanBoardAdminActor(store, actor);
+  await assertHumanBoardAdminActor(store, actor);
   authorize(actor, 'config.write', { project_id: projectId });
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
+  const [repo] = await store.pg.sql`SELECT full_name FROM repositories WHERE id=${projectId}`;
   if (!repo) return fail(404, 'repository_not_found');
   const fullName = String(repo.full_name);
   const origin = boardOriginView(store);
   const consolePath = boardConsolePath(projectId);
 
   if (operation === 'get_board_config') {
-    const installedRow = store.get(
-      `SELECT installed, private FROM installed_repositories
-        WHERE repository_id=? ORDER BY installed DESC, synced_at DESC LIMIT 1`,
-      projectId,
-    );
-    const jobRow = store.get(
-      `SELECT active_path, last_collected_at, last_error, generation, collected_generation
-         FROM public_board_jobs
-        WHERE repository_id=?
-        ORDER BY last_collected_at DESC, generation DESC LIMIT 1`,
-      projectId,
-    );
-    const settings = readProjectBoardSettings(store, projectId, fullName);
-    const live = boardStatus(store, projectId);
+    const [rows, live] = await Promise.all([readProjectBoardRows(store, projectId), boardStatus(store, projectId)]);
+    if (!rows) return fail(404, 'repository_not_found');
+    const { installed: installedRow, job: jobRow, settings } = rows;
     return {
       project_id: projectId,
       project_name: fullName,
@@ -244,7 +229,7 @@ export async function runBoardManagementQuery(
   }
 
   if (operation === 'list_board_oidc_rules') {
-    const view = buildBoardOidcConfigView(store, projectId);
+    const view = await buildBoardOidcConfigView(store, projectId);
     return {
       project_id: projectId,
       project_name: fullName,
@@ -257,7 +242,7 @@ export async function runBoardManagementQuery(
   if (operation === 'list_board_oidc_uploads') {
     const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
     const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 30;
-    const rows = listBoardOidcUploads(store, projectId, limit + 1, offset);
+    const rows = await listBoardOidcUploads(store, projectId, limit + 1, offset);
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
     return {
@@ -271,7 +256,7 @@ export async function runBoardManagementQuery(
   }
 
   if (operation === 'list_board_task_data_rules') {
-    const view = buildBoardTaskDataConfigView(store, projectId);
+    const view = await buildBoardTaskDataConfigView(store, projectId);
     return {
       project_id: projectId,
       project_name: fullName,
@@ -284,7 +269,7 @@ export async function runBoardManagementQuery(
   if (operation === 'list_board_task_data_writes') {
     const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
     const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 30;
-    const listed = listBoardTaskDataWrites(store, projectId, { offset, limit });
+    const listed = await listBoardTaskDataWrites(store, projectId, { offset, limit });
     return {
       project_id: projectId,
       project_name: fullName,
@@ -300,7 +285,7 @@ export async function runBoardManagementQuery(
       project_name: fullName,
       revision: projectRevision,
       board_origin: origin,
-      extensions: listBoardExtensions(store, projectId),
+      extensions: await listBoardExtensions(store, projectId),
       limits: BOARD_EXTENSION_LIMITS,
       console_path: consolePath,
     } as unknown as Json;
@@ -310,7 +295,7 @@ export async function runBoardManagementQuery(
   if (!slug) return fail(400, 'invalid_management_arguments', 'slug');
 
   if (operation === 'get_board_extension') {
-    const detail = getBoardExtensionDetail(store, projectId, slug);
+    const detail = await getBoardExtensionDetail(store, projectId, slug);
     if (!detail) return fail(404, 'board_extension_not_found');
     return {
       project_id: projectId,
@@ -323,12 +308,12 @@ export async function runBoardManagementQuery(
   }
 
   if (operation === 'list_board_extension_runs') {
-    const extRow = getBoardExtensionRow(store, projectId, slug);
+    const extRow = await getBoardExtensionRow(store, projectId, slug);
     if (!extRow) return fail(404, 'board_extension_not_found');
     const extId = String(extRow.id);
     const offset = Number.isSafeInteger(args.offset) && args.offset >= 0 ? args.offset : 0;
     const limit = Number.isSafeInteger(args.limit) && args.limit >= 1 ? Math.min(100, args.limit) : 25;
-    const rows = listBoardExtensionRuns(store, extId, limit + 1, offset);
+    const rows = await listBoardExtensionRuns(store, extId, limit + 1, offset);
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
     return {
@@ -353,13 +338,13 @@ export async function executeBoardManagementCommand(
   args: Json,
   boards?: PublicBoards,
 ): Promise<Json> {
-  assertHumanBoardAdminActor(store, actor);
+  await assertHumanBoardAdminActor(store, actor);
   const isSuperAdmin = user.role === 'super_admin';
   const configUrl = boardConsolePath(projectId);
 
   if (operation === 'board.settings.update') {
-    const saved = saveProjectBoardSettings(store, projectId, args, user.id);
-    const live = boardStatus(store, projectId);
+    const saved = await saveProjectBoardSettings(store, projectId, args, user.id);
+    const live = await boardStatus(store, projectId);
     return {
       saved: true,
       project_id: projectId,
@@ -410,7 +395,7 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.oidc_rule.save') {
     const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
     if (!ruleId) {
-      const created = createBoardOidcRule(store, projectId, args, user.id);
+      const created = await createBoardOidcRule(store, projectId, args, user.id);
       return {
         created: true,
         rule: created as unknown as Json,
@@ -418,7 +403,7 @@ export async function executeBoardManagementCommand(
       };
     }
     const { id: _ignoredId, ...rest } = args;
-    const updated = updateBoardOidcRule(store, projectId, ruleId, rest, user.id);
+    const updated = await updateBoardOidcRule(store, projectId, ruleId, rest, user.id);
     return {
       created: false,
       rule: updated as unknown as Json,
@@ -429,7 +414,7 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.oidc_rule.delete') {
     const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
     if (!ruleId) return fail(400, 'invalid_management_arguments', 'id');
-    const deleted = deleteBoardOidcRule(store, projectId, ruleId, user.id);
+    const deleted = await deleteBoardOidcRule(store, projectId, ruleId, user.id);
     return {
       ...deleted,
       configuration_url: configUrl,
@@ -439,7 +424,7 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.task_data_rule.save') {
     const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
     if (!ruleId) {
-      const created = createBoardTaskDataRule(store, projectId, args, user.id);
+      const created = await createBoardTaskDataRule(store, projectId, args, user.id);
       return {
         created: true,
         rule: created as unknown as Json,
@@ -447,7 +432,7 @@ export async function executeBoardManagementCommand(
       };
     }
     const { id: _ignoredId, ...rest } = args;
-    const updated = updateBoardTaskDataRule(store, projectId, ruleId, rest, user.id);
+    const updated = await updateBoardTaskDataRule(store, projectId, ruleId, rest, user.id);
     return {
       created: false,
       rule: updated as unknown as Json,
@@ -458,7 +443,7 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.task_data_rule.delete') {
     const ruleId = typeof args.id === 'string' ? args.id.trim() : '';
     if (!ruleId) return fail(400, 'invalid_management_arguments', 'id');
-    const deleted = deleteBoardTaskDataRule(store, projectId, ruleId, user.id);
+    const deleted = await deleteBoardTaskDataRule(store, projectId, ruleId, user.id);
     return {
       ...deleted,
       configuration_url: configUrl,
@@ -468,9 +453,9 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.extension.save') {
     const slug = typeof args.slug === 'string' ? args.slug.trim().toLowerCase() : '';
     if (!slug) return fail(400, 'invalid_board_extension_slug', 'slug');
-    const existing = getBoardExtensionRow(store, projectId, slug);
+    const existing = await getBoardExtensionRow(store, projectId, slug);
     if (!existing) {
-      const created = createBoardExtension(store, projectId, args, user.id, { isSuperAdmin });
+      const created = await createBoardExtension(store, projectId, args, user.id, { isSuperAdmin });
       if (boards) await boards.syncManifestAndPruneExtension(projectId).catch(() => {});
       return {
         created: true,
@@ -480,7 +465,7 @@ export async function executeBoardManagementCommand(
     }
     const { slug: _ignoredSlug, ...rest } = args;
     const current = projectExtensionRow(existing);
-    const updated = updateBoardExtension(
+    const updated = await updateBoardExtension(
       store,
       projectId,
       slug,
@@ -508,7 +493,7 @@ export async function executeBoardManagementCommand(
     let draft: BoardExtensionDraftOverride | undefined;
     if (args.draft !== undefined) {
       if (mode !== 'dry_run') return fail(400, 'board_extension_draft_dry_run_only', 'draft');
-      draft = parseBoardExtensionDraftOverride(store, projectId, slug, args.draft, isSuperAdmin);
+      draft = await parseBoardExtensionDraftOverride(store, projectId, slug, args.draft, isSuperAdmin);
     }
     store.audit(user.id, `repository.board.extension_${mode}_requested`, `${projectId}/${slug}`, projectId);
     const run = await boards.runExtension({
@@ -519,8 +504,7 @@ export async function executeBoardManagementCommand(
       triggerRef: `principal:${actor.principal_id}`,
       draft,
     });
-    const fresh = getBoardExtensionDetail(store, projectId, slug);
-    const live = boardStatus(store, projectId);
+    const [fresh, live] = await Promise.all([getBoardExtensionDetail(store, projectId, slug), boardStatus(store, projectId)]);
     return {
       run: run as unknown as Json,
       ...(fresh ? { extension: fresh as unknown as Json } : {}),
@@ -532,7 +516,7 @@ export async function executeBoardManagementCommand(
   if (operation === 'board.extension.delete') {
     const slug = typeof args.slug === 'string' ? args.slug.trim().toLowerCase() : '';
     if (!slug) return fail(400, 'invalid_board_extension_slug', 'slug');
-    const deleted = deleteBoardExtensionRecord(store, projectId, slug, user.id);
+    const deleted = await deleteBoardExtensionRecord(store, projectId, slug, user.id);
     if (boards) await boards.syncManifestAndPruneExtension(projectId, { removeSlug: deleted.slug }).catch(() => {});
     return {
       ...deleted,

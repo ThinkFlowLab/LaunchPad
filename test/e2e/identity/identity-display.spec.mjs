@@ -3,6 +3,8 @@ import { rmSync } from 'node:fs';
 import { identityFixture, openIdentityAdvanced } from '../../fixtures/identity-fixture.mjs';
 import { transport, connector, bindFixture, envelope, post, finished } from '../../fixtures/channel-fixture.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
 const output = '.tmp/identity-display';
 async function navigateIdentity(page, width) {
   // #1369: the phone reaches 个人设置 from the account menu, a wide screen from the pinned sidebar entry.
@@ -45,10 +47,10 @@ for (const kind of ['github', 'local']) for (const locale of ['zh-CN', 'en']) {
       await expect(page.locator('#workspace')).toBeVisible();
       const actor = await page.evaluate(async () => (await fetch('/api/auth/me')).json());
       const name = kind === 'github' ? '@' + f.state.login : 'administrator';
-      bindFixture(f.h, id, actor.id);
+      await bindFixture(f.h, id, actor.id);
       // A historical grant without a visible repository must not disclose another repository's metadata.
       for (const [project, revoked] of [['101', null], ['999', Date.now()]]) {
-        f.h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,revoked_at)
+        await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,revoked_at)
           VALUES(?,?, 'github.com:10',?,'project','delegated','["tasks.read"]','explicit_delegation','independent','display fixture',?,?)`,
         'display-' + project, actor.id, project, Date.now(), revoked);
       }
@@ -92,7 +94,7 @@ for (const kind of ['github', 'local']) for (const locale of ['zh-CN', 'en']) {
         // Open the actual link issued by the local Feishu transport, then claim it as the signed-in person.
         const started = await post(f.h, id, envelope('/bind', { sender: { sender_id: { open_id: 'ou_pending_' + width } } }));
         expect((await finished(f.h, started.value.operation_id)).state).toBe('completed');
-        const outbox = f.h.store.get('SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id);
+        const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE source_event=?', started.value.operation_id));
         const reply = f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id);
         const challenge = /challenge=([a-f0-9]+)/.exec(JSON.stringify(reply))[1];
         await page.goto(f.h.admin + '/auth/channels/start?challenge=' + challenge);

@@ -2,6 +2,8 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { managementFixture, settled } from '../../fixtures/management-fixture.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 // While a turn runs, sending stays disabled: `idle` is false for a page opened on a running turn.
@@ -49,7 +51,7 @@ test('streams intermediate and final answers, and copies all the turn text after
     await expect(feed.getByRole('heading', { name: '正在检查', exact: true })).toBeVisible();
     await expect(feed.locator('.management-turn-state')).toHaveText('正在回复');
     await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-    expect(f.h.store.get('SELECT state FROM management_messages').state).toBe('running');
+    expect(copyGet(f.h.store, 'SELECT state FROM management_messages').state).toBe('running');
     await expect(feed.locator('.management-progress')).toBeHidden();
     await message.fill('下一条草稿'); next.resolve();
     await expect(feed.locator('.management-step-summary')).toContainText('读取任务状态');
@@ -95,7 +97,7 @@ test('streams intermediate and final answers, and copies all the turn text after
     await copy.focus();
     await copy.press('Enter');
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(copied);
-    expect(requests).toHaveLength(2); expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(requests).toHaveLength(2); expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
     expect(errors).toEqual([]);
   } finally { next.resolve(); final.resolve(); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -107,7 +109,7 @@ test('long execution progress scrolls independently and previews command and fil
     const run = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'progress-preview', content: '检查仓库接入' })).value;
     const history = await settled(f.admin, conversation, run.id);
     const terminal = history.events.filter(event => event.type === 'reply' || event.type === 'done');
-    f.h.store.run("DELETE FROM management_events WHERE message_id=? AND type IN ('reply','done')", run.id);
+    await seed(f.h.store, "DELETE FROM management_events WHERE message_id=? AND type IN ('reply','done')", run.id);
     const command = 'git status --short\ngit diff -- docs/features/README.md CONTRIBUTING.md';
     const tools = [
       { name: 'run_command', arguments: { command } },
@@ -115,12 +117,12 @@ test('long execution progress scrolls independently and previews command and fil
       ...Array.from({ length: 11 }, (_, i) => ({ name: 'read_file', arguments: { path: 'docs/onboarding/section-' + (i + 1) + '.md' } })),
     ];
     const recorded = new Date().toISOString();
-    const add = (type, data) => f.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', run.id, type, JSON.stringify(data), recorded);
+    const add = (type, data) => seed(f.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', run.id, type, JSON.stringify(data), recorded);
     for (const [index, tool] of tools.entries()) {
       const event = { ...tool, call_id: 'fixture-' + index };
-      add('tool_call', event); add('tool_result', { name: event.name, call_id: event.call_id, result: {} });
+      await add('tool_call', event); await add('tool_result', { name: event.name, call_id: event.call_id, result: {} });
     }
-    for (const event of terminal) add(event.type, event.data);
+    for (const event of terminal) await add(event.type, event.data);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, f);
     const progress = page.locator('.management-progress'), steps = progress.locator('.management-steps');
@@ -157,12 +159,12 @@ test('native steps of a Pi turn appear live with their command, then duration an
     const run = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'pi-native-steps', content: '看看设备连接' })).value;
     await settled(f.admin, conversation, run.id);
     // The same turn, still running on Pi: its model step and the command it has just started.
-    f.h.store.run("DELETE FROM management_events WHERE message_id=? AND type NOT IN ('running')", run.id);
-    f.h.store.run("UPDATE management_messages SET state='running' WHERE id=?", run.id);
-    const add = (type, data, at = new Date()) => f.h.store.run('INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', run.id, type, JSON.stringify(data), at.toISOString());
+    await seed(f.h.store, "DELETE FROM management_events WHERE message_id=? AND type NOT IN ('running')", run.id);
+    await seed(f.h.store, "UPDATE management_messages SET state='running' WHERE id=?", run.id);
+    const add = (type, data, at = new Date()) => seed(f.h.store, 'INSERT INTO management_events(message_id,type,data,created_at) VALUES(?,?,?,?)', run.id, type, JSON.stringify(data), at.toISOString());
     const earlier = new Date(Date.now() - 8000);
-    add('model_start', { turn: 0, harness: 'pi' }, earlier);
-    add('tool_call', { name: 'bash', call_id: 'native-1', native: true, preview: 'hdc list targets' }, earlier);
+    await add('model_start', { turn: 0, harness: 'pi' }, earlier);
+    await add('tool_call', { name: 'bash', call_id: 'native-1', native: true, preview: 'hdc list targets' }, earlier);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await login(page, f, false);
     const feed = page.getByRole('log', { name: '管理会话记录' }), step = feed.locator('.management-native-step');
@@ -171,8 +173,8 @@ test('native steps of a Pi turn appear live with their command, then duration an
     await expect(step.locator('.management-step-status')).toContainText('执行中');
     await expect(feed.locator('.management-activity')).toHaveText(/^最近活动 \d+ 秒前$/);
     // The command ends while the page is open: the step says how it ended and how long it took.
-    add('tool_result', { name: 'bash', call_id: 'native-1', native: true, result: { state: 'failed', exit_code: 1, duration_ms: 2300, tail: 'error: no device\n\nCommand exited with code 1' } });
-    add('progress', { notice: 'compacting' });
+    await add('tool_result', { name: 'bash', call_id: 'native-1', native: true, result: { state: 'failed', exit_code: 1, duration_ms: 2300, tail: 'error: no device\n\nCommand exited with code 1' } });
+    await add('progress', { notice: 'compacting' });
     await expect(step.locator('.management-step-caption')).toHaveText('在电脑上执行');
     await expect(step.locator('.management-step-status')).toHaveText('退出码 1 · 2.3 秒');
     await expect(feed.locator('.management-activity')).toHaveText('刚刚有活动');
@@ -184,8 +186,8 @@ test('native steps of a Pi turn appear live with their command, then duration an
     await expect(step.locator('.management-step-preview')).toHaveCSS('white-space', 'nowrap');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     // A command that exited non-zero is something the assistant looked at, not a failed operation of the turn.
-    add('reply', { text: '没有连接的设备。', authority: 'advisory; see tool receipts' }); add('done', { state: 'completed' });
-    f.h.store.run("UPDATE management_messages SET state='completed' WHERE id=?", run.id);
+    await add('reply', { text: '没有连接的设备。', authority: 'advisory; see tool receipts' }); await add('done', { state: 'completed' });
+    await seed(f.h.store, "UPDATE management_messages SET state='completed' WHERE id=?", run.id);
     await expect(feed.locator('.management-turn-state')).toHaveText('已完成');
     await expect(feed.locator('.management-activity')).toBeHidden();
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
@@ -194,7 +196,7 @@ test('native steps of a Pi turn appear live with their command, then duration an
 test('stop, model failure and restart interruption are visible and retain partial answers', async ({ page }) => {
   test.setTimeout(60000);
   const f = await managementFixture(), gate = deferred(), errors = [];
-  const commands = f.h.store.get('SELECT count(*) n FROM management_commands').n;
+  const commands = copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
   page.on('pageerror', err => errors.push(err.message));
   f.modelState.respond = async (_body, res) => { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); chunk(res, { content: '**已读取部分信息**，继续检查中。' }); await gate.promise; complete(res); };
   try {
@@ -209,12 +211,12 @@ test('stop, model failure and restart interruption are visible and retain partia
     await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
     await message.fill('再检查一次'); await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(feed.locator('.management-turn-state').last()).toHaveText('处理失败'); await expect(feed).toContainText('model_http_503');
-    const last = f.h.store.get('SELECT id FROM management_messages ORDER BY rowid DESC LIMIT 1').id;
-    f.h.store.run("UPDATE management_messages SET state='interrupted' WHERE id=?", last);
-    f.h.store.run("DELETE FROM management_events WHERE message_id=? AND type='error'", last);
+    const last = copyGet(f.h.store, 'SELECT id FROM management_messages ORDER BY rowid DESC LIMIT 1').id;
+    await seed(f.h.store, "UPDATE management_messages SET state='interrupted' WHERE id=?", last);
+    await seed(f.h.store, "DELETE FROM management_events WHERE message_id=? AND type='error'", last);
     await page.reload(); await reopenScope(page); await expect(feed.locator('.management-turn-state').last()).toHaveText('运行中断');
     await expect(feed).toContainText('服务重启中断了这次处理');
-    expect(f.h.store.get('SELECT count(*) n FROM management_commands').n).toBe(commands); expect(errors).toEqual([]);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n).toBe(commands); expect(errors).toEqual([]);
   } finally { gate.resolve(); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -231,7 +233,7 @@ test('a broken event stream reconnects by reading, without resending, and preser
     await page.unroute('**/events?stream=1&after=*'); await page.locator('.management-status-bar').getByRole('button', { name: '重新连接', exact: true }).click();
     await expect(page.getByRole('log', { name: '管理会话记录' })).toContainText('任务正在等待项目电脑');
     await expect(page.locator('.management-turn-state')).toHaveText('已完成'); await expect(message).toHaveValue('保留草稿');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
   } finally { gate.resolve(); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -264,7 +266,7 @@ test('streaming does not move the reader away from older content, and latest ret
 
 test('a leftover approval policy holds nothing back: the operation executes and its receipt offers no approval', async ({ page }) => {
   const f = await managementFixture();
-  f.h.store.run("INSERT INTO management_policies(tenant_id,approval_operations) VALUES('github.com:10','[\"manager.update\"]')");
+  await seed(f.h.store, "INSERT INTO management_policies(tenant_id,approval_operations) VALUES('github.com:10','[\"manager.update\"]')");
   try {
     await login(page, f);
     await page.getByLabel('管理消息', { exact: true }).fill('更新任务默认提示词');
@@ -275,7 +277,7 @@ test('a leftover approval policy holds nothing back: the operation executes and 
     await expect(step.locator('.management-step-status')).toHaveText('已完成');
     await expect(feed.getByRole('button', { name: '批准此版本', exact: true })).toHaveCount(0);
     await expect(feed).not.toContainText('等待审批');
-    expect(f.h.store.get("SELECT state FROM management_commands WHERE operation='manager.update'").state).toBe('succeeded');
+    expect(copyGet(f.h.store, "SELECT state FROM management_commands WHERE operation='manager.update'").state).toBe('succeeded');
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -285,14 +287,14 @@ test('existing conversations without model-start or invocation ids still restore
     const conversation = (await f.admin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
     const sent = (await f.admin('/api/management/conversations/' + conversation + '/messages', 'POST', { source_message: 'legacy-message', content: '更新任务默认提示词' })).value;
     await settled(f.admin, conversation, sent.id);
-    f.h.store.run("DELETE FROM management_events WHERE message_id=? AND type='model_start'", sent.id);
-    f.h.store.run("UPDATE management_events SET data=json_remove(data,'$.call_id') WHERE message_id=?", sent.id);
+    await seed(f.h.store, "DELETE FROM management_events WHERE message_id=? AND type='model_start'", sent.id);
+    await seed(f.h.store, "UPDATE management_events SET data=json_remove(data,'$.call_id') WHERE message_id=?", sent.id);
     await login(page, f);
     const feed = page.getByRole('log', { name: '管理会话记录' });
     await expect(feed.locator('.management-step')).toHaveCount(2);
     await expect(feed.locator('.management-step-status')).toHaveText(['已完成', '已完成']);
     await expect(feed.locator('.management-answer')).toHaveCount(1);
     await expect(feed.locator('.management-turn-state')).toHaveText('已完成');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });

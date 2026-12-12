@@ -3,6 +3,8 @@ import {test,expect} from '@playwright/test';
 import { rmSync } from 'node:fs';
 import {harness,setup,account,repository,testPassword} from '../../fixtures/helpers.mjs';
 import {metricTask,usageRequest} from '../../fixtures/metrics-fixtures.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function login(page,url,username,password){await page.goto(url);await page.getByLabel('用户名',{exact:true}).fill(username);await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();}
 test('任务用量、单价配置与每日项目费用通过真实页面查询且遵守项目权限',async({page,browser})=>{
   const manager={call:async(_method,path)=>({repository_id:path.split('/')[3],generation:1,state:'ready',desired:'ready',revision:1,computer:{}})};
@@ -10,13 +12,13 @@ test('任务用量、单价配置与每日项目费用通过真实页面查询�
   const price={currency:'USD',input_per_million:2,output_per_million:10,cache_per_million:0.2};
   const model=(await admin('/api/models','POST',{repository_id:null,api_url:'https://model.invalid/v1',api_key:testPassword(),model_name:'Usage fixture',pricing:price})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{model_id:model.id});
-  metricTask(h.store,'review-usage');metricTask(h.store,'development-usage','101','development.issue');metricTask(h.store,'foreign-usage','202','review.pr');
-  h.store.run("UPDATE tasks SET status='succeeded' WHERE id<>'development-usage'");h.store.run("UPDATE tasks SET status='running' WHERE id='development-usage'");
-  h.store.run("UPDATE task_metrics SET runtime_ms=65234,active_since=NULL WHERE task_id='review-usage'");
-  usageRequest(h.store,'review-usage',model.id,{usage:{prompt_tokens:1000000,completion_tokens:100000,prompt_tokens_details:{cached_tokens:800000}}});
-  usageRequest(h.store,'foreign-usage',model.id,{cost:3});usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',cost:4});
-  usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',priced:false,usage:{prompt_tokens:100,completion_tokens:20,prompt_cache_hit_tokens:50}});
-  usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',usage:null});await h.projects.reconcile();
+  await metricTask(h.store,'review-usage');await metricTask(h.store,'development-usage','101','development.issue');await metricTask(h.store,'foreign-usage','202','review.pr');
+  await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id<>'development-usage'");await seed(h.store, "UPDATE tasks SET status='running' WHERE id='development-usage'");
+  await seed(h.store, "UPDATE task_metrics SET runtime_ms=65234,active_since=NULL WHERE task_id='review-usage'");
+  await usageRequest(h.store,'review-usage',model.id,{usage:{prompt_tokens:1000000,completion_tokens:100000,prompt_tokens_details:{cached_tokens:800000}}});
+  await usageRequest(h.store,'foreign-usage',model.id,{cost:3});await usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',cost:4});
+  await usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',priced:false,usage:{prompt_tokens:100,completion_tokens:20,prompt_cache_hit_tokens:50}});
+  await usageRequest(h.store,'development-usage',model.id,{date:'2026-10-23',usage:null});await h.projects.reconcile();
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   try{
     await login(page,h.admin,'administrator',password);await page.goto(h.admin+'/#/tasks/review-usage');
@@ -31,7 +33,7 @@ test('任务用量、单价配置与每日项目费用通过真实页面查询�
     await page.goto(h.admin+'/#/settings/models');await page.getByRole('button',{name:'计费单价',exact:true}).click();
     await expect(page.getByLabel('输入单价 / 百万 token',{exact:true})).toHaveValue('2');await page.getByLabel('输入单价 / 百万 token',{exact:true}).fill('5');
     await page.getByRole('button',{name:'保存单价',exact:true}).click();await expect(page.locator('#model-pricing')).toHaveCount(0);
-    expect(h.store.get("SELECT cost FROM model_requests WHERE task_id='review-usage'").cost).toBe(1.56);
+    expect(copyGet(h.store, "SELECT cost FROM model_requests WHERE task_id='review-usage'").cost).toBe(1.56);
     await page.getByRole('link',{name:'用量与成本',exact:true}).click();
     // A cross-project report uses the explicit All projects address.
     await switchConsoleProject(page, '');
@@ -62,10 +64,10 @@ test('任务用量、单价配置与每日项目费用通过真实页面查询�
 test('没有费用信息时按输入加输出 token 堆叠，缓存不重复累计并遵守项目范围',async({page,browser})=>{
   const h=await harness(),{admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await repository(admin,a.id,'202');
   const model=(await admin('/api/models','POST',{repository_id:null,api_url:'https://model.invalid/v1',api_key:testPassword(),model_name:'Unpriced fixture'})).value.model;
-  metricTask(h.store,'unpriced-own');metricTask(h.store,'unpriced-foreign','202');
-  usageRequest(h.store,'unpriced-own',model.id,{priced:false,usage:{prompt_tokens:1000,completion_tokens:100,prompt_cache_hit_tokens:800}});
-  usageRequest(h.store,'unpriced-foreign',model.id,{priced:false,usage:{prompt_tokens:2000,completion_tokens:200,prompt_cache_hit_tokens:1600}});
-  usageRequest(h.store,'unpriced-own',model.id,{date:'2026-10-23',priced:false,usage:null});
+  await metricTask(h.store,'unpriced-own');await metricTask(h.store,'unpriced-foreign','202');
+  await usageRequest(h.store,'unpriced-own',model.id,{priced:false,usage:{prompt_tokens:1000,completion_tokens:100,prompt_cache_hit_tokens:800}});
+  await usageRequest(h.store,'unpriced-foreign',model.id,{priced:false,usage:{prompt_tokens:2000,completion_tokens:200,prompt_cache_hit_tokens:1600}});
+  await usageRequest(h.store,'unpriced-own',model.id,{date:'2026-10-23',priced:false,usage:null});
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   const filter=async(targetPage,from,to)=>{
     await targetPage.getByLabel('开始日期（本地）',{exact:true}).fill(from);

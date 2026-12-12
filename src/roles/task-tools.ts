@@ -6,6 +6,7 @@ import { HttpError, randomId } from '../core/security.js';
 import { stop, TaskError, type Redactor } from '../agent/common.js';
 import type { AgentSpec, ToolImageBlock } from '../agent/runtime.js';
 import { traceEvent } from '../tasks/trace.js';
+import { guardStates } from '../tasks/guard-state.js';
 import { RUNNER_TRANSFER_CHUNK_BYTES } from '../../runner/command-policy.mjs';
 
 export interface TaskToolCallInput {
@@ -46,15 +47,16 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
   let submissionInFlight: Promise<void> | null = null;
   const inFlight = new Set<Promise<unknown>>(), nonFinishInFlight = new Set<Promise<unknown>>();
 
-  const deny = (tool: string | null, reason: string) => {
+  const deny = async (tool: string | null, reason: string) => {
     if (spec.onDenied) spec.onDenied(tool ?? '', reason);
-    else if (spec.task?.id) traceEvent(spec.store, String(spec.task.id), 'capability_denied', { tool, reason }, spec.task.trace_run_id, 'framework');
+    else if (spec.task?.id) await traceEvent(spec.store, String(spec.task.id), 'capability_denied', { tool, reason }, spec.task.trace_run_id, 'framework');
   };
 
-  const assertProjectEnabled = (tool: string | null = null) => {
-    const policy = spec.task?.repository_id ? spec.store.get('SELECT enabled FROM policies WHERE repository_id=?', spec.task.repository_id) : undefined;
+  const assertProjectEnabled = async (tool: string | null = null) => {
+    // The held task's project facts (guardStates: reread after a policy change), else PostgreSQL now.
+    const policy = spec.task?.repository_id ? (await guardStates(spec.store).project(String(spec.task.id), String(spec.task.repository_id))).policy : undefined;
     if (policy && !policy.enabled) {
-      deny(tool, 'repository_policy_disabled');
+      await deny(tool, 'repository_policy_disabled');
       stop('repository_policy_disabled', 'cancelled', '项目已停用，平台工具调用已被拒绝。');
     }
   };
@@ -78,25 +80,29 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
       try { checkToken(presented); }
       catch (error) {
         const code = String((error as any)?.code ?? 'run_token_invalid');
-        deny(name || null, code);
+        await deny(name || null, code);
         throw error instanceof TaskError ? error : new TaskError(code, 'failed');
       }
       await spec.guard();
-      assertProjectEnabled(name || null);
+      await assertProjectEnabled(name || null);
       if (!active) throw new TaskError('harness_run_closed', 'cancelled');
       checkToken(presented);
 
       const args = input.arguments && typeof input.arguments === 'object' && !Array.isArray(input.arguments) ? input.arguments : {};
       const offered = (spec.tools ?? []).some(t => t.function.name === name);
       if (!offered) {
-        deny(name, 'not_offered');
+        await deny(name, 'not_offered');
         return { observation: { error: 'tool_not_allowed' }, isError: true, submitted: false };
       }
 
-      while (submissionInFlight !== null) await submissionInFlight;
-      if (!active) throw new TaskError('harness_run_closed', 'cancelled');
-      checkToken(presented);
-      assertProjectEnabled(name);
+      // The policy check awaits (a refusal is traced in PostgreSQL), so a submission may begin meanwhile: wait for it
+      // again, so that the claim below follows the last check without a pause.
+      do {
+        while (submissionInFlight !== null) await submissionInFlight;
+        if (!active) throw new TaskError('harness_run_closed', 'cancelled');
+        checkToken(presented);
+        await assertProjectEnabled(name);
+      } while (submissionInFlight !== null);
       if (submitted) return { observation: { error: 'execution_already_submitted' }, isError: true, submitted: false };
 
       if (finishCall) {
@@ -106,12 +112,12 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
           if (nonFinishInFlight.size) {
             await Promise.allSettled([...nonFinishInFlight]);
             await spec.guard();
-            assertProjectEnabled(name);
+            await assertProjectEnabled(name);
             if (!active) throw new TaskError('harness_run_closed', 'cancelled');
             checkToken(presented);
           }
           if (!options.skipScreen) spec.screen?.(name, args);
-          const started = traceEvent(spec.store, String(spec.task.id), 'tool_started', {
+          const started = await traceEvent(spec.store, String(spec.task.id), 'tool_started', {
             name,
             call_id: String(input.id),
             arguments: spec.redactor.clean(args),
@@ -121,7 +127,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
           try {
             const validated = await spec.finish!.validate(args, name);
             await spec.guard();
-            assertProjectEnabled(name);
+            await assertProjectEnabled(name);
             checkToken(presented);
             if (!active) throw new TaskError('harness_run_closed', 'cancelled');
             result = validated;
@@ -129,12 +135,12 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
             didSubmit = true;
             observation = options.includeSubmissionDetails ? { submitted: true, submission: args, submission_name: name } : { submitted: true };
           } catch (error) {
-            const feedback = submissionFeedback(spec,error);
+            const feedback = await submissionFeedback(spec,error);
             if (!feedback) throw error;
             observation = feedback;
           }
           const clean = spec.redactor.clean(observation ?? null);
-          traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean }, spec.task.trace_run_id, 'tool', [started]);
+          await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean }, spec.task.trace_run_id, 'tool', [started]);
           return { observation: clean, isError: !!(clean && typeof clean === 'object' && 'error' in clean && clean.error), submitted: didSubmit };
         } finally {
           submissionInFlight = null;
@@ -144,7 +150,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
 
       const work = (async () => {
         if (!options.skipScreen) spec.screen?.(name, args);
-        const started = traceEvent(spec.store, String(spec.task.id), 'tool_started', {
+        const started = await traceEvent(spec.store, String(spec.task.id), 'tool_started', {
           name,
           call_id: String(input.id),
           arguments: spec.redactor.clean(args),
@@ -157,13 +163,13 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
           await spec.guard();
           // detail carries the facts needed to correct the call (such as a conflict's current revision); redacted below.
           if(error instanceof HttpError&&[400,403,404,409,413,415].includes(error.status))observation={error:error.code,...(error.field?{field:error.field}:{}),...(error.detail!==undefined?{detail:error.detail}:{}),instruction:'Correct this call or choose another authorized action. The session remains active.'};
-          else{const feedback = submissionFeedback(spec,error);
+          else{const feedback = await submissionFeedback(spec,error);
           if (!feedback) throw error;
           observation = feedback;}
         }
-        const clean = boundedResult(spec.redactor.clean(observation ?? null),batchBytes,value=>spec.resultSession?.preserve(value,name));
+        const clean = await boundedResult(spec.redactor.clean(observation ?? null),batchBytes,value=>spec.resultSession?.preserve(value,name));
         const images = spec.takeToolImages ? spec.takeToolImages(name, clean) : [];
-        traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean, ...(images.length ? { image_count: images.length } : {}) }, spec.task.trace_run_id, 'tool', [started]);
+        await traceEvent(spec.store, String(spec.task.id), 'tool_observation', { name, call_id: String(input.id), observation: clean, ...(images.length ? { image_count: images.length } : {}) }, spec.task.trace_run_id, 'tool', [started]);
         return { observation: clean, isError: !!(clean && typeof clean === 'object' && 'error' in clean && clean.error), submitted: false, ...(images.length ? { images } : {}) };
       })();
       nonFinishInFlight.add(work);
@@ -174,7 +180,7 @@ export function createTaskToolDispatcher<T>(spec: AgentSpec<T>, options: TaskToo
   const rpc = async (presented: unknown, request: any, transport: 'http' | 'mailbox' = 'http') => {
     if (!active) throw new TaskError('harness_run_closed', 'cancelled');
     checkToken(presented);
-    assertProjectEnabled(request?.params?.name ? String(request.params.name) : null);
+    await assertProjectEnabled(request?.params?.name ? String(request.params.name) : null);
     const { id, method, params } = request ?? {};
     if (id === undefined) return null;
     if (method === 'initialize') {

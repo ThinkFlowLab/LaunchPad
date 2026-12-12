@@ -19,6 +19,8 @@ import { managerDecision } from '../../../../dist/dispatch/manager.js';
 import { queueWebhook } from '../../../../dist/review/queue.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { authorizeKnowledgeTask } from '../../../fixtures/knowledge-fixture.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const gitObjHash = (type, data) => createHash('sha1').update(`${type} ${data.length}\0`).update(data).digest('hex');
 
@@ -429,8 +431,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
     private_key: ghFixture.privateKey,
     webhook_secret: 'hook-secret',
   })).value.account;
-  h.store.run(
-    "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
+  await seed(h.store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
     appAcct.id, '101', 'fixture/project-101', '10', 'fixture', new Date().toISOString(),
   );
   const model = (await admin('/api/models', 'POST', {
@@ -440,19 +441,19 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
     api_key: testPassword(),
   })).value.model;
   await admin('/api/installations/101/activate', 'POST', { model_id: model.id, capability_ceiling: 'develop' });
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
 
   const runTaskToCompletion = async taskId => {
-    h.store.run("UPDATE tasks SET status='running',claim_token='claim-1122',next_run_at=0 WHERE id=?", taskId);
-    h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-1122','now')", taskId);
-    authorizeKnowledgeTask(h.store, taskId);
+    await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim-1122',next_run_at=0 WHERE id=?", taskId);
+    await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-1122','now')", taskId);
+    await authorizeKnowledgeTask(h.store, taskId);
     await engine.run(taskId, 'claim-1122');
-    h.store.run('DELETE FROM task_claims WHERE task_id=?', taskId);
-    return h.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+    await seed(h.store, 'DELETE FROM task_claims WHERE task_id=?', taskId);
+    return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
   };
 
   // 1) GitHub PR #123 opened -> standing rule dispatches generic `task.request` directly to `reviewer` (0 Manager model calls!)
-  queueWebhook(h.store, '101', 'pull_request', {
+  await queueWebhook(h.store, '101', 'pull_request', {
     action: 'opened',
     sender: { id: 800, login: 'contributor', type: 'User' },
     pull_request: ghFixture.state.pulls.get(123),
@@ -461,7 +462,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   await dispatcher.idle();
 
   assert.equal(modelCalls.length, 0, 'standing rule dispatches routine PR review with 0 Manager model calls');
-  const prReviewTask = h.store.get("SELECT * FROM tasks WHERE repository_id='101' ORDER BY created_at DESC LIMIT 1");
+  const prReviewTask = copyGet(h.store, "SELECT * FROM tasks WHERE repository_id='101' ORDER BY created_at DESC LIMIT 1");
   assert.equal(prReviewTask.kind, 'task.request');
   const prReviewInput = JSON.parse(prReviewTask.input);
   assert.equal(prReviewInput.executor_role, undefined);
@@ -471,7 +472,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   assert.ok(['succeeded', 'completed'].includes(finishedRound1.status), finishedRound1.error_code || finishedRound1.status);
   assert.equal(writesWhenOutOfDiffRejected, 0, '0 GitHub writes occurred when out-of-diff inline line 999 was rejected');
 
-  const round1Roles = h.store.all("SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", prReviewTask.id).map(r => r.role);
+  const round1Roles = copyAll(h.store, "SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", prReviewTask.id).map(r => r.role);
   assert.deepEqual(round1Roles, ['manager', 'qa'], 'PR review finishes directly via Task Manager team -> qa without forced delegation');
   assert.equal((ghFixture.state.comments.get(123) || []).length, 1, 'one summary comment created on PR #123');
   assert.equal((ghFixture.state.reviews.get(123) || []).length, 1, 'one inline COMMENT review created on PR #123');
@@ -483,7 +484,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   // 2) Push new commit (pull_request.synchronize) -> continues SAME review task (Round 2), edits SAME summary comment in-place & resolves fixed inline thread!
   ghFixture.state.pulls.get(123).head.sha = ghFixture.state.prHead2;
   ghFixture.state.prFiles = [{ filename: 'calc.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-export const add = (a, b) => a + b;\n+export const add = (a, b) => a + b; // fixed' }];
-  queueWebhook(h.store, '101', 'pull_request', {
+  await queueWebhook(h.store, '101', 'pull_request', {
     action: 'synchronize',
     sender: { id: 800, login: 'contributor', type: 'User' },
     pull_request: ghFixture.state.pulls.get(123),
@@ -491,7 +492,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   dispatcher.tick();
   await dispatcher.idle();
 
-  const round2Queued = h.store.get('SELECT * FROM tasks WHERE id=?', prReviewTask.id);
+  const round2Queued = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', prReviewTask.id);
   assert.equal(round2Queued.status, 'queued', 'finished generic review reopens for Round 2');
   assert.equal(JSON.parse(round2Queued.input).round, 2);
 
@@ -514,7 +515,7 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
     writes: ['review'],
   });
   assert.equal(feishuReviewRes.status, 201, JSON.stringify(feishuReviewRes.value));
-  const feishuReviewRow = h.store.get('SELECT * FROM tasks WHERE id=?', feishuReviewRes.value.id);
+  const feishuReviewRow = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', feishuReviewRes.value.id);
   assert.equal(feishuReviewRow.kind, 'task.request');
   assert.equal(JSON.parse(feishuReviewRow.input).executor_role, undefined);
   assert.equal(JSON.parse(feishuReviewRow.input).suggested_role, 'reviewer');
@@ -530,21 +531,21 @@ test('#1122 GitHub PR webhook & Feishu review/test requests run unified task.req
   const feishuTestDone = await runTaskToCompletion(feishuTestRes.value.id);
   assert.equal(feishuTestDone.status, 'completed', feishuTestDone.error_code || '');
   assert.equal(feishuTestDone.head_sha, ghFixture.state.prHead1, 'Manager team checked out PR #123 head');
-  const testRoles = h.store.all("SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", feishuTestRes.value.id).map(r => r.role);
+  const testRoles = copyAll(h.store, "SELECT role FROM task_runs WHERE task_id=? AND role IS NOT NULL ORDER BY rowid", feishuTestRes.value.id).map(r => r.role);
   assert.deepEqual(testRoles, ['manager'], 'read-only PR test diagnosis finishes in 1 hop directly under Manager team with 0 redundant QA');
   assert.match(JSON.parse(feishuTestDone.result).summary, /Failure localized to calc\.mjs:1/);
 
   // A default-branch Actions event reaches the same task executor with failure-specific guidance and context.
   await admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: true });
-  requestAnalysis(h.store, { repository: { id: '101' }, fullName: 'fixture/project-101', redactor: new Redactor() },
+  await requestAnalysis(h.store, { repository: { id: '101' }, fullName: 'fixture/project-101', redactor: new Redactor() },
     { id: 801, run_attempt: 1, name: 'CI', event: 'push', head_branch: 'main', head_sha: ghFixture.state.baseSha },
     [{ job: { id: 91, name: 'check' }, output: { lines: ['assertion failed'] } }], null);
   dispatcher.tick();
   await dispatcher.idle();
-  const actionTask = h.store.get("SELECT t.* FROM tasks t JOIN task_events l ON l.task_id=t.id JOIN dispatch_events e ON e.id=l.event_id WHERE e.type='actions.run_failed'");
+  const actionTask = copyGet(h.store, "SELECT t.* FROM tasks t JOIN task_events l ON l.task_id=t.id JOIN dispatch_events e ON e.id=l.event_id WHERE e.type='actions.run_failed'");
   assert.equal(actionTask.kind, 'task.request');
   const actionDone = await runTaskToCompletion(actionTask.id);
-  assert.equal(actionDone.status, 'completed', JSON.stringify(h.store.all('SELECT content FROM task_logs WHERE task_id=?', actionTask.id)));
+  assert.equal(actionDone.status, 'completed', JSON.stringify(copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', actionTask.id)));
   assert.equal(actionDone.head_sha, ghFixture.state.baseSha);
   assert.match(JSON.parse(actionDone.result).summary, /failed attempt/);
 
@@ -594,7 +595,7 @@ test('#1122 persistent Object Manager thread links follow-up PR comments & Issue
   })).value.model;
   const policyRes = await admin('/api/repositories/101/policy', 'PATCH', { model_id: m.id, capability_ceiling: 'develop' });
   assert.equal(policyRes.status, 200, JSON.stringify(policyRes.value));
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   const mgrInit = (await admin('/api/repositories/101/manager')).value.manager;
   await admin('/api/repositories/101/manager', 'PUT', {
     expected_revision: mgrInit.prompt.revision,
@@ -607,7 +608,7 @@ test('#1122 persistent Object Manager thread links follow-up PR comments & Issue
 
   const pr50 = { number: 50, state: 'open', draft: false, title: 'PR 50', head: { sha: 'a'.repeat(40), ref: 'feat-50' }, base: { ref: 'main' } };
   // Event 1 on PR #50: @bot mention
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 50, state: 'open', title: 'PR 50', pull_request: {} },
@@ -617,7 +618,7 @@ test('#1122 persistent Object Manager thread links follow-up PR comments & Issue
   await dispatcher.idle();
 
   // Event 2 on PR #50: follow-up @bot mention continues the SAME persistent object thread (`101:pr:50`)
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 50, state: 'open', title: 'PR 50', pull_request: {} },
@@ -634,9 +635,9 @@ test('#1122 persistent Object Manager thread links follow-up PR comments & Issue
 
   // Root Issue <-> bot PR thread continuity: bot PR #88 opened for Issue #42 resolves to thread `101:issue:42`!
   const pr88 = { number: 88, state: 'open', draft: false, title: 'Bot PR for #42', head: { sha: 'b'.repeat(40), ref: 'bot/issue-42' }, base: { ref: 'main' } };
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('src-issue-42','101','task.request','pr_opened','Dev #42',?,42)", JSON.stringify({ target: { type: 'issue', number: 42 } }));
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',88,'8800','999','101','bot/issue-42','a1b2c3d4','src-issue-42',0)");
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('src-issue-42','101','task.request','pr_opened','Dev #42',?,42)", JSON.stringify({ target: { type: 'issue', number: 42 } }));
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'8800','999','101','bot/issue-42','a1b2c3d4','src-issue-42',0)");
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 88, state: 'open', title: 'Bot PR for #42', pull_request: {} },
@@ -660,10 +661,10 @@ test('#1122 persistent Object Manager thread links follow-up PR comments & Issue
 
   // Historical finished tasks (`review.pr`, `development.issue`, `workflow.issue`) remain read-only compatible in board, task detail & costs
   const now = new Date().toISOString();
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',11,'Historical PR','open',0,?),('101','issue',12,'Historical Issue','open',0,?),('101','issue',13,'Historical Reply','open',0,?)", now, now, now);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-rev','101','review.pr','succeeded','done','Historical PR review',11,?,?)", now, now);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-dev','101','development.issue','pr_opened','done','Historical Issue dev',12,?,?)", now, now);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-wf','101','workflow.issue','succeeded','done','Historical reply',13,?,?)", now, now);
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',11,'Historical PR','open',0,?),('101','issue',12,'Historical Issue','open',0,?),('101','issue',13,'Historical Reply','open',0,?)", now, now, now);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-rev','101','review.pr','succeeded','done','Historical PR review',11,?,?)", now, now);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-dev','101','development.issue','pr_opened','done','Historical Issue dev',12,?,?)", now, now);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,object_number,created_at,updated_at) VALUES('hist-wf','101','workflow.issue','succeeded','done','Historical reply',13,?,?)", now, now);
 
   for (const id of ['hist-rev', 'hist-dev', 'hist-wf']) {
     const detail = await admin(`/api/tasks/${id}`);
@@ -759,8 +760,7 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
     private_key: ghFixture.privateKey,
     webhook_secret: 'hook-secret',
   })).value.account;
-  h.store.run(
-    "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
+  await seed(h.store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
     appAcct.id, '101', 'fixture/project-101', '10', 'fixture', new Date().toISOString(),
   );
   const model = (await admin('/api/models', 'POST', {
@@ -770,14 +770,13 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
     api_key: testPassword(),
   })).value.model;
   await admin('/api/installations/101/activate', 'POST', { model_id: model.id, capability_ceiling: 'develop' });
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
 
   // Seed initial Issue #42 task + open bot PR #88
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('first-42','101','task.request','pr_opened','Initial #42',?,42,'2026-11-19T00:00:00Z','2026-11-19T00:00:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('first-42','101','task.request','pr_opened','Initial #42',?,42,'2026-11-19T00:00:00Z','2026-11-19T00:00:00Z')",
     JSON.stringify({ target: { type: 'issue', number: 42 }, delivery: 'pull_request' }),
   );
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'first-42',0)", ghFixture.state.prHead2);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'first-42',0)", ghFixture.state.prHead2);
 
   // 1) Run under strict github_app (returns 403 on GET /pulls/88 unless pull_requests:read was requested!)
   const appTaskRes = await admin('/api/tasks', 'POST', {
@@ -791,13 +790,13 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
   });
   assert.equal(appTaskRes.status, 201, JSON.stringify(appTaskRes.value));
   const tokensBefore = (ghFixture.state.tokenRequests || []).length;
-  h.store.run("UPDATE tasks SET status='running',claim_token='claim-app',next_run_at=0 WHERE id=?", appTaskRes.value.id);
-  h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-app','now')", appTaskRes.value.id);
-  authorizeKnowledgeTask(h.store, appTaskRes.value.id);
+  await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim-app',next_run_at=0 WHERE id=?", appTaskRes.value.id);
+  await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-app','now')", appTaskRes.value.id);
+  await authorizeKnowledgeTask(h.store, appTaskRes.value.id);
   await engine.run(appTaskRes.value.id, 'claim-app');
-  h.store.run('DELETE FROM task_claims WHERE task_id=?', appTaskRes.value.id);
+  await seed(h.store, 'DELETE FROM task_claims WHERE task_id=?', appTaskRes.value.id);
 
-  const appDone = h.store.get('SELECT * FROM tasks WHERE id=?', appTaskRes.value.id);
+  const appDone = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', appTaskRes.value.id);
   assert.equal(appDone.status, 'completed', appDone.error_code || '');
   assert.equal(appDone.head_sha, ghFixture.state.prHead2, 'github_app Issue dev task checked out open bot PR head');
   assert.ok(
@@ -807,11 +806,10 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
 
   // 2) Switch repository account to bot_account and verify identical open bot PR head checkout
   const botAcct = await account(admin);
-  h.store.run(
-    "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
+  await seed(h.store, "INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?)",
     botAcct.id, '101', 'fixture/project-101', '10', 'fixture', new Date().toISOString(),
   );
-  h.store.run('UPDATE repositories SET account_id=? WHERE id=?', botAcct.id, '101');
+  await seed(h.store, 'UPDATE repositories SET account_id=? WHERE id=?', botAcct.id, '101');
   await admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'develop' });
   const patTaskRes = await admin('/api/tasks', 'POST', {
     repository_id: '101',
@@ -823,23 +821,22 @@ test('#1122 Issue-targeted dev revision reads existing open bot PR head under st
     writes: ['pull_request'],
   });
   assert.equal(patTaskRes.status, 201, JSON.stringify(patTaskRes.value));
-  h.store.run("UPDATE tasks SET status='running',claim_token='claim-pat',next_run_at=0 WHERE id=?", patTaskRes.value.id);
-  h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-pat','now')", patTaskRes.value.id);
-  authorizeKnowledgeTask(h.store, patTaskRes.value.id);
+  await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim-pat',next_run_at=0 WHERE id=?", patTaskRes.value.id);
+  await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-pat','now')", patTaskRes.value.id);
+  await authorizeKnowledgeTask(h.store, patTaskRes.value.id);
   await engine.run(patTaskRes.value.id, 'claim-pat');
-  h.store.run('DELETE FROM task_claims WHERE task_id=?', patTaskRes.value.id);
+  await seed(h.store, 'DELETE FROM task_claims WHERE task_id=?', patTaskRes.value.id);
 
-  const patDone = h.store.get('SELECT * FROM tasks WHERE id=?', patTaskRes.value.id);
+  const patDone = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', patTaskRes.value.id);
   assert.equal(patDone.status, 'completed', patDone.error_code || '');
   assert.equal(patDone.head_sha, ghFixture.state.prHead2, 'bot_account Issue dev task checked out open bot PR head');
 });
 
-test('#1122 bot PR comment continues active Issue development (blocking duplicate PR dev), recurring schedules share one thread, and migration records report & audit', async t => {
+test('#1122 bot PR comment continues active Issue development (blocking duplicate PR dev), and recurring schedules share one thread', async t => {
   configureDispatch(null);
   t.after(() => configureDispatch(ruleDecider));
 
   const { dispatchContext, genericRefusal, applyDecision } = await import('../../../../dist/dispatch/store.js');
-  const { migrateRetireWorkTypes } = await import('../../../../dist/dispatch/migration.js');
   const { registerScheduledChecks } = await import('../../../../dist/dispatch/schedule.js');
 
   const h = await harness(t);
@@ -851,7 +848,7 @@ test('#1122 bot PR comment continues active Issue development (blocking duplicat
   const mIssue = (await admin('/api/models', 'POST', { repository_id: '101', model_name: 'm-issue-rev', api_url: 'http://127.0.0.1:9/v1', api_key: testPassword() })).value.model;
   const mAct = (await admin('/api/models', 'POST', { repository_id: '101', model_name: 'm-actions-dev', api_url: 'http://127.0.0.1:9/v1', api_key: testPassword() })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: m1.id, capability_ceiling: 'develop' });
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   const mgrInit = (await admin('/api/repositories/101/manager')).value.manager;
   await admin('/api/repositories/101/manager', 'PUT', {
     expected_revision: mgrInit.prompt.revision,
@@ -872,30 +869,30 @@ test('#1122 bot PR comment continues active Issue development (blocking duplicat
   });
   assert.equal(createdIssueDev.status, 201, JSON.stringify(createdIssueDev.value));
   const activeIssueId = createdIssueDev.value.id;
-  h.store.run("UPDATE tasks SET status='running' WHERE id=?", activeIssueId);
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',88,'8800','999','101','bot/issue-42',?,?,0)", 'c'.repeat(40), activeIssueId);
+  await seed(h.store, "UPDATE tasks SET status='running' WHERE id=?", activeIssueId);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'8800','999','101','bot/issue-42',?,?,0)", 'c'.repeat(40), activeIssueId);
 
   const pr88 = { number: 88, state: 'open', draft: false, title: 'Bot PR #88', user: { id: 999, login: 'bot' }, head: { sha: 'c'.repeat(40), ref: 'bot/issue-42' }, base: { ref: 'main' } };
-  queueWebhook(h.store, '101', 'issue_comment', {
+  await queueWebhook(h.store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 88, state: 'open', title: 'Bot PR #88', user: { id: 999, login: 'bot' }, pull_request: {} },
     comment: { id: 950, body: '@bot also export subtract()', author_association: 'MEMBER', user: { id: 5, login: 'alice', type: 'User' }, html_url: 'https://github.invalid/comment/950' },
   }, 'pr88-cont', pr88);
 
-  const prEvent = h.store.get("SELECT * FROM dispatch_events WHERE repository_id='101' AND delivery_id='pr88-cont'");
-  const ctx = dispatchContext(h.store, prEvent);
+  const prEvent = copyGet(h.store, "SELECT * FROM dispatch_events WHERE repository_id='101' AND delivery_id='pr88-cont'");
+  const ctx = await dispatchContext(h.store, prEvent);
   assert.equal(ctx.thread.thread_key, '101:issue:42');
   assert.ok(ctx.continuations.some(c => c.id === 'continue:' + activeIssueId), 'bot PR event offers active Issue development in continuations');
   assert.ok(ctx.related.some(r => r.id === activeIssueId), 'bot PR event includes linked Issue task in related');
 
-  const dupRefusal = genericRefusal(h.store, ctx, 'dev', ['pull_request'], { type: 'pr', number: 88 });
+  const dupRefusal = await genericRefusal(h.store, ctx, 'dev', ['pull_request'], { type: 'pr', number: 88 });
   assert.equal(dupRefusal?.code, 'development_active', 'creating duplicate PR dev while root Issue dev is active is refused');
   assert.equal(dupRefusal?.task_id, activeIssueId);
 
-  const joined = applyDecision(h.store, prEvent, { decision: 'continue', option_ids: ['continue:' + activeIssueId], reason: 'Continue running Issue #42 development with PR comment.' }, null);
+  const joined = await applyDecision(h.store, prEvent, { decision: 'continue', option_ids: ['continue:' + activeIssueId], reason: 'Continue running Issue #42 development with PR comment.' }, null);
   assert.deepEqual(joined.continued, [activeIssueId]);
-  const joinedInput = JSON.parse(h.store.get("SELECT input FROM tasks WHERE id=?", activeIssueId).input);
+  const joinedInput = JSON.parse(copyGet(h.store, "SELECT input FROM tasks WHERE id=?", activeIssueId).input);
   assert.equal(joinedInput.merged_updates.length, 1);
 
   // 2) Two occurrences of one schedule share a single dispatch_threads row (`101:schedule:<schedule_id>`)
@@ -905,58 +902,24 @@ test('#1122 bot PR comment continues active Issue development (blocking duplicat
     store: h.store,
     register(_name, handler) { checkHandler = handler; },
   });
-  const adminActor = { principal_id: h.store.get("SELECT id FROM principals LIMIT 1")?.id || 'admin', tenant_id: '10', capabilities: new Set(['schedules.manage', 'config.write', 'tasks.write', 'tasks.read']), authorization_revision: 1 };
+  // This fixture exercises the handler and Manager thread; ScheduleWorker's persisted occurrences are covered separately.
+  const adminActor = { principal_id: copyGet(h.store, "SELECT id FROM principals LIMIT 1")?.id || 'admin', tenant_id: '10', capabilities: new Set(['schedules.manage', 'config.write', 'tasks.write', 'tasks.read']), authorization_revision: 1 };
   for (const occ of ['occ_1', 'occ_2']) {
-    checkHandler.dispatch(
+    await h.store.pg.transaction(() => checkHandler.dispatch(
       { schedule_id: 'sch_fixed_1', occurrence_id: occ, run_id: 'run_' + occ, project_id: '101', tenant_id: '10', workflow: 'manager.check', parameters: { instruction: 'Check flaky tests' }, logical_at: fakeNow, source: 'timer', authorization_revision: 1, config: {} },
       adminActor,
       () => {},
-    );
-    const ev = h.store.get("SELECT * FROM dispatch_events WHERE event_key=?", `101:schedule.due:${occ}`);
-    applyDecision(h.store, ev, { decision: 'ignore', option_ids: [], reason: 'Checked occurrence ' + occ }, null);
+    ));
+    const ev = copyGet(h.store, "SELECT * FROM dispatch_events WHERE event_key=?", `101:schedule.due:${occ}`);
+    await applyDecision(h.store, ev, { decision: 'ignore', option_ids: [], reason: 'Checked occurrence ' + occ }, null);
     fakeNow += 3600_000;
   }
-  const scheduleThreads = h.store.all("SELECT thread_key,messages FROM dispatch_threads WHERE repository_id='101' AND object_type='schedule'");
+  const scheduleThreads = copyAll(h.store, "SELECT thread_key,messages FROM dispatch_threads WHERE repository_id='101' AND object_type='schedule'");
   assert.equal(scheduleThreads.length, 1, 'recurring schedule occurrences share a single dispatch_threads row');
   assert.equal(scheduleThreads[0].thread_key, '101:schedule:sch_fixed_1');
   assert.equal(JSON.parse(scheduleThreads[0].messages).length, 2, 'both occurrences appended to the shared schedule thread');
 
-  // 3) One-time migration: preserves unmodified H1-stripped sections without duplicating, maps fallback models, and writes manager_migrations + audit
-  h.store.run("DELETE FROM settings WHERE key='migration:1122:repo:101'");
-  const { readFileSync } = await import('node:fs');
-  const { resolve } = await import('node:path');
-  const strippedIssueReview = readFileSync(resolve('docs/prompts/issue-review.md'), 'utf8').trim().replace(/^#[ \t]+[^\n]+\n+/, '').trim();
-  const legacyDoc = [
-    `## 检视 Issue \`review.issue\`\n\n${strippedIssueReview}`,
-    `## 检视 PR \`review.pr\`\n\nCustom PR rule: require benchmark numbers on parser changes.`,
-  ].join('\n\n');
-  const nextMgrRev = Number(h.store.get("SELECT coalesce(max(revision),0) AS r FROM manager_revisions WHERE repository_id='101'").r) + 1;
-  h.store.run(
-    "INSERT INTO manager_revisions VALUES('101',?,?,?,?,'legacy',NULL,?)",
-    nextMgrRev, legacyDoc, '{"review.pr":{"enabled":false}}', '{}', now,
-  );
-  h.store.run(
-    "UPDATE policies SET work_settings=?,task_models=? WHERE repository_id='101'",
-    JSON.stringify({ 'review.pr': { enabled: false, writes: ['reply'] } }),
-    JSON.stringify({ 'review.pr': mPr.id, 'review.issue': mIssue.id, 'actions.failures': mAct.id, 'custom.triage': mIssue.id }),
-  );
 
-  migrateRetireWorkTypes(h.store);
-
-  const migRow = h.store.get("SELECT * FROM manager_migrations WHERE repository_id='101'");
-  assert.ok(migRow, 'manager_migrations row recorded');
-  const report = JSON.parse(migRow.report);
-  const archive = JSON.parse(migRow.archive);
-  assert.deepEqual(report.migrated_sections, ['review.pr'], 'unmodified H1-stripped review.issue was NOT misclassified as custom');
-  assert.equal(report.mapped_models.reviewer.model_id, mPr.id);
-  assert.equal(report.mapped_models.dev.model_id, mAct.id, 'actions.failures model mapped as fallback onto dev');
-  assert.ok(report.model_conflicts.some(c => c.key === 'review.issue' && c.model_id === mIssue.id && c.kept_model_id === mPr.id), 'conflicting review.issue model recorded in report');
-  assert.ok(report.unmapped_models.some(u => u.key === 'custom.triage' && u.reason === 'unrecognized_work_key'), 'unrecognized task_models key recorded in unmapped_models');
-  assert.deepEqual(report.retired_work_settings, ['review.pr']);
-  assert.equal(archive.task_models['custom.triage'], mIssue.id, 'raw task_models archived in manager_migrations');
-
-  const auditRow = h.store.get("SELECT * FROM audit WHERE action='manager.work_types_migrated' AND repository_id='101' AND resource_id='101'");
-  assert.ok(auditRow, 'audit entry written for work-type migration');
 });
 
 test('#1261 single-role observer records role_candidate and completes rework after QA return; PR move_to_sha is cleared on prepare so waiting_configuration backoff progresses', { timeout: 180000 }, async t => {
@@ -1030,14 +993,14 @@ test('#1261 single-role observer records role_candidate and completes rework aft
     api_key: testPassword(),
   })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, capability_ceiling: 'comment' });
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
 
   const runClaimed = async (taskId, claim) => {
-    h.store.run("UPDATE tasks SET status='running',claim_token=?,next_run_at=0 WHERE id=?", claim, taskId);
-    h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101',?,'now')", taskId, claim);
-    authorizeKnowledgeTask(h.store, taskId);
+    await seed(h.store, "UPDATE tasks SET status='running',claim_token=?,next_run_at=0 WHERE id=?", claim, taskId);
+    await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101',?,'now')", taskId, claim);
+    await authorizeKnowledgeTask(h.store, taskId);
     await engine.run(taskId, claim);
-    h.store.run('DELETE FROM task_claims WHERE task_id=?', taskId);
+    await seed(h.store, 'DELETE FROM task_claims WHERE task_id=?', taskId);
   };
 
   // 1) Single-role reviewer Issue review: QA rejects round 1 -> round 2 must admit cleanly and publish
@@ -1054,23 +1017,23 @@ test('#1261 single-role observer records role_candidate and completes rework aft
   const issueTaskId = issueReviewRes.value.id;
 
   await runClaimed(issueTaskId, 'claim-1261-r1');
-  const afterRound1 = h.store.get('SELECT * FROM tasks WHERE id=?', issueTaskId);
+  const afterRound1 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', issueTaskId);
   assert.equal(afterRound1.status, 'queued', 'QA return requeues task for rework');
   assert.equal(afterRound1.attempt, 2);
 
-  const directR1 = h.store.all("SELECT id,data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", issueTaskId);
+  const directR1 = copyAll(h.store, "SELECT id,data FROM task_history WHERE task_id=? AND type='manager_direct_delivery' ORDER BY id", issueTaskId);
   assert.equal(directR1.length, 1, 'round 1 Manager team direct review recorded manager_direct_delivery');
 
   // Round 2 rework after QA return (task_records.candidate is non-null from round 1!)
   await runClaimed(issueTaskId, 'claim-1261-r2');
-  const afterRound2 = h.store.get('SELECT * FROM tasks WHERE id=?', issueTaskId);
+  const afterRound2 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', issueTaskId);
   assert.equal(afterRound2.status, 'succeeded', `expected succeeded after QA rework, got ${afterRound2.status} (${afterRound2.error_code})`);
   assert.equal(reviewerCalls, 2);
   assert.equal(qaCalls, 2);
 
-  const directR2 = h.store.all("SELECT id FROM task_history WHERE task_id=? AND type='manager_direct_delivery'", issueTaskId);
+  const directR2 = copyAll(h.store, "SELECT id FROM task_history WHERE task_id=? AND type='manager_direct_delivery'", issueTaskId);
   assert.equal(directR2.length, 2, 'round 2 recorded a fresh manager_direct_delivery');
-  const refusedAdmissions = h.store.all("SELECT id FROM task_history WHERE task_id=? AND type='role_run_admission' AND json_extract(data,'$.admitted')=0", issueTaskId);
+  const refusedAdmissions = copyAll(h.store, "SELECT id FROM task_history WHERE task_id=? AND type='role_run_admission' AND json_extract(data,'$.admitted')=0", issueTaskId);
   assert.equal(refusedAdmissions.length, 0, 'no refused admissions across initial run and QA rework');
   assert.ok((ghFixture.state.comments.get(42) || []).some(c => c.body.includes('Corrected Issue #42 review')), 'published corrected review after rework');
 
@@ -1088,12 +1051,12 @@ test('#1261 single-role observer records role_candidate and completes rework aft
   });
   assert.equal(prReviewRes.status, 201, JSON.stringify(prReviewRes.value));
   const prTaskId = prReviewRes.value.id;
-  const seededInput = JSON.parse(h.store.get('SELECT input FROM tasks WHERE id=?', prTaskId).input);
-  h.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...seededInput, move_to_sha: ghFixture.state.prHead2 }), prTaskId);
+  const seededInput = JSON.parse(copyGet(h.store, 'SELECT input FROM tasks WHERE id=?', prTaskId).input);
+  await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...seededInput, move_to_sha: ghFixture.state.prHead2 }), prTaskId);
 
   failModelAuth = true;
   await runClaimed(prTaskId, 'claim-1261-pr1');
-  const prAfter1 = h.store.get('SELECT * FROM tasks WHERE id=?', prTaskId);
+  const prAfter1 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', prTaskId);
   assert.equal(prAfter1.status, 'waiting_configuration');
   assert.equal(prAfter1.error_code, 'model_authentication_failed');
   assert.equal(prAfter1.head_sha, ghFixture.state.prHead2);
@@ -1103,7 +1066,7 @@ test('#1261 single-role observer records role_candidate and completes rework aft
 
   const workspaceBeforeRetry = prAfter1.workspace_id;
   await runClaimed(prTaskId, 'claim-1261-pr2');
-  const prAfter2 = h.store.get('SELECT * FROM tasks WHERE id=?', prTaskId);
+  const prAfter2 = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', prTaskId);
   assert.equal(prAfter2.status, 'waiting_configuration');
   assert.equal(prAfter2.error_code, 'model_authentication_failed');
   assert.equal(prAfter2.workspace_id, workspaceBeforeRetry);

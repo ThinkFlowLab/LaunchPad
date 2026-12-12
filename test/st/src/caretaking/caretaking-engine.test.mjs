@@ -5,7 +5,8 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { GitHub } from '../../../../dist/github/client.js';
 import { eventWork } from '../../../../dist/tasks/event-adapters.js';
@@ -158,22 +159,23 @@ async function fakeGitHubServer(t, baseSha) {
   return { url: `http://127.0.0.1:${server.address().port}`, calls };
 }
 
-test('manager.check(mode=overview_caretaking) and manual trigger flow through recordEvent -> rule decision -> enqueueEventTask with deduplication and no new schedule workflow (#1027)', t => {
+test('manager.check(mode=overview_caretaking) and manual trigger flow through recordEvent -> rule decision -> enqueueEventTask with deduplication and no new schedule workflow (#1027)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bot-caretaking-sched-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 3));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 3));
   t.after(async () => {
     await store.closeAsync();
     rmSync(dir, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01T00:00:00Z')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
   const service = { id: 'svc_project_101' };
 
   const management = new ManagementService(store);
   const schedules = new ScheduleService(store, management, null);
   registerScheduledChecks(schedules);
+  // This handler fixture provides the occurrences directly. ScheduleWorker tests cover persisted authorization snapshots.
 
   // Strict #1027 check: manager.check remains the ONLY registered project schedule workflow.
   assert.deepEqual([...schedules.handlers.keys()], [scheduledCheck]);
@@ -188,65 +190,67 @@ test('manager.check(mode=overview_caretaking) and manual trigger flow through re
     logical_at: Date.parse('2026-12-04T02:00:00.000Z'),
     parameters: { mode: 'overview_caretaking', instruction: '重点看近期重构目录。' },
   };
-  const outcome = handler.dispatch(trigger, { principal_id: service.id }, () => {});
+  // The event commits with the occurrence's transaction (here the fixture's own); nothing is left to hand over after.
+  const outcome = await store.pg.transaction(() => handler.dispatch(trigger, { principal_id: service.id }, () => {}));
   assert.equal(outcome.state, 'succeeded');
+  assert.equal(outcome.committed, undefined);
 
-  const schedEvent = store.get("SELECT * FROM dispatch_events WHERE type='schedule.due' ORDER BY created_at DESC LIMIT 1");
+  const schedEvent = copyGet(store, "SELECT * FROM dispatch_events WHERE type='schedule.due' ORDER BY created_at DESC LIMIT 1");
   assert.ok(schedEvent, 'schedule.due event recorded locally');
-  const ctx = dispatchContext(store, schedEvent);
+  const ctx = await dispatchContext(store, schedEvent);
   const decision = scheduledCheckDecision(ctx);
   assert.ok(decision);
   assert.equal(decision.decision, 'create');
   assert.equal(decision.model, 'rule');
   assert.deepEqual(decision.option_ids, ['caretaking']);
 
-  const applied = applyDecision(store, schedEvent, decision);
+  const applied = await applyDecision(store, schedEvent, decision);
   assert.equal(applied.created.length, 1);
   const taskId = applied.created[0];
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
   assert.equal(task.kind, 'task.request');
-  assert.deepEqual(taskPermissions(store, task).writes, []);
-  assert.equal(shouldRunQa(store, task), false, 'read-only caretaking task skips QA');
+  assert.deepEqual((await taskPermissions(store, task)).writes, []);
+  assert.equal(await shouldRunQa(store, task), false, 'read-only caretaking task skips QA');
 
-  const activeRun = getActiveCaretakingRun(store, '101');
+  const activeRun = (await getActiveCaretakingRun(store, '101'));
   assert.ok(activeRun);
   assert.equal(activeRun.task_id, taskId);
   assert.equal(activeRun.status, 'queued');
   assert.equal(activeRun.trigger_source, 'schedule');
 
   // A second scheduled tick while the first run is active reuses the existing task & run (no duplicate).
-  handler.dispatch({ ...trigger, occurrence_id: 'occ_2', run_id: 'srun_2' }, { principal_id: service.id }, () => {});
-  const schedEvent2 = store.get("SELECT * FROM dispatch_events WHERE event_key='101:schedule.due:occ_2'");
-  const applied2 = applyDecision(store, schedEvent2, scheduledCheckDecision(dispatchContext(store, schedEvent2)));
+  await store.pg.transaction(() => handler.dispatch({ ...trigger, occurrence_id: 'occ_2', run_id: 'srun_2' }, { principal_id: service.id }, () => {}));
+  const schedEvent2 = copyGet(store, "SELECT * FROM dispatch_events WHERE event_key='101:schedule.due:occ_2'");
+  const applied2 = await applyDecision(store, schedEvent2, scheduledCheckDecision(await dispatchContext(store, schedEvent2)));
   assert.equal(applied2.created[0], taskId, 'second tick deduplicates onto active task');
-  assert.equal(store.get('SELECT count(*) n FROM project_caretaking_runs WHERE repository_id=?', '101').n, 1);
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM project_caretaking_runs WHERE repository_id=?', '101').n, 1);
 
   // Manual trigger while active returns already_running cleanly without creating a second event or task.
-  const manualWhileActive = triggerCaretakingEvaluation(store, '101', { source: 'manual', actorId: 'user:1' });
+  const manualWhileActive = await triggerCaretakingEvaluation(store, '101', { source: 'manual', actorId: 'user:1' });
   assert.equal(manualWhileActive.triggered, false);
   assert.equal(manualWhileActive.already_running, true);
   assert.equal(manualWhileActive.task_id, taskId);
 
   // Once the first task ends, manual trigger records caretaking.manual decided by rule and reuses single dispatch thread.
-  store.run("UPDATE tasks SET status='succeeded' WHERE id=?", taskId);
-  store.run("UPDATE project_caretaking_runs SET status='succeeded' WHERE id=?", activeRun.id);
-  const manual = triggerCaretakingEvaluation(store, '101', { source: 'manual', actorId: 'user:1', reason: '发布前检查' });
+  await seed(store, "UPDATE tasks SET status='succeeded' WHERE id=?", taskId);
+  await seed(store, "UPDATE project_caretaking_runs SET status='succeeded' WHERE id=?", activeRun.id);
+  const manual = await triggerCaretakingEvaluation(store, '101', { source: 'manual', actorId: 'user:1', reason: '发布前检查' });
   assert.equal(manual.triggered, true);
   assert.ok(manual.event_key);
-  const manualEvent = store.get('SELECT * FROM dispatch_events WHERE event_key=?', manual.event_key);
-  const manualCtx = dispatchContext(store, manualEvent);
+  const manualEvent = copyGet(store, 'SELECT * FROM dispatch_events WHERE event_key=?', manual.event_key);
+  const manualCtx = await dispatchContext(store, manualEvent);
   assert.equal(manualCtx.thread.thread_key, '101:caretaking', 'manual caretaking events share one repo-scoped thread');
   const manualDecision = scheduledCheckDecision(manualCtx);
   assert.equal(manualDecision.model, 'rule');
   assert.equal(manualDecision.decision, 'create');
-  const manualApplied = applyDecision(store, manualEvent, manualDecision);
+  const manualApplied = await applyDecision(store, manualEvent, manualDecision);
   assert.equal(manualApplied.created.length, 1);
-  assert.equal(getActiveCaretakingRun(store, '101').trigger_source, 'manual');
+  assert.equal((await getActiveCaretakingRun(store, '101')).trigger_source, 'manual');
 });
 
 test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 cap + repairInvalid) -> finish -> ended lifecycle', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bot-caretaking-e2e-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 9));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 9));
   t.after(async () => {
     await store.closeAsync();
     rmSync(dir, { recursive: true, force: true });
@@ -295,49 +299,47 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
   await once(modelServer, 'listening');
   t.after(() => new Promise(resolve => { modelServer.close(resolve); modelServer.closeAllConnections(); }));
 
-  store.run(
-    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_fixture_token_1234567890' }, 'account:a'),
   );
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run(
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store,
     "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,'fixture-model',?,'2026-01-01T00:00:00Z')",
     `http://127.0.0.1:${modelServer.address().port}/v1`,
     store.secrets.seal({ value: 'fixture-model-key-1234567890' }, 'model:m1'),
   );
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m1',1)");
-  scriptedRoles(store, '101');
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m1',1)");
+  await scriptedRoles(store, '101');
 
   // Seed active goal with an older pinned PR `pr#150` (canonicalized -> 150, needs targeted live refresh -> merged) and an excluded `#888`
-  const { goal } = createCaretakingGoal(store, '101', 'user:1', {
+  const { goal } = (await createCaretakingGoal(store, '101', 'user:1', {
     kind: 'milestone',
     title: '交付仓库概览一期',
     criteria: ['实现后端存储与调度', '实现前端总览'],
     pinned_links: [{ object_type: 'pr', object_ref: 'pr#150', relation_note: '早期基础 PR' }],
-  });
-  mutateCaretakingGoalLink(store, '101', goal.id, 'user:1', {
+  }));
+  (await mutateCaretakingGoalLink(store, '101', goal.id, 'user:1', {
     action: 'exclude',
     object_type: 'pr',
     object_ref: '#888',
-  });
-  updateCaretakingFindingState(store, '101', 'docs:dismissed-item:docs/legacy.md', 'user:1', {
+  }));
+  (await updateCaretakingFindingState(store, '101', 'docs:dismissed-item:docs/legacy.md', 'user:1', {
     state: 'dismissed',
     dismiss_reason: '已知旧文档',
     primary_ref: 'docs/legacy.md',
     dimension_key: 'docs',
-  });
+  }));
 
   const redactor = new Redactor();
-  const repo = store.get("SELECT * FROM repositories WHERE id='101'");
+  const repo = copyGet(store, "SELECT * FROM repositories WHERE id='101'");
   const github = new GitHub(store, repo, redactor, async () => {}, gh.url);
   await github.connect(false, undefined, { contents: 'read', actions: 'read', issues: 'read', pull_requests: 'read', metadata: 'read' });
 
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_care','101','task.request','running','仓库概览评估',?,1,'2026-12-04T00:00:00Z','2026-12-04T00:00:00Z')`,
     JSON.stringify({ generic: true, event_adapter: CARETAKING_ADAPTER_ID, trigger_source: 'manual', created_by: 'user:1' }),
   );
-  const task = store.get("SELECT * FROM tasks WHERE id='t_care'");
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t_care'");
   const adapter = eventWork(CARETAKING_ADAPTER_ID);
   assert.ok(adapter, 'caretaking.evaluate adapter must be registered');
 
@@ -353,7 +355,7 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
   assert.equal(ctxJson.objective_signals.ci_30d.total_runs, 2);
   assert.equal(ctxJson.objective_signals.ci_30d.success_rate, 1);
   assert.equal(ctxJson.objective_signals.ci_30d.median_duration_sec, 240);
-  const refreshedLink = listGoalLinks(store, '101', goal.id).find(l => l.object_ref === '150');
+  const refreshedLink = (await listGoalLinks(store, '101', goal.id)).find(l => l.object_ref === '150');
   assert.equal(refreshedLink.object_state, 'merged', 'prepare() must refresh linked PR live state');
 
   // Verify unbounded harnessTurnLimit through roleRuns.prepare directly
@@ -405,16 +407,15 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
 
   // 3. Explicit role budget max_turns STILL applies when configured by admin
   const admin = { id: 'admin', role: 'super_admin', repositories: [] };
-  roleApi(store, admin, 'PUT', new URL('http://local/api/repositories/101/roles'), {
+  await roleApi(store, admin, 'PUT', new URL('http://local/api/repositories/101/roles'), {
     expected_revision: 0,
     enabled: true,
     roles: [{ role_id: 'manager', budget_policy_ref: { id: 'bounded', max_turns: 9 } }],
   });
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_bounded','101','task.request','running','bounded budget test','{}',1,'2026-12-04T00:30:00Z','2026-12-04T00:30:00Z')`,
   );
-  const boundedTask = store.get("SELECT * FROM tasks WHERE id='t_bounded'");
+  const boundedTask = copyGet(store, "SELECT * FROM tasks WHERE id='t_bounded'");
   const preparedBounded = await roleRuns.prepare({
     store,
     task: boundedTask,
@@ -433,7 +434,7 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
   // 4. finish() writes immutable gzipped snapshot & updates SQLite indexes
   const finished = await adapter.finish(store, task, input, modelResult, {});
   assert.ok(finished.run_id);
-  const runRow = getCaretakingRun(store, '101', finished.run_id);
+  const runRow = (await getCaretakingRun(store, '101', finished.run_id));
   assert.equal(runRow.status, 'succeeded');
   assert.equal(runRow.findings_open_count, 1, 'dismissed finding stays suppressed, 1 open finding counted');
   assert.equal(typeof runRow.overall_score, 'number');
@@ -442,33 +443,32 @@ test('caretaking.evaluate prepare -> runEventTeam (unbounded turns past old 24 c
   assert.equal(snapshot.dimensions.length, 6);
   assert.equal(snapshot.objective_signals.hotspots_30d[0].path, 'src/tasks/request.ts');
 
-  const updatedGoal = getCaretakingGoal(store, '101', goal.id);
+  const updatedGoal = (await getCaretakingGoal(store, '101', goal.id));
   assert.equal(updatedGoal.progress_pct, 65);
   assert.equal(updatedGoal.health_state, 'on_track');
   assert.equal(updatedGoal.last_evaluated_run_id, runRow.id);
 
-  const findingStates = Object.fromEntries(listCaretakingFindingStates(store, '101').map(f => [f.fingerprint, f]));
+  const findingStates = Object.fromEntries((await listCaretakingFindingStates(store, '101')).map(f => [f.fingerprint, f]));
   assert.equal(findingStates['docs:dismissed-item:docs/legacy.md'].state, 'dismissed');
   assert.equal(findingStates['testing:hotspot-low-coverage:src/tasks/request.ts'].state, 'open');
 
   // 5. ended() marks an in-flight failed task's run row as failed cleanly
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_fail','101','task.request','running','failed run','{}',1,'2026-12-04T01:00:00Z','2026-12-04T01:00:00Z')`,
   );
-  const failTask = store.get("SELECT * FROM tasks WHERE id='t_fail'");
+  const failTask = copyGet(store, "SELECT * FROM tasks WHERE id='t_fail'");
   await adapter.prepare(store, github, failTask, { trigger_source: 'manual' }, redactor);
-  const activeFailRun = getActiveCaretakingRun(store, '101');
+  const activeFailRun = (await getActiveCaretakingRun(store, '101'));
   assert.equal(activeFailRun.status, 'running');
-  adapter.ended(store, failTask, 'model_unavailable', 'upstream timeout');
-  const failedRun = getCaretakingRun(store, '101', activeFailRun.id);
+  await adapter.ended(store, failTask, 'model_unavailable', 'upstream timeout');
+  const failedRun = (await getCaretakingRun(store, '101', activeFailRun.id));
   assert.equal(failedRun.status, 'failed');
   assert.match(failedRun.skip_reason, /model_unavailable/);
 });
 
 test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing open findings, and honors caretaking settings.enabled=false', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'bot-caretaking-f2f4-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 9));
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 9));
   t.after(async () => {
     await store.closeAsync();
     rmSync(dir, { recursive: true, force: true });
@@ -505,30 +505,28 @@ test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing op
   t.after(() => new Promise(resolve => { ghServer.close(resolve); ghServer.closeAllConnections(); }));
   const ghUrl = `http://127.0.0.1:${ghServer.address().port}`;
 
-  store.run(
-    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,?,'2026-01-01T00:00:00Z')",
     store.secrets.seal({ token: 'ghp_fixture_token_1234567890' }, 'account:a'),
   );
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
 
   // Seed an open finding before the rate-limited prepare attempt
-  updateCaretakingFindingState(store, '101', 'testing:keep-open:src/app.ts', 'user:1', {
+  (await updateCaretakingFindingState(store, '101', 'testing:keep-open:src/app.ts', 'user:1', {
     state: 'open',
     primary_ref: 'src/app.ts',
     dimension_key: 'testing',
-  });
+  }));
 
   const redactor = new Redactor();
-  const repo = store.get("SELECT * FROM repositories WHERE id='101'");
+  const repo = copyGet(store, "SELECT * FROM repositories WHERE id='101'");
   const github = new GitHub(store, repo, redactor, async () => {}, ghUrl);
   await github.connect(false);
 
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_rl','101','task.request','running','rate limit test','{}',1,'2026-12-04T00:00:00Z','2026-12-04T00:00:00Z')`,
   );
-  const rlTask = store.get("SELECT * FROM tasks WHERE id='t_rl'");
+  const rlTask = copyGet(store, "SELECT * FROM tasks WHERE id='t_rl'");
   const adapter = eventWork(CARETAKING_ADAPTER_ID);
 
   await assert.rejects(
@@ -536,13 +534,13 @@ test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing op
     err => err instanceof TaskError && err.code === 'github_rate_limited' && err.state === 'retry_wait',
     'F2: rate-limit TaskError must propagate as retry_wait instead of degrading into an empty-signal run',
   );
-  const openAfter = listCaretakingFindingStates(store, '101').find(f => f.fingerprint === 'testing:keep-open:src/app.ts');
+  const openAfter = (await listCaretakingFindingStates(store, '101')).find(f => f.fingerprint === 'testing:keep-open:src/app.ts');
   assert.equal(openAfter.state, 'open', 'open finding must remain untouched after rate-limit failure');
-  adapter.ended(store, rlTask, 'github_rate_limited', 'rate limit');
+  await adapter.ended(store, rlTask, 'github_rate_limited', 'rate limit');
 
   // F4: disabling project_caretaking_settings.enabled must block manual triggers, cancel scheduled dispatches, and skip queued runs.
-  saveCaretakingSettings(store, '101', 'user:1', { enabled: false });
-  assert.throws(
+  await saveCaretakingSettings(store, '101', 'user:1', { enabled: false });
+  await assert.rejects(
     () => triggerCaretakingEvaluation(store, '101', { source: 'manual', actorId: 'user:1' }),
     err => err.status === 409 && err.code === 'caretaking_disabled',
   );
@@ -551,7 +549,7 @@ test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing op
   const schedules = new ScheduleService(store, management, null);
   registerScheduledChecks(schedules);
   const handler = schedules.handlers.get(scheduledCheck);
-  const schedOut = handler.dispatch(
+  const schedOut = await store.pg.transaction(() => handler.dispatch(
     {
       schedule_id: 'sch_disabled',
       occurrence_id: 'occ_disabled',
@@ -567,24 +565,23 @@ test('F2 & F4: prepare preserves GitHub rate-limit TaskError without clearing op
     },
     { principal_id: 'svc_1' },
     () => {},
-  );
+  ));
   assert.equal(schedOut.state, 'cancelled');
-  assert.equal(store.get('SELECT count(*) n FROM dispatch_events').n, 0, 'disabled caretaking must not enqueue schedule.due events');
+  assert.equal(copyGet(store, 'SELECT count(*) n FROM dispatch_events').n, 0, 'disabled caretaking must not enqueue schedule.due events');
 
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,created_at,updated_at)
      VALUES('t_skip','101','task.request','queued','queued before disable','{}',1,'2026-12-04T00:01:00Z','2026-12-04T00:01:00Z')`,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO project_caretaking_runs(id,repository_id,task_id,trigger_source,status,created_at)
      VALUES('cr_skip','101','t_skip','manual','queued','2026-12-04T00:01:00Z')`,
   );
-  const skipTask = store.get("SELECT * FROM tasks WHERE id='t_skip'");
+  const skipTask = copyGet(store, "SELECT * FROM tasks WHERE id='t_skip'");
   await assert.rejects(
     () => adapter.prepare(store, github, skipTask, { trigger_source: 'manual' }, redactor),
     err => err instanceof TaskError && err.code === 'caretaking_disabled' && err.state === 'cancelled',
   );
-  const skippedRun = getCaretakingRun(store, '101', 'cr_skip');
+  const skippedRun = (await getCaretakingRun(store, '101', 'cr_skip'));
   assert.equal(skippedRun.status, 'skipped');
   assert.equal(skippedRun.skip_reason, 'caretaking_disabled');
 });

@@ -5,6 +5,7 @@ import { GitHubIdentity } from '../../dist/identity/github.js';
 import { GitHubLogin } from '../../dist/identity/github-login.js';
 import { harness, setup, account, repository } from './helpers.mjs';
 import { withLentSessionWorkspaces } from './scripted-roles.mjs';
+import { seed } from './store.mjs';
 
 function roleFlags(role) {
   const value = String(role || '').toLowerCase();
@@ -210,18 +211,18 @@ export async function githubIdentityServer(t) {
   return { state, base, server };
 }
 /** The deployment's installation 77 of App 123, as the installation sync leaves it, covering repository 101. */
-export function seedInstallation(h, accountId, state) {
+export async function seedInstallation(h, accountId, state) {
   const projectOwner = () => state.type === 'User' ? '42' : '10';
-  h.store.run(`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
+  await seed(h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,target_login,
     repository_selection,status,completeness,revision,scope_pending,updated_at) VALUES('github.com/123/77','github.com','123','77',?,?,?,'fixture',?,'active','complete',1,0,?)
     ON CONFLICT(ref) DO UPDATE SET target_id=excluded.target_id,target_type=excluded.target_type,repository_selection=excluded.repository_selection,revision=revision+1`,
     accountId, projectOwner(), state.type, state.selection, new Date().toISOString());
-  h.store.run("UPDATE repositories SET owner_id=? WHERE id='101'", projectOwner());
-  h.store.run(`INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','101','fixture/project-101',?,'fixture',1,1,?)`, projectOwner(), new Date().toISOString());
+  await seed(h.store, "UPDATE repositories SET owner_id=? WHERE id='101'", projectOwner());
+  await seed(h.store, `INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','101','fixture/project-101',?,'fixture',1,1,?)`, projectOwner(), new Date().toISOString());
 }
 /** Signs in through the fake GitHub as `state.id`. Signing in does not wait for the permission check (#708); this does. */
 export async function githubSignIn(identity, mode = 'login', session = '', browser = 'test-browser') {
-  const begun = identity.begin(browser, mode, session), url = new URL(begun.url);
+  const begun = await identity.begin(browser, mode, session), url = new URL(begun.url);
   const authorized = await fetch(begun.url, { redirect: 'manual' }), code = new URL(authorized.headers.get('location')).searchParams.get('code');
   const result = await identity.callback(browser, url.searchParams.get('state'), code, session); await result.verification;
   return { result, url, code, browser };
@@ -237,8 +238,8 @@ export async function identityFixture(t, options = {}) {
   identity.config.redirectUri = h.admin + '/auth/github/callback';
   const { admin, password } = await setup(h), a = await account(admin, { type: 'github_app', app_id: '123', token: undefined, private_key: generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) }); await repository(admin, a.id, '101');
   // Another tenant has an enabled project. It is never in the user's App installation.
-  await repository(admin, a.id, '201'); h.store.run("UPDATE repositories SET owner_id='20',full_name='other/project-201' WHERE id='201'");
-  const snapshot = () => seedInstallation(h, a.id, state); snapshot();
+  await repository(admin, a.id, '201'); await seed(h.store, "UPDATE repositories SET owner_id='20',full_name='other/project-201' WHERE id='201'");
+  const snapshot = () => seedInstallation(h, a.id, state); await snapshot();
   const login = (mode = 'login', session = '', browser = 'test-browser') => githubSignIn(identity, mode, session, browser);
   return { h, admin, password, state, a, get identity() { return identity; }, get githubLogin() { return githubLogin; }, base, snapshot, login, close: async () => { await h.stop(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); } };
 }

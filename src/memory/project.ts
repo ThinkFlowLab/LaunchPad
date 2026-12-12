@@ -211,7 +211,7 @@ export const memoryTools = [
 
 export async function memoryTool(store: Store, task: Row, name: string, args: any, notes?: NotesBridge): Promise<any> {
   try {
-    const access = taskMemoryAccess(store, task);
+    const access = await taskMemoryAccess(store, task);
     const repo = String(task.repository_id);
     if (name === 'search_project_memory') {
       memoryAuthorize(access, repo);
@@ -222,7 +222,7 @@ export async function memoryTool(store: Store, task: Row, name: string, args: an
         offset: args?.offset,
         limit: args?.limit,
       });
-      traceEvent(store, task.id, 'memory_search', {
+      await traceEvent(store, task.id, 'memory_search', {
         query: String(args?.query ?? ''),
         path: args?.path ?? null,
         returned: result.items.map((m: any) => ({ id: m.id, path: m.path, revision: m.revision })),
@@ -257,7 +257,7 @@ export async function memoryTool(store: Store, task: Row, name: string, args: an
       const rev = Number(fileData?.revision ?? args?.revision ?? 1);
       const id = String(fileData?.id ?? rawId);
       const slice = body.slice(offset, offset + 8000);
-      traceEvent(store, task.id, 'memory_read', {
+      await traceEvent(store, task.id, 'memory_read', {
         id,
         path: fileData?.path ?? rawId,
         revision: rev,
@@ -314,11 +314,11 @@ export async function memoryTool(store: Store, task: Row, name: string, args: an
     } else {
       return { error: 'notes_unavailable' };
     }
-    traceEvent(store, task.id, 'memory_recorded', { id: saved.id, path: saved.path ?? targetPath, revision: saved.revision }, task.trace_run_id);
+    await traceEvent(store, task.id, 'memory_recorded', { id: saved.id, path: saved.path ?? targetPath, revision: saved.revision }, task.trace_run_id);
     return { id: saved.id, path: saved.path ?? targetPath, revision: saved.revision };
   } catch (error) {
     const code = (error as any)?.code || ((error as any)?.status ? String((error as any).message || '') : '') || 'memory_operation_failed';
-    traceEvent(store, task.id, 'memory_fault', { operation: name, code }, task.trace_run_id);
+    await traceEvent(store, task.id, 'memory_fault', { operation: name, code }, task.trace_run_id);
     return { error: code };
   }
 }

@@ -23,9 +23,9 @@ import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { persistentCliStateWorkspaceId } from '../../../../dist/harness/container-session.js';
 import { eventWork } from '../../../../dist/tasks/event-adapters.js';
 import { runEventTeam } from '../../../../dist/tasks/event-run.js';
-import { releaseStorage } from '../../../../dist/releases/storage.js';
 import '../../../../dist/releases/notes.js';
 import { replyChatCompletion } from '../../../fixtures/openai-sse.mjs';
+import { seed as seedTable } from '../../../fixtures/store.mjs';
 import '../../../fixtures/scripted-driver.mjs';
 import {
   sdk,
@@ -80,17 +80,18 @@ test('Pi local command execution honors the configured cap, reports it, and reta
 
 // The SDK reads the generated file, so this covers the actual runner contract as well as the provider boundary.
 import {ModelCatalog} from '../../../../dist/models/catalog.js';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 for (const matched of [false,true]) test(`Pi receives selected model capabilities and output budget (catalog=${matched})`, {skip,timeout:90000}, async t=>{
   const f=await entryFixture(t,'task.request',()=>call('finish_review',{summary:'Verified report',findings:[]}));
   if(matched){
-    f.store.run("UPDATE models SET model_name='deepseek-flash' WHERE id='m'");
+    await seedTable(f.store, "UPDATE models SET model_name='deepseek-flash' WHERE id='m'");
     const catalog=new ModelCatalog(f.store,async()=>new Response(JSON.stringify({deepseek:{models:{'deepseek-flash':{id:'deepseek-flash',name:'DeepSeek Flash',canonical_model_id:'deepseek/deepseek-flash',attachment:false,reasoning:true,limit:{context:1048576,output:393216},modalities:{input:['text'],output:['text']}}}}})));await catalog.refresh();
   }
   await runRole(
     {store:f.store,task:f.task,redactor:f.redactor,guard:f.guard,system:'Review',prompt:'{}',tools:[finishReviewTool],finish:{name:'finish_review',validate:v=>v}},
     'dev',undefined,undefined,{prepare:controllerWorkspace(f.workspace)},
   );
-  const runtime=JSON.parse(f.store.get("SELECT runtime FROM role_instances WHERE task_id='t' AND role='dev'").runtime);
+  const runtime=JSON.parse(copyGet(f.store, "SELECT runtime FROM role_instances WHERE task_id='t' AND role='dev'").runtime);
   const config=JSON.parse(readFileSync(`${f.root}/tasks/${runtime.workspace_id}/agent/models.json`,'utf8')).providers['department-proxy'].models[0];
   assert.equal(config.contextWindow,matched?1048576:128000);assert.equal(config.maxTokens,matched?393216:32768);assert.equal(config.reasoning,matched);
   assert.equal(f.bodies[0].max_completion_tokens??f.bodies[0].max_tokens,matched?393216:32768);
@@ -104,7 +105,7 @@ for (const matched of [false,true]) test(`Pi receives selected model capabilitie
 test('a real Pi Manager and Dev paused mid-delegation continue after a restart without repeating a tool', { skip, timeout: 180000 }, async t => {
   const { safeShutdown, maintenanceResumeMessage } = await import('../../../../dist/maintenance/safe-shutdown.js');
   t.after(() => safeShutdown.reset());
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-pause-')), store = createPiTestStore(root), manager = new LocalManager('101', root), bodies = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-pause-')), store = await createPiTestStore(root), manager = new LocalManager('101', root), bodies = [];
   t.after(async () => { await manager.recover(); store.close(); rmSync(root, { recursive: true, force: true }); });
   const lastUser = body => text(body.messages.filter(m => m.role === 'user').at(-1)?.content);
   const model = createServer(async (req, res) => {
@@ -120,17 +121,17 @@ test('a real Pi Manager and Dev paused mid-delegation continue after a restart w
     replyChatCompletion(res, message, { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening'); t.after(() => new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }));
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-pause-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'pi-pause-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'pi pause fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
-  roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager' }] });
-  const reads = () => store.get("SELECT count(*) n FROM task_history WHERE type='role_record_read'").n;
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'pi pause fixture', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'implement fixture', scope: ['fixture'], criteria: ['Actual result'], endpoint: 'artifact' });
+  await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'), { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager' }] });
+  const reads = () => copyGet(store, "SELECT count(*) n FROM task_history WHERE type='role_record_read'").n;
   const finish = { type: 'function', function: { name: 'finish', description: 'Submit the result', parameters: { type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false } } };
   const team = () => {
-    const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
+    const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {};
     const workspace = new Workspace(store, manager, task, redactor, guard, () => {});
     return runTeam({ store, task, redactor, guard, system: 'Task execution', prompt: '{}', tools: [finish], finish: { name: 'finish', validate: v => v }, maxTurns: 8 },
       { prepare: async () => {}, controller: controllerWorkspace(workspace), worker: controllerWorkspace(workspace) });
@@ -140,11 +141,11 @@ test('a real Pi Manager and Dev paused mid-delegation continue after a restart w
   const devBodies = () => bodies.filter(b => !b.tools.some(t => t.function.name === 'nominate_delivery'));
   assert.equal(reads(), 1, 'the tool call the delivered response carried ran');
   assert.equal(devBodies().length, 1, 'Dev\'s next request was held, never sent');
-  const runs = store.all('SELECT role,status,stop_reason FROM task_runs WHERE role IS NOT NULL ORDER BY rowid');
+  const runs = copyAll(store, 'SELECT role,status,stop_reason FROM task_runs WHERE role IS NOT NULL ORDER BY rowid');
   assert.deepEqual(runs.map(r => [r.role, r.status, r.stop_reason]), [['manager', 'stopped', 'maintenance_paused'], ['dev', 'stopped', 'maintenance_paused']]);
-  assert.equal(store.get("SELECT status FROM role_assignments").status, 'paused');
+  assert.equal(copyGet(store, "SELECT status FROM role_assignments").status, 'paused');
   for (const role of ['manager', 'dev']) {
-    const instance = store.get('SELECT harness_state,runtime FROM role_instances WHERE role=?', role), state = JSON.parse(instance.harness_state);
+    const instance = copyGet(store, 'SELECT harness_state,runtime FROM role_instances WHERE role=?', role), state = JSON.parse(instance.harness_state);
     assert.ok(state.sessionId && existsSync(state.transcript), `${role} keeps its session binding and file`);
     const agent = JSON.parse(readFileSync(join(root, 'tasks', JSON.parse(instance.runtime).workspace_id, 'agent', 'state.json'), 'utf8'));
     assert.equal(agent.state, 'stopped', `${role}'s Pi process was stopped at its safe point`);
@@ -162,8 +163,8 @@ test('a real Pi Manager and Dev paused mid-delegation continue after a restart w
   assert.equal(lastUser(resumedManager), maintenanceResumeMessage);
   assert.ok(results(resumedManager.messages).some(r => typeof r.result_ref === 'string'), 'the Manager gets its delegation\'s real result, not a synthetic one');
   assert.ok(!JSON.stringify(resumedManager.messages).includes('No result provided'));
-  assert.deepEqual(store.all('SELECT status FROM role_assignments').map(r => r.status), ['completed'], 'the same assignment continued');
-  const recovered = store.all("SELECT role,recovery_mode FROM task_runs WHERE role IS NOT NULL AND status='succeeded' ORDER BY rowid");
+  assert.deepEqual(copyAll(store, 'SELECT status FROM role_assignments').map(r => r.status), ['completed'], 'the same assignment continued');
+  const recovered = copyAll(store, "SELECT role,recovery_mode FROM task_runs WHERE role IS NOT NULL AND status='succeeded' ORDER BY rowid");
   assert.deepEqual(recovered.map(r => [r.role, r.recovery_mode]), [['manager', 'native_resume'], ['dev', 'native_resume']]);
 });
 
@@ -172,7 +173,7 @@ test('Pi gives unmatched reasoning model variants 32768 output ceiling and trans
   clearOutputTokenCapCache();
   t.after(() => clearOutputTokenCapCache());
 
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-downgrade-')), store = createPiTestStore(root), manager = new LocalManager('101', root);
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-downgrade-')), store = await createPiTestStore(root), manager = new LocalManager('101', root);
   const bodies = [], logs = [];
   const model = createServer(async (req, res) => {
     assert.equal(req.headers['x-bot-compaction'], undefined, 'gateway never forwards internal x-bot-compaction header upstream');
@@ -188,17 +189,17 @@ test('Pi gives unmatched reasoning model variants 32768 output ceiling and trans
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'entry-fixture-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'entry-fixture-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'reasoning default', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'Check downgrade', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
-  authorizeKnowledgeTask(store);
-  roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'reasoning default', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'Check downgrade', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
+  await authorizeKnowledgeTask(store);
+  await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
     { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  store.run("UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+  await seedTable(store, "UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
 
   const out = await runRole(
@@ -206,7 +207,7 @@ test('Pi gives unmatched reasoning model variants 32768 output ceiling and trans
     'dev', undefined, undefined, { prepare: controllerWorkspace(workspace) },
   );
   assert.equal(out.result.summary, 'Downgraded cleanly');
-  const runtime = JSON.parse(store.get("SELECT runtime FROM role_instances WHERE task_id='t' AND role='dev'").runtime);
+  const runtime = JSON.parse(copyGet(store, "SELECT runtime FROM role_instances WHERE task_id='t' AND role='dev'").runtime);
   const config = JSON.parse(readFileSync(`${root}/tasks/${runtime.workspace_id}/agent/models.json`, 'utf8')).providers['department-proxy'].models[0];
   assert.equal(config.maxTokens, 32768);
   assert.equal(config.reasoning, true);
@@ -217,7 +218,7 @@ test('Pi gives unmatched reasoning model variants 32768 output ceiling and trans
 
 test('Pi compaction falls back deterministically when LLM summarization truncates at token cap and finishes the run instead of failing with agent_compaction_failed', { skip, timeout: 90000 }, async t => {
   const { saveModelMetadata } = await import('../../../../dist/models/catalog.js');
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-fallback-')), store = createPiTestStore(root), manager = new LocalManager('101', root);
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-fallback-')), store = await createPiTestStore(root), manager = new LocalManager('101', root);
   const bodies = [], logs = [];
   let mainTurn = 0, compactionAttempts = 0;
 
@@ -267,18 +268,18 @@ test('Pi compaction falls back deterministically when LLM summarization truncate
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'compact-fixture-key' }, 'model:m'), 'now');
-  saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'compact-fixture-key' }, 'model:m'), 'now');
+  await saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'compaction fallback', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'Continue past compaction failure', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
-  authorizeKnowledgeTask(store);
-  roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'compaction fallback', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'Continue past compaction failure', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
+  await authorizeKnowledgeTask(store);
+  await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
     { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  store.run("UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+  await seedTable(store, "UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
 
   const out = await runRole(
@@ -303,7 +304,7 @@ test('Pi compaction falls back deterministically when LLM summarization truncate
 
 test('Pi still fails with agent_context_too_large when the request still overflows after deterministic fallback compaction', { skip, timeout: 90000 }, async t => {
   const { saveModelMetadata } = await import('../../../../dist/models/catalog.js');
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-overflow-')), store = createPiTestStore(root), manager = new LocalManager('101', root);
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-overflow-')), store = await createPiTestStore(root), manager = new LocalManager('101', root);
   const logs = [];
   let mainTurn = 0;
 
@@ -338,18 +339,18 @@ test('Pi still fails with agent_context_too_large when the request still overflo
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'overflow-fixture-key' }, 'model:m'), 'now');
-  saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'overflow-fixture-key' }, 'model:m'), 'now');
+  await saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'double overflow', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'Verify true overflow', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
-  authorizeKnowledgeTask(store);
-  roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'double overflow', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'Verify true overflow', scope: ['report'], criteria: ['Actual result'], endpoint: 'report' });
+  await authorizeKnowledgeTask(store);
+  await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
     { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
-  store.run("UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+  await seedTable(store, "UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
 
   await assert.rejects(
@@ -372,7 +373,7 @@ test('Pi still fails with agent_context_too_large when the request still overflo
 
 test('Pi compaction sends x-bot-compaction to gateway, suppressing service.text/service.responded and request accounting without leaking the header upstream', { skip, timeout: 90000 }, async t => {
   const { saveModelMetadata } = await import('../../../../dist/models/catalog.js');
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-service-')), store = createPiTestStore(root), manager = new LocalManager('101', root);
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-compact-service-')), store = await createPiTestStore(root), manager = new LocalManager('101', root);
   const logs = [], streamedTexts = [];
   let mainTurn = 0, compactionAttempts = 0, sawCompactionResponse = false, checkingCompactionResponse = false, compactionCalledResponded = false;
 
@@ -418,13 +419,13 @@ test('Pi compaction sends x-bot-compaction to gateway, suppressing service.text/
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'svc-fixture-key' }, 'model:m'), 'now');
-  saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'DeepSeek-V4.1-Flash-1017', store.secrets.seal({ value: 'svc-fixture-key' }, 'model:m'), 'now');
+  await saveModelMetadata(store, 'm', { capabilities: { context_window: 65536, max_output_tokens: 16384, reasoning: true } });
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'service compaction suppression', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', 'task.request', 'running', 'service compaction suppression', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
 
   const out = await runAgent({

@@ -6,6 +6,7 @@ import { harness, setup } from '../../../fixtures/helpers.mjs';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { startWebhookGateway } from '../../../../webhook/main.mjs';
+import { auditAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
 const fixtureToken = () => encode({ a: 'fixture-account', t: 'fixture-tunnel', s: randomBytes(32).toString('hex') });
@@ -39,7 +40,7 @@ test('Cloudflare commands and multi-line instructions save only their unique tok
     assert.equal(statSync(onboarding.options.tunnelFile).mode & 0o777, 0o600);
     assert.deepEqual(h.store.secrets.open(onboarding.saved('tunnel'), 'onboarding:tunnel'), { value: token });
     const visible = JSON.stringify([response.value, (await admin('/api/onboarding')).value,
-      h.store.all('SELECT * FROM settings'), h.store.all('SELECT * FROM audit')]);
+      await h.store.pg.sql`SELECT * FROM settings`, (await auditAll(h.store, 'SELECT * FROM audit'))]);
     assert.ok(!visible.includes(token));
     assert.ok(!visible.includes(command));
     assert.ok(!visible.includes('cloudflared'));
@@ -76,7 +77,7 @@ test('invalid and ambiguous pastes cannot create or replace tunnel credentials',
     assert.equal(existsSync(h.directory + '/tunnel'), false);
     assert.equal(onboarding.saved('tunnel'), null);
   }
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE action='onboarding.tunnel_updated'").n, 0);
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE action='onboarding.tunnel_updated'")).n, 0);
   await admin('/api/onboarding/tunnel', 'POST', { token: first });
   const sealed = onboarding.saved('tunnel');
   for (const command of invalid) {

@@ -1,6 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Row, Store } from '../storage/database.js';
 import { digest, fail, HttpError, randomId } from '../core/security.js';
+import { clusterSql, lockClusterKey } from './repo.js';
+import { removalMark } from '../projects/registry.js';
+import { clusterView } from './view.js';
 import {
   checkProtocolCompatibility,
   DEFAULT_NODE_PAIRING_TTL_MS,
@@ -182,195 +185,19 @@ function rowToPlacement(row: Row, turns?: string[]): AssistantPlacementRecord {
   };
 }
 
-export function clusterStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS compute_nodes(
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK(kind IN ('local','remote')),
-      driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host','relay')),
-      os TEXT NOT NULL DEFAULT 'linux',
-      arch TEXT NOT NULL DEFAULT 'amd64',
-      labels TEXT NOT NULL DEFAULT '{}',
-      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','online','draining','offline','revoked')),
-      transport TEXT NOT NULL DEFAULT 'websocket' CHECK(transport IN ('local','websocket','long_poll','direct')),
-      direct_url TEXT,
-      protocol_version INTEGER,
-      agent_version TEXT,
-      auth_type TEXT NOT NULL DEFAULT 'pairing_token' CHECK(auth_type IN ('local','pairing_token','public_key')),
-      credential_hash TEXT,
-      public_key TEXT,
-      pairing_expires_at INTEGER,
-      paired_at TEXT,
-      last_heartbeat_at TEXT,
-      metrics TEXT NOT NULL DEFAULT '{}',
-      drain_requested_at TEXT,
-      drain_timeout_ms INTEGER,
-      drained_at TEXT,
-      revoked_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS compute_nodes_status ON compute_nodes(status, kind);
-
-    CREATE TABLE IF NOT EXISTS compute_node_sessions(
-      id TEXT PRIMARY KEY,
-      node_id TEXT NOT NULL REFERENCES compute_nodes(id) ON DELETE CASCADE,
-      token_hash TEXT NOT NULL,
-      transport TEXT NOT NULL DEFAULT 'websocket',
-      expires_at INTEGER NOT NULL,
-      revoked_at INTEGER,
-      created_at TEXT NOT NULL,
-      last_seen_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS compute_node_sessions_node ON compute_node_sessions(node_id, revoked_at, expires_at);
-
-    CREATE TABLE IF NOT EXISTS repository_node_bindings(
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id),
-      node_id TEXT NOT NULL DEFAULT 'local' REFERENCES compute_nodes(id),
-      target_node_id TEXT REFERENCES compute_nodes(id),
-      previous_node_id TEXT REFERENCES compute_nodes(id),
-      label_selector TEXT NOT NULL DEFAULT '{}',
-      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('bound','active','draining','offline','rebinding')),
-      binding_epoch INTEGER NOT NULL DEFAULT 1,
-      notes_node_id TEXT NOT NULL DEFAULT 'local',
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS repository_node_bindings_node ON repository_node_bindings(node_id, state);
-
-    CREATE TABLE IF NOT EXISTS repository_node_volumes(
-      repository_id TEXT NOT NULL,
-      node_id TEXT NOT NULL,
-      volume_kind TEXT NOT NULL CHECK(volume_kind IN ('notes','workspace')),
-      volume_name TEXT NOT NULL,
-      created_at TEXT,
-      reclaim_pending INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, node_id, volume_kind)
-    );
-    CREATE INDEX IF NOT EXISTS repository_node_volumes_reclaim ON repository_node_volumes(reclaim_pending, node_id);
-
-    CREATE TABLE IF NOT EXISTS assistant_placements(
-      owner TEXT PRIMARY KEY,
-      node_id TEXT NOT NULL REFERENCES compute_nodes(id),
-      epoch INTEGER NOT NULL DEFAULT 1,
-      generation INTEGER NOT NULL DEFAULT 1,
-      turn TEXT,
-      state TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('acquiring','busy','idle','migrating','releasing')),
-      lease_expires_at INTEGER NOT NULL DEFAULT 0,
-      affinity_until INTEGER NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS assistant_placements_node ON assistant_placements(node_id, state, lease_expires_at);
-
-    CREATE TABLE IF NOT EXISTS assistant_placement_turns(
-      owner TEXT NOT NULL REFERENCES assistant_placements(owner) ON DELETE CASCADE,
-      turn TEXT NOT NULL,
-      state TEXT NOT NULL CHECK(state IN ('acquiring','busy')),
-      lease_expires_at INTEGER NOT NULL,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(owner, turn)
-    );
-    CREATE INDEX IF NOT EXISTS assistant_placement_turns_owner_exp ON assistant_placement_turns(owner, lease_expires_at);
-
-    INSERT OR IGNORE INTO assistant_placement_turns(owner, turn, state, lease_expires_at, updated_at)
-    SELECT owner, turn, state, lease_expires_at, updated_at
-    FROM assistant_placements
-    WHERE turn IS NOT NULL AND state IN ('acquiring','busy');
-
-    CREATE TABLE IF NOT EXISTS environment_operation_nodes(
-      operation_id TEXT PRIMARY KEY REFERENCES environment_operations(id) ON DELETE CASCADE,
-      node_id TEXT NOT NULL DEFAULT 'local',
-      binding_epoch INTEGER NOT NULL DEFAULT 1
-    );
-  `);
-
-  // Existing databases created before #1443 carry CHECK(driver IN ('docker','host')).
-  // Rebuild compute_nodes once with foreign_keys temporarily disabled so child tables remain intact.
-  const tableDef = store.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='compute_nodes'");
-  if (typeof tableDef?.sql === 'string' && !/'relay'/i.test(tableDef.sql)) {
-    const cols = 'id,name,kind,driver,os,arch,labels,status,transport,direct_url,protocol_version,agent_version,auth_type,credential_hash,public_key,pairing_expires_at,paired_at,last_heartbeat_at,metrics,drain_requested_at,drain_timeout_ms,drained_at,revoked_at,created_at,updated_at';
-    store.db.exec('PRAGMA foreign_keys=OFF;');
-    try {
-      store.transaction(() => {
-        store.db.exec(`
-          CREATE TABLE compute_nodes_v2(
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            kind TEXT NOT NULL CHECK(kind IN ('local','remote')),
-            driver TEXT NOT NULL DEFAULT 'docker' CHECK(driver IN ('docker','host','relay')),
-            os TEXT NOT NULL DEFAULT 'linux',
-            arch TEXT NOT NULL DEFAULT 'amd64',
-            labels TEXT NOT NULL DEFAULT '{}',
-            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','online','draining','offline','revoked')),
-            transport TEXT NOT NULL DEFAULT 'websocket' CHECK(transport IN ('local','websocket','long_poll','direct')),
-            direct_url TEXT,
-            protocol_version INTEGER,
-            agent_version TEXT,
-            auth_type TEXT NOT NULL DEFAULT 'pairing_token' CHECK(auth_type IN ('local','pairing_token','public_key')),
-            credential_hash TEXT,
-            public_key TEXT,
-            pairing_expires_at INTEGER,
-            paired_at TEXT,
-            last_heartbeat_at TEXT,
-            metrics TEXT NOT NULL DEFAULT '{}',
-            drain_requested_at TEXT,
-            drain_timeout_ms INTEGER,
-            drained_at TEXT,
-            revoked_at TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-          );
-          INSERT INTO compute_nodes_v2(${cols}) SELECT ${cols} FROM compute_nodes;
-          DROP TABLE compute_nodes;
-          ALTER TABLE compute_nodes_v2 RENAME TO compute_nodes;
-          CREATE INDEX IF NOT EXISTS compute_nodes_status ON compute_nodes(status, kind);
-        `);
-      });
-    } finally {
-      store.db.exec('PRAGMA foreign_keys=ON;');
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  const osName = normalizeNodeOs(process.platform);
-  const archName = normalizeNodeArch(process.arch);
-  store.run(
-    `INSERT OR IGNORE INTO compute_nodes(
-       id,name,kind,driver,os,arch,labels,status,transport,protocol_version,auth_type,paired_at,last_heartbeat_at,metrics,created_at,updated_at
-     ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    LOCAL_NODE_ID,
-    '本机节点 (local)',
-    'local',
-    'docker',
-    osName,
-    archName,
-    JSON.stringify({ arch: archName, role: 'local' }),
-    'online',
-    'local',
-    NODE_AGENT_PROTOCOL_VERSION,
-    'local',
-    nowIso,
-    nowIso,
-    '{}',
-    nowIso,
-    nowIso,
-  );
-}
-
 /**
  * Checks whether a repository's bound node & binding state currently admit new task claims.
- * Used directly inside `claimQueuedTask` transactions so draining/offline/rebinding nodes never accept new work.
+ * Read from PostgreSQL inside the `claimQueuedTask` transaction (under the project lock), so draining/offline/rebinding
+ * nodes never accept new work.
  */
-export function isRepositoryNodeClaimable(store: Store, repositoryId: string): boolean {
-  if (!store.hasTable('repository_node_bindings') || !store.hasTable('compute_nodes')) return true;
-  const binding = store.get(
+export async function isRepositoryNodeClaimable(store: Store, repositoryId: string): Promise<boolean> {
+  const binding = await clusterSql.get(store,
     'SELECT b.state AS binding_state, n.status AS node_status FROM repository_node_bindings b JOIN compute_nodes n ON n.id=b.node_id WHERE b.repository_id=?',
     repositoryId,
   );
   if (!binding) {
     // Legacy/unbound repositories default to built-in `local` node.
-    const local = store.get('SELECT status FROM compute_nodes WHERE id=?', LOCAL_NODE_ID);
+    const local = await clusterSql.get(store, 'SELECT status FROM compute_nodes WHERE id=?', LOCAL_NODE_ID);
     if (!local) return true;
     return String(local.status) === 'online';
   }
@@ -378,17 +205,14 @@ export function isRepositoryNodeClaimable(store: Store, repositoryId: string): b
   return String(binding.node_status) === 'online';
 }
 
-export function recordOperationNodeBinding(store: Store, operationId: string, repositoryId: string): { node_id: string; binding_epoch: number } {
-  if (!store.hasTable('environment_operation_nodes')) {
-    return { node_id: LOCAL_NODE_ID, binding_epoch: 1 };
-  }
-  const binding = store.hasTable('repository_node_bindings')
-    ? store.get('SELECT node_id, binding_epoch FROM repository_node_bindings WHERE repository_id=?', repositoryId)
-    : undefined;
+/** Records which node and binding epoch an environment operation was queued against; in the caller's transaction. */
+export async function recordOperationNodeBinding(store: Store, operationId: string, repositoryId: string): Promise<{ node_id: string; binding_epoch: number }> {
+  const binding = await clusterSql.get(store, 'SELECT node_id, binding_epoch FROM repository_node_bindings WHERE repository_id=?', repositoryId);
   const nodeId = binding?.node_id ? String(binding.node_id) : LOCAL_NODE_ID;
   const bindingEpoch = binding?.binding_epoch ? Number(binding.binding_epoch) : 1;
-  store.run(
-    'INSERT OR REPLACE INTO environment_operation_nodes(operation_id,node_id,binding_epoch) VALUES(?,?,?)',
+  await clusterSql.run(store,
+    `INSERT INTO environment_operation_nodes(operation_id,node_id,binding_epoch) VALUES(?,?,?)
+     ON CONFLICT(operation_id) DO UPDATE SET node_id=excluded.node_id, binding_epoch=excluded.binding_epoch`,
     operationId,
     nodeId,
     bindingEpoch,
@@ -396,34 +220,29 @@ export function recordOperationNodeBinding(store: Store, operationId: string, re
   return { node_id: nodeId, binding_epoch: bindingEpoch };
 }
 
-export function getOperationNodeBinding(store: Store, operationId: string): { node_id: string; binding_epoch: number } | null {
-  if (!store.hasTable('environment_operation_nodes')) return null;
-  const row = store.get('SELECT node_id, binding_epoch FROM environment_operation_nodes WHERE operation_id=?', operationId);
+export async function getOperationNodeBinding(store: Store, operationId: string): Promise<{ node_id: string; binding_epoch: number } | null> {
+  const row = await clusterSql.get(store, 'SELECT node_id, binding_epoch FROM environment_operation_nodes WHERE operation_id=?', operationId);
   if (!row) return null;
   return { node_id: String(row.node_id), binding_epoch: Number(row.binding_epoch) };
 }
 
 export class ClusterStore {
-  private readonly seenNonces = new Map<string, number>();
-
   constructor(
     readonly store: Store,
     private readonly clock: () => number = () => Date.now(),
-  ) {
-    clusterStorage(store);
-  }
+  ) {}
 
   now(): number {
     return this.clock();
   }
 
-  ensureLocalNode(options: { name?: string; online?: boolean } = {}): ComputeNodeRecord {
-    const existing = this.store.get('SELECT * FROM compute_nodes WHERE id=?', LOCAL_NODE_ID);
+  async ensureLocalNode(options: { name?: string; online?: boolean } = {}): Promise<ComputeNodeRecord> {
+    const existing = (await clusterSql.get(this.store, 'SELECT * FROM compute_nodes WHERE id=?', LOCAL_NODE_ID));
     const nowIso = new Date(this.now()).toISOString();
     if (!existing) {
       const osName = normalizeNodeOs(process.platform);
       const archName = normalizeNodeArch(process.arch);
-      this.store.run(
+      (await clusterSql.run(this.store,
         `INSERT INTO compute_nodes(
            id,name,kind,driver,os,arch,labels,status,transport,protocol_version,auth_type,paired_at,last_heartbeat_at,metrics,created_at,updated_at
          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -443,23 +262,23 @@ export class ClusterStore {
         '{}',
         nowIso,
         nowIso,
-      );
+      ));
     }
-    return this.getNode(LOCAL_NODE_ID)!;
+    return (await this.pgNode(LOCAL_NODE_ID))!;
   }
 
+  // The node hub reads nodes and bindings on every message and call, synchronously: from the in-memory view
+  // (src/cluster/view.ts), which follows every process's writes.
   listNodes(): ComputeNodeRecord[] {
-    return this.store
-      .all("SELECT * FROM compute_nodes ORDER BY CASE WHEN id='local' THEN 0 ELSE 1 END, created_at ASC, id ASC")
-      .map(rowToNode);
+    return clusterView(this.store).nodes().map(rowToNode);
   }
 
   getNode(nodeId: string): ComputeNodeRecord | null {
-    const row = this.store.get('SELECT * FROM compute_nodes WHERE id=?', nodeId);
+    const row = clusterView(this.store).node(nodeId);
     return row ? rowToNode(row) : null;
   }
 
-  createRemoteNode(input: {
+  async createRemoteNode(input: {
     id?: string;
     name: string;
     driver?: string;
@@ -468,7 +287,7 @@ export class ClusterStore {
     directUrl?: string | null;
     ttlMs?: number;
     actor: string;
-  }): { node: ComputeNodeRecord; pairing_token: string | null; pairing_expires_at: string | null } {
+  }): Promise<{ node: ComputeNodeRecord; pairing_token: string | null; pairing_expires_at: string | null }> {
     const name = String(input.name || '').trim();
     if (!name || name.length > 100 || /[\u0000-\u001f\u007f]/.test(name)) {
       fail(400, 'invalid_node_name');
@@ -488,7 +307,7 @@ export class ClusterStore {
     if (!isValidNodeId(nodeId) || nodeId === LOCAL_NODE_ID) {
       fail(400, 'invalid_node_id');
     }
-    if (this.store.get('SELECT 1 FROM compute_nodes WHERE id=?', nodeId)) {
+    if ((await clusterSql.get(this.store, 'SELECT 1 FROM compute_nodes WHERE id=?', nodeId))) {
       fail(409, 'node_already_exists');
     }
 
@@ -541,8 +360,8 @@ export class ClusterStore {
       pairingExpiresAt = now + Math.trunc(ttlMs);
     }
 
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         `INSERT INTO compute_nodes(
            id,name,kind,driver,os,arch,labels,status,transport,direct_url,auth_type,credential_hash,public_key,pairing_expires_at,metrics,created_at,updated_at
          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -563,23 +382,23 @@ export class ClusterStore {
         '{}',
         nowIso,
         nowIso,
-      );
+      ));
       this.store.audit(input.actor, 'cluster.node.created', nodeId);
     });
 
     return {
-      node: this.getNode(nodeId)!,
+      node: (await this.pgNode(nodeId))!,
       pairing_token: pairingToken,
       pairing_expires_at: pairingExpiresAt ? new Date(pairingExpiresAt).toISOString() : null,
     };
   }
 
-  reissuePairingToken(nodeId: string, { ttlMs = DEFAULT_NODE_PAIRING_TTL_MS, actor }: { ttlMs?: number; actor: string }): {
+  async reissuePairingToken(nodeId: string, { ttlMs = DEFAULT_NODE_PAIRING_TTL_MS, actor }: { ttlMs?: number; actor: string }): Promise<{
     node: ComputeNodeRecord;
     pairing_token: string;
     pairing_expires_at: string;
-  } {
-    const node = this.getNode(nodeId);
+  }> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.kind === 'local') return fail(409, 'local_node_no_pairing_token');
     if (node.status === 'revoked') return fail(409, 'node_revoked');
@@ -593,29 +412,29 @@ export class ClusterStore {
     const credentialHash = `${tokenId}:${digest(secret)}`;
     const expiresAt = now + Math.trunc(ttlMs);
 
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         `UPDATE compute_nodes SET auth_type='pairing_token', credential_hash=?, pairing_expires_at=?, updated_at=? WHERE id=?`,
         credentialHash,
         expiresAt,
         nowIso,
         nodeId,
-      );
+      ));
       this.store.audit(actor, 'cluster.node.token_issued', nodeId);
     });
 
     return {
-      node: this.getNode(nodeId)!,
+      node: (await this.pgNode(nodeId))!,
       pairing_token: pairingToken,
       pairing_expires_at: new Date(expiresAt).toISOString(),
     };
   }
 
-  updateNode(
+  async updateNode(
     nodeId: string,
     input: { name?: string; labels?: Record<string, string>; directUrl?: string | null; actor: string },
-  ): ComputeNodeRecord {
-    const node = this.getNode(nodeId);
+  ): Promise<ComputeNodeRecord> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.status === 'revoked') return fail(409, 'node_revoked');
 
@@ -650,18 +469,18 @@ export class ClusterStore {
     }
 
     const nowIso = new Date(this.now()).toISOString();
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         'UPDATE compute_nodes SET name=?, labels=?, direct_url=?, updated_at=? WHERE id=?',
         nextName,
         JSON.stringify(nextLabels),
         nextDirectUrl,
         nowIso,
         nodeId,
-      );
+      ));
       this.store.audit(input.actor, 'cluster.node.updated', nodeId);
     });
-    return this.getNode(nodeId)!;
+    return (await this.pgNode(nodeId))!;
   }
 
   private assertProtocolCompatible(protocolVersion: unknown, minProtocolVersion?: unknown): number {
@@ -677,11 +496,11 @@ export class ClusterStore {
     return check.negotiated_version!;
   }
 
-  private createSessionRow(nodeId: string, transport: string, ttlMs = DEFAULT_NODE_SESSION_TTL_MS): {
+  private async createSessionRow(nodeId: string, transport: string, ttlMs = DEFAULT_NODE_SESSION_TTL_MS): Promise<{
     session_id: string;
     session_token: string;
     session_expires_at: string;
-  } {
+  }> {
     const now = this.now();
     const nowIso = new Date(now).toISOString();
     const sessionId = randomBytes(6).toString('hex');
@@ -689,7 +508,7 @@ export class ClusterStore {
     const sessionToken = `${NODE_SESSION_TOKEN_PREFIX}${sessionId}.${secret}`;
     const tokenHash = digest(secret);
     const expiresAt = now + ttlMs;
-    this.store.run(
+    (await clusterSql.run(this.store,
       `INSERT INTO compute_node_sessions(id,node_id,token_hash,transport,expires_at,revoked_at,created_at,last_seen_at)
        VALUES(?,?,?,?,?,NULL,?,?)`,
       sessionId,
@@ -699,7 +518,7 @@ export class ClusterStore {
       expiresAt,
       nowIso,
       nowIso,
-    );
+    ));
     return {
       session_id: sessionId,
       session_token: sessionToken,
@@ -707,7 +526,7 @@ export class ClusterStore {
     };
   }
 
-  pairNode(input: {
+  async pairNode(input: {
     authorization: string | undefined;
     publicKey: string;
     protocolVersion: unknown;
@@ -720,13 +539,13 @@ export class ClusterStore {
     transport?: string;
     directUrl?: string | null;
     metrics?: NodeMetrics;
-  }): {
+  }): Promise<{
     node: ComputeNodeRecord;
     session_id: string;
     session_token: string;
     session_expires_at: string;
     protocol_version: number;
-  } {
+  }> {
     const negotiated = this.assertProtocolCompatible(input.protocolVersion, input.minProtocolVersion);
     const rawAuth = String(input.authorization || '').trim();
     const match = /^Bearer\s+(bnode_([a-f0-9]{12})\.([a-f0-9]{48}))$/.exec(rawAuth);
@@ -749,10 +568,10 @@ export class ClusterStore {
     const nowIso = new Date(now).toISOString();
     const candidateHash = Buffer.from(digest(secret!), 'hex');
 
-    const rows = this.store.all(
+    const rows = (await clusterSql.all(this.store,
       "SELECT * FROM compute_nodes WHERE kind='remote' AND credential_hash LIKE ?",
       `${tokenId}:%`,
-    );
+    ));
     let matchedRow: Row | null = null;
     for (const row of rows) {
       const storedHex = String(row.credential_hash || '').slice(tokenId!.length + 1);
@@ -788,14 +607,15 @@ export class ClusterStore {
     const nextStatus: NodeStatus = String(matchedRow.status) === 'draining' ? 'draining' : 'online';
     const keyFingerprint = createHash('sha256').update(publicKeyPem).digest('hex');
 
-    const session = this.store.transaction(() => {
-      // One-time pairing token is immediately replaced with the node's Ed25519 public key fingerprint.
-      this.store.run(
+    const session = await this.store.pg.transaction(async () => {
+      // One-time pairing token is immediately replaced with the node's Ed25519 public key fingerprint. Only while the
+      // token is still the node's: of two pairings sent with it at once (to two control planes), one wins.
+      const paired = (await clusterSql.run(this.store,
         `UPDATE compute_nodes
          SET driver=?, os=?, arch=?, labels=?, status=?, transport=?, protocol_version=?, agent_version=?,
              auth_type='public_key', credential_hash=?, public_key=?, pairing_expires_at=NULL,
              paired_at=COALESCE(paired_at, ?), last_heartbeat_at=?, metrics=?, updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND credential_hash=? AND status<>'revoked'`,
         driver,
         osName,
         archName,
@@ -811,27 +631,29 @@ export class ClusterStore {
         JSON.stringify(input.metrics && typeof input.metrics === 'object' ? input.metrics : safeJsonObject(matchedRow.metrics, {})),
         nowIso,
         nodeId,
-      );
+        String(matchedRow.credential_hash),
+      ));
+      if (!paired.changes) fail(401, 'node_unauthorized');
       if (nextStatus === 'online') {
-        this.store.run(
+        (await clusterSql.run(this.store,
           "UPDATE repository_node_bindings SET state='active', updated_at=? WHERE node_id=? AND state='offline'",
           nowIso,
           nodeId,
-        );
+        ));
       }
-      const created = this.createSessionRow(nodeId, transport);
+      const created = (await this.createSessionRow(nodeId, transport));
       this.store.audit('node:' + nodeId, 'cluster.node.paired', nodeId);
       return created;
     });
 
     return {
-      node: this.getNode(nodeId)!,
+      node: (await this.pgNode(nodeId))!,
       ...session,
       protocol_version: negotiated,
     };
   }
 
-  exchangeSession(input: {
+  async exchangeSession(input: {
     nodeId: string;
     assertion: unknown;
     protocolVersion: unknown;
@@ -841,32 +663,26 @@ export class ClusterStore {
     arch?: string;
     transport?: string;
     metrics?: NodeMetrics;
-  }): {
+  }): Promise<{
     node: ComputeNodeRecord;
     session_id: string;
     session_token: string;
     session_expires_at: string;
     protocol_version: number;
-  } {
+  }> {
     const negotiated = this.assertProtocolCompatible(input.protocolVersion, input.minProtocolVersion);
     const nodeId = String(input.nodeId || '').trim();
     if (!isValidNodeId(nodeId) || nodeId === LOCAL_NODE_ID) fail(401, 'node_unauthorized');
 
-    const row = this.store.get('SELECT * FROM compute_nodes WHERE id=?', nodeId);
+    const row = (await clusterSql.get(this.store, 'SELECT * FROM compute_nodes WHERE id=?', nodeId));
     if (!row || String(row.kind) !== 'remote') return fail(401, 'node_unauthorized');
     if (String(row.status) === 'revoked') return fail(403, 'node_revoked');
     if (!row.public_key) return fail(401, 'node_not_paired');
 
     const now = this.now();
-    // Prune expired replay nonces
-    for (const [k, exp] of this.seenNonces) {
-      if (exp <= now) this.seenNonces.delete(k);
-    }
     const valid = verifyNodeAssertion(nodeId, String(row.public_key), input.assertion, { nowMs: now, maxSkewMs: 120_000 });
     if (!valid) fail(401, 'node_unauthorized');
-    const nonceKey = `${nodeId}:${String((input.assertion as any).nonce)}`;
-    if (this.seenNonces.has(nonceKey)) fail(401, 'node_assertion_replayed');
-    this.seenNonces.set(nonceKey, now + 180_000);
+    const nonce = String((input.assertion as any).nonce);
 
     const nowIso = new Date(now).toISOString();
     const osName = input.os ? normalizeNodeOs(input.os) : String(row.os || 'linux');
@@ -876,12 +692,19 @@ export class ClusterStore {
     const existingLabels = safeJsonObject<Record<string, string>>(row.labels, {});
     const mergedLabels = { ...existingLabels, arch: archName };
 
-    const session = this.store.transaction(() => {
-      this.store.run(
+    const session = await this.store.pg.transaction(async () => {
+      // An assertion opens one session, on whichever control plane it reaches first. Its nonce is kept while the
+      // assertion could still pass the clock-skew check; older ones go with each exchange.
+      await clusterSql.run(this.store, 'DELETE FROM compute_node_assertions WHERE expires_at<=?', now);
+      const fresh = await clusterSql.run(this.store,
+        'INSERT OR IGNORE INTO compute_node_assertions(node_id,nonce,expires_at) VALUES(?,?,?)', nodeId, nonce, now + 180_000);
+      if (!fresh.changes) fail(401, 'node_assertion_replayed');
+      // The key the assertion was checked with is still the node's, and the node was not revoked meanwhile.
+      const updated = (await clusterSql.run(this.store,
         `UPDATE compute_nodes
          SET os=?, arch=?, labels=?, status=?, transport=?, protocol_version=?, agent_version=?,
              last_heartbeat_at=?, metrics=?, updated_at=?
-         WHERE id=?`,
+         WHERE id=? AND public_key=? AND status<>'revoked'`,
         osName,
         archName,
         JSON.stringify(mergedLabels),
@@ -893,35 +716,37 @@ export class ClusterStore {
         JSON.stringify(input.metrics && typeof input.metrics === 'object' ? input.metrics : safeJsonObject(row.metrics, {})),
         nowIso,
         nodeId,
-      );
+        String(row.public_key),
+      ));
+      if (!updated.changes) fail(401, 'node_unauthorized');
       if (nextStatus === 'online') {
-        this.store.run(
+        (await clusterSql.run(this.store,
           "UPDATE repository_node_bindings SET state='active', updated_at=? WHERE node_id=? AND state='offline'",
           nowIso,
           nodeId,
-        );
+        ));
       }
-      return this.createSessionRow(nodeId, transport);
+      return (await this.createSessionRow(nodeId, transport));
     });
 
     return {
-      node: this.getNode(nodeId)!,
+      node: (await this.pgNode(nodeId))!,
       ...session,
       protocol_version: negotiated,
     };
   }
 
-  authenticateSession(authorization: string | undefined, expectedNodeId?: string): {
+  async authenticateSession(authorization: string | undefined, expectedNodeId?: string): Promise<{
     session_id: string;
     node_id: string;
     node: ComputeNodeRecord;
     expires_at: number;
-  } {
+  }> {
     const raw = String(authorization || '').trim();
     const match = /^Bearer\s+(bnsess_([a-f0-9]{12})\.([a-f0-9]{48}))$/.exec(raw);
     if (!match) return fail(401, 'node_unauthorized');
     const [, , sessionId, secret] = match;
-    const row = this.store.get('SELECT * FROM compute_node_sessions WHERE id=?', sessionId!);
+    const row = (await clusterSql.get(this.store, 'SELECT * FROM compute_node_sessions WHERE id=?', sessionId!));
     if (!row || row.revoked_at !== null || Number(row.expires_at) <= this.now()) {
       return fail(401, 'node_session_invalid');
     }
@@ -934,12 +759,12 @@ export class ClusterStore {
     if (expectedNodeId && expectedNodeId !== nodeId) {
       return fail(403, 'node_identity_mismatch');
     }
-    const node = this.getNode(nodeId);
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(401, 'node_session_invalid');
     if (node.status === 'revoked') return fail(403, 'node_revoked');
 
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run('UPDATE compute_node_sessions SET last_seen_at=? WHERE id=?', nowIso, sessionId!);
+    (await clusterSql.run(this.store, 'UPDATE compute_node_sessions SET last_seen_at=? WHERE id=?', nowIso, sessionId!));
     return {
       session_id: sessionId!,
       node_id: nodeId,
@@ -948,7 +773,7 @@ export class ClusterStore {
     };
   }
 
-  recordHeartbeat(
+  async recordHeartbeat(
     nodeId: string,
     input: {
       metrics?: NodeMetrics;
@@ -957,8 +782,8 @@ export class ClusterStore {
       arch?: string;
       agentVersion?: string;
     },
-  ): ComputeNodeRecord {
-    const node = this.getNode(nodeId);
+  ): Promise<ComputeNodeRecord> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.status === 'revoked') return fail(403, 'node_revoked');
 
@@ -970,8 +795,8 @@ export class ClusterStore {
     const nextArch = input.arch ? normalizeNodeArch(input.arch) : node.arch;
     const nextAgentVersion = input.agentVersion ? String(input.agentVersion).slice(0, 128) : node.agent_version;
 
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         `UPDATE compute_nodes
          SET status=?, transport=?, os=?, arch=?, agent_version=?, last_heartbeat_at=?, metrics=?, updated_at=?
          WHERE id=?`,
@@ -984,37 +809,37 @@ export class ClusterStore {
         JSON.stringify(nextMetrics),
         nowIso,
         nodeId,
-      );
+      ));
       if (nextStatus === 'online') {
-        this.store.run(
+        (await clusterSql.run(this.store,
           "UPDATE repository_node_bindings SET state='active', updated_at=? WHERE node_id=? AND state='offline'",
           nowIso,
           nodeId,
-        );
+        ));
       }
     });
-    return this.getNode(nodeId)!;
+    return (await this.pgNode(nodeId))!;
   }
 
-  markNodeOffline(nodeId: string): ComputeNodeRecord | null {
-    const node = this.getNode(nodeId);
+  async markNodeOffline(nodeId: string): Promise<ComputeNodeRecord | null> {
+    const node = (await this.pgNode(nodeId));
     if (!node || node.status === 'revoked') return node;
     const nowIso = new Date(this.now()).toISOString();
-    this.store.transaction(() => {
+    await this.store.pg.transaction(async () => {
       if (node.status === 'online') {
-        this.store.run("UPDATE compute_nodes SET status='offline', updated_at=? WHERE id=?", nowIso, nodeId);
+        (await clusterSql.run(this.store, "UPDATE compute_nodes SET status='offline', updated_at=? WHERE id=?", nowIso, nodeId));
       }
-      this.store.run(
+      (await clusterSql.run(this.store,
         "UPDATE repository_node_bindings SET state='offline', updated_at=? WHERE node_id=? AND state IN ('bound','active')",
         nowIso,
         nodeId,
-      );
+      ));
     });
-    return this.getNode(nodeId);
+    return (await this.pgNode(nodeId));
   }
 
-  startDrain(nodeId: string, { timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS, actor }: { timeoutMs?: number; actor: string }): ComputeNodeRecord {
-    const node = this.getNode(nodeId);
+  async startDrain(nodeId: string, { timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS, actor }: { timeoutMs?: number; actor: string }): Promise<ComputeNodeRecord> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.status === 'revoked') return fail(409, 'node_revoked');
     if (node.driver === 'relay') return fail(409, 'relay_node_cannot_drain');
@@ -1022,8 +847,8 @@ export class ClusterStore {
       fail(400, 'invalid_drain_timeout');
     }
     const nowIso = new Date(this.now()).toISOString();
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         `UPDATE compute_nodes
          SET status='draining', drain_requested_at=COALESCE(drain_requested_at, ?), drain_timeout_ms=?, drained_at=NULL, updated_at=?
          WHERE id=?`,
@@ -1031,32 +856,32 @@ export class ClusterStore {
         timeoutMs,
         nowIso,
         nodeId,
-      );
-      this.store.run(
+      ));
+      (await clusterSql.run(this.store,
         "UPDATE repository_node_bindings SET state='draining', updated_at=? WHERE node_id=? AND state IN ('bound','active','offline')",
         nowIso,
         nodeId,
-      );
+      ));
       this.store.audit(actor, 'cluster.node.draining', nodeId);
     });
-    return this.getNode(nodeId)!;
+    return (await this.pgNode(nodeId))!;
   }
 
-  markNodeDrained(nodeId: string): ComputeNodeRecord | null {
-    const node = this.getNode(nodeId);
+  async markNodeDrained(nodeId: string): Promise<ComputeNodeRecord | null> {
+    const node = (await this.pgNode(nodeId));
     if (!node || node.status !== 'draining') return node;
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
+    (await clusterSql.run(this.store,
       'UPDATE compute_nodes SET drained_at=COALESCE(drained_at, ?), updated_at=? WHERE id=?',
       nowIso,
       nowIso,
       nodeId,
-    );
-    return this.getNode(nodeId);
+    ));
+    return (await this.pgNode(nodeId));
   }
 
-  undrainNode(nodeId: string, { isOnline, actor }: { isOnline: boolean; actor: string }): ComputeNodeRecord {
-    const node = this.getNode(nodeId);
+  async undrainNode(nodeId: string, { isOnline, actor }: { isOnline: boolean; actor: string }): Promise<ComputeNodeRecord> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.status === 'revoked') return fail(409, 'node_revoked');
     if (node.status !== 'draining') return node;
@@ -1064,26 +889,26 @@ export class ClusterStore {
     const nowIso = new Date(this.now()).toISOString();
     const nextStatus: NodeStatus = isOnline || node.kind === 'local' ? 'online' : 'offline';
     const nextBindingState: BindingState = nextStatus === 'online' ? 'active' : 'offline';
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         'UPDATE compute_nodes SET status=?, drain_requested_at=NULL, drain_timeout_ms=NULL, drained_at=NULL, updated_at=? WHERE id=?',
         nextStatus,
         nowIso,
         nodeId,
-      );
-      this.store.run(
+      ));
+      (await clusterSql.run(this.store,
         "UPDATE repository_node_bindings SET state=?, updated_at=? WHERE node_id=? AND state='draining'",
         nextBindingState,
         nowIso,
         nodeId,
-      );
+      ));
       this.store.audit(actor, 'cluster.node.undrained', nodeId);
     });
-    return this.getNode(nodeId)!;
+    return (await this.pgNode(nodeId))!;
   }
 
-  revokeNode(nodeId: string, { force = false, actor }: { force?: boolean; actor: string }): ComputeNodeRecord {
-    const node = this.getNode(nodeId);
+  async revokeNode(nodeId: string, { force = false, actor }: { force?: boolean; actor: string }): Promise<ComputeNodeRecord> {
+    const node = (await this.pgNode(nodeId));
     if (!node) return fail(404, 'node_not_found');
     if (node.kind === 'local' || node.id === LOCAL_NODE_ID) return fail(409, 'cannot_revoke_local_node');
 
@@ -1097,8 +922,8 @@ export class ClusterStore {
 
     const now = this.now();
     const nowIso = new Date(now).toISOString();
-    this.store.transaction(() => {
-      this.store.run(
+    await this.store.pg.transaction(async () => {
+      (await clusterSql.run(this.store,
         `UPDATE compute_nodes
          SET status='revoked', credential_hash=NULL, public_key=NULL, pairing_expires_at=NULL,
              revoked_at=COALESCE(revoked_at, ?), updated_at=?
@@ -1106,44 +931,39 @@ export class ClusterStore {
         nowIso,
         nowIso,
         nodeId,
-      );
-      this.store.run('UPDATE compute_node_sessions SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', now, nodeId);
-      this.store.run(
+      ));
+      (await clusterSql.run(this.store, 'UPDATE compute_node_sessions SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', now, nodeId));
+      (await clusterSql.run(this.store,
         "UPDATE repository_node_bindings SET state='offline', updated_at=? WHERE node_id=?",
         nowIso,
         nodeId,
-      );
-      this.store.run(
+      ));
+      (await clusterSql.run(this.store,
         'DELETE FROM assistant_placement_turns WHERE owner IN (SELECT owner FROM assistant_placements WHERE node_id=?)',
         nodeId,
-      );
-      this.store.run('DELETE FROM assistant_placements WHERE node_id=?', nodeId);
+      ));
+      (await clusterSql.run(this.store, 'DELETE FROM assistant_placements WHERE node_id=?', nodeId));
       this.store.audit(actor, 'cluster.node.revoked', nodeId);
     });
-    return this.getNode(nodeId)!;
+    return (await this.pgNode(nodeId))!;
   }
 
+  /** The registered projects bound to a node (an unbound one runs on the built-in node), by id in code-unit order. */
   listRepositoriesOnNode(nodeId: string): string[] {
-    if (nodeId === LOCAL_NODE_ID) {
-      return this.store
-        .all(
-          `SELECT r.id FROM repositories r
-           LEFT JOIN repository_node_bindings b ON b.repository_id=r.id
-           WHERE COALESCE(b.node_id, 'local')=?
-           ORDER BY r.id`,
-          LOCAL_NODE_ID,
-        )
-        .map(row => String(row.id));
-    }
-    return this.store
-      .all('SELECT repository_id FROM repository_node_bindings WHERE node_id=? ORDER BY repository_id', nodeId)
-      .map(row => String(row.repository_id));
+    const view = clusterView(this.store);
+    const ids = nodeId === LOCAL_NODE_ID
+      ? this.store.directory.projects().map(project => project.id).filter(id => (view.binding(id)?.node_id ?? LOCAL_NODE_ID) === LOCAL_NODE_ID)
+      : view.bindings().filter(row => row.node_id === nodeId).map(row => String(row.repository_id));
+    return ids.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   }
 
   getRepositoryBinding(repositoryId: string): RepositoryNodeBinding {
-    const row = this.store.get('SELECT * FROM repository_node_bindings WHERE repository_id=?', repositoryId);
-    if (row) return rowToBinding(row);
-    const local = this.getNode(LOCAL_NODE_ID);
+    const row = clusterView(this.store).binding(repositoryId);
+    return row ? rowToBinding(row) : this.defaultBinding(repositoryId, this.getNode(LOCAL_NODE_ID));
+  }
+
+  /** An unbound repository runs on the built-in node, in the state that node is in. */
+  private defaultBinding(repositoryId: string, local: ComputeNodeRecord | null): RepositoryNodeBinding {
     const defaultState: BindingState = local?.status === 'draining'
       ? 'draining'
       : local?.status === 'offline'
@@ -1162,47 +982,49 @@ export class ClusterStore {
     };
   }
 
-  ensureRepositoryBinding(repositoryId: string, defaultNodeId = LOCAL_NODE_ID): RepositoryNodeBinding {
-    const existing = this.store.get('SELECT * FROM repository_node_bindings WHERE repository_id=?', repositoryId);
+  async ensureRepositoryBinding(repositoryId: string, defaultNodeId = LOCAL_NODE_ID): Promise<RepositoryNodeBinding> {
+    const existing = (await clusterSql.get(this.store, 'SELECT * FROM repository_node_bindings WHERE repository_id=?', repositoryId));
     if (existing) return rowToBinding(existing);
-    if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', repositoryId)) {
-      return this.getRepositoryBinding(repositoryId);
-    }
     const nowIso = new Date(this.now()).toISOString();
-    const targetNode = this.getNode(defaultNodeId) ?? this.ensureLocalNode();
+    const targetNode = (await this.pgNode(defaultNodeId)) ?? (await this.ensureLocalNode());
     const initialState: BindingState = targetNode.status === 'draining'
       ? 'draining'
       : targetNode.status === 'online'
         ? 'active'
         : 'offline';
-    this.store.run(
-      `INSERT OR IGNORE INTO repository_node_bindings(
-         repository_id,node_id,target_node_id,previous_node_id,label_selector,state,binding_epoch,notes_node_id,updated_at
-       ) VALUES(?,?,NULL,NULL,'{}',?,1,?,?)`,
-      repositoryId,
-      targetNode.id,
-      initialState,
-      LOCAL_NODE_ID,
-      nowIso,
-    );
-    return this.getRepositoryBinding(repositoryId);
+    await this.store.pg.transaction(async sql => {
+      // A project not registered, or being removed (the removal fence, src/projects/registry.ts), gets no binding row:
+      // one written now would outlive the removal's own deletion of the project's bindings.
+      if (await removalMark(sql, repositoryId) !== null) return;
+      await clusterSql.run(this.store,
+        `INSERT OR IGNORE INTO repository_node_bindings(
+           repository_id,node_id,target_node_id,previous_node_id,label_selector,state,binding_epoch,notes_node_id,updated_at
+         ) VALUES(?,?,NULL,NULL,'{}',?,1,?,?)`,
+        repositoryId,
+        targetNode.id,
+        initialState,
+        LOCAL_NODE_ID,
+        nowIso,
+      );
+    });
+    return (await this.pgBinding(repositoryId));
   }
 
-  beginRepositoryRebind(
+  async beginRepositoryRebind(
     repositoryId: string,
     targetNodeId: string,
     { labelSelector = {}, force = false, actor }: { labelSelector?: Record<string, string>; force?: boolean; actor: string },
-  ): {
+  ): Promise<{
     previous_node_id: string;
     target_node_id: string;
     old_epoch: number;
     rebind_epoch: number;
     previous_state: BindingState;
-  } {
-    if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', repositoryId)) {
+  }> {
+    if (!(await clusterSql.get(this.store, 'SELECT 1 FROM repositories WHERE id=?', repositoryId))) {
       fail(404, 'repository_not_found');
     }
-    const targetNode = this.getNode(targetNodeId);
+    const targetNode = (await this.pgNode(targetNodeId));
     if (!targetNode) return fail(404, 'node_not_found');
     if (targetNode.driver !== 'docker') return fail(400, 'relay_node_not_compute');
     if (targetNode.status !== 'online') return fail(409, 'target_node_not_online');
@@ -1214,29 +1036,31 @@ export class ClusterStore {
       return fail(400, 'invalid_node_labels');
     }
 
-    return this.store.transaction(() => {
-      const current = this.ensureRepositoryBinding(repositoryId);
+    // claimQueuedTask takes the project's lock in PostgreSQL and checks the binding while holding it. Counting the claims
+    // (in PostgreSQL) and marking the binding as rebinding (in SQLite) under the same lock lets no claim slip in between.
+    return this.store.pg.transaction(async sql => {
+      await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'project:' + repositoryId},0))`;
+      const runningTasks = Number((await sql`SELECT count(*)::int AS n FROM task_claims WHERE repository_id=${repositoryId}`)[0]!.n);
+      return this.store.pg.transaction(async () => {
+      const current = (await this.ensureRepositoryBinding(repositoryId));
       if (current.node_id === targetNodeId && current.state !== 'rebinding') {
         fail(409, 'repository_already_bound_to_node');
       }
       if (current.state === 'rebinding') {
         fail(409, 'repository_rebind_in_progress');
       }
-      const runningTasks = Number(
-        this.store.get('SELECT count(*) AS n FROM task_claims WHERE repository_id=?', repositoryId)?.n ?? 0,
-      );
       if (runningTasks > 0 && !force) {
         fail(409, 'project_tasks_running', undefined, { detail: `项目当前有 ${runningTasks} 个运行中任务，请等任务结束后再切换节点。` });
       }
       const pendingOps = Number(
-        this.store.get("SELECT count(*) AS n FROM environment_operations WHERE repository_id=? AND state='pending'", repositoryId)?.n ?? 0,
+        (await clusterSql.get(this.store, "SELECT count(*) AS n FROM environment_operations WHERE repository_id=? AND state='pending'", repositoryId))?.n ?? 0,
       );
       if (pendingOps > 0 && !force) {
         fail(409, 'environment_operation_pending');
       }
       const rebindEpoch = current.binding_epoch + 1;
       const nowIso = new Date(this.now()).toISOString();
-      this.store.run(
+      (await clusterSql.run(this.store,
         `UPDATE repository_node_bindings
          SET target_node_id=?, previous_node_id=?, label_selector=?, state='rebinding', binding_epoch=?, updated_at=?
          WHERE repository_id=? AND binding_epoch=?`,
@@ -1247,7 +1071,7 @@ export class ClusterStore {
         nowIso,
         repositoryId,
         current.binding_epoch,
-      );
+      ));
       this.store.audit(actor, 'repository.node_rebind_started', `${current.node_id}->${targetNodeId}`, repositoryId);
       return {
         previous_node_id: current.node_id,
@@ -1256,13 +1080,14 @@ export class ClusterStore {
         rebind_epoch: rebindEpoch,
         previous_state: current.state,
       };
+      });
     });
   }
 
-  completeRepositoryRebind(repositoryId: string, rebindEpoch: number, targetNodeId: string, actor: string): RepositoryNodeBinding {
+  async completeRepositoryRebind(repositoryId: string, rebindEpoch: number, targetNodeId: string, actor: string): Promise<RepositoryNodeBinding> {
     const nowIso = new Date(this.now()).toISOString();
-    this.store.transaction(() => {
-      const res = this.store.run(
+    await this.store.pg.transaction(async () => {
+      const res = (await clusterSql.run(this.store,
         `UPDATE repository_node_bindings
          SET node_id=?, target_node_id=NULL, state='bound', binding_epoch=binding_epoch+1, updated_at=?
          WHERE repository_id=? AND binding_epoch=? AND state='rebinding'`,
@@ -1270,21 +1095,21 @@ export class ClusterStore {
         nowIso,
         repositoryId,
         rebindEpoch,
-      );
+      ));
       if (Number(res.changes ?? 0) === 0) fail(409, 'binding_epoch_mismatch');
       // Fail closed on cached environment until the new node reports live state.
-      this.store.run(
+      (await clusterSql.run(this.store,
         "UPDATE project_environments SET state='provisioning', toolchain_pending=1, error=NULL WHERE repository_id=?",
         repositoryId,
-      );
+      ));
       this.store.audit(actor, 'repository.node_bound', targetNodeId, repositoryId);
     });
-    return this.getRepositoryBinding(repositoryId);
+    return (await this.pgBinding(repositoryId));
   }
 
-  abortRepositoryRebind(repositoryId: string, rebindEpoch: number, restoreState: BindingState): void {
+  async abortRepositoryRebind(repositoryId: string, rebindEpoch: number, restoreState: BindingState): Promise<void> {
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
+    (await clusterSql.run(this.store,
       `UPDATE repository_node_bindings
        SET target_node_id=NULL, state=?, updated_at=?
        WHERE repository_id=? AND binding_epoch=? AND state='rebinding'`,
@@ -1292,75 +1117,68 @@ export class ClusterStore {
       nowIso,
       repositoryId,
       rebindEpoch,
-    );
+    ));
   }
 
-  markBindingActive(repositoryId: string, nodeId: string): void {
-    const existing = this.store.get(
-      'SELECT state FROM repository_node_bindings WHERE repository_id=? AND node_id=?',
-      repositoryId,
-      nodeId,
-    );
-    if (existing?.state !== 'bound') return;
+  async markBindingActive(repositoryId: string, nodeId: string): Promise<void> {
+    // Called on every answered project read: the view says whether there is anything to write (the update is conditional).
+    const existing = clusterView(this.store).binding(repositoryId);
+    if (existing?.node_id !== nodeId || existing.state !== 'bound') return;
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
+    (await clusterSql.run(this.store,
       "UPDATE repository_node_bindings SET state='active', updated_at=? WHERE repository_id=? AND node_id=? AND state='bound'",
       nowIso,
       repositoryId,
       nodeId,
-    );
+    ));
   }
 
-  canStartProject(repositoryId: string): boolean {
+  canStartProject(repositoryId: string): Promise<boolean> {
     return isRepositoryNodeClaimable(this.store, repositoryId);
   }
 
   /**
-   * Ensures a volume tracking row exists without rewriting an unchanged row (or overwriting a real Docker volume name
-   * previously reported by live volume discovery) during high-frequency read-only probes.
+   * Ensures the volume tracking rows exist without rewriting an existing row (or overwriting a real Docker volume name
+   * previously reported by live volume discovery). Called on every answered project read: one read says which rows are
+   * missing, and a probe that finds them all writes nothing (an insert ignores a row written meanwhile).
    */
-  ensureNodeVolume(
+  async ensureNodeVolumes(
     repositoryId: string,
     nodeId: string,
-    volumeKind: 'notes' | 'workspace',
-    fallbackVolumeName: string,
-  ): void {
-    if (
-      this.store.get(
-        'SELECT 1 FROM repository_node_volumes WHERE repository_id=? AND node_id=? AND volume_kind=?',
-        repositoryId,
-        nodeId,
-        volumeKind,
-      )
-    ) {
-      return;
-    }
+    volumes: readonly (readonly [volumeKind: 'notes' | 'workspace', fallbackVolumeName: string])[],
+  ): Promise<void> {
+    const present = new Set((await clusterSql.all(this.store,
+      'SELECT volume_kind FROM repository_node_volumes WHERE repository_id=? AND node_id=?', repositoryId, nodeId))
+      .map(row => String(row.volume_kind)));
+    const missing = volumes.filter(([kind]) => !present.has(kind));
+    if (!missing.length) return;
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
-      `INSERT OR IGNORE INTO repository_node_volumes(repository_id,node_id,volume_kind,volume_name,created_at,reclaim_pending,updated_at)
-       VALUES(?,?,?,?,NULL,0,?)`,
-      repositoryId,
-      nodeId,
-      volumeKind,
-      fallbackVolumeName,
-      nowIso,
-    );
+    await this.store.pg.transaction(async sql => {
+      // A probe sent before the project was removed may answer after: a row written for a project not registered or being
+      // removed (the removal fence, src/projects/registry.ts) would outlive the project.
+      if (await removalMark(sql, repositoryId) !== null) return;
+      for (const [kind, name] of missing) {
+        await clusterSql.run(this.store,
+          `INSERT OR IGNORE INTO repository_node_volumes(repository_id,node_id,volume_kind,volume_name,created_at,reclaim_pending,updated_at)
+           VALUES(?,?,?,?,NULL,0,?)`, repositoryId, nodeId, kind, name, nowIso);
+      }
+    });
   }
 
-  recordNodeVolume(
+  async recordNodeVolume(
     repositoryId: string,
     nodeId: string,
     volumeKind: 'notes' | 'workspace',
     volumeName: string,
     createdAt: string | null = null,
     reclaimPending = false,
-  ): void {
-    const existing = this.store.get(
+  ): Promise<void> {
+    const existing = (await clusterSql.get(this.store,
       'SELECT volume_name, created_at, reclaim_pending FROM repository_node_volumes WHERE repository_id=? AND node_id=? AND volume_kind=?',
       repositoryId,
       nodeId,
       volumeKind,
-    );
+    ));
     const nextCreatedAt = createdAt ?? (existing?.created_at ? String(existing.created_at) : null);
     const nextReclaim = reclaimPending || Number(existing?.reclaim_pending ?? 0) === 1 ? 1 : 0;
     if (
@@ -1372,7 +1190,7 @@ export class ClusterStore {
       return;
     }
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
+    (await clusterSql.run(this.store,
       `INSERT INTO repository_node_volumes(repository_id,node_id,volume_kind,volume_name,created_at,reclaim_pending,updated_at)
        VALUES(?,?,?,?,?,?,?)
        ON CONFLICT(repository_id,node_id,volume_kind) DO UPDATE SET
@@ -1390,19 +1208,19 @@ export class ClusterStore {
       createdAt,
       reclaimPending ? 1 : 0,
       nowIso,
-    );
+    ));
   }
 
-  markVolumeReclaimPending(repositoryId: string, nodeId: string, volumeKind: 'notes' | 'workspace', volumeName?: string): void {
-    const existing = this.store.get(
+  async markVolumeReclaimPending(repositoryId: string, nodeId: string, volumeKind: 'notes' | 'workspace', volumeName?: string): Promise<void> {
+    const existing = (await clusterSql.get(this.store,
       'SELECT reclaim_pending FROM repository_node_volumes WHERE repository_id=? AND node_id=? AND volume_kind=?',
       repositoryId,
       nodeId,
       volumeKind,
-    );
+    ));
     if (existing && Number(existing.reclaim_pending) === 1) return;
     const nowIso = new Date(this.now()).toISOString();
-    this.store.run(
+    (await clusterSql.run(this.store,
       `INSERT INTO repository_node_volumes(repository_id,node_id,volume_kind,volume_name,created_at,reclaim_pending,updated_at)
        VALUES(?,?,?,?,?,1,?)
        ON CONFLICT(repository_id,node_id,volume_kind) DO UPDATE SET reclaim_pending=1, updated_at=excluded.updated_at
@@ -1413,23 +1231,23 @@ export class ClusterStore {
       volumeName ?? `dbot-${nodeId}-${repositoryId}-${volumeKind}`,
       nowIso,
       nowIso,
-    );
+    ));
   }
 
-  clearNodeVolume(repositoryId: string, nodeId: string, volumeKind?: 'notes' | 'workspace'): void {
+  async clearNodeVolume(repositoryId: string, nodeId: string, volumeKind?: 'notes' | 'workspace'): Promise<void> {
     if (volumeKind) {
-      this.store.run(
+      (await clusterSql.run(this.store,
         'DELETE FROM repository_node_volumes WHERE repository_id=? AND node_id=? AND volume_kind=?',
         repositoryId,
         nodeId,
         volumeKind,
-      );
+      ));
     } else {
-      this.store.run('DELETE FROM repository_node_volumes WHERE repository_id=? AND node_id=?', repositoryId, nodeId);
+      (await clusterSql.run(this.store, 'DELETE FROM repository_node_volumes WHERE repository_id=? AND node_id=?', repositoryId, nodeId));
     }
   }
 
-  listNodeVolumes(options: { repositoryId?: string; nodeId?: string; volumeKind?: 'notes' | 'workspace'; reclaimPendingOnly?: boolean } = {}): RepositoryNodeVolumeRecord[] {
+  async listNodeVolumes(options: { repositoryId?: string; nodeId?: string; volumeKind?: 'notes' | 'workspace'; reclaimPendingOnly?: boolean } = {}): Promise<RepositoryNodeVolumeRecord[]> {
     const clauses: string[] = [];
     const args: any[] = [];
     if (options.repositoryId) { clauses.push('repository_id=?'); args.push(options.repositoryId); }
@@ -1437,8 +1255,7 @@ export class ClusterStore {
     if (options.volumeKind) { clauses.push('volume_kind=?'); args.push(options.volumeKind); }
     if (options.reclaimPendingOnly) { clauses.push('reclaim_pending=1'); }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    return this.store
-      .all(`SELECT * FROM repository_node_volumes ${where} ORDER BY repository_id, node_id, volume_kind`, ...args)
+    return (await clusterSql.all(this.store, `SELECT * FROM repository_node_volumes ${where} ORDER BY repository_id, node_id, volume_kind`, ...args))
       .map(row => ({
         repository_id: String(row.repository_id),
         node_id: String(row.node_id),
@@ -1452,44 +1269,35 @@ export class ClusterStore {
 
   // ---- Assistant Computer Placement & Multi-Turn Reference Counting (CAS) ----
 
-  private placementTurns(owner: string): string[] {
-    return this.store
-      .all('SELECT turn FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC', owner)
-      .map(r => String(r.turn));
+  // What a writer reads to decide its write: PostgreSQL, inside the writer's transaction (getNode, listNodes,
+  // getRepositoryBinding and listRepositoriesOnNode read the in-memory view; the placements and volumes have none).
+  private async pgNode(nodeId: string): Promise<ComputeNodeRecord | null> {
+    const row = await clusterSql.get(this.store, 'SELECT * FROM compute_nodes WHERE id=?', nodeId);
+    return row ? rowToNode(row) : null;
+  }
+  private async pgBinding(repositoryId: string): Promise<RepositoryNodeBinding> {
+    const row = await clusterSql.get(this.store, 'SELECT * FROM repository_node_bindings WHERE repository_id=?', repositoryId);
+    return row ? rowToBinding(row) : this.defaultBinding(repositoryId, await this.pgNode(LOCAL_NODE_ID));
   }
 
-  getAssistantPlacement(owner: string): AssistantPlacementRecord | null {
-    const row = this.store.get('SELECT * FROM assistant_placements WHERE owner=?', owner);
-    if (!row) return null;
-    const turns = this.placementTurns(owner);
-    return rowToPlacement(row, turns);
+  /** A placement with its active turns (oldest first), in one read; inside a transaction, the transaction's. */
+  async getAssistantPlacement(owner: string): Promise<AssistantPlacementRecord | null> {
+    return (await this.readPlacements('p.owner=?', owner))[0] ?? null;
   }
 
-  listAssistantPlacements(nodeId?: string): AssistantPlacementRecord[] {
-    const rows = nodeId
-      ? this.store.all('SELECT * FROM assistant_placements WHERE node_id=? ORDER BY updated_at DESC', nodeId)
-      : this.store.all('SELECT * FROM assistant_placements ORDER BY updated_at DESC');
-    if (!rows.length) return [];
-    const byOwner = new Map<string, string[]>();
-    const turnRows = nodeId
-      ? this.store.all(
-          `SELECT t.owner, t.turn FROM assistant_placement_turns t
-           JOIN assistant_placements p ON p.owner=t.owner
-           WHERE p.node_id=?
-           ORDER BY t.updated_at ASC, t.turn ASC`,
-          nodeId,
-        )
-      : this.store.all('SELECT owner, turn FROM assistant_placement_turns ORDER BY updated_at ASC, turn ASC');
-    for (const r of turnRows) {
-      const owner = String(r.owner);
-      let list = byOwner.get(owner);
-      if (!list) {
-        list = [];
-        byOwner.set(owner, list);
-      }
-      list.push(String(r.turn));
-    }
-    return rows.map(row => rowToPlacement(row, byOwner.get(String(row.owner)) ?? []));
+  listAssistantPlacements(nodeId?: string): Promise<AssistantPlacementRecord[]> {
+    return nodeId ? this.readPlacements('p.node_id=?', nodeId) : this.readPlacements('TRUE');
+  }
+
+  private async readPlacements(where: string, ...params: unknown[]): Promise<AssistantPlacementRecord[]> {
+    const rows = await clusterSql.all(this.store, `SELECT p.*, (SELECT coalesce(json_agg(t.turn ORDER BY t.updated_at, t.turn), '[]')
+        FROM assistant_placement_turns t WHERE t.owner=p.owner) AS turns_json
+      FROM assistant_placements p WHERE ${where} ORDER BY p.updated_at DESC`, ...params);
+    return rows.map(row => {
+      const turns = JSON.parse(String(row.turns_json)) as string[];
+      delete row.turns_json;
+      return rowToPlacement(row, turns);
+    });
   }
 
   /**
@@ -1497,17 +1305,17 @@ export class ClusterStore {
    * Pins active (`busy` / `acquiring`) placements to their current online node so concurrent turns
    * share one container without cross-node split-brain, and respects warm-session affinity while idle.
    */
-  selectAssistantNode(
+  async selectAssistantNode(
     owner: string,
     onlineNodeIds: ReadonlySet<string>,
     now = this.now(),
-  ): { nodeId: string; existing: AssistantPlacementRecord | null } | null {
+  ): Promise<{ nodeId: string; existing: AssistantPlacementRecord | null } | null> {
     const nodes = this.listNodes().filter(
       n => n.status === 'online' && n.driver === 'docker' && onlineNodeIds.has(n.id) && !n.metrics?.disk_low,
     );
     if (!nodes.length) return null;
 
-    const existing = this.getAssistantPlacement(owner);
+    const existing = await this.getAssistantPlacement(owner);
     if (existing) {
       const currentNode = nodes.find(n => n.id === existing.node_id);
       if (currentNode && (['busy', 'acquiring'].includes(existing.state) || existing.affinity_until > now)) {
@@ -1533,7 +1341,7 @@ export class ClusterStore {
     return { nodeId: sorted[0]!.id, existing };
   }
 
-  casReserveAssistantPlacement(input: {
+  async casReserveAssistantPlacement(input: {
     owner: string;
     generation: number;
     turn: string;
@@ -1541,10 +1349,9 @@ export class ClusterStore {
     leaseTtlMs?: number;
     affinityMs?: number;
     now?: number;
-  }):
-    | { action: 'busy'; reason?: 'owner_busy' | 'owner_incompatible'; node_id: string; epoch: number; turn: string | null }
+  }): Promise<| { action: 'busy'; reason?: 'owner_busy' | 'owner_incompatible'; node_id: string; epoch: number; turn: string | null }
     | { action: 'acquire'; node_id: string; epoch: number; reused_placement: boolean; prior_turns: string[] }
-    | { action: 'migrate'; from_node_id: string; to_node_id: string; epoch: number; previous_generation: number; previous_lease_expired: boolean } {
+    | { action: 'migrate'; from_node_id: string; to_node_id: string; epoch: number; previous_generation: number; previous_lease_expired: boolean }> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
@@ -1552,10 +1359,11 @@ export class ClusterStore {
     const turnLeaseExpiresAt = now + leaseTtlMs;
     const nextAffinityUntil = now + affinityMs;
 
-    return this.store.transaction(() => {
-      const existing = this.getAssistantPlacement(input.owner);
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const existing = (await this.getAssistantPlacement(input.owner));
       if (!existing) {
-        this.store.run(
+        (await clusterSql.run(this.store,
           `INSERT INTO assistant_placements(owner,node_id,epoch,generation,turn,state,lease_expires_at,affinity_until,updated_at)
            VALUES(?,?,1,?,?,'acquiring',?,?,?)`,
           input.owner,
@@ -1565,15 +1373,15 @@ export class ClusterStore {
           turnLeaseExpiresAt,
           nextAffinityUntil,
           nowIso,
-        );
-        this.store.run(
+        ));
+        (await clusterSql.run(this.store,
           `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
            VALUES(?,?,'acquiring',?,?)`,
           input.owner,
           input.turn,
           turnLeaseExpiresAt,
           nowIso,
-        );
+        ));
         return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: 1, reused_placement: false, prior_turns: [] as string[] };
       }
 
@@ -1583,34 +1391,34 @@ export class ClusterStore {
       }
 
       // Prune expired turn leases for this owner before checking active holders.
-      this.store.run(
+      (await clusterSql.run(this.store,
         'DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?',
         input.owner,
         now,
-      );
-      const liveTurns = this.store.all(
+      ));
+      const liveTurns = (await clusterSql.all(this.store,
         'SELECT turn, state, lease_expires_at FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC',
         input.owner,
-      );
+      ));
 
       if (['busy', 'acquiring'].includes(existing.state) && liveTurns.length > 0) {
         const priorTurns = liveTurns.map(r => String(r.turn)).filter(t => t !== input.turn);
         const sameTurn = liveTurns.find(r => String(r.turn) === input.turn);
         if (sameTurn) {
           if (existing.node_id === input.targetNodeId && (liveTurns.length === 1 || existing.generation === input.generation)) {
-            this.store.run(
+            (await clusterSql.run(this.store,
               `UPDATE assistant_placement_turns SET lease_expires_at=?, updated_at=?
                WHERE owner=? AND turn=?`,
               turnLeaseExpiresAt,
               nowIso,
               input.owner,
               input.turn,
-            );
+            ));
             const maxExp = Math.max(
               turnLeaseExpiresAt,
               ...liveTurns.filter(r => String(r.turn) !== input.turn).map(r => Number(r.lease_expires_at)),
             );
-            this.store.run(
+            (await clusterSql.run(this.store,
               `UPDATE assistant_placements
                SET generation=?, lease_expires_at=?, affinity_until=?, updated_at=?
                WHERE owner=? AND epoch=?`,
@@ -1620,7 +1428,7 @@ export class ClusterStore {
               nowIso,
               input.owner,
               existing.epoch,
-            );
+            ));
             return { action: 'acquire' as const, node_id: existing.node_id, epoch: existing.epoch, reused_placement: true, prior_turns: priorTurns };
           }
           return {
@@ -1635,18 +1443,18 @@ export class ClusterStore {
         // Same-owner concurrent turn: reuse the active online node when HOME generation matches.
         // Preserves single-writer HOME invariant (never splits across two nodes, never mixes generations,
         // and never joins a draining/offline/revoked node while active turns hold an unexpired lease).
-        const existingNode = this.getNode(existing.node_id);
+        const existingNode = (await this.pgNode(existing.node_id));
         if (existing.generation === input.generation && existingNode?.status === 'online') {
-          this.store.run(
+          (await clusterSql.run(this.store,
             `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
              VALUES(?,?,'acquiring',?,?)`,
             input.owner,
             input.turn,
             turnLeaseExpiresAt,
             nowIso,
-          );
+          ));
           const maxExp = Math.max(existing.lease_expires_at, turnLeaseExpiresAt);
-          this.store.run(
+          (await clusterSql.run(this.store,
             `UPDATE assistant_placements
              SET turn=COALESCE(turn, ?), lease_expires_at=?, affinity_until=?, updated_at=?
              WHERE owner=? AND epoch=?`,
@@ -1656,7 +1464,7 @@ export class ClusterStore {
             nowIso,
             input.owner,
             existing.epoch,
-          );
+          ));
           return { action: 'acquire' as const, node_id: existing.node_id, epoch: existing.epoch, reused_placement: true, prior_turns: priorTurns };
         }
         return {
@@ -1669,10 +1477,10 @@ export class ClusterStore {
       }
 
       // No live active turns remain (idle or all previous leases expired).
-      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+      (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
       const nextEpoch = existing.epoch + 1;
       if (existing.node_id === input.targetNodeId) {
-        const res = this.store.run(
+        const res = (await clusterSql.run(this.store,
           `UPDATE assistant_placements
            SET epoch=?, generation=?, turn=?, state='acquiring', lease_expires_at=?, affinity_until=?, updated_at=?
            WHERE owner=? AND epoch=?`,
@@ -1684,21 +1492,21 @@ export class ClusterStore {
           nowIso,
           input.owner,
           existing.epoch,
-        );
+        ));
         if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
-        this.store.run(
+        (await clusterSql.run(this.store,
           `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
            VALUES(?,?,'acquiring',?,?)`,
           input.owner,
           input.turn,
           turnLeaseExpiresAt,
           nowIso,
-        );
+        ));
         return { action: 'acquire' as const, node_id: input.targetNodeId, epoch: nextEpoch, reused_placement: false, prior_turns: [] as string[] };
       }
 
       // Cross-node migration: lock placement in 'migrating' with bumped epoch BEFORE stopping old container.
-      const res = this.store.run(
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements
          SET epoch=?, turn=?, state='migrating', lease_expires_at=?, updated_at=?
          WHERE owner=? AND epoch=?`,
@@ -1708,7 +1516,7 @@ export class ClusterStore {
         nowIso,
         input.owner,
         existing.epoch,
-      );
+      ));
       if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
       return {
         action: 'migrate' as const,
@@ -1721,7 +1529,7 @@ export class ClusterStore {
     });
   }
 
-  casCommitAssistantMigration(input: {
+  async casCommitAssistantMigration(input: {
     owner: string;
     epoch: number;
     toNodeId: string;
@@ -1730,15 +1538,16 @@ export class ClusterStore {
     leaseTtlMs?: number;
     affinityMs?: number;
     now?: number;
-  }): number {
+  }): Promise<number> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     const affinityMs = input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
     const nextEpoch = input.epoch + 1;
     const turnLeaseExpiresAt = now + leaseTtlMs;
-    return this.store.transaction(() => {
-      const res = this.store.run(
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements
          SET node_id=?, epoch=?, generation=?, turn=?, state='acquiring', lease_expires_at=?, affinity_until=?, updated_at=?
          WHERE owner=? AND epoch=? AND state='migrating'`,
@@ -1751,38 +1560,39 @@ export class ClusterStore {
         nowIso,
         input.owner,
         input.epoch,
-      );
+      ));
       if (Number(res.changes ?? 0) === 0) fail(409, 'assistant_placement_conflict');
-      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
-      this.store.run(
+      (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
+      (await clusterSql.run(this.store,
         `INSERT INTO assistant_placement_turns(owner,turn,state,lease_expires_at,updated_at)
          VALUES(?,?,'acquiring',?,?)`,
         input.owner,
         input.turn,
         turnLeaseExpiresAt,
         nowIso,
-      );
+      ));
       return nextEpoch;
     });
   }
 
-  casAbortAssistantMigration(owner: string, epoch: number): void {
+  async casAbortAssistantMigration(owner: string, epoch: number): Promise<void> {
     const nowIso = new Date(this.now()).toISOString();
-    this.store.transaction(() => {
-      const res = this.store.run(
+    await this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + owner);
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements SET state='idle', turn=NULL, lease_expires_at=0, updated_at=?
          WHERE owner=? AND epoch=? AND state='migrating'`,
         nowIso,
         owner,
         epoch,
-      );
+      ));
       if (Number(res.changes ?? 0) > 0) {
-        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', owner));
       }
     });
   }
 
-  casActivateAssistantPlacement(input: {
+  async casActivateAssistantPlacement(input: {
     owner: string;
     nodeId: string;
     epoch: number;
@@ -1792,26 +1602,27 @@ export class ClusterStore {
     leaseTtlMs?: number;
     affinityMs?: number;
     now?: number;
-  }): boolean {
+  }): Promise<boolean> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const leaseTtlMs = input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS;
     const affinityMs = input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS;
     const turnLeaseExpiresAt = now + leaseTtlMs;
-    return this.store.transaction(() => {
-      const existing = this.store.get(
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const existing = (await clusterSql.get(this.store,
         `SELECT owner, turn, lease_expires_at, affinity_until FROM assistant_placements
          WHERE owner=? AND node_id=? AND epoch=? AND state IN ('acquiring','busy')`,
         input.owner,
         input.nodeId,
         input.epoch,
-      );
+      ));
       if (!existing) return false;
       const staleSet = new Set((input.replacedTurns ?? []).filter(t => t && t !== input.turn));
       for (const staleTurn of staleSet) {
-        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=? AND turn=?', input.owner, staleTurn);
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=? AND turn=?', input.owner, staleTurn));
       }
-      const turnRes = this.store.run(
+      const turnRes = (await clusterSql.run(this.store,
         `UPDATE assistant_placement_turns
          SET state='busy', lease_expires_at=?, updated_at=?
          WHERE owner=? AND turn=?`,
@@ -1819,16 +1630,16 @@ export class ClusterStore {
         nowIso,
         input.owner,
         input.turn,
-      );
+      ));
       if (Number(turnRes.changes ?? 0) === 0) return false;
-      const maxRow = this.store.get(
+      const maxRow = (await clusterSql.get(this.store,
         'SELECT MAX(lease_expires_at) AS max_exp FROM assistant_placement_turns WHERE owner=?',
         input.owner,
-      );
+      ));
       const maxExp = Math.max(turnLeaseExpiresAt, Number(maxRow?.max_exp ?? 0));
       const existingTurn = existing.turn ? String(existing.turn) : null;
       const nextLeadTurn = !existingTurn || staleSet.has(existingTurn) ? input.turn : existingTurn;
-      const res = this.store.run(
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements
          SET state='busy', turn=?, lease_expires_at=?, affinity_until=?, updated_at=?
          WHERE owner=? AND node_id=? AND epoch=? AND state IN ('acquiring','busy')`,
@@ -1839,7 +1650,7 @@ export class ClusterStore {
         input.owner,
         input.nodeId,
         input.epoch,
-      );
+      ));
       return Number(res.changes ?? 0) > 0;
     });
   }
@@ -1849,7 +1660,7 @@ export class ClusterStore {
    * preventing concurrent turns from reserving or racing `flush-sync` during whole-container removal.
    * Default TTL (180s) covers a full node release/delete (up to 90s) plus remote flush-sync (up to 60s) with safety margin.
    */
-  casBeginAssistantRemoval(input: {
+  async casBeginAssistantRemoval(input: {
     owner: string;
     nodeId: string;
     turn?: string | null;
@@ -1857,12 +1668,13 @@ export class ClusterStore {
     /** Allows an administrative remove retry to take over a stale/failed `releasing` lock on the same node when no local removal is in flight. */
     takeOverReleasing?: boolean;
     now?: number;
-  }): { locked: boolean; epoch: number | null; generation: number | null } {
+  }): Promise<{ locked: boolean; epoch: number | null; generation: number | null }> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const lockExpiresAt = now + (input.lockTtlMs ?? 180_000);
-    return this.store.transaction(() => {
-      const existing = this.getAssistantPlacement(input.owner);
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const existing = (await this.getAssistantPlacement(input.owner));
       if (!existing || existing.node_id !== input.nodeId) {
         return { locked: false, epoch: existing?.epoch ?? null, generation: existing?.generation ?? null };
       }
@@ -1873,23 +1685,23 @@ export class ClusterStore {
       if (input.turn && ['idle', 'releasing', 'migrating'].includes(existing.state)) {
         return { locked: false, epoch: existing.epoch, generation: existing.generation };
       }
-      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?', input.owner, now);
+      (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?', input.owner, now));
       if (input.turn) {
-        const hasTurn = this.store.get(
+        const hasTurn = (await clusterSql.get(this.store,
           'SELECT 1 FROM assistant_placement_turns WHERE owner=? AND turn=?',
           input.owner,
           input.turn,
-        );
-        const liveTurns = this.store.all(
+        ));
+        const liveTurns = (await clusterSql.all(this.store,
           'SELECT turn FROM assistant_placement_turns WHERE owner=?',
           input.owner,
-        );
+        ));
         if (!hasTurn && (liveTurns.length > 0 || (existing.turn && existing.turn !== input.turn))) {
           return { locked: false, epoch: existing.epoch, generation: existing.generation };
         }
       }
       const nextEpoch = existing.epoch + 1;
-      const res = this.store.run(
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements
          SET epoch=?, state='releasing', turn=NULL, lease_expires_at=?, updated_at=?
          WHERE owner=? AND node_id=? AND epoch=?`,
@@ -1899,27 +1711,27 @@ export class ClusterStore {
         input.owner,
         input.nodeId,
         existing.epoch,
-      );
+      ));
       if (Number(res.changes ?? 0) === 0) {
         return { locked: false, epoch: existing.epoch, generation: existing.generation };
       }
-      this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+      (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
       return { locked: true, epoch: nextEpoch, generation: existing.generation };
     });
   }
 
   /** Refreshes the lease expiry of an owned `releasing` lock (e.g. before remote flush-sync or after an unconfirmed removal failure). */
-  casExtendAssistantReleasing(input: {
+  async casExtendAssistantReleasing(input: {
     owner: string;
     nodeId: string;
     epoch: number;
     lockTtlMs?: number;
     now?: number;
-  }): boolean {
+  }): Promise<boolean> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const lockExpiresAt = now + (input.lockTtlMs ?? 90_000);
-    const res = this.store.run(
+    const res = (await clusterSql.run(this.store,
       `UPDATE assistant_placements
        SET lease_expires_at=?, updated_at=?
        WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
@@ -1928,23 +1740,24 @@ export class ClusterStore {
       input.owner,
       input.nodeId,
       input.epoch,
-    );
+    ));
     return Number(res.changes ?? 0) > 0;
   }
 
-  casRenewAssistantPlacement(input: {
+  async casRenewAssistantPlacement(input: {
     owner: string;
     nodeId: string;
     turn: string;
     epoch?: number;
     leaseTtlMs?: number;
     now?: number;
-  }): { renewed: boolean; epoch: number | null; lease_expires_at: number | null } {
+  }): Promise<{ renewed: boolean; epoch: number | null; lease_expires_at: number | null }> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const leaseExpiresAt = now + (input.leaseTtlMs ?? DEFAULT_ASSISTANT_LEASE_TTL_MS);
-    return this.store.transaction(() => {
-      const existing = this.getAssistantPlacement(input.owner);
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const existing = (await this.getAssistantPlacement(input.owner));
       if (
         !existing ||
         existing.node_id !== input.nodeId ||
@@ -1953,23 +1766,23 @@ export class ClusterStore {
       ) {
         return { renewed: false, epoch: existing?.epoch ?? null, lease_expires_at: null };
       }
-      const turnRes = this.store.run(
+      const turnRes = (await clusterSql.run(this.store,
         `UPDATE assistant_placement_turns SET lease_expires_at=?, updated_at=?
          WHERE owner=? AND turn=? AND state='busy'`,
         leaseExpiresAt,
         nowIso,
         input.owner,
         input.turn,
-      );
+      ));
       if (Number(turnRes.changes ?? 0) === 0) {
         return { renewed: false, epoch: existing.epoch, lease_expires_at: null };
       }
-      const maxRow = this.store.get(
+      const maxRow = (await clusterSql.get(this.store,
         'SELECT MAX(lease_expires_at) AS max_exp FROM assistant_placement_turns WHERE owner=?',
         input.owner,
-      );
+      ));
       const maxExp = Math.max(leaseExpiresAt, Number(maxRow?.max_exp ?? 0));
-      this.store.run(
+      (await clusterSql.run(this.store,
         `UPDATE assistant_placements SET lease_expires_at=?, updated_at=?
          WHERE owner=? AND node_id=? AND epoch=? AND state='busy'`,
         maxExp,
@@ -1977,7 +1790,7 @@ export class ClusterStore {
         input.owner,
         input.nodeId,
         existing.epoch,
-      );
+      ));
       return {
         renewed: true,
         epoch: existing.epoch,
@@ -1986,7 +1799,7 @@ export class ClusterStore {
     });
   }
 
-  casReleaseAssistantTurn(input: {
+  async casReleaseAssistantTurn(input: {
     owner: string;
     nodeId: string;
     turn?: string | null;
@@ -1997,18 +1810,19 @@ export class ClusterStore {
     holdReleasing?: boolean;
     affinityMs?: number;
     now?: number;
-  }): {
+  }): Promise<{
     released: boolean;
     remaining: number;
     state: AssistantPlacementRecord['state'] | 'removed';
     epoch: number | null;
     generation: number | null;
-  } {
+  }> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const affinityUntil = now + (input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS);
-    return this.store.transaction(() => {
-      const existing = this.getAssistantPlacement(input.owner);
+    return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+      const existing = (await this.getAssistantPlacement(input.owner));
       if (!existing || existing.node_id !== input.nodeId) {
         return {
           released: false,
@@ -2050,22 +1864,22 @@ export class ClusterStore {
           generation: existing.generation,
         };
       }
-      this.store.run(
+      (await clusterSql.run(this.store,
         'DELETE FROM assistant_placement_turns WHERE owner=? AND lease_expires_at<=?',
         input.owner,
         now,
-      );
+      ));
       if (input.remove && (input.removeAll || !input.turn)) {
         if (input.turn) {
-          const hasTurn = this.store.get(
+          const hasTurn = (await clusterSql.get(this.store,
             'SELECT 1 FROM assistant_placement_turns WHERE owner=? AND turn=?',
             input.owner,
             input.turn,
-          );
-          const liveTurns = this.store.all(
+          ));
+          const liveTurns = (await clusterSql.all(this.store,
             'SELECT turn FROM assistant_placement_turns WHERE owner=?',
             input.owner,
-          );
+          ));
           if (!hasTurn && (liveTurns.length > 0 || (existing.turn && existing.turn !== input.turn))) {
             return {
               released: false,
@@ -2076,13 +1890,13 @@ export class ClusterStore {
             };
           }
         }
-        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
-        const res = this.store.run(
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
+        const res = (await clusterSql.run(this.store,
           'DELETE FROM assistant_placements WHERE owner=? AND node_id=? AND epoch=?',
           input.owner,
           input.nodeId,
           existing.epoch,
-        );
+        ));
         return {
           released: Number(res.changes ?? 0) > 0,
           remaining: 0,
@@ -2093,15 +1907,15 @@ export class ClusterStore {
       }
 
       if (input.turn) {
-        const deleted = this.store.run(
+        const deleted = (await clusterSql.run(this.store,
           'DELETE FROM assistant_placement_turns WHERE owner=? AND turn=?',
           input.owner,
           input.turn,
-        );
-        const remainingRows = this.store.all(
+        ));
+        const remainingRows = (await clusterSql.all(this.store,
           'SELECT turn, state, lease_expires_at FROM assistant_placement_turns WHERE owner=? ORDER BY updated_at ASC, turn ASC',
           input.owner,
-        );
+        ));
         if (Number(deleted.changes ?? 0) === 0 && (remainingRows.length > 0 || (existing.turn && existing.turn !== input.turn))) {
           return {
             released: false,
@@ -2114,7 +1928,7 @@ export class ClusterStore {
         if (remainingRows.length > 0) {
           const nextState: 'busy' | 'acquiring' = remainingRows.some(r => String(r.state) === 'busy') ? 'busy' : 'acquiring';
           const maxExp = Math.max(...remainingRows.map(r => Number(r.lease_expires_at)));
-          this.store.run(
+          (await clusterSql.run(this.store,
             `UPDATE assistant_placements
              SET state=?, turn=?, lease_expires_at=?, updated_at=?
              WHERE owner=? AND node_id=? AND epoch=?`,
@@ -2125,7 +1939,7 @@ export class ClusterStore {
             input.owner,
             input.nodeId,
             existing.epoch,
-          );
+          ));
           return {
             released: true,
             remaining: remainingRows.length,
@@ -2135,12 +1949,12 @@ export class ClusterStore {
           };
         }
       } else {
-        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
       }
 
       if (input.holdReleasing) {
         const nextEpoch = existing.epoch + 1;
-        const res = this.store.run(
+        const res = (await clusterSql.run(this.store,
           `UPDATE assistant_placements
            SET epoch=?, state='releasing', turn=NULL, lease_expires_at=?, affinity_until=?, updated_at=?
            WHERE owner=? AND node_id=? AND epoch=?`,
@@ -2151,7 +1965,7 @@ export class ClusterStore {
           input.owner,
           input.nodeId,
           existing.epoch,
-        );
+        ));
         return {
           released: Number(res.changes ?? 0) > 0,
           remaining: 0,
@@ -2162,12 +1976,12 @@ export class ClusterStore {
       }
 
       if (input.remove) {
-        const res = this.store.run(
+        const res = (await clusterSql.run(this.store,
           'DELETE FROM assistant_placements WHERE owner=? AND node_id=? AND epoch=?',
           input.owner,
           input.nodeId,
           existing.epoch,
-        );
+        ));
         return {
           released: Number(res.changes ?? 0) > 0,
           remaining: 0,
@@ -2177,7 +1991,7 @@ export class ClusterStore {
         };
       }
 
-      const res = this.store.run(
+      const res = (await clusterSql.run(this.store,
         `UPDATE assistant_placements
          SET state='idle', turn=NULL, lease_expires_at=0, affinity_until=?, updated_at=?
          WHERE owner=? AND node_id=? AND epoch=?`,
@@ -2186,7 +2000,7 @@ export class ClusterStore {
         input.owner,
         input.nodeId,
         existing.epoch,
-      );
+      ));
       return {
         released: Number(res.changes ?? 0) > 0,
         remaining: 0,
@@ -2197,7 +2011,7 @@ export class ClusterStore {
     });
   }
 
-  casFinishAssistantRelease(input: {
+  async casFinishAssistantRelease(input: {
     owner: string;
     nodeId: string;
     epoch: number;
@@ -2205,27 +2019,28 @@ export class ClusterStore {
     remove?: boolean;
     affinityMs?: number;
     now?: number;
-  }): boolean {
+  }): Promise<boolean> {
     const now = input.now ?? this.now();
     const nowIso = new Date(now).toISOString();
     const affinityUntil = now + (input.affinityMs ?? DEFAULT_ASSISTANT_AFFINITY_MS);
     if (input.remove) {
-      return this.store.transaction(() => {
-        const res = this.store.run(
+      return this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + input.owner);
+        const res = (await clusterSql.run(this.store,
           `DELETE FROM assistant_placements
            WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
           input.owner,
           input.nodeId,
           input.epoch,
-        );
+        ));
         if (Number(res.changes ?? 0) > 0) {
-          this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', input.owner);
+          (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', input.owner));
           return true;
         }
         return false;
       });
     }
-    const res = this.store.run(
+    const res = (await clusterSql.run(this.store,
       `UPDATE assistant_placements
        SET state='idle', turn=NULL, lease_expires_at=0, affinity_until=?, updated_at=?
        WHERE owner=? AND node_id=? AND epoch=? AND state='releasing'`,
@@ -2234,11 +2049,11 @@ export class ClusterStore {
       input.owner,
       input.nodeId,
       input.epoch,
-    );
+    ));
     return Number(res.changes ?? 0) > 0;
   }
 
-  casReleaseAssistantPlacement(input: {
+  async casReleaseAssistantPlacement(input: {
     owner: string;
     nodeId: string;
     turn?: string | null;
@@ -2246,20 +2061,21 @@ export class ClusterStore {
     remove?: boolean;
     affinityMs?: number;
     now?: number;
-  }): boolean {
-    return this.casReleaseAssistantTurn(input).released;
+  }): Promise<boolean> {
+    return (await this.casReleaseAssistantTurn(input)).released;
   }
 
-  deleteAssistantPlacement(owner: string, expectedNodeId?: string): void {
-    this.store.transaction(() => {
+  async deleteAssistantPlacement(owner: string, expectedNodeId?: string): Promise<void> {
+    await this.store.pg.transaction(async () => {
+      await lockClusterKey(this.store, 'assistant:' + owner);
       if (expectedNodeId) {
-        const res = this.store.run('DELETE FROM assistant_placements WHERE owner=? AND node_id=?', owner, expectedNodeId);
+        const res = (await clusterSql.run(this.store, 'DELETE FROM assistant_placements WHERE owner=? AND node_id=?', owner, expectedNodeId));
         if (Number(res.changes ?? 0) > 0) {
-          this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
+          (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', owner));
         }
       } else {
-        this.store.run('DELETE FROM assistant_placement_turns WHERE owner=?', owner);
-        this.store.run('DELETE FROM assistant_placements WHERE owner=?', owner);
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placement_turns WHERE owner=?', owner));
+        (await clusterSql.run(this.store, 'DELETE FROM assistant_placements WHERE owner=?', owner));
       }
     });
   }

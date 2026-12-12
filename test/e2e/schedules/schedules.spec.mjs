@@ -6,13 +6,16 @@ import { randomId } from '../../../dist/core/security.js';
 import { defaultLimits } from '../../../dist/schedules/types.js';
 import { migrateDailyReports } from '../../../dist/schedules/migration.js';
 import { channelFixture, privateChat, boundGroup, registerDestination } from '../../fixtures/channel-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
 async function environment({ privateDestination = false } = {}) {
   let now = Date.now(), worker;
   const f = await channelFixture(undefined, { schedules: { automatic: false, clock: () => now }, onSchedules: s => { worker = s; } });
   now = Date.now(); f.worker = worker; f.advance = ms => { now += ms; }; f.now = () => now;
   // A project scheduled task (manager.check) runs while its project is on (#1027).
-  f.h.store.run("UPDATE policies SET enabled=1 WHERE repository_id='101'");
+  await seed(f.h.store, "UPDATE policies SET enabled=1 WHERE repository_id='101'");
   // Keep a real destination for delivery, revocation and migration checks.
   if (privateDestination) {
     f.destination = await registerDestination(f.admin, await privateChat(f));
@@ -45,24 +48,24 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
     await page.getByRole('button', { name: '预览触发时间', exact: true }).click();
     await expect(page.getByLabel('计划预览')).toContainText('Asia/Shanghai'); await expect(page.getByLabel('计划预览')).toContainText('未来触发');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
     const plan = (await read(f, 'list_schedules')).schedules[0];
     expect([plan.spec.workflow, plan.spec.destination_id, plan.spec.parameters.instruction]).toEqual(['manager.check', undefined, '检查 Nightly 的结果，指标变差就分析原因并提 Issue。']);
     await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
     await page.getByRole('button', { name: '立即运行一次', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedule_occurrences').n).toBe(1); const sends = f.wire.sent.length; await f.worker.tick();
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedule_occurrences').n).toBe(1); const sends = f.wire.sent.length; await f.worker.tick();
     const run = (await read(f, 'list_occurrences')).records[0];
     // The due task is handed to the project's Manager; its results stay in the project, never in a chat.
-    expect(run.state).toBe('succeeded'); expect(JSON.parse(f.h.store.get("SELECT facts FROM dispatch_events WHERE type='schedule.due'").facts).instruction).toBe(plan.spec.parameters.instruction);
-    expect(f.h.store.get('SELECT count(*) n FROM notification_outbox').n).toBe(0); expect(f.wire.sent.length).toBe(sends);
+    expect(run.state).toBe('succeeded'); expect(JSON.parse(copyGet(f.h.store, "SELECT facts FROM dispatch_events WHERE type='schedule.due'").facts).instruction).toBe(plan.spec.parameters.instruction);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM notification_outbox').n).toBe(0); expect(f.wire.sent.length).toBe(sends);
     const store = f.h.store;
-    const taskFor = occurrenceId => JSON.parse(store.get('SELECT result FROM dispatch_events WHERE event_key=?', '101:schedule.due:' + occurrenceId).result).created[0];
+    const taskFor = occurrenceId => JSON.parse(copyGet(store, 'SELECT result FROM dispatch_events WHERE event_key=?', '101:schedule.due:' + occurrenceId).result).created[0];
     const manual = taskFor(run.id);
-    store.run("UPDATE tasks SET status='completed' WHERE id=?", manual);
-    f.advance(store.get('SELECT next_at FROM schedules WHERE id=?', plan.id).next_at - f.now());
+    await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", manual);
+    f.advance(copyGet(store, 'SELECT next_at FROM schedules WHERE id=?', plan.id).next_at - f.now());
     await f.worker.tick();
-    const timed = taskFor(store.get("SELECT id FROM schedule_occurrences WHERE source='timer'").id);
-    store.run("UPDATE tasks SET status='completed' WHERE id=?", timed);
+    const timed = taskFor(copyGet(store, "SELECT id FROM schedule_occurrences WHERE source='timer'").id);
+    await seed(store, "UPDATE tasks SET status='completed' WHERE id=?", timed);
 
     await page.goto(f.h.admin + '/#/projects/101/overview');
     await page.getByRole('link', { name: '全部任务表 →', exact: true }).click();
@@ -107,7 +110,7 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
 
     await page.goto(f.h.admin + '/#/projects/101/schedules');
     await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id); await page.getByRole('button', { name: '暂停计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT state FROM schedules').state).toBe('paused');
+    await expect.poll(() => copyGet(f.h.store, 'SELECT state FROM schedules').state).toBe('paused');
     await page.setViewportSize({ width: 390, height: 844 }); await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(errors).toEqual([]);
@@ -117,14 +120,14 @@ test('user personal schedule pauses after revocation and its queued run never st
   test.setTimeout(90000); const f = await environment({ privateDestination: true });  try {
     // The same human can own a personal schedule and later lose their project authorization.
     await login(page, f); await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
     const plan = (await read(f, 'list_schedules')).schedules[0];
     await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id); await page.getByRole('button', { name: '立即运行一次', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedule_occurrences').n).toBe(1); const before = f.wire.sent.length;
-    f.h.store.run('UPDATE users SET active=0 WHERE id=?', f.principal); await f.worker.tick();
-    const schedule = f.h.store.get('SELECT id,state,reason FROM schedules'), occurrence = f.h.store.get('SELECT id,state,reason FROM schedule_occurrences');
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedule_occurrences').n).toBe(1); const before = f.wire.sent.length;
+    await seed(f.h.store, 'UPDATE users SET active=0 WHERE id=?', f.principal); await f.worker.tick();
+    const schedule = copyGet(f.h.store, 'SELECT id,state,reason FROM schedules'), occurrence = copyGet(f.h.store, 'SELECT id,state,reason FROM schedule_occurrences');
     expect(schedule.state).toBe('paused'); expect(occurrence.state).toBe('blocked'); expect(f.wire.sent.length).toBe(before);
-    expect(f.h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='schedule.due'").n).toBe(0);
+    expect(copyGet(f.h.store, "SELECT count(*) n FROM dispatch_events WHERE type='schedule.due'").n).toBe(0);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 test('a group destination of an event subscription stops at preview and before delivery once its binding no longer reaches the project', async ({ page }) => {
@@ -133,16 +136,16 @@ test('a group destination of an event subscription stops at preview and before d
     await login(page, f); const editor = page.getByRole('region', { name: '事件订阅管理', exact: true });
     await page.getByLabel('订阅目的地', { exact: true }).selectOption(groupDestination); await page.getByLabel('订阅名称', { exact: true }).fill('群里的失败通知');
     await page.getByRole('button', { name: '保存事件订阅', exact: true }).click(); await expect(editor.getByText('事件订阅已保存', { exact: true })).toBeVisible();
-    expect(JSON.parse(f.h.store.get('SELECT spec FROM notification_subscriptions').spec).destination_id).toBe(groupDestination);
-    f.h.store.run("INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-group-failure','101','task.failed','task:browser-group-failure',?,?)", JSON.stringify({ task_id: 'browser-group-failure', status: 'failed' }), f.now());
-    f.worker.fanout(); expect(f.h.store.get('SELECT state FROM notification_outbox').state).toBe('pending');
-    const binding = f.h.store.get('SELECT revision FROM channel_service_bindings');
+    expect(JSON.parse(copyGet(f.h.store, 'SELECT spec FROM notification_subscriptions').spec).destination_id).toBe(groupDestination);
+    await seed(f.h.store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES('browser-group-failure','101','task.failed','task:browser-group-failure',?,?)", JSON.stringify({ task_id: 'browser-group-failure', status: 'failed' }), f.now());
+    await f.worker.fanout(); expect(copyGet(f.h.store, 'SELECT state FROM notification_outbox').state).toBe('pending');
+    const binding = (await channelGet(f.h.store, 'SELECT revision FROM channel_service_bindings'));
     expect((await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { scope: { kind: 'repositories', repositories: ['102'] }, enabled: true, expected_revision: binding.revision })).status).toBe(200);
     await editor.getByRole('article', { name: '群里的失败通知', exact: true }).getByRole('button', { name: '编辑订阅', exact: true }).click();
     await page.getByRole('button', { name: '预览事件订阅时间', exact: true }).click();
     await expect(editor.getByRole('alert')).toContainText('目的地或受众需要重新核验');
     // The editor's default five-minute aggregation window has passed: the queued notification is checked before sending.
-    const before = f.wire.sent.length; f.advance(300000); await f.worker.tick(); const delivery = f.h.store.get('SELECT id,state,last_error FROM notification_outbox');
+    const before = f.wire.sent.length; f.advance(300000); await f.worker.tick(); const delivery = copyGet(f.h.store, 'SELECT id,state,last_error FROM notification_outbox');
     expect(delivery.state).toBe('blocked'); expect(f.wire.sent.length).toBe(before);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -152,23 +155,23 @@ test('an administrator previews and saves a maintainer handover after the projec
   try {
     const successor = await f.member('handover-admin-browser', { role: 'super_admin' }), maintainer = await f.member('handover-maintainer-browser', { repository_ids: ['101'] });
     const service = randomId(), capabilities = JSON.stringify(['tasks.read', 'schedules.manage', 'tasks.write']);
-    f.h.store.run("INSERT INTO principals(id,kind,project_id,tenant_id,maintenance) VALUES(?,'service','101','github.com:10','project maintainers')", service);
-    f.h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
+    await seed(f.h.store, "INSERT INTO principals(id,kind,project_id,tenant_id,maintenance) VALUES(?,'service','101','github.com:10','project maintainers')", service);
+    await seed(f.h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
       VALUES(?,?,'github.com:10','101','project','service',?,'explicit_delegation',?,'schedule','fixture approval',?)`, randomId(), service, capabilities, f.principal, Date.now());
     await login(page, f); await openScheduleIdentity(page); await page.getByLabel('执行身份类型', { exact: true }).selectOption('project');
     await page.getByLabel('项目服务身份', { exact: true }).selectOption(service); await page.getByLabel('项目维护人', { exact: true }).selectOption(f.principal);
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1); const original = (await read(f, 'list_schedules')).schedules[0];
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1); const original = (await read(f, 'list_schedules')).schedules[0];
     expect((await successor.client('/api/users/' + f.principal, 'PATCH', { active: false })).status).toBe(200); await f.worker.tick();
-    expect(f.h.store.get('SELECT state FROM schedules').state).toBe('paused');
+    expect(copyGet(f.h.store, 'SELECT state FROM schedules').state).toBe('paused');
     await page.context().clearCookies(); await page.reload(); await login(page, f, 'handover-admin-browser', successor.password);
     await page.getByLabel('编辑计划', { exact: true }).selectOption(original.id); await openScheduleIdentity(page); await page.getByLabel('项目维护人', { exact: true }).selectOption(maintainer.id);
     await page.getByRole('button', { name: '预览触发时间', exact: true }).click(); await expect(page.getByLabel('计划预览')).toContainText('Asia/Shanghai');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT maintainer_id FROM schedules').maintainer_id).toBe(maintainer.id);
-    const saved = f.h.store.get('SELECT * FROM schedules'); expect(saved.owner_id).toBe(original.owner_id); expect(saved.creator_id).toBe(original.creator_id); expect(saved.actor_id).toBe(service);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT maintainer_id FROM schedules').maintainer_id).toBe(maintainer.id);
+    const saved = copyGet(f.h.store, 'SELECT * FROM schedules'); expect(saved.owner_id).toBe(original.owner_id); expect(saved.creator_id).toBe(original.creator_id); expect(saved.actor_id).toBe(service);
     expect(JSON.parse(saved.grant_snapshot).capabilities).toEqual(original.grant_snapshot.capabilities);
-    expect(f.h.store.get('SELECT capabilities FROM scoped_grants WHERE principal_id=?', service).capabilities).toBe(capabilities);
+    expect(copyGet(f.h.store, 'SELECT capabilities FROM scoped_grants WHERE principal_id=?', service).capabilities).toBe(capabilities);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -180,7 +183,7 @@ test('a lost schedule write is reconciled with its original key and creates only
    keys.push(body.idempotency_key);if(!lost){lost=true;await route.fetch();await route.abort('failed');}else await route.continue();
   });
   await page.getByLabel('计划名称',{exact:true}).fill('one logical plan');await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect(page.getByRole('button',{name:'核对同一次计划操作',exact:true})).toBeVisible();await expect(page.getByLabel('计划名称',{exact:true})).toBeDisabled();
-  await page.getByRole('button',{name:'核对同一次计划操作',exact:true}).click();await expect(page.getByRole('region',{name:'项目定时任务列表'})).toContainText('one logical plan');expect(f.h.store.get('select count(*) n from schedules').n).toBe(1);expect(keys.length).toBe(2);expect(keys[1]).toBe(keys[0]);
+  await page.getByRole('button',{name:'核对同一次计划操作',exact:true}).click();await expect(page.getByRole('region',{name:'项目定时任务列表'})).toContainText('one logical plan');expect(copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(1);expect(keys.length).toBe(2);expect(keys[1]).toBe(keys[0]);
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
@@ -193,7 +196,7 @@ test('a delayed preview cannot replace the current timezone or an edited form',a
   });
   await openScheduleTimeRules(page);
   await page.getByLabel('计划时区',{exact:true}).fill('Pacific/Auckland');await page.getByRole('button',{name:'预览触发时间',exact:true}).click();await seen;await page.getByLabel('计划时区',{exact:true}).fill('UTC');await page.getByRole('button',{name:'预览触发时间',exact:true}).click();await expect(page.getByLabel('计划预览')).toContainText('时区：UTC');
-  const finished=page.waitForEvent('requestfinished',request=>request.url().endsWith('/query')&&request.postData()?.includes('Pacific/Auckland'));release();await finished;await page.evaluate(()=>new Promise(requestAnimationFrame));await expect(page.getByLabel('计划预览')).toContainText('时区：UTC');await expect(page.getByLabel('计划预览')).not.toContainText('Auckland');expect(f.h.store.get('select count(*) n from schedules').n).toBe(0);
+  const finished=page.waitForEvent('requestfinished',request=>request.url().endsWith('/query')&&request.postData()?.includes('Pacific/Auckland'));release();await finished;await page.evaluate(()=>new Promise(requestAnimationFrame));await expect(page.getByLabel('计划预览')).toContainText('时区：UTC');await expect(page.getByLabel('计划预览')).not.toContainText('Auckland');expect(copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(0);
  }finally{release?.();await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
@@ -204,14 +207,14 @@ test('schedule editor steps and timezone preview stay reachable at six widths',a
    await page.setViewportSize({width,height:1000});if(width<=760)for(const name of ['要做什么','身份与维护人','触发时间','运行限制']){await page.getByRole('navigation',{name:'计划编辑步骤'}).getByRole('button',{name,exact:true}).click();await expect(page.locator('.schedule-editor-section').filter({has:page.getByRole('heading',{name,exact:true})})).toBeVisible();}
    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),String(width)).toBe(true);
   }
-  expect(errors).toEqual([]);expect(f.h.store.get('select count(*) n from schedules').n).toBe(0);
+  expect(errors).toEqual([]);expect(copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(0);
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
 test('a schedule version conflict retains the draft and requires comparison before saving against the new version',async({page})=>{
  const f=await environment();
  try{
-  await login(page,f);await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>f.h.store.get('select count(*) n from schedules').n).toBe(1);
+  await login(page,f);await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(1);
   const before=await read(f,'list_schedules'),plan=before.schedules[0];await page.getByLabel('编辑计划',{exact:true}).selectOption(plan.id);await page.getByLabel('计划名称',{exact:true}).fill('my preserved draft');
   const key=randomId(),receipt=await f.admin('/api/management/commands','POST',{operation:'schedule.update',target:{project_id:'101'},arguments:{id:plan.id,revision:plan.revision,plan:{...plan.spec,name:'another maintainer'}},expected_revision:before.revision,idempotency_key:key,source_conversation:'fixture',source_message:key});expect(receipt.value.state).toBe('succeeded');
   await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect(page.getByLabel('计划名称',{exact:true})).toHaveValue('my preserved draft');await expect(page.getByRole('button',{name:'保存计划',exact:true})).toBeDisabled();
@@ -225,16 +228,16 @@ test('a failed initial schedule read reports unknown state and recovers without 
  try{
   await page.route('**/api/management/query',async route=>{if(fail&&route.request().postDataJSON().operation==='list_schedules')await route.fulfill({status:503,json:{error:'fixture_schedule_read_down'}});else await route.continue();});
   await page.goto(f.h.admin+'/#/projects/101/schedules');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(f.password);await page.getByRole('button',{name:'登录',exact:true}).click();
-  await expect(page.getByRole('status').filter({hasText:'数量及状态未知'})).toBeVisible();await expect(page.getByRole('button',{name:'保存计划',exact:true})).toHaveCount(0);fail=false;await page.getByRole('button',{name:'重新读取计划上下文',exact:true}).click();await expect(page.getByRole('button',{name:'保存计划',exact:true})).toBeVisible();expect(f.h.store.get('select count(*) n from schedules').n).toBe(0);
+  await expect(page.getByRole('status').filter({hasText:'数量及状态未知'})).toBeVisible();await expect(page.getByRole('button',{name:'保存计划',exact:true})).toHaveCount(0);fail=false;await page.getByRole('button',{name:'重新读取计划上下文',exact:true}).click();await expect(page.getByRole('button',{name:'保存计划',exact:true})).toBeVisible();expect(copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(0);
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
 test('running a saved plan preserves an unrelated unsaved edit in its form',async({page})=>{
  const f=await environment();
  try{
-  await login(page,f);await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>f.h.store.get('select count(*) n from schedules').n).toBe(1);
+  await login(page,f);await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(1);
   const plan=(await read(f,'list_schedules')).schedules[0];await page.getByLabel('编辑计划',{exact:true}).selectOption(plan.id);await page.getByLabel('计划名称',{exact:true}).fill('keep this unsaved name');
-  await page.getByRole('button',{name:'立即运行一次',exact:true}).click();await expect.poll(()=>f.h.store.get('select count(*) n from schedule_occurrences').n).toBe(1);
+  await page.getByRole('button',{name:'立即运行一次',exact:true}).click();await expect.poll(()=>copyGet(f.h.store, 'select count(*) n from schedule_occurrences').n).toBe(1);
   await expect(page.getByLabel('计划名称',{exact:true})).toHaveValue('keep this unsaved name');expect((await read(f,'list_schedules')).schedules[0].spec.name).toBe(plan.spec.name);
   await page.getByLabel('编辑计划',{exact:true}).selectOption('');await expect(page.getByRole('dialog')).toContainText('未保存修改');await page.getByRole('dialog').getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByLabel('计划名称',{exact:true})).toHaveValue('keep this unsaved name');
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
@@ -244,13 +247,13 @@ test('common time presets and instructions persist; a stored plan of a workflow 
  const f=await environment();
  try{
   await login(page,f);await page.getByRole('textbox',{name:'要做什么',exact:true}).fill('Inspect blocked work without changing its scope');await page.getByLabel('常用触发时间',{exact:true}).selectOption('0 18 * * *');
-  await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>f.h.store.get('select count(*) n from schedules').n).toBe(1);let plan=(await read(f,'list_schedules')).schedules[0];expect(plan.spec.workflow).toBe('manager.check');expect(plan.spec.cron).toBe('0 18 * * *');expect(plan.spec.parameters.instruction).toBe('Inspect blocked work without changing its scope');expect(plan.spec.parameters.file_issues).toBeUndefined();expect(f.h.store.get('select count(*) n from schedule_occurrences').n).toBe(0);
+  await page.getByRole('button',{name:'保存计划',exact:true}).click();await expect.poll(()=>copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(1);let plan=(await read(f,'list_schedules')).schedules[0];expect(plan.spec.workflow).toBe('manager.check');expect(plan.spec.cron).toBe('0 18 * * *');expect(plan.spec.parameters.instruction).toBe('Inspect blocked work without changing its scope');expect(plan.spec.parameters.file_issues).toBeUndefined();expect(copyGet(f.h.store, 'select count(*) n from schedule_occurrences').n).toBe(0);
   await page.getByLabel('编辑计划',{exact:true}).selectOption(plan.id);await expect(page.getByRole('textbox',{name:'要做什么',exact:true})).toHaveValue(plan.spec.parameters.instruction);
   // #1027: only the project scheduled task can be saved; a release plan is refused on the server.
   const {revision}=await read(f,'list_schedules'),key=randomId(),refused=await f.admin('/api/management/commands','POST',{operation:'schedule.register',target:{project_id:'101'},arguments:{plan:{...plan.spec,workflow:'release.scheduled'}},expected_revision:revision,idempotency_key:key,source_conversation:'fixture',source_message:key});
   expect(refused.value.result?.error??refused.value.error).toBe('schedule_workflow_unsupported');
   // A plan an older version saved for such a workflow stays listed, without an edit entry.
-  f.h.store.run('update schedules set spec=json_set(spec,\'$.workflow\',\'release.scheduled\') where id=?',plan.id);await page.getByRole('button',{name:'刷新定时与通知',exact:true}).click();
+  await seed(f.h.store, 'update schedules set spec=json_set(spec,\'$.workflow\',\'release.scheduled\') where id=?',plan.id);await page.getByRole('button',{name:'刷新定时与通知',exact:true}).click();
   await expect(page.getByRole('region',{name:'项目定时任务列表'})).toContainText('release.scheduled（不支持）');await expect(page.getByLabel('编辑计划',{exact:true}).locator('option[value="'+plan.id+'"]')).toHaveCount(0);
   await expect(page.getByRole('button',{name:'编辑计划：'+plan.spec.name,exact:true})).toHaveCount(0);
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
@@ -266,7 +269,7 @@ test('a missing schedules capability is explained as missing authority rather th
   await expect(page.getByText('当前账号没有计划管理权限，请联系项目管理员核对授权。',{exact:true})).toBeVisible();
   await expect(page.getByText('计划访问权限已失效，请按当前授权重新进入。',{exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'保存计划',exact:true})).toHaveCount(0);
-  expect(f.h.store.get('select count(*) n from schedules').n).toBe(0);
+  expect(copyGet(f.h.store, 'select count(*) n from schedules').n).toBe(0);
  }finally{await f.close();rmSync(f.h.directory,{recursive:true,force:true});}
 });
 
@@ -296,7 +299,7 @@ for (const surface of ['management', 'project']) {
       await expect(page.getByLabel('计划预览')).toContainText('America/Argentina/Buenos_Aires');
       await expect(page.getByLabel('计划预览')).toContainText('未来触发');
       await page.getByRole('button', { name: '保存计划', exact: true }).click();
-      await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
+      await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
       const plan = (await read(f, 'list_schedules')).schedules[0];
       await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
       await steps.getByRole('button', { name: '要做什么', exact: true }).click();
@@ -315,14 +318,14 @@ for (const surface of ['management', 'project']) {
       for (const [label, state] of [['暂停计划', 'paused'], ['恢复计划', 'active']]) {
         await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
         await page.getByRole('button', { name: label, exact: true }).click();
-        await expect.poll(() => f.h.store.get('SELECT state FROM schedules').state).toBe(state);
+        await expect.poll(() => copyGet(f.h.store, 'SELECT state FROM schedules').state).toBe(state);
       }
       await page.getByLabel('编辑计划', { exact: true }).selectOption(plan.id);
       await page.getByRole('button', { name: '立即运行一次', exact: true }).click();
-      await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedule_occurrences').n).toBe(1);
+      await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedule_occurrences').n).toBe(1);
       await f.worker.tick();
       const occurrence = (await read(f, 'list_occurrences')).records[0];
-      expect(occurrence.state).toBe('succeeded'); expect(f.h.store.get('SELECT count(*) n FROM notification_outbox').n).toBe(0);
+      expect(occurrence.state).toBe('succeeded'); expect(copyGet(f.h.store, 'SELECT count(*) n FROM notification_outbox').n).toBe(0);
       const record = page.locator('.schedule-record').first();
       await page.getByRole('button', { name: '查看运行与跳过原因', exact: true }).click();
       await record.locator(':scope > summary').click();
@@ -395,10 +398,10 @@ test('the daily report migration report lists every moved plan and the stopped p
   try {
     const spec = { name: '项目日报', kind: 'personal', actor_id: f.principal, owner_id: f.principal, maintainer_id: f.principal, workflow: 'report.daily', parameters: {},
       timezone: 'Asia/Shanghai', cron: '0 9 * * *', start_at: f.now(), enabled: true, misfire: 'skip', grace_ms: 60000, destination_id: f.destination, limits: defaultLimits };
-    for (const [id, destination] of [['daily-moved', f.destination], ['daily-lost', 'no-such-registration']]) f.h.store.run(`INSERT INTO schedules(id,tenant_id,project_id,creator_id,owner_id,maintainer_id,actor_id,kind,approver_id,
+    for (const [id, destination] of [['daily-moved', f.destination], ['daily-lost', 'no-such-registration']]) await seed(f.h.store, `INSERT INTO schedules(id,tenant_id,project_id,creator_id,owner_id,maintainer_id,actor_id,kind,approver_id,
       authorization_revision,grant_snapshot,spec,revision,state,reason,next_at,created_at,updated_at) VALUES(?,'github.com:10','101',?,?,?,?,'personal',NULL,1,'{"capabilities":[],"grants":[]}',?,1,'active',NULL,?,?,?)`,
       id, f.principal, f.principal, f.principal, f.principal, JSON.stringify({ ...spec, destination_id: destination }), f.now() + 60000, f.now(), f.now());
-    const moved = migrateDailyReports(f.worker.service);
+    const moved = await migrateDailyReports(f.worker.service);
     expect(moved.map(row => [row.schedule_id, row.outcome]).sort()).toEqual([['daily-lost', 'failed'], ['daily-moved', 'migrated']]);
     await page.setViewportSize({ width: 1440, height: 1100 }); await page.goto(f.h.admin + '/#/projects/101/schedules');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
@@ -458,7 +461,7 @@ test('#744: a hand-edited Cron or a 重复方式 switch keeps 常用触发时间
 
     // The payload is unchanged: what the operator sees saved is the Cron shown.
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
     const plan = (await f.admin('/api/management/query', 'POST', { operation: 'list_schedules', target: { project_id: '101' }, arguments: {} })).value.schedules[0];
     expect(plan.spec.cron).toBe('15 6 * * *');
     expect(plan.spec.interval_ms).toBeUndefined();
@@ -481,16 +484,17 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
     const store = f.h.store;
     const nowIso = '2026-12-08T02:25:00.000Z';
     const nowMs = Date.parse(nowIso);
-    const repoRow = store.get("SELECT account_id FROM repositories WHERE id='101'");
-    store.run("UPDATE accounts SET type='github_app', app_id='123' WHERE id=?", repoRow.account_id);
-    store.run(
+    const repoRow = copyGet(store, "SELECT account_id FROM repositories WHERE id='101'");
+    // Accounts, installations, policies and the guard's own tables (below) live in PostgreSQL.
+    await seed(store, "UPDATE accounts SET type='github_app', app_id='123' WHERE id=?", repoRow.account_id);
+    await seed(store,
       'UPDATE installed_repositories SET events=? WHERE account_id=? AND repository_id=?',
       JSON.stringify(['push', 'workflow_run']),
       repoRow.account_id,
       '101',
     );
-    store.run("UPDATE policies SET enabled=1, capability_ceiling='issue' WHERE repository_id='101'");
-    store.run(
+    await seed(store, "UPDATE policies SET enabled=1, capability_ceiling='issue' WHERE repository_id='101'");
+    await seed(store,
       `INSERT INTO actions_schedule_guard_state
         (repository_id, activated_at_ms, default_branch, last_scanned_sha, last_scanned_at_ms, next_scan_at_ms,
          scan_needed, account_type, actions_permission, contents_permission, has_workflow_run_webhook, has_push_webhook, updated_at)
@@ -501,7 +505,7 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
       nowMs + 1800_000,
       nowIso,
     );
-    store.run(
+    await seed(store,
       `INSERT INTO actions_schedule_guard_workflows
         (repository_id, workflow_path, workflow_basename, workflow_name, crons_json, invalid_crons_json,
          has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json,
@@ -519,7 +523,7 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
       ]),
       nowMs - 3600_000, 'a'.repeat(40), nowIso,
     );
-    store.run(
+    await seed(store,
       `INSERT INTO actions_schedule_guard_dispatches
         (id, repository_id, workflow_path, workflow_basename, default_branch, cycle_key,
          cycle_at_ms, next_cycle_at_ms, grace_minutes, state, reason, dispatch_run_id, dispatch_html_url,
@@ -531,7 +535,7 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
       Date.parse('2026-12-09T02:00:00.000Z'),
       Date.parse('2026-12-08T02:15:05.000Z'),
     );
-    store.run(
+    await seed(store,
       `INSERT INTO actions_schedule_guard_cancels
         (id, repository_id, dispatch_id, workflow_path, cycle_key, late_run_id, late_run_created_at,
          late_run_html_url, dispatch_run_id, dispatch_run_status, dispatch_run_conclusion, decision, detail, created_at, updated_at)
@@ -600,19 +604,19 @@ test('actions schedule guard panel renders preflight, workflows, recommendations
 
     // Exclude Nightly CI via single-workflow button and verify persistence.
     await nightlyCard.getByRole('button', { name: '排除托管', exact: true }).click();
-    await expect.poll(() => JSON.parse(store.get("SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual(['.github/workflows/nightly.yml']);
+    await expect.poll(() => JSON.parse(copyGet(store, "SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual(['.github/workflows/nightly.yml']);
     await expect(section.locator('[data-workflow-path=".github/workflows/nightly.yml"]')).toContainText('已排除');
 
     // Restore Nightly CI.
     await section.locator('[data-workflow-path=".github/workflows/nightly.yml"]').getByRole('button', { name: '恢复托管', exact: true }).click();
-    await expect.poll(() => JSON.parse(store.get("SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual([]);
+    await expect.poll(() => JSON.parse(copyGet(store, "SELECT excluded_workflows FROM actions_schedule_guard_settings WHERE repository_id='101'")?.excluded_workflows || '[]')).toEqual([]);
 
     // Update grace_minutes and cancel_late_duplicate via settings form.
     await section.getByTestId('asg-grace-minutes').fill('25');
     await section.getByTestId('asg-cancel-late').uncheck();
     await section.getByRole('button', { name: '保存兜底配置', exact: true }).click();
     await expect.poll(() => {
-      const row = store.get("SELECT grace_minutes, cancel_late_duplicate FROM actions_schedule_guard_settings WHERE repository_id='101'");
+      const row = copyGet(store, "SELECT grace_minutes, cancel_late_duplicate FROM actions_schedule_guard_settings WHERE repository_id='101'");
       return row ? { grace_minutes: row.grace_minutes, cancel_late_duplicate: row.cancel_late_duplicate } : null;
     }).toEqual({ grace_minutes: 25, cancel_late_duplicate: 0 });
 

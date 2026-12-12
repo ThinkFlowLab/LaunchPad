@@ -17,8 +17,8 @@ import { useWorkspace } from '../projects/workspace-cleanup.js';
 import { createTaskToolDispatcher, handleMailboxToolRequest, type TaskToolDispatcher } from '../roles/task-tools.js';
 import { recordConversationCliVersion, recordRunCliVersion } from '../roles/role-run.js';
 import { githubReadScopes, githubResources } from '../roles/permissions.js';
-import { roleConfiguration } from '../roles/definition.js';
-import { taskPermissions } from '../tasks/configuration.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
+import { readRepository } from '../tasks/repo/reads.js';
 import { taskReadScopes } from '../tasks/management.js';
 import { COMPATIBLE_CLI_RANGES, DEFAULT_AGENT_TOOLS_ROOT, selectCompatibleCliVersion, type AgentToolCli } from './agent-tools.js';
 import type { HarnessModelSource } from './subscription.js';
@@ -151,7 +151,7 @@ function createDirectLocalRunner(root: string) {
   return { execute, close: () => worker.close() };
 }
 
-function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessLaunch): RunnerTransport {
+async function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessLaunch): Promise<RunnerTransport> {
   const space: Workspace | undefined = spec.roleWorkspace ?? spec.pi?.workspace;
   if (space && typeof space.task?.workspace_id === 'string' && /^[a-f0-9]{48}$/.test(space.task.workspace_id)) {
     const workspaceId = String(space.task.workspace_id);
@@ -161,7 +161,7 @@ function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessL
         ? persistentCliStateWorkspaceId(spec.roleRun.instance_id)
         : workspaceId;
     if (stateWorkspaceId !== workspaceId) {
-      useWorkspace(spec.store, { ...space.task, workspace_id: stateWorkspaceId }, 'workspace_harness_start');
+      await useWorkspace(spec.store, { ...space.task, workspace_id: stateWorkspaceId }, 'workspace_harness_start');
     }
     return {
       kind: 'workspace',
@@ -214,28 +214,27 @@ function resolveRunnerTransport<T>(spec: AgentSpec<T>, launch: ContainerHarnessL
   return stop('container_workspace_required', 'waiting_environment', 'Claude Code 与 Codex 必须在项目容器或隔离运行容器中执行，当前运行未提供容器工作区。');
 }
 
-export function computeAllowedGithubScopes<T>(spec: AgentSpec<T>): { initial: string[]; live: () => string[] } {
+/** The GitHub read scopes a session may use now: read again for every token, since a task's scopes live in PostgreSQL. */
+export function computeAllowedGithubScopes<T>(spec: AgentSpec<T>): () => Promise<string[]> {
   const repoId = String(spec.task?.repository_id ?? '');
   const roleId = spec.roleRun?.role;
-  const computeLive = (): string[] => {
+  return async (): Promise<string[]> => {
     let scopes: string[] = [...githubResources];
     if (roleId) {
-      const config = roleConfiguration(spec.store, repoId);
+      const config = await liveRoleConfiguration(spec.store, repoId);
       const roleDef = config.roles.find(r => r.role_id === roleId);
       if (!roleDef || !roleDef.enabled) return [];
       scopes = githubReadScopes(roleDef.permissions);
     }
-    if (spec.task?.id && spec.task.kind !== 'role.conversation' && spec.store.get('SELECT 1 FROM tasks WHERE id=?', spec.task.id)) {
-      const tp = taskPermissions(spec.store, spec.task).github;
-      scopes = scopes.filter(s => tp.includes(s));
-      const trs = taskReadScopes(spec.store, spec.task);
+    // A task's own permissions grant every GitHub read (taskPermissions().github); the policies of its roles narrow them.
+    if (spec.task?.id && spec.task.kind !== 'role.conversation' && (await spec.store.pg.sql`SELECT 1 FROM tasks WHERE id=${String(spec.task.id)}`).length) {
+      const trs = await taskReadScopes(spec.store, spec.task);
       scopes = scopes.filter(s => trs.includes(s));
     }
     if(spec.harnessAccess)scopes=scopes.filter(scope=>spec.harnessAccess!.github.scopes.includes(scope));
     if(spec.containerOptions?.githubReadScopes){const live=spec.containerOptions.githubReadScopes();scopes=scopes.filter(scope=>live.includes(scope));}
     return scopes;
   };
-  return { initial: computeLive(), live: computeLive };
 }
 
 export function githubHostFromApiUrl(apiUrl?: string): string {
@@ -258,22 +257,26 @@ export function githubHostFromApiUrl(apiUrl?: string): string {
 export class ScopedReadTokens<T> {
   private readonly byRepository = new Map<string, ReadTokens>();
   private totalIssued = 0;
-  private readonly defaultRepository?: Row;
-  private readonly scopeInfo: { initial: string[]; live: () => string[] };
+  private defaultRepository?: Row;
+  private readonly scopes: () => Promise<string[]>;
+  private initial: string[] = [];
   constructor(
     private readonly spec: AgentSpec<T>,
     private readonly maxIssued = 64,
   ) {
-    this.defaultRepository = spec.task?.repository_id
-      ? spec.store.get('SELECT * FROM repositories WHERE id=?', spec.task.repository_id)
-      : undefined;
-    this.scopeInfo = computeAllowedGithubScopes(spec);
+    this.scopes = computeAllowedGithubScopes(spec);
+  }
+  /** Reads the scopes the session starts with: the broker, or null when it has nothing to offer. */
+  async open(): Promise<this | null> {
+    this.defaultRepository = this.spec.task?.repository_id ? await readRepository(this.spec.store, String(this.spec.task.repository_id)) : undefined;
+    this.initial = await this.scopes();
+    return this.available ? this : null;
   }
   get available(): boolean {
-    return Boolean((this.defaultRepository || this.spec.containerOptions?.resolveGithubRepository) && this.scopeInfo.initial.length);
+    return Boolean((this.defaultRepository || this.spec.containerOptions?.resolveGithubRepository) && this.initial.length);
   }
   async issue(purpose: 'git' | 'gh', requestedRepository?: string): Promise<Record<string, unknown>> {
-    const liveScopes = this.scopeInfo.live();
+    const liveScopes = await this.scopes();
     if (!liveScopes.length) {
       this.spec.onDenied?.('github_read_token', 'github_read_token_not_allowed');
       return { error: 'github_read_token_not_allowed' };
@@ -334,8 +337,8 @@ export class ScopedReadTokens<T> {
         this.spec.redactor,
         this.spec.guard,
         this.spec.containerOptions?.githubApiUrl,
-        this.scopeInfo.initial,
-        this.scopeInfo.live,
+        this.initial,
+        this.scopes,
         this.maxIssued,
       );
       this.byRepository.set(repoId, tokens);
@@ -397,19 +400,17 @@ export async function withContainerHarnessSession<T, R>(
     cliVersion = selected.version;
   }
 
-  const transport = resolveRunnerTransport(spec, launch);
+  const transport = await resolveRunnerTransport(spec, launch);
   const platformTools = filterPlatformTools(spec);
   const dispatcher = createTaskToolDispatcher({ ...spec, tools: platformTools });
 
   const boundRunId = spec.runContext?.()?.run_id ?? spec.task?.trace_run_id;
-  if (boundRunId && spec.store.get('SELECT 1 FROM task_runs WHERE id=?', boundRunId)) {
-    recordRunCliVersion(spec.store, String(boundRunId), cliVersion);
-  } else if (spec.task?.id && spec.store.hasTable('role_conversation_turns') && spec.store.get('SELECT 1 FROM role_conversation_turns WHERE id=?', spec.task.id)) {
-    recordConversationCliVersion(spec.store, String(spec.task.id), launch.backendId ?? launch.cli, cliVersion);
+  const [runRow] = boundRunId ? await spec.store.pg.sql`SELECT lease_epoch FROM task_runs WHERE id=${String(boundRunId)}` : [];
+  if (runRow) {
+    await recordRunCliVersion(spec.store, String(boundRunId), cliVersion);
+  } else if (spec.task?.kind==='role.conversation') {
+    await recordConversationCliVersion(spec.store, String(spec.task.id), launch.backendId ?? launch.cli, cliVersion);
   }
-  const runRow = boundRunId
-    ? spec.store.get('SELECT lease_epoch FROM task_runs WHERE id=?', boundRunId)
-    : null;
   const leaseEpoch = Number(runRow?.lease_epoch ?? spec.runContext?.()?.lease_epoch ?? 0);
   const runId = String(boundRunId ?? randomId());
 
@@ -478,6 +479,7 @@ export async function withContainerHarnessSession<T, R>(
         subject: spec.assistantSsh.subject,
         repository: spec.assistantSsh.repository ?? null,
         resolve: spec.assistantSsh.resolve,
+        verify: spec.assistantSsh.verify,
         live: () => {
           try { runAccess.check(runAccess.token); return spec.assistantSsh!.live(); } catch { return false; }
         },
@@ -496,14 +498,14 @@ export async function withContainerHarnessSession<T, R>(
         repository: spec.assistantSecrets.repository ?? null,
         defaultProject: spec.assistantSecrets.defaultProject ?? null,
         resolveProjects: spec.assistantSecrets.resolveProjects,
+        verify: spec.assistantSecrets.verify,
         live: () => {
           try { runAccess.check(runAccess.token); return spec.assistantSecrets!.live(); } catch { return false; }
         },
       })
       : null;
   const githubApiUrl = spec.containerOptions?.githubApiUrl;
-  const scopedReadTokens = new ScopedReadTokens(spec, 64);
-  const readTokens = scopedReadTokens.available ? scopedReadTokens : null;
+  const readTokens = await new ScopedReadTokens(spec, 64).open();
 
   const mcpTools = platformTools.map(t => ({
     name: t.function.name,

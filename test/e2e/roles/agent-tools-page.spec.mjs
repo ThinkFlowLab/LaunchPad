@@ -8,6 +8,8 @@ import { AgentToolManager } from '../../../dist/harness/agent-tools.js';
 import { beginRun } from '../../../dist/tasks/trace.js';
 import { allocateLease, recordRunCliVersion } from '../../../dist/roles/role-run.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #740: the console page for the Agent CLI tool volume. Every install below goes through the real service and a mock
 // download upstream, so the page, the API and the installer are exercised together instead of against a stub status.
 async function fill(page, url, username, password) {
@@ -82,11 +84,11 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
     await page.locator('.agent-tools-install input[name="version"]').fill('0.167.0');
     await page.locator('.agent-tools-install button[type="submit"]').click();
     await expect(page.locator('.agent-tools-cli[data-cli="codex"]')).toContainText('当前选用 0.167.0');
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t740','101','task.request','running','fixture','{}',1,1)");
-    const run = beginRun(h.store, h.store.get("SELECT * FROM tasks WHERE id='t740'"), 'execution', {});
-    h.store.run("UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
-    allocateLease(h.store, 't740', 'assign-740', run.id);
-    recordRunCliVersion(h.store, run.id, '0.166.0');
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t740','101','task.request','running','fixture','{}',1,1)");
+    const run = await beginRun(h.store, copyGet(h.store, "SELECT * FROM tasks WHERE id='t740'"), 'execution', {});
+    await seed(h.store, "UPDATE task_runs SET role='developer',harness='codex',harness_version='1' WHERE id=?", run.id);
+    await allocateLease(h.store, 't740', 'assign-740', run.id);
+    await recordRunCliVersion(h.store, run.id, '0.166.0');
     await page.locator('.agent-tools-prune select[name="cli"]').selectOption('codex');
     await page.locator('.agent-tools-prune input[name="retain_count"]').fill('1');
     await page.locator('.agent-tools-prune button[type="submit"]').click();

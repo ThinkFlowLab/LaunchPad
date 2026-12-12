@@ -7,9 +7,9 @@ import { roundHistoryFloor } from './nomination.js';
  * underneath is rejected in run.ts), one recorded before it saw an earlier version. The Task Manager reads this where
  * it decides on nomination and QA reads the same: facts for their judgment, never a gate.
  */
-export function candidateParticipation(s: Store, taskId: string) {
-  const floor = roundHistoryFloor(s, taskId);
-  const rows = s.all("SELECT id,json_extract(data,'$.role') role FROM task_history WHERE task_id=? AND id>? AND type='role_result' ORDER BY id", taskId, floor)
+export async function candidateParticipation(s: Store, taskId: string) {
+  const floor = await roundHistoryFloor(s, taskId);
+  const rows = (await s.pg.sql`SELECT id,task_history_field(data,'role') AS role FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type='role_result' ORDER BY id`)
     .filter(row => typeof row.role === 'string' && !['manager', 'qa'].includes(row.role));
   if (!rows.length) return undefined;
   const dev = rows.filter(row => row.role === 'dev'), candidate = dev.at(-1);
@@ -35,11 +35,11 @@ export function candidateParticipation(s: Store, taskId: string) {
  * The same facts for QA: what the Task Manager nominated with, and its note on the checks, while that nomination is newer
  * than the latest worker result in the current round. A task without a nomination (a single executing role) reads its own results.
  */
-export function acceptanceParticipation(s: Store, taskId: string) {
-  const floor = roundHistoryFloor(s, taskId);
-  const current = candidateParticipation(s, taskId);
-  const row = s.get("SELECT id,type,data FROM task_history WHERE task_id=? AND id>? AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1", taskId, floor);
-  const latest = s.get("SELECT max(id) id FROM task_history WHERE task_id=? AND id>? AND type='role_result' AND json_extract(data,'$.role') NOT IN ('manager','qa')", taskId, floor)?.id;
+export async function acceptanceParticipation(s: Store, taskId: string) {
+  const floor = await roundHistoryFloor(s, taskId);
+  const current = await candidateParticipation(s, taskId);
+  const [row] = await s.pg.sql`SELECT id,type,data FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type IN ('delivery_nominated','manager_direct_delivery') ORDER BY id DESC LIMIT 1`;
+  const latest = (await s.pg.sql`SELECT max(id) AS id FROM task_history WHERE task_id=${taskId} AND id>${floor} AND type='role_result' AND task_history_field(data,'role') NOT IN ('manager','qa')`)[0]?.id;
   if (!row || (latest != null && Number(row.id) < Number(latest))) return current;
   const data = JSON.parse(String(row.data));
   if (row.type === 'manager_direct_delivery') {

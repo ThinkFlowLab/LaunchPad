@@ -2,15 +2,15 @@ import { test, expect } from '@playwright/test';
 import { publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
-
-test.use({ locale: 'zh-CN' });
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 test('repository list switches replace legacy board execution and control public visibility before activation', async ({ page }) => {
   const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
-    f.state.private = true; f.h.store.run('UPDATE installed_repositories SET private=1');
-    f.h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+    f.state.private = true; await seed(f.h.store, 'UPDATE installed_repositories SET private=1');
+    await seed(f.h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
       VALUES(?,'202','octo/public-project','10','octo',0,1,?)`, f.owner.id, new Date().toISOString());
     await page.goto(f.h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
@@ -67,7 +67,7 @@ test('repository list switches replace legacy board execution and control public
     await privateSwitch.click(); await dialog.getByRole('button', {name: '关闭公开看板', exact: true}).click(); await expect(privateSwitch).toHaveAttribute('aria-checked', 'false');
     expect((await f.get('/boards/octo/hello/data/snapshot.json')).status).toBe(404);
     expect((await f.get('/dashboard/data/index.json')).data.repos).toEqual([]);
-    expect(f.h.store.get('SELECT count(*) n FROM repositories').n).toBe(0);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM repositories').n).toBe(0);
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
@@ -75,7 +75,7 @@ test('repository list switches replace legacy board execution and control public
 test('a public-board choice cannot write after leaving the page that opened it', async ({ page }) => {
   const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   try {
-    f.state.private = true; f.h.store.run('UPDATE installed_repositories SET private=1');
+    f.state.private = true; await seed(f.h.store, 'UPDATE installed_repositories SET private=1');
     await page.goto(f.h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -173,10 +173,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
 
     // Point independent board origin at local http://localhost:<port> so the browser can exercise the live public board.
     const localBoardOrigin = f.h.webhook.replace('://127.0.0.1:', '://localhost:');
-    f.h.store.run(
-      "INSERT OR REPLACE INTO settings(key, value) VALUES('public_board.origin', ?)",
-      JSON.stringify({ origin: localBoardOrigin, checked_at: new Date().toISOString() }),
-    );
+    await f.h.store.settings.set('public_board.origin', { origin: localBoardOrigin, checked_at: new Date().toISOString() });
 
     // 2. Super admin customizes project board settings on #/projects/101/integrations?tab=board (legacy #/projects/101/board redirects).
     await page.goto(f.h.admin + '/#/projects/101/board');
@@ -335,3 +332,4 @@ test('project board settings customize title, branch lines, thresholds and tab v
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
+

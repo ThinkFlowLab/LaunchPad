@@ -3,6 +3,7 @@ import { rmSync } from 'node:fs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 // #715: once the session expires every page says 登录已过期 with 重新登录, one banner covers the console, the header stops
 // naming a role, and signing in again comes back to the page that was open.
 test('登录过期后各页显示登录已过期与重新登录，只有一条横幅，重新登录后回到原页面', async ({ page }) => {
@@ -15,7 +16,7 @@ test('登录过期后各页显示登录已过期与重新登录，只有一条�
     await page.goto(f.h.admin); await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible({ timeout: 15000 });
     await expect(page.locator('#who')).toContainText('项目管理员');
-    f.h.store.run('DELETE FROM sessions');
+    await seed(f.h.store, 'DELETE FROM sessions');
     const banner = page.locator('.session-expired-banner');
     for (const [name, hash] of [['projects', '#/projects'], ['identity', '#/identity'], ['costs', '#/costs'], ['inbox', '#/projects/101/inbox']]) {
       await page.evaluate(h => { location.hash = h; }, hash);

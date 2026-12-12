@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { channelFixture, boundGroup, privateChat, repositoryAssistant, envelope, inGroup, post, until, finished } from '../../../fixtures/channel-fixture.mjs';
 import { settled } from '../../../fixtures/management-fixture.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 const reply = (res, message) => {
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify({ choices: [{ message }], usage: { prompt_tokens: 12, completion_tokens: 4 } }));
@@ -14,8 +17,10 @@ const call = (res, name, args, id = 'call-' + name) => reply(res, {
 });
 const observations = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 const incoming = body => body.messages.filter(m => m.role === 'user').map(m => { try { return JSON.parse(m.content); } catch { return {}; } }).filter(m => m.incoming_during_turn);
-const inboxRow = (f, receipt) => f.h.store.get('SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id);
+const inboxRow = async (f, receipt) => (await channelGet(f.h.store, 'SELECT * FROM channel_inbox WHERE id=?', receipt.value.operation_id));
 const done = (f, receipt) => until(() => inboxRow(f, receipt), r => ['completed', 'failed'].includes(r?.state));
+// Create gates before the fixture: t.after hooks run in the order they were added, so a release then runs before the
+// fixture's teardown, which would otherwise wait forever for the work a held gate blocks after a failed assertion.
 function gate(t) { let release; const wait = new Promise(r => { release = r; }); t.after(() => release()); return { wait, release }; }
 async function group(t) { const f = await channelFixture(t); await repositoryAssistant(f); f.chat = await boundGroup(f); return f; }
 
@@ -26,7 +31,7 @@ const sampleCard = {
 
 test('group and private turns expose complete parent_id/reply_to_message_id/root_id/thread_id and never auto-attach reply_to (#1385)', async t => {
   // 1) Group chat: message inside a thread + merged reply from another user in a second thread; no explicit target -> main stream
-  const f = await group(t), held = gate(t);
+  const held = gate(t), f = await group(t);
   let calls = 0, executing = false, firstContext, mergedBatch;
   f.service.serviceSessions.own.invoke = async () => { executing = true; await held.wait; return { conclusion: '核对完成' }; };
   f.modelState.respond = async (body, res) => {
@@ -71,7 +76,7 @@ test('group and private turns expose complete parent_id/reply_to_message_id/root
     thread_id: 'omt_beta',
   });
   const receiptB = await post(f.h, f.id, reqB);
-  assert.equal(inboxRow(f, receiptB).state, 'merged');
+  assert.equal((await inboxRow(f, receiptB)).state, 'merged');
 
   held.release();
   assert.equal((await done(f, receiptA)).state, 'completed');
@@ -99,12 +104,13 @@ test('group and private turns expose complete parent_id/reply_to_message_id/root
     assert.equal(s.reply_in_thread, undefined);
   }
   // Recorded bot messages in local ledger also keep empty parent_id/root_id/thread_id
-  const botRows = f.h.store.all("SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app'", f.chat.id);
+  // The ledger records a sent message once Feishu has answered, just after the send itself.
+  const botRows = await until(async () => (await channelAll(f.h.store, "SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app'", f.chat.id)), rows => rows.length >= 2);
   assert.equal(botRows.length, 2);
   for (const r of botRows) assert.deepEqual({ parent_id: r.parent_id, root_id: r.root_id, thread_id: r.thread_id }, { parent_id: '', root_id: '', thread_id: '' });
 
   // 2) Private chat: message_source, incoming_during_turn and history expose complete source relations; no auto-attach
-  const pf = await channelFixture(t), pHeld = gate(t);
+  const pHeld = gate(t), pf = await channelFixture(t);
   let pCalls = 0, pExecuting = false, dmFirstCtx, dmMergedBatch, dmNextCtx;
   pf.service.management.own.invoke = async () => { pExecuting = true; await pHeld.wait; return { conclusion: '私聊核对完成' }; };
   pf.modelState.respond = async (body, res) => {
@@ -135,7 +141,7 @@ test('group and private turns expose complete parent_id/reply_to_message_id/root
     message: { parent_id: dmReq.event.message.message_id, root_id: dmRoot.event.message.message_id, thread_id: 'omt_dm_1' },
   });
   const dmR2 = await post(pf.h, pf.id, dmExtra);
-  assert.equal(inboxRow(pf, dmR2).state, 'merged');
+  assert.equal((await inboxRow(pf, dmR2)).state, 'merged');
   pHeld.release();
   assert.equal((await done(pf, dmR1)).state, 'completed');
   assert.equal((await done(pf, dmR2)).state, 'completed');
@@ -221,7 +227,7 @@ test('group assistant explicitly targets messages and threads via send_message, 
   assert.equal(sent3.content.schema, '2.0');
 
   // Recorded ledger metadata matches explicit reply targets
-  const botRows = f.h.store.all("SELECT message_id, parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at, message_id", f.chat.id);
+  const botRows = await until(async () => (await channelAll(f.h.store, "SELECT message_id, parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at, message_id", f.chat.id)), rows => rows.length >= 3);
   assert.equal(botRows[0].parent_id, msgA.event.message.message_id);
   assert.equal(botRows[0].thread_id, '');
   assert.equal(botRows[1].parent_id, msgB.event.message.message_id);
@@ -230,7 +236,7 @@ test('group assistant explicitly targets messages and threads via send_message, 
   assert.equal(botRows[2].thread_id, 'omt_topic_b');
 
   // Replaying the completed group turn returns the persisted reply_target
-  const binding = f.service.serviceBindings.active(f.chat.id);
+  const binding = (await f.service.serviceBindings.active(f.chat.id));
   const replayed = await f.service.serviceSessions.run({
     chat: f.chat, binding, source_message: receipt.value.operation_id, request: 'replay', allowSilence: false,
   });
@@ -374,7 +380,7 @@ test('group and private timer turns refuse set_reply_target and reply target fie
     })).value.schedule;
     const before = f.wire.sent.length;
     assert.equal((await f.admin(`/api/channels/schedules/${schedule.id}/run`, 'POST', {})).status, 201);
-    const run = await until(() => f.h.store.get('SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id), r => r && r.state !== 'running');
+    const run = await until(async () => (await channelGet(f.h.store, 'SELECT * FROM channel_schedule_runs WHERE schedule_id=?', schedule.id)), r => r && r.state !== 'running');
     assert.equal(run.state, 'completed', run.error);
     await until(() => f.wire.sent.length > before);
     assert.ok(!offeredTools.includes('set_reply_target'));
@@ -405,7 +411,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const receipt = await post(f.h, f.id, req);
   await f.service.tick();
   assert.equal((await done(f, receipt)).state, 'completed');
-  const outbox = f.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', receipt.value.operation_id + ':business-result');
+  const outbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', receipt.value.operation_id + ':business-result'));
   assert.equal(outbox.state, 'queued');
   assert.equal(f.h.store.secrets.open(outbox.payload, 'channel-outbox:' + outbox.id).delivery.reply_to, targetMsg.event.message.message_id);
 
@@ -415,12 +421,12 @@ test('outbox delivery revalidates reply target before sending and falls back to 
     event: { chat_id: 'oc_group', message_id: targetMsg.event.message.message_id, recall_time: String(Date.now()) },
   });
   await f.service.tick();
-  assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', outbox.id).state, 'sent');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', outbox.id)).state, 'sent');
   assert.equal(f.wire.sent.length, 1);
   assert.ok(f.wire.sent[0].url.endsWith('/im/v1/messages?receive_id_type=chat_id'), 'expected main-stream fallback');
   assert.equal(f.wire.sent[0].reply_in_thread, undefined);
   assert.match(JSON.stringify(f.wire.sent[0].content), /入队后锚点撤回仍须送达的最终答复/);
-  const recorded = f.h.store.get("SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at DESC LIMIT 1", f.chat.id);
+  const recorded = (await channelGet(f.h.store, "SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at DESC LIMIT 1", f.chat.id));
   assert.deepEqual({ parent_id: recorded.parent_id, root_id: recorded.root_id, thread_id: recorded.thread_id }, { parent_id: '', root_id: '', thread_id: '' });
 
   // 2) Group thread: root recalled after queueing while active child remains -> re-anchors to child in same thread
@@ -442,7 +448,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const rThread = await post(f.h, f.id, reqThread);
   await f.service.tick();
   assert.equal((await done(f, rThread)).state, 'completed');
-  const threadOutbox = f.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', rThread.value.operation_id + ':business-result');
+  const threadOutbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', rThread.value.operation_id + ':business-result'));
   assert.equal(threadOutbox.state, 'queued');
   assert.equal(f.h.store.secrets.open(threadOutbox.payload, 'channel-outbox:' + threadOutbox.id).delivery.reply_to, rootMsg.event.message.message_id);
 
@@ -451,7 +457,7 @@ test('outbox delivery revalidates reply target before sending and falls back to 
     event: { chat_id: 'oc_group', message_id: rootMsg.event.message.message_id, recall_time: String(Date.now()) },
   });
   await f.service.tick();
-  assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', threadOutbox.id).state, 'sent');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', threadOutbox.id)).state, 'sent');
   assert.ok(f.wire.sent.at(-1).url.endsWith('/' + childMsg.event.message.message_id + '/reply'));
   assert.equal(f.wire.sent.at(-1).reply_in_thread, true);
 
@@ -475,14 +481,14 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   const rRemote = await post(f.h, f.id, reqRemote);
   await f.service.tick();
   assert.equal((await done(f, rRemote)).state, 'completed');
-  const remoteOutbox = f.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', rRemote.value.operation_id + ':business-result');
+  const remoteOutbox = (await channelGet(f.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', rRemote.value.operation_id + ':business-result'));
   await f.service.tick();
   assert.equal(replyRejections, 1);
-  assert.equal(f.h.store.get('SELECT state FROM channel_outbox WHERE id=?', remoteOutbox.id).state, 'sent');
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_outbox WHERE id=?', remoteOutbox.id)).state, 'sent');
   assert.ok(f.wire.sent.at(-1).url.endsWith('/im/v1/messages?receive_id_type=chat_id'));
   assert.equal(f.wire.sent.at(-1).reply_in_thread, undefined);
   assert.match(JSON.stringify(f.wire.sent.at(-1).content), /远端拒绝后自动回退到主消息流/);
-  const recordedRemote = f.h.store.get("SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at DESC LIMIT 1", f.chat.id);
+  const recordedRemote = (await channelGet(f.h.store, "SELECT parent_id, root_id, thread_id FROM channel_messages WHERE chat_id=? AND sender_type='app' ORDER BY created_at DESC LIMIT 1", f.chat.id));
   assert.deepEqual({ parent_id: recordedRemote.parent_id, root_id: recordedRemote.root_id, thread_id: recordedRemote.thread_id }, { parent_id: '', root_id: '', thread_id: '' });
 
   // 4) Private chat: anchor recalled AFTER queueing (between retry 1 and retry 2) -> falls back to main stream
@@ -502,12 +508,12 @@ test('outbox delivery revalidates reply target before sending and falls back to 
   };
   const dmReceipt = await post(pf.h, pf.id, dmReq);
   await pf.service.tick(); // starts personalMessage -> submits to ManagementAgent
-  const dmInbox = await until(() => pf.h.store.get('SELECT * FROM channel_inbox WHERE id=?', dmReceipt.value.operation_id), r => r?.message_id);
-  await until(() => pf.h.store.get('SELECT state FROM management_messages WHERE id=?', dmInbox.message_id)?.state === 'completed');
+  const dmInbox = await until(async () => (await channelGet(pf.h.store, 'SELECT * FROM channel_inbox WHERE id=?', dmReceipt.value.operation_id)), r => r?.message_id);
+  await until(() => copyGet(pf.h.store, 'SELECT state FROM management_messages WHERE id=?', dmInbox.message_id)?.state === 'completed');
   // Fail first send transiently so the outbox is queued with reply_to and waiting for retry
   pf.wire.state.sendFailures = 1;
   await pf.service.tick();
-  const dmOutbox = pf.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', dmReceipt.value.operation_id + ':result');
+  const dmOutbox = (await channelGet(pf.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', dmReceipt.value.operation_id + ':result'));
   assert.equal(dmOutbox.state, 'retry');
   assert.equal(pf.h.store.secrets.open(dmOutbox.payload, 'channel-outbox:' + dmOutbox.id).delivery.reply_to, dmAnchor.event.message.message_id);
 
@@ -516,9 +522,9 @@ test('outbox delivery revalidates reply target before sending and falls back to 
     header: { ...dmAnchor.header, event_id: 'recall-dm-post-queue-' + dmAnchor.header.event_id, event_type: 'im.message.recalled_v1' },
     event: { chat_id: 'oc_private', message_id: dmAnchor.event.message.message_id, recall_time: String(Date.now()) },
   });
-  pf.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', dmOutbox.id);
+  await seed(pf.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', dmOutbox.id);
   await pf.service.tick();
-  assert.equal(pf.h.store.get('SELECT state FROM channel_outbox WHERE id=?', dmOutbox.id).state, 'sent');
+  assert.equal((await channelGet(pf.h.store, 'SELECT state FROM channel_outbox WHERE id=?', dmOutbox.id)).state, 'sent');
   assert.ok(pf.wire.sent.at(-1).url.endsWith('/im/v1/messages?receive_id_type=chat_id'), 'private post-queue recall must fall back to main stream');
   assert.equal(pf.wire.sent.at(-1).reply_in_thread, undefined);
   assert.match(JSON.stringify(pf.wire.sent.at(-1).content), /私聊锚点撤回后回退直发/);
@@ -542,12 +548,12 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   };
   const dmReceipt = await post(pf.h, pf.id, dmReq);
   await pf.service.tick();
-  const dmInbox = await until(() => pf.h.store.get('SELECT * FROM channel_inbox WHERE id=?', dmReceipt.value.operation_id), r => r?.message_id);
-  await until(() => pf.h.store.get('SELECT state FROM management_messages WHERE id=?', dmInbox.message_id)?.state === 'completed');
+  const dmInbox = await until(async () => (await channelGet(pf.h.store, 'SELECT * FROM channel_inbox WHERE id=?', dmReceipt.value.operation_id)), r => r?.message_id);
+  await until(() => copyGet(pf.h.store, 'SELECT state FROM management_messages WHERE id=?', dmInbox.message_id)?.state === 'completed');
 
   pf.wire.state.lostSendResponses = 1;
   await pf.service.tick();
-  const dmOutbox = pf.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', dmReceipt.value.operation_id + ':result');
+  const dmOutbox = (await channelGet(pf.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', dmReceipt.value.operation_id + ':result'));
   assert.equal(dmOutbox.state, 'retry');
   assert.equal(pf.wire.sent.length, 2, 'first attempt was already accepted on the wire');
   assert.ok(pf.wire.sent[1].url.endsWith('/' + dmAnchor.event.message.message_id + '/reply'));
@@ -556,9 +562,9 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
     header: { ...dmAnchor.header, event_id: 'recall-dm-ambiguous-' + dmAnchor.header.event_id, event_type: 'im.message.recalled_v1' },
     event: { chat_id: 'oc_private', message_id: dmAnchor.event.message.message_id, recall_time: String(Date.now()) },
   });
-  pf.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', dmOutbox.id);
+  await seed(pf.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', dmOutbox.id);
   await pf.service.tick();
-  assert.equal(pf.h.store.get('SELECT state FROM channel_outbox WHERE id=?', dmOutbox.id).state, 'sent');
+  assert.equal((await channelGet(pf.h.store, 'SELECT state FROM channel_outbox WHERE id=?', dmOutbox.id)).state, 'sent');
   assert.equal(pf.wire.sent.length, 2, 'retry after ambiguous send + anchor recall must deduplicate via original UUID without sending a main-stream duplicate');
 
   // 2) Group thread: first thread reply accepted with lost response, then root recalled while child remains -> retry reuses original UUID and deduplicates (no duplicate in thread)
@@ -582,10 +588,10 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   const gReceipt = await post(gf.h, gf.id, gReq);
   await gf.service.tick();
   assert.equal((await done(gf, gReceipt)).state, 'completed');
-  const gOutbox = gf.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', gReceipt.value.operation_id + ':business-result');
+  const gOutbox = (await channelGet(gf.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', gReceipt.value.operation_id + ':business-result'));
   gf.wire.state.lostSendResponses = 1;
   await gf.service.tick();
-  assert.equal(gf.h.store.get('SELECT state FROM channel_outbox WHERE id=?', gOutbox.id).state, 'retry');
+  assert.equal((await channelGet(gf.h.store, 'SELECT state FROM channel_outbox WHERE id=?', gOutbox.id)).state, 'retry');
   assert.equal(gf.wire.sent.length, 1);
   assert.ok(gf.wire.sent[0].url.endsWith('/' + rootMsg.event.message.message_id + '/reply'));
 
@@ -593,9 +599,9 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
     header: { ...rootMsg.header, event_id: 'recall-thread-ambiguous-' + rootMsg.header.event_id, event_type: 'im.message.recalled_v1' },
     event: { chat_id: 'oc_group', message_id: rootMsg.event.message.message_id, recall_time: String(Date.now()) },
   });
-  gf.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', gOutbox.id);
+  await seed(gf.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', gOutbox.id);
   await gf.service.tick();
-  assert.equal(gf.h.store.get('SELECT state FROM channel_outbox WHERE id=?', gOutbox.id).state, 'sent');
+  assert.equal((await channelGet(gf.h.store, 'SELECT state FROM channel_outbox WHERE id=?', gOutbox.id)).state, 'sent');
   assert.equal(gf.wire.sent.length, 1, 're-anchoring after ambiguous send must reuse original UUID and never post a duplicate in the thread');
 
   // 3) Expired 55-minute unknown-delivery window + anchor recall -> fails closed with channel_delivery_unknown without sending
@@ -611,20 +617,20 @@ test('ambiguous prior delivery followed by anchor recall reuses original UUID wi
   const expReceipt = await post(gf.h, gf.id, expReq);
   await gf.service.tick();
   assert.equal((await done(gf, expReceipt)).state, 'completed');
-  const expOutbox = gf.h.store.get('SELECT * FROM channel_outbox WHERE idempotency_key=?', expReceipt.value.operation_id + ':business-result');
+  const expOutbox = (await channelGet(gf.h.store, 'SELECT * FROM channel_outbox WHERE idempotency_key=?', expReceipt.value.operation_id + ':business-result'));
   gf.wire.state.lostSendResponses = 1;
   await gf.service.tick();
-  assert.equal(gf.h.store.get('SELECT state FROM channel_outbox WHERE id=?', expOutbox.id).state, 'retry');
+  assert.equal((await channelGet(gf.h.store, 'SELECT state FROM channel_outbox WHERE id=?', expOutbox.id)).state, 'retry');
   assert.equal(gf.wire.sent.length, 2);
 
   await post(gf.h, gf.id, {
     header: { ...expAnchor.header, event_id: 'recall-expired-' + expAnchor.header.event_id, event_type: 'im.message.recalled_v1' },
     event: { chat_id: 'oc_group', message_id: expAnchor.event.message.message_id, recall_time: String(Date.now()) },
   });
-  gf.h.store.run('UPDATE channel_outbox_parts SET first_attempt=? WHERE outbox_id=? AND part=0', Date.now() - 56 * 60_000, expOutbox.id);
-  gf.h.store.run('UPDATE channel_outbox SET next_attempt=0 WHERE id=?', expOutbox.id);
+  await seed(gf.h.store, 'UPDATE channel_outbox_parts SET first_attempt=? WHERE outbox_id=? AND part=0', Date.now() - 56 * 60_000, expOutbox.id);
+  await seed(gf.h.store, 'UPDATE channel_outbox SET next_attempt=0 WHERE id=?', expOutbox.id);
   await gf.service.tick();
-  const expRow = gf.h.store.get('SELECT state, last_error FROM channel_outbox WHERE id=?', expOutbox.id);
+  const expRow = (await channelGet(gf.h.store, 'SELECT state, last_error FROM channel_outbox WHERE id=?', expOutbox.id));
   assert.deepEqual({ state: expRow.state, last_error: expRow.last_error }, { state: 'failed', last_error: 'channel_delivery_unknown' });
   assert.equal(gf.wire.sent.length, 2, 'expired unknown delivery must fail closed even when anchor was recalled');
 });
@@ -666,7 +672,7 @@ test('a reply points the assistant at the replied-to message, which it reads its
   const question = envelope('blocked 任务有哪些'), asked = question.event.message.message_id;
   assert.equal((await finished(pf.h, (await post(pf.h, pf.id, question)).value.operation_id)).state, 'completed');
   await until(() => pf.wire.sent.length >= 1);
-  const answer = pf.h.store.get("SELECT remote_message_id FROM channel_outbox WHERE state='sent' AND remote_message_id IS NOT NULL ORDER BY rowid DESC LIMIT 1").remote_message_id;
+  const answer = (await until(async () => (await channelGet(pf.h.store, "SELECT remote_message_id FROM channel_outbox WHERE state='sent' AND remote_message_id IS NOT NULL ORDER BY created_at DESC,length(remote_message_id) DESC,remote_message_id DESC LIMIT 1")))).remote_message_id;
   let privateReads;
   pf.modelState.respond = async (body, res) => {
     const obs = observations(body);

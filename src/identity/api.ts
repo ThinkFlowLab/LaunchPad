@@ -1,8 +1,8 @@
 import type { Store } from '../storage/database.js';
 import { repository, superAdmin, type Actor } from '../app/auth.js';
 import { digest, fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
-import { activeScopes, authorize, createProjectServicePrincipal, invalidateIfLost, listEffectiveScopes, migrationReport, type ActorContext } from './authorization.js';
-import { projectCapabilities, explicitDelegationCapabilities } from './storage.js';
+import { authorize, changeAuthority, createProjectServicePrincipal, listEffectiveScopes, type ActorContext } from './authorization.js';
+import { projectCapabilities, explicitDelegationCapabilities, identityQuarantine } from './storage.js';
 import { revokeIdentity } from './bindings.js';
 import { githubConnection } from './github-status.js';
 import { sshAccess } from '../projects/ssh-access.js';
@@ -14,9 +14,11 @@ import { applicationConsole } from '../channels/applications.js';
 // way — verified GitHub identity first, then local username, then the raw id — so the console never guesses at one.
 function personName(store: Store, principalId: string | null | undefined): string | null {
   if (!principalId) return null;
-  return store.get("SELECT display_name FROM external_identities WHERE principal_id=? AND provider='github'", principalId)?.display_name ||
-    store.get('SELECT username FROM users WHERE id=?', principalId)?.username || principalId;
+  return githubName(store, principalId) || store.directory.user(principalId)?.username || principalId;
 }
+// The login of the principal's most recently verified GitHub identity.
+const githubName = (store: Store, principalId: string) => store.directory.identities(principalId).filter(i => i.provider === 'github')
+  .sort((a, b) => b.verified_at - a.verified_at)[0]?.display_name;
 // Only an authorization refusal means "no"; anything else still propagates.
 function permitted(check: () => void): boolean {
   try { check(); return true; } catch (error) { if (error instanceof HttpError && error.status === 403) return false; throw error; }
@@ -24,9 +26,11 @@ function permitted(check: () => void): boolean {
 // The account that signed in with this GitHub login (#847), so a project administrator can name whom to delegate to
 // without reading the platform's user list. The login is matched as GitHub last reported it.
 function githubAccount(store: Store, login: string): string {
-  const rows = store.all("SELECT DISTINCT principal_id FROM external_identities WHERE provider='github' AND status<>'revoked' AND lower(display_name)=lower(?)", login.replace(/^@/, ''));
-  if (rows.length > 1) return fail(409, 'github_login_ambiguous', 'github_login');
-  return rows[0]?.principal_id ?? fail(404, 'principal_not_found', 'github_login');
+  const wanted = login.replace(/^@/, '').toLowerCase();
+  const principals = [...new Set(store.directory.allIdentities().filter(i => i.provider === 'github' && i.status !== 'revoked' && i.display_name.toLowerCase() === wanted)
+    .map(i => i.principal_id))];
+  if (principals.length > 1) return fail(409, 'github_login_ambiguous', 'github_login');
+  return principals[0] ?? fail(404, 'principal_not_found', 'github_login');
 }
 /**
  * Who may delegate inside a project (#847): super administrators (grants.manage) anywhere, and a project administrator
@@ -40,30 +44,30 @@ function delegator(context: ActorContext, tenant: string, project: string | unde
   return false;
 }
 
-export function identityApi(store: Store, user: Actor, token: string, method: string, url: URL, body: Json): Json | undefined {
+export async function identityApi(store: Store, user: Actor, token: string, method: string, url: URL, body: Json): Promise<Json | undefined> {
   const path = url.pathname, context = user.context!;
   const members = /^\/api\/repositories\/([^/]+)\/members$/.exec(path);
   if (members && method === 'GET') {
     const project = members[1]!;
     repository(store, user, project);
     authorize(context, 'config.write', { project_id: project });
-    const tenant = store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', project)!.tenant_id;
+    const tenant = store.directory.project(project)!.tenant_id;
     // A tenant-wide GitHub grant only covers repositories still present in that installation.
     // What this viewer may delegate here (#847): a super administrator anything, a project administrator what they hold.
     const manager = permitted(() => authorize(context, 'grants.manage', { tenant_id: tenant, project_id: project }));
     const delegable = projectCapabilities.filter(capability => manager || permitted(() => authorize(context, capability, { project_id: project })));
-    const grants = store.all(`SELECT g.id,g.principal_id,g.scope,g.role,g.source,g.policy,g.grantor_id,g.capabilities AS granted,g.verified_at,g.expires_at
-      FROM scoped_grants g WHERE g.tenant_id=? AND (g.project_id=? OR g.scope='tenant')
-      AND (g.source<>'github_derived' OR EXISTS(SELECT 1 FROM installation_repositories r
-        WHERE r.installation_ref=g.installation_ref AND r.repository_id=? AND r.present=1)) ORDER BY g.principal_id,g.id`, tenant, project, project)
-      .map(({ granted, ...g }) => {
+    const directory = store.directory;
+    const grants = directory.allGrants().filter(g => g.tenant_id === tenant && (g.project_id === project || g.scope === 'tenant') &&
+      (g.source !== 'github_derived' || !!g.installation_ref && directory.present(g.installation_ref, project)))
+      .sort((a, b) => a.principal_id < b.principal_id ? -1 : a.principal_id > b.principal_id ? 1 : a.id < b.id ? -1 : 1)
+      .map(g => {
         const scope = listEffectiveScopes(store, g.principal_id).find(s => s.grant_id === g.id);
         const revocable = g.source === 'explicit_delegation' && g.scope === 'project' && ['independent', 'project_delegation'].includes(g.policy) && scope?.state !== 'revoked'
-          && (manager || (JSON.parse(granted) as string[]).every(capability => delegable.includes(capability)));
-        return { ...g, state: scope?.state || 'inactive', capabilities: scope?.capabilities || [], ...(scope?.reason ? { reason: scope.reason } : {}),
-          principal_name: store.get("SELECT display_name FROM external_identities WHERE principal_id=? AND provider='github' ORDER BY verified_at DESC LIMIT 1", g.principal_id)?.display_name ||
-            store.get('SELECT username FROM users WHERE id=?', g.principal_id)?.username || g.principal_id,
-          grantor_name: personName(store, g.grantor_id), can_revoke: revocable };
+          && (manager || g.capabilities.every(capability => delegable.includes(capability)));
+        return { id: g.id, principal_id: g.principal_id, scope: g.scope, role: g.role, source: g.source, policy: g.policy, grantor_id: g.grantor_id,
+          verified_at: g.verified_at, expires_at: g.expires_at,
+          state: scope?.state || 'inactive', capabilities: scope?.capabilities || [], ...(scope?.reason ? { reason: scope.reason } : {}),
+          principal_name: personName(store, g.principal_id), grantor_name: personName(store, g.grantor_id), can_revoke: revocable };
       });
     let canManageLegacy = false;
     try { superAdmin(user); canManageLegacy = true; } catch { /* Source-specific writes remain platform-only. */ }
@@ -71,40 +75,43 @@ export function identityApi(store: Store, user: Actor, token: string, method: st
   }
   if (path === '/api/identity' && method === 'GET') {
     const scopes = listEffectiveScopes(store, context.principal_id), platform = scopes.some(s => s.scope === 'platform');
-    const tenants = store.all('SELECT * FROM tenants').filter(t => platform || scopes.some(s => s.tenant_id === t.id && s.state === 'active'));
+    const tenants = store.directory.tenants().filter(t => platform || scopes.some(s => s.tenant_id === t.id && s.state === 'active')).map(t => ({ ...t }));
     return { actor: context, tenants, scopes,
-      identities: store.all('SELECT id,provider,host,display_name,status,verified_at FROM external_identities WHERE principal_id=?', context.principal_id),
-      can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
-      can_manage_feishu_apps: applicationConsole(store, context),
-      github_connection: githubConnection(store, context.principal_id, { visible: user.repositories, tenant: context.tenant_id }) };
+      identities: store.directory.identities(context.principal_id).map(i => ({ id: i.id, provider: i.provider, host: i.host, display_name: i.display_name,
+        status: i.status, verified_at: i.verified_at })),
+      can_manage_org_github_apps: await canManageAnyOrgGithubApp(store, user),
+      can_manage_feishu_apps: await applicationConsole(store, context),
+      github_connection: await githubConnection(store, context.principal_id, { visible: user.repositories, tenant: context.tenant_id }) };
   }
   if (path === '/api/identity/tenant' && method === 'POST') {
     fields(body, ['tenant_id']); const tenant = body.tenant_id === null ? null : text(body.tenant_id);
     const scopes = listEffectiveScopes(store, context.principal_id);
     if (tenant !== null && !scopes.some(s => s.state === 'active' && (s.scope === 'platform' || s.tenant_id === tenant))) return fail(403, 'tenant_forbidden');
-    if (tenant && !store.get('SELECT 1 FROM tenants WHERE id=?', tenant)) return fail(404, 'tenant_not_found');
-    store.run('UPDATE sessions SET tenant_id=? WHERE token_hash=?', tenant, digest(token));
+    if (tenant && !store.directory.tenant(tenant)) return fail(404, 'tenant_not_found');
+    store.checkAuthorization();
+    await store.pg.sql`UPDATE sessions SET tenant_id = ${tenant} WHERE token_hash = ${digest(token)}`;
+    await store.changes.changed('sessions');
     store.audit(user.id, 'tenant.selected', tenant || 'platform'); return { ok: true };
   }
   const unlink = /^\/api\/identity\/bindings\/([^/]+)$/.exec(path);
   if (unlink && method === 'DELETE') {
     fields(body, []);
-    store.transaction(() => revokeIdentity(store, context.principal_id, unlink[1]!));
+    await revokeIdentity(store, context.principal_id, unlink[1]!);
     return { ok: true };
   }
   if (path === '/api/identity/migration' && method === 'GET') {
-    authorize(context, 'platform.manage'); return { migrations: migrationReport(store), quarantine: store.all('SELECT * FROM identity_quarantine') };
+    authorize(context, 'platform.manage'); return { quarantine: await identityQuarantine(store.pg.sql) };
   }
   if (path === '/api/identity/service-principals' && method === 'POST') {
     fields(body, ['project_id', 'maintenance']);
-    return { principal_id: createProjectServicePrincipal(store, context, text(body.project_id), text(body.maintenance)) };
+    return { principal_id: await createProjectServicePrincipal(store, context, text(body.project_id), text(body.maintenance)) };
   }
   if (path === '/api/identity/grants') {
     if (method === 'GET') {
       const tenant = text(url.searchParams.get('tenant_id'));
       authorize(context, 'config.write', { tenant_id: tenant });
-      return { grants: store.all('SELECT id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,evidence,verified_at,expires_at,revoked_at FROM scoped_grants WHERE tenant_id=?', tenant)
-        .map(g => ({ ...g, capabilities: JSON.parse(g.capabilities),
+      return { grants: store.directory.allGrants().filter(g => g.tenant_id === tenant)
+        .map(({ policy: _policy, installation_ref: _ref, installation_revision: _revision, ...g }) => ({ ...g, capabilities: [...g.capabilities],
           principal_name: personName(store, g.principal_id), grantor_name: personName(store, g.grantor_id),
           state: listEffectiveScopes(store, g.principal_id).find(s => s.grant_id === g.id)?.state || 'revoked' })) };
     }
@@ -116,39 +123,44 @@ export function identityApi(store: Store, user: Actor, token: string, method: st
       const principal = body.github_login !== undefined ? githubAccount(store, text(body.github_login, 100)) : text(body.principal_id);
       if (principal === context.principal_id) return fail(403, 'self_delegation_forbidden');
       // A project administrator delegates to people; project automation stays with super administrators.
-      if (!store.get(`SELECT 1 FROM principals WHERE id=? AND active=1${manager ? '' : " AND kind='human'"}`, principal)) return fail(404, 'principal_not_found');
-      if (!store.get('SELECT 1 FROM tenants WHERE id=?', tenant)) return fail(404, 'tenant_not_found');
+      const target = store.directory.principal(principal);
+      if (!target?.active || !manager && target.kind !== 'human') return fail(404, 'principal_not_found');
+      if (!store.directory.tenant(tenant)) return fail(404, 'tenant_not_found');
       const grantable = [...projectCapabilities, ...explicitDelegationCapabilities];
       if (!Array.isArray(body.capabilities) || !body.capabilities.length || body.capabilities.some(c => !grantable.includes(String(c)))) return fail(400, 'invalid_capabilities');
       // Grant managers can configure an opt-in capability without themselves holding that capability. Every other
       // capability, and for a project administrator every capability, requires the grantor's own effective permission.
       for (const capability of body.capabilities) if (!manager || !explicitDelegationCapabilities.includes(String(capability))) authorize(context, String(capability), { tenant_id: tenant, project_id: project });
       const id = randomId();
-      store.transaction(() => {
-        store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
-          VALUES(?,?,?,?,?,'delegated',?,'explicit_delegation',?,?,'console delegation',?)`, id, principal, tenant, project || null, project ? 'project' : 'tenant',
-          JSON.stringify(body.capabilities), context.principal_id, manager ? 'independent' : 'project_delegation', Date.now());
-        // Added authority leaves the authorization revision alone (#521).
-        store.audit(user.id, 'delegation.created', id, project || null);
-      }); return { grant_id: id };
+      store.checkAuthorization();
+      await store.pg.transaction(async sql => {
+        await sql`INSERT INTO scoped_grants (id, principal_id, tenant_id, project_id, scope, role, capabilities, source, grantor_id, policy, evidence, verified_at)
+          VALUES (${id}, ${principal}, ${tenant}, ${project || null}, ${project ? 'project' : 'tenant'}, 'delegated', ${sql.json(body.capabilities as string[])},
+            'explicit_delegation', ${context.principal_id}, ${manager ? 'independent' : 'project_delegation'}, 'console delegation', now())`;
+        await store.changes.changed('scoped_grants');
+      });
+      // Added authority leaves the authorization revision alone (#521).
+      store.audit(user.id, 'delegation.created', id, project || null);
+      return { grant_id: id };
     }
   }
   const revoke = /^\/api\/identity\/grants\/([^/]+)$/.exec(path);
   if (revoke && method === 'DELETE') {
-    fields(body, []); const grant = store.get('SELECT * FROM scoped_grants WHERE id=?', revoke[1]!);
+    fields(body, []); const grant = store.directory.grant(revoke[1]!);
     if (!grant) return fail(404, 'grant_not_found');
-    const manager = delegator(context, grant.tenant_id, grant.project_id || undefined);
+    const manager = delegator(context, String(grant.tenant_id), grant.project_id || undefined);
     if (grant.source !== 'explicit_delegation' || grant.policy === 'legacy') return fail(409, 'use_source_revocation');
     // A project administrator revokes people's delegations in their project, and only those within what they hold there (#847).
     if (!manager) {
       if (!['independent', 'project_delegation'].includes(grant.policy)) return fail(409, 'use_source_revocation');
-      for (const capability of JSON.parse(grant.capabilities) as string[]) authorize(context, capability, { tenant_id: grant.tenant_id, project_id: grant.project_id });
+      for (const capability of grant.capabilities) authorize(context, capability, { tenant_id: grant.tenant_id, project_id: grant.project_id ?? undefined });
     }
-    store.transaction(() => {
-      const before = activeScopes(store, grant.principal_id);
-      store.run('UPDATE scoped_grants SET revoked_at=? WHERE id=?', Date.now(), grant.id);
-      invalidateIfLost(store, grant.principal_id, before, 'delegation.revoked'); store.audit(user.id, 'delegation.revoked', grant.id, grant.project_id);
+    store.checkAuthorization();
+    await changeAuthority(store, [grant.principal_id], async sql => {
+      await sql`UPDATE scoped_grants SET revoked_at = now() WHERE id = ${grant.id}`;
+      await store.changes.changed('scoped_grants');
     });
+    store.auditCommitted(user.id, 'delegation.revoked', grant.id, grant.project_id);
     sshAccess.reconcile();
     secretAccess.reconcile();
     return { ok: true };

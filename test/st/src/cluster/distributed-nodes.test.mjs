@@ -16,7 +16,7 @@ import { fixtureClient, account, repository, setup } from '../../../fixtures/hel
 import { createControlPlane } from '../../../../dist/server.js';
 import { ProjectService } from '../../../../dist/projects/service.js';
 import { NotesReclaimer } from '../../../../dist/projects/reclaim.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { claimQueuedTask } from '../../../../dist/tasks/priority.js';
 import { SyncTokenService } from '../../../../dist/sync/storage.js';
 import { ClusterManager } from '../../../../dist/cluster/manager.js';
@@ -32,24 +32,28 @@ import { AssistantComputers } from '../../../../manager/assistant-computers.mjs'
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { ManagerClient } from '../../../../dist/projects/service.js';
 import { NodeAgent } from '../../../../manager/node-agent.mjs';
-import { NODE_AGENT_PROTOCOL_VERSION } from '../../../../runner/node-protocol.mjs';
+import { DEFAULT_NODE_LONG_POLL_MS, NODE_AGENT_PROTOCOL_VERSION } from '../../../../runner/node-protocol.mjs';
 import { computerResultOwner } from '../../../../runner/result-owner.mjs';
 
-async function startLocalManager(dir) {
+import { seed } from '../../../fixtures/store.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
+async function startLocalManager(db, dir) {
   const token = randomBytes(24);
   const docker = new FakeDocker();
   const assistantHomes = join(dir, 'local-assistant-homes');
   mkdirSync(assistantHomes, { recursive: true });
   docker.homesMount = assistantHomes;
   const projects = new Projects({
-    database: join(dir, 'local-manager.sqlite'),
+    db,
+    data: dir,
     docker,
     deployment: 'localdeploy',
     image: 'approved',
   });
   const assistants = new AssistantComputers({
     docker,
-    db: projects.db,
+    db,
     deployment: 'localdeploy',
     image: 'approved',
     homes: assistantHomes,
@@ -76,8 +80,10 @@ async function startLocalManager(dir) {
 
 async function createClusterHarness(t, extraSyncOptions = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cluster-st-'));
-  const local = await startLocalManager(dir);
-  const store = fixtureStore(join(dir, 'control.sqlite'), randomBytes(32));
+  // The center's manager database; the teardown below runs before it closes.
+  const db = await managerDatabase(t);
+  const local = await startLocalManager(db, dir);
+  const store = await fixtureStore(join(dir, 'control.sqlite'), randomBytes(32));
   const syncTokens = new SyncTokenService(store);
   const cluster = new ClusterManager({
     store,
@@ -113,7 +119,10 @@ async function createClusterHarness(t, extraSyncOptions = {}) {
     mkdirSync(homesDir, { recursive: true });
     mkdirSync(notesDir, { recursive: true });
     if (!docker.homesMount) docker.homesMount = homesDir;
+    // Each node has its own manager database, closed after the harness stopped the agent.
+    const nodeDb = await managerDatabase(t);
     const agent = new NodeAgent({
+      db: nodeDb,
       centerUrl: base,
       pairingToken,
       dataDir: nodeDir,
@@ -122,19 +131,18 @@ async function createClusterHarness(t, extraSyncOptions = {}) {
       assistantHomesDir: homesDir,
       projectNotesDir: notesDir,
       modelGatewayDir: gwDir,
-      compactOnStart: false,
       heartbeatIntervalMs: 60_000,
-      longPollTimeoutMs: 2_000,
       reconnectDelayMs: 60,
       ...opts,
     });
     agents.push(agent);
     void agent.start();
-    await agent.waitUntilConnected(10_000);
+    // An empty first poll can wait for the center's full hold time before the agent reports a connection.
+    await agent.waitUntilConnected(10_000 + (agent.preferLongPoll ? DEFAULT_NODE_LONG_POLL_MS : 0));
     return { agent, docker, nodeDir, homesDir, gwDir, notesDir };
   };
 
-  t.after(async () => {
+  db.beforeClose(async () => {
     for (const agent of agents) await agent.stop().catch(() => {});
     await new Promise(r => { server.close(r); server.closeAllConnections?.(); });
     await local.close();
@@ -155,7 +163,7 @@ test('single-host default local node, pairing/Ed25519 auth, protocol 426 mismatc
 
   // 1. Default zero-config local node starts repo 101 seamlessly
   await h.projects.reconcile();
-  assert.equal(h.local.projects.describe('101').state, 'ready');
+  assert.equal((await h.local.projects.describe('101')).state, 'ready');
   const nodesInit = await admin('/api/nodes');
   assert.equal(nodesInit.status, 200);
   assert.equal(nodesInit.value.nodes.length, 1);
@@ -262,10 +270,10 @@ test('multi-node routing, authoritative center notes/file-tree, global aggregati
   await h.projects.reconcile();
 
   // Repo 101 container lives on node-a; repo 102 container lives on node-b
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'ready');
-  assert.equal(nodeB.agent.driver.projects.describe('102').state, 'ready');
-  assert.equal(nodeA.agent.driver.projects.describe('102'), null);
-  assert.equal(nodeB.agent.driver.projects.describe('101'), null);
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'ready');
+  assert.equal((await nodeB.agent.driver.projects.describe('102')).state, 'ready');
+  assert.equal((await nodeA.agent.driver.projects.describe('102')), null);
+  assert.equal((await nodeB.agent.driver.projects.describe('101')), null);
 
   // Control plane remains sole authority for notes / file-tree (never routed to remote node!)
   await h.cluster.call('PUT', '/v1/projects/101/notes/design', { content: '# Center Authority\n' });
@@ -315,17 +323,16 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
 
   assert.equal((await admin('/api/repositories/101/node', 'PUT', { node_id: 'node-a' })).status, 200);
   await h.projects.reconcile();
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'ready');
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'ready');
 
   // Seed one running task (claimed) and one queued task for repo 101
   const nowIso = new Date().toISOString();
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,summary,object_number,status,phase,claim_token,next_run_at,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,summary,object_number,status,phase,claim_token,next_run_at,created_at,updated_at)
      VALUES('task-running','101','review','Running task',1,'running','running','tok-1',0,?,?),
            ('task-queued','101','review','Queued task',2,'queued','queued',NULL,0,?,?)`,
     nowIso, nowIso, nowIso, nowIso,
   );
-  h.store.run("INSERT INTO task_claims(task_id,repository_id,token,claimed_at) VALUES('task-running','101','tok-1',?)", nowIso);
+  await seed(h.store, "INSERT INTO task_claims(task_id,repository_id,token,claimed_at) VALUES('task-running','101','tok-1',?)", nowIso);
 
   // Start draining node-a: stops admitting new tasks, does NOT kill running container while task_claims is active!
   const drainRes = await admin('/api/nodes/node-a/drain', 'POST', { timeout_seconds: 120 });
@@ -333,25 +340,25 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
   assert.equal(drainRes.value.node.status, 'draining');
   assert.equal(drainRes.value.active_work.running_tasks, 1);
 
-  assert.equal(claimQueuedTask(h.store, '101', "kind='review'", 4, Date.now()), undefined, 'draining node must refuse new claims');
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'ready', 'running task container must NOT be killed before idle');
+  assert.equal(await claimQueuedTask(h.store, '101', ['review'], 4, Date.now()), undefined, 'draining node must refuse new claims');
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'ready', 'running task container must NOT be killed before idle');
 
   // Finish running task -> reconcileDrains stops container on node-a and marks drained
-  h.store.run("DELETE FROM task_claims WHERE task_id='task-running'");
-  h.store.run("UPDATE tasks SET status='completed' WHERE id='task-running'");
+  await seed(h.store, "DELETE FROM task_claims WHERE task_id='task-running'");
+  await seed(h.store, "UPDATE tasks SET status='completed' WHERE id='task-running'");
   await h.cluster.reconcileDrains();
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'stopped');
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'stopped');
   assert.ok(h.cluster.clusterStore.getNode('node-a').drained_at);
 
   // Failed enabled project on draining node must NOT be auto-restarted by reconcile()
-  nodeA.agent.driver.projects.db.prepare("UPDATE projects SET state='failed' WHERE repository_id='101'").run();
+  await nodeA.agent.driver.db.sql`UPDATE projects SET state = 'failed' WHERE repository_id = '101'`;
   await h.projects.reconcile();
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'failed', 'draining node must not auto-restart failed project');
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'failed', 'draining node must not auto-restart failed project');
 
   // Undrain node-a -> reconcile brings it back up
   assert.equal((await admin('/api/nodes/node-a/undrain', 'POST', {})).status, 201);
   await h.projects.reconcile();
-  assert.equal(nodeA.agent.driver.projects.describe('101').state, 'ready');
+  assert.equal((await nodeA.agent.driver.projects.describe('101')).state, 'ready');
 
   // SyncClient roundtrip + 3-way merge / conflict copy on rebind:
   // 1. Seed a note on center, pull onto node-a via SyncClient
@@ -397,9 +404,9 @@ test('graceful drain blocks new claims & failed auto-restarts, safe rebind flush
   assert.equal(nodeBDeleteCalls.length, 0, 'reclaimNotes must NEVER blindly hit node-b for a volume residing on node-a');
 
   // Verify deleteProjectRecords removes cluster bindings & volume rows cleanly
-  deleteProjectRecords(h.store, '101');
-  assert.equal(h.store.get('SELECT 1 FROM repository_node_bindings WHERE repository_id=?', '101'), undefined);
-  assert.equal(h.store.get('SELECT 1 FROM repository_node_volumes WHERE repository_id=?', '101'), undefined);
+  await removeProjectRecords(h.store, '101');
+  assert.equal(copyGet(h.store, 'SELECT 1 FROM repository_node_bindings WHERE repository_id=?', '101'), undefined);
+  assert.equal((await h.store.pg.sql`SELECT 1 FROM repository_node_volumes WHERE repository_id='101'`).length, 0);
 });
 
 test('assistant single-writer cross-node handoff (stop-old-before-start-new), UDS model proxy without API keys, default-deny TCP tunnel, and revoke cleanup', { timeout: 60_000 }, async t => {
@@ -407,7 +414,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   await repository(admin, acc.id, '101');
 
   // Disable local node for assistant placement so assistants place strictly on node-a / node-b
-  h.cluster.clusterStore.startDrain('local', { actor: 'admin' });
+  await h.cluster.clusterStore.startDrain('local', { actor: 'admin' });
 
   const tokA = (await admin('/api/nodes', 'POST', { id: 'node-a', name: 'Node A' })).value.pairing_token;
   const tokB = (await admin('/api/nodes', 'POST', { id: 'node-b', name: 'Node B' })).value.pairing_token;
@@ -415,8 +422,8 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   const nodeB = await h.spawnNode(tokB, { preferLongPoll: true, allowTunnel: false });
 
   // Give node-a better headroom initially so owner lands on node-a
-  h.cluster.clusterStore.recordHeartbeat('node-a', { metrics: { memory_free_mb: 32000, busy_assistant_containers: 0 } });
-  h.cluster.clusterStore.recordHeartbeat('node-b', { metrics: { memory_free_mb: 8000, busy_assistant_containers: 2 } });
+  await h.cluster.clusterStore.recordHeartbeat('node-a', { metrics: { memory_free_mb: 32000, busy_assistant_containers: 0 } });
+  await h.cluster.clusterStore.recordHeartbeat('node-b', { metrics: { memory_free_mb: 8000, busy_assistant_containers: 2 } });
 
   const owner = 'e'.repeat(32);
   const ownerMemoryCenter = join(h.local.assistantHomes, owner, 'home-1', 'memory');
@@ -460,16 +467,16 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   // Release turn-1 while turn-2 is still active: container stays busy, NO premature remote flush-sync yet!
   const rel1 = await h.cluster.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-1', remove: false });
   assert.deepEqual(rel1, { state: 'busy', released: true });
-  assert.equal(h.cluster.clusterStore.getAssistantPlacement(owner)?.state, 'busy');
-  assert.deepEqual(h.cluster.clusterStore.getAssistantPlacement(owner)?.turns, ['turn-2']);
+  assert.equal((await h.cluster.clusterStore.getAssistantPlacement(owner))?.state, 'busy');
+  assert.deepEqual((await h.cluster.clusterStore.getAssistantPlacement(owner))?.turns, ['turn-2']);
   assert.equal(readFileSync(join(ownerMemoryCenter, 'memo.md'), 'utf8'), 'center-initial\n');
 
   // Turn-2 updates ~/memory on node-a and releases (LAST active turn) -> SyncClient flushes back to control plane and transitions to idle!
   writeFileSync(join(nodeA.homesDir, owner, 'home-1', 'memory', 'memo.md'), 'updated-on-node-a\n');
   const rel2 = await h.cluster.call('POST', `/v1/assistant-computers/${owner}/release`, { turn: 'turn-2', remove: false });
   assert.deepEqual(rel2, { state: 'idle', released: true });
-  assert.equal(h.cluster.clusterStore.getAssistantPlacement(owner)?.state, 'idle');
-  assert.deepEqual(h.cluster.clusterStore.getAssistantPlacement(owner)?.turns, []);
+  assert.equal((await h.cluster.clusterStore.getAssistantPlacement(owner))?.state, 'idle');
+  assert.deepEqual((await h.cluster.clusterStore.getAssistantPlacement(owner))?.turns, []);
   assert.equal(readFileSync(join(ownerMemoryCenter, 'memo.md'), 'utf8'), 'updated-on-node-a\n');
 
   // 2. Drain node-a -> turn-3 MUST stop & delete old container on node-a BEFORE creating new container on node-b!
@@ -513,22 +520,21 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   const upstreamBase = `http://127.0.0.1:${mockUpstream.address().port}/v1`;
   const taskId = 'task-gw-proxy';
   const nowIso = new Date().toISOString();
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,summary,status,input,attempt,generation,created_at,updated_at)
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,summary,status,input,attempt,generation,created_at,updated_at)
      VALUES(?,?,'development','Gateway proxy test','running','{}',1,1,?,?)`,
     taskId, '101', nowIso, nowIso,
   );
-  const run = beginRun(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', taskId), 'execution', {});
-  h.store.run('UPDATE task_runs SET role=? WHERE id=?', 'developer', run.id);
-  const lease = allocateLease(h.store, taskId, 'assign-gw-1', run.id);
-  const issued = issueRunToken(
+  const run = await beginRun(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), 'execution', {});
+  await seed(h.store, 'UPDATE task_runs SET role=? WHERE id=?', 'developer', run.id);
+  const lease = await allocateLease(h.store, taskId, 'assign-gw-1', run.id);
+  const issued = await issueRunToken(
     h.store,
     { tenant_id: acc.id, project_id: '101', task_id: taskId, run_id: run.id, lease_epoch: lease.epoch, role: 'developer' },
     ['model:invoke'],
   );
   const gwSession = await defaultModelGateway.registerSession({
     store: h.store,
-    task: h.store.get('SELECT * FROM tasks WHERE id=?', taskId),
+    task: copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId),
     runId: run.id,
     leaseEpoch: lease.epoch,
     runAccess: {
@@ -625,7 +631,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
 
   const sshTargetId = 'a'.repeat(48);
   const deniedTargetId = 'b'.repeat(48);
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','remote-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     sshTargetId, sshTargetPort, sshHostFp, h.store.secrets.seal({ private_key: sshUserPair.private }, 'ssh-target:' + sshTargetId), sshPublicKey(sshUserPair.private));
   const halfCloseSrv = net.createServer({ allowHalfOpen: true }, sock => {
@@ -640,7 +646,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   t.after(() => new Promise(r => halfCloseSrv.close(r)));
   const halfTargetId = 'c'.repeat(48);
   const halfPair = genEd25519();
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','half-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     halfTargetId, halfCloseSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: halfPair.private }, 'ssh-target:' + halfTargetId), sshPublicKey(halfPair.private));
 
@@ -818,10 +824,10 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   const bulkUpId = 'f'.repeat(48);
   const bulkDownPair = genEd25519();
   const bulkUpPair = genEd25519();
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','bulk-down','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     bulkDownId, bulkDownloadSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: bulkDownPair.private }, 'ssh-target:' + bulkDownId), sshPublicKey(bulkDownPair.private));
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','bulk-up','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     bulkUpId, bulkUploadSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: bulkUpPair.private }, 'ssh-target:' + bulkUpId), sshPublicKey(bulkUpPair.private));
 
@@ -962,7 +968,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   t.after(() => new Promise(r => { for (const s of holdSockets) s.destroy(); holdSrv.close(r); }));
   const holdTargetId = 'd'.repeat(48);
   const holdPair = genEd25519();
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','hold-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     holdTargetId, holdSrv.address().port, sshHostFp, h.store.secrets.seal({ private_key: holdPair.private }, 'ssh-target:' + holdTargetId), sshPublicKey(holdPair.private));
   const revocableGrant = sshAccess.issue({ store: h.store, repository: '101', task: taskId, role: 'developer', trusted: true, live: () => true });
@@ -1103,8 +1109,10 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
   mkdirSync(join(localDirByTarget.get('/skill-store'), 'projects', '101'), { recursive: true });
   mkdirSync(join(localDirByTarget.get('/skill-store'), 'service'), { recursive: true });
 
+  const composeDb = await managerDatabase(t);
   const composeProjects = new Projects({
-    database: join(volDir, 'compose-check.sqlite'),
+    db: composeDb,
+    data: volDir,
     docker: composeDocker,
     deployment: 'nodetest',
     image: 'approved',
@@ -1117,14 +1125,14 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
   });
   const composeAssistants = new AssistantComputers({
     docker: composeDocker,
-    db: composeProjects.db,
+    db: composeDb,
     deployment: 'nodetest',
     image: 'approved',
     homes: localDirByTarget.get('/assistant-homes'),
     skillStoreMount: localDirByTarget.get('/skill-store'),
     skillStoreVolume: () => composeProjects.skillStoreVolume(),
   });
-  t.after(async () => {
+  composeDb.beforeClose(async () => {
     await composeAssistants.shutdown();
     await composeProjects.shutdown();
   });
@@ -1186,7 +1194,7 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
 
   // Record active project-tools revision 1 for repo 101 in control-plane DB
   const nowIso = new Date().toISOString();
-  h.store.run(
+  await seed(h.store,
     `INSERT INTO project_tool_revisions(repository_id,revision,status,mode,files_count,total_bytes,manifest,sha256,actor,source,note,created_at)
      VALUES('101',1,'active','replace',1,?,?,?,?,?,'',?)`,
     toolContent.length,
@@ -1196,7 +1204,7 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
     'test',
     nowIso,
   );
-  h.store.run(
+  await seed(h.store,
     `INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by) VALUES('101',1,2,?,'admin')`,
     nowIso,
   );
@@ -1287,12 +1295,12 @@ test('compose.node.yaml volume labels pass real Projects/AssistantComputers trus
   assert.equal(rebind102.status, 200);
   // Disconnect node-flaky and mark offline
   await nodeFlaky.agent.stop();
-  h.store.run("UPDATE compute_nodes SET status='offline' WHERE id='node-flaky'");
+  await seed(h.store, "UPDATE compute_nodes SET status='offline' WHERE id='node-flaky'");
 
   // Run reconcile(): repo 102 (ordered before 103) is bound to offline node-flaky, yet repo 103 on local MUST still reconcile to ready!
   await h.projects.reconcile();
-  const env102 = h.store.get('SELECT state,error FROM project_environments WHERE repository_id=?', '102');
-  const env103 = h.store.get('SELECT state FROM project_environments WHERE repository_id=?', '103');
+  const env102 = copyGet(h.store, 'SELECT state,error FROM project_environments WHERE repository_id=?', '102');
+  const env103 = copyGet(h.store, 'SELECT state FROM project_environments WHERE repository_id=?', '103');
   assert.equal(env102?.state, 'unavailable');
   assert.equal(env103?.state, 'ready', 'later healthy repository must still reconcile when an earlier repository node is offline');
 

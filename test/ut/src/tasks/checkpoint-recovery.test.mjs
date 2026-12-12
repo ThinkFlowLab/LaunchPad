@@ -4,9 +4,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { integrationStorage } from '../../../../dist/tasks/integration.js';
 import { Workspace, VolumeFull } from '../../../../dist/agent/workspace.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { Redactor, TaskError, operationId } from '../../../../dist/agent/common.js';
@@ -20,12 +19,13 @@ import {
   restoreInheritedArtifact,
 } from '../../../../dist/tasks/checkpoint.js';
 import { randomWorkspaceId } from '../../../fixtures/helpers.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function makeStore(t) {
-  const store = new Store(':memory:', randomBytes(32));
+async function makeStore(t) {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project','10','a')");
   return store;
 }
 
@@ -167,8 +167,7 @@ test('classifyRestoreError separates structured permanent/transient errors and l
 test('restoreCheckpoint immediately clears permanently missing recovery and matching pending integration without entering waiting_environment', async t => {
   const root = mkdtempSync(join(tmpdir(), 'bot-checkpoint-perm-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const store = makeStore(t);
-  integrationStorage(store);
+  const store = await makeStore(t);
   const manager = new LocalManager('101', root);
   await manager.call('PUT', '/v1/projects/101');
 
@@ -185,25 +184,23 @@ test('restoreCheckpoint immediately clears permanently missing recovery and matc
     source_tree: baseTree,
     integration: { id: 'int-1', state: 'applied', target_base: baseSha },
   };
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('t1','101','task.request','running','model','s',?,?,1,?,'claim-1')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('t1','101','task.request','running','model','s',?,?,1,?,'claim-1')",
     JSON.stringify(initialInput), sourceWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES('t1','101','claim-1','now')");
-  store.run(
-    "INSERT INTO task_merge_requests VALUES('t1',?,'merge','{}',1,'integrating',0,NULL,'now')",
+  await seed(store, "INSERT INTO task_claims VALUES('t1','101','claim-1','now')");
+  await seed(store, "INSERT INTO task_merge_requests VALUES('t1',?,'merge','{}',1,'integrating',0,NULL,'now')",
     'c'.repeat(40),
   );
 
   const logs = [];
-  const sourceTask = store.get("SELECT * FROM tasks WHERE id='t1'");
+  const sourceTask = copyGet(store, "SELECT * FROM tasks WHERE id='t1'");
   const sourceSpace = new Workspace(store, manager, sourceTask, new Redactor(), async () => {}, entry => logs.push(entry));
   await sourceSpace.write('edit', 'file.txt', Buffer.from('unpublished progress\n'));
   const saved = await checkpoint(store, sourceTask, sourceSpace);
   assert.ok(saved?.sha);
 
   // Confirm checkpoint() updated integration to pending pointing at sourceWs
-  const afterCkpt = JSON.parse(store.get("SELECT input FROM tasks WHERE id='t1'").input);
+  const afterCkpt = JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='t1'").input);
   assert.equal(afterCkpt.recovery.source_workspace_id, sourceWs);
   assert.equal(afterCkpt.integration.state, 'pending');
   assert.equal(afterCkpt.integration.source_workspace_id, sourceWs);
@@ -212,8 +209,8 @@ test('restoreCheckpoint immediately clears permanently missing recovery and matc
   rmSync(join(root, 'tasks', sourceWs), { recursive: true, force: true });
 
   // Switch task to fresh workspace nextWs and invoke restoreCheckpoint
-  store.run("UPDATE tasks SET workspace_id=?,attempt=attempt+1 WHERE id='t1'", nextWs);
-  const targetTask = store.get("SELECT * FROM tasks WHERE id='t1'");
+  await seed(store, "UPDATE tasks SET workspace_id=?,attempt=attempt+1 WHERE id='t1'", nextWs);
+  const targetTask = copyGet(store, "SELECT * FROM tasks WHERE id='t1'");
   const targetSpace = new Workspace(store, manager, targetTask, new Redactor(), async () => {}, entry => logs.push(entry));
 
   const res = await restoreCheckpoint(store, targetTask, targetSpace, baseSha);
@@ -225,14 +222,14 @@ test('restoreCheckpoint immediately clears permanently missing recovery and matc
   });
 
   // Both input.recovery and matching pending input.integration are cleared; merge request is blocked
-  const afterFallback = JSON.parse(store.get("SELECT input FROM tasks WHERE id='t1'").input);
+  const afterFallback = JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='t1'").input);
   assert.equal(afterFallback.recovery, undefined);
   assert.equal(afterFallback.integration, undefined);
-  assert.equal(store.get("SELECT state FROM task_merge_requests WHERE task_id='t1'").state, 'blocked');
-  assert.equal(store.get("SELECT error FROM task_merge_requests WHERE task_id='t1'").error, 'integration_source_missing');
+  assert.equal(copyGet(store, "SELECT state FROM task_merge_requests WHERE task_id='t1'").state, 'blocked');
+  assert.equal(copyGet(store, "SELECT error FROM task_merge_requests WHERE task_id='t1'").error, 'integration_source_missing');
 
   // History records checkpoint_not_restored with original checkpoint metadata and is visible in read_task_history
-  const notRestored = store.get("SELECT data FROM task_history WHERE task_id='t1' AND type='checkpoint_not_restored' ORDER BY id DESC LIMIT 1");
+  const notRestored = copyGet(store, "SELECT data FROM task_history WHERE task_id='t1' AND type='checkpoint_not_restored' ORDER BY id DESC LIMIT 1");
   assert.ok(notRestored);
   const data = JSON.parse(notRestored.data);
   assert.equal(data.reason, 'checkpoint_source_missing');
@@ -241,7 +238,7 @@ test('restoreCheckpoint immediately clears permanently missing recovery and matc
   assert.equal(data.checkpoint.source_workspace_id, sourceWs);
   assert.equal(data.checkpoint.sha, saved.sha);
 
-  const historyPage = new TaskRecords(store).tool('t1', 'read_task_history', { offset: 0, limit: 20 });
+  const historyPage = await new TaskRecords(store).tool('t1', 'read_task_history', { offset: 0, limit: 20 });
   assert.ok(historyPage.observations.some(o => o.type === 'checkpoint_not_restored'));
 
   // Task log clearly states fallback to clean head_sha
@@ -256,7 +253,7 @@ test('restoreCheckpoint immediately clears permanently missing recovery and matc
 });
 
 test('restoreCheckpoint preserves unrelated pending integration pointing to a different workspace', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const sourceWs = randomWorkspaceId();
   const otherWs = randomWorkspaceId();
   const nextWs = randomWorkspaceId();
@@ -266,31 +263,30 @@ test('restoreCheckpoint preserves unrelated pending integration pointing to a di
 
   const recovery = { source_workspace_id: sourceWs, base_sha: baseSha, revision: 1, sha: ckptSha, tree_sha: ckptTree };
   const unrelatedIntegration = { id: 'int-other', state: 'pending', source_workspace_id: otherWs, sha: '4'.repeat(40), tree_sha: '5'.repeat(40), base_tree: '6'.repeat(40) };
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('t2','101','task.request','running','prepare','s',?,?,1,?,'claim-2')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('t2','101','task.request','running','prepare','s',?,?,1,?,'claim-2')",
     JSON.stringify({ recovery, integration: unrelatedIntegration }), nextWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES('t2','101','claim-2','now')");
-  new TaskRecords(store).history('t2', 'artifact_checkpoint', recovery);
+  await seed(store, "INSERT INTO task_claims VALUES('t2','101','claim-2','now')");
+  await new TaskRecords(store).history('t2', 'artifact_checkpoint', recovery);
 
   const fakeManager = {
     async call() {
       return { ok: false, error: 'invalid_recovery_source', permanent: true, detail: 'workspace_restore: invalid_recovery_source' };
     },
   };
-  const task = store.get("SELECT * FROM tasks WHERE id='t2'");
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t2'");
   const space = new Workspace(store, fakeManager, task, new Redactor(), async () => {}, () => {});
 
   const res = await restoreCheckpoint(store, task, space, baseSha);
   assert.equal(res.cleared, true);
   assert.equal(res.clearedIntegration, false);
-  const updated = JSON.parse(store.get("SELECT input FROM tasks WHERE id='t2'").input);
+  const updated = JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='t2'").input);
   assert.equal(updated.recovery, undefined);
   assert.deepEqual(updated.integration, unrelatedIntegration);
 });
 
 test('restoreCheckpoint retries transient failures with fresh keys, succeeds on recovery, and converges at cap', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const sourceWs = randomWorkspaceId();
   const nextWs = randomWorkspaceId();
   const baseSha = 'a'.repeat(40);
@@ -300,12 +296,11 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
 
   // Subtest A: transient failure twice (manager_unavailable HttpError, then git_worktree_busy), succeeds on 3rd try
   {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('ta','101','task.request','running','prepare','s',?,?,1,?,'claim-a')",
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('ta','101','task.request','running','prepare','s',?,?,1,?,'claim-a')",
       JSON.stringify({ recovery }), nextWs, baseSha,
     );
-    store.run("INSERT INTO task_claims VALUES('ta','101','claim-a','now')");
-    new TaskRecords(store).history('ta', 'artifact_checkpoint', recovery);
+    await seed(store, "INSERT INTO task_claims VALUES('ta','101','claim-a','now')");
+    await new TaskRecords(store).history('ta', 'artifact_checkpoint', recovery);
 
     let callCount = 0;
     const managerA = {
@@ -316,7 +311,7 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
         return { ok: true, result: { restored: true, tree_sha: ckptTree } };
       },
     };
-    const task = store.get("SELECT * FROM tasks WHERE id='ta'");
+    const task = copyGet(store, "SELECT * FROM tasks WHERE id='ta'");
     const space = new Workspace(store, managerA, task, new Redactor(), async () => {}, () => {});
 
     await assert.rejects(
@@ -335,17 +330,16 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
     const again = await restoreCheckpoint(store, task, space, baseSha);
     assert.deepEqual(again, { restored: true, alreadyRestored: true });
     assert.equal(callCount, 3);
-    assert.equal(store.get("SELECT count(*) n FROM task_history WHERE task_id='ta' AND type='checkpoint_restored'").n, 1);
+    assert.equal(copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id='ta' AND type='checkpoint_restored'").n, 1);
   }
 
   // Subtest B: persistent transient/legacy-opaque failure converges after MAX_CHECKPOINT_RESTORE_ATTEMPTS
   {
-    store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('tb','101','task.request','running','prepare','s',?,?,1,?,'claim-b')",
+    await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('tb','101','task.request','running','prepare','s',?,?,1,?,'claim-b')",
       JSON.stringify({ recovery }), nextWs, baseSha,
     );
-    store.run("INSERT INTO task_claims VALUES('tb','101','claim-b','now')");
-    new TaskRecords(store).history('tb', 'artifact_checkpoint', recovery);
+    await seed(store, "INSERT INTO task_claims VALUES('tb','101','claim-b','now')");
+    await new TaskRecords(store).history('tb', 'artifact_checkpoint', recovery);
 
     let callCount = 0;
     const managerB = {
@@ -355,7 +349,7 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
       },
     };
     const logs = [];
-    const task = store.get("SELECT * FROM tasks WHERE id='tb'");
+    const task = copyGet(store, "SELECT * FROM tasks WHERE id='tb'");
     const space = new Workspace(store, managerB, task, new Redactor(), async () => {}, entry => logs.push(entry));
 
     for (let i = 1; i < MAX_CHECKPOINT_RESTORE_ATTEMPTS; i++) {
@@ -372,8 +366,8 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
       reason: 'checkpoint_restore_exhausted',
     });
     assert.equal(callCount, MAX_CHECKPOINT_RESTORE_ATTEMPTS);
-    assert.equal(JSON.parse(store.get("SELECT input FROM tasks WHERE id='tb'").input).recovery, undefined);
-    const history = store.get("SELECT data FROM task_history WHERE task_id='tb' AND type='checkpoint_not_restored'");
+    assert.equal(JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='tb'").input).recovery, undefined);
+    const history = copyGet(store, "SELECT data FROM task_history WHERE task_id='tb' AND type='checkpoint_not_restored'");
     assert.equal(JSON.parse(history.data).reason, 'checkpoint_restore_exhausted');
     assert.equal(JSON.parse(history.data).failures, MAX_CHECKPOINT_RESTORE_ATTEMPTS);
     assert.ok(logs.some(l => l.type === 'checkpoint_fallback' && l.reason === 'checkpoint_restore_exhausted'));
@@ -381,7 +375,7 @@ test('restoreCheckpoint retries transient failures with fresh keys, succeeds on 
 });
 
 test('restoreCheckpoint unblocks pre-upgrade cached legacy task_tools failures immediately and leaves disk_full intact', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const sourceWs = randomWorkspaceId();
   const nextWs = randomWorkspaceId();
   const baseSha = '1'.repeat(40);
@@ -390,16 +384,14 @@ test('restoreCheckpoint unblocks pre-upgrade cached legacy task_tools failures i
   const recovery = { source_workspace_id: sourceWs, base_sha: baseSha, revision: 1, sha: ckptSha, tree_sha: ckptTree };
 
   // Pre-upgrade task with cached legacy runner_operation_failed row in task_tools
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,attempt,claim_token) VALUES('tlegacy','101','task.request','waiting_environment','prepare','s',?,?,1,?,4,'claim-l')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,attempt,claim_token) VALUES('tlegacy','101','task.request','waiting_environment','prepare','s',?,?,1,?,4,'claim-l')",
     JSON.stringify({ recovery }), nextWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES('tlegacy','101','claim-l','now')");
-  new TaskRecords(store).history('tlegacy', 'artifact_checkpoint', recovery);
+  await seed(store, "INSERT INTO task_claims VALUES('tlegacy','101','claim-l','now')");
+  await new TaskRecords(store).history('tlegacy', 'artifact_checkpoint', recovery);
   const cachedOpId = operationId(`tlegacy:4:restore:${ckptSha}`);
   const cachedReq = { operation_id: cachedOpId, generation: 1, request: { type: 'workspace_restore', source_workspace_id: sourceWs, sha: ckptSha, tree_sha: ckptTree, workspace_id: nextWs } };
-  store.run(
-    "INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,?,'completed')",
+  await seed(store, "INSERT INTO task_tools(id,task_id,request,result,state) VALUES(?,?,?,?,'completed')",
     cachedOpId,
     'tlegacy',
     JSON.stringify(cachedReq),
@@ -408,34 +400,33 @@ test('restoreCheckpoint unblocks pre-upgrade cached legacy task_tools failures i
 
   let managerCalled = false;
   const neverCalledManager = { async call() { managerCalled = true; throw new Error('should replay cached row'); } };
-  const task = store.get("SELECT * FROM tasks WHERE id='tlegacy'");
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='tlegacy'");
   const space = new Workspace(store, neverCalledManager, task, new Redactor(), async () => {}, () => {});
 
   const res = await restoreCheckpoint(store, task, space, baseSha);
   assert.equal(managerCalled, false);
   assert.equal(res.cleared, true);
   assert.equal(res.reason, 'checkpoint_source_missing');
-  assert.equal(JSON.parse(store.get("SELECT input FROM tasks WHERE id='tlegacy'").input).recovery, undefined);
+  assert.equal(JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='tlegacy'").input).recovery, undefined);
 
   // disk_full must propagate as VolumeFull without clearing input.recovery
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('tdisk','101','task.request','running','prepare','s',?,?,1,?,'claim-d')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('tdisk','101','task.request','running','prepare','s',?,?,1,?,'claim-d')",
     JSON.stringify({ recovery }), nextWs, baseSha,
   );
-  store.run("INSERT INTO task_claims VALUES('tdisk','101','claim-d','now')");
-  new TaskRecords(store).history('tdisk', 'artifact_checkpoint', recovery);
+  await seed(store, "INSERT INTO task_claims VALUES('tdisk','101','claim-d','now')");
+  await new TaskRecords(store).history('tdisk', 'artifact_checkpoint', recovery);
   const fullManager = { async call() { return { ok: false, error: 'disk_full', detail: 'no space left' }; } };
-  const diskTask = store.get("SELECT * FROM tasks WHERE id='tdisk'");
+  const diskTask = copyGet(store, "SELECT * FROM tasks WHERE id='tdisk'");
   const diskSpace = new Workspace(store, fullManager, diskTask, new Redactor(), async () => {}, () => {});
   await assert.rejects(
     restoreCheckpoint(store, diskTask, diskSpace, baseSha),
     err => err instanceof VolumeFull && err.code === 'disk_full' && err.state === 'waiting_environment',
   );
-  assert.deepEqual(JSON.parse(store.get("SELECT input FROM tasks WHERE id='tdisk'").input).recovery, recovery);
+  assert.deepEqual(JSON.parse(copyGet(store, "SELECT input FROM tasks WHERE id='tdisk'").input).recovery, recovery);
 });
 
 test('restoreInheritedArtifact converges permanently missing or exhausted parent artifacts to failed without auto-retry', async t => {
-  const store = makeStore(t);
+  const store = await makeStore(t);
   const parentWs = randomWorkspaceId();
   const childWs = randomWorkspaceId();
   const sha = 'a'.repeat(40);
@@ -450,31 +441,29 @@ test('restoreInheritedArtifact converges permanently missing or exhausted parent
   assert.match(explained.action, /来源父任务的本地未推送成果/);
 
   // Permanent missing -> immediate convergence to failed (inherited_artifact_unavailable)
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('child-perm','101','task.request','running','prepare','s','{}',?,1,?,'claim-cp')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('child-perm','101','task.request','running','prepare','s','{}',?,1,?,'claim-cp')",
     childWs, sha,
   );
-  store.run("INSERT INTO task_claims VALUES('child-perm','101','claim-cp','now')");
+  await seed(store, "INSERT INTO task_claims VALUES('child-perm','101','claim-cp','now')");
   const logs = [];
   const permManager = { async call() { return { ok: false, error: 'invalid_recovery_source', permanent: true, detail: 'workspace_restore: invalid_recovery_source' }; } };
-  const permTask = store.get("SELECT * FROM tasks WHERE id='child-perm'");
+  const permTask = copyGet(store, "SELECT * FROM tasks WHERE id='child-perm'");
   const permSpace = new Workspace(store, permManager, permTask, new Redactor(), async () => {}, entry => logs.push(entry));
 
   await assert.rejects(
     restoreInheritedArtifact(store, permTask, permSpace, { parentTaskId: 'parent-1', candidateId: 'cand-1', sourceWorkspaceId: parentWs, sha, treeSha }),
     err => err instanceof TaskError && err.code === 'inherited_artifact_unavailable' && err.state === 'failed',
   );
-  const notRestored = store.get("SELECT data FROM task_history WHERE task_id='child-perm' AND type='inherited_artifact_not_restored'");
+  const notRestored = copyGet(store, "SELECT data FROM task_history WHERE task_id='child-perm' AND type='inherited_artifact_not_restored'");
   assert.ok(notRestored);
   assert.equal(JSON.parse(notRestored.data).reason, 'checkpoint_source_missing');
   assert.ok(logs.some(l => l.type === 'inherited_artifact_unavailable'));
 
   // Transient error -> bounded waiting_environment retries, then converges to failed on 3rd attempt
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('child-trans','101','task.request','running','prepare','s','{}',?,1,?,'claim-ct')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,workspace_id,generation,head_sha,claim_token) VALUES('child-trans','101','task.request','running','prepare','s','{}',?,1,?,'claim-ct')",
     childWs, sha,
   );
-  store.run("INSERT INTO task_claims VALUES('child-trans','101','claim-ct','now')");
+  await seed(store, "INSERT INTO task_claims VALUES('child-trans','101','claim-ct','now')");
   let transientCalls = 0;
   const transManager = {
     async call() {
@@ -483,7 +472,7 @@ test('restoreInheritedArtifact converges permanently missing or exhausted parent
       return { ok: true, result: { restored: true, tree_sha: treeSha } };
     },
   };
-  const transTask = store.get("SELECT * FROM tasks WHERE id='child-trans'");
+  const transTask = copyGet(store, "SELECT * FROM tasks WHERE id='child-trans'");
   const transSpace = new Workspace(store, transManager, transTask, new Redactor(), async () => {}, () => {});
 
   for (let i = 1; i < MAX_CHECKPOINT_RESTORE_ATTEMPTS; i++) {

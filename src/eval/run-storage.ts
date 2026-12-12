@@ -91,78 +91,14 @@ export interface EvalRunUsageSummary {
   error: string | null;
 }
 
-export function evalRunStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS eval_runs(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      set_id TEXT NOT NULL REFERENCES eval_sets(id) ON DELETE CASCADE,
-      model_id TEXT NOT NULL,
-      model_name TEXT NOT NULL,
-      split TEXT CHECK(split IS NULL OR split IN ('train','validation','test')),
-      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','completed','failed','cancelled')),
-      tasks_total INTEGER NOT NULL DEFAULT 0,
-      tasks_scored INTEGER NOT NULL DEFAULT 0,
-      tasks_skipped INTEGER NOT NULL DEFAULT 0,
-      tasks_failed INTEGER NOT NULL DEFAULT 0,
-      tasks_passed INTEGER NOT NULL DEFAULT 0,
-      score_sum REAL,
-      coverage REAL,
-      complete REAL,
-      valid REAL,
-      error TEXT,
-      created_at TEXT NOT NULL,
-      created_by TEXT,
-      started_at TEXT,
-      finished_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS eval_runs_repository ON eval_runs(repository_id, created_at);
-    CREATE INDEX IF NOT EXISTS eval_runs_set ON eval_runs(set_id, created_at);
-    CREATE TABLE IF NOT EXISTS eval_run_results(
-      id TEXT PRIMARY KEY,
-      run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL,
-      split TEXT NOT NULL CHECK(split IN ('train','validation','test')),
-      status TEXT NOT NULL CHECK(status IN ('scored','skipped','failed')),
-      passed INTEGER,
-      score REAL,
-      layers TEXT,
-      observed TEXT,
-      error TEXT,
-      started_at TEXT NOT NULL,
-      finished_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS eval_run_results_run ON eval_run_results(run_id, started_at);
-    CREATE INDEX IF NOT EXISTS eval_run_results_task ON eval_run_results(task_id);
-    CREATE TABLE IF NOT EXISTS eval_run_usage(
-      id TEXT PRIMARY KEY,
-      run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
-      task_id TEXT,
-      model_id TEXT NOT NULL,
-      model_name TEXT NOT NULL,
-      request_id TEXT NOT NULL,
-      requested_at TEXT NOT NULL,
-      duration_ms INTEGER,
-      http_status INTEGER,
-      state TEXT NOT NULL CHECK(state IN ('received','failed','timeout','cancelled')),
-      input_tokens INTEGER,
-      output_tokens INTEGER,
-      cached_input_tokens INTEGER,
-      currency TEXT,
-      input_per_million REAL,
-      output_per_million REAL,
-      cache_per_million REAL,
-      cost REAL,
-      error TEXT
-    );
-    CREATE INDEX IF NOT EXISTS eval_run_usage_run ON eval_run_usage(run_id, requested_at);
-  `);
-  // A crash (or a stopped process) can leave a run in `running` forever, because a start request
-  // executes synchronously inside one HTTP request. Store initialization happens before the server
-  // accepts requests, so no run can legitimately be running here: every running row is a crash
-  // leftover and fails closed. With no run activity this scans an empty indexed range.
-  store.run("UPDATE eval_runs SET status='failed', error='eval_run_interrupted', finished_at=? WHERE status='running' AND finished_at IS NULL",
-    new Date().toISOString());
+/**
+ * A start request executes its run inside one HTTP request, so a run still `running` when the control plane starts was
+ * interrupted by a crash or a stop: it fails closed. Only the control plane opens the store (src/main.ts), before it
+ * accepts requests.
+ */
+export async function failInterruptedEvalRuns(store: Store): Promise<void> {
+  await store.pg.sql`UPDATE eval_runs SET status='failed', error='eval_run_interrupted', finished_at=now()
+    WHERE status='running' AND finished_at IS NULL`;
 }
 
 function optionalNumber(value: unknown): number | null {
@@ -260,18 +196,16 @@ export function toEvalRunUsageSummary(row: Row): EvalRunUsageSummary {
   };
 }
 
-/** The active roster of a run: every active task of the set, optionally pinned to one split. */
-export function evalRunRoster(store: Store, setId: string, split: EvalSplit | null, offset = 0, limit = -1): Row[] {
-  const clauses = ["set_id=?", "status='active'"];
-  const args: any[] = [setId];
-  if (split) { clauses.push('split=?'); args.push(split); }
-  return store.all(`SELECT id, split FROM eval_tasks WHERE ${clauses.join(' AND ')} ORDER BY created_at, id LIMIT ? OFFSET ?`,
-    ...args, limit, offset);
+/** The active roster of a run: every active task of the set (the bank lives in PostgreSQL), optionally pinned to one split. */
+export async function evalRunRoster(store: Store, setId: string, split: EvalSplit | null, offset = 0, limit: number | null = null): Promise<Row[]> {
+  const sql = store.pg.sql;
+  return await sql`SELECT id, split FROM eval_tasks WHERE set_id=${setId} AND status='active' AND ${split ? sql`split=${split}` : sql`true`}
+    ORDER BY created_at, id LIMIT ${limit} OFFSET ${offset}` as Row[];
 }
 
-export function evalRunRosterCount(store: Store, setId: string, split: EvalSplit | null): number {
-  const clauses = ["set_id=?", "status='active'"];
-  const args: any[] = [setId];
-  if (split) { clauses.push('split=?'); args.push(split); }
-  return Number(store.get(`SELECT count(*) AS n FROM eval_tasks WHERE ${clauses.join(' AND ')}`, ...args)?.n ?? 0);
+export async function evalRunRosterCount(store: Store, setId: string, split: EvalSplit | null): Promise<number> {
+  const sql = store.pg.sql;
+  const [row] = await sql`SELECT count(*)::integer AS n FROM eval_tasks WHERE set_id=${setId} AND status='active'
+    AND ${split ? sql`split=${split}` : sql`true`}`;
+  return Number(row?.n ?? 0);
 }

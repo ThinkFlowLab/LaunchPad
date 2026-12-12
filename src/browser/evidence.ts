@@ -4,7 +4,7 @@ import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Store } from '../storage/database.js';
-import { type Actor, scope } from '../app/auth.js';
+import { type Actor, pgScope } from '../app/auth.js';
 import { fail } from '../core/security.js';
 import { browserEvidenceDir } from './runtime.js';
 
@@ -136,16 +136,15 @@ export function resolveEvidenceFile(store: Store, taskId: string, name: string):
 }
 
 /** Authenticated GET for the step list (JSON) or one PNG. Returns true when this request was handled. */
-export function sendBrowserEvidence(store: Store, user: Actor, url: URL, _req: IncomingMessage, res: ServerResponse): boolean {
+export async function sendBrowserEvidence(store: Store, user: Actor, url: URL, _req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const list = /^\/api\/tasks\/([^/]+)\/browser-evidence$/.exec(url.pathname);
   const file = /^\/api\/tasks\/([^/]+)\/browser-evidence\/([^/]+)$/.exec(url.pathname);
   if (!list && !file) return false;
   const rawId = safeDecode((list || file)![1]!);
   if (rawId == null) { fail(400, 'invalid_task_id'); return false; }
   const id = rawId;
-  const filter = scope(user, 'repository_id');
-  const task = store.get(`SELECT id FROM tasks WHERE id=? AND ${filter.sql}`, id, ...filter.args);
-  if (!task) fail(404, 'task_not_found');
+  const sql = store.pg.sql;
+  if (!(await sql`SELECT 1 FROM tasks WHERE id = ${id} AND ${pgScope(sql, user, 'repository_id')}`).length) fail(404, 'task_not_found');
   if (list) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify(listBrowserEvidence(store, id)));

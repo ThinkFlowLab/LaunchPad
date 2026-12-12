@@ -1,3 +1,4 @@
+import { seed } from '../../../fixtures/store.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
@@ -11,8 +12,8 @@ async function fixture(t) {
   return { h, admin, a };
 }
 
-function seedObj(store, repo, type, number, title, { state = 'open', draft = null, lastSeen = '2026-12-10T10:00:00.000Z' } = {}) {
-  store.run(
+async function seedObj(store, repo, type, number, title, { state = 'open', draft = null, lastSeen = '2026-12-10T10:00:00.000Z' } = {}) {
+  await seed(store,
     `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,title_at,state_at,draft_at,last_seen)
      VALUES(?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET title=excluded.title,github_state=excluded.github_state,draft=excluded.draft,last_seen=excluded.last_seen`,
@@ -73,8 +74,8 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
   const iso = offsetMs => new Date(now - offsetMs).toISOString();
 
   // 1. Structured decision on Issue #101 (review human_decision_required)
-  seedObj(store, '101', 'issue', 101, 'Support multi-region webhook routing', { lastSeen: iso(4 * 3600_000) });
-  store.run(
+  await seedObj(store, '101', 'issue', 101, 'Support multi-region webhook routing', { lastSeen: iso(4 * 3600_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,result,object_number,created_at,updated_at)
      VALUES('t-iss-101','101','review.issue','succeeded','P1','检视 Issue #101',?,101,?,?)`,
     JSON.stringify({
@@ -96,8 +97,8 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
   );
 
   // 2. Direct-respondable task decision (needs_help) on Issue #102
-  seedObj(store, '101', 'issue', 102, 'Rotate legacy signing key', { lastSeen: iso(2 * 3600_000) });
-  store.run(
+  await seedObj(store, '101', 'issue', 102, 'Rotate legacy signing key', { lastSeen: iso(2 * 3600_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,input,result,object_number,created_at,updated_at)
      VALUES('t-help-102','101','task.request','needs_help','P0','开发 Issue #102',?,?,102,?,?)`,
     JSON.stringify({ target: { type: 'issue', number: 102 }, intent: 'development' }),
@@ -117,63 +118,63 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
 
   // 3. Bot PRs awaiting human review: #201 (CI passed + workflows_touched), #202 (CI passed, normal), #203 (CI failed)
   const sha201 = '1'.repeat(40), sha202 = '2'.repeat(40), sha203 = '3'.repeat(40), sha204 = '4'.repeat(40);
-  seedObj(store, '101', 'pr', 201, 'Update release CI workflow timeout', { draft: 0, lastSeen: iso(90 * 60_000) });
-  store.run(
+  await seedObj(store, '101', 'pr', 201, 'Update release CI workflow timeout', { draft: 0, lastSeen: iso(90 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-dev-201','101','development.issue','pr_opened','修复发布超时',?,51,?,?)`,
     JSON.stringify({ pr_number: 201, pr_url: 'https://github.com/org/repo/pull/201', diff_files_count: 2, workflows_touched: true }),
     iso(120 * 60_000), iso(90 * 60_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',201,'pr-201','999','101','bot/issue-51',?,'t-dev-201',0)`,
     sha201,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:test','unit-tests','completed','success','',?)`,
     sha201, iso(85 * 60_000),
   );
 
-  seedObj(store, '101', 'pr', 202, 'Fix pagination cursor edge case', { draft: 0, lastSeen: iso(150 * 60_000) });
-  store.run(
+  await seedObj(store, '101', 'pr', 202, 'Fix pagination cursor edge case', { draft: 0, lastSeen: iso(150 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-dev-202','101','development.issue','pr_opened','修复游标边界',?,52,?,?)`,
     JSON.stringify({ pr_number: 202, pr_url: 'https://github.com/org/repo/pull/202', diff_files_count: 4, workflows_touched: false }),
     iso(180 * 60_000), iso(150 * 60_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',202,'pr-202','999','101','bot/issue-52',?,'t-dev-202',1)`,
     sha202,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:test','unit-tests','completed','success','',?)`,
     sha202, iso(140 * 60_000),
   );
 
-  seedObj(store, '101', 'pr', 203, 'Bot PR with failing CI', { draft: 0, lastSeen: iso(60 * 60_000) });
-  store.run(
+  await seedObj(store, '101', 'pr', 203, 'Bot PR with failing CI', { draft: 0, lastSeen: iso(60 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,created_at,updated_at)
      VALUES('t-dev-203','101','development.issue','pr_opened','新增缓存统计',?,53,?,?)`,
     JSON.stringify({ pr_number: 203, diff_files_count: 5 }),
     iso(80 * 60_000), iso(60 * 60_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions)
      VALUES('101',203,'pr-203','999','101','bot/issue-53',?,'t-dev-203',0)`,
     sha203,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
      VALUES('101',?,'ci:lint','lint','completed','failure','',?)`,
     sha203, iso(55 * 60_000),
   );
 
   // 4. Human PR reviewed by AI (#204)
-  seedObj(store, '101', 'pr', 204, 'Refactor metrics collector', { draft: 0, lastSeen: iso(45 * 60_000) });
-  store.run(
+  await seedObj(store, '101', 'pr', 204, 'Refactor metrics collector', { draft: 0, lastSeen: iso(45 * 60_000) });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,result,object_number,head_sha,created_at,updated_at)
      VALUES('t-rev-204','101','review.pr','succeeded','检视 PR #204',?,204,?,?,?)`,
     JSON.stringify({
@@ -185,12 +186,12 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
   );
 
   // 5. Running task with live currentOperation + queued task
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,phase,priority,summary,object_number,created_at,updated_at)
      VALUES('t-run-301','101','development.issue','implementing','implement','P1','实现流式响应解析',301,?,?)`,
     iso(10 * 60_000), iso(30_000),
   );
-  store.run(
+  await seed(store,
     `INSERT INTO task_runs(id,task_id,kind,role,harness,attempt,revision,started_at,status,context_snapshot,config_snapshot,lease_scope)
      VALUES('run-dev-301','t-run-301','role','dev','pi',1,1,?,'running','{}','{}','scope-301')`,
     iso(8 * 60_000),
@@ -198,21 +199,21 @@ test('GET /api/repositories/:id/workbench aggregates all 4 collaboration section
   setCurrentOperationForTest('t-run-301', { id: 'op-live-1', request: { type: 'workspace_command', command: 'npm test -- test/ut/parser.test.mjs' } });
   t.after(() => setCurrentOperationForTest('t-run-301', null));
 
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,queue_seq,summary,object_number,created_at,updated_at)
      VALUES('t-q-302','101','review.issue','queued','P2',1,'排队检视 Issue #302',302,?,?)`,
     iso(5 * 60_000), iso(5 * 60_000),
   );
 
   // 6. Ignored dispatch event (recent_activity -> skipped)
-  store.run(
+  await seed(store,
     `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at)
      VALUES('ev-skip-401','101','k-401','issues.opened','github','issue',401,'Issue #401 opened','{}','[]','decided','ignore','已被维护者认领，跳过自动开发',?,?)`,
     iso(20 * 60_000), iso(20 * 60_000),
   );
 
   // 7. System blocker task (kept separate from business decisions)
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
      VALUES('t-blk-501','101','review.issue','waiting_configuration','P1','缺少默认模型配置','model_not_configured',?,?)`,
     iso(3 * 3600_000), iso(3 * 3600_000),
@@ -293,13 +294,13 @@ test('GET /api/workbench aggregates across authorized projects, filters by repos
   const store = h.store;
   const now = new Date().toISOString();
 
-  seedObj(store, '101', 'issue', 1, 'Repo 101 decision', { lastSeen: now });
-  store.run(
+  await seedObj(store, '101', 'issue', 1, 'Repo 101 decision', { lastSeen: now });
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,result,object_number,created_at,updated_at)
      VALUES('t-101-dec','101','review.issue','succeeded','P1','检视 #1',?,1,?,?)`,
     JSON.stringify({ conclusion: 'needs_information', human_action: '补充复现日志' }), now, now,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,priority,summary,error_code,created_at,updated_at)
      VALUES('t-202-blk','202','review.issue','failed','P0','Repo 202 失败','model_unavailable',?,?)`,
     now, now,
@@ -338,22 +339,22 @@ test('POST /api/tasks/:id/respond-decision records human decision, re-queues nee
   const store = h.store;
   const now = new Date().toISOString();
 
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
      VALUES('t-dec-help','101','task.request','needs_help','需要人工选择方案','{}',?,?)`,
     now, now,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
      VALUES('t-dec-replan','101','task.request','needs_replan','需要重新规划','{}',?,?)`,
     now, now,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
      VALUES('t-dec-run','101','task.request','running','运行中任务','{}',?,?)`,
     now, now,
   );
-  store.run(
+  await seed(store,
     `INSERT INTO tasks(id,repository_id,kind,status,summary,input,created_at,updated_at)
      VALUES('t-dec-done','101','task.request','succeeded','已完成任务','{}',?,?)`,
     now, now,
@@ -387,11 +388,11 @@ test('POST /api/tasks/:id/respond-decision records human decision, re-queues nee
   assert.equal(ok1.value.ok, true);
   assert.equal(ok1.value.task_id, 't-dec-help');
   assert.equal(ok1.value.status, 'queued');
-  assert.equal(store.get("SELECT status FROM tasks WHERE id='t-dec-help'").status, 'queued');
-  const hist = store.all("SELECT type, data FROM task_history WHERE task_id='t-dec-help' ORDER BY id ASC");
+  assert.equal((await store.pg.sql`SELECT status FROM tasks WHERE id='t-dec-help'`)[0].status, 'queued');
+  const hist = await store.pg.sql`SELECT type, data FROM task_history WHERE task_id='t-dec-help' ORDER BY id ASC`;
   assert.ok(hist.some(r => r.type === 'human_decision_response' && r.data.includes('双公钥过渡')));
   assert.ok(hist.some(r => r.type === 'supplemental_instruction' && r.data.includes('同时加一条日志指标')));
-  assert.ok(store.get("SELECT 1 FROM audit WHERE action='task.respond_decision' AND resource_id='t-dec-help'"));
+  assert.ok((await store.pg.sql`SELECT 1 FROM audit WHERE action='task.respond_decision' AND resource_id='t-dec-help'`)[0]);
 
   // Valid free-text response on needs_replan also re-queues
   const ok2 = await admin('/api/tasks/t-dec-replan/respond-decision', 'POST', {

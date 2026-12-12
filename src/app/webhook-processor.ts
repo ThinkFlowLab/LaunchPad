@@ -1,9 +1,9 @@
-import { boardWebhook } from '../public-board/state.js';
+import { boardVisibility, boardWebhook } from '../public-board/state.js';
 import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
 import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
 import { recordWorkflowRunMetadata } from '../triggers/storage.js';
 import type { Row, Store } from '../storage/database.js';
-import { HttpError, type Json } from '../core/security.js';
+import { HttpError, randomId, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { pullRequestNeeded, queueWebhook } from '../review/queue.js';
 import { botWakePreflightPlan, collectBotWakePreflight, type BotWakePreflight } from '../review/bot-pr-wake.js';
@@ -19,6 +19,10 @@ import { matchWebhookSubscriptions, shouldFallbackWebhookToManager } from '../ta
 import { queueSubscriptionFallbackEvent } from '../dispatch/store.js';
 import { DeliveryBodyError, readDeliveryBody, transientBodyError } from '../storage/webhook-bodies.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
+import { readDelivery } from '../storage/repo/event-intake.js';
+import type { Queryable } from '../db/database.js';
+import { readAccount, readRepository } from '../tasks/repo/reads.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 
 export type WebhookInboxState = 'pending' | 'processing' | 'completed' | 'failed';
 
@@ -36,6 +40,9 @@ export interface WebhookInboxRow {
   attempts: number;
   next_attempt_at: number;
   last_error: string | null;
+  /** The claim of a processing row: its token fences the outcome, lease_until (ms) lets another consumer take it over. */
+  lease: string | null;
+  lease_until: number;
   created_at: number;
   updated_at: number;
 }
@@ -62,6 +69,8 @@ export interface WebhookProcessorOptions {
   retryMaxMs?: number;
   retryAfterMaxMs?: number;
   maxAttempts?: number;
+  /** How long a claim holds a queue's head before another consumer may take it over. */
+  leaseMs?: number;
   now?: () => number;
   log?: (line: string) => void;
 }
@@ -79,45 +88,47 @@ export function webhookQueueKey(repositoryId: string | null | undefined, account
 }
 
 /**
- * Durable queue of accepted GitHub webhook deliveries awaiting asynchronous downstream processing (#1402).
- * Inbound HTTP acceptance commits only validation, deduplication, fail-closed revocations and an inbox row here,
- * keeping external GitHub preflight and downstream fan-out off the webhook request path.
+ * Durable queue of accepted GitHub webhook deliveries awaiting asynchronous downstream processing (#1402), in
+ * PostgreSQL (design/postgresql W5). Inbound HTTP acceptance commits only validation, deduplication, fail-closed
+ * revocations and an inbox row here, keeping external GitHub preflight and downstream fan-out off the request path.
+ *
+ * Each queue (a repository, or an account for a delivery of no known repository) is strictly FIFO: only its head (the
+ * lowest seq still pending or processing) is claimed, one at a time, under the queue's transaction-level advisory lock.
+ * Appending takes the same lock before the row gets its seq, so seq order is commit order and a claimer never passes a
+ * row still being committed. A claim is a lease: its token fences the outcome, and a head whose lease expired (its
+ * consumer died or hangs) is claimed again. Other queues progress independently.
  */
-export function webhookInboxStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS webhook_inbox(
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      delivery_record_id TEXT NOT NULL UNIQUE REFERENCES deliveries(id),
-      queue_key TEXT NOT NULL,
-      account_id TEXT NOT NULL,
-      endpoint_id TEXT NOT NULL,
-      repository_id TEXT,
-      delivery_id TEXT NOT NULL,
-      event TEXT NOT NULL,
-      action TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL CHECK(state IN ('pending','processing','completed','failed')),
-      attempts INTEGER NOT NULL DEFAULT 0,
-      next_attempt_at INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS webhook_inbox_queue_fifo
-      ON webhook_inbox(queue_key, seq, delivery_record_id)
-      WHERE state='pending';
-    CREATE INDEX IF NOT EXISTS webhook_inbox_processing
-      ON webhook_inbox(queue_key, seq, delivery_record_id)
-      WHERE state='processing';
-    CREATE INDEX IF NOT EXISTS webhook_inbox_repository
-      ON webhook_inbox(repository_id)
-      WHERE repository_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS webhook_inbox_terminal
-      ON webhook_inbox(updated_at, seq)
-      WHERE state IN ('completed','failed');
-  `);
+const inboxColumns = `seq, delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id, event, action, state, attempts,
+  next_attempt_at, last_error, lease, lease_until, created_at, updated_at`;
+const defaultLeaseMs = 15 * 60_000;
+
+// The name of a queue's advisory lock, hashed to its key by hashtextextended(name, 0).
+const queueLock = (queueKey: string) => 'webhook_inbox:' + queueKey;
+
+function inboxRow(row: Record<string, unknown>): WebhookInboxRow {
+  return {
+    seq: Number(row.seq),
+    delivery_record_id: String(row.delivery_record_id),
+    queue_key: String(row.queue_key),
+    account_id: String(row.account_id),
+    endpoint_id: String(row.endpoint_id),
+    repository_id: row.repository_id == null ? null : String(row.repository_id),
+    delivery_id: String(row.delivery_id),
+    event: String(row.event),
+    action: String(row.action ?? ''),
+    state: String(row.state) as WebhookInboxState,
+    attempts: Number(row.attempts ?? 0),
+    next_attempt_at: Number(row.next_attempt_at ?? 0),
+    last_error: row.last_error == null ? null : String(row.last_error),
+    lease: row.lease == null ? null : String(row.lease),
+    lease_until: Number(row.lease_until ?? 0),
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  };
 }
 
-export function enqueueWebhookInbox(
+/** Appends an accepted delivery to its queue, in the caller's transaction (acceptWebhook's), which holds the queue's lock until it commits. */
+export async function enqueueWebhookInbox(
   store: Store,
   entry: {
     deliveryRecordId: string;
@@ -129,54 +140,50 @@ export function enqueueWebhookInbox(
     action: string;
     now?: number;
   },
-): WebhookInboxRow {
+): Promise<WebhookInboxRow> {
   const now = entry.now ?? Date.now();
   const queueKey = webhookQueueKey(entry.repositoryId, entry.accountId);
-  const res = store.run(
-    `INSERT INTO webhook_inbox(delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,attempts,next_attempt_at,last_error,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?,'pending',0,0,NULL,?,?)`,
-    entry.deliveryRecordId,
-    queueKey,
-    entry.accountId,
-    entry.endpointId,
-    entry.repositoryId,
-    entry.deliveryId,
-    entry.event,
-    entry.action,
-    now,
-    now,
-  );
-  return {
-    seq: Number(res.lastInsertRowid),
-    delivery_record_id: entry.deliveryRecordId,
-    queue_key: queueKey,
-    account_id: entry.accountId,
-    endpoint_id: entry.endpointId,
-    repository_id: entry.repositoryId,
-    delivery_id: entry.deliveryId,
-    event: entry.event,
-    action: entry.action,
-    state: 'pending',
-    attempts: 0,
-    next_attempt_at: 0,
-    last_error: null,
-    created_at: now,
-    updated_at: now,
-  };
+  return store.pg.transaction(async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0))`;
+    const [row] = await sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, repository_id, delivery_id,
+        event, action, state, created_at, updated_at)
+      VALUES (${entry.deliveryRecordId}, ${queueKey}, ${entry.accountId}, ${entry.endpointId}, ${entry.repositoryId}, ${entry.deliveryId},
+        ${entry.event}, ${entry.action}, 'pending', ${now}, ${now})
+      RETURNING ${sql.unsafe(inboxColumns)}`;
+    return inboxRow(row!);
+  });
+}
+
+/**
+ * Claims the head of one queue when it is due: a pending head whose retry time came, or a processing head whose lease
+ * expired. null when the head is not due, or another claimer or acceptance holds the queue right now (it is looked at
+ * again on the next pump).
+ */
+export async function claimWebhookHead(store: Store, queueKey: string, now: number, leaseMs = defaultLeaseMs): Promise<WebhookInboxRow | null> {
+  return store.pg.transaction(async sql => {
+    const [lock] = await sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${queueLock(queueKey)}, 0)) AS locked`;
+    if (!lock?.locked) return null;
+    const [head] = await sql`SELECT seq, state, next_attempt_at, lease_until FROM webhook_inbox
+      WHERE queue_key = ${queueKey} AND state IN ('pending', 'processing') ORDER BY seq LIMIT 1`;
+    if (!head || (head.state === 'pending' ? Number(head.next_attempt_at) : Number(head.lease_until)) > now) return null;
+    const [claimed] = await sql`UPDATE webhook_inbox SET state = 'processing', lease = ${randomId()}, lease_until = ${now + leaseMs}, updated_at = ${now}
+      WHERE seq = ${head.seq} RETURNING ${sql.unsafe(inboxColumns)}`;
+    return inboxRow(claimed!);
+  });
+}
+
+/** The inbox row of a delivery, or undefined. */
+export async function readWebhookInbox(sql: Queryable, recordId: string): Promise<WebhookInboxRow | undefined> {
+  const [row] = await sql`SELECT ${sql.unsafe(inboxColumns)} FROM webhook_inbox WHERE delivery_record_id = ${recordId}`;
+  return row ? inboxRow(row) : undefined;
 }
 
 /** Removes terminal webhook_inbox rows older than beforeMs in bounded batches using webhook_inbox_terminal. */
-export function pruneWebhookInbox(store: Store, beforeMs: number, limit = 500): number {
-  if (!store.hasTable('webhook_inbox')) return 0;
-  return Number(store.run(
-    `DELETE FROM webhook_inbox WHERE seq IN (
-      SELECT seq FROM webhook_inbox
-      WHERE state IN ('completed','failed') AND updated_at<?
-      ORDER BY updated_at, seq LIMIT ?
-    )`,
-    beforeMs,
-    limit,
-  ).changes);
+export async function pruneWebhookInbox(store: Store, beforeMs: number, limit = 500): Promise<number> {
+  const removed = await store.pg.sql`DELETE FROM webhook_inbox WHERE seq IN (
+      SELECT seq FROM webhook_inbox WHERE state IN ('completed', 'failed') AND updated_at < ${beforeMs}
+      ORDER BY updated_at, seq LIMIT ${limit})`;
+  return removed.count;
 }
 
 type FailureKind = 'transient' | 'bounded_retry' | 'permanent';
@@ -201,6 +208,10 @@ const TRANSIENT_SYSTEM_CODES = new Set([
   'UND_ERR_BODY_TIMEOUT',
   'UND_ERR_SOCKET',
   'UND_ERR_DESTROYED',
+  // PostgreSQL may still refuse a statement after the local transaction retries are exhausted.
+  '40001', // serialization_failure
+  '40P01', // deadlock_detected
+  '55P03', // lock_not_available
 ]);
 
 const TRANSIENT_TASK_ERROR_CODES = new Set([
@@ -214,19 +225,11 @@ const TRANSIENT_TASK_ERROR_CODES = new Set([
 function transientSystemErrorCode(error: unknown): string | null {
   let cursor: unknown = error;
   for (let depth = 0; depth < 4 && cursor && typeof cursor === 'object'; depth++) {
-    const record = cursor as { name?: unknown; code?: unknown; errcode?: unknown; message?: unknown; cause?: unknown };
+    const record = cursor as { name?: unknown; code?: unknown; cause?: unknown };
     if (record.name === 'AbortError' || record.name === 'TimeoutError') {
       return String(record.name).toLowerCase();
     }
-    if (typeof record.errcode === 'number') {
-      const base = record.errcode & 0xff;
-      if (base === 5 || base === 6) return 'sqlite_busy';
-    }
     const code = typeof record.code === 'string' ? record.code : '';
-    if (code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') return 'sqlite_busy';
-    if (code === 'ERR_SQLITE_ERROR' && typeof record.message === 'string' && /database(?: table)? is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(record.message)) {
-      return 'sqlite_busy';
-    }
     if (code && TRANSIENT_SYSTEM_CODES.has(code)) {
       return code.toLowerCase();
     }
@@ -281,22 +284,21 @@ function parseDeliveryResponse(raw: unknown): Json | null {
 /**
  * Executes Phase B downstream processing for one accepted delivery:
  * 1. Reads the persisted delivery payload off the event loop (with SHA-256 verification for externalized bodies).
- * 2. Performs any needed read-only GitHub API preflight outside SQLite transactions.
- * 3. Commits all downstream mutations, updates deliveries.response, and marks webhook_inbox completed atomically.
+ * 2. Performs any needed read-only GitHub API preflight outside database transactions.
+ * 3. Writes what the board and check tables still keep in SQLite (upserts a repeated attempt writes again harmlessly),
+ *    then commits the PostgreSQL rest (event feed, forwards, deliveries.response) with the inbox row's completion in
+ *    one transaction. Given `lease`, nothing is written unless the row is still processing under that claim.
  */
 export async function processWebhookDelivery(
   store: Store,
   item: WebhookInboxRow,
-  options: { githubUrl?: string; now?: () => number; requireProcessing?: boolean } = {},
+  options: { githubUrl?: string; now?: () => number; lease?: string | null } = {},
 ): Promise<WebhookProcessResult> {
-  const delivery = store.get(
-    `SELECT id,account_id,endpoint_id,repository_id,delivery_id,event,route,status,duplicate,payload,payload_ref,payload_sha256,payload_bytes,payload_removed_at,response
-     FROM deliveries WHERE id=?`,
-    item.delivery_record_id,
-  );
+  const notProcessed = { processed: false, response: null, branchCleanup: null };
+  const delivery = await readDelivery(store.pg.sql, item.delivery_record_id);
   if (!delivery) {
-    store.run('DELETE FROM webhook_inbox WHERE delivery_record_id=?', item.delivery_record_id);
-    return { processed: false, response: null, branchCleanup: null };
+    await store.pg.sql`DELETE FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`;
+    return notProcessed;
   }
   const bytes = await readDeliveryBody(store, delivery);
   const parsed = JSON.parse(bytes.toString('utf8'));
@@ -305,38 +307,96 @@ export async function processWebhookDelivery(
   }
   const payload = parsed as Json;
   const repoId = item.repository_id || '';
-  const owner = repoId ? store.get('SELECT * FROM repositories WHERE id=? AND account_id=?', repoId, item.account_id) : undefined;
+  // The project, while the delivery's account still owns it; read again before each later step, which may follow a move.
+  const project = async () => {
+    const row = repoId ? await readRepository(store, repoId) : undefined;
+    return row?.account_id === item.account_id ? row : undefined;
+  };
+  const owner = await project();
 
   let currentPullRequest: Json | undefined;
   let botWakePreflight: BotWakePreflight | undefined;
   if (owner) {
     // A PR conversation comment (a mention or an update, created or edited) is reviewed at the PR's current head, which the comment does not carry.
-    if (pullRequestNeeded(store, repoId, item.event, payload)) {
+    if (await pullRequestNeeded(store, repoId, item.event, payload)) {
       const github = new GitHub(store, owner, new Redactor(), async () => {}, options.githubUrl);
       await github.connect(false, { pull_requests: 'read' }, undefined, false);
       try {
         currentPullRequest = await github.object('review.pr', Number((payload.issue as Json).number));
       } finally {
-        if (github.token && store.get('SELECT type FROM accounts WHERE id=?', owner.account_id)?.type === 'github_app') {
+        if (github.token && (await readAccount(store, String(owner.account_id)))?.type === 'github_app') {
           await revokeInstallationToken(options.githubUrl || 'https://api.github.com', github.token).catch(() => false);
         }
       }
     }
-    const wakePlan = botWakePreflightPlan(store, repoId, item.event, payload);
+    const wakePlan = await botWakePreflightPlan(store, repoId, item.event, payload);
     if (wakePlan) {
       botWakePreflight = await collectBotWakePreflight(store, owner, wakePlan, options.githubUrl, item.delivery_id);
     }
   }
 
+  // Kept in PostgreSQL, the visibility the event reports commits before this delivery's transaction.
+  const wasPrivate = await boardVisibility(store, item.account_id, item.event, payload);
   const nowMs = Math.max(options.now?.() ?? Date.now(), Number(item.updated_at || 0));
-  return store.transaction(() => {
-    const current = store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', item.delivery_record_id);
-    if (!current || (options.requireProcessing && current.state !== 'processing')) {
-      return { processed: false, response: null, branchCleanup: null };
+  // A processor's claim may have been taken over (its lease expired) while it worked; a direct caller holds none.
+  const unclaimed = (current: Row | undefined) => !current || (options.lease !== undefined && (current.state !== 'processing' || current.lease !== options.lease));
+  const inboxState = async (sql: Queryable, lock = false) => (await (lock
+    ? sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id} FOR UPDATE`
+    : sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`))[0] as Row | undefined;
+  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+  // The tasks the delivery wakes or creates live in PostgreSQL and commit before the delivery's own transaction. A retry
+  // after a failure in between finds them again by their unique and event keys.
+  const taskOwner = await project();
+  const tasks: Json = {};
+  let scheduleGuardWake = false;
+  if (taskOwner) {
+    const ownerId = String(taskOwner.id), policy = await readPolicy(store, ownerId);
+    await actionsWebhook(store, ownerId, item.event, payload);
+    // The schedule guard's and the workflow runs' records are keyed by run and cycle: a retry writes none twice.
+    scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
+    await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
+    await collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
+    const subscriptionMatch = policy?.enabled
+      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id)
+      : { matched: [], tasksWoken: [] };
+    if (subscriptionMatch.matched.length) {
+      Object.assign(tasks, {
+        subscriptions_matched: subscriptionMatch.matched.length,
+        tasks_woken: subscriptionMatch.tasksWoken.length,
+      });
     }
-    const freshOwner = repoId ? store.get('SELECT * FROM repositories WHERE id=? AND account_id=?', repoId, item.account_id) : undefined;
-    boardWebhook(store, item.account_id, item.event, payload);
-    boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs });
+    tasks.tasks_created = await queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
+      { botWakePreflight });
+    const eventTriggerMatch = policy?.enabled
+      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs })
+      : { matched: 0, createdTaskIds: [], skipped: [] };
+    if (eventTriggerMatch.matched > 0) {
+      tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
+      Object.assign(tasks, {
+        event_triggers_matched: eventTriggerMatch.matched,
+        event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
+      });
+    }
+    if (
+      policy?.enabled
+      && !subscriptionMatch.matched.length
+      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload)
+      && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${ownerId} AND delivery_id=${item.delivery_record_id}
+        AND state='pending' LIMIT 1`).length
+    ) {
+      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id);
+      if (fallbackQueued) Object.assign(tasks, { subscription_fallback_queued: fallbackQueued });
+    }
+  }
+  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+  // The public board's queue and the commit checks are written before the delivery's own transaction: a later attempt of
+  // a delivery whose transaction below failed queues and upserts them again harmlessly.
+  const freshOwner = await project();
+  await boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate);
+  await boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs });
+  if (freshOwner) await recordCheckWebhook(store, String(freshOwner.id), item.event, payload);
+  return store.pg.transaction(async sql => {
+    if (unclaimed(await inboxState(sql, true))) return notProcessed;
     const response: Json = {
       ok: true,
       record_id: item.delivery_record_id,
@@ -346,26 +406,18 @@ export async function processWebhookDelivery(
       tasks_created: 0,
     };
     let branchCleanup: BranchCleanupTarget | null = null;
-    let scheduleGuardWake = false;
     if (freshOwner) {
       const ownerId = String(freshOwner.id);
-      actionsWebhook(store, ownerId, item.event, payload);
-      scheduleGuardWake = scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs).wake;
-      recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
-      recordCheckWebhook(store, ownerId, item.event, payload);
-      collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
       if (['issues', 'pull_request'].includes(item.event)) {
-        store.run('DELETE FROM external_events WHERE received_at<=?', new Date(nowMs - 86_400_000).toISOString());
+        await sql`DELETE FROM external_events WHERE received_at<=${new Date(nowMs - 86_400_000)}`;
         // Cross-endpoint redeliveries must not restart the first delivery's 24-hour window.
-        store.run(
-          `INSERT OR IGNORE INTO external_events(source_id,repository_id,delivery_id,received_at)
-           SELECT d.id,d.repository_id,d.delivery_id,d.received_at FROM deliveries d WHERE d.id=?
-           AND NOT EXISTS(SELECT 1 FROM deliveries first WHERE first.repository_id=d.repository_id AND first.delivery_id=d.delivery_id
-             AND first.status='accepted' AND first.rowid<d.rowid)`,
-          item.delivery_record_id,
-        );
+        await sql`INSERT INTO external_events (source_id, repository_id, delivery_id, received_at)
+          SELECT d.id, d.repository_id, d.delivery_id, d.received_at FROM deliveries d WHERE d.id=${item.delivery_record_id}
+            AND NOT EXISTS (SELECT 1 FROM deliveries first WHERE first.repository_id=d.repository_id AND first.delivery_id=d.delivery_id
+              AND first.status='accepted' AND first.seq<d.seq)
+          ON CONFLICT DO NOTHING`;
       }
-      const policy = store.get('SELECT * FROM policies WHERE repository_id=?', ownerId);
+      const policy = await readPolicy(store, ownerId);
       const pr = payload.pull_request as Json | undefined;
       // A disabled project archives everything, whatever its review switch says; the deliveries page says which one held it back.
       Object.assign(response, {
@@ -377,60 +429,24 @@ export async function processWebhookDelivery(
               ? 'review_disabled'
               : 'not_trigger',
       });
-      const subscriptionMatch = policy?.enabled
-        ? matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id)
-        : { matched: [], tasksWoken: [] };
-      if (subscriptionMatch.matched.length) {
-        Object.assign(response, {
-          subscriptions_matched: subscriptionMatch.matched.length,
-          tasks_woken: subscriptionMatch.tasksWoken.length,
-        });
-      }
-      response.tasks_created = queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
-        { botWakePreflight, archived: delivery.status === 'accepted' && delivery.repository_id === ownerId });
-      const eventTriggerMatch = policy?.enabled
-        ? evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs })
-        : { matched: 0, createdTaskIds: [], skipped: [] };
-      if (eventTriggerMatch.matched > 0) {
-        response.tasks_created = Number(response.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
-        Object.assign(response, {
-          event_triggers_matched: eventTriggerMatch.matched,
-          event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
-        });
-      }
-      if (
-        policy?.enabled
-        && !subscriptionMatch.matched.length
-        && shouldFallbackWebhookToManager(store, ownerId, item.event, payload)
-        && !store.get("SELECT 1 FROM dispatch_events WHERE repository_id=? AND delivery_id=? AND state='pending' LIMIT 1", ownerId, item.delivery_record_id)
-      ) {
-        const fallbackQueued = queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id);
-        if (fallbackQueued) Object.assign(response, { subscription_fallback_queued: fallbackQueued });
-      }
-      Object.assign(response, { forwards_created: enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) });
+      Object.assign(response, tasks);
+      Object.assign(response, { forwards_created: await enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) });
       if (item.event === 'pull_request' && item.action === 'closed') {
         const closedPr = payload.pull_request as any;
         const prNumber = Number(closedPr?.number);
         const isMerged = closedPr?.merged === true
           || (typeof closedPr?.merged_at === 'string' && Number.isFinite(Date.parse(closedPr.merged_at)));
-        if (isMerged && Number.isSafeInteger(prNumber) && prNumber >= 1 && store.hasTable('bot_pr_states')) {
-          const st = store.get(
-            'SELECT state,merged,branch_cleanup_status FROM bot_pr_states WHERE repository_id=? AND number=?',
-            ownerId,
-            prNumber,
-          );
+        if (isMerged && Number.isSafeInteger(prNumber) && prNumber >= 1) {
+          const [st] = await sql`SELECT state,merged,branch_cleanup_status FROM bot_pr_states WHERE repository_id=${ownerId} AND number=${prNumber}`;
           if (st && String(st.state || '').toLowerCase() === 'closed' && Number(st.merged) === 1 && st.branch_cleanup_status === 'pending') {
             branchCleanup = { repositoryId: ownerId, prNumber };
           }
         }
       }
     }
-    store.run('UPDATE deliveries SET response=? WHERE id=?', JSON.stringify(response), item.delivery_record_id);
-    store.run(
-      "UPDATE webhook_inbox SET state='completed', attempts=attempts+1, next_attempt_at=0, last_error=NULL, updated_at=? WHERE delivery_record_id=?",
-      nowMs,
-      item.delivery_record_id,
-    );
+    await sql`UPDATE deliveries SET response=${JSON.stringify(response)} WHERE id=${item.delivery_record_id}`;
+    await sql`UPDATE webhook_inbox SET state='completed', attempts=attempts+1, next_attempt_at=0, last_error=NULL, lease=NULL, lease_until=0,
+      updated_at=${nowMs} WHERE delivery_record_id=${item.delivery_record_id}`;
     return { processed: true, response, branchCleanup, scheduleGuardWake };
   });
 }
@@ -442,6 +458,7 @@ export class WebhookProcessor {
   private readonly retryMaxMs: number;
   private readonly retryAfterMaxMs: number;
   private readonly maxAttempts: number;
+  private readonly leaseMs: number;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly activeItems = new Map<string, { item: WebhookInboxRow; promise: Promise<void> }>();
@@ -450,27 +467,33 @@ export class WebhookProcessor {
   private readonly idleWaiters = new Set<() => void>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private wakeScheduled = false;
+  private pumping: Promise<number> | null = null;
+  private repump = false;
+  private recovery: Promise<unknown> | null = null;
   private unprovide: (() => void) | undefined;
   private unresume: (() => void) | undefined;
   private started = false;
   private stopped = false;
 
   constructor(private readonly store: Store, private readonly options: WebhookProcessorOptions = {}) {
-    webhookInboxStorage(store);
     this.concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 4)));
     this.pollIntervalMs = Math.max(50, Math.floor(options.pollIntervalMs ?? 1000));
     this.retryBaseMs = Math.max(1, Math.floor(options.retryBaseMs ?? 2000));
     this.retryMaxMs = Math.max(this.retryBaseMs, Math.floor(options.retryMaxMs ?? 15 * 60_000));
     this.retryAfterMaxMs = Math.max(this.retryMaxMs, Math.floor(options.retryAfterMaxMs ?? 24 * 60 * 60_000));
     this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 6));
+    this.leaseMs = Math.max(1000, Math.floor(options.leaseMs ?? defaultLeaseMs));
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (line => console.warn('[webhook-inbox] ' + line));
   }
 
-  start(): void {
+  async start(): Promise<void> {
     if (this.started || this.stopped) return;
     this.started = true;
-    this.recoverInterrupted();
+    // A pump asked for meanwhile (a delivery accepted right away) waits for the recovery, so it claims nothing the
+    // recovery would put back.
+    this.recovery = this.recoverInterrupted().catch(error => this.log(`recovery failed: ${(error as Error)?.message ?? error}`));
+    await this.recovery;
     this.unprovide = safeShutdown.provide('webhook_inbox', () =>
       [...this.activeItems.values()].map(({ item }) => ({
         kind: 'webhook_inbox',
@@ -480,18 +503,21 @@ export class WebhookProcessor {
       })),
     );
     this.unresume = safeShutdown.onResume(() => this.wake());
-    this.pollTimer = setInterval(() => this.pump(), this.pollIntervalMs);
+    this.pollTimer = setInterval(() => this.wake(), this.pollIntervalMs);
     this.pollTimer.unref?.();
     this.wake();
   }
 
-  /** Requeues deliveries left in 'processing' after an unclean process stop so no accepted webhook is lost. */
-  recoverInterrupted(): number {
+  /**
+   * Requeues deliveries left in 'processing' after an unclean process stop so no accepted webhook is lost. The control
+   * plane is the inbox's only consumer, so at its start every claim belongs to a process that is gone; their leases
+   * would otherwise hold each queue until they expire.
+   */
+  async recoverInterrupted(): Promise<number> {
     if (this.stopped) return 0;
-    const recovered = Number(this.store.run(
-      "UPDATE webhook_inbox SET state='pending', next_attempt_at=0, updated_at=? WHERE state='processing'",
-      this.now(),
-    ).changes);
+    const own = [...this.activeItems.values()].map(({ item }) => String(item.lease));
+    const recovered = (await this.store.pg.sql`UPDATE webhook_inbox SET state='pending', next_attempt_at=0, lease=NULL, lease_until=0, updated_at=${this.now()}
+      WHERE state='processing' AND (lease IS NULL OR lease <> ALL(${own}::text[]))`).count;
     if (recovered > 0) this.log(`recovered ${recovered} interrupted webhook delivery(s) to pending`);
     return recovered;
   }
@@ -502,12 +528,12 @@ export class WebhookProcessor {
     this.wakeScheduled = true;
     setImmediate(() => {
       this.wakeScheduled = false;
-      this.pump();
+      void this.pump();
     });
   }
 
-  /** Claims and starts due pending items up to the concurrency limit, serializing items per repository. */
-  tick(nowOverride?: number): number {
+  /** Claims and starts due queue heads up to the concurrency limit, one item per queue at a time. */
+  tick(nowOverride?: number): Promise<number> {
     return this.pump(nowOverride);
   }
 
@@ -522,21 +548,12 @@ export class WebhookProcessor {
 
   /** Waits until a specific delivery completes, fails, or finishes its first retryable attempt. */
   async waitFor(recordId: string, timeoutMs = 15_000): Promise<WebhookWaitResult> {
-    const read = (): WebhookWaitResult => {
-      const row = this.store.get(
-        'SELECT state,attempts,next_attempt_at,last_error FROM webhook_inbox WHERE delivery_record_id=?',
-        recordId,
-      );
-      const delivery = this.store.get('SELECT response FROM deliveries WHERE id=?', recordId);
+    const read = async (): Promise<WebhookWaitResult> => {
+      const row = await readWebhookInbox(this.store.pg.sql, recordId);
+      const [delivery] = await this.store.pg.sql`SELECT response FROM deliveries WHERE id=${recordId}`;
       const response = parseDeliveryResponse(delivery?.response);
       if (!row) return { state: 'missing', attempts: 0, next_attempt_at: 0, last_error: null, response };
-      return {
-        state: row.state as WebhookInboxState,
-        attempts: Number(row.attempts ?? 0),
-        next_attempt_at: Number(row.next_attempt_at ?? 0),
-        last_error: row.last_error ? String(row.last_error) : null,
-        response,
-      };
+      return { state: row.state, attempts: row.attempts, next_attempt_at: row.next_attempt_at, last_error: row.last_error, response };
     };
     const settled = (result: WebhookWaitResult) =>
       result.state === 'missing'
@@ -544,15 +561,17 @@ export class WebhookProcessor {
       || result.state === 'failed'
       || (result.state === 'pending' && result.attempts > 0 && !this.activeItems.has(recordId));
 
-    const initial = read();
+    const initial = await read();
     if (settled(initial)) return initial;
-    if (!this.stopped && !safeShutdown.pausing) this.pump();
-    const afterPump = read();
+    if (!this.stopped && !safeShutdown.pausing) await this.pump();
+    const afterPump = await read();
     if (settled(afterPump)) return afterPump;
 
     return await new Promise<WebhookWaitResult>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let done = false;
       const cleanup = () => {
+        done = true;
         if (timer) clearTimeout(timer);
         const set = this.itemWaiters.get(recordId);
         if (set) {
@@ -561,16 +580,15 @@ export class WebhookProcessor {
         }
       };
       const check = () => {
-        try {
-          const current = read();
-          if (settled(current)) {
-            cleanup();
-            resolve(current);
-          }
-        } catch (error) {
+        read().then(current => {
+          if (done || !settled(current)) return;
+          cleanup();
+          resolve(current);
+        }, error => {
+          if (done) return;
           cleanup();
           reject(error);
-        }
+        });
       };
       let set = this.itemWaiters.get(recordId);
       if (!set) { set = new Set(); this.itemWaiters.set(recordId, set); }
@@ -588,26 +606,22 @@ export class WebhookProcessor {
   async drain(timeoutMs = 15_000, nowOverride?: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (true) {
-      if (!this.stopped && !safeShutdown.pausing) this.pump(nowOverride);
+      if (!this.stopped && !safeShutdown.pausing) await this.pump(nowOverride);
       if (!this.activeItems.size) {
         const now = nowOverride ?? this.now();
-        const due = !this.stopped && !safeShutdown.pausing && this.findReadyHeads(now).length > 0;
+        const due = !this.stopped && !safeShutdown.pausing && (await this.findReadyHeads(now)).length > 0;
         if (!due) return;
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('webhook_drain_timeout');
-      await new Promise<void>((resolve, reject) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
+      await new Promise<void>(resolve => {
         const done = () => {
-          if (timer) clearTimeout(timer);
+          clearTimeout(timer);
           this.idleWaiters.delete(done);
           resolve();
         };
+        const timer = setTimeout(done, Math.min(remaining, 250));
         this.idleWaiters.add(done);
-        timer = setTimeout(() => {
-          this.idleWaiters.delete(done);
-          reject(new Error('webhook_drain_timeout'));
-        }, Math.min(remaining, 250));
         timer.unref?.();
       });
     }
@@ -622,75 +636,62 @@ export class WebhookProcessor {
     this.unprovide = undefined;
     this.unresume?.();
     this.unresume = undefined;
+    await this.pumping?.catch(() => 0);
     await Promise.allSettled([...this.activeItems.values()].map(entry => entry.promise));
     this.notifyAllWaiters();
   }
 
   /**
-   * Selects the single earliest pending FIFO head (lowest seq) for each distinct queue_key that has no active
-   * or in-DB processing work and whose head is due (next_attempt_at <= now).
+   * The head (lowest seq still pending or processing) of each queue that is due: pending with its retry time come, or
+   * processing under an expired lease. Queues this process works on are left out.
    *
    * Strict per-repository FIFO head-of-line wait: when an earlier delivery for repository R is waiting in retry
    * backoff (next_attempt_at > now), later deliveries for R are never claimed ahead of it, while other repositories
    * continue making progress without starvation.
    */
-  private findReadyHeads(now: number): WebhookInboxRow[] {
-    const groups = this.store.all(
-      "SELECT queue_key, MIN(seq) AS head_seq FROM webhook_inbox WHERE state='pending' GROUP BY queue_key",
-    ) as Array<{ queue_key: string; head_seq: number | bigint }>;
-    if (!groups.length) return [];
-    const ready: WebhookInboxRow[] = [];
-    for (const group of groups) {
-      const queueKey = String(group.queue_key);
-      if (this.activeRepos.has(queueKey)) continue;
-      if (this.store.get("SELECT 1 FROM webhook_inbox WHERE state='processing' AND queue_key=? LIMIT 1", queueKey)) {
-        continue;
-      }
-      const head = this.store.get(
-        `SELECT seq,delivery_record_id,queue_key,account_id,endpoint_id,repository_id,delivery_id,event,action,state,attempts,next_attempt_at,last_error,created_at,updated_at
-         FROM webhook_inbox
-         WHERE seq=? AND state='pending'`,
-        Number(group.head_seq),
-      ) as unknown as WebhookInboxRow | undefined;
-      if (!head) continue;
-      if (Number(head.next_attempt_at) > now) continue;
-      if (this.activeItems.has(head.delivery_record_id)) continue;
-      ready.push(head);
-    }
-    ready.sort((a, b) => (Number(a.next_attempt_at) - Number(b.next_attempt_at)) || (Number(a.seq) - Number(b.seq)));
+  private async findReadyHeads(now: number): Promise<WebhookInboxRow[]> {
+    const heads = (await this.store.pg.sql`SELECT DISTINCT ON (queue_key) ${this.store.pg.sql.unsafe(inboxColumns)} FROM webhook_inbox
+      WHERE state IN ('pending', 'processing') ORDER BY queue_key, seq`).map(inboxRow);
+    const ready = heads.filter(head => !this.activeRepos.has(head.queue_key) && !this.activeItems.has(head.delivery_record_id)
+      && (head.state === 'pending' ? head.next_attempt_at : head.lease_until) <= now);
+    ready.sort((a, b) => (a.next_attempt_at - b.next_attempt_at) || (a.seq - b.seq));
     return ready;
   }
 
-  private pump(nowOverride?: number): number {
-    if (this.stopped || safeShutdown.pausing) return 0;
+  /** One pump at a time; a pump asked for while one runs runs again right after it. */
+  private pump(nowOverride?: number): Promise<number> {
+    if (this.stopped || safeShutdown.pausing) return Promise.resolve(0);
+    if (this.pumping) { this.repump = true; return this.pumping; }
+    const run = async () => {
+      await this.recovery;
+      let started = 0;
+      do {
+        this.repump = false;
+        started += await this.claimReadyHeads(nowOverride);
+      } while (this.repump && !this.stopped && !safeShutdown.pausing);
+      return started;
+    };
+    this.pumping = run().catch(error => {
+      this.log(`pump failed: ${(error as Error)?.message ?? error}`);
+      return 0;
+    }).finally(() => { this.pumping = null; });
+    return this.pumping;
+  }
+
+  private async claimReadyHeads(nowOverride?: number): Promise<number> {
     const freeSlots = this.concurrency - this.activeItems.size;
     if (freeSlots <= 0) return 0;
     const now = nowOverride ?? this.now();
-    const candidates = this.findReadyHeads(now);
-
     let started = 0;
-    for (const candidate of candidates) {
-      if (started >= freeSlots) break;
+    for (const candidate of await this.findReadyHeads(now)) {
+      if (started >= freeSlots || this.stopped || safeShutdown.pausing) break;
       const lock = candidate.queue_key;
-      if (this.activeRepos.has(lock) || this.activeItems.has(candidate.delivery_record_id)) continue;
-      const claimed = this.store.transaction(() => {
-        if (this.store.get("SELECT 1 FROM webhook_inbox WHERE state='processing' AND queue_key=? LIMIT 1", lock)) {
-          return false;
-        }
-        if (this.store.get("SELECT 1 FROM webhook_inbox WHERE state='pending' AND queue_key=? AND seq<? LIMIT 1", lock, candidate.seq)) {
-          return false;
-        }
-        return Number(this.store.run(
-          "UPDATE webhook_inbox SET state='processing', updated_at=? WHERE seq=? AND state='pending'",
-          now,
-          candidate.seq,
-        ).changes) > 0;
-      });
+      if (this.activeRepos.has(lock)) continue;
+      const claimed = await claimWebhookHead(this.store, lock, now, this.leaseMs);
       if (!claimed) continue;
-      const activeItem: WebhookInboxRow = { ...candidate, state: 'processing', updated_at: now };
       this.activeRepos.add(lock);
-      const promise = this.runItem(activeItem, lock);
-      this.activeItems.set(candidate.delivery_record_id, { item: activeItem, promise });
+      const promise = this.runItem(claimed, lock);
+      this.activeItems.set(claimed.delivery_record_id, { item: claimed, promise });
       started++;
     }
     return started;
@@ -701,7 +702,7 @@ export class WebhookProcessor {
       const outcome = await processWebhookDelivery(this.store, item, {
         githubUrl: this.options.githubUrl,
         now: this.now,
-        requireProcessing: true,
+        lease: item.lease,
       });
       if (outcome.scheduleGuardWake && !this.stopped) {
         this.options.actionsScheduleGuard?.wake();
@@ -717,7 +718,7 @@ export class WebhookProcessor {
         }
       }
     } catch (error) {
-      this.handleFailure(item, error);
+      await this.handleFailure(item, error);
     } finally {
       this.activeItems.delete(item.delivery_record_id);
       this.activeRepos.delete(lock);
@@ -727,11 +728,11 @@ export class WebhookProcessor {
     }
   }
 
-  private handleFailure(item: WebhookInboxRow, error: unknown): void {
+  private async handleFailure(item: WebhookInboxRow, error: unknown): Promise<void> {
     const info = classifyProcessingError(error);
     const nextAttemptCount = Number(item.attempts ?? 0) + 1;
     const now = Math.max(this.now(), Number(item.updated_at || 0));
-    // Transient upstream/OS failures (rate limits, 5xx/429/408, network errors, fd/memory pressure, SQLITE_BUSY)
+    // Transient upstream/OS failures (rate limits, 5xx/429/408, network errors, fd/memory pressure, PostgreSQL transaction contention)
     // never become terminal 'failed' because accepted deliveries are already deduplicated in processed_deliveries.
     // Unexpected non-transient errors retry up to maxAttempts; permanent errors fail immediately.
     const shouldRetry = info.kind === 'transient'
@@ -743,42 +744,32 @@ export class WebhookProcessor {
       : 0;
     const delay = Math.max(expDelay, retryAfterDelay);
     try {
-      this.store.transaction(() => {
-        const current = this.store.get('SELECT state FROM webhook_inbox WHERE delivery_record_id=?', item.delivery_record_id);
-        if (!current || current.state !== 'processing') return;
+      await this.store.pg.transaction(async sql => {
+        // Only the claim that failed records its failure: a claim taken over after its lease expired is someone else's.
+        const [current] = await sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id} FOR UPDATE`;
+        if (!current || current.state !== 'processing' || current.lease !== item.lease) return;
         if (shouldRetry) {
-          this.store.run(
-            "UPDATE webhook_inbox SET state='pending', attempts=?, next_attempt_at=?, last_error=?, updated_at=? WHERE delivery_record_id=?",
-            nextAttemptCount,
-            now + delay,
-            info.code,
-            now,
-            item.delivery_record_id,
-          );
-        } else {
-          this.store.run(
-            "UPDATE webhook_inbox SET state='failed', attempts=?, next_attempt_at=0, last_error=?, updated_at=? WHERE delivery_record_id=?",
-            nextAttemptCount,
-            info.code,
-            now,
-            item.delivery_record_id,
-          );
-          const delivery = this.store.get('SELECT response FROM deliveries WHERE id=?', item.delivery_record_id);
-          const existing = parseDeliveryResponse(delivery?.response) ?? {
-            ok: true,
-            record_id: item.delivery_record_id,
-            duplicate: false,
-            tasks_created: 0,
-          };
-          const failedResponse: Json = {
-            ...existing,
-            accepted: true,
-            queued: false,
-            review_outcome: 'processing_failed',
-            processing_error: info.code,
-          };
-          this.store.run('UPDATE deliveries SET response=? WHERE id=?', JSON.stringify(failedResponse), item.delivery_record_id);
+          await sql`UPDATE webhook_inbox SET state='pending', attempts=${nextAttemptCount}, next_attempt_at=${now + delay}, last_error=${info.code},
+            lease=NULL, lease_until=0, updated_at=${now} WHERE delivery_record_id=${item.delivery_record_id}`;
+          return;
         }
+        await sql`UPDATE webhook_inbox SET state='failed', attempts=${nextAttemptCount}, next_attempt_at=0, last_error=${info.code},
+          lease=NULL, lease_until=0, updated_at=${now} WHERE delivery_record_id=${item.delivery_record_id}`;
+        const [delivery] = await sql`SELECT response FROM deliveries WHERE id=${item.delivery_record_id}`;
+        const existing = parseDeliveryResponse(delivery?.response) ?? {
+          ok: true,
+          record_id: item.delivery_record_id,
+          duplicate: false,
+          tasks_created: 0,
+        };
+        const failedResponse: Json = {
+          ...existing,
+          accepted: true,
+          queued: false,
+          review_outcome: 'processing_failed',
+          processing_error: info.code,
+        };
+        await sql`UPDATE deliveries SET response=${JSON.stringify(failedResponse)} WHERE id=${item.delivery_record_id}`;
       });
     } catch (recordError) {
       this.log(`failed recording error for delivery ${item.delivery_record_id}: ${(recordError as Error)?.message ?? recordError}`);

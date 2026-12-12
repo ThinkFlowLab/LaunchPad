@@ -350,8 +350,11 @@ export async function collectPullRequestMedia(workspace: Workspace, paths: strin
     assertMediaRedacted(bytes, source, redactor);
     result.push({ source, path: `${sha(bytes)}.${type}`, blob, base64: bytes.toString('base64') });
   }
-  return result.map(({ base64, ...file }) => ({ ...file,
-    content: workspace.store.trajectories.putBlob(base64, String(workspace.task.repository_id)) }));
+  const stored: StoredMedia[] = [];
+  for (const { base64, ...file } of result) {
+    stored.push({ ...file, content: await workspace.store.trajectories.putBlob(base64, String(workspace.task.repository_id)) });
+  }
+  return stored;
 }
 
 export interface AssistantMediaContext {
@@ -446,10 +449,11 @@ export async function collectAssistantMedia(context: AssistantMediaContext, sour
     assertMediaRedacted(bytes, source, redactor);
     result.push({ source, path: `${sha(bytes)}.${type}`, blob: blobSha(bytes), base64: bytes.toString('base64') });
   }
-  return result.map(({ base64, ...file }) => ({
-    ...file,
-    content: context.store.trajectories.putBlob(base64, context.repositoryId),
-  }));
+  const stored: StoredMedia[] = [];
+  for (const { base64, ...file } of result) {
+    stored.push({ ...file, content: await context.store.trajectories.putBlob(base64, context.repositoryId) });
+  }
+  return stored;
 }
 
 function assertMediaRedacted(bytes: Buffer, source: string, redactor: ReturnType<typeof registeredRedactor>) {
@@ -463,11 +467,23 @@ export function mediaPublicationError(error: unknown) {
   throw error;
 }
 
-export function publishHostedMedia(
+export async function publishHostedMedia(
   github: GitHub,
   media: StoredMedia[],
   requiredPermissions?: readonly ('contents' | 'pull_requests' | 'issues')[],
-): HostedPullRequestMedia {
+): Promise<HostedPullRequestMedia> {
+  return (await prepareHostedMedia(github, media, requiredPermissions))();
+}
+
+/**
+ * Checks the media to publish (permissions, origin, the project's blobs, integrity, redaction) and returns the step
+ * that registers their tokens in PostgreSQL, in the caller's transaction if it saves a reference at the same time.
+ */
+export async function prepareHostedMedia(
+  github: GitHub,
+  media: StoredMedia[],
+  requiredPermissions?: readonly ('contents' | 'pull_requests' | 'issues')[],
+): Promise<() => Promise<HostedPullRequestMedia>> {
   if (requiredPermissions?.length) {
     if (!github.installationPermissions || !requiredPermissions.every(permission => github.permissions[permission] === 'write')) {
       return stop(
@@ -488,10 +504,12 @@ export function publishHostedMedia(
   const repositoryId = String(github.repository.id);
   const assets = [...new Map(media.map(item => [item.path, item])).values()];
   const redactor = registeredRedactor(github.store, github.redactor);
-  const entries = assets.map(item => {
+  // Whether the project holds each blob: its row, written just after the blob's file (a put in progress is waited for).
+  const held = await Promise.all(assets.map(item => github.store.trajectories.blobIndexed(repositoryId, String(item.content.$blob))));
+  const entries = assets.map((item, index) => {
     const match = assetPath.exec(item.path), type = match?.[2];
     if (!type || !hostedMediaType(type)) return stop('pull_request_media_corrupt', 'failed', 'Stored PR media has an invalid format.');
-    if (!github.store.get('SELECT 1 FROM trajectory_blobs WHERE repository_id=? AND sha256=?', repositoryId, item.content.$blob))
+    if (!held[index])
       return stop('pull_request_media_corrupt', 'failed', 'Stored PR media does not belong to this repository or is no longer available.');
     const content = github.store.trajectories.getBlob(item.content.$blob);
     const bytes = Buffer.from(String(content), 'base64');
@@ -500,11 +518,14 @@ export function publishHostedMedia(
     assertMediaRedacted(bytes, item.source, redactor);
     return { item, type, bytes: bytes.length };
   });
-  const tokens = Object.fromEntries(entries.map(({ item, type, bytes }) => [item.path,
-    registerHostedMedia(github.store, repositoryId, item.content.$blob, type, bytes)]));
-  return { origin, tokens };
+  return async () => github.store.pg.transaction(async () => {
+    const tokens: Record<string, string> = {};
+    for (const { item, type, bytes } of entries)
+      tokens[item.path] = await registerHostedMedia(github.store, repositoryId, item.content.$blob, type, bytes);
+    return { origin, tokens };
+  });
 }
 
-export function publishPullRequestMedia(github: GitHub, media: StoredMedia[]): HostedPullRequestMedia {
-  return publishHostedMedia(github, media, ['contents', 'pull_requests']);
+export async function preparePullRequestMedia(github: GitHub, media: StoredMedia[]): Promise<() => Promise<HostedPullRequestMedia>> {
+  return await prepareHostedMedia(github, media, ['contents', 'pull_requests']);
 }

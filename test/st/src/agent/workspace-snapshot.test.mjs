@@ -19,6 +19,8 @@ import {workspace as runnerWorkspace} from '../../../../runner/workspace.mjs';
 import {environment} from '../../../../runner/command.mjs';
 import {RUNNER_TRANSFER_CHUNK_BYTES} from '../../../../runner/command-policy.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 const commit='a'.repeat(40);
 const entry=(path,data,mode='100644')=>({path,mode,type:'blob',sha:blobSha(data),size:data.length});
 
@@ -196,7 +198,7 @@ test('failed task detail exposes redacted hash-mismatch reasons and preserves pr
 test('rule preflight and preparation both use the complete directory fallback instead of failing on truncated trees',async t=>{
   const data=Buffer.from('ready'),file=entry('ready.txt',data),h=await emptyRepositoryFixture(t,{files:[file],blob:{encoding:'base64',content:data.toString('base64')},truncated:true});
   h.setBranch('ready');const task=await h.run();assert.equal(task.status,'succeeded');
-  const logs=h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content));
+  const logs=copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>JSON.parse(row.content));
   const snapshot=logs.find(log=>log.type==='snapshot');assert.equal(snapshot.files,1);assert.equal(snapshot.directory_fallback,true);
   assert.equal(logs[0].type,'queued');
   const phases=logs.filter(log=>log.type==='phase');assert.deepEqual(phases.map(log=>log.phase),['prepare']);
@@ -208,14 +210,14 @@ test('automatic waiting retries deduplicate equal details but retain changed rea
   const data=Buffer.from('ok'),file=entry('src/ok.txt',data);let reason='workspace_replaced: fixture-key/path '+JSON.stringify({entry:'"'}).repeat(40000)+' tail/path';
   const h=await emptyRepositoryFixture(t,{files:[file],blob:{encoding:'base64',content:data.toString('base64')},execute:request=>request.type==='workspace_write'?{ok:false,error:'runner_operation_failed',detail:reason}:null});
   h.setBranch('ready');let task=await h.run();assert.equal(task.status,'waiting_environment');
-  const logs=()=>h.store.all('SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>{assert.ok(row.content.length<70000);return JSON.parse(row.content);});
+  const logs=()=>copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?',h.taskId).map(row=>{assert.ok(row.content.length<70000);return JSON.parse(row.content);});
   assert.equal(logs().filter(log=>log.type==='fault').length,1);
   let fault=logs().find(log=>log.type==='fault');assert.match(fault.detail,/workspace_replaced/);assert.match(fault.detail,/tail\/path/);assert.match(fault.detail,/omitted/);assert.ok(!fault.detail.includes('fixture-key'));
-  for(let i=0;i<3;i++){h.due();task=await h.run();assert.equal(task.status,'waiting_environment');}
+  for(let i=0;i<3;i++){await h.due();task=await h.run();assert.equal(task.status,'waiting_environment');}
   assert.equal(logs().filter(log=>log.type==='fault').length,1);assert.equal(logs().filter(log=>log.type==='snapshot').length,1);
   assert.equal(logs().filter(log=>log.type==='phase'&&log.phase==='prepare').length,1,'waiting retries retain one phase start');
   // The journal replays the failed operation; simulate a refreshed response for a newly diagnosed cause.
-  h.store.run('DELETE FROM task_tools WHERE task_id=?',h.taskId);reason='invalid_parent: changed/path';h.due();await h.run();
+  await seed(h.store, 'DELETE FROM task_tools WHERE task_id=?',h.taskId);reason='invalid_parent: changed/path';await h.due();await h.run();
   assert.equal(logs().filter(log=>log.type==='fault').length,2);
 });
 
@@ -269,11 +271,11 @@ test('publishing a partial snapshot preserves excluded upstream paths and verifi
   const h=await emptyRepositoryFixture(t),data=Buffer.from('changed'),file=entry('src/changed.txt',data),deleted=entry('delete.txt',Buffer.from('old'));
   const skipped=[{path:'vendor/module',mode:'160000',sha:'b'.repeat(40)},{path:'weights/huge.bin',mode:'100644',sha:'c'.repeat(40)}],expected=treeHash([file,...skipped]);
   const branch='bot/issue-1-snapshot',source='d'.repeat(40),writes=[];
-  h.store.run('INSERT INTO bot_branches VALUES(?,?,?)','101',branch,h.taskId);
+  await seed(h.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', branch, h.taskId);
   const github={defaultBranch:'main',path:path=>path,authorEmail:()=> '999+fixture-bot@users.noreply.github.com',ref:async()=>writes.some(w=>w.path==='/git/refs')?{object:{sha:'e'.repeat(40)}}:null,
     async request(_method,path,body){writes.push({path,body});if(path==='/git/blobs')return {sha:file.sha};if(path==='/git/trees')return {sha:expected};if(path==='/git/commits')return {sha:'e'.repeat(40),tree:{sha:expected}};if(path==='/git/refs')return {object:{sha:'e'.repeat(40)}};assert.fail(path);}};
   const candidate={branch,owner_task_id:h.taskId,files:[{...file,base64:data.toString('base64')}],skipped_files:skipped,snapshot_files:[deleted],source_tree:source,tree_sha:treeHash([file]),base_sha:commit,date:new Date().toISOString(),summary:'Update source',test_command:'true',validation:{source:'agent',skipped:true,command:'true'}};
-  const publisher=new Publisher(h.store,github,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{});
+  const publisher=new Publisher(h.store,github,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{});
   assert.equal(await publisher.branch(candidate),'e'.repeat(40));
   const request=writes.find(write=>write.path==='/git/trees').body;assert.equal(request.base_tree,source);
   assert.ok(request.tree.some(item=>item.path===deleted.path&&item.sha===null));assert.ok(!request.tree.some(item=>item.path.startsWith('vendor/')||item.path.startsWith('weights/')));
@@ -284,14 +286,14 @@ test('publishing a partial snapshot preserves excluded upstream paths and verifi
 // Publish a candidate through a GitHub double whose tree answers come from `trees` in order.
 async function publishTree(t,{files,snapshot,trees}){
   const h=await emptyRepositoryFixture(t),branch='bot/issue-1-tree',source='d'.repeat(40),writes=[];
-  h.store.run('INSERT INTO bot_branches VALUES(?,?,?)','101',branch,h.taskId);
+  await seed(h.store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', branch, h.taskId);
   const expected=treeHash(files),answers=[...trees(expected)];
   const github={defaultBranch:'main',path:path=>path,authorEmail:()=> '999+fixture-bot@users.noreply.github.com',ref:async()=>writes.some(w=>w.path==='/git/refs')?{object:{sha:'e'.repeat(40)}}:null,
     async request(_method,path,body){writes.push({path,body});if(path==='/git/blobs')return {sha:body.sha||files.find(f=>f.base64===body.content).sha};
       if(path==='/git/trees')return {sha:answers.shift()};if(path==='/git/commits')return {sha:'e'.repeat(40),tree:{sha:expected}};if(path==='/git/refs')return {object:{sha:'e'.repeat(40)}};assert.fail(path);}};
   const candidate={branch,owner_task_id:h.taskId,files,skipped_files:[],snapshot_files:snapshot,source_tree:source,tree_sha:expected,base_sha:commit,date:new Date().toISOString(),
     summary:'Update source',test_command:'true',validation:{source:'agent',skipped:true,command:'true'}};
-  await new Publisher(h.store,github,h.store.get('SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{}).branch(candidate);
+  await new Publisher(h.store,github,copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',h.taskId),async()=>{}).branch(candidate);
   return {source,trees:writes.filter(write=>write.path==='/git/trees').map(write=>write.body)};
 }
 

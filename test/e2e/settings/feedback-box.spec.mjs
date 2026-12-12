@@ -4,6 +4,7 @@ import { harness, setup, account, repository, testPassword } from '../../fixture
 import { executeSubmitFeedback } from '../../../dist/feedback/tool.js';
 import { defaultPermissions } from '../../../dist/roles/permissions.js';
 
+import { seed } from '../../fixtures/store.mjs';
 const checkContrast = async (page, rootSelector) => page.evaluate(sel => {
   const parseRgb = str => {
     const m = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/.exec(str || '');
@@ -51,13 +52,12 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
     const acc = await account(admin);
     await repository(admin, acc.id, '101');
     const now = new Date().toISOString();
-    h.store.run(
-      "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha,attempt,created_at,updated_at) VALUES('task-fb-1','101','task.request','succeeded','Fixture task',12,'done',?,1,?,?)",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha,attempt,created_at,updated_at) VALUES('task-fb-1','101','task.request','succeeded','Fixture task',12,'done',?,1,?,?)",
       'a'.repeat(40), now, now,
     );
 
     // Entry 1: Untrusted PR context + XSS payload + markdown headings + rich snapshot + task link
-    const fbUntrusted = executeSubmitFeedback({
+    const fbUntrusted = await executeSubmitFeedback({
       store: h.store,
       idempotencyScope: 'e2e:1',
       snapshot: () => ({
@@ -104,7 +104,7 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
     expect(fbUntrusted.accepted).toBe(true);
 
     // Entry 2: Deleted project retained entry (to verify deleted repo marker & filtering)
-    const fbDeletedRepo = executeSubmitFeedback({
+    const fbDeletedRepo = await executeSubmitFeedback({
       store: h.store,
       idempotencyScope: 'e2e:2',
       snapshot: () => ({

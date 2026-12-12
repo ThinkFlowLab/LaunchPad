@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 // #357 slice B: a read-only audit card on the project activity page. It renders the audit table as it is — actor, action,
 // object, time — and says out loud what the table does not record (an outcome). The only links out of a row are the ones
@@ -21,22 +23,22 @@ test('the audit card names who did what to which object, says the table records 
     const { admin, password } = await setup(h), a = await account(admin);
     for (const id of ['101', '202']) await repository(admin, a.id, id);
     // Fixture setup writes its own audit rows; clear them so the card shows exactly the rows this test seeds.
-    h.store.run('DELETE FROM audit');
-    const mine = h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-    const audit = (id, repo, action, resource, at) => h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', id, mine, repo, action, resource, at);
-    audit('a1', '101', 'repository.enabled', '101', '2026-11-10T01:00:00Z');
+    await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
+    const mine = copyGet(h.store, "SELECT id FROM users WHERE username='administrator'").id;
+    const audit = (id, repo, action, resource, at) => seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', id, mine, repo, action, resource, at);
+    await audit('a1', '101', 'repository.enabled', '101', '2026-11-10T01:00:00Z');
     // A long object id: the phone assertion below is about this row, not about short ids that always fit.
-    audit('a6', '101', 'knowledge.file.saved', 'knowledge/abcdef0123456789abcdef0123456789abcdef01.md', '2026-11-10T00:30:00Z');
-    audit('a2', '101', 'management.succeeded', 'command-1', '2026-11-10T02:00:00Z');
-    audit('a3', '101', 'roles.apply', 'task-9', '2026-11-10T03:00:00Z');
-    audit('a4', '202', 'repository.enabled', '202', '2026-11-10T04:00:00Z');
+    await audit('a6', '101', 'knowledge.file.saved', 'knowledge/abcdef0123456789abcdef0123456789abcdef01.md', '2026-11-10T00:30:00Z');
+    await audit('a2', '101', 'management.succeeded', 'command-1', '2026-11-10T02:00:00Z');
+    await audit('a3', '101', 'roles.apply', 'task-9', '2026-11-10T03:00:00Z');
+    await audit('a4', '202', 'repository.enabled', '202', '2026-11-10T04:00:00Z');
     // #698: an action the console has no name for falls back to its group, or to 其他操作, never to the raw code.
-    audit('a7', '101', 'github.write.sent', 'pull/7', '2026-11-10T00:20:00Z');
-    audit('a8', '101', 'unheard.of', 'x-1', '2026-11-10T00:10:00Z');
+    await audit('a7', '101', 'github.write.sent', 'pull/7', '2026-11-10T00:20:00Z');
+    await audit('a8', '101', 'unheard.of', 'x-1', '2026-11-10T00:10:00Z');
     // A second account, so the actor column is tested against a name the reader is not: the audit row keeps the account id.
     await admin('/api/users', 'POST', { username: 'auditor', password: testPassword(), repository_ids: ['101'] });
-    const other = h.store.get("SELECT id FROM users WHERE username='auditor'").id;
-    h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'a5', other, '101', 'repository.enabled', '101', '2026-11-10T05:00:00Z');
+    const other = copyGet(h.store, "SELECT id FROM users WHERE username='auditor'").id;
+    await seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'a5', other, '101', 'repository.enabled', '101', '2026-11-10T05:00:00Z');
     await login(page, h.admin, 'administrator', password);
     const card = page.locator('#project-audit');
     await expect(card.getByRole('heading', { name: '操作记录（审计）', exact: true })).toBeVisible();
@@ -98,10 +100,10 @@ test('a project administrator reads only their own project audit and sees themse
     for (const id of ['101', '202']) await repository(admin, a.id, id);
     const memberPassword = testPassword();
     await admin('/api/users', 'POST', { username: 'member', password: memberPassword, repository_ids: ['101'] });
-    h.store.run('DELETE FROM audit');
-    const member = h.store.get("SELECT id FROM users WHERE username='member'").id;
-    h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'm1', member, '101', 'repository.disabled', '101', '2026-11-10T05:00:00Z');
-    h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'x1', member, '202', 'repository.enabled', '202', '2026-11-10T06:00:00Z');
+    await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
+    const member = copyGet(h.store, "SELECT id FROM users WHERE username='member'").id;
+    await seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'm1', member, '101', 'repository.disabled', '101', '2026-11-10T05:00:00Z');
+    await seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'x1', member, '202', 'repository.enabled', '202', '2026-11-10T06:00:00Z');
     await login(page, h.admin, 'member', memberPassword);
     const card = page.locator('#project-audit');
     const rows = card.locator('[data-audit-row]');
@@ -118,7 +120,7 @@ test('a project with no audit rows says so instead of showing an empty list', as
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run('DELETE FROM audit');
+    await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
     await login(page, h.admin, 'administrator', password);
     const card = page.locator('#project-audit');
     await expect(card).toContainText('还没有操作记录', { timeout: 10000 });
@@ -134,9 +136,9 @@ test('a name map read as super administrator is not reused by the next signed-in
     const memberPassword = testPassword();
     await admin('/api/users', 'POST', { username: 'member', password: memberPassword, repository_ids: ['101'] });
     await admin('/api/users', 'POST', { username: 'auditor', password: testPassword(), repository_ids: ['101'] });
-    h.store.run('DELETE FROM audit');
-    const auditor = h.store.get("SELECT id FROM users WHERE username='auditor'").id;
-    h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'n1', auditor, '101', 'repository.disabled', '101', '2026-11-10T07:00:00Z');
+    await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
+    const auditor = copyGet(h.store, "SELECT id FROM users WHERE username='auditor'").id;
+    await seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', 'n1', auditor, '101', 'repository.disabled', '101', '2026-11-10T07:00:00Z');
     await login(page, h.admin, 'administrator', password);
     const card = page.locator('#project-audit');
     // The platform administrator fills the cache with real account names.
@@ -183,15 +185,15 @@ test.describe('audit-filter', () => {
       const { admin, password } = await setup(h), a = await account(admin);
       await repository(admin, a.id, '101');
       // Fixture setup writes its own audit rows; clear them so the counts below are exactly the rows this test seeds.
-      h.store.run('DELETE FROM audit');
-      const mine = h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-      const audit = (id, action, resource, at) => h.store.run('INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', id, mine, '101', action, resource, at);
+      await h.store.auditWritten(); await seed(h.store, 'DELETE FROM audit');
+      const mine = copyGet(h.store, "SELECT id FROM users WHERE username='administrator'").id;
+      const audit = (id, action, resource, at) => seed(h.store, 'INSERT INTO audit(id,user_id,repository_id,action,resource_id,created_at) VALUES(?,?,?,?,?,?)', id, mine, '101', action, resource, at);
       // 25 rows over four action codes: 15 project enables (10 repository.enabled + 5 repository.activated, which share
       // the plain name 启用项目), 8 roles.apply, 2 management.succeeded. Newest first.
       const n = 25;
-      for (let i = 0; i < 15; i++) audit('e' + i, i < 10 ? 'repository.enabled' : 'repository.activated', '101', `2026-11-10T0${(i % 5) + 1}:${String(i).padStart(2, '0')}:00Z`);
-      for (let i = 0; i < 8; i++) audit('r' + i, 'roles.apply', `task-${100 + i}`, `2026-11-10T03:${String(10 + i).padStart(2, '0')}:00Z`);
-      for (let i = 0; i < 2; i++) audit('m' + i, 'management.succeeded', `command-${i}`, `2026-11-10T02:0${i}:00Z`);
+      for (let i = 0; i < 15; i++) await audit('e' + i, i < 10 ? 'repository.enabled' : 'repository.activated', '101', `2026-11-10T0${(i % 5) + 1}:${String(i).padStart(2, '0')}:00Z`);
+      for (let i = 0; i < 8; i++) await audit('r' + i, 'roles.apply', `task-${100 + i}`, `2026-11-10T03:${String(10 + i).padStart(2, '0')}:00Z`);
+      for (let i = 0; i < 2; i++) await audit('m' + i, 'management.succeeded', `command-${i}`, `2026-11-10T02:0${i}:00Z`);
       await login(page, h.admin, 'administrator', password);
       const card = page.locator('#project-audit');
       const rows = card.locator('[data-audit-row]');

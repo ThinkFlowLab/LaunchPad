@@ -8,6 +8,8 @@ import { queueWebhook } from '../../../../dist/review/queue.js';
 import { recordEvent } from '../../../../dist/dispatch/store.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 configureDispatch(null);
 
 test('the Docker model fixture serves checked Manager decisions and preserves task tools', async t => {
@@ -17,7 +19,7 @@ test('the Docker model fixture serves checked Manager decisions and preserves ta
   await fetch(base + '/fixture/config', { method: 'POST', body: JSON.stringify({ model_key: 'dispatch-fixture-key' }) });
   const h = await harness(t), { admin } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
   // The Manager decides in process here; on the default Pi backend it needs a project computer (#1068).
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: base + '/model', api_key: 'dispatch-fixture-key', model_name: 'manager-model' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, review_enabled: true, development_enabled: true });
   // The fixture's Manager decides every event here: no standing rules (#815).
@@ -25,29 +27,29 @@ test('the Docker model fixture serves checked Manager decisions and preserves ta
   await admin('/api/repositories/101/manager', 'PUT', { expected_revision: manager.prompt.revision, standing_rules: [] });
   const dispatcher = new Dispatcher(h.store), run = async () => { dispatcher.tick(); await dispatcher.idle(); };
   const issue = { number: 1, state: 'open', title: 'Fix addition', body: 'Fix add to sum both numbers.' }, sender = { id: 700, login: 'maintainer', type: 'User' };
-  queueWebhook(h.store, '101', 'issues', { action: 'opened', issue, sender }, 'fixture-opened');
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 0);
+  await queueWebhook(h.store, '101', 'issues', { action: 'opened', issue, sender }, 'fixture-opened');
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 0);
   await run();
-  const review = h.store.get('SELECT * FROM tasks'); assert.equal(review.kind, 'task.request');
+  const review = copyGet(h.store, 'SELECT * FROM tasks'); assert.equal(review.kind, 'task.request');
   assert.equal(JSON.parse(review.input).executor_role, undefined);
   const comment = (id, body) => queueWebhook(h.store, '101', 'issue_comment', { action: 'created', issue, sender, comment: { id, body, author_association: 'MEMBER' } }, 'fixture-comment-' + id);
-  comment(31, 'Also explain numeric inputs.'); await run();
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 1);
-  assert.equal(JSON.parse(h.store.get('SELECT input FROM tasks').input).merged_updates.length, 1);
-  h.store.run("UPDATE tasks SET status='succeeded'");
-  comment(32, 'Thanks!'); await run();
-  assert.equal(h.store.get('SELECT count(*) n FROM tasks').n, 1);
+  await comment(31, 'Also explain numeric inputs.'); await run();
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 1);
+  assert.equal(JSON.parse(copyGet(h.store, 'SELECT input FROM tasks').input).merged_updates.length, 1);
+  await seed(h.store, "UPDATE tasks SET status='succeeded'");
+  await comment(32, 'Thanks!'); await run();
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM tasks').n, 1);
   // The fixture selects work ids from offered options, including a later development option with an arbitrary id.
-  recordEvent(h.store, { repositoryId: '101', key: 'fixture-published', type: 'review.published', source: 'review', summary: 'Review published', object: { type: 'issue', number: 1 },
+  await recordEvent(h.store, { repositoryId: '101', key: 'fixture-published', type: 'review.published', source: 'review', summary: 'Review published', object: { type: 'issue', number: 1 },
     facts: { review: { recommendation: 'Ready for development.' }, development: { label: 'bot-develop', labeled_by: 'maintainer', assignees: [] } },
     options: [{ id: 'offered-development', work: 'development.issue', title: 'Develop', spec: { type: 'object', kind: 'development.issue', number: 1, head: null, input: { review: { implementation_goal: 'Fix addition' } }, delivery: 'fixture-published' } }] });
   await run();
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.executor_role') IS NULL AND g.writes LIKE '%pull_request%'").n, 1);
-  recordEvent(h.store, { repositoryId: '101', key: 'fixture-no-code', type: 'review.published', source: 'review', summary: 'No requested change', object: { type: 'issue', number: 2 },
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks t JOIN task_write_grants g ON g.task_id=t.id WHERE t.kind='task.request' AND json_extract(t.input,'$.executor_role') IS NULL AND g.writes LIKE '%pull_request%'").n, 1);
+  await recordEvent(h.store, { repositoryId: '101', key: 'fixture-no-code', type: 'review.published', source: 'review', summary: 'No requested change', object: { type: 'issue', number: 2 },
     facts: { review: { recommendation: 'No code change requested.' }, development: { assignees: [] } },
     options: [{ id: 'declined-development', work: 'development.issue', title: 'Develop', spec: { type: 'object', kind: 'development.issue', number: 2, head: null, input: {}, delivery: null } }] });
   await run();
-  const events = h.store.all('SELECT * FROM dispatch_events ORDER BY created_at,rowid');
+  const events = copyAll(h.store, 'SELECT * FROM dispatch_events ORDER BY created_at,rowid');
   assert.deepEqual(events.map(e => [e.state, e.decision, e.model]), ['create', 'continue', 'ignore', 'create', 'ignore'].map(decision => ['decided', decision, 'manager-model']));
   assert.deepEqual(JSON.parse(events[3].result).created.length, 1);
   const state = await (await fetch(base + '/fixture/state')).json();

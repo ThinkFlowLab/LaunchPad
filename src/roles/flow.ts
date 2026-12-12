@@ -1,10 +1,10 @@
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import type { Json } from '../core/security.js';
 import { roleKind } from './catalog.js';
-import { entryEnabled, roleConfiguration, type RoleConfiguration } from './definition.js';
+import { currentRoleConfiguration, entryEnabled, liveRoleConfiguration, type RoleConfiguration } from './definition.js';
 import { memoryAuthorize, type MemoryAccess } from '../memory/access.js';
 import { traceClean } from '../tasks/trace.js';
+import { oldRows } from '../tasks/repo/shape.js';
 import { historyBodyCharactersSql } from '../storage/history-bodies.js';
 import { historyData, unreadable } from '../storage/payloads.js';
 
@@ -35,13 +35,16 @@ export function attributeControllerQueuedRole(task: Row, config: RoleConfigurati
 }
 
 /** Resolves the exact role whose concurrency limit blocked a `status='retry_wait' & error_code='role_capacity'` task (#283). */
-export function attributeCapacityWaitingRole(store: ReadStore, taskId: string, config: RoleConfiguration): string | null {
+export async function attributeCapacityWaitingRole(store: Store, taskId: string, config: RoleConfiguration): Promise<string | null> {
   const enabled = new Set(config.roles.filter(r => r.enabled).map(r => r.role_id));
-  const stoppedRun = store.get("SELECT role FROM task_runs WHERE task_id=? AND stop_reason='role_capacity' AND role IS NOT NULL ORDER BY rowid DESC LIMIT 1", taskId);
+  const sql = store.pg.sql;
+  const [stoppedRun] = await sql`SELECT role FROM task_runs WHERE task_id=${taskId} AND stop_reason='role_capacity' AND role IS NOT NULL ORDER BY seq DESC LIMIT 1`;
   if (stoppedRun?.role && enabled.has(String(stoppedRun.role))) return String(stoppedRun.role);
-  const admission = store.get("SELECT json_extract(data,'$.role') AS role FROM task_history WHERE task_id=? AND type='role_run_admission' ORDER BY id DESC LIMIT 1", taskId);
+  const [admission] = await sql`SELECT task_history_field(data,'role') AS role FROM task_history WHERE task_id=${taskId} AND type='role_run_admission' ORDER BY id DESC LIMIT 1`;
   if (admission?.role && enabled.has(String(admission.role))) return String(admission.role);
-  const fault = store.get("SELECT json_extract(content,'$.detail') AS detail FROM task_logs WHERE task_id=? AND length(content)<=4096 AND json_valid(content) AND json_extract(content,'$.type')='fault' AND json_extract(content,'$.code')='role_capacity' ORDER BY rowid DESC LIMIT 1", taskId);
+  // task_history_json reads a log that is not JSON as NULL, where a cast would fail the query.
+  const [fault] = await sql`SELECT task_history_json(content)->>'detail' AS detail FROM task_logs WHERE task_id=${taskId} AND length(content)<=4096
+    AND task_history_json(content)->>'type'='fault' AND task_history_json(content)->>'code'='role_capacity' ORDER BY seq DESC LIMIT 1`;
   const prefix = typeof fault?.detail === 'string' ? /^([^：:\s]+)[：:]/.exec(fault.detail)?.[1] : null;
   return prefix && enabled.has(prefix) ? prefix : null;
 }
@@ -75,7 +78,7 @@ interface BuiltFlow {
   blocks: Record<string, any>[];
 }
 
-function developmentRequestIds(store: ReadStore, tasks: Record<string, any>[]): Set<string> {
+async function developmentRequestIds(store: Store, tasks: Record<string, any>[]): Promise<Set<string>> {
   const out = new Set<string>();
   const unresolved: string[] = [];
   for (const task of tasks) {
@@ -89,26 +92,17 @@ function developmentRequestIds(store: ReadStore, tasks: Record<string, any>[]): 
     }
   }
   if (!unresolved.length) return out;
-  const marks = unresolved.map(() => '?').join(',');
-  for (const row of store.all(
-    `SELECT id FROM tasks WHERE id IN (${marks}) AND json_valid(input) AND (json_extract(input,'$.intent')='development' OR json_extract(input,'$.contract.endpoint')='reviewable_pull_request')`,
-    ...unresolved,
-  )) {
+  // The stored input (a caller's row may hold a cut-down one) or the `pull_request` write grant, in one read.
+  for (const row of await store.pg.sql`SELECT t.id FROM tasks t WHERE t.id=ANY(${unresolved})
+      AND (t.input->>'intent'='development' OR t.input#>>'{contract,endpoint}'='reviewable_pull_request'
+        OR EXISTS (SELECT 1 FROM task_write_grants g WHERE g.task_id=t.id AND jsonb_typeof(g.writes)='array' AND g.writes ? 'pull_request'))`) {
     out.add(String(row.id));
-  }
-  if (store.hasTable('task_write_grants')) {
-    for (const row of store.all(
-      `SELECT task_id FROM task_write_grants WHERE task_id IN (${marks}) AND writes LIKE '%"pull_request"%'`,
-      ...unresolved,
-    )) {
-      out.add(String(row.task_id));
-    }
   }
   return out;
 }
 
-function buildTaskFlow(
-  store: ReadStore,
+async function buildTaskFlow(
+  store: Store,
   task: Record<string, any>,
   config: RoleConfiguration,
   runs: Row[],
@@ -117,7 +111,7 @@ function buildTaskFlow(
   origin: Row | null,
   logCounts: Map<string, number>,
   isDevRequest = false,
-): BuiltFlow {
+): Promise<BuiltFlow> {
   const roleDefs = new Map(config.roles.map(r => [r.role_id, r]));
   const controllerRole = config.controller.role;
   const activeWorkerRun = runs.find(r => r.status === 'running' && r.role !== controllerRole) ?? null;
@@ -336,7 +330,7 @@ function buildTaskFlow(
   const status = String(task.status ?? '');
   if (status === 'queued' || (status === 'retry_wait' && task.error_code === 'role_capacity')) {
     const targetRole = status === 'retry_wait'
-      ? attributeCapacityWaitingRole(store, String(task.id), config)
+      ? await attributeCapacityWaitingRole(store, String(task.id), config)
       : attributeControllerQueuedRole(task as Row, config, origin);
     if (targetRole) {
       const def = roleDefs.get(targetRole);
@@ -418,68 +412,64 @@ function buildTaskFlow(
   };
 }
 
+/**
+ * The role runs of `ids` in run order, without those a capacity limit stopped, each with its assignment's candidate
+ * version from its assignment.
+ */
+async function roleRuns(store: Store, ids: string[]): Promise<Row[]> {
+  return oldRows(await store.pg.sql`SELECT r.id,r.task_id,r.kind,r.status,r.started_at,r.ended_at,r.stop_reason,r.role,r.assignment_id,r.role_snapshot,r.harness,a.candidate_version
+    FROM task_runs r LEFT JOIN role_assignments a ON a.id=r.assignment_id
+    WHERE r.task_id=ANY(${ids}) AND r.role IS NOT NULL AND r.stop_reason IS DISTINCT FROM 'role_capacity' ORDER BY r.seq`);
+}
+
+/** The role snapshots `ids` name, parsed, in one read. */
+async function roleSnapshots(store: Store, ids: string[]): Promise<Map<string, any>> {
+  if (!ids.length) return new Map();
+  return new Map((await store.pg.sql`SELECT id,snapshot FROM role_snapshots WHERE id = ANY(${ids}::text[])`).map(row => [String(row.id), parseJson(row.snapshot)]));
+}
+
 /** Batch-attaches `role_flow` onto a list of public task rows with zero N+1 queries. */
-export function attachTaskRoleFlows<T extends Record<string, any>>(store: ReadStore, tasks: T[]): (T & { role_flow: Json })[] {
+export async function attachTaskRoleFlows<T extends Record<string, any>>(store: Store, tasks: T[]): Promise<(T & { role_flow: Json })[]> {
   if (!tasks.length) return [];
   const ids = tasks.map(t => String(t.id));
-  const placeholders = ids.map(() => '?').join(',');
 
-  const configsByRepo = new Map<string, RoleConfiguration>();
-  for (const task of tasks) {
-    const repoId = String(task.repository_id ?? '');
-    if (repoId && !configsByRepo.has(repoId)) configsByRepo.set(repoId, roleConfiguration(store, repoId));
-  }
+  // One configuration per project on the page, in parallel (kept in memory per project: currentRoleConfiguration).
+  const repoIds = [...new Set(tasks.map(task => String(task.repository_id ?? '')).filter(Boolean))];
+  const configsByRepo = new Map<string, RoleConfiguration>(await Promise.all(repoIds.map(async id => [id, await currentRoleConfiguration(store, id)] as const)));
 
   const runsByTask = new Map<string, Row[]>();
   const snapshotIds = new Set<string>();
-  if (store.hasTable('task_runs')) {
-    const cols = new Set(store.all('PRAGMA table_info(task_runs)').map(r => String(r.name)));
-    if (cols.has('role')) {
-      const rows = store.all(`SELECT r.id,r.task_id,r.kind,r.status,r.started_at,r.ended_at,r.stop_reason,r.role,r.assignment_id,r.role_snapshot,r.harness,
-        ${store.hasTable('role_assignments') ? '(SELECT a.candidate_version FROM role_assignments a WHERE a.id=r.assignment_id)' : 'NULL'} AS candidate_version
-        FROM task_runs r WHERE r.task_id IN (${placeholders}) AND r.role IS NOT NULL AND r.stop_reason IS NOT 'role_capacity' ORDER BY r.rowid ASC`, ...ids);
-      for (const row of rows) {
-        const list = runsByTask.get(String(row.task_id)) ?? [];
-        list.push(row);
-        runsByTask.set(String(row.task_id), list);
-        if (row.role_snapshot) snapshotIds.add(String(row.role_snapshot));
-      }
-    }
+  for (const row of await roleRuns(store, ids)) {
+    const list = runsByTask.get(String(row.task_id)) ?? [];
+    list.push(row);
+    runsByTask.set(String(row.task_id), list);
+    if (row.role_snapshot) snapshotIds.add(String(row.role_snapshot));
   }
 
-  const snapshots = new Map<string, any>();
-  if (snapshotIds.size && store.hasTable('role_snapshots')) {
-    const snapList = [...snapshotIds];
-    for (const row of store.all(`SELECT id,snapshot FROM role_snapshots WHERE id IN (${snapList.map(() => '?').join(',')})`, ...snapList)) {
-      snapshots.set(String(row.id), parseJson(row.snapshot));
-    }
-  }
+  const snapshots = await roleSnapshots(store, [...snapshotIds]);
 
   const historyByTask = new Map<string, Row[]>();
-  if (store.hasTable('task_history')) {
-    for (const row of store.all(`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data
-      FROM task_history WHERE task_id IN (${placeholders})
-      AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
-      ORDER BY id ASC`, ...ids)) {
-      const list = historyByTask.get(String(row.task_id)) ?? [];
-      list.push(row);
-      historyByTask.set(String(row.task_id), list);
-    }
+  for (const row of oldRows(await store.pg.sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=32768 THEN data END AS data
+    FROM task_history WHERE task_id=ANY(${ids})
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
+    ORDER BY id ASC`)) {
+    const list = historyByTask.get(String(row.task_id)) ?? [];
+    list.push(row);
+    historyByTask.set(String(row.task_id), list);
   }
 
   const originsByTask = new Map<string, Row>();
-  if (store.hasTable('task_origins')) {
-    for (const row of store.all(`SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id IN (${placeholders})`, ...ids)) {
-      originsByTask.set(String(row.task_id), row);
-    }
+  for (const row of await store.pg.sql`SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id=ANY(${ids})`) {
+    originsByTask.set(String(row.task_id), row as Row);
   }
 
   const emptyLogCounts = new Map<string, number>();
-  const devRequests = developmentRequestIds(store, tasks);
-  return tasks.map(task => {
+  const devRequests = await developmentRequestIds(store, tasks);
+  const flows: (T & { role_flow: Json })[] = [];
+  for (const task of tasks) {
     const id = String(task.id);
     const config = configsByRepo.get(String(task.repository_id ?? ''))!;
-    const { flow } = buildTaskFlow(
+    const { flow } = await buildTaskFlow(
       store,
       task,
       config,
@@ -490,8 +480,9 @@ export function attachTaskRoleFlows<T extends Record<string, any>>(store: ReadSt
       emptyLogCounts,
       devRequests.has(id),
     );
-    return { ...task, role_flow: flow };
-  });
+    flows.push({ ...task, role_flow: flow });
+  }
+  return flows;
 }
 
 function canReadPrivateRunEvents(access: MemoryAccess | undefined, repoId: string): boolean {
@@ -511,25 +502,25 @@ function modelRequestStepStatus(state: string): 'ok' | 'error' | 'unknown' {
 }
 
 /** Builds normalized per-run step summaries for non-`task_logs` harnesses (`claude_code`, `codex`, and runs recorded on the retired `native` and `process`) while enforcing memory ACLs. */
-function buildHistoryStepsForRun(
+async function buildHistoryStepsForRun(
   store: Store,
   _repoId: string,
   runId: string,
   events: Row[],
   allowPrivate: boolean,
   _access?: MemoryAccess,
-): Json[] {
+): Promise<Json[]> {
   const safe = (v: any) => traceClean(v);
   const steps: Json[] = [];
   const observationsByCall = new Map<string, { row: Row; data: any; oversize?: boolean }>();
-  const read = (row: Row) => {
+  const read = async (row: Row) => {
     if (!row.data) return null;
-    try { return parseJson(historyData(store, row)); } catch (error) { unreadable(error); return null; }
+    try { return parseJson(await historyData(store, row)); } catch (error) { unreadable(error); return null; }
   };
 
   for (const row of events) {
     if (row.type !== 'tool_observation') continue;
-    const data = read(row);
+    const data = await read(row);
     if (!data) {
       // A masked observation still proves the call finished, and its body is read on demand from its own source.
       const callId = row.oversize_call_id ? String(row.oversize_call_id) : '';
@@ -544,7 +535,7 @@ function buildHistoryStepsForRun(
   const hasNativeTools = events.some(row => row.type === 'tool_started' && !!parseJson(row.data));
   for (const row of events) {
     if (row.type === 'tool_observation') continue;
-    const data = read(row);
+    const data = await read(row);
     if (!data) {
       // A body over 64 KiB is not shipped with the task detail: keep a placeholder step that reads it on demand.
       const callId = row.oversize_call_id ? String(row.oversize_call_id) : '';
@@ -716,62 +707,51 @@ function buildHistoryStepsForRun(
 }
 
 /** Detailed role flow + per-role execution blocks (including non-`task_logs` harness steps) for `GET /api/tasks/:id/roles` & `GET /api/tasks/:id`. */
-export function taskRoleTrace(store: Store, task: Record<string, any>, access?: MemoryAccess): { role_flow: Json; role_runs: Json[] } {
+export async function taskRoleTrace(store: Store, task: Record<string, any>, access?: MemoryAccess): Promise<{ role_flow: Json; role_runs: Json[] }> {
   const taskId = String(task.id);
   const repoId = String(task.repository_id);
-  const config = roleConfiguration(store, repoId);
+  const config = await liveRoleConfiguration(store, repoId);
+  const sql = store.pg.sql;
 
-  const runs = store.hasTable('task_runs')
-    ? store.all(`SELECT r.id,r.task_id,r.kind,r.status,r.started_at,r.ended_at,r.stop_reason,r.role,r.assignment_id,r.role_snapshot,r.harness,
-        ${store.hasTable('role_assignments') ? '(SELECT a.candidate_version FROM role_assignments a WHERE a.id=r.assignment_id)' : 'NULL'} AS candidate_version
-        FROM task_runs r WHERE r.task_id=? AND r.role IS NOT NULL AND r.stop_reason IS NOT 'role_capacity' ORDER BY r.rowid ASC`, taskId)
-    : [];
+  const runs = await roleRuns(store, [taskId]);
 
-  const snapshots = new Map<string, any>();
-  const snapIds = [...new Set(runs.map(r => r.role_snapshot).filter(Boolean))];
-  if (snapIds.length && store.hasTable('role_snapshots')) {
-    for (const row of store.all(`SELECT id,snapshot FROM role_snapshots WHERE id IN (${snapIds.map(() => '?').join(',')})`, ...snapIds)) {
-      snapshots.set(String(row.id), parseJson(row.snapshot));
-    }
+  const snapshots = await roleSnapshots(store, [...new Set(runs.map(r => r.role_snapshot).filter(Boolean).map(String))]);
+
+  const structural = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data
+    FROM task_history WHERE task_id=${taskId}
+    AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
+    ORDER BY id ASC`);
+  const characters = () => sql.unsafe('(' + historyBodyCharactersSql + ')');
+  const stepRows: Row[] = oldRows(await sql`SELECT id,task_id,type,run_id,created_at,CASE WHEN ${characters()}<=65536 THEN data END AS data,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'name') END AS oversize_name,
+      CASE WHEN ${characters()}>65536 THEN task_history_field(data,'observation_error')='true' END AS oversize_error,
+      CASE WHEN type='model_request' THEN task_history_field(data,'request_id') END AS model_request_id
+    FROM task_history WHERE task_id=${taskId}
+    AND type IN ('tool_started','tool_observation','role_run_event','model_request')
+    ORDER BY id DESC LIMIT 500`);
+  stepRows.reverse();
+  // Model names come from the ledger rows the steps name.
+  const requestIds = [...new Set(stepRows.filter(row => row.model_request_id).map(row => String(row.model_request_id)))];
+  const modelNames = new Map<string, unknown>(requestIds.length
+    ? (await sql`SELECT id,model_name FROM model_requests WHERE id=ANY(${requestIds})`).map(row => [String(row.id), row.model_name])
+    : []);
+  for (const row of stepRows) {
+    if (row.type === 'model_request') row.model_name = row.model_request_id ? modelNames.get(String(row.model_request_id)) ?? null : null;
+    delete row.model_request_id;
   }
+  const historyRows: Row[] = [...structural, ...stepRows].sort((a, b) => Number(a.id) - Number(b.id));
 
-  const historyRows = store.hasTable('task_history')
-    ? (() => {
-        const structural = store.all(
-          `SELECT id,task_id,type,run_id,created_at,CASE WHEN length(data)<=65536 THEN data END AS data
-           FROM task_history WHERE task_id=?
-           AND type IN ('role_result','role_handoff','delivery_nominated','manager_direct_delivery','manager_disposition','acceptance','acceptance_evaluated')
-           ORDER BY id ASC`,
-          taskId,
-        );
-        const stepRows = store.all(
-          `SELECT id,task_id,type,run_id,created_at,CASE WHEN (${historyBodyCharactersSql})<=65536 THEN data END AS data,
-             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'call_id') END AS oversize_call_id,
-             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'name') END AS oversize_name,
-             CASE WHEN (${historyBodyCharactersSql})>65536 THEN task_history_field(data,'observation_error') END AS oversize_error,
-             CASE WHEN type='model_request' THEN (SELECT m.model_name FROM model_requests m WHERE m.id=json_extract(task_history.data,'$.request_id')) END AS model_name
-           FROM task_history WHERE task_id=?
-           AND type IN ('tool_started','tool_observation','role_run_event','model_request')
-           ORDER BY id DESC LIMIT 500`,
-          taskId,
-        );
-        stepRows.reverse();
-        return [...structural, ...stepRows].sort((a, b) => Number(a.id) - Number(b.id));
-      })()
-    : [];
-
-  const origin = store.hasTable('task_origins')
-    ? (store.get('SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id=?', taskId) ?? null)
-    : null;
+  const [origin = null] = await sql<Row[]>`SELECT task_id,source_kind,executor_role FROM task_origins WHERE task_id=${taskId}`;
 
   const logCounts = new Map<string, number>();
-  if (runs.length && store.hasTable('task_logs')) {
-    for (const row of store.all('SELECT run_id,COUNT(*) AS n FROM task_logs WHERE task_id=? AND run_id IS NOT NULL GROUP BY run_id', taskId)) {
+  if (runs.length) {
+    for (const row of await sql`SELECT run_id,count(*)::int AS n FROM task_logs WHERE task_id=${taskId} AND run_id IS NOT NULL GROUP BY run_id`) {
       logCounts.set(String(row.run_id), Number(row.n));
     }
   }
 
-  const { flow, blocks } = buildTaskFlow(store, task, config, runs, snapshots, historyRows, origin, logCounts, developmentRequestIds(store, [task]).has(taskId));
+  const { flow, blocks } = await buildTaskFlow(store, task, config, runs, snapshots, historyRows, origin, logCounts, (await developmentRequestIds(store, [task])).has(taskId));
   const allowPrivate = canReadPrivateRunEvents(access, repoId);
 
   const eventsByRun = new Map<string, Row[]>();
@@ -784,17 +764,18 @@ export function taskRoleTrace(store: Store, task: Record<string, any>, access?: 
   }
 
   const safeFindings = (items: any[]) => traceClean(items);
-  const role_runs = blocks.map(block => {
+  const role_runs: Json[] = [];
+  for (const block of blocks) {
     const runEvents = eventsByRun.get(String(block.run_id)) ?? [];
-    const historySteps = buildHistoryStepsForRun(store, repoId, String(block.run_id), runEvents, allowPrivate, access);
-    return {
+    const historySteps = await buildHistoryStepsForRun(store, repoId, String(block.run_id), runEvents, allowPrivate, access);
+    role_runs.push({
       ...block,
       summary: block.summary ? traceClean(block.summary) : null,
       purpose: block.purpose ? traceClean(block.purpose) : null,
       findings: safeFindings(block.findings),
       history_steps: historySteps,
-    };
-  });
+    });
+  }
 
   return { role_flow: flow, role_runs };
 }

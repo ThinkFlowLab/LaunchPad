@@ -5,14 +5,15 @@ import { harness, setup, account } from '../../fixtures/helpers.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { commitInstallationProjection } from '../../../dist/installations/projection.js';
 import { InstallationSync } from '../../../dist/app/installations.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 const pem = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
-function seedAppInstall(store, acc, installationId, repos) {
+async function seedAppInstall(store, acc, installationId, repos) {
   const now = new Date().toISOString();
   for (const repo of repos) {
-    store.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?,?,?,?,?,?,0,1,?,?,?,?)
        ON CONFLICT(account_id,repository_id) DO UPDATE SET installation_id=excluded.installation_id,installed=1,synced_at=excluded.synced_at`,
       acc.id,
@@ -27,8 +28,8 @@ function seedAppInstall(store, acc, installationId, repos) {
       now,
     );
   }
-  const accountRow = store.get('SELECT * FROM accounts WHERE id=?', acc.id);
-  commitInstallationProjection(
+  const accountRow = copyGet(store, 'SELECT * FROM accounts WHERE id=?', acc.id);
+  await commitInstallationProjection(
     store,
     accountRow,
     [{
@@ -68,15 +69,15 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     const { admin, password } = await setup(h);
     const appA = await account(admin, { name: 'Legacy Org App', type: 'github_app', app_id: '401', private_key: pem(), token: undefined });
     const appB = await account(admin, { name: 'Backup Org App', type: 'github_app', app_id: '402', private_key: pem(), token: undefined });
-    h.store.run("UPDATE accounts SET scope_owner_id='10' WHERE id=?", appB.id);
-    h.store.run("INSERT INTO github_actors VALUES(?,'7101','legacy-org-bot[bot]',?)", appA.id, new Date().toISOString());
-    h.store.run("INSERT INTO github_actors VALUES(?,'7102','backup-org-bot[bot]',?)", appB.id, new Date().toISOString());
+    await seed(h.store, "UPDATE accounts SET scope_owner_id='10' WHERE id=?", appB.id);
+    await seed(h.store, "INSERT INTO github_actors VALUES(?,'7101','legacy-org-bot[bot]',?)", appA.id, new Date().toISOString());
+    await seed(h.store, "INSERT INTO github_actors VALUES(?,'7102','backup-org-bot[bot]',?)", appB.id, new Date().toISOString());
 
     const repo101 = { id: '101', full_name: 'acme/alpha', owner_id: '10', owner_login: 'acme' };
     const repo202 = { id: '202', full_name: 'acme/beta', owner_id: '10', owner_login: 'acme' };
     const repo303 = { id: '303', full_name: 'acme/gamma', owner_id: '10', owner_login: 'acme' };
-    seedAppInstall(h.store, appA, '901', [repo101, repo202, repo303]);
-    seedAppInstall(h.store, appB, '902', [repo101, repo202]); // repo303 not installed on appB yet.
+    await seedAppInstall(h.store, appA, '901', [repo101, repo202, repo303]);
+    await seedAppInstall(h.store, appB, '902', [repo101, repo202]); // repo303 not installed on appB yet.
 
     // Register 202 and 303 on App A; leave 101 unstarted to test multi-App start selection.
     expect((await admin('/api/installations/202/activate', 'POST', { account_id: appA.id })).status).toBe(201);
@@ -95,7 +96,7 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await accountPicker.selectOption(appB.id);
     await activationDialog.getByRole('button', { name: '启动', exact: true }).click();
     await expect(page.locator('#activation-view')).toBeHidden();
-    expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
+    expect(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
 
     // 2) Global Settings -> GitHub 连接 renders unified Bot -> Org -> Repo tree table with accurate counts and expandable details.
     await page.goto(h.admin + '/#/settings/github');
@@ -142,7 +143,7 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await expect(page.locator('.view-success.flash')).toContainText('处理账号已切换为 Legacy Org App');
     await expect(accountCard).toContainText('Legacy Org App');
     await expect(accountCard).toContainText('@legacy-org-bot');
-    expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appA.id);
+    expect(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appA.id);
 
     // Legacy #/projects/101/admin redirects cleanly to #/projects/101/basic (no separate admin page).
     await page.goto(h.admin + '/#/projects/101/admin');
@@ -185,9 +186,9 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await expect(migrateConfirm).toContainText('acme/beta');
     await migrateConfirm.getByRole('button', { name: '确认迁移', exact: true }).click();
     await expect(page.locator('#settings-panel')).toContainText('已迁移 2 个项目到 Backup Org App');
-    expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
-    expect(h.store.get("SELECT account_id FROM repositories WHERE id='202'").account_id).toBe(appB.id);
-    expect(h.store.get("SELECT account_id FROM repositories WHERE id='303'").account_id).toBe(appA.id);
+    expect(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appB.id);
+    expect(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='202'").account_id).toBe(appB.id);
+    expect(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='303'").account_id).toBe(appA.id);
 
     // 5) Responsive check at 390x844 on both account detail and project members account tab (no horizontal overflow).
     await page.setViewportSize({ width: 390, height: 844 });
@@ -227,7 +228,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     const { createControlPlane } = await import('../../../dist/server.js');
     const { GitHubIdentity } = await import('../../../dist/identity/github.js');
     const { fixtureStore } = await import('../../fixtures/database-fixture.mjs');
-    store2 = fixtureStore(h.database, h.key);
+    store2 = await fixtureStore(h.database, h.key);
     const ghIdentity2 = new GitHubIdentity(store2, {
       clientId: 'fixture-client',
       clientSecret: 'fixture-secret',
@@ -251,17 +252,16 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
 
     const keyOrg = pem();
     const now = new Date().toISOString();
-    store2.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test', verified_at: now }));
+    await store2.settings.set('onboarding.public', { origin: 'https://bot.example.test', verified_at: now });
     // Give platform App a known slug and pending repo 103 in trusted org fixture (10).
-    store2.run("INSERT OR REPLACE INTO github_actors VALUES(?,'7001','platform-shared-bot[bot]',?)", f.a.id, now);
-    store2.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(store2, "INSERT OR REPLACE INTO github_actors VALUES(?,'7001','platform-shared-bot[bot]',?)", f.a.id, now);
+    await seed(store2, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?, '103', '77', 'fixture/project-103', '10', 'fixture', 0, 1, ?, ?, ?, ?)`,
       f.a.id, now,
       JSON.stringify({ contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' }),
       JSON.stringify(['issues', 'pull_request']), now,
     );
-    store2.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',0,1,?)", now);
+    await seed(store2, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',0,1,?)", now);
 
     // Configure mock GitHub server for our new Org Exclusive App (app_id 9400).
     let orgAppPermissions = { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' };
@@ -380,7 +380,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     // Sync single org App so repos 101 & 103 become covered by the new org App!
     await page.getByTestId('org-app-sync-btn').click();
     await expect(page.locator('#settings-panel')).toContainText('安装列表已同步：当前在本组织覆盖 2 个仓库');
-    const orgAppRow = store2.get("SELECT id FROM accounts WHERE scope_owner_id='10'");
+    const orgAppRow = copyGet(store2, "SELECT id FROM accounts WHERE scope_owner_id='10'");
     expect(orgAppRow).toBeTruthy();
 
     // 3) Self-start pending repo fixture/project-103 from #/projects choosing the new org-exclusive App!
@@ -393,7 +393,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('self-start-account-select').selectOption(orgAppRow.id);
     await page.getByTestId('self-start-submit').click();
     await expect(selfStartDialog).toBeHidden();
-    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
+    expect(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
 
     // 4) Switch project 103 in #/projects/103/members?tab=account back to Platform Shared App, and confirm #/projects/103/admin stays inaccessible!
     await page.goto(appBase + '/#/projects/103/members?tab=account');
@@ -404,7 +404,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('project-account-switch-submit').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认切换', exact: true }).click();
     await expect(page.locator('#project-page .view-success.flash')).toContainText('处理账号已切换');
-    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(f.a.id);
+    expect(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(f.a.id);
 
     // Legacy #/projects/103/admin redirects cleanly to #/projects/103/basic (danger actions read-only),
     // and super-admin-only #/settings/users shows settings-forbidden without restricted API calls.
@@ -423,8 +423,8 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('org-batch-migrate-submit').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认迁移', exact: true }).click();
     await expect(page.locator('#settings-panel')).toContainText('已原子迁移 2 个项目');
-    expect(store2.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(orgAppRow.id);
-    expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
+    expect(copyGet(store2, "SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(orgAppRow.id);
+    expect(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
 
     // Responsive 390x844 layout check on #/settings/github/org-apps/:id & #/projects/103/integrations (zero horizontal overflow).
     await page.setViewportSize({ width: 390, height: 844 });
@@ -441,7 +441,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('org-app-delete-btn').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认删除', exact: true }).click();
     await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
-    expect(store2.get('SELECT 1 FROM accounts WHERE id=?', orgAppRow.id)).toBeUndefined();
+    expect(copyGet(store2, 'SELECT 1 FROM accounts WHERE id=?', orgAppRow.id)).toBeUndefined();
 
     await page.goto(appBase + '/#/projects/103/members?tab=account');
     await expect(page.getByTestId('project-account-card')).toBeVisible();

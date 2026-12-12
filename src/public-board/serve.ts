@@ -97,7 +97,7 @@ export async function servePublishedBoard(
   if (!['GET', 'HEAD'].includes(req.method || '')) return fail(404, 'not_found');
   if (!serveOptions.independentHost || !independentBoardOrigin(store)) return fail(404, 'not_found');
   if (path === '/dashboard') { res.writeHead(308, { Location: '/dashboard/' }); res.end(); return true; }
-  const repos = publishedRepositories(store), available = repos.filter(row => row.active_path);
+  const repos = await publishedRepositories(store), available = repos.filter(row => row.active_path);
   const json = (value: unknown) => { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' }); res.end(req.method === 'HEAD' ? undefined : JSON.stringify(publicContent(value, configuredRedactor(store)))); return true; };
   type Loaded<T> = { ok: true; data: T } | { ok: false; reason: 'read_failed' | 'invalid_json' };
   // One repository's export is read on its own: a missing or corrupt file only marks that repository unavailable.
@@ -180,7 +180,7 @@ export async function servePublishedBoard(
         const appMatch = /^apps\/([a-z0-9][a-z0-9-]{0,31})(?:\/(.*))?$/.exec(asset);
         if (!appMatch) return fail(404, 'not_found');
         const appSlug = appMatch[1]!;
-        const extRow = getBoardExtensionRow(store, String(repo.repository_id), appSlug);
+        const extRow = await getBoardExtensionRow(store, String(repo.repository_id), appSlug);
         if (!extRow || Number(extRow.enabled) !== 1) return fail(404, 'not_found');
         if (appMatch[2] === undefined) {
           res.writeHead(308, { Location: `/boards/${key}/apps/${appSlug}/${url.search}` });

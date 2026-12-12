@@ -7,6 +7,7 @@ import { harness, setup, account, repository } from '../../fixtures/helpers.mjs'
 import { browserEvidenceDir } from '../../../dist/browser/runtime.js';
 import { browserEvidenceRoot } from '../../../dist/browser/evidence.js';
 
+import { seed } from '../../fixtures/store.mjs';
 const png = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/browser-site/evidence-card.png'));
 const pngSha = createHash('sha256').update(png).digest('hex');
 
@@ -18,7 +19,7 @@ test('任务详情展示浏览器截图证据，窄屏不横向溢出', async ({
     const { admin, password } = await setup(h);
     const acct = await account(admin);
     await repository(admin, acct.id, '101');
-    h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-ui','101','task.request','succeeded','巡检夹具',?)",
+    await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-ui','101','task.request','succeeded','巡检夹具',?)",
       JSON.stringify({ request: 'Inspect the fixture', browser: { origins: ['http://127.0.0.1:9'] } }));
     const dir = browserEvidenceDir(browserEvidenceRoot(h.store), 'browse-ui');
     mkdirSync(dir, { recursive: true });

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup } from '../../fixtures/helpers.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 test('全局设置的管理助手页查看和修改管理助手，旧服务角色路由兼容跳转，陈旧版本不覆盖 (#1249)', async ({ page }) => {
   const h = await harness(), errors = []; page.on('pageerror', e => errors.push(e.message));
@@ -37,7 +38,7 @@ test('全局设置的管理助手页查看和修改管理助手，旧服务角�
     await assistant.getByRole('button', { name: '保存', exact: true }).click();
     await expect(assistant).toContainText('已保存'); await expect(assistant).toContainText('Shared assistant · 127.0.0.1:9');
     await expect(assistant).not.toContainText('预算上限');
-    expect(h.store.get("SELECT harness,model_id,budget FROM service_roles WHERE id='management-assistant'")).toEqual({ harness: 'pi', model_id: shared.id, budget: null });
+    expect(copyGet(h.store, "SELECT harness,model_id,budget FROM service_roles WHERE id='management-assistant'")).toEqual({ harness: 'pi', model_id: shared.id, budget: null });
 
     // Stale revision conflict is reported without overwriting.
     await assistant.locator('textarea[name=prompt]').fill('先给结论，再列出处。');
@@ -45,7 +46,7 @@ test('全局设置的管理助手页查看和修改管理助手，旧服务角�
     await admin('/api/service-roles/management-assistant', 'PATCH', { expected_revision: current.revision, responsibility: '另一个窗口的修改' });
     await assistant.getByRole('button', { name: '保存', exact: true }).click();
     await expect(assistant.getByRole('alert')).toHaveText('配置已被其他操作修改，请刷新本页、核对当前配置后重新保存。');
-    expect(h.store.get("SELECT prompt FROM service_roles WHERE id='management-assistant'").prompt).toBe('');
+    expect(copyGet(h.store, "SELECT prompt FROM service_roles WHERE id='management-assistant'").prompt).toBe('');
 
     await page.setViewportSize({ width: 390, height: 844 }); await page.reload();
     await expect(cardOf('管理助手')).toContainText('Shared assistant');

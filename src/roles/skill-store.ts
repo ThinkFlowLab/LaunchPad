@@ -512,10 +512,10 @@ function measureDirectoryBytes(dir: string): number {
   return total;
 }
 
-export function pruneUnusedSkillSets(
+export async function pruneUnusedSkillSets(
   store: Store,
   options: { root?: string | null; now?: number; graceMs?: number; tmpMaxAgeMs?: number } = {},
-): { count: number; bytes: number; failed: number } {
+): Promise<{ count: number; bytes: number; failed: number }> {
   const root = options.root === undefined ? resolveSkillStoreRoot(store) : options.root;
   const result = { count: 0, bytes: 0, failed: 0 };
   if (!root) return result;
@@ -531,21 +531,16 @@ export function pruneUnusedSkillSets(
   const tmpMaxAgeMs = options.tmpMaxAgeMs ?? 3600_000;
 
   const activeHashes = new Set<string>();
-  if (store.hasTable('task_runs')) {
-    for (const row of store.all("SELECT run_context FROM task_runs WHERE status='running' AND run_context IS NOT NULL")) {
-      try {
-        const ctx = JSON.parse(String(row.run_context));
-        if (typeof ctx?.skill_set_hash === 'string' && SET_HASH_PATTERN.test(ctx.skill_set_hash)) {
-          activeHashes.add(ctx.skill_set_hash);
-        }
-      } catch {}
-    }
+  // The running runs' contexts (task_runs_running holds only live rows).
+  for (const row of await store.pg.sql`SELECT run_context FROM task_runs WHERE status='running' AND run_context IS NOT NULL`) {
+    try {
+      const ctx = JSON.parse(String(row.run_context));
+      if (typeof ctx?.skill_set_hash === 'string' && SET_HASH_PATTERN.test(ctx.skill_set_hash)) {
+        activeHashes.add(ctx.skill_set_hash);
+      }
+    } catch {}
   }
-  const liveRepos = new Set(
-    store.hasTable('repositories')
-      ? store.all('SELECT id FROM repositories').map(row => String(row.id))
-      : [],
-  );
+  const liveRepos = new Set(store.directory.projects().map(project => project.id));
 
   const pruneSetsDir = (setsDir: string): { remainingLive: number } => {
     let remainingLive = 0;
@@ -637,9 +632,8 @@ export function pruneUnusedSkillSets(
  * (for example during a rolling upgrade before idle container rotation mounts `/opt/bot-skills`),
  * so callers keep `read_skill` offered instead of silently dropping skills.
  */
-export function projectSkillMountReady(store: Store, repositoryId: string): boolean {
-  if (!store.hasTable('computer_console_specs')) return true;
-  const row = store.get('SELECT spec FROM computer_console_specs WHERE repository_id=?', repositoryId);
+export async function projectSkillMountReady(store: Store, repositoryId: string): Promise<boolean> {
+  const [row] = await store.pg.sql`SELECT spec FROM computer_console_specs WHERE repository_id=${repositoryId}`;
   if (!row?.spec) return true;
   try {
     const parsed = JSON.parse(String(row.spec));

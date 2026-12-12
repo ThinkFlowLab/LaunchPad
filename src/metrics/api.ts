@@ -1,5 +1,5 @@
 import type { Store } from '../storage/database.js';
-import { type Actor, repository, scope } from '../app/auth.js';
+import { type Actor, repository } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { queryCosts, type CostsQueryInput } from './costs-query.js';
 
@@ -28,14 +28,12 @@ export async function costsApi(store: Store, user: Actor, url: URL): Promise<Jso
   const since=new Date(Date.parse(start+'T00:00:00Z')-86400000).toISOString();
   const until=new Date(Date.parse(end+'T00:00:00Z')+2*86400000).toISOString();
   const repo=url.searchParams.get('repository_id');if(repo)repository(store,user,repo);
-  const access=scope(user,'q.repository_id');
-  const taskAccess=scope(user,'t.repository_id');
+  // As scope(): a super administrator outside a tenant sees every project, anyone else the projects they were given.
+  const repositories=user.role==='super_admin'&&!user.context?.tenant_id?null:[...user.repositories];
   const input: CostsQueryInput = {
-    start, end, since, until, currency, timezone, repo,
-    accessSql: access.sql, accessArgs: access.args,
-    taskAccessSql: taskAccess.sql, taskAccessArgs: taskAccess.args,
+    start, end, since, until, currency, timezone, repo, repositories,
     nowMs: Date.now(),
+    collectionStartedAt: typeof store.settings.get('task_metrics_v1') === 'string' ? store.settings.get('task_metrics_v1') as string : null,
   };
-  if (store.canUseReadPool()) return store.readPool!.run('costs', input, { priority: 'interactive' });
-  return queryCosts(store, input);
+  return queryCosts(store.pg, input);
 }

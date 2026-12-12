@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, testPassword, repository } from '../../fixtures/helpers.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
+import { seed } from '../../fixtures/store.mjs';
 
 // #224-A: the sample page stays out of navigation, and a project administrator who
 // opens #/design does not see it. The catalog itself is not a product surface.
@@ -200,7 +201,7 @@ test.describe('table-density', () => {
       await repository(admin, a.id, '101');
       // One finished task so the statistics summary has a count whose drill-down can be opened.
       const now = new Date().toISOString();
-      h.store.run("INSERT INTO tasks(id,repository_id,kind,status,phase,summary,created_at,updated_at) VALUES(?,?,?,?,'task',?,?,?)",
+      await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,created_at,updated_at) VALUES(?,?,?,?,'task',?,?,?)",
         'density-task', '101', 'review.issue', 'succeeded', '表格密度样例任务', now, now);
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.goto(h.admin + '/');

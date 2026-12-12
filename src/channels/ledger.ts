@@ -1,101 +1,38 @@
+import {clearManagementConversations} from '../management/repo.js';
+import {cleanRoleConversation} from '../roles/repo/conversations.js';
+import { channelAll, channelGet, channelRun, channelSourcesChanged, channelTransaction, lockChannelKey } from './repo.js';
 import { configuredRedactor } from '../core/redaction.js';
 import type { Row, Store } from '../storage/database.js';
 import { digest, fail, randomId, type Json } from '../core/security.js';
 import type { ChannelEvent, StoredMessage } from './types.js';
-import { mediaStorage, mergeResources, removeResourceFiles, resourceMetadata } from './media.js';
+import { incomingResources, mergeResources, removeResourceFiles, resourceMetadata } from './media.js';
 
-export function ledgerStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS channel_chats(id TEXT PRIMARY KEY,provider TEXT NOT NULL,app_id TEXT NOT NULL,
-      installation_tenant TEXT NOT NULL,chat_id TEXT NOT NULL,chat_type TEXT NOT NULL,connector_id TEXT NOT NULL,
-      state TEXT NOT NULL DEFAULT 'active',revision INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL,
-      last_received_at INTEGER NOT NULL,retention_days INTEGER,retained_after INTEGER NOT NULL DEFAULT 0,
-      UNIQUE(provider,app_id,installation_tenant,chat_id));
-    CREATE TABLE IF NOT EXISTS channel_messages(chat_id TEXT NOT NULL REFERENCES channel_chats(id),message_id TEXT NOT NULL,
-      sender_id TEXT NOT NULL,sender_tenant TEXT NOT NULL,sender_type TEXT NOT NULL,message_type TEXT NOT NULL,
-      created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,observed_at INTEGER NOT NULL,source TEXT NOT NULL,
-      parent_id TEXT NOT NULL,root_id TEXT NOT NULL,thread_id TEXT NOT NULL,deleted INTEGER NOT NULL,
-      sensitive INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(chat_id,message_id));
-    CREATE INDEX IF NOT EXISTS channel_messages_time ON channel_messages(chat_id,created_at,message_id);
-    CREATE TABLE IF NOT EXISTS channel_source_updates(chat_id TEXT NOT NULL,message_id TEXT NOT NULL,revision INTEGER NOT NULL,observed_at INTEGER NOT NULL,
-      PRIMARY KEY(chat_id,message_id),FOREIGN KEY(chat_id,message_id) REFERENCES channel_messages(chat_id,message_id) ON DELETE CASCADE);
-    CREATE INDEX IF NOT EXISTS channel_source_updates_revision ON channel_source_updates(chat_id,revision);
-    CREATE INDEX IF NOT EXISTS channel_source_updates_time ON channel_source_updates(chat_id,observed_at);
-    CREATE TABLE IF NOT EXISTS channel_sync_jobs(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL REFERENCES channel_chats(id),
-      container_type TEXT NOT NULL,container_id TEXT NOT NULL,state TEXT NOT NULL,page_token TEXT NOT NULL DEFAULT '',
-      start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,covered_until INTEGER NOT NULL DEFAULT 0,
-      generation INTEGER NOT NULL DEFAULT 1,pages INTEGER NOT NULL DEFAULT 0,messages INTEGER NOT NULL DEFAULT 0,
-      attempts INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,last_error TEXT,
-      lease_token TEXT,lease_until INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,
-      UNIQUE(chat_id,container_type,container_id));
-    CREATE TABLE IF NOT EXISTS channel_sync_cursors(job_id TEXT NOT NULL REFERENCES channel_sync_jobs(id),
-      generation INTEGER NOT NULL,token_hash TEXT NOT NULL,PRIMARY KEY(job_id,generation,token_hash));
-    CREATE TABLE IF NOT EXISTS channel_sync_ranges(job_id TEXT NOT NULL REFERENCES channel_sync_jobs(id),generation INTEGER NOT NULL,
-      start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,PRIMARY KEY(job_id,generation));
-    CREATE TABLE IF NOT EXISTS channel_chat_summaries(chat_id TEXT PRIMARY KEY REFERENCES channel_chats(id),
-      revision INTEGER NOT NULL,authorization_revision INTEGER NOT NULL,through_time INTEGER NOT NULL,
-      through_id TEXT NOT NULL,sources TEXT NOT NULL,payload TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS channel_topic_summaries(id TEXT PRIMARY KEY,
-      chat_id TEXT NOT NULL REFERENCES channel_chats(id) ON DELETE CASCADE,
-      window_id TEXT NOT NULL,authorization_fence TEXT NOT NULL,topic_date TEXT NOT NULL,
-      start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,
-      first_message_id TEXT NOT NULL,last_message_id TEXT NOT NULL,
-      window_start_time INTEGER NOT NULL DEFAULT 0,window_end_time INTEGER NOT NULL DEFAULT 0,
-      window_first_message_id TEXT NOT NULL DEFAULT '',window_last_message_id TEXT NOT NULL DEFAULT '',
-      message_count INTEGER NOT NULL DEFAULT 0,needs_refresh INTEGER NOT NULL DEFAULT 0,
-      refresh_reason TEXT,dirty_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,
-      payload TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS channel_topic_summaries_chat_time
-      ON channel_topic_summaries(chat_id,end_time DESC,start_time DESC,id DESC);
-    CREATE INDEX IF NOT EXISTS channel_topic_summaries_chat_window
-      ON channel_topic_summaries(chat_id,window_id);
-    CREATE INDEX IF NOT EXISTS channel_topic_summaries_dirty
-      ON channel_topic_summaries(chat_id,needs_refresh,start_time) WHERE needs_refresh=1;
-    CREATE TABLE IF NOT EXISTS channel_topic_summary_state(chat_id TEXT PRIMARY KEY REFERENCES channel_chats(id) ON DELETE CASCADE,
-      authorization_fence TEXT NOT NULL DEFAULT '',covered_time INTEGER NOT NULL DEFAULT 0,
-      covered_message_id TEXT NOT NULL DEFAULT '',dirty_from INTEGER,dirty_to INTEGER,
-      dirty_revision INTEGER NOT NULL DEFAULT 0,
-      last_nightly_day TEXT,last_run_at INTEGER NOT NULL DEFAULT 0,last_trigger TEXT,
-      last_status TEXT,last_error TEXT,attempts INTEGER NOT NULL DEFAULT 0,
-      next_attempt INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS channel_message_scopes(chat_id TEXT NOT NULL,message_id TEXT NOT NULL,project_id TEXT NOT NULL,
-      PRIMARY KEY(chat_id,message_id),FOREIGN KEY(chat_id,message_id) REFERENCES channel_messages(chat_id,message_id) ON DELETE CASCADE);
-  `);
-  // This revision fences authorization and explicit history erasure. Preserve its stored value and hash shape so existing
-  // private memory and own tasks keep their owners; edits, recalls, roster updates and backfill never rotate it.
-  if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'context_revision')) store.db.exec('ALTER TABLE channel_chats ADD COLUMN context_revision INTEGER NOT NULL DEFAULT 1');
-  if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'type_verified')) store.db.exec('ALTER TABLE channel_chats ADD COLUMN type_verified INTEGER NOT NULL DEFAULT 0');
-  if (!store.all('PRAGMA table_info(channel_chats)').some(c => c.name === 'display_name')) store.db.exec("ALTER TABLE channel_chats ADD COLUMN display_name TEXT NOT NULL DEFAULT ''");
-  if (!store.all('PRAGMA table_info(channel_message_scopes)').some(c => c.name === 'fence')) store.db.exec('ALTER TABLE channel_message_scopes ADD COLUMN fence TEXT');
-  if (!store.all('PRAGMA table_info(channel_topic_summary_state)').some(c => c.name === 'dirty_revision')) store.db.exec('ALTER TABLE channel_topic_summary_state ADD COLUMN dirty_revision INTEGER NOT NULL DEFAULT 0');
-  mediaStorage(store);
-}
 
 /** Hard-boundary purge of all derived summaries (both legacy rolling and structured topic summaries) for one chat. */
-export function clearChatTopicSummaries(store: Store, chatId: string): void {
-  if (store.hasTable('channel_chat_summaries')) store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chatId);
-  if (store.hasTable('channel_topic_summaries')) store.run('DELETE FROM channel_topic_summaries WHERE chat_id=?', chatId);
-  if (store.hasTable('channel_topic_summary_state')) store.run('DELETE FROM channel_topic_summary_state WHERE chat_id=?', chatId);
+export async function clearChatTopicSummaries(store: Store, chatId: string): Promise<void> {
+  await channelRun(store, 'DELETE FROM channel_chat_summaries WHERE chat_id=?', chatId);
+  await channelRun(store, 'DELETE FROM channel_topic_summaries WHERE chat_id=?', chatId);
+  await channelRun(store, 'DELETE FROM channel_topic_summary_state WHERE chat_id=?', chatId);
 }
 
 /** Hard-boundary purge of all derived summaries belonging to a connector's chats. */
-export function clearConnectorTopicSummaries(store: Store, connectorId: string): void {
-  if (store.hasTable('channel_chat_summaries')) store.run('DELETE FROM channel_chat_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
-  if (store.hasTable('channel_topic_summaries')) store.run('DELETE FROM channel_topic_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
-  if (store.hasTable('channel_topic_summary_state')) store.run('DELETE FROM channel_topic_summary_state WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+export async function clearConnectorTopicSummaries(store: Store, connectorId: string): Promise<void> {
+  await channelRun(store, 'DELETE FROM channel_chat_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+  await channelRun(store, 'DELETE FROM channel_topic_summaries WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
+  await channelRun(store, 'DELETE FROM channel_topic_summary_state WHERE chat_id IN (SELECT id FROM channel_chats WHERE connector_id=?)', connectorId);
 }
 
 /** Marks only the topic summary shard(s) covering a changed or backfilled message for refresh, leaving other shards intact. */
-export function markTopicSummariesDirty(
+export async function markTopicSummariesDirty(
   store: Store,
   chatId: string,
   createdAt: number,
   messageId: string,
   reason: 'edited' | 'recalled' | 'backfill',
   now = Date.now(),
-): number {
+): Promise<number> {
   let affected = 0;
-  if (store.hasTable('channel_topic_summaries')) {
+  {
     // Match the exact (created_at, message_id) interval used by Phase A refresh and Phase B coverage so a same-millisecond
     // message outside [window_first_message_id, window_last_message_id] falls through to the state dirty range instead of
     // marking a window that cannot include it.
@@ -118,25 +55,25 @@ export function markTopicSummariesDirty(
     ];
     if (reason === 'recalled') {
       // A recall dirties every shard in the same summarization window so no sibling shard can retain recalled text.
-      affected = Number(store.run(
+      affected = Number((await channelRun(store,
         `UPDATE channel_topic_summaries
          SET needs_refresh=1, refresh_reason='recalled', dirty_at=max(coalesce(dirty_at, 0) + 1, ?)
          WHERE chat_id=? AND window_id IN (${windowSubquery})`,
         now, chatId, ...matchArgs,
-      ).changes);
+      )).changes);
     } else {
-      affected = Number(store.run(
+      affected = Number((await channelRun(store,
         `UPDATE channel_topic_summaries
          SET needs_refresh=1,
              refresh_reason=CASE WHEN refresh_reason='recalled' THEN 'recalled' ELSE ? END,
              dirty_at=max(coalesce(dirty_at, 0) + 1, ?)
          WHERE chat_id=? AND window_id IN (${windowSubquery})`,
         reason, now, chatId, ...matchArgs,
-      ).changes);
+      )).changes);
     }
   }
-  if ((reason === 'backfill' || reason === 'edited') && affected === 0 && store.hasTable('channel_topic_summary_state')) {
-    store.run(
+  if ((reason === 'backfill' || reason === 'edited') && affected === 0) {
+    await channelRun(store,
       `UPDATE channel_topic_summary_state
        SET dirty_from=CASE WHEN dirty_from IS NULL THEN ? ELSE min(dirty_from, ?) END,
            dirty_to=CASE WHEN dirty_to IS NULL THEN ? ELSE max(dirty_to, ?) END,
@@ -209,7 +146,7 @@ const sensitive = (message: StoredMessage): boolean =>
 /** Shared local visibility filter for `channel_messages` (scope and authorization fence). */
 export function ledgerVisibility(projects?: string[], fence?: string): { sql: string; args: string[] } {
   if (projects === undefined && fence === undefined) return { sql: '', args: [] };
-  const denied = projects === undefined ? '0' : projects.length ? 's.project_id NOT IN (' + projects.map(() => '?').join(',') + ')' : '1';
+  const denied = projects === undefined ? 'false' : projects.length ? 's.project_id NOT IN (' + projects.map(() => '?').join(',') + ')' : 'true';
   return {
     sql: ` AND NOT EXISTS(SELECT 1 FROM channel_message_scopes s WHERE s.chat_id=channel_messages.chat_id AND s.message_id=channel_messages.message_id AND (${denied}${fence !== undefined ? ' OR (s.fence IS NOT NULL AND s.fence<>?)' : ''}))`,
     args: [...(projects ?? []), ...(fence !== undefined ? [fence] : [])],
@@ -219,41 +156,51 @@ export function ledgerVisibility(projects?: string[], fence?: string): { sql: st
 /** Only local persistence and reads. This repository deliberately has no provider client. */
 export class ChannelLedger {
   constructor(readonly store: Store) {}
-  chat(event: ChannelEvent): Row {
-    const existing = this.store.get('SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
-      event.provider, event.app_id, event.installation_tenant, event.chat_id);
-    if (existing) {
-      // Recall events omit chat_type. Only an authenticated message establishes a private/group audience.
-      if(event.kind==='message'&&existing.type_verified&&existing.chat_type!==event.chat_type)fail(403,'channel_chat_type_changed');
-      const revive = existing.state === 'connector_deleted';
-      this.store.run('UPDATE channel_chats SET connector_id=?,last_received_at=?,chat_type=?,type_verified=?,state=?,context_revision=context_revision+? WHERE id=?',
-        event.connector_id, Date.now(),
-        event.kind==='message'?event.chat_type:existing.chat_type, event.kind==='message'?1:existing.type_verified,
-        revive ? 'active' : existing.state, revive ? 1 : 0, existing.id);
-      return this.store.get('SELECT * FROM channel_chats WHERE id=?', existing.id)!;
+  /**
+   * The chat row of an event, created on its first event, locked for the caller's transaction: events of one chat apply
+   * one after another. Two first events of a new chat race on the unique key; the loser updates the winner's row.
+   */
+  async chat(event: ChannelEvent): Promise<Row> {
+    const key = [event.provider, event.app_id, event.installation_tenant, event.chat_id], now = Date.now();
+    const find = () => channelGet(this.store, 'SELECT * FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=? FOR UPDATE', ...key);
+    let existing = await find();
+    if (!existing) {
+      const [created] = (await channelRun(this.store, `INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,created_at,last_received_at,type_verified)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,app_id,installation_tenant,chat_id) DO NOTHING RETURNING *`,
+        randomId(), ...key, event.chat_type, event.connector_id, now, now, event.kind==='message'?1:0)).rows;
+      if (created) { await this.schedule(created, 'chat', event.chat_id); return created; }
+      existing = (await find())!;
     }
-    const id = randomId();
-    this.store.run('INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,created_at,last_received_at,type_verified) VALUES(?,?,?,?,?,?,?,?,?,?)',
-      id, event.provider, event.app_id, event.installation_tenant, event.chat_id, event.chat_type, event.connector_id, Date.now(), Date.now(),event.kind==='message'?1:0);
-    const row = this.store.get('SELECT * FROM channel_chats WHERE id=?', id)!;
-    this.schedule(row, 'chat', event.chat_id);
-    return row;
+    // Recall events omit chat_type. Only an authenticated message establishes a private/group audience.
+    if(event.kind==='message'&&existing.type_verified&&existing.chat_type!==event.chat_type)fail(403,'channel_chat_type_changed');
+    const revive = existing.state === 'connector_deleted';
+    if (revive) await channelSourcesChanged(this.store);
+    return (await channelRun(this.store, 'UPDATE channel_chats SET connector_id=?,last_received_at=?,chat_type=?,type_verified=?,state=?,context_revision=context_revision+? WHERE id=? RETURNING *',
+      event.connector_id, now,
+      event.kind==='message'?event.chat_type:existing.chat_type, event.kind==='message'?1:existing.type_verified,
+      revive ? 'active' : existing.state, revive ? 1 : 0, existing.id)).rows[0]!;
   }
-  accept(event: ChannelEvent): Row | undefined {
+  /** Applies one inbound event to the ledger in one transaction (a savepoint of the caller's). */
+  async accept(event: ChannelEvent): Promise<Row | undefined> {
     if (!event.chat_id || event.kind === 'card') return;
-    const chat = this.chat(event);
+    return channelTransaction(this.store, () => this.apply(event));
+  }
+  private async apply(event: ChannelEvent): Promise<Row> {
+    const chat = await this.chat(event);
     if (event.kind === 'bot_added') {
-      this.store.run("UPDATE channel_chats SET state='active',revision=revision+1,context_revision=context_revision+1 WHERE id=?", chat.id);
-      this.resync(chat.id);
+      await channelRun(this.store, "UPDATE channel_chats SET state='active',revision=revision+1,context_revision=context_revision+1 WHERE id=?", chat.id);
+      if (chat.state !== 'active') await channelSourcesChanged(this.store);
+      await this.resync(chat.id);
     } else if (event.kind === 'audience_changed') {
       // Roster changes do not erase topic summaries or Pi sessions (#1508); only advance chat revision.
-      this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
+      await channelRun(this.store, 'UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
     } else if (['bot_removed', 'chat_archived'].includes(event.kind)) {
-      this.store.run('UPDATE channel_chats SET state=?,revision=revision+1,context_revision=context_revision+1 WHERE id=?', event.kind === 'chat_archived' ? 'archived' : 'removed', chat.id);
-      this.store.run("UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error=? WHERE chat_id=?", event.kind, chat.id);
-      clearChatTopicSummaries(this.store, chat.id);
+      await channelRun(this.store, 'UPDATE channel_chats SET state=?,revision=revision+1,context_revision=context_revision+1 WHERE id=?', event.kind === 'chat_archived' ? 'archived' : 'removed', chat.id);
+      await channelSourcesChanged(this.store);
+      await channelRun(this.store, "UPDATE channel_sync_jobs SET state='paused',lease_token=NULL,lease_until=0,last_error=? WHERE chat_id=?", event.kind, chat.id);
+      await clearChatTopicSummaries(this.store, chat.id);
     } else if (event.kind === 'message' || event.kind === 'message_recalled') {
-      this.merge(chat, { message_id: event.message_id, sender_id: event.actor_id, sender_tenant: event.actor_tenant,
+      await this.merge(chat, { message_id: event.message_id, sender_id: event.actor_id, sender_tenant: event.actor_tenant,
         sender_type: event.sender_type ?? 'user', message_type: event.message_type ?? 'text', created_at: event.created_at,
         updated_at: event.updated_at ?? event.created_at, content: event.content, command_text: event.command_text, mentions: event.mentions, raw_content: event.raw_content ?? JSON.stringify({ text: event.content }),
         parent_id: event.parent_id ?? '', root_id: event.root_id ?? '', thread_id: event.thread_id,
@@ -261,8 +208,8 @@ export class ChannelLedger {
     }
     return chat;
   }
-  merge(chat: Row, message: StoredMessage, source: 'live' | 'history'): boolean {
-    const old = this.store.get('SELECT * FROM channel_messages WHERE chat_id=? AND message_id=?', chat.id, message.message_id);
+  async merge(chat: Row, message: StoredMessage, source: 'live' | 'history'): Promise<boolean> {
+    const old = await channelGet(this.store, 'SELECT * FROM channel_messages WHERE chat_id=? AND message_id=? FOR UPDATE', chat.id, message.message_id);
     // Recall is permanent. A delayed page/event must never restore deleted content.
     if (old?.deleted) {
       // A recall may arrive first, without its sender or original timestamp. Late history
@@ -274,11 +221,11 @@ export class ChannelLedger {
         root_id: old.root_id || message.root_id, thread_id: old.thread_id || message.thread_id };
       if (Object.entries(metadata).every(([key, value]) => old[key] === value)) return false;
       const payload = this.store.secrets.open(old.payload, 'channel-message:' + chat.id + ':' + message.message_id);
-      this.store.run(`UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,message_type=?,created_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
+      await channelRun(this.store, `UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,message_type=?,created_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
         ...Object.values(metadata), this.store.secrets.seal({ ...payload, ...metadata, content: '', command_text: '', raw_content: '', mentions: [], deleted: true }, 'channel-message:' + chat.id + ':' + message.message_id), chat.id, message.message_id);
-      markTopicSummariesDirty(this.store, chat.id, metadata.created_at, message.message_id, 'recalled');
-      this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
-      if (metadata.thread_id) this.schedule(chat, 'thread', metadata.thread_id);
+      await markTopicSummariesDirty(this.store, chat.id, metadata.created_at, message.message_id, 'recalled');
+      await channelRun(this.store, 'UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
+      if (metadata.thread_id) await this.schedule(chat, 'thread', metadata.thread_id);
       return true;
     }
     if (message.created_at < chat.retained_after && !message.deleted) return false;
@@ -302,17 +249,17 @@ export class ChannelLedger {
           || nextSenderTenant !== String(old.sender_tenant) || nextSenderType !== String(old.sender_type)) {
           const mergedPayload = { ...oldPayload, updated_at: nextUpdatedAt, parent_id: nextParent, root_id: nextRoot, thread_id: nextThread,
             sender_id: nextSenderId, sender_tenant: nextSenderTenant, sender_type: nextSenderType };
-          this.store.run(`UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,updated_at=?,observed_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
+          await channelRun(this.store, `UPDATE channel_messages SET sender_id=?,sender_tenant=?,sender_type=?,updated_at=?,observed_at=?,parent_id=?,root_id=?,thread_id=?,payload=? WHERE chat_id=? AND message_id=?`,
             nextSenderId, nextSenderTenant, nextSenderType, nextUpdatedAt, Date.now(), nextParent, nextRoot, nextThread,
             this.store.secrets.seal(mergedPayload, 'channel-message:' + chat.id + ':' + message.message_id), chat.id, message.message_id);
         }
-        if (nextThread) this.schedule(chat, 'thread', nextThread);
+        if (nextThread) await this.schedule(chat, 'thread', nextThread);
         return false;
       }
     }
     const effectiveCreatedAt = old && message.deleted ? Number(old.created_at) : Number(data.created_at);
     const sealed = this.store.secrets.seal(data, 'channel-message:' + chat.id + ':' + message.message_id);
-    this.store.run(`INSERT INTO channel_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    await channelRun(this.store, `INSERT INTO channel_messages VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(chat_id,message_id) DO UPDATE SET sender_id=excluded.sender_id,sender_tenant=excluded.sender_tenant,
       sender_type=excluded.sender_type,message_type=excluded.message_type,created_at=excluded.created_at,updated_at=excluded.updated_at,
       observed_at=excluded.observed_at,source=excluded.source,parent_id=excluded.parent_id,root_id=excluded.root_id,
@@ -322,34 +269,38 @@ export class ChannelLedger {
       old && message.deleted ? old.message_type : data.message_type, effectiveCreatedAt,
       Math.max(data.updated_at, old?.updated_at ?? 0), Date.now(), source, data.parent_id || old?.parent_id || '',
       data.root_id || old?.root_id || '', data.thread_id || old?.thread_id || '', Number(data.deleted), Number(isSensitive), sealed);
-    mergeResources(this.store, chat, data, isSensitive);
+    await mergeResources(this.store, chat, data, isSensitive);
     if (data.deleted || old) {
-      this.store.run(`INSERT INTO channel_source_updates VALUES(?,?,(SELECT revision+1 FROM channel_chats WHERE id=?),?)
+      await channelRun(this.store, `INSERT INTO channel_source_updates VALUES(?,?,(SELECT revision+1 FROM channel_chats WHERE id=?),?)
         ON CONFLICT(chat_id,message_id) DO UPDATE SET revision=excluded.revision,observed_at=excluded.observed_at`, chat.id, data.message_id, chat.id, Date.now());
-      markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, data.deleted ? 'recalled' : 'edited');
+      await markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, data.deleted ? 'recalled' : 'edited');
       if (old && Number(old.created_at) !== effectiveCreatedAt) {
-        markTopicSummariesDirty(this.store, chat.id, Number(old.created_at), data.message_id, data.deleted ? 'recalled' : 'edited');
+        await markTopicSummariesDirty(this.store, chat.id, Number(old.created_at), data.message_id, data.deleted ? 'recalled' : 'edited');
       }
-      if (this.store.hasTable('channel_chat_summaries')) this.store.run('DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
+      await channelRun(this.store, 'DELETE FROM channel_chat_summaries WHERE chat_id=?', chat.id);
     } else if (source === 'history') {
-      markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, 'backfill');
+      await markTopicSummariesDirty(this.store, chat.id, effectiveCreatedAt, data.message_id, 'backfill');
     }
-    this.store.run('UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
-    if (message.thread_id) this.schedule(chat, 'thread', message.thread_id);
+    await channelRun(this.store, 'UPDATE channel_chats SET revision=revision+1 WHERE id=?', chat.id);
+    if (message.thread_id) await this.schedule(chat, 'thread', message.thread_id);
     return true;
   }
-  schedule(chat: Row, type: 'chat' | 'thread', container: string): void {
-    this.store.run(`INSERT OR IGNORE INTO channel_sync_jobs(id,chat_id,container_type,container_id,state,start_time,end_time,updated_at)
+  async schedule(chat: Row, type: 'chat' | 'thread', container: string): Promise<void> {
+    await channelRun(this.store, `INSERT OR IGNORE INTO channel_sync_jobs(id,chat_id,container_type,container_id,state,start_time,end_time,updated_at)
       VALUES(?,?,?,?,'pending',0,?,?)`, randomId(), chat.id, type, container, Math.ceil(Date.now() / 1000), Date.now());
   }
-  /** Explicit resync/reconnect work is separate from searches, and never resets an unfinished page cursor. */
-  resync(id: string, full = false): void {
-    const chat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'", id);
+  /**
+   * Explicit resync/reconnect work is separate from searches, and never resets an unfinished page cursor. A job that has
+   * no cursor yet starts again with the window of the request, even while its first page is being fetched: that page was
+   * asked for before the request, and taking over the lease keeps it from being committed as if it covered the request.
+   */
+  async resync(id: string, full = false): Promise<void> {
+    const chat = await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'", id);
     if (!chat) return fail(409, 'channel_chat_inactive');
-    this.store.transaction(() => {
-      this.schedule(chat, 'chat', chat.chat_id);
-      for (const job of this.store.all("SELECT * FROM channel_sync_jobs WHERE chat_id=? AND state IN ('complete','blocked','paused')", id)) {
-        this.store.run(`UPDATE channel_sync_jobs SET state='pending',page_token='',start_time=?,end_time=?,generation=generation+1,
+    await channelTransaction(this.store, async () => {
+      await this.schedule(chat, 'chat', chat.chat_id);
+      for (const job of await channelAll(this.store, "SELECT * FROM channel_sync_jobs WHERE chat_id=? AND (state IN ('complete','blocked','paused') OR page_token='') FOR UPDATE", id)) {
+        await channelRun(this.store, `UPDATE channel_sync_jobs SET state='pending',page_token='',start_time=?,end_time=?,generation=generation+1,
           pages=0,messages=0,attempts=0,next_attempt=0,last_error=NULL,lease_token=NULL,lease_until=0,updated_at=? WHERE id=?`,
           full || job.state !== 'complete' || job.container_type === 'thread' ? 0 : Math.max(0, job.covered_until - 60), Math.ceil(Date.now() / 1000), Date.now(), job.id);
       }
@@ -360,157 +311,169 @@ export class ChannelLedger {
    * covered, and so does each finished thread with a message since `since` (threads have no time bounds). Jobs still running,
    * blocked or paused are left alone, so a permanent history error is not retried on every catch-up.
    */
-  catchUp(id: string, since: number): void {
-    const chat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND state='active'", id);
+  async catchUp(id: string, since: number): Promise<void> {
+    const chat = await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND state='active'", id);
     if (!chat) return;
-    this.store.transaction(() => {
-      this.schedule(chat, 'chat', chat.chat_id);
-      const jobs = this.store.all(`SELECT * FROM channel_sync_jobs WHERE chat_id=? AND state='complete' AND (container_type='chat' OR container_id IN
+    await channelTransaction(this.store, async () => {
+      await this.schedule(chat, 'chat', chat.chat_id);
+      const jobs = await channelAll(this.store, `SELECT * FROM channel_sync_jobs WHERE chat_id=? AND state='complete' AND (container_type='chat' OR container_id IN
         (SELECT thread_id FROM channel_messages WHERE chat_id=? AND thread_id<>'' AND created_at>=?))`, id, id, since);
-      for (const job of jobs) this.store.run(`UPDATE channel_sync_jobs SET state='pending',page_token='',start_time=?,end_time=?,generation=generation+1,
+      for (const job of jobs) await channelRun(this.store, `UPDATE channel_sync_jobs SET state='pending',page_token='',start_time=?,end_time=?,generation=generation+1,
         pages=0,messages=0,attempts=0,next_attempt=0,last_error=NULL,lease_token=NULL,lease_until=0,updated_at=? WHERE id=?`,
         job.container_type === 'chat' ? Math.max(0, job.covered_until - 60) : 0, Math.ceil(Date.now() / 1000), Date.now(), job.id);
     });
   }
-  diagnostics(id: string): Json {
-    const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', id);
+  async diagnostics(id: string): Promise<Json> {
+    // One round trip: the chat with its connector, then its jobs with their completed ranges.
+    const chat = await channelGet(this.store, `SELECT h.*,c.enabled AS connector_enabled,c.app_id AS connector_app_id,c.installation_tenant AS connector_tenant
+      FROM channel_chats h LEFT JOIN channel_connectors c ON c.id=h.connector_id WHERE h.id=?`, id);
     if (!chat) return fail(404, 'channel_chat_not_found');
-    const jobs = this.store.all('SELECT * FROM channel_sync_jobs WHERE chat_id=? ORDER BY container_type,container_id', id);
+    const jobs = await channelAll(this.store, `SELECT j.*,(SELECT coalesce(json_agg(json_build_object('start_time',r.start_time,'end_time',r.end_time) ORDER BY r.generation),'[]')
+      FROM channel_sync_ranges r WHERE r.job_id=j.id) AS ranges FROM channel_sync_jobs j WHERE j.chat_id=? ORDER BY j.container_type,j.container_id`, id);
     const complete = jobs.length > 0 && jobs.every(j => j.state === 'complete');
-    const connector = this.store.get('SELECT * FROM channel_connectors WHERE id=?', chat.connector_id);
+    const connector = chat.connector_enabled === null ? undefined : { enabled: chat.connector_enabled, app_id: chat.connector_app_id, installation_tenant: chat.connector_tenant };
     const active = connector?.enabled && connector.app_id === chat.app_id && connector.installation_tenant === chat.installation_tenant;
     return { sync_state: chat.state !== 'active' ? chat.state : !active ? 'paused' : complete ? 'visible_range_complete' : jobs.some(j => j.state === 'blocked') ? 'blocked' : 'syncing',
       coverage: jobs.map(j => ({ container_type: j.container_type, container_id: j.container_id, state: j.state,
         from: j.start_time, to: j.covered_until, requested_to: j.end_time, pages: j.pages, messages: j.messages,
         next_attempt: j.next_attempt, last_error: j.last_error, lease_until: j.lease_until,
-        completed_ranges: this.store.all('SELECT start_time,end_time FROM channel_sync_ranges WHERE job_id=? ORDER BY generation', j.id) })),
+        completed_ranges: JSON.parse(String(j.ranges)) })),
       gaps: [...jobs.filter(j => j.state !== 'complete').map(j => ({ container_id: j.container_id, reason: j.last_error ?? 'sync_pending' })),
         { reason: 'platform_visibility_not_verified' }, { reason: 'message_edit_event_unavailable' },
         ...(jobs.some(j => j.container_type === 'thread') ? [{ reason: 'thread_time_boundary_unsupported' }] : []),
         ...(chat.retained_after ? [{ reason: 'retention', before: chat.retained_after }] : [])],
       retention: { days: chat.retention_days, policy: chat.retention_days === null ? 'hold_until_explicit_cleanup' : 'configured', retained_after: chat.retained_after } };
   }
-  retain(id: string, days: number | null, revision: number): Json {
+  async retain(id: string, days: number | null, revision: number): Promise<Json> {
     if (days !== null && (!Number.isSafeInteger(days) || days < 1 || days > 3650)) fail(400, 'channel_retention_invalid');
-    if (!this.store.run('UPDATE channel_chats SET retention_days=?,revision=revision+1 WHERE id=? AND revision=?', days, id, revision).changes) fail(409, 'channel_revision_conflict');
-    return this.diagnostics(id);
+    if (!(await channelRun(this.store, 'UPDATE channel_chats SET retention_days=?,revision=revision+1 WHERE id=? AND revision=?', days, id, revision)).changes) fail(409, 'channel_revision_conflict');
+    return await this.diagnostics(id);
   }
-  cleanup(id: string, before: number, revision: number): void {
+  /** Refuses before changing anything; settles once the removed conversations' files are gone. */
+  async cleanup(id: string, before: number, revision: number): Promise<void> {
     if (!Number.isSafeInteger(before) || before < 0 || before > Date.now()) fail(400, 'channel_retention_invalid');
     // Trajectory and encrypted resource files are removed only after the transaction commits: a later failure rolls the rows
     // back, and files of kept messages/conversations must not disappear with it.
     const removedConversations = new Set<string>();
     let removedResources: string[] = [];
-    this.store.transaction(() => {
-      const chat = this.store.get('SELECT * FROM channel_chats WHERE id=? AND revision=?', id, revision);
+    await channelTransaction(this.store, async () => {
+      const chat = await channelGet(this.store, 'SELECT * FROM channel_chats WHERE id=? AND revision=? FOR UPDATE', id, revision);
       if (!chat) return fail(409, 'channel_revision_conflict');
-      removedResources = this.store.all(
+      removedResources = (await channelAll(this.store,
         'SELECT r.id FROM channel_resources r JOIN channel_messages m ON m.chat_id=r.chat_id AND m.message_id=r.message_id WHERE m.chat_id=? AND m.created_at<?',
         id, before
-      ).map(row => String(row.id));
-      this.store.run('DELETE FROM channel_messages WHERE chat_id=? AND created_at<?', id, before);
-      clearChatTopicSummaries(this.store, id);
-      this.store.run('UPDATE channel_chats SET retained_after=max(retained_after,?),revision=revision+1,context_revision=context_revision+1 WHERE id=?', before, id);
+      )).map(row => String(row.id));
+      await channelRun(this.store, 'DELETE FROM channel_messages WHERE chat_id=? AND created_at<?', id, before);
+      await clearChatTopicSummaries(this.store, id);
+      await channelRun(this.store, 'UPDATE channel_chats SET retained_after=max(retained_after,?),revision=revision+1,context_revision=context_revision+1 WHERE id=?', before, id);
       // Inbox is an authorization receipt too. Keep trusted source IDs, erase the retained message body.
       const management=new Set<string>();
-      for (const row of this.store.all('SELECT * FROM channel_inbox WHERE connector_id=?', chat.connector_id)) {
+      for (const row of await channelAll(this.store, 'SELECT * FROM channel_inbox WHERE connector_id=?', chat.connector_id)) {
         const event = this.store.secrets.open(row.payload, 'channel-event:' + row.id);
         if(event.chat_id === chat.chat_id && event.installation_tenant === chat.installation_tenant && event.app_id === chat.app_id){
           if(row.context_revision!==null&&row.conversation_id)management.add(row.conversation_id);
-          if(Number(event.created_at)<before)this.store.run('UPDATE channel_inbox SET payload=? WHERE id=?', this.store.secrets.seal({ ...event, content: '', raw_content: '', command_text: '', mentions: [] }, 'channel-event:' + row.id), row.id);
+          if(Number(event.created_at)<before)await channelRun(this.store, 'UPDATE channel_inbox SET payload=? WHERE id=?', this.store.secrets.seal({ ...event, content: '', raw_content: '', command_text: '', mentions: [] }, 'channel-event:' + row.id), row.id);
         }
       }
-      // Personal management context is derived from the same local sources. Keep command audit/receipts.
-      for(const conversation of management){
-        this.store.run('DELETE FROM management_events WHERE message_id IN (SELECT id FROM management_messages WHERE conversation_id=?)',conversation);
-        for(const message of this.store.all('SELECT id,source_message FROM management_messages WHERE conversation_id=?',conversation))
-          this.store.run("UPDATE management_messages SET input=?,state=CASE WHEN state IN ('pending','running') THEN 'interrupted' ELSE state END WHERE id=?",
-            JSON.stringify({source_message:message.source_message,content:'本地保留范围已清理。'}),message.id);
-        this.store.run('UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL WHERE conversation_id=?',conversation);
-        removedConversations.add(conversation);
-      }
-      if(this.store.hasTable('channel_service_turns'))
-        this.store.run("UPDATE channel_service_turns SET reply=NULL,updated_at=CASE WHEN state='running' THEN ? ELSE updated_at END,state=CASE WHEN state='running' THEN 'interrupted' ELSE state END,error=CASE WHEN state='running' THEN 'conversation_history_cleaned' ELSE error END WHERE chat_id=?",Date.now(),id);
-      if(this.store.hasTable('channel_service_events')) this.store.run('DELETE FROM channel_service_events WHERE turn_id IN (SELECT id FROM channel_service_turns WHERE chat_id=?)', id);
-      if(this.store.hasTable('role_conversation_turns')){
-        this.store.run("UPDATE role_conversation_turns SET reply=NULL,updated_at=CASE WHEN state='running' THEN ? ELSE updated_at END,state=CASE WHEN state='running' THEN 'interrupted' ELSE state END,error=CASE WHEN state='running' THEN 'conversation_history_cleaned' ELSE error END WHERE conversation_id=?",Date.now(),id);
-        this.store.run('DELETE FROM role_conversation_events WHERE turn_id IN (SELECT id FROM role_conversation_turns WHERE conversation_id=?)',id);
-        this.store.run('DELETE FROM role_conversation_operations WHERE turn_id IN (SELECT id FROM role_conversation_turns WHERE conversation_id=?)',id);
-      }
-      if (this.store.hasTable('model_requests')) {
-        this.store.run('UPDATE model_requests SET request_snapshot=NULL,response_snapshot=NULL,request_ref=NULL,response_ref=NULL WHERE conversation_id=?', id);
-      }
+      // Personal management context is derived from the same local sources. Keep command audit/receipts. The conversations
+      // and the group's role conversation, with the request bodies the model ledger kept for them, are in PostgreSQL too:
+      // they are cleared in this transaction.
+      await clearManagementConversations(this.store, [...management]);
+      for (const conversation of management) removedConversations.add(conversation);
+      await channelRun(this.store, "UPDATE channel_service_turns SET reply=NULL,updated_at=CASE WHEN state='running' THEN ? ELSE updated_at END,state=CASE WHEN state='running' THEN 'interrupted' ELSE state END,error=CASE WHEN state='running' THEN 'conversation_history_cleaned' ELSE error END WHERE chat_id=?",Date.now(),id);
+      await channelRun(this.store, 'DELETE FROM channel_service_events WHERE turn_id IN (SELECT id FROM channel_service_turns WHERE chat_id=?)', id);
+      await cleanRoleConversation(this.store, id, Date.now());
       removedConversations.add(id);
-      for(const row of this.store.all('SELECT id,payload,state FROM channel_outbox WHERE connector_id=?',chat.connector_id)){
+      for(const row of await channelAll(this.store, 'SELECT id,payload,state FROM channel_outbox WHERE connector_id=?',chat.connector_id)){
         const payload=this.store.secrets.open(row.payload,'channel-outbox:'+row.id) as any;
         if(payload.event?.chat_id===chat.chat_id&&payload.event?.app_id===chat.app_id&&payload.event?.installation_tenant===chat.installation_tenant&&
           (payload.protection?.turn_id||payload.protection?.personal_chat===id||payload.event.created_at<before)){
           payload.event={...payload.event,content:'',raw_content:'',command_text:'',mentions:[]};payload.delivery.content={elements:[{tag:'div',text:{tag:'plain_text',content:'本地保留范围已清理。'}}]};
           payload.delivery.resources=[];
-          for(const part of this.store.all('SELECT part,state FROM channel_outbox_parts WHERE outbox_id=?',row.id))this.store.run('UPDATE channel_outbox_parts SET payload=?,state=? WHERE outbox_id=? AND part=?',
+          for(const part of await channelAll(this.store, 'SELECT part,state FROM channel_outbox_parts WHERE outbox_id=?',row.id))await channelRun(this.store, 'UPDATE channel_outbox_parts SET payload=?,state=? WHERE outbox_id=? AND part=?',
             this.store.secrets.seal({},'channel-outbox-part:'+row.id+':'+part.part),part.state==='sent'?'sent':'failed',row.id,part.part);
-          this.store.run('UPDATE channel_outbox SET payload=?,state=?,last_error=? WHERE id=?',this.store.secrets.seal(payload,'channel-outbox:'+row.id),row.state==='sent'?'sent':'failed','history_cleaned',row.id);
+          await channelRun(this.store, 'UPDATE channel_outbox SET payload=?,state=?,last_error=? WHERE id=?',this.store.secrets.seal(payload,'channel-outbox:'+row.id),row.state==='sent'?'sent':'failed','history_cleaned',row.id);
         }
       }
     });
-    // A failure here is recorded by the store's cleanup hook (channel.history_cleanup_failed) instead of escaping after
-    // the rows committed, the same way a project deletion records files it could not remove (#771).
-    for (const conversation of removedConversations) {
-      try { this.store.trajectories.remove({conversation_id: conversation}); }
-      catch (error) {
-        // Even a store failure here (a file system error inside the cleanup) must not undo the committed rows.
-        console.error('[ledger] history cleanup failed for ' + conversation + ':', error);
-        this.store.audit('system', 'channel.history_cleanup_failed', conversation, null);
-      }
-    }
     if (removedResources.length) {
       const removed = removeResourceFiles(this.store, removedResources);
       if (removed.failed) this.store.audit('system', 'channel.history_cleanup_failed', id, null);
     }
+    // A failure here is audited after the rows committed, the same way a project deletion records files it could not remove (#771).
+    await Promise.all([...removedConversations].map(async conversation => {
+      try { await this.store.trajectories.remove({ conversation_id: conversation }); }
+      catch (error) {
+        console.error('[ledger] history cleanup failed for ' + conversation + ':', error);
+        this.store.audit('system', 'channel.history_cleanup_failed', conversation, null);
+      }
+    }));
   }
-  private view(row:Row):Json {
+  /** Views of `rows`, with the incoming resources of every visible one read in one query. */
+  private async views(rows:Row[]):Promise<Json[]> {
+    const visible=rows.filter(row=>!row.deleted&&!row.sensitive), byMessage=new Map<string,Row[]>();
+    if(visible.length)for(const resource of await channelAll(this.store,`SELECT * FROM channel_resources WHERE (chat_id,message_id) IN
+      (SELECT * FROM unnest(?::text[],?::text[])) AND kind='incoming' ORDER BY id`,visible.map(row=>String(row.chat_id)),visible.map(row=>String(row.message_id)))){
+      const key=resource.chat_id+'\0'+resource.message_id;
+      byMessage.set(key,[...byMessage.get(key)??[],resource]);
+    }
+    return rows.map(row=>this.view(row,byMessage.get(row.chat_id+'\0'+row.message_id)??[]));
+  }
+  private view(row:Row,resources:Row[]):Json {
     const payload=this.store.secrets.open(row.payload,'channel-message:'+row.chat_id+':'+row.message_id);
-    // Older ledgers kept authenticated raw references only. Materialize their metadata on an authorized local read.
-    if(!row.deleted&&!row.sensitive)mergeResources(this.store,{id:row.chat_id},payload as unknown as StoredMessage,false);
     return {message_id:row.message_id,sender_id:row.sender_id,sender_tenant:row.sender_tenant,sender_type:row.sender_type,message_type:row.message_type,
       created_at:row.created_at,updated_at:row.updated_at,parent_id:row.parent_id,root_id:row.root_id,thread_id:row.thread_id,deleted:!!row.deleted,sensitive:!!row.sensitive,
       content:row.deleted?'[消息已撤回]':row.sensitive?'[敏感消息已隐藏]':String(payload.content),
       ...(!row.deleted&&!row.sensitive&&Array.isArray(payload.mentions)&&payload.mentions.length?{mentions:payload.mentions}:{}),
-      resources:row.deleted||row.sensitive?null:this.store.all("SELECT * FROM channel_resources WHERE chat_id=? AND message_id=? AND kind='incoming' ORDER BY id",row.chat_id,row.message_id).map(resource=>resourceMetadata(this.store,resource)),resource_state:row.message_type==='text'?'text':'scoped_resources'};
+      resources:row.deleted||row.sensitive?null:this.resources(row,payload,resources),resource_state:row.message_type==='text'?'text':'scoped_resources'};
   }
-  sourceVersion(id: string): number {
-    return Number(this.store.get('SELECT coalesce(max(revision),0) revision FROM channel_source_updates WHERE chat_id=?', id)!.revision);
+  /**
+   * A visible message's incoming resources. Older ledgers kept authenticated raw references only: an authorized read
+   * materializes their rows in the background and lists them as the pending rows it writes.
+   */
+  private resources(row:Row,payload:Json,rows:Row[]):Json[] {
+    const wanted=incomingResources(String(row.chat_id),{message_id:String(row.message_id),message_type:String(payload.message_type??row.message_type),raw_content:payload.raw_content as string});
+    const known=new Map(rows.map(resource=>[String(resource.id),resource]));
+    if(wanted.length===rows.length&&wanted.every(({id})=>known.has(id)))return rows.map(resource=>resourceMetadata(this.store,resource));
+    mergeResources(this.store,{id:row.chat_id},payload as unknown as StoredMessage,false)
+      .catch(error=>console.error('[ledger] materializing resources failed for '+row.chat_id+':'+row.message_id+':',error));
+    return wanted.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0).map(({id,ref})=>known.has(id)?resourceMetadata(this.store,known.get(id)!)
+      :{resource_id:id,message_id:row.message_id,name:ref.name,mime:null,size:null,state:'pending',kind:'incoming'});
+  }
+  async sourceVersion(id: string): Promise<number> {
+    return Number((await channelGet(this.store, 'SELECT coalesce(max(revision),0) revision FROM channel_source_updates WHERE chat_id=?', id))!.revision);
   }
   /** Changes carry current local projections only, never a second copy of the superseded body. */
-  sourceUpdates(id: string, projects?: string[], fence?: string): Json {
+  async sourceUpdates(id: string, projects?: string[], fence?: string): Promise<Json> {
     const visible = this.visibility(projects, fence);
-    return { revision: this.sourceVersion(id), notice: 'Messages listed here were recalled or edited. Do not quote or rely on their previous content. Recheck facts and existing write receipts before acting; never repeat a write because context was refreshed.',
-      messages: this.store.all(`SELECT channel_messages.* FROM channel_messages JOIN channel_source_updates u USING(chat_id,message_id)
-        WHERE chat_id=?${visible.sql} ORDER BY u.revision DESC LIMIT 40`, id, ...visible.args).map(row => {
-          const message = this.view(row), content = String(message.content ?? '');
+    const revision = await this.sourceVersion(id), rows = await channelAll(this.store, `SELECT channel_messages.* FROM channel_messages JOIN channel_source_updates u USING(chat_id,message_id)
+        WHERE chat_id=?${visible.sql} ORDER BY u.revision DESC LIMIT 40`, id, ...visible.args), views = await this.views(rows);
+    return { revision, notice: 'Messages listed here were recalled or edited. Do not quote or rely on their previous content. Recheck facts and existing write receipts before acting; never repeat a write because context was refreshed.',
+      messages: rows.map((row, i) => {
+          const message = views[i]!, content = String(message.content ?? '');
           return { ...message, content: content.slice(0, 3000), truncated: content.length > 3000,
             ...(content.length > 3000 ? { notice: 'Read the current full message with read_message_text.' } : {}), change: row.deleted ? 'recalled' : 'edited' };
         }) };
   }
   /** Incremental source updates strictly newer than `afterRevision`, ordered chronologically for Pi session injection (#1508). */
-  sourceUpdatesSince(id: string, afterRevision: number, projects?: string[], fence?: string, limit = 40): {
+  async sourceUpdatesSince(id: string, afterRevision: number, projects?: string[], fence?: string, limit = 40): Promise<{
     revision: number;
     through_revision: number;
     has_more: boolean;
     notice: string;
     messages: Json[];
-  } {
+  }> {
     const visible = this.visibility(projects, fence);
-    const currentRevision = this.sourceVersion(id);
-    const rows = this.store.all(
+    const currentRevision = await this.sourceVersion(id);
+    const rows = (await channelAll(this.store,
       `SELECT channel_messages.*, u.revision AS update_revision
        FROM channel_messages JOIN channel_source_updates u USING(chat_id,message_id)
        WHERE chat_id=? AND u.revision>?${visible.sql}
        ORDER BY u.revision ASC LIMIT ?`,
       id, afterRevision, ...visible.args, limit + 1,
-    );
+    ));
     const hasMore = rows.length > limit;
-    const slice = rows.slice(0, limit);
+    const slice = rows.slice(0, limit), views = await this.views(slice);
     const throughRevision = hasMore
       ? Number(slice.at(-1)!.update_revision)
       : Math.max(afterRevision, currentRevision);
@@ -519,8 +482,8 @@ export class ChannelLedger {
       through_revision: throughRevision,
       has_more: hasMore,
       notice: 'Messages listed here were recalled or edited since your last turn. Do not quote or rely on their previous content. Recheck facts and existing write receipts before acting.',
-      messages: slice.map(row => {
-        const message = this.view(row), content = String(message.content ?? '');
+      messages: slice.map((row, i) => {
+        const message = views[i]!, content = String(message.content ?? '');
         return {
           ...message,
           content: content.slice(0, 3000),
@@ -535,8 +498,8 @@ export class ChannelLedger {
   private visibility(projects?:string[],fence?:string):{sql:string;args:string[]} {
     return ledgerVisibility(projects, fence);
   }
-  query(id: string, query: MessageQuery = {}, projects?:string[],fence?:string): Json {
-    const diagnostics = this.diagnostics(id), limit = query.limit ?? 50;
+  async query(id: string, query: MessageQuery = {}, projects?:string[],fence?:string): Promise<Json> {
+    const diagnostics = await this.diagnostics(id), limit = query.limit ?? 50;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || [query.from, query.to].some(v => v !== undefined && (!Number.isSafeInteger(v) || v < 0)) ||
       query.keyword !== undefined && (typeof query.keyword !== 'string' || query.keyword.length > 200) || query.from !== undefined && query.to !== undefined && query.from > query.to) fail(400, 'invalid_pagination');
     if (query.direction !== undefined && query.direction !== 'older') fail(400, 'invalid_pagination');
@@ -559,12 +522,13 @@ export class ChannelLedger {
     let scanTime = after, scanId = afterId, exhausted = false;
     // Sealed text is searched in bounded batches; plaintext is never duplicated into a SQL index.
     while (messages.length <= limit) {
-      const batch = this.store.all(`SELECT * FROM channel_messages WHERE ${conditions.join(' AND ')}${visible.sql} AND
-        (created_at${comparison}? OR (created_at=? AND message_id${comparison}?)) ORDER BY created_at ${order},message_id ${order} LIMIT 200`, ...args,...visible.args, scanTime, scanTime, scanId);
+      const batch = (await channelAll(this.store, `SELECT * FROM channel_messages WHERE ${conditions.join(' AND ')}${visible.sql} AND
+        (created_at${comparison}? OR (created_at=? AND message_id${comparison}?)) ORDER BY created_at ${order},message_id ${order} LIMIT 200`, ...args,...visible.args, scanTime, scanTime, scanId));
       if (!batch.length) { exhausted = true; break; }
-      for (const row of batch) {
+      const views = await this.views(batch);
+      for (const [i, row] of batch.entries()) {
         scanTime = row.created_at; scanId = row.message_id;
-        const message=this.view(row),content=String(message.content);
+        const message=views[i]!,content=String(message.content);
         if (query.keyword && (row.sensitive || row.deleted || !content.toLocaleLowerCase().includes(query.keyword.toLocaleLowerCase()))) continue;
         messages.push(message);
         if (messages.length > limit) break;
@@ -578,74 +542,93 @@ export class ChannelLedger {
     return { chat_id: id, messages: items, next_cursor: cursor, has_more: more, ...diagnostics };
   }
   /** Bounded prompt windows and compaction use the same sealed local records as searches. */
-  recent(id: string, limit = 40, projects?:string[],fence?:string,excludePending=false): Json[] {
+  async recent(id: string, limit = 40, projects?:string[],fence?:string,excludePending=false): Promise<Json[]> {
     const visible=this.visibility(projects,fence);
-    return this.store.all(`SELECT * FROM channel_messages WHERE chat_id=?${visible.sql}${excludePending?this.pendingFilter():''} ORDER BY created_at DESC,message_id DESC LIMIT ?`,id,...visible.args,limit).reverse().map(row=>this.view(row));
+    return this.views((await channelAll(this.store, `SELECT * FROM channel_messages WHERE chat_id=?${visible.sql}${excludePending?this.pendingFilter():''} ORDER BY created_at DESC,message_id DESC LIMIT ?`,id,...visible.args,limit)).reverse());
   }
   private pendingFilter():string {
     return ` AND NOT EXISTS(SELECT 1 FROM channel_inbox i WHERE i.chat_ref=channel_messages.chat_id AND i.dedup_key='message:'||channel_messages.message_id AND i.state IN ('queued','merged'))`;
   }
-  before(id: string, boundary: Json, after?: Json, projects?:string[],fence?:string,excludePending=false): Json[] {
+  async before(id: string, boundary: Json, after?: Json, projects?:string[],fence?:string,excludePending=false): Promise<Json[]> {
     const visible=this.visibility(projects,fence);
-    return this.store.all(`SELECT * FROM channel_messages WHERE chat_id=?${visible.sql}${excludePending?this.pendingFilter():''} AND (created_at<? OR (created_at=? AND message_id<?))
+    return this.views(await channelAll(this.store, `SELECT * FROM channel_messages WHERE chat_id=?${visible.sql}${excludePending?this.pendingFilter():''} AND (created_at<? OR (created_at=? AND message_id<?))
       AND (created_at>? OR (created_at=? AND message_id>?)) ORDER BY created_at,message_id LIMIT 100`, id,
       ...visible.args,
-      Number(boundary.created_at), Number(boundary.created_at), String(boundary.message_id), Number(after?.created_at??-1),Number(after?.created_at??-1),String(after?.message_id??''))
-      .map(row => this.view(row));
+      Number(boundary.created_at), Number(boundary.created_at), String(boundary.message_id), Number(after?.created_at??-1),Number(after?.created_at??-1),String(after?.message_id??'')));
   }
   /** Chronological visible messages strictly after `(created_at, message_id)` for incremental Pi session feeding (#1508).
    * When more than `limit` messages arrived since the cursor, returns the newest `limit` messages in chronological order
    * along with the exact `omitted` count so the assistant always sees the latest context leading up to the current turn. */
-  after(
+  async after(
     id: string,
     cursor: { created_at: number; message_id: string },
     projects?: string[],
     fence?: string,
     excludePending = false,
     limit = 120,
-  ): { messages: Json[]; omitted: number } {
+  ): Promise<{ messages: Json[]; omitted: number }> {
     const visible = this.visibility(projects, fence);
     const pending = excludePending ? this.pendingFilter() : '';
     const where = `chat_id=?${visible.sql}${pending} AND (created_at>? OR (created_at=? AND message_id>?))`;
     const args = [id, ...visible.args, cursor.created_at, cursor.created_at, cursor.message_id];
-    const rows = this.store.all(
+    const rows = (await channelAll(this.store,
       `SELECT * FROM channel_messages WHERE ${where} ORDER BY created_at DESC, message_id DESC LIMIT ?`,
       ...args, limit + 1,
-    );
+    ));
     if (rows.length <= limit) {
-      return { messages: rows.reverse().map(row => this.view(row)), omitted: 0 };
+      return { messages: await this.views(rows.reverse()), omitted: 0 };
     }
-    const total = Number(this.store.get(`SELECT count(*) AS n FROM channel_messages WHERE ${where}`, ...args)?.n ?? rows.length);
+    const total = Number((await channelGet(this.store, `SELECT count(*) AS n FROM channel_messages WHERE ${where}`, ...args))?.n ?? rows.length);
     return {
-      messages: rows.slice(0, limit).reverse().map(row => this.view(row)),
+      messages: await this.views(rows.slice(0, limit).reverse()),
       omitted: Math.max(1, total - limit),
     };
   }
   /** Non-deleted, non-sensitive visible messages strictly after `(created_at, message_id)` for topic summarization. */
-  visibleAfter(
+  async visibleAfter(
     id: string,
     cursor: { created_at: number; message_id: string },
     projects?: string[],
     fence?: string,
     limit = 200,
-  ): Json[] {
+  ): Promise<Json[]> {
     const visible = this.visibility(projects, fence);
-    return this.store.all(
+    return this.views(await channelAll(this.store,
       `SELECT * FROM channel_messages
        WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
          AND (created_at>? OR (created_at=? AND message_id>?))
        ORDER BY created_at ASC, message_id ASC LIMIT ?`,
       id, ...visible.args, cursor.created_at, cursor.created_at, cursor.message_id, limit,
-    ).map(row => this.view(row));
+    ));
+  }
+  /** `visibleAfter` as PostgreSQL rows (message ids and times, no views), for a check inside a writer's transaction. */
+  async liveAfter(id: string, cursor: { created_at: number; message_id: string }, projects?: string[], fence?: string, limit = 200): Promise<Row[]> {
+    const visible = this.visibility(projects, fence);
+    return channelAll(this.store, `SELECT chat_id,message_id,created_at FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
+      AND (created_at>? OR (created_at=? AND message_id>?)) ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+      id, ...visible.args, cursor.created_at, cursor.created_at, cursor.message_id, limit);
+  }
+  /** `visibleInWindow` as PostgreSQL rows, for a check inside a writer's transaction. */
+  async liveInWindow(id: string, bounds: { fromTime: number; toTime: number; fromMessageId?: string; toMessageId?: string }, projects?: string[], fence?: string, limit = 400): Promise<Row[]> {
+    const visible = this.visibility(projects, fence), window = this.windowSql(bounds);
+    return channelAll(this.store, `SELECT chat_id,message_id,created_at FROM channel_messages WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
+      AND ${window.sql} ORDER BY created_at ASC, message_id ASC LIMIT ?`, id, ...visible.args, ...window.args, limit);
+  }
+  private windowSql(bounds: { fromTime: number; toTime: number; fromMessageId?: string; toMessageId?: string }): { sql: string; args: (string | number)[] } {
+    const lower = bounds.fromMessageId ? { sql: '(created_at>? OR (created_at=? AND message_id>=?))', args: [bounds.fromTime, bounds.fromTime, bounds.fromMessageId] }
+      : { sql: 'created_at>=?', args: [bounds.fromTime] };
+    const upper = bounds.toMessageId ? { sql: '(created_at<? OR (created_at=? AND message_id<=?))', args: [bounds.toTime, bounds.toTime, bounds.toMessageId] }
+      : { sql: 'created_at<=?', args: [bounds.toTime] };
+    return { sql: lower.sql + ' AND ' + upper.sql, args: [...lower.args, ...upper.args] };
   }
   /** Non-deleted, non-sensitive visible messages inside an inclusive window for dirty-shard refresh or backfill catch-up. */
-  visibleInWindow(
+  async visibleInWindow(
     id: string,
     bounds: { fromTime: number; toTime: number; fromMessageId?: string; toMessageId?: string },
     projects?: string[],
     fence?: string,
     limit = 400,
-  ): Json[] {
+  ): Promise<Json[]> {
     const visible = this.visibility(projects, fence);
     const lowerSql = bounds.fromMessageId
       ? '(created_at>? OR (created_at=? AND message_id>=?))'
@@ -659,12 +642,12 @@ export class ChannelLedger {
     const upperArgs = bounds.toMessageId
       ? [bounds.toTime, bounds.toTime, bounds.toMessageId]
       : [bounds.toTime];
-    return this.store.all(
+    return this.views(await channelAll(this.store,
       `SELECT * FROM channel_messages
        WHERE chat_id=? AND deleted=0 AND sensitive=0${visible.sql}
          AND ${lowerSql} AND ${upperSql}
        ORDER BY created_at ASC, message_id ASC LIMIT ?`,
       id, ...visible.args, ...lowerArgs, ...upperArgs, limit,
-    ).map(row => this.view(row));
+    ));
   }
 }

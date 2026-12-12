@@ -32,9 +32,9 @@ export function workspaceContext(plan: Pick<WorktreePlan, 'head_sha' | 'mode'>) 
 }
 
 // The worktree the system would give the task now.
-function systemChoice(workspace: Workspace, plan: WorktreePlan) {
+async function systemChoice(workspace: Workspace, plan: WorktreePlan) {
   if (plan.mode === 'read') {
-    const reuse = reusableWorktrees(workspace.store, String(workspace.task.repository_id), Number(workspace.task.generation), plan.head_sha).find(row => row.tree_sha === plan.tree_sha);
+    const reuse = (await reusableWorktrees(workspace.store, String(workspace.task.repository_id), Number(workspace.task.generation), plan.head_sha)).find(row => row.tree_sha === plan.tree_sha);
     if (reuse) return { action: 'use', worktree_id: reuse.id, mode: 'read' };
   }
   return { action: 'create', mode: plan.mode };
@@ -42,15 +42,19 @@ function systemChoice(workspace: Workspace, plan: WorktreePlan) {
 
 /** list_workspaces: the registry's worktrees of this computer, with what the runner sees in each now. */
 export async function listWorkspaces(workspace: Workspace) {
-  const { store, task } = workspace, plan = taskPlan(store, task), repo = String(task.repository_id);
+  const { store, task } = workspace, plan = await taskPlan(store, task), repo = String(task.repository_id);
   if (!plan) return { error: 'workspace_not_selectable', message: 'This task\'s workspace was prepared without the computer\'s git store; it cannot be chosen.' };
-  const rows = listWorktrees(store, repo, Number(task.generation));
+  const rows = await listWorktrees(store, repo, Number(task.generation));
   const inspected = rows.length ? await workspace.deliver({ type: 'workspace_worktree_inspect', worktree_ids: rows.map(row => row.id) }) : { worktrees: [] };
   const live = new Map<string, any>((Array.isArray(inspected?.worktrees) ? inspected.worktrees : []).map((entry: any) => [entry.worktree_id, entry]));
-  const held = taskWorktree(store, task);
+  const held = await taskWorktree(store, task);
+  // The holders' tasks, read once for every listed worktree.
+  const holderIds = [...new Set(rows.flatMap(row => row.holders.map(holder => String(holder.task_id))))];
+  const holderTasks = new Map((holderIds.length ? await store.pg.sql`SELECT id,kind,object_number,status FROM tasks WHERE id=ANY(${holderIds}::text[])` : [])
+    .map(row => [String(row.id), row]));
   return {
     task: { commit: plan.head_sha, tree_sha: plan.tree_sha, mode: plan.mode, holds: held ? { worktree_id: held.worktree_id, mode: held.mode } : null,
-      system_choice: held ? null : systemChoice(workspace, plan) },
+      system_choice: held ? null : await systemChoice(workspace, plan) },
     ...(inspected?.error ? { inspection: { error: inspected.error, detail: inspected.detail ?? null } } : {}),
     worktrees: rows.map(row => {
       const now = live.get(row.id), head = now?.head ?? row.head_sha, tree = now?.tree_sha ?? row.tree_sha;
@@ -59,7 +63,7 @@ export async function listWorkspaces(workspace: Workspace) {
         ...(now?.present === false ? { present: false } : { changed_count: now?.changed_count ?? null, ...(now?.changed?.length ? { changed: now.changed } : {}) }),
         last_used: now?.used_at ?? row.used_at,
         holders: row.holders.map(holder => {
-          const other = store.get('SELECT kind,object_number,status FROM tasks WHERE id=?', holder.task_id);
+          const other = holderTasks.get(String(holder.task_id));
           return { task_id: holder.task_id, kind: other?.kind ?? null, object_number: other?.object_number ?? null, mode: holder.mode, running: ['running', 'publishing'].includes(String(other?.status)), ...(holder.task_id === task.id ? { this_task: true } : {}) };
         }) };
     }) };

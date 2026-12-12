@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import ssh2 from 'ssh2';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { connectWs } from '../../../runner/wire-protocol.mjs';
@@ -628,7 +629,7 @@ test('relay 4s auto-poll transitions offline relay to online without manual refr
     expect(pairResp.status).toBe(200);
     const paired = await pairResp.json();
     // Mark offline so the editor opens in offline reconnect state and starts 4s auto-polling.
-    h.store.run("UPDATE compute_nodes SET status = 'offline' WHERE id = 'poll-relay-1'");
+    await seed(h.store, "UPDATE compute_nodes SET status = 'offline' WHERE id = 'poll-relay-1'");
 
     const createdTarget = await admin('/api/ssh-targets', 'POST', {
       alias: 'poll-target',

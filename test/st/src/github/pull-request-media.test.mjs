@@ -1,3 +1,4 @@
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
 import { once } from 'node:events';
@@ -6,13 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { blobSha, Redactor, sha } from '../../../../dist/agent/common.js';
-import { assertMediaOutsideCode, bytesMatch, collectPullRequestMedia, detectHostedMediaFormat, normalizeAssistantMediaPath, planMarkdownMedia, planPullRequestMedia, publishHostedMedia, publishPullRequestMedia, pullRequestSummaryForProgress } from '../../../../dist/github/pull-request-media.js';
+import { assertMediaOutsideCode, bytesMatch, collectPullRequestMedia, detectHostedMediaFormat, normalizeAssistantMediaPath, planMarkdownMedia, planPullRequestMedia, publishHostedMedia, preparePullRequestMedia, pullRequestSummaryForProgress } from '../../../../dist/github/pull-request-media.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
 import { hostedMediaUrl } from '../../../../dist/github/hosted-pr-media.js';
 import { githubWrite, githubWriteTool, scopedGithubWriteTool } from '../../../../dist/github/write.js';
 import { publishReviewDelivery, validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { harness } from '../../../fixtures/helpers.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { workspace as runWorkspace } from '../../../../runner/workspace.mjs';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAZkAAAAASUVORK5CYII=', 'base64');
@@ -44,18 +45,18 @@ test('rejects unselected, wrong Markdown type, unsupported and out-of-scope medi
   assert.doesNotThrow(() => assertMediaOutsideCode(['x.png'], diff, diff));
 });
 
-function database(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 1));
+async function database(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 1));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','1','a')");
   return store;
 }
 
 test('the publisher uses hosted media URLs, requires confirmed media and keeps existing lines on revision', async t => {
-  const store = database(t);
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES ('create','r','development.issue','publishing','Add screenshots',4),('revise','r','development.pr','publishing','Revise PR',7)");
-  const task = id => store.get('SELECT * FROM tasks WHERE id=?', id);
+  const store = await database(t);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number) VALUES ('create','r','development.issue','publishing','Add screenshots',4),('revise','r','development.pr','publishing','Revise PR',7)");
+  const task = id => copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
   const firstHead = 'a'.repeat(40), secondHead = 'b'.repeat(40), origin = 'https://files.example.test';
   const branch = 'bot/issue-4-create', fullName = 'fixture/r';
   const media = [{ source: '.tmp/shot.png', path: `${'e'.repeat(64)}.png` }, { source: '.tmp/demo.mp4', path: `${'f'.repeat(64)}.mp4` }];
@@ -114,7 +115,7 @@ test('runner reads only selected regular files in the task checkout', async t =>
   await writeFile(join(repo, 'large.png'), Buffer.alloc(5 * 1024 * 1024 + 1));
   await writeFile(join(repo, 'secret.png'), Buffer.concat([png, Buffer.from('sk-' + 'testOnlyCredential0123456789')]));
   const calls = [];
-  const workspace = { store: database(t), task: { repository_id: 'r' }, redactor: new Redactor(),
+  const workspace = { store: await database(t), task: { repository_id: 'r' }, redactor: new Redactor(),
     async deliver(request) {
       calls.push(request);
       try { return await runWorkspace({ ...request, workspace_id: id }, root); }
@@ -146,17 +147,17 @@ test('hosting issues independent random links with private bytes and exposes onl
   const monitoredPaths = [];
   const h = await harness(t, undefined, { stalls: { request(_method, path) { monitoredPaths.push(path); return () => {}; } } });
   const store = h.store;
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')");
-  store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,'{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','1','a')");
+  await store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
   const github = { store, repository: { id: 'r' }, redactor: new Redactor(), installationPermissions: { contents: 'write' },
     permissions: { contents: 'write', pull_requests: 'write' } };
   const video = Buffer.from('00000018667479706d70343200000000', 'hex');
-  const asset = (bytes, format) => ({ source: `asset.${format}`, path: `${sha(bytes)}.${format}`, blob: blobSha(bytes),
-    content: store.trajectories.putBlob(bytes.toString('base64'), 'r') });
-  const imageAsset = asset(png, 'png'), videoAsset = asset(video, 'mp4');
-  const hosted = publishPullRequestMedia(github, [imageAsset, imageAsset, videoAsset]);
-  const another = publishPullRequestMedia(github, [imageAsset]);
+  const asset = async (bytes, format) => ({ source: `asset.${format}`, path: `${sha(bytes)}.${format}`, blob: blobSha(bytes),
+    content: await store.trajectories.putBlob(bytes.toString('base64'), 'r') });
+  const imageAsset = await asset(png, 'png'), videoAsset = await asset(video, 'mp4');
+  const hosted = await (await preparePullRequestMedia(github, [imageAsset, imageAsset, videoAsset]))();
+  const another = await (await preparePullRequestMedia(github, [imageAsset]))();
   assert.equal(Object.keys(hosted.tokens).length, 2);
   const token = hosted.tokens[imageAsset.path], videoToken = hosted.tokens[videoAsset.path];
   assert.match(token, /^[a-f0-9]{64}$/);
@@ -164,8 +165,9 @@ test('hosting issues independent random links with private bytes and exposes onl
   assert.notEqual(token, videoToken);
   assert.notEqual(token, another.tokens[imageAsset.path]);
   assert.equal(hostedMediaUrl(hosted, imageAsset.path), `https://files.example.test/pr-media/${token}`);
-  assert.equal(store.get('SELECT COUNT(*) AS count FROM trajectory_blobs').count, 2);
-  assert.equal(store.get('SELECT token_hash FROM hosted_pr_media WHERE token_hash=?', token), undefined);
+  await store.trajectories.settle();
+  assert.equal((await store.pg.sql`SELECT count(*)::int AS count FROM trajectory_blobs`)[0].count, 2);
+  assert.equal(copyGet(store, 'SELECT token_hash FROM hosted_pr_media WHERE token_hash=?', token), undefined);
 
   const path = `/pr-media/${token}`;
   const image = await rawRequest(h.admin, path);
@@ -191,24 +193,24 @@ test('hosting issues independent random links with private bytes and exposes onl
   }
   assert.equal((await rawRequest(h.admin, path, 'POST')).status, 404);
   assert.deepEqual([...new Set(monitoredPaths)], ['/pr-media']);
-  store.run("INSERT INTO repositories VALUES('other','fixture/other','1','a')");
-  assert.throws(() => publishPullRequestMedia({ ...github, repository: { id: 'other' } }, [imageAsset]), { code: 'pull_request_media_corrupt' });
+  await seed(store, "INSERT INTO repositories VALUES('other','fixture/other','1','a')");
+  await assert.rejects(preparePullRequestMedia({ ...github, repository: { id: 'other' } }, [imageAsset]), { code: 'pull_request_media_corrupt' });
   github.permissions.contents = 'read';
-  assert.throws(() => publishPullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_permission' });
+  await assert.rejects(preparePullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_permission' });
   github.permissions.contents = 'write';
-  store.run("UPDATE settings SET value=? WHERE key='onboarding.public'", JSON.stringify({ origin: 'http://127.0.0.1' }));
-  assert.throws(() => publishPullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_origin_missing' });
-  store.run("DELETE FROM repositories WHERE id='r'");
+  await store.settings.set('onboarding.public', { origin: 'http://127.0.0.1' });
+  await assert.rejects(preparePullRequestMedia(github, [imageAsset]), { code: 'pull_request_media_origin_missing' });
+  await seed(store, "DELETE FROM repositories WHERE id='r'");
   assert.equal((await rawRequest(h.admin, path)).status, 404);
 });
 
 test('github_write and post_review attach hosted workspace media to Issue/PR comments and reviews', async t => {
   const h = await harness(t);
   const store = h.store;
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','10','a')");
-  store.run("INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
-  store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
+  await store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
 
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -234,7 +236,7 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
   const apiUrl = 'http://127.0.0.1:' + server.address().port;
-  const repository = store.get("SELECT * FROM repositories WHERE id='r'");
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
 
   const workspace = {
     store, task: { repository_id: 'r' }, redactor: new Redactor(),
@@ -270,7 +272,7 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
   assert.deepEqual(served.bytes, png);
 
   // Replay with same key returns cached response without re-collecting or minting another token.
-  const tokenCountBefore = store.get('SELECT COUNT(*) c FROM hosted_pr_media').c;
+  const tokenCountBefore = copyGet(store, 'SELECT COUNT(*) c FROM hosted_pr_media').c;
   const replay = await write({
     method: 'POST', path: '/issues/12/comments', key: 'shot-comment',
     body: { body: 'Verified UI:\n\n![Shot](workspace:.tmp/shot.png)' },
@@ -278,7 +280,7 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
   });
   assert.equal(replay.replayed, true);
   assert.equal(collectCalls, 1);
-  assert.equal(store.get('SELECT COUNT(*) c FROM hosted_pr_media').c, tokenCountBefore);
+  assert.equal(copyGet(store, 'SELECT COUNT(*) c FROM hosted_pr_media').c, tokenCountBefore);
 
   // 2. PR review via github_write supports media referenced in both review body and inline comment body.
   const reviewRes = await write({
@@ -298,9 +300,9 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
 
   // 4. post_review validation & publication with media.
   const now = new Date().toISOString();
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('rev-media','r','task.request','running','Review',?,7,?,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('rev-media','r','task.request','running','Review',?,7,?,?,?)",
     JSON.stringify({ generic: true, target: { type: 'pr', number: 7 } }), 'a'.repeat(40), now, now);
-  const reviewTask = store.get("SELECT * FROM tasks WHERE id='rev-media'");
+  const reviewTask = copyGet(store, "SELECT * FROM tasks WHERE id='rev-media'");
   const badReview = validateReviewDelivery(reviewTask, { pull_number: 7, summary: '![Shot](workspace:.tmp/shot.png)' });
   assert.equal(badReview.ok, false);
   assert.equal(badReview.error.error, 'pull_request_media_invalid');
@@ -316,22 +318,22 @@ test('github_write and post_review attach hosted workspace media to Issue/PR com
 
   // 5. Missing public origin refuses comment media cleanly without posting.
   const commentCountBefore = requests.filter(r => r.path === '/repos/fixture/r/issues/12/comments').length;
-  store.run("UPDATE settings SET value=? WHERE key='onboarding.public'", JSON.stringify({ origin: 'http://127.0.0.1' }));
+  await store.settings.set('onboarding.public', { origin: 'http://127.0.0.1' });
   assert.equal((await write({ method: 'POST', path: '/issues/12/comments', key: 'no-origin', body: { body: '![Shot](workspace:.tmp/shot.png)' }, media: ['.tmp/shot.png'] })).error, 'pull_request_media_origin_missing');
   assert.equal(requests.filter(r => r.path === '/repos/fixture/r/issues/12/comments').length, commentCountBefore);
 
   // Also check planMarkdownMedia & publishHostedMedia directly for issue-only permission.
   assert.equal(planMarkdownMedia(['a', '![x](workspace:.tmp/shot.png)'], ['.tmp/shot.png']).paths.length, 1);
-  store.run("UPDATE settings SET value=? WHERE key='onboarding.public'", JSON.stringify({ origin: 'https://files.example.test' }));
-  const hostedByIssuesOnly = publishHostedMedia({ store, repository: { id: 'r' }, redactor: new Redactor(), installationPermissions: { issues: 'write' }, permissions: { issues: 'write' } }, reviewMedia);
+  await store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
+  const hostedByIssuesOnly = await publishHostedMedia({ store, repository: { id: 'r' }, redactor: new Redactor(), installationPermissions: { issues: 'write' }, permissions: { issues: 'write' } }, reviewMedia);
   assert.ok(hostedMediaUrl(hostedByIssuesOnly, reviewMedia[0].path));
 });
 
 test('F1 caller isolation keeps task workspaces strictly repo-relative while assistant mode supports resource: and assistant paths', async t => {
-  const store = database(t);
-  store.run("INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
-  store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://files.example.test' }));
-  const repository = store.get("SELECT * FROM repositories WHERE id='r'");
+  const store = await database(t);
+  await seed(store, "INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
+  await store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
 
   // 1. Task workspace mode strictly refuses resource:, /tmp, ~/, ../, and workspace: prefixes.
   for (const [text, media] of [

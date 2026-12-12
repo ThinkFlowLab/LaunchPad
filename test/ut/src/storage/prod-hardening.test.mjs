@@ -5,16 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
-import { traceStorage } from '../../../../dist/tasks/trace.js';
-import { roleStorage } from '../../../../dist/roles/storage.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
-  loadDevelopmentCandidate,
-  loadDevelopmentCandidateMeta,
+  readDevelopmentCandidate,
   saveDevelopmentCandidate,
   stripPublishedCandidateBodies,
 } from '../../../../dist/storage/payloads.js';
-import { PayloadMigration } from '../../../../dist/storage/migration.js';
 import { deterministicCandidateIssues } from '../../../../dist/tasks/acceptance.js';
 import { readRelatedArtifact } from '../../../../dist/tasks/related.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
@@ -23,46 +19,20 @@ import { blobSha, Redactor, treeSha } from '../../../../dist/agent/common.js';
 import { workspace as runnerWorkspace } from '../../../../runner/workspace.mjs';
 import { validateCall } from '../../../../manager/project-runner-calls.mjs';
 import { Docker } from '../../../../manager/docker.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function makeStore(t) {
+async function makeStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'prod-hardening-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
-  traceStorage(store);
-  roleStorage(store);
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run('INSERT INTO repositories VALUES(?,?,?,?)', '101', 'fixture/repo', '1', 'a');
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t1','101','task.request',1,'running','model','s','{}','2026-01-01','2026-01-01')");
+  const store = await openStore(join(dir, 'control.sqlite'), Buffer.alloc(32, 7));
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, 'INSERT INTO repositories VALUES(?,?,?,?)', '101', 'fixture/repo', '1', 'a');
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t1','101','task.request',1,'running','model','s','{}','2026-01-01','2026-01-01')");
   return { dir, store };
 }
 
-test('task_runs indexes eliminate full table scans on operation_id, lease_scope, and role_instance_id (including legacy schema upgrades)', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'prod-hardening-upgrade-'));
-  const store = new Store(join(dir, 'control.sqlite'), Buffer.alloc(32, 8));
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  // Simulate an older database whose task_runs table predates role_instance_id, operation_id, and lease_scope.
-  store.db.exec('PRAGMA foreign_keys=OFF; DROP TABLE IF EXISTS task_runs;');
-  store.db.exec(`CREATE TABLE task_runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,kind TEXT NOT NULL,attempt INTEGER NOT NULL,status TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,summary TEXT,error_code TEXT,detail TEXT);`);
-  store.db.exec('PRAGMA foreign_keys=ON;');
-  traceStorage(store);
-  roleStorage(store);
-  const cols = new Set(store.all('PRAGMA table_info(task_runs)').map(r => String(r.name)));
-  assert.ok(cols.has('operation_id') && cols.has('lease_scope') && cols.has('role_instance_id'), 'upgrade adds missing columns before indexing');
-
-  const plan = sql => store.all(`EXPLAIN QUERY PLAN ${sql}`).map(r => String(r.detail)).join(' | ');
-  for (const [label, sql] of [
-    ['operation_id', "SELECT 1 FROM task_runs WHERE operation_id='op1'"],
-    ['lease_scope+status', "SELECT id FROM task_runs WHERE lease_scope='scope1' AND status='running'"],
-    ['role_instance_id', "SELECT id FROM task_runs WHERE role_instance_id='inst1'"],
-  ]) {
-    const detail = plan(sql);
-    assert.match(detail, /USING (?:COVERING )?INDEX/, `${label} must use an index, got: ${detail}`);
-    assert.doesNotMatch(detail, /^SCAN task_runs$/, `${label} must not full-scan task_runs`);
-  }
-});
-
-test('development_candidates externalizes large file arrays to blobs, preserves refs on metadata saves, strips bodies after publish, and migrates legacy rows', async t => {
-  const { store } = makeStore(t);
+test('development_candidates externalizes large file arrays to blobs, preserves refs on metadata saves, strips bodies after publish, and still reads legacy inline rows', async t => {
+  const { store } = await makeStore(t);
   const largeFiles = Array.from({ length: 60 }, (_, i) => ({
     path: `src/file-${i}.ts`,
     mode: '100644',
@@ -81,64 +51,52 @@ test('development_candidates externalizes large file arrays to blobs, preserves 
     skipped_files: [],
   };
 
-  saveDevelopmentCandidate(store, 't1', candidate, '101');
-  const storedRow = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't1').data));
+  await saveDevelopmentCandidate(store, 't1', candidate, '101');
+  const storedRow = JSON.parse(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', 't1').data));
   assert.equal(typeof storedRow.files?.$blob, 'string', 'files array is stored as a blob ref in SQLite');
   assert.equal(typeof storedRow.snapshot_files?.$blob, 'string', 'snapshot_files array is stored as a blob ref in SQLite');
   assert.equal(storedRow.base_sha, '3'.repeat(40), 'metadata remains directly readable in SQLite');
   assert.ok(JSON.stringify(storedRow).length < 2048, 'SQLite row stays compact');
 
-  const loaded = loadDevelopmentCandidate(store, 't1');
+  const loaded = await readDevelopmentCandidate(store, 't1', true);
   assert.equal(loaded.files.length, 60);
   assert.equal(loaded.files[0].base64, largeFiles[0].base64);
 
   // Updating metadata on the loaded object reuses the cached blob ref without rewriting the files blob.
   loaded.remote_sha = '4'.repeat(40);
-  saveDevelopmentCandidate(store, 't1', loaded, '101');
-  const afterMetaSave = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't1').data));
+  await saveDevelopmentCandidate(store, 't1', loaded, '101');
+  const afterMetaSave = JSON.parse(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', 't1').data));
   assert.equal(afterMetaSave.files.$blob, storedRow.files.$blob);
   assert.equal(afterMetaSave.remote_sha, '4'.repeat(40));
 
   // loadDevelopmentCandidateMeta returns scalar metadata without exposing raw {$blob} refs as arrays.
-  const meta = loadDevelopmentCandidateMeta(store, 't1');
+  const meta = await readDevelopmentCandidate(store, 't1');
   assert.equal(meta.base_sha, '3'.repeat(40));
   assert.equal(meta.files, undefined, 'meta reader strips externalized blob ref');
   assert.equal(meta.snapshot_files, undefined, 'meta reader strips externalized snapshot_files ref');
 
   // Shared content-addressed blob stays intact when another task strips its own published candidate bodies.
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t3','101','task.request',3,'running','model','s','{}','2026-01-01','2026-01-01')");
-  saveDevelopmentCandidate(store, 't3', { ...candidate, branch: 'bot/task-t3' }, '101');
-  const sharedRow = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't3').data));
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t3','101','task.request',3,'running','model','s','{}','2026-01-01','2026-01-01')");
+  await saveDevelopmentCandidate(store, 't3', { ...candidate, branch: 'bot/task-t3' }, '101');
+  const sharedRow = JSON.parse(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', 't3').data));
   assert.equal(sharedRow.snapshot_files.$blob, storedRow.snapshot_files.$blob, 'identical snapshot_files share the same content-addressed blob');
 
   // Stripping bodies after publication removes base64 while keeping manifest paths/shas and leaving shared blobs intact.
-  stripPublishedCandidateBodies(store, 't1', loaded, '101');
-  const stripped = loadDevelopmentCandidate(store, 't1');
+  await stripPublishedCandidateBodies(store, 't1', loaded, '101');
+  const stripped = await readDevelopmentCandidate(store, 't1', true);
   assert.equal(stripped.files.length, 60);
   assert.ok(stripped.files.every(f => f.base64 === undefined && typeof f.path === 'string' && typeof f.sha === 'string'));
-  const t3Loaded = loadDevelopmentCandidate(store, 't3');
+  const t3Loaded = await readDevelopmentCandidate(store, 't3', true);
   assert.equal(t3Loaded.files.length, 60);
   assert.equal(t3Loaded.files[0].base64, largeFiles[0].base64, 'other task sharing the blob still reads intact content');
   assert.equal(t3Loaded.snapshot_files.length, 60);
 
-  // Background PayloadMigration also externalizes legacy inline development_candidates rows.
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t2','101','task.request',2,'completed','done','s','{}','2026-01-01','2026-01-01')");
-  store.run('INSERT INTO development_candidates VALUES(?,?)', 't2', JSON.stringify(candidate));
-  const beforeLen = String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't2').data).length;
-  assert.ok(beforeLen > 10_000, 'legacy inline row starts large');
-
-  const migration = new PayloadMigration(store, { guard: null, pauseMs: 1, idleMs: 60_000 });
-  migration.start();
-  const deadline = Date.now() + 5_000;
-  while (String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't2').data).length >= 2048) {
-    assert.ok(Date.now() < deadline, 'PayloadMigration should externalize legacy development_candidates row');
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-  await migration.stop();
-
-  const migratedRaw = String(store.get('SELECT data FROM development_candidates WHERE task_id=?', 't2').data);
-  assert.ok(migratedRaw.length < 2048, 'legacy row shrunk to metadata + blob refs');
-  assert.equal(loadDevelopmentCandidate(store, 't2').files.length, 60);
+  // A legacy inline row (written before candidates kept their files in blobs) still reads as it is: nothing moves it
+  // after the move to PostgreSQL.
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES('t2','101','task.request',2,'completed','done','s','{}','2026-01-01','2026-01-01')");
+  await seed(store, 'INSERT INTO development_candidates VALUES(?,?)', 't2', JSON.stringify(candidate));
+  assert.ok(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', 't2').data).length > 10_000, 'legacy inline row stays large');
+  assert.equal((await readDevelopmentCandidate(store, 't2', true)).files.length, 60);
 });
 
 test('workspace_read honors max_bytes and skip_binary on disk and git commits, and spills/truncates >1MiB reads', async t => {
@@ -203,11 +161,11 @@ test('manager Docker.request retains 4 MiB default cap while allowing explicit f
 });
 
 test('Publisher.branch publishes an externalized candidate end-to-end and keeps SQLite row compact', async t => {
-  const { store } = makeStore(t);
+  const { store } = await makeStore(t);
   const taskId = 'a'.repeat(48);
   const branchName = 'bot/task-' + taskId;
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request',10,'publishing','publish','s','{}','2026-01-01','2026-01-01')", taskId);
-  store.run('INSERT INTO bot_branches VALUES(?,?,?)', '101', branchName, taskId);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,created_at,updated_at) VALUES(?,'101','task.request',10,'publishing','publish','s','{}','2026-01-01','2026-01-01')", taskId);
+  await seed(store, 'INSERT INTO bot_branches VALUES(?,?,?)', '101', branchName, taskId);
 
   const files = Array.from({ length: 40 }, (_, i) => {
     const content = Buffer.from(`export const value${i} = '${'x'.repeat(80)}';\n`);
@@ -228,8 +186,8 @@ test('Publisher.branch publishes an externalized candidate end-to-end and keeps 
     snapshot_files: [],
     skipped_files: [],
   };
-  saveDevelopmentCandidate(store, taskId, candidate, '101');
-  const storedBefore = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', taskId).data));
+  await saveDevelopmentCandidate(store, taskId, candidate, '101');
+  const storedBefore = JSON.parse(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', taskId).data));
   assert.equal(typeof storedBefore.files?.$blob, 'string', 'candidate files externalized before publish');
 
   let currentRef = null;
@@ -255,31 +213,31 @@ test('Publisher.branch publishes an externalized candidate end-to-end and keeps 
       throw new Error(`unexpected github call: ${method} ${reqPath}`);
     },
   };
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-  const loaded = loadDevelopmentCandidate(store, taskId);
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId);
+  const loaded = await readDevelopmentCandidate(store, taskId, true);
   const publisher = new Publisher(store, github, task, async () => {}, undefined, () => {});
   const publishedSha = await publisher.branch(loaded);
   assert.equal(publishedSha, commitSha);
   assert.equal(uploadedBlobs.size, 40, 'all 40 externalized blobs were uploaded to GitHub');
-  const storedAfter = JSON.parse(String(store.get('SELECT data FROM development_candidates WHERE task_id=?', taskId).data));
+  const storedAfter = JSON.parse(String(copyGet(store, 'SELECT data FROM development_candidates WHERE task_id=?', taskId).data));
   assert.equal(storedAfter.files.$blob, storedBefore.files.$blob, 'metadata save during branch publish reuses blob ref');
   assert.equal(storedAfter.remote_sha, commitSha);
 });
 
 test('readRelatedArtifact marks truncated >1 MiB workspace_read results as incomplete instead of complete: true', async t => {
-  const { store } = makeStore(t);
+  const { store } = await makeStore(t);
   const records = new TaskRecords(store);
   const rootId = 'r'.repeat(48), childId = 'c'.repeat(48), wsId = 'w'.repeat(48);
   const bigSha = '9'.repeat(40);
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,created_at,updated_at) VALUES(?,'101','task.request',1,'running','model','root','{}',?,1,'2026-01-01','2026-01-01')", rootId, 'a'.repeat(48));
-  store.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,created_at,updated_at) VALUES(?,'101','task.request',2,'running','model','child','{}',?,1,'2026-01-01','2026-01-01')", childId, wsId);
-  store.run("INSERT INTO task_children VALUES(?,?,'2026-01-01')", rootId, childId);
-  records.contract(rootId, { goal: 'root', scope: ['s'], criteria: ['c'], endpoint: 'artifact', completeness: 'explicit' });
-  records.contract(childId, { goal: 'child', scope: ['s'], criteria: ['c'], endpoint: 'artifact', completeness: 'explicit' });
-  const cand = records.submit(childId, [{ kind: 'code', reference: 'task:' + childId, version: '1'.repeat(40), content: { local_sha: '2'.repeat(40), files: [{ path: 'big.log', sha: bigSha }] } }], [], { summary: 'done' });
-  records.decide(childId, cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], criteria_results: [] }, 'completed', true);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,created_at,updated_at) VALUES(?,'101','task.request',1,'running','model','root','{}',?,1,'2026-01-01','2026-01-01')", rootId, 'a'.repeat(48));
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,created_at,updated_at) VALUES(?,'101','task.request',2,'running','model','child','{}',?,1,'2026-01-01','2026-01-01')", childId, wsId);
+  await seed(store, "INSERT INTO task_children VALUES(?,?,'2026-01-01')", rootId, childId);
+  await records.contract(rootId, { goal: 'root', scope: ['s'], criteria: ['c'], endpoint: 'artifact', completeness: 'explicit' });
+  await records.contract(childId, { goal: 'child', scope: ['s'], criteria: ['c'], endpoint: 'artifact', completeness: 'explicit' });
+  const cand = await records.submit(childId, [{ kind: 'code', reference: 'task:' + childId, version: '1'.repeat(40), content: { local_sha: '2'.repeat(40), files: [{ path: 'big.log', sha: bigSha }] } }], [], { summary: 'done' });
+  await records.decide(childId, cand.id, cand.revision, { outcome: 'pass', reason: 'ok', gaps: [], criteria_results: [] }, 'completed', true);
 
-  const task = store.get('SELECT * FROM tasks WHERE id=?', rootId);
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', rootId);
   const fakeManager = {
     async call(_m, _p, body) {
       if (body?.request?.type === 'workspace_read') {
@@ -297,7 +255,7 @@ test('readRelatedArtifact marks truncated >1 MiB workspace_read results as incom
 });
 
 test('acceptance preflight skips binary and oversized files without calling workspace_read, and bounds text reads', async t => {
-  const { store } = makeStore(t);
+  const { store } = await makeStore(t);
   const calls = [];
   const workspace = {
     async call(_key, req) {

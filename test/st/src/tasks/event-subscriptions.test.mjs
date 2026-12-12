@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,9 +15,9 @@ import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
-import { ingest } from '../../../../dist/app/webhook.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
-import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
+import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
+import { seed } from '../../../fixtures/store.mjs';
 import {
   executeTaskSubscriptionTool,
   matchWebhookSubscriptions,
@@ -25,6 +25,7 @@ import {
   resumeExpiredEventSubscriptions,
   taskEventSubscriptionsDetail,
 } from '../../../../dist/tasks/event-subscriptions.js';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // Exercise the real Manager dispatch loop for subscription fallback checks.
 configureDispatch(null);
@@ -128,6 +129,7 @@ async function createSubscriptionFixture(t, modelHandler) {
   await localManager.call('PUT', '/v1/projects/101');
   let engine;
   const h = await harness(undefined, localManager, store => ({
+    githubUrl: apiUrl,
     engine: engine = new TaskEngine(store, localManager, apiUrl, undefined, acceptanceFixture),
   }));
 
@@ -142,17 +144,15 @@ async function createSubscriptionFixture(t, modelHandler) {
 
   const { admin } = await setup(h);
   const acc = await account(admin, { name: 'app-1168', type: 'github_app', app_id: '77', private_key: privateKey, token: undefined });
-  const webhookSecret = acc.secret;
-  const ep = acc.endpoints[0];
   await repository(admin, acc.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: apiUrl + '/v1', api_key: 'test-model-key', model_name: 'fixture-model' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: model.id, task_concurrency: 1 });
-  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
-  saveConfiguration(
+  await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await saveConfiguration(
     h.store,
     '101',
     {
-      expected_revision: roleConfiguration(h.store, '101').revision,
+      expected_revision: (await liveRoleConfiguration(h.store, '101')).revision,
       enabled: true,
       roles: [
         { role_id: 'manager', harness_ref: { id: 'scripted' } },
@@ -165,42 +165,42 @@ async function createSubscriptionFixture(t, modelHandler) {
 
   const operator = { id: 'administrator', role: 'super_admin', repositories: [] };
   const commands = new TaskCommands(h.store);
-  const createTask = body => {
-    const { id } = commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', ...body });
-    authorizeKnowledgeTask(h.store, id);
-    engine.tick();
+  const createTask = async body => {
+    const { id } = await commands.api(operator, 'POST', new URL('http://local/api/tasks'), { repository_id: '101', ...body });
+    await authorizeKnowledgeTask(h.store, id);
+    await engine.tick();
     return id;
   };
 
   let seq = 0;
   const sendWebhook = async (event, payload) => {
-    const raw = Buffer.from(JSON.stringify({ repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } }, ...payload }));
-    const sig = 'sha256=' + createHmac('sha256', webhookSecret).update(raw).digest('hex');
-    return ingest(
-      h.store,
-      acc.id,
-      ep.id,
-      { 'x-github-delivery': `deliv-1168-${++seq}`, 'x-github-event': event, 'x-hub-signature-256': sig },
-      raw,
-      true,
-      apiUrl,
+    const { status, value, inbox } = await h.hook(
+      acc.path,
+      acc.secret,
+      `deliv-1168-${++seq}`,
+      { repository: { id: 101, full_name: 'fixture/project-101', owner: { id: 10 } }, ...payload },
+      { 'X-GitHub-Event': event },
     );
+    assert.equal(status, 200, JSON.stringify(value));
+    assert.equal(inbox?.state, 'completed', JSON.stringify({ inbox, value }));
+    return value;
   };
 
-  const waitFor = async (predicate, timeoutMs = 12000) => {
-    const deadline = Date.now() + timeoutMs;
+  const waitFor = async (id, expected, requireIdle = false) => {
+    const deadline = Date.now() + 12000;
     while (Date.now() < deadline) {
       if (state.handlerError) throw state.handlerError;
-      const value = await predicate();
-      if (value) return value;
-      engine.tick();
-      engine.dispatcher.tick();
+      // Keep the event loop available for the running task instead of copying the entire task table on every poll.
+      const [row] = await h.store.pg.sql`SELECT status FROM tasks WHERE id=${id}`;
+      if (row?.status === expected && (!requireIdle || !engine.active.has(id))) return;
+      if (!engine.active.has(id)) {
+        await engine.tick();
+        await engine.dispatcher.tick();
+      }
       await new Promise(r => setTimeout(r, 40));
     }
-    const snapshot = h.store.all('SELECT id,status,phase,error_code FROM tasks');
-    const logs = h.store.all('SELECT task_id,content FROM task_logs ORDER BY rowid DESC LIMIT 10');
-    const dispatchRows = h.store.all('SELECT * FROM dispatch_events');
-    throw new Error(`Timed out waiting for condition; tasks=${JSON.stringify(snapshot)} logs=${JSON.stringify(logs)} dispatch=${JSON.stringify(dispatchRows)}`);
+    const snapshot = await h.store.pg.sql`SELECT id,status,phase,error_code FROM tasks`;
+    throw new Error(`Timed out waiting for ${id} to reach ${expected}; tasks=${JSON.stringify(snapshot)}`);
   };
 
   return { h, admin, engine, state, headSha, createTask, sendWebhook, waitFor };
@@ -275,13 +275,13 @@ test('task registers subscribe_event, releases execution slot so another task ca
     };
   });
 
-  const taskA = f.createTask({
+  const taskA = await f.createTask({
     request: 'Dispatch CI and wait for workflow_run 7001',
     executor_role: 'test',
     contract: { goal: 'Wait for workflow_run 7001', scope: ['index.mjs'], criteria: ['Report CI outcome'], endpoint: 'report' },
   });
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskA)?.status === 'waiting_event');
+  await f.waitFor(taskA, 'waiting_event');
 
   // Task Detail API exposes the active subscription with hints, note and timeout_at
   const detailBefore = (await f.admin(`/api/tasks/${taskA}`)).value;
@@ -293,13 +293,13 @@ test('task registers subscribe_event, releases execution slot so another task ca
   assert.match(detailBefore.event_subscriptions[0].note, /7001/);
 
   // Prove slot release: repository task_concurrency is 1, yet Task B runs and completes while Task A waits!
-  const taskB = f.createTask({
+  const taskB = await f.createTask({
     request: 'Secondary quick check while Task A waits',
     executor_role: 'test',
     contract: { goal: 'Secondary quick check', scope: ['index.mjs'], criteria: ['Done'], endpoint: 'report' },
   });
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskB)?.status === 'completed');
-  assert.equal(f.h.store.get('SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
+  await f.waitFor(taskB, 'completed');
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
 
   // Non-terminal workflow_run.in_progress does NOT prematurely wake a completion subscription or queue Manager fallback
   const inProgressRes = await f.sendWebhook('workflow_run', {
@@ -307,9 +307,9 @@ test('task registers subscribe_event, releases execution slot so another task ca
     sender: { id: 9001, login: 'dept-bot[bot]', type: 'Bot' },
     workflow_run: { id: 7001, name: 'CI', path: '.github/workflows/ci.yml', status: 'in_progress', conclusion: null, head_sha: f.headSha, head_branch: 'main' },
   });
-  assert.equal(inProgressRes.response.subscriptions_matched, undefined);
-  assert.equal(inProgressRes.response.subscription_fallback_queued, undefined);
-  assert.equal(f.h.store.get('SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
+  assert.equal(inProgressRes.subscriptions_matched, undefined);
+  assert.equal(inProgressRes.subscription_fallback_queued, undefined);
+  assert.equal(copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', taskA)?.status, 'waiting_event');
 
   // Bot-dispatched workflow_run.completed matches directly even when sender.type === 'Bot'
   const completedRes = await f.sendWebhook('workflow_run', {
@@ -326,22 +326,22 @@ test('task registers subscribe_event, releases execution slot so another task ca
       html_url: 'https://github.invalid/101/actions/runs/7001',
     },
   });
-  assert.equal(completedRes.response.subscriptions_matched, 1);
+  assert.equal(completedRes.subscriptions_matched, 1);
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskA)?.status === 'completed');
-  const finalResult = JSON.parse(f.h.store.get('SELECT result FROM tasks WHERE id=?', taskA).result);
+  await f.waitFor(taskA, 'completed');
+  const finalResult = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', taskA).result);
   assert.match(finalResult.summary, /Woken by webhook_matched: conclusion=success/);
 
-  const subsAfter = taskEventSubscriptionsDetail(f.h.store, taskA);
+  const subsAfter = (await taskEventSubscriptionsDetail(f.h.store, taskA));
   assert.equal(subsAfter[0].state, 'matched');
   assert.equal(subsAfter[0].wake_reason, 'webhook_matched');
 
   // Durable task_history & TaskRecords.facts() expose event_subscribed and event_woken transparently
   const records = new TaskRecords(f.h.store);
-  const histTypes = records.tool(taskA, 'read_task_history', { offset: 0, limit: 20 }).observations.map(o => o.type);
+  const histTypes = (await records.tool(taskA, 'read_task_history', { offset: 0, limit: 20 })).observations.map(o => o.type);
   assert.ok(histTypes.includes('event_subscribed'), `read_task_history must include event_subscribed: ${JSON.stringify(histTypes)}`);
   assert.ok(histTypes.includes('event_woken'), `read_task_history must include event_woken: ${JSON.stringify(histTypes)}`);
-  const stepTypes = records.facts(taskA).recent_steps.map(s => s.type);
+  const stepTypes = (await records.facts(taskA)).recent_steps.map(s => s.type);
   assert.ok(stepTypes.includes('event_subscribed') && stepTypes.includes('event_woken'), `recent_steps must include event_subscribed & event_woken: ${JSON.stringify(stepTypes)}`);
 });
 
@@ -429,13 +429,13 @@ test('when webhook misses filter hints on a repository with active subscriptions
     };
   });
 
-  const taskId = f.createTask({
+  const taskId = await f.createTask({
     request: 'Wait for nightly workflow with imprecise name hint',
     executor_role: 'test',
     contract: { goal: 'Verify nightly', scope: ['index.mjs'], criteria: ['Verify'], endpoint: 'report' },
   });
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status === 'waiting_event');
+  await f.waitFor(taskId, 'waiting_event');
 
   // Webhook arrives with workflow name "Nightly E2E" (.github/workflows/e2e.yml) — misses 'imprecise-nightly-hint'!
   const res = await f.sendWebhook('workflow_run', {
@@ -450,14 +450,14 @@ test('when webhook misses filter hints on a repository with active subscriptions
       head_branch: 'main',
     },
   });
-  assert.equal(res.response.subscriptions_matched, undefined);
-  assert.equal(res.response.subscription_fallback_queued, 1);
+  assert.equal(res.subscriptions_matched, undefined);
+  assert.equal(res.subscription_fallback_queued, 1);
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status === 'completed');
+  await f.waitFor(taskId, 'completed');
   assert.equal(managerQueriedSubscriptions, true);
-  const result = JSON.parse(f.h.store.get('SELECT result FROM tasks WHERE id=?', taskId).result);
+  const result = JSON.parse(copyGet(f.h.store, 'SELECT result FROM tasks WHERE id=?', taskId).result);
   assert.equal(result.summary, 'Resumed via manager_assigned');
-  const sub = taskEventSubscriptionsDetail(f.h.store, taskId)[0];
+  const sub = (await taskEventSubscriptionsDetail(f.h.store, taskId))[0];
   assert.equal(sub.state, 'matched');
   assert.equal(sub.wake_reason, 'manager_assigned');
 });
@@ -523,41 +523,41 @@ test('expired timeout_at wakes waiting task with wake_reason="timeout" so agent 
     };
   });
 
-  const taskId = f.createTask({
+  const taskId = await f.createTask({
     request: 'Wait for run 7001 with timeout fallback',
     executor_role: 'test',
     contract: { goal: 'Check run 7001', scope: ['index.mjs'], criteria: ['Check'], endpoint: 'report' },
   });
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status === 'waiting_event');
+  // The run writes waiting_event before it ends; the sweep below passes over a task whose run is still active.
+  await f.waitFor(taskId, 'waiting_event', true);
 
   // Simulate missed webhook: run finished on GitHub, and subscription timeout_at elapsed
   f.state.workflowRun = { id: 7001, status: 'completed', conclusion: 'success', html_url: 'https://github.invalid/101/actions/runs/7001' };
-  const sub = taskEventSubscriptionsDetail(f.h.store, taskId)[0];
-  const woken = resumeExpiredEventSubscriptions(f.h.store, id => f.engine.active.has(id), sub.timeout_at + 1000);
+  const sub = (await taskEventSubscriptionsDetail(f.h.store, taskId))[0];
+  const woken = await resumeExpiredEventSubscriptions(f.h.store, id => f.engine.active.has(id), sub.timeout_at + 1000);
   assert.deepEqual(woken, [taskId]);
 
-  await f.waitFor(() => f.h.store.get('SELECT status FROM tasks WHERE id=?', taskId)?.status === 'completed');
+  await f.waitFor(taskId, 'completed');
   assert.equal(checkedGithubAfterTimeout, true);
-  assert.equal(taskEventSubscriptionsDetail(f.h.store, taskId)[0].state, 'timed_out');
-  const timeoutWoken = f.h.store.all("SELECT data FROM task_history WHERE task_id=? AND type='event_woken'", taskId).map(r => JSON.parse(r.data));
+  assert.equal((await taskEventSubscriptionsDetail(f.h.store, taskId))[0].state, 'timed_out');
+  const timeoutWoken = copyAll(f.h.store, "SELECT data FROM task_history WHERE task_id=? AND type='event_woken'", taskId).map(r => JSON.parse(r.data));
   assert.ok(timeoutWoken.some(e => e.wake_reason === 'timeout'), 'timeout wakeup must be recorded as event_woken with wake_reason="timeout"');
 });
 
 test('subscription cancel, terminal task trigger, retention pruning and deleteProjectRecords work cleanly (#1168)', async t => {
   const f = await createSubscriptionFixture(t, async () => ({ role: 'assistant', content: '{}' }));
-  f.h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-life','101','task.request','running','Lifecycle','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-life','101','task.request','running','Lifecycle','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
   );
-  const task = f.h.store.get("SELECT * FROM tasks WHERE id='t-life'");
+  const task = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-life'");
 
-  const s1 = executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
+  const s1 = await executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
     events: ['check_suite'],
     head_sha: f.headSha,
     release_slot: false,
     timeout_seconds: 120,
   });
-  const s2 = executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
+  const s2 = await executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', {
     events: ['issue_comment'],
     object_number: 12,
     release_slot: false,
@@ -567,27 +567,24 @@ test('subscription cancel, terminal task trigger, retention pruning and deletePr
   assert.equal(s2.subscribed, true);
 
   // Agent query & cancel
-  const listed = executeTaskSubscriptionTool(f.h.store, task, 'list_event_subscriptions', { state: 'active' });
+  const listed = await executeTaskSubscriptionTool(f.h.store, task, 'list_event_subscriptions', { state: 'active' });
   assert.equal(listed.subscriptions.length, 2);
-  const cancelled = executeTaskSubscriptionTool(f.h.store, task, 'cancel_event_subscription', { subscription_id: s1.subscription.id, reason: 'no longer needed' });
+  const cancelled = await executeTaskSubscriptionTool(f.h.store, task, 'cancel_event_subscription', { subscription_id: s1.subscription.id, reason: 'no longer needed' });
   assert.equal(cancelled.cancelled, true);
   assert.equal(cancelled.subscription.state, 'cancelled');
 
   // Genuine bot comment recorded in github_writes is ignored as self-echo, while a spoofed HTML comment marker from another user still matches!
   const realMarker = 'a1b2c3d4e5f60718293a4b5c';
-  f.h.store.run(
-    "INSERT INTO github_writes(id,scope,key,actor,repository_id,method,path,request_digest,marker,state,created_at,updated_at) VALUES('gw-1','task:t-life','k1','{}','101','POST','/issues/12/comments','{}',?,'sent','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-    realMarker,
-  );
+  await seed(f.h.store, "INSERT INTO github_writes(id,scope,key,actor,repository_id,method,path,request_digest,marker,state,created_at,updated_at) VALUES('gw-1','task:t-life','k1','{}','101','POST','/issues/12/comments','{}',?,'sent','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')", realMarker);
   assert.deepEqual(
-    matchWebhookSubscriptions(f.h.store, '101', 'issue_comment', {
+    (await matchWebhookSubscriptions(f.h.store, '101', 'issue_comment', {
       action: 'created',
       issue: { number: 12 },
       comment: { id: 901, user: { id: 9001, login: 'dept-bot' }, body: `Bot status\n<!-- dept-bot-write:${realMarker} -->` },
-    }, 'deliv-echo-1').matched,
+    }, 'deliv-echo-1')).matched,
     [],
   );
-  const spoofMatch = matchWebhookSubscriptions(f.h.store, '101', 'issue_comment', {
+  const spoofMatch = await matchWebhookSubscriptions(f.h.store, '101', 'issue_comment', {
     action: 'created',
     issue: { number: 12 },
     comment: { id: 902, user: { id: 777, login: 'alice' }, body: 'Spoofed marker <!-- dept-bot-write:deadbeefdeadbeefdeadbeef -->' },
@@ -595,27 +592,26 @@ test('subscription cancel, terminal task trigger, retention pruning and deletePr
   assert.deepEqual(spoofMatch.matched, [s2.subscription.id]);
 
   // Re-register one active subscription to verify terminal task status trigger cancels it automatically
-  executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', { events: ['issues'], object_number: 12, release_slot: false, timeout_seconds: 120 });
-  f.h.store.run("UPDATE tasks SET status='cancelled' WHERE id='t-life'");
-  const afterCancel = taskEventSubscriptionsDetail(f.h.store, 't-life');
+  await executeTaskSubscriptionTool(f.h.store, task, 'subscribe_event', { events: ['issues'], object_number: 12, release_slot: false, timeout_seconds: 120 });
+  await seed(f.h.store, "UPDATE tasks SET status='cancelled' WHERE id='t-life'");
+  const afterCancel = (await taskEventSubscriptionsDetail(f.h.store, 't-life'));
   assert.ok(afterCancel.some(row => row.state === 'cancelled' && row.wake_reason === 'task_cancelled'));
 
   // Retention pruning deletes old terminal rows while preserving active ones
-  f.h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-active','101','task.request','waiting_event','Active sub','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,created_at,updated_at) VALUES('t-active','101','task.request','waiting_event','Active sub','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
   );
-  executeTaskSubscriptionTool(
+  await executeTaskSubscriptionTool(
     f.h.store,
-    f.h.store.get("SELECT * FROM tasks WHERE id='t-active'"),
+    copyGet(f.h.store, "SELECT * FROM tasks WHERE id='t-active'"),
     'subscribe_event',
     { events: ['workflow_run'], release_slot: false, timeout_seconds: 600 },
   );
-  f.h.store.run("UPDATE event_subscriptions SET resolved_at='2025-01-01T00:00:00Z', updated_at='2025-01-01T00:00:00Z' WHERE task_id='t-life'");
-  const pruned = pruneEventSubscriptions(f.h.store, '101', '2026-01-01T00:00:00Z');
+  await seed(f.h.store, "UPDATE event_subscriptions SET resolved_at='2025-01-01T00:00:00Z', updated_at='2025-01-01T00:00:00Z' WHERE task_id='t-life'");
+  const pruned = (await pruneEventSubscriptions(f.h.store, '101', '2026-01-01T00:00:00Z'));
   assert.equal(pruned, 3);
-  assert.equal(taskEventSubscriptionsDetail(f.h.store, 't-active').length, 1);
+  assert.equal((await taskEventSubscriptionsDetail(f.h.store, 't-active')).length, 1);
 
   // Project deletion handles non-empty event_subscriptions without FK constraint errors
-  deleteProjectRecords(f.h.store, '101', { files: false });
-  assert.equal(f.h.store.get("SELECT count(*) AS n FROM event_subscriptions WHERE repository_id='101'").n, 0);
+  await removeProjectRecords(f.h.store, '101', { files: false });
+  assert.equal(copyGet(f.h.store, "SELECT count(*) AS n FROM event_subscriptions WHERE repository_id='101'").n, 0);
 });

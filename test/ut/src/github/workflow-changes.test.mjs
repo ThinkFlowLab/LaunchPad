@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Publisher } from '../../../../dist/github/publisher.js';
 import { blobSha, TaskError, treeSha } from '../../../../dist/agent/common.js';
 import { automaticState, explainFailure, failureCause } from '../../../../dist/agent/failures.js';
@@ -8,21 +8,21 @@ import {
   changedWorkflowPaths,
   isWorkflowPath,
 } from '../../../../dist/github/workflow-changes.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const shaOf = ch => ch.repeat(40);
 
-function publisherFixture(t, { taskInput = '{}', installationPermissions = null, permissions = {}, isAppInstallation = false, withPermissions, onRequest } = {}) {
-  const store = new Store(':memory:', Buffer.alloc(32, 9));
+async function publisherFixture(t, { taskInput = '{}', installationPermissions = null, permissions = {}, isAppInstallation = false, withPermissions, onRequest } = {}) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('t','r','task.development','running','fixture',?,1)",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/repo','1','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('t','r','task.development','running','fixture',?,1)",
     typeof taskInput === 'string' ? taskInput : JSON.stringify(taskInput),
   );
   const branch = 'bot/task-t';
-  store.run("INSERT INTO bot_branches VALUES('r',?,'t')", branch);
-  const task = store.get("SELECT * FROM tasks WHERE id='t'");
+  await seed(store, "INSERT INTO bot_branches VALUES('r',?,'t')", branch);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'");
   const requests = [];
   let head = null;
   const github = {
@@ -113,7 +113,7 @@ test('Publisher.branch requests workflows: write on demand for ordinary tasks to
   for (const scenario of cases) {
     const expectedTree = treeSha(scenario.files);
     const mintedScopes = [];
-    const f = publisherFixture(t, {
+    const f = await publisherFixture(t, {
       taskInput: {},
       installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' },
       permissions: { contents: 'write', issues: 'write', pull_requests: 'write' },
@@ -140,7 +140,7 @@ test('Publisher.branch requests workflows: write on demand for ordinary tasks to
       change_title: 'ci: update workflow',
       validation: { command: 'npm test', exit_code: 0 },
     };
-    f.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(candidate));
+    await seed(f.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(candidate));
     assert.equal(await f.publisher.branch(candidate), shaOf('c'), scenario.name);
     assert.deepEqual(mintedScopes, [{ contents: 'write', workflows: 'write' }], scenario.name);
     assert.ok(f.requests.every(req => req.token === 'minted-wf-token'), `${scenario.name}: git writes must use on-demand workflow token`);
@@ -165,7 +165,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
       withPermissions: async () => { throw new TaskError('github_http_422', 'failed', 'Unprocessable Entity'); },
     }],
   ]) {
-    const f = publisherFixture(t, { taskInput: {}, installationPermissions, permissions, ...extra });
+    const f = await publisherFixture(t, { taskInput: {}, installationPermissions, permissions, ...extra });
     const candidate = {
       files: [modWf],
       snapshot_files: [wfBase],
@@ -180,7 +180,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
       change_title: 'ci: update workflow',
       validation: { command: 'npm test', exit_code: 0 },
     };
-    f.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(candidate));
+    await seed(f.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(candidate));
     await assert.rejects(f.publisher.branch(candidate), error => {
       assert.equal(error.code, 'github_workflows_permission_missing', label);
       assert.equal(error.state, 'waiting_permission', label);
@@ -193,7 +193,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
 
   // Fallback for a non-App token (PAT) where installationPermissions is null and GitHub rejects POST /git/blobs or POST /git/trees with 403.
   for (const failPath of ['/git/blobs', '/git/trees']) {
-    const pat = publisherFixture(t, {
+    const pat = await publisherFixture(t, {
       taskInput: {},
       installationPermissions: null,
       permissions: {},
@@ -217,7 +217,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
       change_title: 'ci: update workflow',
       validation: { command: 'npm test', exit_code: 0 },
     };
-    pat.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(patCandidate));
+    await seed(pat.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(patCandidate));
     await assert.rejects(pat.publisher.branch(patCandidate), error => {
       assert.equal(error.code, 'github_workflows_permission_missing', failPath);
       assert.equal(error.state, 'waiting_permission', failPath);
@@ -228,7 +228,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
   }
 
   // A 422 raised by Git object creation inside pushBranch after on-demand token minting must preserve github_http_422.
-  const badTree = publisherFixture(t, {
+  const badTree = await publisherFixture(t, {
     taskInput: {},
     installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' },
     permissions: { contents: 'write', issues: 'write', pull_requests: 'write' },
@@ -254,7 +254,7 @@ test('Publisher.branch stops when App installation or token lacks workflows: wri
     change_title: 'ci: update workflow',
     validation: { command: 'npm test', exit_code: 0 },
   };
-  badTree.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(badTreeCandidate));
+  await seed(badTree.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(badTreeCandidate));
   await assert.rejects(badTree.publisher.branch(badTreeCandidate), error => {
     assert.equal(error.code, 'github_http_422');
     assert.equal(error.state, 'failed');
@@ -269,7 +269,7 @@ test('Publisher.branch publishes normally without extra token when workflow file
   const unchangedTree = treeSha([wfBase, codeNew]);
 
   let mintedUnchanged = 0;
-  const normal = publisherFixture(t, {
+  const normal = await publisherFixture(t, {
     taskInput: {},
     installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write' },
     permissions: { contents: 'write', issues: 'write', pull_requests: 'write' },
@@ -293,7 +293,7 @@ test('Publisher.branch publishes normally without extra token when workflow file
     change_title: 'fix: update app',
     validation: { command: 'npm test', exit_code: 0 },
   };
-  normal.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(normalCandidate));
+  await seed(normal.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(normalCandidate));
   assert.equal(await normal.publisher.branch(normalCandidate), shaOf('c'));
   assert.equal(mintedUnchanged, 0, 'unchanged workflows must not mint a workflows: write token');
   assert.ok(normal.requests.some(req => req.method === 'POST' && req.path === '/git/trees'));
@@ -302,7 +302,7 @@ test('Publisher.branch publishes normally without extra token when workflow file
   const modWf = { path: '.github/workflows/ci.yml', mode: '100644', sha: blobSha(modWfBytes), base64: modWfBytes.toString('base64') };
   const wfTree = treeSha([modWf]);
   let mintedAlready = 0;
-  const authorized = publisherFixture(t, {
+  const authorized = await publisherFixture(t, {
     taskInput: {},
     installationPermissions: { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' },
     permissions: { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write' },
@@ -326,7 +326,7 @@ test('Publisher.branch publishes normally without extra token when workflow file
     change_title: 'ci: update workflow',
     validation: { command: 'npm test', exit_code: 0 },
   };
-  authorized.store.run("INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(authorizedCandidate));
+  await seed(authorized.store, "INSERT INTO development_candidates VALUES('t',?)", JSON.stringify(authorizedCandidate));
   assert.equal(await authorized.publisher.branch(authorizedCandidate), shaOf('c'));
   assert.equal(mintedAlready, 0, 'token already holding workflows: write need not re-mint');
   assert.ok(authorized.requests.some(req => req.method === 'POST' && req.path === '/git/trees'));

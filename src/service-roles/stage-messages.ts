@@ -38,7 +38,7 @@ export async function stageMessage(
   post: (text: string, sequence: number, target?: ResolvedReplyTarget) => void | Promise<void>,
   redact: (value: string) => string,
   limit = stageMessageLimit,
-  resolveTarget?: (input: Json) => { target: ResolvedReplyTarget | null } | { error: string; detail: string },
+  resolveTarget?: (input: Json) => ({ target: ResolvedReplyTarget | null } | { error: string; detail: string }) | Promise<{ target: ResolvedReplyTarget | null } | { error: string; detail: string }>,
 ): Promise<Json> {
   const input = args && typeof args === 'object' && !Array.isArray(args) ? args as Json : null;
   const allowedKeys = resolveTarget ? new Set(['text', 'reply_to_message_id', 'thread_id', 'reply_in_thread']) : new Set(['text']);
@@ -46,7 +46,7 @@ export async function stageMessage(
     return { error: 'invalid_arguments', detail: `${sendMessageName} takes one non-empty text of at most ${maxChars} characters${resolveTarget ? ' (plus optional reply_to_message_id, thread_id, reply_in_thread)' : ''}.` };
   let target: ResolvedReplyTarget | undefined;
   if (resolveTarget) {
-    const resolved = resolveTarget(input);
+    const resolved = await resolveTarget(input);
     if ('error' in resolved) return resolved;
     target = resolved.target ?? undefined;
   }

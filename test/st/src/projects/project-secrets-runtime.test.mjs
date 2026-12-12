@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { channelFixture, boundGroup, repositoryAssistant } from '../../../fixtures/channel-fixture.mjs';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { createModelGatewayHub } from '../../../../dist/harness/model-gateway.js';
 import { secretAccess } from '../../../../dist/projects/secret-access.js';
 import { createProjectSecretEnvironment, updateProjectSecretEnvironment } from '../../../../dist/projects/secrets.js';
@@ -20,6 +20,7 @@ import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
 import { SecretBroker } from '../../../../runner/secret-broker.mjs';
 import { NodeModelProxy } from '../../../../manager/node-model-proxy.mjs';
+import { auditAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const botSecretBin = fileURLToPath(new URL('../../../../runner/bot-secret.mjs', import.meta.url));
 
@@ -105,7 +106,7 @@ test('Console REST API enforces config.write authorization, optimistic locking, 
     // Read-only GitHub member (tasks.read only, no config.write) is denied GET and POST with 403!
     Object.assign(f.state, { id: 9001, login: 'ro-member', owner: false, permission: 'read' });
     const roLogin = await f.login();
-    const roCred = session(f.h.store, roLogin.result.principal_id, roLogin.result.identity_id);
+    const roCred = await createSession(f.h.store, roLogin.result.principal_id, roLogin.result.identity_id);
     const roClient = async (path, method = 'GET', data) => {
       const r = await fetch(f.h.admin + path, {
         method,
@@ -129,7 +130,7 @@ test('Console REST API enforces config.write authorization, optimistic locking, 
     assert.equal(crossGet.status, 403);
 
     // Audit records never contain secret values.
-    const auditRows = f.h.store.all("SELECT * FROM audit WHERE action LIKE 'project_secret_env.%'");
+    const auditRows = (await auditAll(f.h.store, "SELECT * FROM audit WHERE action LIKE 'project_secret_env.%'"));
     assert.ok(auditRows.length >= 2);
     assert.ok(!JSON.stringify(auditRows).includes(secretPlaintext));
     assert.ok(!JSON.stringify(auditRows).includes('human_filled_secret_773311'));
@@ -152,7 +153,7 @@ test('Gateway /v1/secrets/*, SecretBroker SO_PEERCRED ancestor verification, bot
     await repository(admin, a.id, '202');
 
     const secretVal = 'prod_api_key_secret_99112233';
-    const env1 = createProjectSecretEnvironment(h.store, '101', {
+    const env1 = await createProjectSecretEnvironment(h.store, '101', {
       name: 'staging',
       description: 'Staging secrets',
       allow_untrusted_pr: false,
@@ -162,7 +163,7 @@ test('Gateway /v1/secrets/*, SecretBroker SO_PEERCRED ancestor verification, bot
         { name: 'PUBLIC_URL', is_secret: false, value: 'https://staging.example.com' },
       ],
     }, 'admin');
-    createProjectSecretEnvironment(h.store, '101', {
+    await createProjectSecretEnvironment(h.store, '101', {
       name: 'public-ci',
       allow_untrusted_pr: true,
       variables: [{ name: 'CI_FLAG', is_secret: false, value: 'enabled' }],
@@ -316,8 +317,8 @@ test('Gateway /v1/secrets/*, SecretBroker SO_PEERCRED ancestor verification, bot
     assert.match(untrustedAdd.stderr, /secret_untrusted_denied/);
 
     // Enabling allow_untrusted_pr on staging takes effect IMMEDIATELY without re-issuing grant!
-    const currentStaging = h.store.get("SELECT version FROM project_secret_environments WHERE id=?", env1.id);
-    updateProjectSecretEnvironment(h.store, '101', env1.id, { expected_version: currentStaging.version, allow_untrusted_pr: true }, 'admin');
+    const currentStaging = copyGet(h.store, "SELECT version FROM project_secret_environments WHERE id=?", env1.id);
+    await updateProjectSecretEnvironment(h.store, '101', env1.id, { expected_version: currentStaging.version, allow_untrusted_pr: true }, 'admin');
     const nowAllowed = await runCli(['get', 'staging', 'PUBLIC_URL'], { env: localEnv });
     assert.equal(nowAllowed.code, 0, nowAllowed.stderr);
     assert.equal(nowAllowed.stdout, 'https://staging.example.com');
@@ -510,7 +511,7 @@ test('Management assistant query/command and AssistantSecretProvider respect liv
         ],
       },
     });
-    const cmdRow = store.get('SELECT * FROM management_commands WHERE id=?', receipt.id);
+    const cmdRow = copyGet(store, 'SELECT * FROM management_commands WHERE id=?', receipt.id);
     assert.ok(!String(cmdRow.arguments).includes(secretInput));
     assert.ok(!String(cmdRow.result).includes(secretInput));
     assert.notEqual(cmdRow.parameter_hash, rawCandidateHash);
@@ -543,15 +544,15 @@ test('Management assistant query/command and AssistantSecretProvider respect liv
     await repositoryAssistant(f, { project_tasks: 'write', project_configuration: 'write' });
     const groupChat = await boundGroup(f, ['101'], 'oc_group_sec');
     const bindings = f.service.serviceBindings;
-    const binding = bindings.active(groupChat.id);
+    const binding = (await bindings.active(groupChat.id));
     assert.ok(binding, 'group binding should be active');
-    const groupActor = bindings.actor(binding, '101', ['tasks.read', 'config.write']);
-    assert.throws(
-      () => bindings.checkOperation(binding, 'list_project_secrets', false),
+    const groupActor = (await bindings.actor(binding, '101', ['tasks.read', 'config.write']));
+    await assert.rejects(
+      async () => bindings.checkOperation(binding, 'list_project_secrets', false),
       err => err.status === 403,
     );
-    assert.throws(
-      () => bindings.checkOperation(binding, 'project_secrets.add', true),
+    await assert.rejects(
+      async () => bindings.checkOperation(binding, 'project_secrets.add', true),
       err => err.status === 403,
     );
     await assert.rejects(
@@ -573,8 +574,8 @@ test('Management assistant query/command and AssistantSecretProvider respect liv
 
     // 3. AssistantSecretProvider with multi-project --project selection + live revocation on permission loss!
     loopback = await gateway.acquireLoopbackHandle();
-    const repo101 = store.get("SELECT id, full_name FROM repositories WHERE id='101'");
-    const repo202 = store.get("SELECT id, full_name FROM repositories WHERE id='202'");
+    const repo101 = copyGet(store, "SELECT id, full_name FROM repositories WHERE id='101'");
+    const repo202 = copyGet(store, "SELECT id, full_name FROM repositories WHERE id='202'");
     let authorizedProjects = [
       { id: String(repo101.id), full_name: String(repo101.full_name) },
       ...(repo202 ? [{ id: String(repo202.id), full_name: String(repo202.full_name) }] : []),

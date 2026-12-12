@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { promptEditor } from '../helpers/prompt-editor.mjs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
+import { seed, seedRoleHead } from '../../fixtures/store.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
 import { openRoleAdvanced, goRolePage, openRoleFormAdvanced } from '../helpers/open-role-advanced.mjs';
 import { consoleSave, compareWithServer, confirmDiscard, consoleSaveStatus } from '../helpers/console-save.mjs';
@@ -166,9 +167,10 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
   try{
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
     await admin('/api/repositories/101/roles','PUT',{expected_revision:0,enabled:true,roles:[]});
-    const config=JSON.parse(h.store.get("SELECT value FROM settings WHERE key='roles:101'").value);
+    const [head]=await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
+    const config=JSON.parse(head.config);
     config.roles.find(r=>r.role_id==='dev').permissions={repository:'read',commands:'deny',github:'none',issues:'allow',pull_request:'deny',submission:'deny'};
-    const raw=JSON.stringify(config);h.store.run("UPDATE settings SET value=? WHERE key='roles:101'",raw);
+    const raw=JSON.stringify(config);await seedRoleHead(h.store,'101',config);
     await page.goto(h.admin+'/#/projects/101/roles/dev');
     await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);
     await page.getByRole('button',{name:'登录',exact:true}).click();
@@ -178,7 +180,8 @@ test('旧权限明确显示原动作，保存其他字段保留授权，选择�
     const issues=page.getByLabel('dev Issue权限',{exact:true});
     await expect(issues).toHaveValue('custom');
     await expect(page.locator('.role-permissions')).toContainText('旧配置保留的能力：创建');
-    expect(h.store.get("SELECT value FROM settings WHERE key='roles:101'").value).toBe(raw);
+    const [unchanged]=await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
+    expect(unchanged.config).toBe(raw);
     await page.getByLabel('职责',{exact:true}).fill('保留旧授权');
     await consoleSave(page).click();
     await expect.poll(async()=>(await admin('/api/repositories/101/roles')).value.configuration.revision).toBe(2);
@@ -331,11 +334,11 @@ test.describe('retired-rules', () => {
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
       // The store as the previous version left it, then the upgrade.
-      h.store.run("DELETE FROM settings WHERE key='rules.bot_imported'"); h.store.run('DELETE FROM rule_imports'); h.store.run('DELETE FROM project_labels');
-      h.store.run('INSERT INTO repository_rule_sources VALUES(?,?,?,?)', '101', 'a'.repeat(40), JSON.stringify({
+      await h.store.settings.remove('rules.bot_imported'); await seed(h.store, 'DELETE FROM rule_imports'); await seed(h.store, 'DELETE FROM project_labels');
+      await seed(h.store, 'INSERT INTO repository_rule_sources VALUES(?,?,?,?)', '101', 'a'.repeat(40), JSON.stringify({
         '.bot/rules/labels.md': 'review_label: team-reviewed\n\n# Labels\nUse type/* labels.\n', '.bot/rules/pr-review.md': 'Review the public API first.\n',
         '.bot/computer.yaml': 'packages: [jq]\n', '.agents/skills/ci/SKILL.md': '---\ndescription: Diagnose the CI pipeline.\n---\n# CI\nRun the checks.\n' }), new Date().toISOString());
-      new RuleService(h.store);
+      await new RuleService(h.store).imported;
       // No console spec was saved: the imported computer fields are the project's spec until it is first saved.
       expect((await admin('/api/repositories/101/rules')).value.rules.computer.packages).toEqual(['jq']);
 
@@ -353,6 +356,8 @@ test.describe('retired-rules', () => {
       await page.getByLabel('检视标签', { exact: true }).fill('');
       await page.getByLabel('开发中标签', { exact: true }).fill('');
       await consoleSave(page).click();
+      // The save redraws the page after its reads are back (the flash marks the redraw); the notice is replaced by then.
+      await expect(page.locator('#project-page .flash')).toBeVisible();
       await expect.poll(async () => (await admin('/api/repositories/101/policy')).value.policy.review_label).toBe('');
       await expect.poll(async () => (await admin('/api/repositories/101/policy')).value.policy.developing_label).toBe('');
       await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => window.scrollTo(0, 0));
@@ -394,7 +399,7 @@ test.describe('standing-rules', () => {
     page.on('pageerror', error => errors.push(error.message));
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-      h.store.run(`INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,rule,attempts,created_at,decided_at)
+      await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,result,rule,attempts,created_at,decided_at)
         VALUES('ruled','101','ruled','issue.opened','github','issue',5,'Issue 打开：Parser drops the last line #5','{}','[]','decided','create','常设规则：新 Issue 交给 Issue 检视。','{"created":[],"continued":[],"declined":[]}','{"id":"issue-opened","revision":0}',1,'2026-11-16T10:00:00.000Z','2026-11-16T10:00:00.000Z')`);
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.goto(h.admin + '/#/projects/101/roles?tab=manager');

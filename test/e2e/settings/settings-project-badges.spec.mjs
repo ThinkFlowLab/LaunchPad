@@ -1,6 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 // #978: the settings project table gave 门禁 and 看板 columns less width than their chips need, and the table-scoped
 // white-space:nowrap (static/views.css:211, a ≥1280 rule) let the shared ellipsis (:234) cut「发布检查未完成」down to
@@ -79,10 +81,7 @@ test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换�
     expect(box.sh <= box.ch + 1, `${width} 行内容不溢出行高`).toBe(true);
   };
   try {
-    h.store.run(
-      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
-    );
+    await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
     for (const id of ['101', '202']) {
       await repository(admin, a.id, id);
       // A collecting board is a five-character state sentence, the same shape the issue saw truncated next to the
@@ -176,11 +175,11 @@ test.describe('settings-project-permission', () => {
 test.describe('trusted-organizations', () => {
   // #848: a super administrator trusts an organization in 全局设置 → 项目管理; its repository administrators then start their
   // own repositories from the project list.
-  const installed = (f, id, owner = '10', login = 'fixture') => {
+  const installed = async (f, id, owner = '10', login = 'fixture') => {
     const now = new Date().toISOString();
-    f.h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+    await seed(f.h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
       VALUES(?,?,'77',?,?,?,1,1,?)`, f.a.id, id, login + '/project-' + id, owner, login, now);
-    if (owner === '10') f.h.store.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77',?,?,'10','fixture',1,1,?)", id, 'fixture/project-' + id, now);
+    if (owner === '10') await seed(f.h.store, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77',?,?,'10','fixture',1,1,?)", id, 'fixture/project-' + id, now);
   };
   async function login(page, f, path) {
     await page.goto(f.h.admin + path);
@@ -192,7 +191,7 @@ test.describe('trusted-organizations', () => {
   test('a trusted organization lets its repository administrator start a repository; others still wait for a super administrator', async ({ page, browser }) => {
     const f = await identityFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
     try {
-      installed(f, '103'); installed(f, '105', '30', 'other-org'); f.state.accessible = ['101', '103'];
+      await installed(f, '103'); await installed(f, '105', '30', 'other-org'); f.state.accessible = ['101', '103'];
       const model = (await f.admin('/api/models', 'POST', { model_name: '共享模型 A', api_url: 'http://127.0.0.1:9/v1', api_key: 'fixture-key' })).value.model;
       // A GitHub repository admin (not an owner) sees 103 waiting for a super administrator.
       Object.assign(f.state, { id: 42, login: 'repo-admin', owner: false, permission: 'admin' });
@@ -230,7 +229,7 @@ test.describe('trusted-organizations', () => {
       await member.evaluate(() => api('/api/installations/103/activate', 'POST', {}));
       await member.goto(f.h.admin + '/#/projects');
       await expect(member.locator('[data-key="103"]').first()).toContainText('fixture/project-103');
-      expect({ ...f.h.store.get("SELECT enabled,capability_ceiling,development_enabled,model_id FROM policies WHERE repository_id='103'") }).toEqual({ enabled: 1, capability_ceiling: 'develop', development_enabled: 1, model_id: model.id });
+      expect({ ...copyGet(f.h.store, "SELECT enabled,capability_ceiling,development_enabled,model_id FROM policies WHERE repository_id='103'") }).toEqual({ enabled: 1, capability_ceiling: 'develop', development_enabled: 1, model_id: model.id });
 
       // An untrusted owner's repository: the super administrator's start dialog offers to trust it.
       await page.goto(f.h.admin + '/#/projects');
@@ -245,8 +244,8 @@ test.describe('trusted-organizations', () => {
       await page.locator('#activation-trust').getByRole('checkbox').check();
       await page.locator('#activation-form').getByRole('button', { name: '启动', exact: true }).click();
       await expect(page.locator('#activation-view')).not.toBeVisible();
-      expect({ ...f.h.store.get("SELECT owner_login,capability_ceiling FROM trusted_organizations WHERE owner_id='30'") }).toEqual({ owner_login: 'other-org', capability_ceiling: 'read' });
-      expect(f.h.store.get("SELECT capability_ceiling FROM policies WHERE repository_id='105'")?.capability_ceiling).toBe('read');
+      expect({ ...copyGet(f.h.store, "SELECT owner_login,capability_ceiling FROM trusted_organizations WHERE owner_id='30'") }).toEqual({ owner_login: 'other-org', capability_ceiling: 'read' });
+      expect(copyGet(f.h.store, "SELECT capability_ceiling FROM policies WHERE repository_id='105'")?.capability_ceiling).toBe('read');
       expect(errors).toEqual([]);
     } finally { await f.close(); }
   });

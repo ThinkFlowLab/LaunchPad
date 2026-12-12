@@ -2,7 +2,8 @@ import type { Store, Row } from '../storage/database.js';
 import { sha, stop, type Redactor } from '../agent/common.js';
 import type { Source } from './range.js';
 import { registerEventWork } from '../tasks/event-adapters.js';
-import { recordEvent, registerDispatchHook } from '../dispatch/store.js';
+import { recordEvent, registerPostgresDispatchHook } from '../dispatch/store.js';
+import { patchReleaseMetadata, readRelease } from './storage.js';
 
 const headings = ['Changes', 'Commits', 'Pull requests', 'Features', 'Fixes', 'Documentation', 'Tests', 'Other', '变更', '提交', '合并的 PR', '功能', '修复', '文档', '测试', '其他'];
 const escape = (value: string) => value.replace(/[\\`*_{}\[\]<>#!|]/g, '\\$&').replace(/[\r\n]/g, ' ');
@@ -16,9 +17,9 @@ export const builtinGroups = (input: Source[]): NoteGroup[] => [{ heading: 'Comm
  * was loaded at preflight, there is something to organize, and the work type is on with its release_notes write. Otherwise
  * (and when the Manager decides not to) the built-in rule lists the sources as they are.
  */
-export function notesUseModel(store: Store, row: Row, input: Source[]): boolean {
+export async function notesUseModel(store: Store, row: Row, input: Source[]): Promise<boolean> {
   const data = JSON.parse(row.data);
-  const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', row.repository_id);
+  const [policy] = await store.pg.sql`SELECT enabled FROM policies WHERE repository_id=${String(row.repository_id)}`;
   return ['repository', 'console'].includes(data.skill?.source) && input.length > 0 && !!policy?.enabled;
 }
 /** The model only groups verified sources: every source exactly once, under an allowed heading. */
@@ -50,9 +51,9 @@ export function renderNotes(row: Row, input: Source[], groups: NoteGroup[], reda
  * decision by the key and lists the sources with the built-in rule.
  */
 export const notesEventKey = (row: Row, input: Source[], attempt: number) => `${row.repository_id}:release.notes:${row.id}:${sha(JSON.stringify(input))}:${attempt}`;
-export function requestNotes(store: Store, row: Row, input: Source[], attempt: number): string {
+export async function requestNotes(store: Store, row: Row, input: Source[], attempt: number): Promise<string> {
   const key = `${row.id}:${sha(JSON.stringify(input))}:${attempt}`, eventKey = notesEventKey(row, input, attempt);
-  recordEvent(store, { repositoryId: row.repository_id, key: eventKey, type: 'release.manual', source: 'release', summary: `「发版本」页起草发行说明：${row.version}`,
+  await recordEvent(store, { repositoryId: row.repository_id, key: eventKey, type: 'release.manual', source: 'release', summary: `「发版本」页起草发行说明：${row.version}`,
     facts: { action: 'notes', release: { version: row.version, target_sha: row.target_sha }, sources: input.length },
     options: [{ id: 'notes', work: 'release.notes', title: `发行说明 ${row.version}`, default: true, hook: 'release.notes', ref: { release_id: row.id, key: eventKey },
       spec: { type: 'event', kind: 'release.notes', key, sha: row.target_sha, input: { release_id: row.id, sources: input }, summary: `发行说明 ${row.version}` } }] });
@@ -60,27 +61,23 @@ export function requestNotes(store: Store, row: Row, input: Source[], attempt: n
 }
 // The task the Manager starts is bound to the release in the same transaction, before it can run; a declined request
 // is read by the release worker from the event (notesDecision).
-registerDispatchHook('release.notes', {
-  created(store, task, ref: any) {
-    const row = store.get('SELECT data FROM project_releases WHERE id=?', ref.release_id);
-    if (row && JSON.parse(row.data).notes_event === ref.key) store.run('UPDATE project_releases SET data=? WHERE id=?', JSON.stringify({ ...JSON.parse(row.data), notes_task: task.id }), ref.release_id);
-  },
-  declined() {}
+registerPostgresDispatchHook('release.notes', async (store, action) => {
+  if (action.kind === 'created') await patchReleaseMetadata(store, String(action.ref.release_id), { notes_task: action.taskId },
+    (data, row) => row.stage === 'preparing_notes' && data.notes_event === action.ref.key);
 });
 /** The Manager's decision on a notes request: still deciding, a task, or declined (also when no event was written). */
-export function notesDecision(store: Store, eventKey: string): { state: 'pending' } | { state: 'task'; task_id: string } | { state: 'declined'; reason: string } | { state: 'failed'; reason: string } {
-  const event = store.get('SELECT state,decision,reason,result,error FROM dispatch_events WHERE event_key=?', eventKey);
+export async function notesDecision(store: Store, eventKey: string): Promise<{ state: 'pending' } | { state: 'task'; task_id: string } | { state: 'declined'; reason: string } | { state: 'failed'; reason: string }> {
+  const [event] = await store.pg.sql`SELECT state,decision,reason,result,error FROM dispatch_events WHERE event_key=${eventKey}`;
   if (!event) return { state: 'declined', reason: 'work_inactive' };
-  if (['pending', 'dispatching'].includes(event.state)) return { state: 'pending' };
-  if (event.state === 'failed') return { state: 'failed', reason: JSON.parse(event.error || '{}').code || 'dispatch_failed' };
-  const created = JSON.parse(event.result || '{}').created?.[0];
+  if (['pending', 'dispatching'].includes(String(event.state))) return { state: 'pending' };
+  if (event.state === 'failed') return { state: 'failed', reason: JSON.parse(String(event.error || '{}')).code || 'dispatch_failed' };
+  const created = JSON.parse(String(event.result || '{}')).created?.[0];
   return created ? { state: 'task', task_id: created } : { state: 'declined', reason: String(event.reason || '') };
 }
 
 registerEventWork('release.notes', {
   async prepare(store, _github, task, input) {
-    const row = store.get('SELECT * FROM project_releases WHERE id=? AND repository_id=?', input.release_id, task.repository_id);
-    if (!row || row.stage !== 'preparing_notes' || JSON.parse(row.data).notes_task !== task.id) return stop('release_record_changed', 'cancelled', '发行说明已不在等待这次整理。');
+    const row = await boundNotes(store, task, input);
     const data = JSON.parse(row.data);
     return { sha: row.target_sha, files: { 'sources.json': JSON.stringify(input.sources, null, 2), 'release-notes-skill.md': String(data.skill?.content ?? '') },
       contextFiles: [{ path: '../context/sources.json', content: `The ${input.sources.length} verified changes of this release: commits and merged pull requests with id, kind, title and url` },
@@ -88,10 +85,7 @@ registerEventWork('release.notes', {
       context: { release: { version: row.version, target_sha: row.target_sha, previous_tag: data.previous_tag || null }, headings,
         work_name: '发行说明', work_prompt: String(data.skill?.content ?? '') } };
   },
-  validate(store, task, input) {
-    const row = store.get('SELECT stage,data FROM project_releases WHERE id=?', input.release_id);
-    if (!row || row.stage !== 'preparing_notes' || JSON.parse(row.data).notes_task !== task.id) stop('release_record_changed', 'cancelled', '发行说明已不在等待这次整理。');
-  },
+  async validate(store, task, input) { await boundNotes(store, task, input); },
   describeRun(_store, _task, input) {
     return {
       roleLabel: 'release notes',
@@ -107,3 +101,16 @@ registerEventWork('release.notes', {
   checkResult(_store, _task, input, result) { checkGroups(result?.groups, input.sources); },
   finish(_store, _task, input, result) { return { groups: checkGroups(result?.groups, input.sources) }; }
 });
+
+async function boundNotes(store: Store, task: Row, input: any): Promise<Row> {
+  const row = await readRelease(store, String(input.release_id), String(task.repository_id));
+  if (row?.stage === 'preparing_notes') {
+    const data = JSON.parse(row.data);
+    if (data.notes_task === task.id) return row;
+    if (data.notes_event) {
+      const decision = await notesDecision(store, data.notes_event);
+      if (decision.state === 'task' && decision.task_id === task.id) return row;
+    }
+  }
+  return stop('release_record_changed', 'cancelled', '发行说明已不在等待这次整理。');
+}

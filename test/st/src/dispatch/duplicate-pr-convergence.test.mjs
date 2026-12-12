@@ -13,15 +13,17 @@ import { githubWrite } from '../../../../dist/github/write.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration, supplementalInstructions } from '../../../../dist/tasks/configuration.js';
-import { roleConfiguration, saveConfiguration } from '../../../../dist/roles/definition.js';
+import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { defaultPermissions } from '../../../../dist/roles/permissions.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { auditAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 configureDispatch(null);
 
 const HEAD_HUMAN = 'd'.repeat(40);
 const HEAD_BOT = 'e'.repeat(40);
 
-function seedDevTask(store, repoId, id, {
+async function seedDevTask(store, repoId, id, {
   status = 'running',
   objectNumber = 12,
   target = { type: 'issue', number: 12 },
@@ -30,18 +32,16 @@ function seedDevTask(store, repoId, id, {
   withClaimAndRun = false,
 } = {}) {
   const now = new Date().toISOString();
-  store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
      VALUES(?,?,'task.request',?,'model',?,?,?,?,1,?,?)`,
     id, repoId, status, summary, JSON.stringify({ generic: true, target, round: 1 }), objectNumber, headSha, now, now,
   );
-  setGrant(store, { id, repository_id: repoId }, ['pull_request'], 'role:manager', null);
-  captureTaskConfiguration(store, id);
+  await setGrant(store, { id, repository_id: repoId }, ['pull_request'], 'role:manager', null);
+  await captureTaskConfiguration(store, id);
   if (withClaimAndRun) {
-    store.run('INSERT INTO task_claims(task_id,repository_id,token,claimed_at) VALUES(?,?,?,?)', id, repoId, 'claim-' + id, now);
-    store.run('UPDATE tasks SET claim_token=? WHERE id=?', 'claim-' + id, id);
-    store.run(
-      `INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot)
+    await seed(store, 'INSERT INTO task_claims(task_id,repository_id,token,claimed_at) VALUES(?,?,?,?)', id, repoId, 'claim-' + id, now);
+    await seed(store, 'UPDATE tasks SET claim_token=? WHERE id=?', 'claim-' + id, id);
+    await seed(store, `INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot)
        VALUES(?,?,'task.request',1,1,?,'running','{}','{}')`,
       'run-' + id, id, now,
     );
@@ -57,9 +57,9 @@ test('Event Dispatch Manager uses list_project_tasks, read_project_task, and man
 
   // Create second repo 202 to verify strict cross-repository isolation.
   await repository(admin, a.id, '202');
-  seedDevTask(h.store, '202', 'other-repo-task', { status: 'running', objectNumber: 12, withClaimAndRun: true });
-  seedDevTask(h.store, '101', 'dev-12', { status: 'running', objectNumber: 12, withClaimAndRun: true });
-  seedDevTask(h.store, '101', 'done-12', { status: 'pr_opened', objectNumber: 12 });
+  await seedDevTask(h.store, '202', 'other-repo-task', { status: 'running', objectNumber: 12, withClaimAndRun: true });
+  await seedDevTask(h.store, '101', 'dev-12', { status: 'running', objectNumber: 12, withClaimAndRun: true });
+  await seedDevTask(h.store, '101', 'done-12', { status: 'pr_opened', objectNumber: 12 });
 
   const toolResults = [];
   let step = 0;
@@ -81,7 +81,7 @@ test('Event Dispatch Manager uses list_project_tasks, read_project_task, and man
   };
 
   // Human opens PR #50 linking Issue #12
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: {
@@ -100,7 +100,7 @@ test('Event Dispatch Manager uses list_project_tasks, read_project_task, and man
   await run();
 
   // Standing rule settled pull_request.opened; only issue.linked_pull_request called the Manager model.
-  const evPr = h.store.get("SELECT * FROM dispatch_events WHERE type='pull_request.opened'");
+  const evPr = copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='pull_request.opened'");
   assert.equal(evPr.state, 'decided');
   assert.equal(evPr.decision, 'create');
   assert.equal(JSON.parse(evPr.rule).id, 'pull-request-opened');
@@ -120,21 +120,21 @@ test('Event Dispatch Manager uses list_project_tasks, read_project_task, and man
   assert.equal(toolResults[7].status, 'cancelled');
 
   // Verify DB state after instructions -> pause -> cancel
-  const dev12 = h.store.get("SELECT * FROM tasks WHERE id='dev-12'");
+  const dev12 = copyGet(h.store, "SELECT * FROM tasks WHERE id='dev-12'");
   assert.equal(dev12.status, 'cancelled');
   assert.equal(dev12.error_code, 'manager_cancel');
   assert.equal(dev12.claim_token, null);
-  assert.equal(h.store.get("SELECT count(*) AS n FROM task_claims WHERE task_id='dev-12'").n, 0);
-  assert.equal(h.store.get("SELECT status,stop_reason FROM task_runs WHERE id='run-dev-12'").status, 'interrupted');
-  assert.equal(supplementalInstructions(h.store, dev12)[0], 'Check human PR #50 and stop cleanly if nothing new remains.');
-  assert.equal(h.store.get("SELECT count(*) AS n FROM review_updates WHERE task_id='dev-12'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) AS n FROM task_claims WHERE task_id='dev-12'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT status,stop_reason FROM task_runs WHERE id='run-dev-12'").status, 'interrupted');
+  assert.equal((await supplementalInstructions(h.store, dev12))[0], 'Check human PR #50 and stop cleanly if nothing new remains.');
+  assert.equal(copyGet(h.store, "SELECT count(*) AS n FROM review_updates WHERE task_id='dev-12'").n, 1);
 
   // Other repo task and terminal task remained untouched
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='other-repo-task'").status, 'running');
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='done-12'").status, 'pr_opened');
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='other-repo-task'").status, 'running');
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='done-12'").status, 'pr_opened');
 
   // Audit entries were recorded
-  const audits = h.store.all("SELECT action,resource_id FROM audit WHERE user_id='role:manager' ORDER BY rowid");
+  const audits = (await auditAll(h.store, "SELECT action,resource_id FROM audit WHERE user_id='role:manager' ORDER BY rowid"));
   assert.deepEqual(audits.map(r => [r.action, r.resource_id]), [
     ['task.instructions', 'dev-12'],
     ['task.pause', 'dev-12'],
@@ -149,7 +149,7 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
   assert.equal((await admin('/api/repositories/101/manager', 'PUT', { expected_revision: mgr.prompt.revision, standing_rules: builtinRules })).status, 200);
 
   // Mock GitHub API for github_read + github_write
-  const repoFull = h.store.get("SELECT full_name FROM repositories WHERE id='101'").full_name;
+  const repoFull = copyGet(h.store, "SELECT full_name FROM repositories WHERE id='101'").full_name;
   const ghCalls = [];
   const gh = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -202,18 +202,11 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
   // Seed open bot PR #30 with an active residual revision task + pending PR event queued after the linked-PR event
   const now = new Date().toISOString();
   const later = '2099-01-01T00:00:00.000Z';
-  seedDevTask(h.store, '101', 'bot-dev-30', { status: 'running', objectNumber: 12, target: { type: 'issue', number: 12 }, withClaimAndRun: true });
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',30,'3000','999','101','bot/issue-12',?,'bot-dev-30',0)", HEAD_BOT);
-  h.store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
-     VALUES('101',30,'open',0,'main',?,'Bot fix for #12',?,?)`,
-    HEAD_BOT, `https://github.com/${repoFull}/pull/30`, now,
-  );
-  h.store.run(
-    `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,created_at)
-     VALUES('ev-pending-pr30','101','101:pending-30','pull_request.updated','github','pr',30,'Pending update on bot PR #30','{}','[]','101:issue:12','pending',?)`,
-    later,
-  );
+  await seedDevTask(h.store, '101', 'bot-dev-30', { status: 'running', objectNumber: 12, target: { type: 'issue', number: 12 }, withClaimAndRun: true });
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',30,'3000','999','101','bot/issue-12',?,'bot-dev-30',0)", HEAD_BOT);
+  await seed(h.store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
+     VALUES('101',30,'open',0,'main',?,'Bot fix for #12',?,?)`, HEAD_BOT, `https://github.com/${repoFull}/pull/30`, now);
+
 
   let step = 0;
   state.message = () => {
@@ -237,7 +230,7 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
     return seq[step++];
   };
 
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: {
@@ -253,6 +246,11 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
     },
   }, 'deliv-human-dup'), 2);
 
+  await seed(h.store, `INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,thread_key,state,created_at)
+     VALUES('ev-pending-pr30','101','101:pending-30','pull_request.updated','github','pr',30,'Pending update on bot PR #30','{}','[]','101:issue:12','pending',?)`,
+    later,
+  );
+
   // Run Dispatcher with custom githubUrl
   const dispatcher = new Dispatcher(h.store, (store, ctx) => managerDecision(store, ctx, ghUrl));
   dispatcher.tick();
@@ -260,28 +258,25 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
 
   assert.ok(ghCalls.some(c => c.method === 'POST' && c.url.endsWith('/issues/30/comments')));
   assert.ok(ghCalls.some(c => c.method === 'PATCH' && c.url.endsWith('/pulls/30') && c.body?.state === 'closed'));
-  assert.equal(h.store.get("SELECT state FROM bot_pr_states WHERE repository_id='101' AND number=30").state, 'closed');
-  assert.equal(isBotPrOpen(h.store, '101', 30), false);
+  assert.equal(copyGet(h.store, "SELECT state FROM bot_pr_states WHERE repository_id='101' AND number=30").state, 'closed');
+  assert.equal(await isBotPrOpen(h.store, '101', 30), false);
 
   // Residual active task + claim + running run + pending PR dispatch event were all cleaned up automatically.
-  const dev30 = h.store.get("SELECT * FROM tasks WHERE id='bot-dev-30'");
+  const dev30 = copyGet(h.store, "SELECT * FROM tasks WHERE id='bot-dev-30'");
   assert.equal(dev30.status, 'cancelled');
   assert.equal(dev30.error_code, 'bot_pr_closed');
-  assert.equal(h.store.get("SELECT count(*) AS n FROM task_claims WHERE task_id='bot-dev-30'").n, 0);
-  assert.equal(h.store.get("SELECT status,stop_reason FROM task_runs WHERE id='run-bot-dev-30'").stop_reason, 'bot_pr_closed');
-  assert.equal(h.store.get("SELECT state,decision FROM dispatch_events WHERE id='ev-pending-pr30'").decision, 'ignore');
+  assert.equal(copyGet(h.store, "SELECT count(*) AS n FROM task_claims WHERE task_id='bot-dev-30'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT status,stop_reason FROM task_runs WHERE id='run-bot-dev-30'").stop_reason, 'bot_pr_closed');
+  assert.equal(copyGet(h.store, "SELECT state,decision FROM dispatch_events WHERE id='ev-pending-pr30'").decision, 'ignore');
 
   // Also verify self-close safety: when a task calls github_write to close its own bot PR, its own task_id is NOT killed mid-turn,
   // while another residual task on that PR IS cancelled.
-  seedDevTask(h.store, '101', 'self-caller-task', { status: 'running', objectNumber: 35, target: { type: 'pr', number: 35 }, withClaimAndRun: true });
-  seedDevTask(h.store, '101', 'other-pr35-task', { status: 'queued', objectNumber: 35, target: { type: 'pr', number: 35 } });
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',35,'3500','999','101','bot/issue-35',?,'self-caller-task',0)", HEAD_BOT);
-  h.store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
-     VALUES('101',35,'open',0,'main',?,'Bot PR #35','https://github.com/owner/repo/pull/35',?)`,
-    HEAD_BOT, now,
-  );
-  const repoRow = h.store.get("SELECT * FROM repositories WHERE id='101'");
+  await seedDevTask(h.store, '101', 'self-caller-task', { status: 'running', objectNumber: 35, target: { type: 'pr', number: 35 }, withClaimAndRun: true });
+  await seedDevTask(h.store, '101', 'other-pr35-task', { status: 'queued', objectNumber: 35, target: { type: 'pr', number: 35 } });
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',35,'3500','999','101','bot/issue-35',?,'self-caller-task',0)", HEAD_BOT);
+  await seed(h.store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
+     VALUES('101',35,'open',0,'main',?,'Bot PR #35','https://github.com/owner/repo/pull/35',?)`, HEAD_BOT, now);
+  const repoRow = copyGet(h.store, "SELECT * FROM repositories WHERE id='101'");
   const closed = await githubWrite({
     store: h.store,
     repository: repoRow,
@@ -293,8 +288,8 @@ test('Manager compares open bot PR against human PR, closes duplicate bot PR via
     tier: () => 'merge',
   }, { method: 'PATCH', path: '/pulls/35', body: { state: 'closed' }, key: 'self-close-35' });
   assert.equal(closed.status, 200, JSON.stringify(closed));
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='self-caller-task'").status, 'running', 'calling task itself stays running until submit_report');
-  assert.equal(h.store.get("SELECT status,error_code FROM tasks WHERE id='other-pr35-task'").error_code, 'bot_pr_closed');
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='self-caller-task'").status, 'running', 'calling task itself stays running until submit_report');
+  assert.equal(copyGet(h.store, "SELECT status,error_code FROM tasks WHERE id='other-pr35-task'").error_code, 'bot_pr_closed');
 });
 
 test('idle repo incurs zero Manager model calls on pull_request.opened and project_tasks=read withholds manage_task', async t => {
@@ -303,7 +298,7 @@ test('idle repo incurs zero Manager model calls on pull_request.opened and proje
   assert.equal((await admin('/api/repositories/101/manager', 'PUT', { expected_revision: mgr.prompt.revision, standing_rules: builtinRules })).status, 200);
 
   // 1) Idle repo: zero Manager calls on human PR with Closes #99
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: {
@@ -315,18 +310,18 @@ test('idle repo incurs zero Manager model calls on pull_request.opened and proje
   assert.equal(requests.length, 0, 'standing rule handles PR review with zero Manager model calls');
 
   // 2) Restrict manager project_tasks to read-only and verify manage_task is not offered
-  saveConfiguration(h.store, '101', {
-    expected_revision: roleConfiguration(h.store, '101').revision,
+  await saveConfiguration(h.store, '101', {
+    expected_revision: (await liveRoleConfiguration(h.store, '101')).revision,
     enabled: true,
     roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' }, permissions: { ...defaultPermissions('manager', 'controller'), project_tasks: 'read' } }],
   }, 'fixture');
-  seedDevTask(h.store, '101', 'dev-77', { status: 'running', objectNumber: 77, target: { type: 'issue', number: 77 } });
+  await seedDevTask(h.store, '101', 'dev-77', { status: 'running', objectNumber: 77, target: { type: 'issue', number: 77 } });
   let offeredNames = [];
   state.message = (body) => {
     offeredNames = (body.tools || []).map(tool => tool.function?.name);
     return toolCall('ignore_event', { reason: '仅查看任务权限验证。' }, 'c-ro');
   };
-  assert.equal(queueWebhook(h.store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(h.store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: {

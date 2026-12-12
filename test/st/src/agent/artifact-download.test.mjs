@@ -12,6 +12,8 @@ import { Workspace } from '../../../../dist/agent/workspace.js';
 import { workspace as runnerWorkspace } from '../../../../runner/workspace.mjs';
 import { ArtifactArchiveError, extractArtifactZip } from '../../../../runner/artifact-zip.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 function buildZip(entries) {
   const localParts = [];
   const centralParts = [];
@@ -190,11 +192,10 @@ test('download_artifact verifies actions read scope, strips auth on 302 redirect
   mkdirSync(worktreesRoot, { recursive: true });
 
   const workspaceId = randomWorkspaceId();
-  f.h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,workspace_id) VALUES('task-art','101','task.request','running','Inspect artifact',1,?)",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,generation,workspace_id) VALUES('task-art','101','task.request','running','Inspect artifact',1,?)",
     workspaceId,
   );
-  const task = f.h.store.get("SELECT * FROM tasks WHERE id='task-art'");
+  const task = copyGet(f.h.store, "SELECT * FROM tasks WHERE id='task-art'");
   const manager = {
     async call(_method, _path, { request }) {
       try {
@@ -207,7 +208,7 @@ test('download_artifact verifies actions read scope, strips auth on 302 redirect
   const redactor = new Redactor();
   const workspace = new Workspace(f.h.store, manager, task, redactor, async () => {}, () => {});
 
-  const repo = f.h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const repo = copyGet(f.h.store, "SELECT * FROM repositories WHERE id='101'");
   let allowedScopes = ['contents', 'issues']; // Initially missing 'actions'
   const tokens = new ReadTokens(f.h.store, repo, redactor, async () => {}, f.apiUrl, ['contents', 'issues', 'actions'], () => allowedScopes);
   t.after(() => tokens.revoke());

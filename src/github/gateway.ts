@@ -74,7 +74,8 @@ export interface GithubGatewayRequestOptions {
   redirect?: 'error' | 'manual';
   timeoutMs?: number;
   guard?: () => Promise<void>;
-  beforeWrite?: () => void;
+  /** The publication fence, run once the request leaves the queue and right before a write is sent. */
+  beforeWrite?: () => void | Promise<void>;
   fetcher?: typeof fetch;
   priority?: GithubRequestPriority;
   clearStrikes?: boolean;
@@ -191,7 +192,7 @@ export class GithubGateway {
 
     const runFetch = async (): Promise<Response> => {
       if (method !== 'GET' && method !== 'HEAD') {
-        options.beforeWrite?.();
+        await options.beforeWrite?.();
       }
       const headers: Record<string, string> = {
         Accept: DEFAULT_GITHUB_ACCEPT,
@@ -254,14 +255,14 @@ export class GithubGateway {
 
     if (this.store && options.observeRateLimit !== false) {
       const clearStrikes = options.clearStrikes ?? (cleanPath !== '/graphql');
-      observe(this.store, bucket, response.headers, response.status, clearStrikes);
+      await observe(this.store, bucket, response.headers, response.status, clearStrikes);
     }
 
     let rateLimited: GithubRateLimitRefusal | null = null;
     if (options.recordRefusal !== false && (response.status === 403 || response.status === 429)) {
       if (await detectRateLimitedResponse(response)) {
         if (this.store) {
-          rateLimited = refused(this.store, bucket, response.headers, Date.now(), spec.resource);
+          rateLimited = await refused(this.store, bucket, response.headers, Date.now(), spec.resource);
         } else {
           rateLimited = { until: Date.now() + 60_000, reported: false };
         }
@@ -739,9 +740,9 @@ async function forwardGithubProxyRequest(
         );
         const primaryErr = parsed.errors.some((e: any) => String(e?.type) === 'RATE_LIMITED');
         if (primaryErr || secondaryErr) {
-          let until = blockedUntil(policy.store, bucket, Date.now(), 'graphql');
+          let until = await blockedUntil(policy.store, bucket, Date.now(), 'graphql');
           if (!until) {
-            until = refused(policy.store, bucket, response.headers, Date.now(), 'graphql').until;
+            until = (await refused(policy.store, bucket, response.headers, Date.now(), 'graphql')).until;
           }
           policy.onRateLimit?.(until);
         }

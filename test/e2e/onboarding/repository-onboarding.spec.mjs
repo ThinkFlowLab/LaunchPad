@@ -7,6 +7,7 @@
 import { test, expect } from '@playwright/test';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { installed, repositoryRoutes, provider, call, assistantModel } from '../../fixtures/onboarding-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
 
@@ -80,7 +81,7 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
   page.on('pageerror', error => errors.push(error.message));
   try {
     // Zero started projects for this GitHub user: only unstarted installed repository 103 in an untrusted organization.
-    installed(f, '103'); f.state.accessible = ['103'];
+    await installed(f, '103'); f.state.accessible = ['103'];
     const routes = repositoryRoutes(f);
     await assistantModel(f, await provider(t, script));
     Object.assign(f.state, { owner: false, permission: 'admin' });
@@ -155,7 +156,7 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
 
     const createdReceipt = chat.locator('.management-receipt').filter({ hasText: '操作 创建任务' });
     await expect(createdReceipt).toContainText('已执行');
-    const createdCommand = f.h.store.get("SELECT * FROM management_commands WHERE operation='task.create' AND project_id='103'");
+    const createdCommand = copyGet(f.h.store, "SELECT * FROM management_commands WHERE operation='task.create' AND project_id='103'");
     await expect(createdReceipt.locator('.management-receipt-meta')).toContainText('你');
     await expect(createdReceipt.locator('.management-receipt-meta')).toContainText('fixture/project-103');
     await expect(createdReceipt.locator('.management-receipt-meta')).not.toContainText(createdCommand.principal_id);
@@ -164,8 +165,8 @@ for (const width of [1440, 390]) test(`在 ${width} 宽度下通过管理助手�
     await expect(createdReceipt.locator('.management-receipt-change')).not.toContainText('目标 103');
     await expect(createdReceipt).toContainText('这次操作没有改变配置版本');
     await expect(createdReceipt).not.toContainText(`版本 ${createdCommand.before_revision.slice(0, 12)} → ${createdCommand.after_revision.slice(0, 12)}`);
-    expect(f.h.store.get("SELECT count(*) AS n FROM tasks WHERE repository_id='103'").n).toBe(1);
-    const createdTask = f.h.store.get("SELECT input FROM tasks WHERE repository_id='103'");
+    expect(copyGet(f.h.store, "SELECT count(*) AS n FROM tasks WHERE repository_id='103'").n).toBe(1);
+    const createdTask = copyGet(f.h.store, "SELECT input FROM tasks WHERE repository_id='103'");
     expect(JSON.parse(createdTask.input).workflow_changes).toBeUndefined();
     await shot(page, '07-created-receipt');
 

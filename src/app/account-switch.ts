@@ -1,13 +1,18 @@
 import type { Row, Store } from '../storage/database.js';
+import type { Queryable } from '../db/database.js';
 import { type Actor, repository, superAdmin } from './auth.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
 import { authorize } from '../identity/authorization.js';
-import { installationExecutionDenied } from '../installations/archive.js';
+import { executionDenials } from '../installations/archive.js';
+import { oldShape } from '../db/old-sql.js';
+import { oldRows } from '../tasks/repo/shape.js';
 import { markRepositoryMemberCacheDirty } from '../identity/storage.js';
-import { projectActivityColumns, projectActivityJoin, taskGroupSQL } from './project-activity.js';
-import { accountActorSummary, resolveMentionNames } from '../github/mentions.js';
+import { activityOf, projectActivity, taskGroupSQL } from './project-activity.js';
+import { accountActorSummaries, accountActorSummary, resolveMentionNames, type ActorSummary } from '../github/mentions.js';
 import type { RunningBoards, RunningTasks, RunningWebhooks } from '../projects/removal.js';
-import { accountMatchesOwner, requireTrustedOrgAppAccess, resolveScopeOwnerLogin } from './account-scope.js';
+import { accountMatchesOwner, ownerNames, requireTrustedOrgAppAccess, resolveScopeOwnerLogin, type OwnerName } from './account-scope.js';
+import { lockAccount, type AccountRecord } from './accounts.js';
+import { lockRepositories, setRepositoryAccount, type RepositoryRecord } from '../projects/registry.js';
 
 export interface AccountSwitchRuntime {
   engine?: RunningTasks;
@@ -48,11 +53,11 @@ export function accountHasCredentials(store: Store, account: Row): boolean {
   }
 }
 
-function buildCandidate(store: Store, row: Row, repositoryId: string): RepositoryAccountCandidate {
-  const accountId = String(row.account_id);
+function buildCandidate(store: Store, row: Row, denied: Set<string>, names: Map<string, OwnerName>, actors: Map<string, ActorSummary>): RepositoryAccountCandidate {
+  const accountId = String(row.account_id), repositoryId = String(row.repository_id);
   const installed = Boolean(row.installed);
   const credentialsConfigured = accountHasCredentials(store, { id: accountId, type: row.account_type, credentials: row.account_credentials });
-  const executionDenied = installed ? installationExecutionDenied(store, accountId, repositoryId) : false;
+  const executionDenied = installed && denied.has(`${accountId}\n${repositoryId}`);
   const ready = installed && credentialsConfigured && !executionDenied;
   const notReadyReason = !installed
     ? 'repository_not_installed'
@@ -61,7 +66,7 @@ function buildCandidate(store: Store, row: Row, repositoryId: string): Repositor
       : executionDenied
         ? 'installation_not_ready'
         : null;
-  const actor = accountActorSummary(store, accountId, String(row.account_type || ''));
+  const actor = actors.get(accountId)!;
   const scopeOwnerId = row.account_scope_owner_id ? String(row.account_scope_owner_id) : null;
   return {
     account_id: accountId,
@@ -71,7 +76,7 @@ function buildCandidate(store: Store, row: Row, repositoryId: string): Repositor
     actor_login: actor.actor_login,
     app_slug: actor.app_slug,
     scope_owner_id: scopeOwnerId,
-    scope_owner_login: resolveScopeOwnerLogin(store, scopeOwnerId),
+    scope_owner_login: scopeOwnerId === null ? null : names.get(scopeOwnerId)?.login ?? scopeOwnerId,
     installation_id: row.installation_id ? String(row.installation_id) : null,
     installed,
     credentials_configured: credentialsConfigured,
@@ -92,95 +97,95 @@ function sortCandidates(candidates: RepositoryAccountCandidate[], currentAccount
   );
 }
 
+/**
+ * The accounts that list each wanted repository as installed (`installed=1`), filtered by scope_owner_id and, when a
+ * repository's owner is given, by that owner; without `wanted`, every installed repository's. Three reads for any number
+ * of repositories: the listings, then their execution denials and owner names (pipelined).
+ */
+async function candidateLists(store: Store, wanted: readonly { repository_id: string; owner_id?: string | null }[] | null,
+  current: (repositoryId: string) => string | null | undefined): Promise<Map<string, RepositoryAccountCandidate[]>> {
+  const byRepo = new Map<string, RepositoryAccountCandidate[]>();
+  const want = wanted ? [...new Map(wanted.map(item => [item.repository_id, item])).values()] : null;
+  if (want && !want.length) return byRepo;
+  const sql = store.pg.sql;
+  const rows = oldShape(await sql`SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
+      a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
+      a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
+    FROM installed_repositories i
+    JOIN accounts a ON a.id = i.account_id
+    ${want ? sql`JOIN unnest(${want.map(item => item.repository_id)}::text[], ${want.map(item => item.owner_id ?? '')}::text[]) AS w(repository_id, owner_id)
+      ON i.repository_id = w.repository_id AND (w.owner_id = '' OR i.owner_id = w.owner_id)` : sql``}
+    WHERE i.installed AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`) as Row[];
+  const [denied, names, actors] = await Promise.all([
+    executionDenials(store, rows.filter(row => Number(row.installed)).map(row => ({ account_id: String(row.account_id), repository_id: String(row.repository_id) }))),
+    ownerNames(store, rows.map(row => row.account_scope_owner_id)),
+    accountActorSummaries(store, rows.map(row => ({ id: row.account_id, type: row.account_type }))),
+  ]);
+  for (const row of rows) {
+    const repoId = String(row.repository_id), list = byRepo.get(repoId) ?? [];
+    list.push(buildCandidate(store, row, denied, names, actors));
+    byRepo.set(repoId, list);
+  }
+  for (const [repoId, list] of byRepo) sortCandidates(list, current(repoId) ?? null);
+  return byRepo;
+}
+
 /** Candidate accounts that currently list `repositoryId` as installed (`installed=1`), filtered by scope_owner_id. */
-export function repositoryAccountCandidates(
+export async function repositoryAccountCandidates(
   store: Store,
   repositoryId: string,
   currentAccountId?: string | null,
   expectedOwnerId?: string | null,
-): RepositoryAccountCandidate[] {
-  const rows = expectedOwnerId
-    ? store.all(
-      `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
-              a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
-              a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
-       FROM installed_repositories i
-       JOIN accounts a ON a.id = i.account_id
-       WHERE i.repository_id = ? AND i.installed = 1 AND i.owner_id = ?
-         AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
-      repositoryId,
-      String(expectedOwnerId),
-    )
-    : store.all(
-      `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
-              a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
-              a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
-       FROM installed_repositories i
-       JOIN accounts a ON a.id = i.account_id
-       WHERE i.repository_id = ? AND i.installed = 1
-         AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
-      repositoryId,
-    );
-  return sortCandidates(rows.map(row => buildCandidate(store, row, repositoryId)), currentAccountId);
+): Promise<RepositoryAccountCandidate[]> {
+  return (await candidateLists(store, [{ repository_id: repositoryId, owner_id: expectedOwnerId || null }], () => currentAccountId)).get(repositoryId) ?? [];
 }
 
-/** Batch lookup of candidate accounts for every repository with at least one scope-valid `installed=1` row. */
-export function allRepositoryAccountCandidates(store: Store, registeredAccountByRepo?: Map<string, string>): Map<string, RepositoryAccountCandidate[]> {
-  const byRepo = new Map<string, RepositoryAccountCandidate[]>();
-  const rows = store.all(
-    `SELECT i.account_id, i.repository_id, i.installation_id, i.installed, i.synced_at,
-            a.name AS account_name, a.type AS account_type, a.app_id AS account_app_id,
-            a.credentials AS account_credentials, a.scope_owner_id AS account_scope_owner_id
-     FROM installed_repositories i
-     JOIN accounts a ON a.id = i.account_id
-     WHERE i.installed = 1 AND (a.scope_owner_id IS NULL OR a.scope_owner_id = i.owner_id)`,
-  );
-  for (const row of rows) {
-    const repoId = String(row.repository_id);
-    const list = byRepo.get(repoId) ?? [];
-    list.push(buildCandidate(store, row, repoId));
-    byRepo.set(repoId, list);
-  }
-  for (const [repoId, list] of byRepo) sortCandidates(list, registeredAccountByRepo?.get(repoId) ?? null);
-  return byRepo;
+/** Candidate accounts of the given repositories, each of the owner given with it ('' for any). */
+export const repositoryCandidates = (store: Store, wanted: readonly { repository_id: string; owner_id?: string | null }[]) =>
+  candidateLists(store, wanted.map(item => ({ repository_id: item.repository_id, owner_id: item.owner_id || null })), () => null);
+
+/** Candidate accounts of every repository with at least one scope-valid `installed=1` row, or of the given ones. */
+export function allRepositoryAccountCandidates(store: Store, registeredAccountByRepo?: Map<string, string>, repositoryIds?: readonly string[]): Promise<Map<string, RepositoryAccountCandidate[]>> {
+  return candidateLists(store, repositoryIds ? repositoryIds.map(id => ({ repository_id: id })) : null, id => registeredAccountByRepo?.get(id));
 }
 
 /** Full list of registered projects currently bound to `accountId`, including per-project candidate accounts and active task counts. */
-export function accountRegisteredProjects(store: Store, accountId: string): Json[] {
-  const rows = store.all(
-    `SELECT r.id, r.full_name, r.owner_id, r.account_id, p.enabled, ${projectActivityColumns}
-     FROM repositories r
-     JOIN policies p ON p.repository_id = r.id
-     ${projectActivityJoin}
-     WHERE r.account_id = ?
-     ORDER BY r.full_name`,
-    accountId,
-  );
+export async function accountRegisteredProjects(store: Store, accountId: string): Promise<Json[]> {
+  const sql = store.pg.sql;
+  const rows = oldRows(await sql`SELECT r.id, r.full_name, r.owner_id, r.account_id, p.enabled FROM repositories r
+    JOIN policies p ON p.repository_id = r.id WHERE r.account_id = ${accountId} ORDER BY lower(r.full_name COLLATE "C"), r.id`);
   if (!rows.length) return [];
-  const registeredMap = new Map(rows.map(row => [String(row.id), String(row.account_id)]));
-  const candidatesByRepo = allRepositoryAccountCandidates(store, registeredMap);
+  const ids = rows.map(row => String(row.id)), registeredMap = new Map(rows.map(row => [String(row.id), String(row.account_id)]));
+  const [activity, candidatesByRepo] = await Promise.all([projectActivity(sql, ids), allRepositoryAccountCandidates(store, registeredMap, ids)]);
   return rows.map(row => ({
     id: String(row.id),
     full_name: String(row.full_name),
     owner_id: String(row.owner_id),
     account_id: String(row.account_id),
     enabled: Boolean(row.enabled),
-    running_tasks: Number(row.running_tasks || 0),
-    queued_tasks: Number(row.queued_tasks || 0),
+    ...activityOf(activity, String(row.id)),
     available_accounts: candidatesByRepo.get(String(row.id)) ?? [],
   }));
 }
 
+/** Accounts in their old SQLite shape, sealed credentials included, ordered as `order` says. */
+async function otherAccounts(store: Store, where: (sql: Queryable) => ReturnType<Queryable>, ownFirst = false): Promise<Row[]> {
+  const sql = store.pg.sql;
+  return oldShape(await sql`SELECT id, name, type, app_id, credentials, created_at, scope_owner_id, created_by FROM accounts WHERE ${where(sql)}
+    ORDER BY ${ownFirst ? sql`(scope_owner_id IS NOT NULL) DESC,` : sql``} created_at, id COLLATE "C"`) as Row[];
+}
+
 /** Other accounts in the system with readiness summary against all registered projects currently on `sourceAccountId`. */
-export function accountMigrationTargets(store: Store, sourceAccountId: string, scopeOwnerId?: string | null): Json[] {
-  const projects = accountRegisteredProjects(store, sourceAccountId);
-  const others = scopeOwnerId
-    ? store.all('SELECT * FROM accounts WHERE id<>? AND (scope_owner_id IS NULL OR scope_owner_id=?) ORDER BY created_at, id', sourceAccountId, scopeOwnerId)
-    : store.all('SELECT * FROM accounts WHERE id<>? ORDER BY created_at, id', sourceAccountId);
+export async function accountMigrationTargets(store: Store, sourceAccountId: string, scopeOwnerId?: string | null): Promise<Json[]> {
+  const [projects, others] = await Promise.all([
+    accountRegisteredProjects(store, sourceAccountId),
+    otherAccounts(store, sql => scopeOwnerId ? sql`id <> ${sourceAccountId} AND (scope_owner_id IS NULL OR scope_owner_id = ${scopeOwnerId})` : sql`id <> ${sourceAccountId}`),
+  ]);
+  const [names, actors] = await Promise.all([ownerNames(store, others.map(other => other.scope_owner_id)), accountActorSummaries(store, others)]);
   return others.map(other => {
     const id = String(other.id);
     const credentialsConfigured = accountHasCredentials(store, other);
-    const actor = accountActorSummary(store, id, String(other.type || ''));
+    const actor = actors.get(id)!;
     const otherScope = other.scope_owner_id ? String(other.scope_owner_id) : null;
     let readyCount = 0;
     for (const project of projects) {
@@ -196,7 +201,7 @@ export function accountMigrationTargets(store: Store, sourceAccountId: string, s
       actor_login: actor.actor_login,
       app_slug: actor.app_slug,
       scope_owner_id: otherScope,
-      scope_owner_login: resolveScopeOwnerLogin(store, otherScope),
+      scope_owner_login: otherScope === null ? null : names.get(otherScope)?.login ?? otherScope,
       credentials_configured: credentialsConfigured,
       ready_count: readyCount,
       total_projects: projects.length,
@@ -209,10 +214,10 @@ export function accountMigrationTargets(store: Store, sourceAccountId: string, s
 }
 
 /** Summarized view of a project's current account for project and super-admin settings (never contains credentials). */
-export function projectAccountSummary(store: Store, accountId: string): Json | null {
-  const row = store.get('SELECT id,name,type,app_id,credentials,scope_owner_id FROM accounts WHERE id=?', accountId);
+export async function projectAccountSummary(store: Store, accountId: string): Promise<Json | null> {
+  const [row] = oldShape(await store.pg.sql`SELECT id,name,type,app_id,credentials,scope_owner_id FROM accounts WHERE id=${accountId}`) as Row[];
   if (!row) return null;
-  const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
+  const actor = await accountActorSummary(store, String(row.id), String(row.type || ''));
   const scopeOwnerId = row.scope_owner_id ? String(row.scope_owner_id) : null;
   return {
     id: String(row.id),
@@ -220,33 +225,36 @@ export function projectAccountSummary(store: Store, accountId: string): Json | n
     type: String(row.type),
     app_id: row.app_id ? String(row.app_id) : null,
     scope_owner_id: scopeOwnerId,
-    scope_owner_login: resolveScopeOwnerLogin(store, scopeOwnerId),
+    scope_owner_login: await resolveScopeOwnerLogin(store, scopeOwnerId),
     credentials_configured: accountHasCredentials(store, row),
     actor_login: actor.actor_login,
     app_slug: actor.app_slug,
   };
 }
 
-function hasActiveTasks(store: Store, repositoryId: string, runtime?: AccountSwitchRuntime): boolean {
+const projectCount = async (store: Store, accountId: string): Promise<number> =>
+  Number((await store.pg.sql`SELECT count(*)::int AS n FROM repositories WHERE account_id=${accountId}`)[0]!.n);
+
+async function hasActiveTasks(store: Store, repositoryId: string, runtime?: AccountSwitchRuntime): Promise<boolean> {
   if ((runtime?.engine?.working(repositoryId)?.length ?? 0) > 0) return true;
-  if (store.hasTable('task_claims') && store.get('SELECT 1 FROM task_claims WHERE repository_id=? LIMIT 1', repositoryId)) return true;
-  if (store.hasTable('tasks') && store.get(`SELECT 1 FROM tasks WHERE repository_id=? AND ${taskGroupSQL.active} LIMIT 1`, repositoryId)) return true;
-  return false;
+  // PostgreSQL rather than the SQLite copy, which follows a claim only once it committed and was copied.
+  const sql = store.pg.sql;
+  return (await sql`SELECT 1 FROM task_claims WHERE repository_id=${repositoryId}
+    UNION ALL SELECT 1 FROM tasks WHERE repository_id=${repositoryId} AND ${sql.unsafe(taskGroupSQL.active)} LIMIT 1`).length > 0;
 }
 
-function hasBusyBackgroundWork(store: Store, repositoryId: string, runtime?: AccountSwitchRuntime): boolean {
+async function hasBusyBackgroundWork(store: Store, repositoryId: string, runtime?: AccountSwitchRuntime): Promise<boolean> {
   if ((runtime?.webhooks?.workingForProject(repositoryId)?.length ?? 0) > 0) return true;
   if ((runtime?.boards?.workingForProject(repositoryId)?.length ?? 0) > 0) return true;
-  if (store.hasTable('webhook_inbox') && store.get("SELECT 1 FROM webhook_inbox WHERE repository_id=? AND state='processing' LIMIT 1", repositoryId)) return true;
-  return false;
+  return (await store.pg.sql`SELECT 1 FROM webhook_inbox WHERE repository_id=${repositoryId} AND state='processing' LIMIT 1`).length > 0;
 }
 
-function validateRepoSwitchPreconditions(
+async function validateRepoSwitchPreconditions(
   store: Store,
   repo: Row,
   targetAccount: Row,
   runtime?: AccountSwitchRuntime,
-): void {
+): Promise<void> {
   const repoId = String(repo.id);
   const fullName = String(repo.full_name || repoId);
   const targetId = String(targetAccount.id);
@@ -256,85 +264,73 @@ function validateRepoSwitchPreconditions(
       detail: `目标账号仅限所属组织使用，不能绑定到仓库 ${fullName}。`,
     });
   }
-  const installedRow = store.get(
-    'SELECT * FROM installed_repositories WHERE account_id=? AND repository_id=? AND installed=1',
-    targetId,
-    repoId,
-  );
+  // Read on the move's transaction, which holds the target account and the projects.
+  const [installedRow] = await store.pg.sql`SELECT owner_id FROM installed_repositories WHERE account_id=${targetId} AND repository_id=${repoId} AND installed`;
   if (!installedRow) {
     conflict('target_account_not_installed', `目标账号尚未安装到仓库 ${fullName}。`);
   }
-  if (String(installedRow.owner_id) !== String(repo.owner_id) || installationExecutionDenied(store, targetId, repoId)) {
+  if (String(installedRow.owner_id) !== String(repo.owner_id) || (await executionDenials(store, [{ account_id: targetId, repository_id: repoId }])).size) {
     conflict('target_installation_not_ready', `目标账号在仓库 ${fullName} 上的安装未就绪（已暂停、卸载或范围尚未同步）。`);
   }
-  if (hasActiveTasks(store, repoId, runtime)) {
+  if (await hasActiveTasks(store, repoId, runtime)) {
     conflict('project_has_running_tasks', `项目 ${fullName} 仍有运行中的任务，请等待任务结束或停止后再切换账号。`);
   }
-  if (hasBusyBackgroundWork(store, repoId, runtime)) {
+  if (await hasBusyBackgroundWork(store, repoId, runtime)) {
     conflict('project_busy', `项目 ${fullName} 正在处理 Webhook 或公开看板采集，请稍后重试。`);
   }
 }
 
-function migratePublicBoardRows(store: Store, repositoryId: string, fromAccountId: string, toAccountId: string): void {
-  if (store.hasTable('public_board_consents')) {
-    store.run(
-      `INSERT OR IGNORE INTO public_board_consents(account_id,repository_id)
-       SELECT ?, repository_id FROM public_board_consents WHERE account_id=? AND repository_id=?`,
-      toAccountId,
-      fromAccountId,
-      repositoryId,
-    );
-    store.run('DELETE FROM public_board_consents WHERE account_id=? AND repository_id=?', fromAccountId, repositoryId);
-  }
-  if (store.hasTable('public_board_jobs')) {
-    const oldJob = store.get('SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id=?', fromAccountId, repositoryId);
-    if (oldJob) {
-      const existingTarget = store.get('SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id=?', toAccountId, repositoryId);
-      if (!existingTarget) {
-        const nextGeneration = Number(oldJob.generation) <= Number(oldJob.collected_generation)
-          ? Number(oldJob.collected_generation) + 1
-          : Number(oldJob.generation);
-        const nextScopes = typeof oldJob.dirty_scopes === 'string' && oldJob.dirty_scopes.trim() ? oldJob.dirty_scopes : 'all';
-        store.run(
-          `UPDATE public_board_jobs
-           SET account_id=?, generation=?, attempts=0, next_attempt=0, last_error=NULL, dirty_scopes=?
-           WHERE account_id=? AND repository_id=?`,
-          toAccountId,
-          nextGeneration,
-          nextScopes,
-          fromAccountId,
-          repositoryId,
-        );
-      } else {
-        const mergedActivePath = existingTarget.active_path || oldJob.active_path || null;
-        const mergedCollected = Math.max(Number(existingTarget.collected_generation || 0), Number(oldJob.collected_generation || 0));
-        const mergedGeneration = Math.max(Number(existingTarget.generation || 1), Number(oldJob.generation || 1), mergedCollected) + 1;
-        const mergedLastCollected = Math.max(Number(existingTarget.last_collected_at || 0), Number(oldJob.last_collected_at || 0));
-        const mergedFingerprint = existingTarget.redaction_fingerprint ?? oldJob.redaction_fingerprint ?? null;
-        store.run(
-          `UPDATE public_board_jobs
-           SET active_path=?, collected_generation=?, generation=?, attempts=0, next_attempt=0, last_error=NULL,
-               last_collected_at=?, dirty_scopes='all', redaction_fingerprint=?
-           WHERE account_id=? AND repository_id=?`,
-          mergedActivePath,
-          mergedCollected,
-          mergedGeneration,
-          mergedLastCollected,
-          mergedFingerprint,
-          toAccountId,
-          repositoryId,
-        );
-        store.run('DELETE FROM public_board_jobs WHERE account_id=? AND repository_id=?', fromAccountId, repositoryId);
-      }
-    }
+/** A project's public board consent and collection job follow it to its new account, in the move's transaction. */
+async function migratePublicBoardRows(store: Store, sql: Queryable, repositoryId: string, fromAccountId: string, toAccountId: string): Promise<void> {
+  await sql`INSERT INTO public_board_consents(account_id,repository_id)
+    SELECT ${toAccountId}, repository_id FROM public_board_consents WHERE account_id=${fromAccountId} AND repository_id=${repositoryId}
+    ON CONFLICT DO NOTHING`;
+  await sql`DELETE FROM public_board_consents WHERE account_id=${fromAccountId} AND repository_id=${repositoryId}`;
+  const jobs = await sql`SELECT * FROM public_board_jobs WHERE repository_id=${repositoryId}
+    AND account_id IN (${fromAccountId}, ${toAccountId}) ORDER BY account_id FOR UPDATE`;
+  const oldJob = jobs.find(job => job.account_id === fromAccountId), existingTarget = jobs.find(job => job.account_id === toAccountId);
+  if (!oldJob) return;
+  if (!existingTarget) {
+    const nextGeneration = Number(oldJob.generation) <= Number(oldJob.collected_generation)
+      ? Number(oldJob.collected_generation) + 1
+      : Number(oldJob.generation);
+    const nextScopes = typeof oldJob.dirty_scopes === 'string' && oldJob.dirty_scopes.trim() ? oldJob.dirty_scopes : 'all';
+    await sql`UPDATE public_board_jobs
+      SET account_id=${toAccountId}, generation=${nextGeneration}, attempts=0, next_attempt=0, last_error=NULL, dirty_scopes=${nextScopes}
+      WHERE account_id=${fromAccountId} AND repository_id=${repositoryId}`;
+  } else {
+    const mergedActivePath = existingTarget.active_path || oldJob.active_path || null;
+    const mergedCollected = Math.max(Number(existingTarget.collected_generation || 0), Number(oldJob.collected_generation || 0));
+    const mergedGeneration = Math.max(Number(existingTarget.generation || 1), Number(oldJob.generation || 1), mergedCollected) + 1;
+    const mergedLastCollected = Math.max(Number(existingTarget.last_collected_at || 0), Number(oldJob.last_collected_at || 0));
+    const mergedFingerprint = existingTarget.redaction_fingerprint ?? oldJob.redaction_fingerprint ?? null;
+    await sql`UPDATE public_board_jobs
+      SET active_path=${mergedActivePath}, collected_generation=${mergedCollected}, generation=${mergedGeneration}, attempts=0, next_attempt=0,
+        last_error=NULL, last_collected_at=${mergedLastCollected}, dirty_scopes='all', redaction_fingerprint=${mergedFingerprint}
+      WHERE account_id=${toAccountId} AND repository_id=${repositoryId}`;
+    await sql`DELETE FROM public_board_jobs WHERE account_id=${fromAccountId} AND repository_id=${repositoryId}`;
   }
 }
 
-function applySingleRepoSwitch(store: Store, userId: string, repoId: string, fromAccountId: string, toAccountId: string): void {
-  store.run('UPDATE repositories SET account_id=? WHERE id=?', toAccountId, repoId);
-  migratePublicBoardRows(store, repoId, fromAccountId, toAccountId);
-  if (store.hasTable('github_repository_member_cache')) markRepositoryMemberCacheDirty(store, repoId);
-  store.audit(userId, 'repository.account_switched', `${fromAccountId} -> ${toAccountId}`, repoId);
+/**
+ * Moves projects to `toId` in one PostgreSQL transaction with their audit (each names both accounts) and `after`'s.
+ * `choose` runs while the projects and the target account are locked, so a concurrent switch or account deletion cannot
+ * slip in between the checks and the move; it reads the installation listing (still in SQLite) and running tasks as they
+ * are at that moment. It returns the projects to move, or throws to move none.
+ */
+async function moveProjects(store: Store, userId: string, select: { ids: string[] } | { accountId: string }, toId: string,
+  choose: (repositories: RepositoryRecord[], target: AccountRecord | undefined) => Promise<RepositoryRecord[]>, after: () => void = () => {}): Promise<RepositoryRecord[]> {
+  return store.pg.transaction(async sql => {
+    const target = await lockAccount(sql, toId);
+    const chosen = await choose(await lockRepositories(sql, select), target);
+    await setRepositoryAccount(store, sql, chosen.map(repo => repo.id), toId);
+    for (const repo of chosen) await migratePublicBoardRows(store, sql, repo.id, repo.account_id, toId);
+    // The member caches are read again through the new account.
+    for (const repo of chosen) await markRepositoryMemberCacheDirty(store, repo.id);
+    for (const repo of chosen) store.audit(userId, 'repository.account_switched', `${repo.account_id} -> ${toId}`, repo.id);
+    after();
+    return chosen;
+  });
 }
 
 /**
@@ -342,73 +338,53 @@ function applySingleRepoSwitch(store: Store, userId: string, repoId: string, fro
  * All project history, policies, roles, skills, secrets, notes, schedules, bot_pull_requests, and project computer
  * state remain intact.
  */
-export function switchRepositoryAccount(
+export async function switchRepositoryAccount(
   store: Store,
   user: Actor,
   repositoryId: string,
   targetAccountId: string,
   runtime?: AccountSwitchRuntime,
-): Json {
+): Promise<Json> {
   repository(store, user, repositoryId);
   if (user.context) authorize(user.context, 'config.write', { project_id: repositoryId });
   const toId = text(targetAccountId);
-  const result = store.transaction(() => {
-    const repo = store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
+  const [moved] = await moveProjects(store, user.id, { ids: [repositoryId] }, toId, async ([repo], targetAccount) => {
     if (!repo) return fail(404, 'repository_not_found');
-    const targetAccount = store.get('SELECT * FROM accounts WHERE id=?', toId);
     if (!targetAccount) return fail(404, 'account_not_found');
-    const fromId = String(repo.account_id);
-    if (fromId === toId) conflict('account_unchanged', '项目当前已使用该处理账号。');
-    if (!accountMatchesOwner(targetAccount, String(repo.owner_id))) {
+    if (repo.account_id === toId) conflict('account_unchanged', '项目当前已使用该处理账号。');
+    if (!accountMatchesOwner(targetAccount, repo.owner_id)) {
       throw Object.assign(new HttpError(403, 'account_scope_mismatch'), {
-        detail: `目标账号仅限所属组织使用，不能绑定到仓库 ${String(repo.full_name || repositoryId)}。`,
+        detail: `目标账号仅限所属组织使用，不能绑定到仓库 ${repo.full_name || repositoryId}。`,
       });
     }
     if (!accountHasCredentials(store, targetAccount)) conflict('github_credentials_missing', '目标账号未配置有效凭据。');
-    validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
-    applySingleRepoSwitch(store, user.id, String(repo.id), fromId, toId);
-    const updated = store.get('SELECT * FROM repositories WHERE id=?', repositoryId)!;
-    return {
-      switched: true,
-      repository_id: String(updated.id),
-      from_account_id: fromId,
-      to_account_id: toId,
-      repository: updated,
-      account: projectAccountSummary(store, toId),
-      available_accounts: repositoryAccountCandidates(store, repositoryId, toId, String(updated.owner_id)),
-      mention_names: resolveMentionNames(store, repositoryId),
-    };
+    await validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
+    return [repo];
   });
+  const [updated] = await store.pg.sql`SELECT id, full_name, owner_id, account_id FROM repositories WHERE id=${repositoryId}`;
+  const result = {
+    switched: true,
+    repository_id: String(updated!.id),
+    from_account_id: moved!.account_id,
+    to_account_id: toId,
+    repository: { ...updated! },
+    account: await projectAccountSummary(store, toId),
+    available_accounts: await repositoryAccountCandidates(store, repositoryId, toId, String(updated!.owner_id)),
+    mention_names: await resolveMentionNames(store, repositoryId),
+  };
   runtime?.onSwitched?.([repositoryId]);
   return result;
 }
 
 /** Registered projects within `ownerId` that `user` has `config.write` permission to manage. */
-export function organizationManagedProjects(store: Store, user: Actor, ownerId: string, filterAccountId?: string): Json[] {
-  const rows = filterAccountId
-    ? store.all(
-      `SELECT r.id, r.full_name, r.owner_id, r.account_id, a.name AS account_name, a.scope_owner_id AS account_scope_owner_id,
-              p.enabled, ${projectActivityColumns}
-       FROM repositories r
-       JOIN accounts a ON a.id = r.account_id
-       JOIN policies p ON p.repository_id = r.id
-       ${projectActivityJoin}
-       WHERE r.owner_id = ? AND r.account_id = ?
-       ORDER BY r.full_name`,
-      ownerId,
-      filterAccountId,
-    )
-    : store.all(
-      `SELECT r.id, r.full_name, r.owner_id, r.account_id, a.name AS account_name, a.scope_owner_id AS account_scope_owner_id,
-              p.enabled, ${projectActivityColumns}
-       FROM repositories r
-       JOIN accounts a ON a.id = r.account_id
-       JOIN policies p ON p.repository_id = r.id
-       ${projectActivityJoin}
-       WHERE r.owner_id = ?
-       ORDER BY r.full_name`,
-      ownerId,
-    );
+export async function organizationManagedProjects(store: Store, user: Actor, ownerId: string, filterAccountId?: string): Promise<Json[]> {
+  const sql = store.pg.sql;
+  const rows = oldRows(await sql`SELECT r.id, r.full_name, r.owner_id, r.account_id, a.name AS account_name, a.scope_owner_id AS account_scope_owner_id, p.enabled
+    FROM repositories r
+    JOIN accounts a ON a.id = r.account_id
+    JOIN policies p ON p.repository_id = r.id
+    WHERE r.owner_id = ${ownerId} ${filterAccountId ? sql`AND r.account_id = ${filterAccountId}` : sql``}
+    ORDER BY lower(r.full_name COLLATE "C"), r.id`);
   const authorized = rows.filter(row => {
     if (user.role === 'super_admin') return true;
     const repoId = String(row.id);
@@ -417,6 +393,9 @@ export function organizationManagedProjects(store: Store, user: Actor, ownerId: 
     try { authorize(user.context, 'config.write', { project_id: repoId }); return true; } catch { return false; }
   });
   if (!authorized.length) return [];
+  const ids = authorized.map(row => String(row.id)), accounts = new Map(authorized.map(row => [String(row.id), String(row.account_id)]));
+  const [activity, candidates] = await Promise.all([projectActivity(sql, ids),
+    candidateLists(store, ids.map(id => ({ repository_id: id, owner_id: ownerId })), id => accounts.get(id))]);
   return authorized.map(row => {
     const repoId = String(row.id);
     const scopeOwner = row.account_scope_owner_id ? String(row.account_scope_owner_id) : null;
@@ -428,29 +407,22 @@ export function organizationManagedProjects(store: Store, user: Actor, ownerId: 
       account_name: String(row.account_name || row.account_id),
       account_scope_owner_id: scopeOwner,
       enabled: Boolean(row.enabled),
-      running_tasks: Number(row.running_tasks || 0),
-      queued_tasks: Number(row.queued_tasks || 0),
-      available_accounts: repositoryAccountCandidates(store, repoId, String(row.account_id), ownerId),
+      ...activityOf(activity, repoId),
+      available_accounts: candidates.get(repoId) ?? [],
     };
   });
 }
 
 /** Platform-shared and same-organization exclusive accounts usable as migration targets within `ownerId`. */
-export function organizationMigrationTargets(store: Store, ownerId: string, projects: Json[], excludeAccountId?: string): Json[] {
-  const rows = excludeAccountId
-    ? store.all(
-      'SELECT * FROM accounts WHERE id<>? AND (scope_owner_id IS NULL OR scope_owner_id=?) ORDER BY (scope_owner_id IS NOT NULL) DESC, created_at, id',
-      excludeAccountId,
-      ownerId,
-    )
-    : store.all(
-      'SELECT * FROM accounts WHERE scope_owner_id IS NULL OR scope_owner_id=? ORDER BY (scope_owner_id IS NOT NULL) DESC, created_at, id',
-      ownerId,
-    );
+export async function organizationMigrationTargets(store: Store, ownerId: string, projects: Json[], excludeAccountId?: string): Promise<Json[]> {
+  const rows = await otherAccounts(store, sql => excludeAccountId
+    ? sql`id <> ${excludeAccountId} AND (scope_owner_id IS NULL OR scope_owner_id = ${ownerId})`
+    : sql`(scope_owner_id IS NULL OR scope_owner_id = ${ownerId})`, true);
+  const [names, actors] = await Promise.all([ownerNames(store, rows.map(row => row.scope_owner_id)), accountActorSummaries(store, rows)]);
   return rows.map(other => {
     const id = String(other.id);
     const credentialsConfigured = accountHasCredentials(store, other);
-    const actor = accountActorSummary(store, id, String(other.type || ''));
+    const actor = actors.get(id)!;
     const scopeOwner = other.scope_owner_id ? String(other.scope_owner_id) : null;
     let readyCount = 0;
     let movableCount = 0;
@@ -468,7 +440,7 @@ export function organizationMigrationTargets(store: Store, ownerId: string, proj
       actor_login: actor.actor_login,
       app_slug: actor.app_slug,
       scope_owner_id: scopeOwner,
-      scope_owner_login: resolveScopeOwnerLogin(store, scopeOwner),
+      scope_owner_login: scopeOwner === null ? null : names.get(scopeOwner)?.login ?? scopeOwner,
       credentials_configured: credentialsConfigured,
       ready_count: readyCount,
       movable_projects: movableCount,
@@ -486,15 +458,15 @@ export function organizationMigrationTargets(store: Store, ownerId: string, proj
  * accounts and `ownerId`'s own exclusive GitHub Apps. Enforces per-project `config.write` authorization and
  * strict `scope_owner_id` isolation; any validation failure rolls back the entire batch.
  */
-export function migrateOrganizationProjects(
+export async function migrateOrganizationProjects(
   store: Store,
   user: Actor,
   ownerId: string,
   input: Json,
   runtime?: AccountSwitchRuntime,
   fixedSourceAccountId?: string,
-): Json {
-  requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
+): Promise<Json> {
+  await requireTrustedOrgAppAccess(store, user, ownerId, { requireTrusted: true });
   fields(input, ['target_account_id', 'repository_ids']);
   const toId = text(input.target_account_id);
   if (fixedSourceAccountId && toId === fixedSourceAccountId) fail(400, 'same_target_account');
@@ -510,8 +482,13 @@ export function migrateOrganizationProjects(
     return fail(400, 'invalid_repository_ids');
   }
 
-  const result = store.transaction(() => {
-    const targetAccount = store.get('SELECT * FROM accounts WHERE id=?', toId);
+  const manageable = (repoId: string): boolean => {
+    if (user.role === 'super_admin') return true;
+    if (!user.repositories.includes(repoId) || !user.context) return false;
+    try { authorize(user.context, 'config.write', { project_id: repoId }); return true; } catch { return false; }
+  };
+  let migratedIds: string[] = [];
+  await moveProjects(store, user.id, requestedIds ? { ids: requestedIds } : { accountId: fixedSourceAccountId! }, toId, async (locked, targetAccount) => {
     if (!targetAccount) return fail(404, 'account_not_found');
     if (!accountMatchesOwner(targetAccount, ownerId)) {
       throw Object.assign(new HttpError(403, 'account_scope_mismatch'), {
@@ -520,72 +497,55 @@ export function migrateOrganizationProjects(
     }
     if (!accountHasCredentials(store, targetAccount)) conflict('github_credentials_missing', '目标账号未配置有效凭据。');
 
-    let selected: Row[];
+    let selected: RepositoryRecord[];
     if (requestedIds) {
+      const byId = new Map(locked.map(repo => [repo.id, repo]));
       selected = [];
       for (const repoId of requestedIds) {
-        const repo = store.get('SELECT * FROM repositories WHERE id=?', repoId);
+        const repo = byId.get(repoId);
         if (!repo) return fail(404, 'repository_not_found');
-        if (String(repo.owner_id) !== ownerId) fail(403, 'repository_forbidden');
+        if (repo.owner_id !== ownerId) fail(403, 'repository_forbidden');
         repository(store, user, repoId);
         if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-        if (fixedSourceAccountId && String(repo.account_id) !== fixedSourceAccountId) {
-          conflict('repository_not_on_source_account', `项目 ${String(repo.full_name || repoId)} 当前未绑定在来源账号下。`);
+        if (fixedSourceAccountId && repo.account_id !== fixedSourceAccountId) {
+          conflict('repository_not_on_source_account', `项目 ${repo.full_name || repoId} 当前未绑定在来源账号下。`);
         }
-        if (String(repo.account_id) === toId) {
-          conflict('account_unchanged', `项目 ${String(repo.full_name || repoId)} 当前已使用该目标账号。`);
-        }
+        if (repo.account_id === toId) conflict('account_unchanged', `项目 ${repo.full_name || repoId} 当前已使用该目标账号。`);
         selected.push(repo);
       }
     } else {
-      const candidates = store.all('SELECT * FROM repositories WHERE owner_id=? AND account_id=? ORDER BY full_name, id', ownerId, fixedSourceAccountId!);
-      selected = candidates.filter(repo => {
-        const repoId = String(repo.id);
-        if (user.role === 'super_admin') return true;
-        if (!user.repositories.includes(repoId) || !user.context) return false;
-        try { authorize(user.context, 'config.write', { project_id: repoId }); return true; } catch { return false; }
-      });
+      selected = locked.filter(repo => repo.owner_id === ownerId && manageable(repo.id));
     }
 
     if (!selected.length) conflict('account_has_no_projects', '没有可迁移的已登记项目。');
-
-    for (const repo of selected) validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
-
-    const migratedIds: string[] = [];
-    for (const repo of selected) {
-      const repoId = String(repo.id);
-      applySingleRepoSwitch(store, user.id, repoId, String(repo.account_id), toId);
-      migratedIds.push(repoId);
-    }
-    store.audit(user.id, 'organization.projects_migrated', `${ownerId} -> ${toId} (${migratedIds.length})`);
-    const remaining = fixedSourceAccountId
-      ? Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', fixedSourceAccountId)!.n)
-      : undefined;
-    return {
-      migrated: true,
-      owner_id: ownerId,
-      ...(fixedSourceAccountId ? { from_account_id: fixedSourceAccountId } : {}),
-      to_account_id: toId,
-      migrated_count: migratedIds.length,
-      repository_ids: migratedIds,
-      ...(remaining !== undefined ? { source_remaining_projects: remaining } : {}),
-    };
-  });
-  runtime?.onSwitched?.(result.repository_ids as string[]);
-  return result;
+    for (const repo of selected) await validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
+    migratedIds = selected.map(repo => repo.id);
+    return selected;
+  }, () => store.audit(user.id, 'organization.projects_migrated', `${ownerId} -> ${toId} (${migratedIds.length})`));
+  const remaining = fixedSourceAccountId ? await projectCount(store, fixedSourceAccountId) : undefined;
+  runtime?.onSwitched?.(migratedIds);
+  return {
+    migrated: true,
+    owner_id: ownerId,
+    ...(fixedSourceAccountId ? { from_account_id: fixedSourceAccountId } : {}),
+    to_account_id: toId,
+    migrated_count: migratedIds.length,
+    repository_ids: migratedIds,
+    ...(remaining !== undefined ? { source_remaining_projects: remaining } : {}),
+  };
 }
 
 /**
  * Atomically migrates all or a specified subset of registered projects from `sourceAccountId` to `target_account_id`.
  * If any project fails readiness or concurrency validation, the entire batch rolls back with no partial mutation.
  */
-export function migrateAccountProjects(
+export async function migrateAccountProjects(
   store: Store,
   user: Actor,
   sourceAccountId: string,
   input: Json,
   runtime?: AccountSwitchRuntime,
-): Json {
+): Promise<Json> {
   superAdmin(user);
   fields(input, ['target_account_id', 'repository_ids']);
   const toId = text(input.target_account_id);
@@ -600,22 +560,20 @@ export function migrateAccountProjects(
     requestedIds = [...new Set(rawIds.map(item => text(item)))];
   }
 
-  const result = store.transaction(() => {
-    const sourceAccount = store.get('SELECT * FROM accounts WHERE id=?', sourceAccountId);
-    if (!sourceAccount) return fail(404, 'account_not_found');
-    const targetAccount = store.get('SELECT * FROM accounts WHERE id=?', toId);
+  // An account with projects cannot be deleted, so a source found here stays while it still has any to move.
+  if (!(await store.pg.sql`SELECT 1 FROM accounts WHERE id=${sourceAccountId}`).length) return fail(404, 'account_not_found');
+  let migratedIds: string[] = [];
+  await moveProjects(store, user.id, { accountId: sourceAccountId }, toId, async (sourceRepos, targetAccount) => {
     if (!targetAccount) return fail(404, 'account_not_found');
     if (!accountHasCredentials(store, targetAccount)) conflict('github_credentials_missing', '目标账号未配置有效凭据。');
-
-    const sourceRepos = store.all('SELECT * FROM repositories WHERE account_id=? ORDER BY full_name, id', sourceAccountId);
-    const byId = new Map(sourceRepos.map(row => [String(row.id), row]));
-    let selected: Row[];
+    const byId = new Map(sourceRepos.map(row => [row.id, row]));
+    let selected: RepositoryRecord[];
     if (requestedIds) {
       selected = [];
       for (const id of requestedIds) {
         const row = byId.get(id);
         if (!row) {
-          if (!store.get('SELECT 1 FROM repositories WHERE id=?', id)) return fail(404, 'repository_not_found');
+          if (!(await store.pg.sql`SELECT 1 FROM repositories WHERE id=${id}`).length) return fail(404, 'repository_not_found');
           conflict('repository_not_on_source_account', `项目 ${id} 当前未绑定在来源账号下。`);
         }
         selected.push(row);
@@ -627,38 +585,32 @@ export function migrateAccountProjects(
     if (!selected.length) conflict('account_has_no_projects', '来源账号下没有可迁移的已登记项目。');
 
     // Pre-validate every project in the batch before performing any mutation.
-    for (const repo of selected) validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
-
-    const migratedIds: string[] = [];
-    for (const repo of selected) {
-      const repoId = String(repo.id);
-      applySingleRepoSwitch(store, user.id, repoId, sourceAccountId, toId);
-      migratedIds.push(repoId);
-    }
-    store.audit(user.id, 'account.projects_migrated', `${sourceAccountId} -> ${toId} (${migratedIds.length})`);
-    const remaining = Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', sourceAccountId)!.n);
-    return {
-      migrated: true,
-      from_account_id: sourceAccountId,
-      to_account_id: toId,
-      migrated_count: migratedIds.length,
-      repository_ids: migratedIds,
-      source_remaining_projects: remaining,
-    };
-  });
-  runtime?.onSwitched?.(result.repository_ids as string[]);
+    for (const repo of selected) await validateRepoSwitchPreconditions(store, repo, targetAccount, runtime);
+    migratedIds = selected.map(repo => repo.id);
+    return selected;
+  }, () => store.audit(user.id, 'account.projects_migrated', `${sourceAccountId} -> ${toId} (${migratedIds.length})`));
+  const remaining = await projectCount(store, sourceAccountId);
+  const result = {
+    migrated: true,
+    from_account_id: sourceAccountId,
+    to_account_id: toId,
+    migrated_count: migratedIds.length,
+    repository_ids: migratedIds,
+    source_remaining_projects: remaining,
+  };
+  runtime?.onSwitched?.(migratedIds);
   return result;
 }
 
 /** HTTP API handler for project account switching (project admin / super admin) and super-admin per-account batch migration. */
-export function accountSwitchApi(
+export async function accountSwitchApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
   runtime?: AccountSwitchRuntime,
-): Json | undefined {
+): Promise<Json | undefined> {
   const repoSwitch = /^\/api\/repositories\/([^/]+)\/account$/.exec(url.pathname);
   if (repoSwitch) {
     if (method !== 'PATCH') return fail(405, 'method_not_allowed');

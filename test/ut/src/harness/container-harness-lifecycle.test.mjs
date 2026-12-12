@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { createServer } from 'node:http';
@@ -21,6 +21,7 @@ import { roleHarness } from '../../../../dist/roles/harness.js';
 import { createToolDispatch } from '../../../../runner/tool-dispatch.mjs';
 import { refuseFull } from '../../../../runner/disk.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const hex48 = () => randomBytes(24).toString('hex');
 const runnerScript = resolve('runner/runner.mjs');
@@ -252,16 +253,16 @@ setInterval(() => {}, 1000);
 
 test('M1: immediate CLI startup failure returns started:false and stops with execution_interrupted (waiting_environment), and superseded session teardown does not reap the active session', async t => {
   const root = mkdtempSync(join(tmpdir(), 'harness-startup-fail-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
   const sharedWsId = hex48();
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,workspace_id) VALUES('t1','r','task.request','running','test','{}',1,?)", sharedWsId);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,workspace_id) VALUES('t1','r','task.request','running','test','{}',1,?)", sharedWsId);
 
   const baseSpec = () => ({
     store,
-    task: store.get("SELECT * FROM tasks WHERE id='t1'"),
+    task: copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
     redactor: new Redactor(),
     guard: async () => {},
     runAccess: makeRunAccess(),
@@ -505,7 +506,7 @@ test('M2: manager executes workspace_harness_poll without SQLite/trajectory writ
   await startedPromise;
 
   // Run 5 workspace_harness_poll calls while the parallel=1 slot is busy: must complete immediately and write 0 operations/trajectories!
-  const opsBefore = f.projects.db.prepare('SELECT count(*) n FROM operations').get().n;
+  const operations = async () => (await f.db.sql`SELECT count(*) AS n FROM operations`)[0].n, opsBefore = await operations();
   for (let i = 0; i < 5; i++) {
     const res = await f.projects.operate('101', 'execute', {
       operation_id: hex48(),
@@ -515,7 +516,7 @@ test('M2: manager executes workspace_harness_poll without SQLite/trajectory writ
     assert.equal(res.ok, true);
     assert.equal(res.result.state, 'running');
   }
-  const opsAfterPolls = f.projects.db.prepare('SELECT count(*) n FROM operations').get().n;
+  const opsAfterPolls = await operations();
   assert.equal(opsAfterPolls, opsBefore, 'workspace_harness_poll must not insert rows into manager operations table');
   // #1266: workspace_agent_poll and workspace_agent_runtime also skip manager operations/trajectories and slot contention.
   for (const pollReq of [
@@ -525,7 +526,7 @@ test('M2: manager executes workspace_harness_poll without SQLite/trajectory writ
     const res = await f.projects.operate('101', 'execute', { operation_id: hex48(), generation, request: pollReq });
     assert.equal(res.ok, true);
   }
-  assert.equal(f.projects.db.prepare('SELECT count(*) n FROM operations').get().n, opsBefore, 'workspace_agent_poll and workspace_agent_runtime must not insert rows into manager operations table');
+  assert.equal(await operations(), opsBefore, 'workspace_agent_poll and workspace_agent_runtime must not insert rows into manager operations table');
 
   releaseCmd();
   await longCmd;
@@ -549,11 +550,12 @@ test('M2: manager executes workspace_harness_poll without SQLite/trajectory writ
   });
   await f.projects.trajectories.settle();
 
-  const dbDump = JSON.stringify(f.projects.db.prepare('SELECT input, result FROM operations').all());
+  // The ledger keeps the input's header and refs; the bodies are in the trajectory files checked below.
+  const dbDump = JSON.stringify(await f.db.sql`SELECT input, input_ref, result_ref FROM operations`);
   assert.ok(!dbDump.includes(secretRunToken) && !dbDump.includes(cfgPayload));
   assert.ok(!dbDump.includes(secretGhToken) && !dbDump.includes(tokPayload));
 
-  const trajFiles = f.projects.db.prepare('SELECT path FROM trajectory_files').all();
+  const trajFiles = await f.db.sql`SELECT path FROM trajectory_files`;
   assert.ok(trajFiles.length >= 1);
   for (const row of trajFiles) {
     const content = readFileSync(join(f.root, 'trajectories', row.path), 'utf8');
@@ -566,11 +568,11 @@ test('M2: manager executes workspace_harness_poll without SQLite/trajectory writ
 
 test('M5 & oversized tool requests: failed tool handler is never re-executed on subsequent polls, and >2 MiB tool request receives tool_request_too_large error reply', async t => {
   const root = mkdtempSync(join(tmpdir(), 'harness-m5-'));
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('r','org/repo','org','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','r','task.request','running','test','{}',1)");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('r','org/repo','org','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','r','task.request','running','test','{}',1)");
 
   // Part 1: Oversized (>2 MiB) tool request receives { error: 'tool_request_too_large' } and session continues cleanly!
   const oversizedCli = join(root, 'oversized-cli.mjs');
@@ -609,7 +611,7 @@ const timer = setInterval(() => {
   await withContainerHarnessSession(
     {
       store,
-      task: store.get("SELECT * FROM tasks WHERE id='t1'"),
+      task: copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
       redactor: new Redactor(),
       guard: async () => {},
       runAccess: makeRunAccess(),
@@ -653,7 +655,7 @@ setInterval(() => {}, 1000);
     withContainerHarnessSession(
       {
         store,
-        task: store.get("SELECT * FROM tasks WHERE id='t1'"),
+        task: copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
         redactor: new Redactor(),
         guard: async () => {},
         runAccess: makeRunAccess(),
@@ -706,12 +708,12 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
   assert.ok(Date.now() - t0 < 500);
 
   // 2. Workspace.deliverCleanup delivers interrupt/reap to manager even after task guard throws task_cancelled.
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','org/repo','org','a')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','org','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','org/repo','org','a')");
   const wsId = hex48();
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','task.request','cancelled','test','{}',1,1,?)", wsId);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t1','101','task.request','cancelled','test','{}',1,1,?)", wsId);
 
   const delivered = [];
   const fakeManager = {
@@ -723,7 +725,7 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
   const workspace = new Workspace(
     store,
     fakeManager,
-    store.get("SELECT * FROM tasks WHERE id='t1'"),
+    copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
     new Redactor(),
     async () => { throw new TaskError('task_cancelled', 'cancelled'); },
     () => {},
@@ -765,7 +767,7 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
         return { ok: true, result: { written: true } };
       },
     },
-    store.get("SELECT * FROM tasks WHERE id='t1'"),
+    copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
     new Redactor(),
     async () => {},
     () => {},
@@ -773,7 +775,7 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
   const piSession = roleHarness('pi').createSession(
     {
       store,
-      task: store.get("SELECT * FROM tasks WHERE id='t1'"),
+      task: copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
       redactor: new Redactor(),
       guard: async () => {},
       runAccess: piRunAccess,
@@ -845,14 +847,14 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
     if (prevCodexCfg !== undefined) process.env.BOT_CODEX_CONFIG = prevCodexCfg;
   });
 
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101','http://127.0.0.1:9/v1/messages','claude-sonnet-4-5',?,'now')",
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101','http://127.0.0.1:9/v1/messages','claude-sonnet-4-5',?,'now')",
     store.secrets.seal({ value: 'k' }, 'model:m1'));
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m2','101','http://127.0.0.1:9/v1/responses','gpt-5-codex',?,'now')",
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m2','101','http://127.0.0.1:9/v1/responses','gpt-5-codex',?,'now')",
     store.secrets.seal({ value: 'k' }, 'model:m2'));
-  store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m1')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m1')");
   const baseSpec = {
     store,
-    task: store.get("SELECT * FROM tasks WHERE id='t1'"),
+    task: copyGet(store, "SELECT * FROM tasks WHERE id='t1'"),
     redactor: new Redactor(),
     guard: async () => {},
     system: 's',
@@ -862,9 +864,9 @@ test('minor lifecycle fixes: createToolDispatch handles JSON null replies, Works
   };
 
   const prepClaude = await prepareClaudeCode(baseSpec);
-  store.run("UPDATE policies SET model_id='m2' WHERE repository_id='101'");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t2','101','task.request','running','test','{}',1,1,?)", wsId);
-  const prepCodex = await prepareCodex({ ...baseSpec, task: store.get("SELECT * FROM tasks WHERE id='t2'") });
+  await seed(store, "UPDATE policies SET model_id='m2' WHERE repository_id='101'");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES('t2','101','task.request','running','test','{}',1,1,?)", wsId);
+  const prepCodex = await prepareCodex({ ...baseSpec, task: copyGet(store, "SELECT * FROM tasks WHERE id='t2'") });
   // Install newer compatible versions AFTER prepare:
   writeVolumeCli('claude_code', '2.1.319');
   writeVolumeCli('codex', '0.167.0');
@@ -968,27 +970,27 @@ test('claude_code and codex preserve model capabilities.max_output_tokens when s
   await once(upstream, 'listening');
   t.after(() => new Promise(resolve => { upstream.close(resolve); upstream.closeAllConnections(); }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/cap','o','a')");
-  store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','101','task.request','running','cap test','{}',1)");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/cap','o','a')");
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t1','101','task.request','running','cap test','{}',1)");
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'm-claude', '101', `http://127.0.0.1:${upstream.address().port}/v1`, 'claude-sonnet-4-5-20250929', store.secrets.seal({ value: 'sk-claude-64k' }, 'model:m-claude'), 1, 'now',
   );
-  saveModelMetadata(store, 'm-claude', { interface_type: 'anthropic-messages', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
-  store.run(
+  await saveModelMetadata(store, 'm-claude', { interface_type: 'anthropic-messages', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'm-codex', '101', `http://127.0.0.1:${upstream.address().port}/v1`, 'gpt-5-codex-64k', store.secrets.seal({ value: 'sk-codex-64k' }, 'model:m-codex'), 1, 'now',
   );
-  saveModelMetadata(store, 'm-codex', { interface_type: 'openai-responses', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
+  await saveModelMetadata(store, 'm-codex', { interface_type: 'openai-responses', capabilities: { context_window: 200000, max_output_tokens: 65536, reasoning: true } });
   const manager = new LocalManager('101', join(root, 'ws'));
   t.after(() => manager.recover());
   const env = await manager.call('PUT', '/v1/projects/101');
   const wsId = hex48();
-  store.run('UPDATE tasks SET workspace_id=?,generation=? WHERE id=?', wsId, env.generation, 't1');
-  const task = store.get("SELECT * FROM tasks WHERE id='t1'");
+  await seed(store, 'UPDATE tasks SET workspace_id=?,generation=? WHERE id=?', wsId, env.generation, 't1');
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t1'");
   const workspace = new Workspace(store, manager, task, new Redactor(), async () => {}, () => {});
   assert.equal((await workspace.call('init', { type: 'workspace_init' })).initialized, true);
   const finishTool = { type: 'function', function: { name: 'finish', description: 'finish', parameters: { type: 'object', properties: { ok: { type: 'boolean' } } } } };
@@ -1019,7 +1021,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 `, { mode: 0o755 });
 
-  const claudeModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-claude'"));
+  const claudeModel = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m-claude'"));
   const claudeSpec = {
     store, task, model: claudeModel, redactor: new Redactor(), guard: async () => {},
     runAccess: makeRunAccess(),
@@ -1062,7 +1064,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 }
 `, { mode: 0o755 });
 
-  const codexModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-codex'"));
+  const codexModel = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m-codex'"));
   const codexSpec = {
     store, task, model: codexModel, redactor: new Redactor(), guard: async () => {},
     runAccess: makeRunAccess(),

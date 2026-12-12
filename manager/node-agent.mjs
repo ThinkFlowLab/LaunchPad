@@ -76,7 +76,8 @@ export class NodeAgent extends EventEmitter {
       options.driver ||
       createComputeDriver(this.driverKind, {
         dataDir: this.dataDir,
-        database: options.database || process.env.BOT_MANAGER_DATABASE || join(this.dataDir, 'manager.sqlite'),
+        db: options.db,
+        databaseUrl: options.databaseUrl,
         docker: options.docker,
         dockerSocketPath: options.dockerSocketPath,
         deployment: options.deployment,
@@ -91,7 +92,6 @@ export class NodeAgent extends EventEmitter {
         toolResultsDir: options.toolResultsDir,
         assistantHomesDir: options.assistantHomesDir,
         assistantImage: options.assistantImage,
-        compactOnStart: options.compactOnStart,
       });
 
     this.enableSync = options.enableSync !== false;

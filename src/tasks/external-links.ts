@@ -1,7 +1,9 @@
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
+import type { Queryable } from '../db/database.js';
+import { oldRows } from './repo/shape.js';
 import { fail, type Json } from '../core/security.js';
-import { scope, type Actor } from '../app/auth.js';
+import { pgScope, type Actor } from '../app/auth.js';
+import { readRepository } from './repo/reads.js';
 import { GitHub } from '../github/client.js';
 import { Redactor, TaskError } from '../agent/common.js';
 
@@ -14,98 +16,80 @@ const liveSyncCooldownMs = 15_000;
 let lastOpportunisticPruneAt = 0;
 const liveSyncSeen = new Map<string, number>();
 
-export function commitChecksStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS commit_checks(
-      repository_id TEXT NOT NULL REFERENCES repositories(id),
-      head_sha TEXT NOT NULL,
-      check_key TEXT NOT NULL,
-      name TEXT NOT NULL,
-      status TEXT NOT NULL,
-      conclusion TEXT,
-      details_url TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id,head_sha,check_key)
-    );
-    CREATE INDEX IF NOT EXISTS commit_checks_updated ON commit_checks(updated_at);
-  `);
-}
+// The commit checks live in PostgreSQL (design/postgresql W9a), as do the board's objects the links read their titles and
+// states from: a write upserts one check at a time, and the readers below batch what a page of tasks needs.
 
 /** Bounded retention cleanup for aged `commit_checks` rows so long-running deployments do not grow without bound. */
-export function pruneCommitChecks(store: Store, maxAgeMs = checkRetentionMs, now = Date.now()): number {
-  if (!store.hasTable('commit_checks')) return 0;
-  const cutoff = new Date(now - maxAgeMs).toISOString();
-  const res = store.run(
-    'DELETE FROM commit_checks WHERE rowid IN (SELECT rowid FROM commit_checks WHERE updated_at < ? LIMIT 500)',
-    cutoff,
-  );
-  return Number(res.changes ?? 0);
+export async function pruneCommitChecks(store: Store, maxAgeMs = checkRetentionMs, now = Date.now()): Promise<number> {
+  const cutoff = new Date(now - maxAgeMs);
+  const removed = await store.pg.sql`DELETE FROM commit_checks WHERE (repository_id,head_sha,check_key) IN
+    (SELECT repository_id,head_sha,check_key FROM commit_checks WHERE updated_at < ${cutoff} LIMIT 500)`;
+  return removed.count;
 }
 
-function upsertCheck(store: Store, repositoryId: string, headSha: string, key: string, name: string, status: string, conclusion: string | null, detailsUrl: string | null, updatedAt = new Date().toISOString()): void {
+async function upsertCheck(store: Store, repositoryId: string, headSha: string, key: string, name: string, status: string, conclusion: string | null, detailsUrl: string | null, updatedAt = new Date().toISOString()): Promise<void> {
   if (!repositoryId || !hexSha.test(headSha) || !key || !name) return;
-  if (!store.hasTable('commit_checks')) commitChecksStorage(store);
   const normalizedSha = headSha.toLowerCase();
   const normalizedStatus = status === 'completed' ? 'completed' : status === 'queued' ? 'queued' : 'in_progress';
   const safeUrl = detailsUrl && /^https?:\/\//i.test(detailsUrl) ? detailsUrl.slice(0, 500) : null;
-  store.run(`INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
-    VALUES(?,?,?,?,?,?,?,?)
+  // A check of a repository that is no longer registered has nowhere to go (the foreign key): nothing is recorded.
+  await store.pg.sql`INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at)
+    SELECT ${repositoryId},${normalizedSha},${key.slice(0, 200)},${name.slice(0, 160)},${normalizedStatus},
+      ${normalizedStatus === 'completed' ? (conclusion ? String(conclusion).toLowerCase().slice(0, 64) : 'unknown') : null},${safeUrl},${updatedAt}
+    WHERE EXISTS (SELECT 1 FROM repositories WHERE id=${repositoryId})
     ON CONFLICT(repository_id,head_sha,check_key) DO UPDATE SET
       name=excluded.name,
       status=excluded.status,
       conclusion=excluded.conclusion,
       details_url=coalesce(excluded.details_url,commit_checks.details_url),
-      updated_at=excluded.updated_at`,
-    repositoryId, normalizedSha, key.slice(0, 200), name.slice(0, 160), normalizedStatus,
-    normalizedStatus === 'completed' ? (conclusion ? String(conclusion).toLowerCase().slice(0, 64) : 'unknown') : null,
-    safeUrl, updatedAt);
+      updated_at=excluded.updated_at`;
 }
 
-export function recordCheckWebhook(store: Store, repositoryId: string, event: string, payload: any): void {
+export async function recordCheckWebhook(store: Store, repositoryId: string, event: string, payload: any): Promise<void> {
   if (!repositoryId || !payload || typeof payload !== 'object') return;
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
   if (nowMs - lastOpportunisticPruneAt >= opportunisticPruneIntervalMs) {
     lastOpportunisticPruneAt = nowMs;
-    pruneCommitChecks(store, checkRetentionMs, nowMs);
+    await pruneCommitChecks(store, checkRetentionMs, nowMs);
   }
   if (event === 'check_run' && payload.check_run && typeof payload.check_run === 'object') {
     const run = payload.check_run;
     const sha = String(run.head_sha ?? '');
     const name = String(run.name ?? '').trim();
     const key = 'check:' + (name || String(run.id ?? ''));
-    upsertCheck(store, repositoryId, sha, key, name || key, String(run.status ?? 'in_progress'),
+    await upsertCheck(store, repositoryId, sha, key, name || key, String(run.status ?? 'in_progress'),
       run.conclusion ? String(run.conclusion) : null, String(run.html_url || run.details_url || ''), now);
   } else if (event === 'workflow_run' && payload.workflow_run && typeof payload.workflow_run === 'object') {
     const wf = payload.workflow_run;
     const sha = String(wf.head_sha ?? '');
     const name = String(wf.name ?? '').trim();
     const key = 'workflow:' + String(wf.workflow_id || name || wf.id || '');
-    upsertCheck(store, repositoryId, sha, key, name || 'Actions', String(wf.status ?? 'in_progress'),
+    await upsertCheck(store, repositoryId, sha, key, name || 'Actions', String(wf.status ?? 'in_progress'),
       wf.conclusion ? String(wf.conclusion) : null, String(wf.html_url || ''), now);
   } else if (event === 'status' && typeof payload.sha === 'string' && typeof payload.context === 'string') {
     const state = String(payload.state ?? 'pending').toLowerCase();
-    upsertCheck(store, repositoryId, payload.sha, 'status:' + payload.context, payload.context.trim(),
+    await upsertCheck(store, repositoryId, payload.sha, 'status:' + payload.context, payload.context.trim(),
       state === 'pending' ? 'in_progress' : 'completed',
       state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
       String(payload.target_url || ''), now);
   }
 }
 
-export function recordMergeChecks(store: Store, repositoryId: string, headSha: string, checkRuns: any[], statusContexts: any[]): void {
+export async function recordMergeChecks(store: Store, repositoryId: string, headSha: string, checkRuns: any[], statusContexts: any[]): Promise<void> {
   if (!repositoryId || !hexSha.test(headSha)) return;
   const now = new Date().toISOString();
   for (const run of checkRuns) {
     if (!run || typeof run !== 'object') continue;
     const name = String(run.name ?? '').trim();
     if (!name) continue;
-    upsertCheck(store, repositoryId, headSha, 'check:' + name, name, String(run.status ?? 'in_progress'),
+    await upsertCheck(store, repositoryId, headSha, 'check:' + name, name, String(run.status ?? 'in_progress'),
       run.conclusion ? String(run.conclusion) : null, typeof run.html_url === 'string' ? run.html_url : typeof run.details_url === 'string' ? run.details_url : null, now);
   }
   for (const ctx of statusContexts) {
     if (!ctx || typeof ctx !== 'object' || typeof ctx.context !== 'string') continue;
     const state = String(ctx.state ?? 'pending').toLowerCase();
-    upsertCheck(store, repositoryId, headSha, 'status:' + ctx.context, ctx.context.trim(),
+    await upsertCheck(store, repositoryId, headSha, 'status:' + ctx.context, ctx.context.trim(),
       state === 'pending' ? 'in_progress' : 'completed',
       state === 'pending' ? null : state === 'success' ? 'success' : 'failure',
       typeof ctx.target_url === 'string' ? ctx.target_url : null, now);
@@ -131,9 +115,8 @@ export interface PublicTaskTarget {
   ref?: string;
 }
 
-export function taskTargetSelectSQL(column = 'input'): string {
-  return `CASE WHEN json_valid(${column}) THEN json_extract(${column},'$.target.type','$.target.number','$.target.ref') END`;
-}
+/** A task's (`t`) target as JSON array text [type, number, ref], for parseTaskTargetMeta. */
+export const taskTargetSelectPg = (sql: Queryable) => sql`jsonb_build_array(t.input#>'{target,type}',t.input#>'{target,number}',t.input#>'{target,ref}')::text`;
 
 function positiveInt(value: unknown): number | null {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -241,48 +224,113 @@ function issueNumberOfSourceTask(src: Row | undefined, expectedRepoId: string): 
   return null;
 }
 
-export function attachExternalLinks<T extends Record<string, any>>(store: ReadStore, tasks: T[]): (T & { external: Json })[] {
+/**
+ * What attachExternalLinks takes from the task tables that only PostgreSQL has, read by `externalLinkFacts` where
+ * PostgreSQL is reachable. Plain JSON, so it can travel to a read worker with the rows it belongs to.
+ */
+export interface ExternalLinkFacts {
+  /** The response of each task's recorded pull request write. */
+  pullRequests: Record<string, any>;
+  /** Tasks whose change was merged: a merged merge request, or a `repository_evolved` row on the timeline. */
+  merged: string[];
+  /** Each task's latest readable `merge_checks` row. */
+  mergeChecks: Record<string, any>;
+}
+
+export async function externalLinkFacts(store: Store, taskIds: string[]): Promise<ExternalLinkFacts> {
+  const facts: ExternalLinkFacts = { pullRequests: {}, merged: [], mergeChecks: {} };
+  if (!taskIds.length) return facts;
+  const sql = store.pg.sql, ids = [...new Set(taskIds)];
+  const [effects, merged, checks] = await Promise.all([
+    sql`SELECT task_id,response FROM github_effects WHERE task_id=ANY(${ids}) AND kind='pull_request' AND response IS NOT NULL`,
+    sql`SELECT task_id FROM task_merge_requests WHERE task_id=ANY(${ids}) AND state='merged'
+      UNION SELECT task_id FROM task_history WHERE task_id=ANY(${ids}) AND type='repository_evolved'`,
+    sql`SELECT task_id,CASE WHEN length(data)<=32768 THEN data END AS data FROM task_history WHERE task_id=ANY(${ids}) AND type='merge_checks' ORDER BY id ASC`,
+  ]);
+  for (const row of effects) {
+    try { facts.pullRequests[String(row.task_id)] = JSON.parse(String(row.response)); } catch {}
+  }
+  facts.merged = merged.map(row => String(row.task_id));
+  for (const row of checks) {
+    if (typeof row.data === 'string') { try { facts.mergeChecks[String(row.task_id)] = JSON.parse(row.data); } catch {} }
+  }
+  return facts;
+}
+
+/**
+ * The board objects and commit checks the links of a page of tasks read, from PostgreSQL in one statement per kind. A
+ * rendering pass asks for rows (`board`, `checks`); what it asked for and was not read yet is read before the next pass.
+ */
+class LinkRows {
+  private readonly boards = new Map<string, Row | null>();
+  private readonly checkRows = new Map<string, Row[]>();
+  private readonly wantedBoards = new Map<string, [string, string, number]>();
+  private readonly wantedChecks = new Map<string, [string, string]>();
+  get wanted(): boolean { return this.wantedBoards.size > 0 || this.wantedChecks.size > 0; }
+  board(repositoryId: string, type: 'issue' | 'pr', number: number): Row | undefined {
+    const key = `${repositoryId}\0${type}\0${number}`;
+    if (!this.boards.has(key)) this.wantedBoards.set(key, [repositoryId, type, number]);
+    return this.boards.get(key) ?? undefined;
+  }
+  checks(repositoryId: string, sha: string): Row[] {
+    const key = `${repositoryId}\0${sha}`;
+    if (!this.checkRows.has(key)) this.wantedChecks.set(key, [repositoryId, sha]);
+    return this.checkRows.get(key) ?? [];
+  }
+  async read(sql: Queryable): Promise<void> {
+    const boards = [...this.wantedBoards.entries()], checks = [...this.wantedChecks.entries()];
+    this.wantedBoards.clear(); this.wantedChecks.clear();
+    for (const [key] of boards) this.boards.set(key, null);
+    for (const [key] of checks) this.checkRows.set(key, []);
+    if (boards.length) {
+      for (const row of oldRows(await sql`SELECT b.repository_id,b.object_type,b.object_number,b.title,b.github_state,b.draft FROM board_objects b
+        JOIN unnest(${boards.map(([, k]) => k[0])}::text[],${boards.map(([, k]) => k[1])}::text[],${boards.map(([, k]) => k[2])}::bigint[]) AS k(r,t,n)
+          ON b.repository_id=k.r AND b.object_type=k.t AND b.object_number=k.n`))
+        this.boards.set(`${row.repository_id}\0${row.object_type}\0${Number(row.object_number)}`, row as Row);
+    }
+    if (checks.length) {
+      for (const row of await sql`SELECT c.repository_id,c.head_sha,c.name,c.status,c.conclusion,c.details_url FROM commit_checks c
+        JOIN unnest(${checks.map(([, k]) => k[0])}::text[],${checks.map(([, k]) => k[1])}::text[]) AS k(r,s) ON c.repository_id=k.r AND c.head_sha=k.s
+        ORDER BY c.name ASC`)
+        this.checkRows.get(`${row.repository_id}\0${row.head_sha}`)?.push(row as Row);
+    }
+  }
+}
+
+export async function attachExternalLinks<T extends Record<string, any>>(store: Store, tasks: T[], facts: ExternalLinkFacts): Promise<(T & { external: Json })[]> {
   if (!tasks.length) return [];
   const ids = tasks.map(t => String(t.id));
-  const placeholders = ids.map(() => '?').join(',');
-  const hasBoard = store.hasTable('board_objects');
-  const hasChecks = store.hasTable('commit_checks');
-  const hasMerge = store.hasTable('task_merge_requests');
+  const sql = store.pg.sql;
+  const rows = new LinkRows();
 
   const candidates = new Map<string, any>();
-  for (const row of store.all(`SELECT task_id,data FROM development_candidates WHERE task_id IN (${placeholders})`, ...ids)) {
+  for (const row of await sql`SELECT task_id,data FROM development_candidates WHERE task_id=ANY(${ids}::text[])`) {
     try { candidates.set(String(row.task_id), JSON.parse(String(row.data))); } catch {}
   }
 
-  // Extract only lightweight target / PR metadata in one SQLite JSON pass without loading full task `input` blobs.
+  // Extract only lightweight target / PR metadata in one JSON pass without loading full task `input` blobs.
   const inputMetaByTask = new Map<string, TaskInputMeta>();
-  for (const row of store.all(
-    `SELECT id,
-       CASE WHEN json_valid(input) THEN json_extract(input,
-         '$.target.type','$.target.number','$.target.ref',
-         '$.bot_pr.number','$.bot_pr.head.ref','$.bot_pr.head.sha',
-         '$.bot_pr.title','$.bot_pr.state','$.bot_pr.draft','$.bot_pr.merged','$.bot_pr.html_url',
-         '$.object.head.ref','$.object.head.sha',
-         '$.object.title','$.object.state','$.object.draft','$.object.merged','$.object.html_url'
-       ) END AS meta
-     FROM tasks WHERE id IN (${placeholders})`,
-    ...ids,
-  )) {
+  const at = (path: string) => sql`t.input#>${'{' + path + '}'}::text[]`;
+  for (const row of await sql`SELECT t.id, jsonb_build_array(
+       ${at('target,type')},${at('target,number')},${at('target,ref')},
+       ${at('bot_pr,number')},${at('bot_pr,head,ref')},${at('bot_pr,head,sha')},
+       ${at('bot_pr,title')},${at('bot_pr,state')},${at('bot_pr,draft')},${at('bot_pr,merged')},${at('bot_pr,html_url')},
+       ${at('object,head,ref')},${at('object,head,sha')},
+       ${at('object,title')},${at('object,state')},${at('object,draft')},${at('object,merged')},${at('object,html_url')}
+     )::text AS meta
+     FROM tasks t WHERE t.id=ANY(${ids}::text[])`) {
     const meta = parseTaskInputMeta(row.meta);
     if (meta) inputMetaByTask.set(String(row.id), meta);
   }
 
   const ownedPrsByTask = new Map<string, Row>();
   const ownedPrsByKey = new Map<string, Row>();
-  for (const row of store.all(`SELECT * FROM bot_pull_requests WHERE source_task_id IN (${placeholders})`, ...ids)) {
+  for (const row of oldRows(await sql`SELECT * FROM bot_pull_requests WHERE source_task_id=ANY(${ids}::text[])`) as Row[]) {
     ownedPrsByTask.set(String(row.source_task_id), row);
     ownedPrsByKey.set(`${row.repository_id}:${row.number}`, row);
   }
 
-  const effectsByTask = new Map<string, any>();
-  for (const row of store.all(`SELECT task_id,response FROM github_effects WHERE task_id IN (${placeholders}) AND kind='pull_request' AND response IS NOT NULL`, ...ids)) {
-    try { effectsByTask.set(String(row.task_id), JSON.parse(String(row.response))); } catch {}
-  }
+  const effectsByTask = new Map<string, any>(Object.entries(facts.pullRequests));
 
   const resolvedPrByTask = new Map<string, number>();
   const prNumbersByRepo = new Map<string, Set<number>>();
@@ -318,26 +366,17 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
       }
     }
   }
-  for (const [repoId, nums] of prNumbersByRepo) {
-    const list = [...nums];
-    if (!list.length) continue;
-    for (const row of store.all(`SELECT * FROM bot_pull_requests WHERE repository_id=? AND number IN (${list.map(() => '?').join(',')})`, repoId, ...list)) {
-      ownedPrsByKey.set(`${row.repository_id}:${row.number}`, row);
+  // The resolved PRs of every repository in one read; a row of another repository's number is not one of them.
+  if (prNumbersByRepo.size) {
+    const numbers = [...new Set([...prNumbersByRepo.values()].flatMap(nums => [...nums]))];
+    for (const row of oldRows(await sql`SELECT * FROM bot_pull_requests WHERE repository_id=ANY(${[...prNumbersByRepo.keys()]}::text[])
+      AND number=ANY(${numbers}::bigint[])`) as Row[]) {
+      if (prNumbersByRepo.get(String(row.repository_id))?.has(Number(row.number))) ownedPrsByKey.set(`${row.repository_id}:${row.number}`, row);
     }
   }
 
-  const mergedTasks = new Set<string>();
-  if (hasMerge) {
-    for (const row of store.all(`SELECT task_id FROM task_merge_requests WHERE task_id IN (${placeholders}) AND state='merged'`, ...ids)) mergedTasks.add(String(row.task_id));
-  }
-  for (const row of store.all(`SELECT DISTINCT task_id FROM task_history WHERE task_id IN (${placeholders}) AND type='repository_evolved'`, ...ids)) {
-    mergedTasks.add(String(row.task_id));
-  }
-
-  const mergeChecksByTask = new Map<string, any>();
-  for (const row of store.all(`SELECT task_id,CASE WHEN length(data)<=32768 THEN data END AS data FROM task_history WHERE task_id IN (${placeholders}) AND type='merge_checks' ORDER BY id ASC`, ...ids)) {
-    if (typeof row.data === 'string') { try { mergeChecksByTask.set(String(row.task_id), JSON.parse(row.data)); } catch {} }
-  }
+  const mergedTasks = new Set<string>(facts.merged);
+  const mergeChecksByTask = new Map<string, any>(Object.entries(facts.mergeChecks));
 
   const sourceIdSet = new Set<string>();
   for (const task of tasks) {
@@ -355,25 +394,20 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
   const sourceIds = [...sourceIdSet];
   const sourceTasks = new Map<string, Row>();
   if (sourceIds.length) {
-    for (const row of store.all(
-      `SELECT id,repository_id,kind,object_number,${taskTargetSelectSQL()} AS target_meta FROM tasks WHERE id IN (${sourceIds.map(() => '?').join(',')})`,
-      ...sourceIds,
-    )) {
+    for (const row of oldRows(await sql`SELECT t.id,t.repository_id,t.kind,t.object_number,${taskTargetSelectPg(sql)} AS target_meta
+      FROM tasks t WHERE t.id=ANY(${sourceIds}::text[])`) as Row[]) {
       sourceTasks.set(String(row.id), row);
     }
   }
 
   const repoIds = [...new Set(tasks.map(t => String(t.repository_id ?? '')).filter(Boolean))];
   const unsubscribedRepos = new Set<string>();
-  if (repoIds.length && store.hasTable('installed_repositories')) {
-    for (const row of store.all(
-      `SELECT r.id AS repository_id, a.type AS account_type, i.events AS events
+  if (repoIds.length) {
+    for (const row of oldRows(await sql`SELECT r.id AS repository_id, a.type AS account_type, i.events AS events
        FROM repositories r
        JOIN accounts a ON a.id=r.account_id
-       LEFT JOIN installed_repositories i ON i.account_id=r.account_id AND i.repository_id=r.id AND i.installed=1
-       WHERE r.id IN (${repoIds.map(() => '?').join(',')})`,
-      ...repoIds,
-    )) {
+       LEFT JOIN installed_repositories i ON i.account_id=r.account_id AND i.repository_id=r.id AND i.installed
+       WHERE r.id=ANY(${repoIds}::text[])`) as Row[]) {
       if (row.account_type !== 'github_app' || typeof row.events !== 'string') continue;
       try {
         const parsed = JSON.parse(row.events);
@@ -384,7 +418,7 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
     }
   }
 
-  return tasks.map(task => {
+  const render = () => tasks.map(task => {
     const id = String(task.id);
     const repoId = String(task.repository_id ?? '');
     const fullName = typeof task.full_name === 'string' && repoPath.test(task.full_name) ? task.full_name : null;
@@ -410,7 +444,7 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
     } else if (targetType === 'issue') {
       issueNumber = targetNumber ?? positiveInt(task.object_number);
     } else if (kind.startsWith('workflow.') && positiveInt(task.object_number)) {
-      const isPr = hasBoard && !!store.get("SELECT 1 FROM board_objects WHERE repository_id=? AND object_type='pr' AND object_number=?", repoId, task.object_number);
+      const isPr = !!rows.board(repoId, 'pr', positiveInt(task.object_number)!);
       if (!isPr) issueNumber = positiveInt(task.object_number);
     }
     if (!issueNumber && typeof task.source_task_id === 'string' && task.source_task_id) {
@@ -419,7 +453,7 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
     if (!issueNumber && typeof prOwned?.source_task_id === 'string' && prOwned.source_task_id) {
       issueNumber = issueNumberOfSourceTask(sourceTasks.get(prOwned.source_task_id), repoId);
     }
-    const issueRow = issueNumber && hasBoard ? store.get("SELECT title,github_state FROM board_objects WHERE repository_id=? AND object_type='issue' AND object_number=?", repoId, issueNumber) : undefined;
+    const issueRow = issueNumber ? rows.board(repoId, 'issue', issueNumber) : undefined;
     const issue = issueNumber ? {
       number: issueNumber,
       title: issueRow?.title ? String(issueRow.title) : null,
@@ -431,7 +465,7 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
     const matchingBotPr = meta && meta.botPrNumber !== null && meta.botPrNumber === prNumber ? meta : null;
     const directPrNum = isPrTarget ? (targetType === 'pr' ? (targetNumber ?? positiveInt(task.object_number)) : positiveInt(task.object_number)) : null;
     const matchingObjPr = meta && isPrTarget && directPrNum !== null && directPrNum === prNumber ? meta : null;
-    const prBoard = prNumber && hasBoard ? store.get("SELECT title,github_state,draft FROM board_objects WHERE repository_id=? AND object_type='pr' AND object_number=?", repoId, prNumber) : undefined;
+    const prBoard = prNumber ? rows.board(repoId, 'pr', prNumber) : undefined;
     const isMerged = mergedTasks.has(id) || result?.merged === true || effect?.merged === true || matchingBotPr?.botPrMerged === true || matchingObjPr?.objectPrMerged === true;
     const prBranch = typeof result?.branch === 'string' && result.branch ? result.branch
       : typeof candidate?.branch === 'string' && candidate.branch ? candidate.branch
@@ -471,8 +505,8 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
       ?? ([task.pushed_sha, result?.sha, (kind === 'actions.failures' || kind.startsWith('release.') ? task.head_sha : null)].find(v => typeof v === 'string' && hexSha.test(v)) ?? null));
     const normalizedCheckSha = checkSha ? String(checkSha).toLowerCase() : null;
     let checkItems: { name: string; status: string; conclusion: string | null; details_url: string | null }[] = [];
-    if (normalizedCheckSha && hasChecks) {
-      checkItems = store.all('SELECT name,status,conclusion,details_url FROM commit_checks WHERE repository_id=? AND head_sha=? ORDER BY name ASC', repoId, normalizedCheckSha)
+    if (normalizedCheckSha) {
+      checkItems = rows.checks(repoId, normalizedCheckSha)
         .map(r => ({ name: String(r.name), status: String(r.status), conclusion: r.conclusion ? String(r.conclusion) : null, details_url: r.details_url ? String(r.details_url) : null }));
     }
     if (!checkItems.length && mergeChecksByTask.has(id)) {
@@ -495,6 +529,13 @@ export function attachExternalLinks<T extends Record<string, any>>(store: ReadSt
 
     return { ...task, external: { issue, pull_request, actions } };
   });
+  // Which rows a task needs follows from rows read before (a workflow task's own object decides whether it is an Issue):
+  // render until a pass asks for nothing new, which takes at most three passes.
+  for (;;) {
+    const rendered = render();
+    if (!rows.wanted) return rendered;
+    await rows.read(store.pg.sql);
+  }
 }
 
 function mcSha(mc: any): string | null {
@@ -506,14 +547,11 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
   const match = /^\/api\/tasks\/([^/]+)\/checks$/.exec(url.pathname);
   if (!match) return undefined;
   if (method !== 'GET') return fail(405, 'method_not_allowed');
-  const filter = scope(user, 'repository_id');
-  const row = store.get(
-    `SELECT tasks.*,
-      (SELECT full_name FROM repositories WHERE id=tasks.repository_id) AS full_name,
-      (SELECT json_extract(data,'$.remote_sha') FROM development_candidates WHERE task_id=tasks.id) AS pushed_sha
-     FROM tasks WHERE id=? AND ${filter.sql}`,
-    match[1]!, ...filter.args,
-  );
+  const sql = store.pg.sql;
+  const [row] = oldRows(await sql`SELECT t.*,
+      (SELECT full_name FROM repositories WHERE id=t.repository_id) AS full_name,
+      (SELECT d.data::jsonb->>'remote_sha' FROM development_candidates d WHERE d.task_id=t.id) AS pushed_sha
+     FROM tasks t WHERE t.id=${match[1]!} AND ${pgScope(sql, user, 't.repository_id')}`) as Row[];
   if (!row) return fail(404, 'task_not_found');
 
   const buildTask = () => ({
@@ -522,7 +560,9 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
     result: row.result ? (() => { try { return JSON.parse(String(row.result)); } catch { return null; } })() : null,
   });
 
-  const initial = attachExternalLinks(store, [buildTask()])[0]!.external.actions as Record<string, any>;
+  // Only commit_checks change with a sync; what PostgreSQL holds for the task is read once.
+  const facts = await externalLinkFacts(store, [String(row.id)]);
+  const initial = (await attachExternalLinks(store, [buildTask()], facts))[0]!.external.actions as Record<string, any>;
   const syncRequested = url.searchParams.get('sync') === '1';
   if (!syncRequested) return { actions: initial, synced: false };
 
@@ -539,7 +579,7 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
     return { actions: initial, synced: false, cached: true };
   }
 
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', repoId);
+  const repo = await readRepository(store, repoId);
   if (!repo) return fail(404, 'repository_not_found');
   const github = new GitHub(store, repo, new Redactor(), async () => store.checkAuthorization(), githubUrl);
   github.purpose = 'task_checks';
@@ -573,7 +613,7 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
       return fail(primary.code === 'github_rate_limited' ? 429 : 502, primary.code);
     }
     store.checkAuthorization();
-    recordMergeChecks(store, repoId, headSha, runs, contexts);
+    await recordMergeChecks(store, repoId, headSha, runs, contexts);
     partialError = runsError ?? statusError;
     if (!partialError) liveSyncSeen.set(cacheKey, Date.now());
   } catch (err) {
@@ -583,7 +623,7 @@ export async function taskChecksApi(store: Store, user: Actor, method: string, u
     await github.revokeTokens('task_checks');
   }
 
-  const updated = attachExternalLinks(store, [buildTask()])[0]!.external.actions;
+  const updated = (await attachExternalLinks(store, [buildTask()], facts))[0]!.external.actions;
   if (partialError) return { actions: updated, synced: true, partial: true, error: partialError.code };
   return { actions: updated, synced: true };
 }

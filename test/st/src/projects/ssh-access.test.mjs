@@ -17,6 +17,8 @@ import { traceEvent } from '../../../../dist/tasks/trace.js';
 import { SshAgentBroker } from '../../../../runner/ssh-agent.mjs';
 import { publicKeyLine, renderSshConfig } from '../../../../runner/ssh-config.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, auditAll } from '../../../fixtures/identity-copies.mjs';
 // Real OpenSSH (ssh, scp, rsync, -L/-R port forwarding against ssh2 servers on loopback) via the control plane's
 // unified tunnel (direct + jump-host forwardOut) and the computer's agent broker (#1379, #1434).
 const code = fileURLToPath(new URL('../../../../runner', import.meta.url));
@@ -253,17 +255,17 @@ test('verified key-only targets hide real addresses, work for all roles, support
   // Register an offline relay node and insert a verified target bound to it: must refuse with ssh_relay_offline, never fall back to direct.
   await admin('/api/nodes', 'POST', { id: 'lab-node-1', name: 'Offline Relay Node', driver: 'relay' });
   ids.relayed = 'c'.repeat(48);
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,relay_node,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','relay-box','127.0.0.1',?,'relay',?,'key',?,'tunnel',NULL,'lab-node-1','[]',0,?,1,'2026-11-30T00:00:00Z')`,
     ids.relayed, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ private_key: keys.relayed }, 'ssh-target:' + ids.relayed), sshPublicKey(keys.relayed));
 
   // Insert an unverified key host and a legacy password host directly into SQLite: both must be strictly refused!
   const unverifiedId = 'e'.repeat(48);
   const legacyPwId = 'f'.repeat(48);
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
     VALUES(?,'101','unverified-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,0)`,
     unverifiedId, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ private_key: keys.unverified }, 'ssh-target:' + unverifiedId), sshPublicKey(keys.unverified));
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
     VALUES(?,'101','legacy-pw-box','127.0.0.1',?,'root',?,'password',?,'tunnel',NULL,'[]',0,NULL,0)`,
     legacyPwId, targetPort, targetSrv.fingerprint, h.store.secrets.seal({ password: 'p!4z' }, 'ssh-target:' + legacyPwId));
 
@@ -479,7 +481,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
 
   // 12. Jump host MITM detection during tunnel upgrade blocks connection before targetServer sees anything.
   const targetConnBeforeMitm = targetSrv.seen.connections;
-  h.store.run('UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'M'.repeat(43), ids.jumped);
+  await seed(h.store, 'UPDATE ssh_targets SET jump_host_key_sha256=? WHERE id=?', 'SHA256:' + 'M'.repeat(43), ids.jumped);
   const mitmGrant = sshAccess.issue({ store: h.store, repository: '101', task: 'task-mitm', role: 'dev', trusted: true, live: () => true });
   const mitmRes = await registered('ssh -F "$SSH_CONFIG_FILE" lab-behind hello', mitmGrant.payload);
   mitmGrant.close();
@@ -488,7 +490,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
   assert.equal(targetSrv.seen.connections, targetConnBeforeMitm, 'target server must never be contacted on jump MITM');
 
   // 13. Setting verified=0 mid-run or ending the run immediately revokes access.
-  h.store.run('UPDATE ssh_targets SET verified=0 WHERE id=?', ids.direct);
+  await seed(h.store, 'UPDATE ssh_targets SET verified=0 WHERE id=?', ids.direct);
   const unverifiedMidRun = await registered('ssh -F "$SSH_CONFIG_FILE" build-box hello');
   assert.equal(unverifiedMidRun.code, 255); assert.match(unverifiedMidRun.stderr, /ssh_target_denied/);
   running = false;
@@ -496,7 +498,7 @@ test('verified key-only targets hide real addresses, work for all roles, support
   assert.equal(ended.code, 255); assert.match(ended.stderr, /ssh_target_denied/);
   grant.close();
 
-  const audit = h.store.all("SELECT action,resource_id,user_id FROM audit WHERE action LIKE 'ssh_target.%'");
+  const audit = (await auditAll(h.store, "SELECT action,resource_id,user_id FROM audit WHERE action LIKE 'ssh_target.%'"));
   for (const action of ['ssh_target.sign.ok', 'ssh_target.tunnel.opened', 'ssh_target.check.denied']) {
     assert.ok(audit.some(row => row.action === action), action);
   }
@@ -508,13 +510,13 @@ test('registered private keys and jump private keys are redacted from trace even
   await repository(admin, acc.id, '101');
   const k1 = keyPair(), k2 = keyPair();
   const id = 'd'.repeat(48);
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified)
     VALUES(?,'101','box','10.0.0.1',22,'root',?,'key',?,'tunnel',NULL,'[]',0,?,1)`,
     id, 'SHA256:' + 'A'.repeat(43), h.store.secrets.seal({ private_key: k1.trim(), jump_private_key: k2.trim() }, 'ssh-target:' + id), sshPublicKey(k1));
   assert.equal(configuredRedactor(h.store, '101').text(`a ${k1.trim()} b ${k2.trim()} c`), 'a [REDACTED] b [REDACTED] c');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('ssh-task','101','task.request','running','ssh fixture','{}')");
-  traceEvent(h.store, 'ssh-task', 'command', { output: `leak ${k2.trim()}` });
-  const stored = JSON.stringify(h.store.all("SELECT * FROM task_history WHERE task_id='ssh-task'"));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('ssh-task','101','task.request','running','ssh fixture','{}')");
+  await traceEvent(h.store, 'ssh-task', 'command', { output: `leak ${k2.trim()}` });
+  const stored = JSON.stringify(copyAll(h.store, "SELECT * FROM task_history WHERE task_id='ssh-task'"));
   assert.ok(stored.length > 2 && !stored.includes(k2.trim()), stored);
 });
 
@@ -569,7 +571,7 @@ test('tunnel limits default above legacy caps, support env overrides/zero timers
 
   const targetId = '9'.repeat(48);
   const key = keyPair();
-  h.store.run(`INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
+  await seed(h.store, `INSERT INTO ssh_targets(id,owner_project,alias,host,port,username,host_key_sha256,auth,sealed,route,jump_id,allowed_roles,allow_untrusted_pr,public_key,verified,verified_at)
     VALUES(?,'101','many-box','127.0.0.1',?,'deploy',?,'key',?,'tunnel',NULL,'[]',0,?,1,'2026-11-29T00:00:00Z')`,
     targetId, echoSrv.address().port, 'SHA256:' + 'A'.repeat(43),
     h.store.secrets.seal({ private_key: key }, 'ssh-target:' + targetId), sshPublicKey(key));

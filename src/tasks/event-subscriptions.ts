@@ -5,6 +5,10 @@ import { traceEvent } from './trace.js';
 import { insertTaskLog, storedInput, taskInput } from '../storage/payloads.js';
 import { matchesBranchPattern } from '../public-board/extension-triggers.js';
 import { resolveWorkflowJobMetadata, type ResolvedWorkflowJobMetadata } from '../triggers/storage.js';
+import { expr, updateTask } from './repo/tasks.js';
+import { oldRow } from './repo/shape.js';
+import { repositoryActor } from './repo/reads.js';
+import { oldShape } from '../db/old-sql.js';
 
 export type EventSubscriptionState = 'active' | 'matched' | 'timed_out' | 'cancelled';
 export type EventWakeReason = 'webhook_matched' | 'manager_assigned' | 'timeout' | 'operator_cancelled';
@@ -53,7 +57,8 @@ const notifyWake = () => {
   if (wakeCallback) queueMicrotask(() => wakeCallback?.());
 };
 
-const terminalStatuses = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
+// The PostgreSQL trigger event_subscriptions_task_ended (db/migrations/control/0016) names the same statuses.
+export const terminalStatuses = ['succeeded', 'pr_opened', 'completed', 'cancelled', 'superseded', 'failed'];
 const defaultTimeoutSeconds = 1800;
 const minTimeoutSeconds = 5;
 const maxTimeoutSeconds = 86400;
@@ -149,43 +154,13 @@ export const managerEventSubscriptionTool = fn(
 export const eventSubscriptionInstructions =
   ' When waiting for an external GitHub event (such as an Actions workflow_run or check_suite to finish after workflow_dispatch or rerun, or a PR/comment update), never sleep or poll in a loop: call subscribe_event with the coarse event type(s), any known hints (run_id, workflow, head_sha, branch, object_number, note) and timeout_seconds to release the execution slot cleanly. If woken with wake_reason="timeout", use github_read and read_job_log to verify actual state on GitHub before deciding whether to subscribe again, retry, or finish.';
 
-export function eventSubscriptionStorage(store: Store) {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS event_subscriptions(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-      thread_key TEXT,
-      object_type TEXT,
-      object_number INTEGER,
-      events TEXT NOT NULL,
-      hints TEXT NOT NULL DEFAULT '{}',
-      note TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','matched','timed_out','cancelled')),
-      timeout_at INTEGER NOT NULL,
-      wake_reason TEXT,
-      matched_delivery_id TEXT,
-      matched_event TEXT,
-      matched_summary TEXT,
-      created_by TEXT NOT NULL DEFAULT 'agent',
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      resolved_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS event_subscriptions_repo_active ON event_subscriptions(repository_id, state, timeout_at);
-    CREATE INDEX IF NOT EXISTS event_subscriptions_task ON event_subscriptions(task_id, created_at);
-    CREATE INDEX IF NOT EXISTS event_subscriptions_due ON event_subscriptions(state, timeout_at);
-    CREATE TRIGGER IF NOT EXISTS event_subscriptions_task_ended AFTER UPDATE OF status ON tasks
-    WHEN OLD.status<>NEW.status AND NEW.status IN (${terminalStatuses.map(s => `'${s}'`).join(',')}) BEGIN
-      UPDATE event_subscriptions
-      SET state='cancelled',
-          wake_reason='task_'||NEW.status,
-          updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-          resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-      WHERE task_id=NEW.id AND state='active';
-    END;
-  `);
-}
+// Subscriptions live in PostgreSQL (design/postgresql W5). A task that ends cancels the ones it still waits on through
+// the trigger event_subscriptions_task_ended, whichever writer ended it. Resolving a subscription and waking its task
+// is one transaction that locks the task first, then resolves the subscription only while it is still active, so two
+// flows (a webhook and the timeout sweep) never both wake the task for one subscription.
+
+/** Subscriptions in their view shape; PostgreSQL rows are read in the old SQLite shape first (ISO times). */
+const views = (rows: readonly Record<string, unknown>[]) => (oldShape(rows) as Row[]).map(parseRow);
 
 function normalizeEventName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -327,28 +302,23 @@ function sanitizeHints(rawArgs: Record<string, unknown>): { hints: EventSubscrip
   return { hints: out };
 }
 
-export function hasActiveEventSubscriptions(store: Store, taskId: string): boolean {
-  if (!store.hasTable('event_subscriptions')) return false;
-  return !!store.get("SELECT 1 FROM event_subscriptions WHERE task_id=? AND state='active' LIMIT 1", taskId);
+export async function hasActiveEventSubscriptions(store: Store, taskId: string): Promise<boolean> {
+  return (await store.pg.sql`SELECT 1 FROM event_subscriptions WHERE task_id=${taskId} AND state='active' LIMIT 1`).length > 0;
 }
 
-export function nextEventSubscriptionTimeout(store: Store, taskId: string): number | null {
-  if (!store.hasTable('event_subscriptions')) return null;
-  const row = store.get("SELECT min(timeout_at) AS next_timeout FROM event_subscriptions WHERE task_id=? AND state='active'", taskId);
+export async function nextEventSubscriptionTimeout(store: Store, taskId: string): Promise<number | null> {
+  const [row] = await store.pg.sql`SELECT min(timeout_at) AS next_timeout FROM event_subscriptions WHERE task_id=${taskId} AND state='active'`;
   return row?.next_timeout != null ? Number(row.next_timeout) : null;
 }
 
-export function taskEventSubscriptionsDetail(store: Store, taskId: string): EventSubscriptionView[] {
-  if (!store.hasTable('event_subscriptions')) return [];
-  return store
-    .all('SELECT * FROM event_subscriptions WHERE task_id=? ORDER BY CASE WHEN state=\'active\' THEN 0 ELSE 1 END, created_at DESC, rowid DESC LIMIT 30', taskId)
-    .map(parseRow);
+export async function taskEventSubscriptionsDetail(store: Store, taskId: string): Promise<EventSubscriptionView[]> {
+  return views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE task_id=${taskId}
+    ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END, created_at DESC, seq DESC LIMIT 30`);
 }
 
-export function taskEventSubscriptionContext(store: Store, taskId: string): Record<string, unknown> | undefined {
-  if (!store.hasTable('event_subscriptions')) return undefined;
-  const subs = taskEventSubscriptionsDetail(store, taskId);
-  const taskRow = store.get('SELECT input FROM tasks WHERE id=?', taskId);
+export async function taskEventSubscriptionContext(store: Store, taskId: string): Promise<Record<string, unknown> | undefined> {
+  const subs = await taskEventSubscriptionsDetail(store, taskId);
+  const [taskRow] = await store.pg.sql`SELECT input FROM tasks WHERE id=${taskId}`;
   let wakeups: any[] = [];
   try {
     const parsed = taskInput(store, taskRow?.input);
@@ -371,13 +341,13 @@ export function taskEventSubscriptionContext(store: Store, taskId: string): Reco
   };
 }
 
-export function executeTaskSubscriptionTool(
+export async function executeTaskSubscriptionTool(
   store: Store,
   task: Row,
   name: string,
   rawArgs: unknown,
   options: { actor?: string; log?: (entry: any) => void } = {},
-): any {
+): Promise<any> {
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : null;
   if (!args) return { error: 'invalid_arguments' };
   const actor = options.actor ?? (task.active_role ? 'role:' + String(task.active_role) : 'agent');
@@ -386,9 +356,9 @@ export function executeTaskSubscriptionTool(
     if (Object.keys(args).some(k => k !== 'state') || (args.state !== undefined && !['active', 'all'].includes(String(args.state)))) {
       return { error: 'invalid_arguments' };
     }
-    const all = taskEventSubscriptionsDetail(store, String(task.id));
+    const all = await taskEventSubscriptionsDetail(store, String(task.id));
     const filtered = args.state === 'active' ? all.filter(s => s.state === 'active') : all;
-    const ctx = taskEventSubscriptionContext(store, String(task.id));
+    const ctx = await taskEventSubscriptionContext(store, String(task.id));
     return {
       subscriptions: filtered,
       wakeups: (ctx?.wakeups as any[] | undefined) ?? [],
@@ -452,79 +422,50 @@ export function executeTaskSubscriptionTool(
   const eventsJson = JSON.stringify(events);
   const hintsJson = JSON.stringify(hints);
 
-  const created = store.transaction(() => {
-    const duplicate = store.get(
-      "SELECT * FROM event_subscriptions WHERE task_id=? AND state='active' AND events=? AND hints=? AND note=? LIMIT 1",
-      String(task.id),
-      eventsJson,
-      hintsJson,
-      note,
-    );
+  // The task's row is locked first: two subscribe calls of one task count each other against the limit.
+  const created: { error: string; detail: string } | { row: EventSubscriptionView; replayed: boolean; trace: Record<string, unknown> | null } = await store.pg.transaction(async sql => {
+    const [owner] = await sql`SELECT id FROM tasks WHERE id=${String(task.id)} FOR UPDATE`;
+    if (!owner) return { error: 'task_not_found', detail: 'The task no longer exists.' };
+    const [duplicate] = views(await sql`SELECT * FROM event_subscriptions WHERE task_id=${String(task.id)} AND state='active'
+      AND events=${eventsJson} AND hints=${hintsJson} AND note=${note} ORDER BY seq LIMIT 1`);
     if (duplicate) {
-      store.run('UPDATE event_subscriptions SET timeout_at=?,updated_at=? WHERE id=?', timeoutAt, nowIso, duplicate.id);
-      if (releaseSlot) {
-        traceEvent(
-          store,
-          String(task.id),
-          'event_subscribed',
-          {
-            subscription_id: String(duplicate.id),
+      await sql`UPDATE event_subscriptions SET timeout_at=${timeoutAt}, updated_at=${new Date(nowMs)} WHERE id=${duplicate.id}`;
+      const trace = releaseSlot
+        ? {
+            subscription_id: duplicate.id,
             events,
             hints,
             note: note || null,
             timeout_at: new Date(timeoutAt).toISOString(),
             release_slot: releaseSlot,
             replayed: true,
-          },
-          task.trace_run_id ?? null,
-          actor,
-        );
-      }
-      return { row: parseRow({ ...duplicate, timeout_at: timeoutAt, updated_at: nowIso }), replayed: true };
+          }
+        : null;
+      return { row: { ...duplicate, timeout_at: timeoutAt, updated_at: nowIso }, replayed: true, trace };
     }
-    const activeCount = Number(store.get("SELECT count(*) AS n FROM event_subscriptions WHERE task_id=? AND state='active'", String(task.id))?.n ?? 0);
-    if (activeCount >= maxActivePerTask) {
+    const [count] = await sql`SELECT count(*)::int AS n FROM event_subscriptions WHERE task_id=${String(task.id)} AND state='active'`;
+    if (Number(count?.n ?? 0) >= maxActivePerTask) {
       return { error: 'event_subscription_limit', detail: `A task may hold at most ${maxActivePerTask} active subscriptions at once. Cancel an existing subscription first.` };
     }
     const id = randomId();
-    store.run(
-      `INSERT INTO event_subscriptions(
-        id,repository_id,task_id,thread_key,object_type,object_number,events,hints,note,state,timeout_at,created_by,created_at,updated_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?,?)`,
-      id,
-      String(task.repository_id),
-      String(task.id),
-      meta.thread_key,
-      meta.object_type,
-      meta.object_number,
-      eventsJson,
-      hintsJson,
-      note,
-      timeoutAt,
-      actor,
-      nowIso,
-      nowIso,
-    );
-    const saved = parseRow(store.get('SELECT * FROM event_subscriptions WHERE id=?', id)!);
-    traceEvent(
-      store,
-      String(task.id),
-      'event_subscribed',
-      {
-        subscription_id: id,
-        events,
-        hints,
-        note: note || null,
-        timeout_at: new Date(timeoutAt).toISOString(),
-        release_slot: releaseSlot,
-      },
-      task.trace_run_id ?? null,
-      actor,
-    );
-    return { row: saved, replayed: false };
+    const [saved] = views(await sql`INSERT INTO event_subscriptions (
+        id, repository_id, task_id, thread_key, object_type, object_number, events, hints, note, state, timeout_at, created_by, created_at, updated_at
+      ) VALUES (${id}, ${String(task.repository_id)}, ${String(task.id)}, ${meta.thread_key}, ${meta.object_type}, ${meta.object_number},
+        ${eventsJson}, ${hintsJson}, ${note}, 'active', ${timeoutAt}, ${actor}, ${new Date(nowMs)}, ${new Date(nowMs)})
+      RETURNING *`);
+    const trace = {
+      subscription_id: id,
+      events,
+      hints,
+      note: note || null,
+      timeout_at: new Date(timeoutAt).toISOString(),
+      release_slot: releaseSlot,
+    };
+    return { row: saved!, replayed: false, trace };
   });
 
   if ('error' in created) return created;
+  if (created.trace) await traceEvent(store, String(task.id), 'event_subscribed', created.trace, task.trace_run_id ?? null, actor);
 
   const summary = formatSubscriptionWaitSummary(created.row);
   if (options.log) {
@@ -539,7 +480,7 @@ export function executeTaskSubscriptionTool(
       detail: summary,
     });
   } else {
-    insertTaskLog(
+    await insertTaskLog(
       store,
       task,
       JSON.stringify({
@@ -583,31 +524,23 @@ function formatSubscriptionWaitSummary(sub: EventSubscriptionView): string {
   return `等待事件 ${sub.events.join(' / ')}${hintParts.length ? `（${hintParts.join('，')}）` : ''}${sub.note ? `：${sub.note.slice(0, 160)}` : ''}；超时唤醒时间 ${timeoutIso}。`;
 }
 
-export function cancelTaskEventSubscription(
+export async function cancelTaskEventSubscription(
   store: Store,
   taskId: string,
   subscriptionId: string,
   actor: string,
   reason?: string,
-): { ok?: boolean; cancelled?: boolean; error?: string; subscription?: EventSubscriptionView; task_woken?: boolean } {
-  if (!store.hasTable('event_subscriptions')) return { error: 'subscription_not_found' };
-  let wokeTask = false;
-  const out = store.transaction(() => {
-    const existing = store.get('SELECT * FROM event_subscriptions WHERE id=? AND task_id=?', subscriptionId, taskId);
+): Promise<{ ok?: boolean; cancelled?: boolean; error?: string; subscription?: EventSubscriptionView; task_woken?: boolean }> {
+  const now = new Date(), nowIso = now.toISOString();
+  // Cancelling, its timeline row and the wake of a task an operator released commit together.
+  const out = await store.pg.transaction(async sql => {
+    await sql`SELECT 1 FROM tasks WHERE id=${taskId} FOR UPDATE`;
+    const [existing] = views(await sql`SELECT * FROM event_subscriptions WHERE id=${subscriptionId} AND task_id=${taskId} FOR UPDATE`);
     if (!existing) return { error: 'subscription_not_found' };
-    if (existing.state !== 'active') {
-      return { ok: true, cancelled: false, subscription: parseRow(existing) };
-    }
-    const nowIso = new Date().toISOString();
-    store.run(
-      "UPDATE event_subscriptions SET state='cancelled',wake_reason=?,updated_at=?,resolved_at=? WHERE id=? AND state='active'",
-      actor.startsWith('user:') ? 'operator_cancelled' : 'agent_cancelled',
-      nowIso,
-      nowIso,
-      subscriptionId,
-    );
-    const updated = parseRow(store.get('SELECT * FROM event_subscriptions WHERE id=?', subscriptionId)!);
-    traceEvent(
+    if (existing.state !== 'active') return { ok: true, cancelled: false, subscription: existing };
+    const [updated] = views(await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason=${actor.startsWith('user:') ? 'operator_cancelled' : 'agent_cancelled'},
+      updated_at=${now}, resolved_at=${now} WHERE id=${subscriptionId} AND state='active' RETURNING *`);
+    await traceEvent(
       store,
       taskId,
       'event_subscription_cancelled',
@@ -615,26 +548,24 @@ export function cancelTaskEventSubscription(
       null,
       actor,
     );
-    if (actor.startsWith('user:') && !hasActiveEventSubscriptions(store, taskId)) {
-      const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-      if (task?.status === 'waiting_event') {
-        wokeTask = wakeTaskFromSubscription(store, task, {
-          subscription_id: subscriptionId,
-          wake_reason: 'operator_cancelled',
-          woken_at: nowIso,
-          delivery_id: null,
-          event: null,
-          action: null,
-          summary: reason ? `人工取消事件订阅：${reason}` : '人工取消了最后一条等待中的事件订阅，任务恢复排队。',
-          note: updated.note || null,
-          hints: updated.hints,
-          payload_excerpt: null,
-        });
-      }
+    let wokeTask = false;
+    if (actor.startsWith('user:') && !await hasActiveEventSubscriptions(store, taskId)) {
+      wokeTask = await wakeTaskFromSubscription(store, taskId, {
+        subscription_id: subscriptionId,
+        wake_reason: 'operator_cancelled',
+        woken_at: nowIso,
+        delivery_id: null,
+        event: null,
+        action: null,
+        summary: reason ? `人工取消事件订阅：${reason}` : '人工取消了最后一条等待中的事件订阅，任务恢复排队。',
+        note: updated!.note || null,
+        hints: updated!.hints,
+        payload_excerpt: null,
+      }, true);
     }
-    return { ok: true, cancelled: true, subscription: updated, task_woken: wokeTask };
+    return { ok: true, cancelled: true, subscription: updated!, task_woken: wokeTask };
   });
-  if (wokeTask) notifyWake();
+  if (out.task_woken) notifyWake();
   return out;
 }
 
@@ -888,7 +819,7 @@ export function extractWebhookSubscriptionFacts(
   };
 }
 
-function isBotCommentEcho(store: Store, repositoryId: string, event: string, payload: Json): boolean {
+async function isBotCommentEcho(store: Store, repositoryId: string, event: string, payload: Json): Promise<boolean> {
   const p = payload as any;
   let body = '';
   let authorId: string | null = null;
@@ -903,21 +834,16 @@ function isBotCommentEcho(store: Store, repositoryId: string, event: string, pay
   }
 
   // Verify against recorded effects/writes or the repository's own authenticated bot actor (never a bare spoofable HTML comment).
-  const botActor = store.hasTable('github_actors')
-    ? store.get('SELECT a.actor_id FROM repositories r JOIN github_actors a ON a.account_id=r.account_id WHERE r.id=?', repositoryId)?.actor_id
-    : null;
+  const botActor = (await repositoryActor(store, repositoryId))?.actor_id ?? null;
   if (botActor && authorId && String(botActor) === authorId) return true;
 
   for (const match of body.matchAll(/<!-- dept-bot:([a-f0-9]{48}) -->/g)) {
-    if (
-      store.hasTable('github_effects') &&
-      store.get('SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE e.id=? AND t.repository_id=?', match[1]!, repositoryId)
-    ) {
+    if ((await store.pg.sql`SELECT 1 FROM github_effects e JOIN tasks t ON t.id=e.task_id WHERE e.id=${match[1]!} AND t.repository_id=${repositoryId}`).length) {
       return true;
     }
   }
   for (const match of body.matchAll(/<!-- dept-bot-write:([a-f0-9]{24}) -->/g)) {
-    if (store.hasTable('github_writes') && store.get('SELECT 1 FROM github_writes WHERE marker=? AND repository_id=?', match[1]!, repositoryId)) {
+    if ((await store.pg.sql`SELECT 1 FROM github_writes WHERE marker=${match[1]!} AND repository_id=${repositoryId}`).length) {
       return true;
     }
   }
@@ -982,9 +908,13 @@ function subscriptionDirectlyMatches(sub: EventSubscriptionView, facts: Extracte
   return true;
 }
 
+/**
+ * Records a wakeup in the task's input and, for a task parked in waiting_event, queues it again; true when it was queued.
+ * The task row is locked while its input is rewritten. onlyWaiting: change nothing unless the task waits in waiting_event.
+ */
 function wakeTaskFromSubscription(
   store: Store,
-  task: Row,
+  taskId: string,
   wakeup: {
     subscription_id: string;
     wake_reason: EventWakeReason;
@@ -997,87 +927,84 @@ function wakeTaskFromSubscription(
     hints: EventSubscriptionHints;
     payload_excerpt: Record<string, unknown> | null;
   },
-): boolean {
-  let input: Record<string, any> = {};
-  try { input = taskInput(store, task.input); } catch { input = {}; }
-  const existingWakeups = Array.isArray(input.event_wakeups) ? input.event_wakeups : [];
-  const nextWakeups = [...existingWakeups, wakeup].slice(-20);
-  store.run('UPDATE tasks SET input=?,updated_at=? WHERE id=?', storedInput(store, { ...input, event_wakeups: nextWakeups }, task.repository_id), wakeup.woken_at, task.id);
+  onlyWaiting = false,
+): Promise<boolean> {
+  return store.pg.transaction(async sql => {
+    const [locked] = await sql`SELECT * FROM tasks WHERE id=${taskId} FOR UPDATE`;
+    if (!locked) return false;
+    const task = oldRow(locked);
+    if (onlyWaiting && task.status !== 'waiting_event') return false;
+    let input: Record<string, any> = {};
+    try { input = taskInput(store, task.input); } catch { input = {}; }
+    const existingWakeups = Array.isArray(input.event_wakeups) ? input.event_wakeups : [];
+    const nextWakeups = [...existingWakeups, wakeup].slice(-20);
+    await updateTask(store, taskId, { input: await storedInput(store, { ...input, event_wakeups: nextWakeups }, String(task.repository_id)), updated_at: wakeup.woken_at });
 
-  traceEvent(
-    store,
-    String(task.id),
-    'event_woken',
-    wakeup,
-    null,
-    'framework',
-  );
-  insertTaskLog(
-    store,
-    task,
-    JSON.stringify({
-      type: 'event_wakeup',
-      subscription_id: wakeup.subscription_id,
-      wake_reason: wakeup.wake_reason,
-      event: wakeup.event,
-      action: wakeup.action,
-      detail:
-        wakeup.wake_reason === 'timeout'
-          ? `事件订阅已达超时时间，自动唤醒任务核对最新状态：${wakeup.summary}`
-          : wakeup.wake_reason === 'manager_assigned'
-            ? `Manager 将仓库事件关联到该订阅并唤醒任务：${wakeup.summary}`
-            : wakeup.wake_reason === 'operator_cancelled'
-              ? wakeup.summary
-              : `命中订阅事件，自动唤醒任务继续执行：${wakeup.summary}`,
-    }),
-  );
-
-  // Only transition to queued immediately if the task is currently parked in waiting_event.
-  // If the task is still tearing down its runner (status='running') or already queued/running,
-  // TaskEngine.run catch & resumeExpiredEventSubscriptions will observe the wakeup cleanly.
-  if (task.status === 'waiting_event') {
-    const targetPhase = task.phase === 'prepare' ? 'prepare' : 'model';
-    const resumed = store.run(
-      `UPDATE tasks
-       SET status='queued',
-           phase=?,
-           error_code=NULL,
-           next_run_at=0,
-           wait_count=0,
-           attempt=attempt+1,
-           updated_at=?
-       WHERE id=? AND status='waiting_event'`,
-      targetPhase,
-      wakeup.woken_at,
-      task.id,
+    await traceEvent(
+      store,
+      String(task.id),
+      'event_woken',
+      wakeup,
+      null,
+      'framework',
     );
-    return Number(resumed.changes) > 0;
-  }
-  return false;
+    await insertTaskLog(
+      store,
+      task,
+      JSON.stringify({
+        type: 'event_wakeup',
+        subscription_id: wakeup.subscription_id,
+        wake_reason: wakeup.wake_reason,
+        event: wakeup.event,
+        action: wakeup.action,
+        detail:
+          wakeup.wake_reason === 'timeout'
+            ? `事件订阅已达超时时间，自动唤醒任务核对最新状态：${wakeup.summary}`
+            : wakeup.wake_reason === 'manager_assigned'
+              ? `Manager 将仓库事件关联到该订阅并唤醒任务：${wakeup.summary}`
+              : wakeup.wake_reason === 'operator_cancelled'
+                ? wakeup.summary
+                : `命中订阅事件，自动唤醒任务继续执行：${wakeup.summary}`,
+      }),
+    );
+
+    // Only transition to queued immediately if the task is currently parked in waiting_event.
+    // If the task is still tearing down its runner (status='running') or already queued/running,
+    // TaskEngine.run catch & resumeExpiredEventSubscriptions will observe the wakeup cleanly.
+    if (task.status === 'waiting_event') {
+      const targetPhase = task.phase === 'prepare' ? 'prepare' : 'model';
+      const resumed = await updateTask(store, taskId, {
+        status: 'queued',
+        phase: targetPhase,
+        error_code: null,
+        next_run_at: 0,
+        wait_count: 0,
+        attempt: expr(sql => sql`attempt+1`),
+        updated_at: wakeup.woken_at,
+      }, sql => sql`status='waiting_event'`);
+      return !!resumed;
+    }
+    return false;
+  });
 }
 
-export function matchWebhookSubscriptions(
+export async function matchWebhookSubscriptions(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   deliveryRecordId: string,
   now = Date.now(),
-): { matched: string[]; tasksWoken: string[] } {
-  if (!store.hasTable('event_subscriptions') || isBotCommentEcho(store, repositoryId, event, payload)) {
+): Promise<{ matched: string[]; tasksWoken: string[] }> {
+  if (await isBotCommentEcho(store, repositoryId, event, payload)) {
     return { matched: [], tasksWoken: [] };
   }
-  const activeRows = store
-    .all(
-      "SELECT * FROM event_subscriptions WHERE repository_id=? AND state='active' AND timeout_at>? ORDER BY created_at ASC, rowid ASC",
-      repositoryId,
-      now,
-    )
-    .map(parseRow);
+  const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE repository_id=${repositoryId} AND state='active'
+    AND timeout_at>${now} ORDER BY created_at, seq`);
   if (!activeRows.length) return { matched: [], tasksWoken: [] };
 
   const resolvedJobMeta = event === 'workflow_job'
-    ? resolveWorkflowJobMetadata(store, repositoryId, payload)
+    ? await resolveWorkflowJobMetadata(store, repositoryId, payload)
     : undefined;
   const facts = extractWebhookSubscriptionFacts(event, payload, resolvedJobMeta);
   const matched: string[] = [];
@@ -1086,37 +1013,19 @@ export function matchWebhookSubscriptions(
 
   for (const sub of activeRows) {
     if (!subscriptionDirectlyMatches(sub, facts)) continue;
-    const task = store.get('SELECT * FROM tasks WHERE id=? AND repository_id=?', sub.task_id, repositoryId);
-    if (!task || terminalStatuses.includes(String(task.status))) {
-      store.run(
-        "UPDATE event_subscriptions SET state='cancelled',wake_reason='task_inactive',updated_at=?,resolved_at=? WHERE id=? AND state='active'",
-        nowIso,
-        nowIso,
-        sub.id,
-      );
-      continue;
-    }
-    const changed = store.run(
-      `UPDATE event_subscriptions
-       SET state='matched',
-           wake_reason='webhook_matched',
-           matched_delivery_id=?,
-           matched_event=?,
-           matched_summary=?,
-           updated_at=?,
-           resolved_at=?
-       WHERE id=? AND state='active'`,
-      deliveryRecordId,
-      facts.route,
-      facts.summary,
-      nowIso,
-      nowIso,
-      sub.id,
-    );
-    if (!changed.changes) continue;
-    matched.push(sub.id);
-    if (
-      wakeTaskFromSubscription(store, task, {
+    const outcome = await store.pg.transaction(async sql => {
+      const [task] = await sql`SELECT id,status FROM tasks WHERE id=${sub.task_id} AND repository_id=${repositoryId} FOR UPDATE`;
+      if (!task || terminalStatuses.includes(String(task.status))) {
+        await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason='task_inactive', updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+          WHERE id=${sub.id} AND state='active'`;
+        return null;
+      }
+      const changed = await sql`UPDATE event_subscriptions
+        SET state='matched', wake_reason='webhook_matched', matched_delivery_id=${deliveryRecordId}, matched_event=${facts.route},
+          matched_summary=${facts.summary}, updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+        WHERE id=${sub.id} AND state='active'`;
+      if (!changed.count) return null;
+      return wakeTaskFromSubscription(store, sub.task_id, {
         subscription_id: sub.id,
         wake_reason: 'webhook_matched',
         woken_at: nowIso,
@@ -1127,27 +1036,26 @@ export function matchWebhookSubscriptions(
         note: sub.note || null,
         hints: sub.hints,
         payload_excerpt: facts.excerpt,
-      })
-    ) {
-      tasksWoken.add(String(task.id));
-    }
+      });
+    });
+    if (outcome === null) continue;
+    matched.push(sub.id);
+    if (outcome) tasksWoken.add(sub.task_id);
   }
 
   if (tasksWoken.size) notifyWake();
   return { matched, tasksWoken: [...tasksWoken] };
 }
 
-export function shouldFallbackWebhookToManager(
+export async function shouldFallbackWebhookToManager(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   now = Date.now(),
-): boolean {
-  if (!store.hasTable('event_subscriptions') || isBotCommentEcho(store, repositoryId, event, payload)) return false;
-  const activeRows = store
-    .all("SELECT * FROM event_subscriptions WHERE repository_id=? AND state='active' AND timeout_at>?", repositoryId, now)
-    .map(parseRow);
+): Promise<boolean> {
+  if (await isBotCommentEcho(store, repositoryId, event, payload)) return false;
+  const activeRows = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE repository_id=${repositoryId} AND state='active' AND timeout_at>${now}`);
   if (!activeRows.length) return false;
 
   const normalizedEvent = event === 'issue' ? 'issues' : event;
@@ -1162,64 +1070,43 @@ export function shouldFallbackWebhookToManager(
   return true;
 }
 
-export function activeRepositorySubscriptions(store: Store, repositoryId: string, now = Date.now()) {
-  if (!store.hasTable('event_subscriptions')) return [];
-  return store
-    .all(
-      `SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
-       FROM event_subscriptions s
-       JOIN tasks t ON t.id = s.task_id
-       WHERE s.repository_id=? AND s.state='active' AND s.timeout_at>?
-         AND t.status NOT IN (${terminalStatuses.map(v => `'${v}'`).join(',')})
-       ORDER BY s.created_at ASC, s.rowid ASC
-       LIMIT 30`,
-      repositoryId,
-      now,
-    )
-    .map(row => {
-      const parsed = parseRow(row);
-      return {
-        subscription_id: parsed.id,
-        task_id: parsed.task_id,
-        task_kind: String(row.task_kind),
-        task_status: String(row.task_status),
-        task_summary: String(row.task_summary).slice(0, 200),
-        object: parsed.object_number ? { type: parsed.object_type, number: parsed.object_number } : null,
-        events: parsed.events,
-        hints: parsed.hints,
-        note: parsed.note || null,
-        timeout_at: new Date(parsed.timeout_at).toISOString(),
-        created_at: parsed.created_at,
-      };
-    });
+export async function activeRepositorySubscriptions(store: Store, repositoryId: string, now = Date.now()) {
+  const rows = oldShape(await store.pg.sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
+    FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
+    WHERE s.repository_id=${repositoryId} AND s.state='active' AND s.timeout_at>${now} AND t.status <> ALL(${terminalStatuses}::text[])
+    ORDER BY s.created_at, s.seq LIMIT 30`) as Row[];
+  return rows.map(row => {
+    const parsed = parseRow(row);
+    return {
+      subscription_id: parsed.id,
+      task_id: parsed.task_id,
+      task_kind: String(row.task_kind),
+      task_status: String(row.task_status),
+      task_summary: String(row.task_summary).slice(0, 200),
+      object: parsed.object_number ? { type: parsed.object_type, number: parsed.object_number } : null,
+      events: parsed.events,
+      hints: parsed.hints,
+      note: parsed.note || null,
+      timeout_at: new Date(parsed.timeout_at).toISOString(),
+      created_at: parsed.created_at,
+    };
+  });
 }
 
-export function listRepositorySubscriptionsForManager(store: Store, repositoryId: string, rawArgs: unknown): Json {
+export async function listRepositorySubscriptionsForManager(store: Store, repositoryId: string, rawArgs: unknown): Promise<Json> {
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
   if (Object.keys(args).some(k => !['state', 'task_id'].includes(k))) return { error: 'invalid_arguments' };
   const stateFilter = args.state === 'all' ? 'all' : 'active';
   const taskId = typeof args.task_id === 'string' && args.task_id.trim() ? args.task_id.trim() : null;
-  if (!store.hasTable('event_subscriptions')) return { subscriptions: [] };
 
-  const clauses = ['s.repository_id=?'];
-  const sqlArgs: (string | number)[] = [repositoryId];
-  if (stateFilter === 'active') {
-    clauses.push("s.state='active' AND s.timeout_at>?");
-    sqlArgs.push(Date.now());
-  }
-  if (taskId) {
-    clauses.push('s.task_id=?');
-    sqlArgs.push(taskId);
-  }
-  const rows = store.all(
-    `SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
-     FROM event_subscriptions s
-     JOIN tasks t ON t.id = s.task_id
-     WHERE ${clauses.join(' AND ')}
-     ORDER BY CASE WHEN s.state='active' THEN 0 ELSE 1 END, s.created_at DESC, s.rowid DESC
-     LIMIT 50`,
-    ...sqlArgs,
-  );
+  const sql = store.pg.sql;
+  const rows = oldShape(await sql`SELECT s.*, t.summary AS task_summary, t.status AS task_status, t.kind AS task_kind
+    FROM event_subscriptions s JOIN tasks t ON t.id = s.task_id
+    WHERE s.repository_id=${repositoryId}
+      ${stateFilter === 'active' ? sql`AND s.state='active' AND s.timeout_at>${Date.now()}` : sql``}
+      ${taskId ? sql`AND s.task_id=${taskId}` : sql``}
+    ORDER BY CASE WHEN s.state='active' THEN 0 ELSE 1 END, s.created_at DESC, s.seq DESC
+    LIMIT 50`) as Row[];
   return {
     subscriptions: rows.map(row => {
       const parsed = parseRow(row);
@@ -1243,193 +1130,150 @@ export function listRepositorySubscriptionsForManager(store: Store, repositoryId
   };
 }
 
-export function resolveSubscriptionsByManager(store: Store, taskId: string, dispatchEvent: Row, reason: string): boolean {
-  if (!store.hasTable('event_subscriptions')) return false;
-  const task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-  if (!task) return false;
-  const active = store
-    .all("SELECT * FROM event_subscriptions WHERE task_id=? AND state='active' ORDER BY created_at ASC, rowid ASC", taskId)
-    .map(parseRow);
-  const nowIso = new Date().toISOString();
+/**
+ * The Manager continues a task with a dispatch event: the task's active subscriptions matching the event (else its
+ * oldest one) resolve and wake it, in the caller's transaction when it has one (the dispatch decision's).
+ */
+export async function resolveSubscriptionsByManager(store: Store, taskId: string, dispatchEvent: Row, reason: string): Promise<boolean> {
+  const now = new Date(), nowIso = now.toISOString();
   let eventFacts: Record<string, unknown> = {};
   try { eventFacts = JSON.parse(String(dispatchEvent.facts || '{}')); } catch { eventFacts = {}; }
+  const outcome = await store.pg.transaction(async sql => {
+    const [task] = await sql`SELECT status FROM tasks WHERE id=${taskId} FOR UPDATE`;
+    if (!task) return { resolved: false, woke: false };
+    const active = views(await sql`SELECT * FROM event_subscriptions WHERE task_id=${taskId} AND state='active' ORDER BY created_at, seq FOR UPDATE`);
 
-  if (active.length) {
-    // Prefer subscriptions whose event type matches the real webhook event (or the dispatch event family for synthetic
-    // control-plane events like `pull_request.patrol` whose `facts.event` is `'bot_pr_patrol'`), else resolve the oldest active subscription.
-    const normalizedFamily = (raw: unknown): string | null => {
-      if (typeof raw !== 'string') return null;
-      const head = raw.trim().split('.')[0] ?? '';
-      return normalizeEventName(head);
-    };
-    const eventCandidates = [
-      normalizedFamily((eventFacts as any)?.webhook_event),
-      dispatchEvent.source === 'github' ? normalizedFamily((eventFacts as any)?.event) : null,
-      normalizedFamily(dispatchEvent.type),
-    ].filter((value, index, list): value is string => !!value && list.indexOf(value) === index);
-    let matching: EventSubscriptionView[] = [];
-    for (const candidate of eventCandidates) {
-      matching = active.filter(s => s.events.includes('*') || s.events.includes(candidate));
-      if (matching.length) break;
+    if (active.length) {
+      // Prefer subscriptions whose event type matches the real webhook event (or the dispatch event family for synthetic
+      // control-plane events like `pull_request.patrol` whose `facts.event` is `'bot_pr_patrol'`), else resolve the oldest active subscription.
+      const normalizedFamily = (raw: unknown): string | null => {
+        if (typeof raw !== 'string') return null;
+        const head = raw.trim().split('.')[0] ?? '';
+        return normalizeEventName(head);
+      };
+      const eventCandidates = [
+        normalizedFamily((eventFacts as any)?.webhook_event),
+        dispatchEvent.source === 'github' ? normalizedFamily((eventFacts as any)?.event) : null,
+        normalizedFamily(dispatchEvent.type),
+      ].filter((value, index, list): value is string => !!value && list.indexOf(value) === index);
+      let matching: EventSubscriptionView[] = [];
+      for (const candidate of eventCandidates) {
+        matching = active.filter(s => s.events.includes('*') || s.events.includes(candidate));
+        if (matching.length) break;
+      }
+      const targets = matching.length ? matching : [active[0]!];
+      for (const sub of targets) {
+        await sql`UPDATE event_subscriptions
+          SET state='matched', wake_reason='manager_assigned', matched_delivery_id=${dispatchEvent.delivery_id ?? null},
+            matched_event=${String(dispatchEvent.type)}, matched_summary=${String(dispatchEvent.summary).slice(0, 300)},
+            updated_at=${now}, resolved_at=${now}
+          WHERE id=${sub.id} AND state='active'`;
+        await wakeTaskFromSubscription(store, taskId, {
+          subscription_id: sub.id,
+          wake_reason: 'manager_assigned',
+          woken_at: nowIso,
+          delivery_id: dispatchEvent.delivery_id ? String(dispatchEvent.delivery_id) : null,
+          event: String(dispatchEvent.type),
+          action: typeof (eventFacts as any)?.action === 'string' ? String((eventFacts as any).action) : null,
+          summary: `${String(dispatchEvent.summary)}（Manager：${reason.slice(0, 200)}）`,
+          note: sub.note || null,
+          hints: sub.hints,
+          payload_excerpt: eventFacts,
+        });
+      }
+      const [fresh] = await sql`SELECT status FROM tasks WHERE id=${taskId}`;
+      return { resolved: true, woke: fresh?.status === 'queued' };
     }
-    const targets = matching.length ? matching : [active[0]!];
-    for (const sub of targets) {
-      store.run(
-        `UPDATE event_subscriptions
-         SET state='matched',
-             wake_reason='manager_assigned',
-             matched_delivery_id=?,
-             matched_event=?,
-             matched_summary=?,
-             updated_at=?,
-             resolved_at=?
-         WHERE id=? AND state='active'`,
-        dispatchEvent.delivery_id ?? null,
-        String(dispatchEvent.type),
-        String(dispatchEvent.summary).slice(0, 300),
-        nowIso,
-        nowIso,
-        sub.id,
-      );
-      const currentTask = store.get('SELECT * FROM tasks WHERE id=?', taskId) ?? task;
-      wakeTaskFromSubscription(store, currentTask, {
-        subscription_id: sub.id,
+
+    if (task.status === 'waiting_event') {
+      const woke = await wakeTaskFromSubscription(store, taskId, {
+        subscription_id: 'manager:' + String(dispatchEvent.id),
         wake_reason: 'manager_assigned',
         woken_at: nowIso,
         delivery_id: dispatchEvent.delivery_id ? String(dispatchEvent.delivery_id) : null,
         event: String(dispatchEvent.type),
-        action: typeof (eventFacts as any)?.action === 'string' ? String((eventFacts as any).action) : null,
+        action: null,
         summary: `${String(dispatchEvent.summary)}（Manager：${reason.slice(0, 200)}）`,
-        note: sub.note || null,
-        hints: sub.hints,
+        note: null,
+        hints: {},
         payload_excerpt: eventFacts,
-      });
+      }, true);
+      return { resolved: woke, woke };
     }
-    const freshTask = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-    if (freshTask?.status === 'queued') notifyWake();
-    return true;
-  }
-
-  if (task.status === 'waiting_event') {
-    const woke = wakeTaskFromSubscription(store, task, {
-      subscription_id: 'manager:' + String(dispatchEvent.id),
-      wake_reason: 'manager_assigned',
-      woken_at: nowIso,
-      delivery_id: dispatchEvent.delivery_id ? String(dispatchEvent.delivery_id) : null,
-      event: String(dispatchEvent.type),
-      action: null,
-      summary: `${String(dispatchEvent.summary)}（Manager：${reason.slice(0, 200)}）`,
-      note: null,
-      hints: {},
-      payload_excerpt: eventFacts,
-    });
-    if (woke) notifyWake();
-    return woke;
-  }
-  return false;
+    return { resolved: false, woke: false };
+  });
+  // The engine looks for the queued task once the transaction that queued it committed.
+  if (outcome.woke) await store.pg.afterCommit(notifyWake);
+  return outcome.resolved;
 }
 
-export function resumeExpiredEventSubscriptions(store: Store, active: (taskId: string) => boolean, now = Date.now()): string[] {
-  if (!store.hasTable('event_subscriptions')) return [];
+/** Resolves the subscriptions a dispatch decision of the SQLite version handed off (`subscriptions` handoffs). */
+export async function resolveHandedOffSubscriptions(store: Store, ids: string[], event: Row, at: string): Promise<void> {
+  await store.pg.sql`UPDATE event_subscriptions SET state='matched', wake_reason='manager_assigned', matched_delivery_id=${event.delivery_id ?? null},
+    matched_event=${String(event.type)}, matched_summary=${String(event.summary).slice(0, 300)}, updated_at=${new Date(at)}, resolved_at=${new Date(at)}
+    WHERE id = ANY(${ids}::text[]) AND state='active'`;
+}
+
+export async function resumeExpiredEventSubscriptions(store: Store, active: (taskId: string) => boolean, now = Date.now()): Promise<string[]> {
   const woken: string[] = [];
   const nowIso = new Date(now).toISOString();
 
-  const expired = store
-    .all("SELECT * FROM event_subscriptions WHERE state='active' AND timeout_at<=? ORDER BY timeout_at ASC, rowid ASC LIMIT 100", now)
-    .map(parseRow);
+  const expired = views(await store.pg.sql`SELECT * FROM event_subscriptions WHERE state='active' AND timeout_at<=${now}
+    ORDER BY timeout_at, seq LIMIT 100`);
 
   for (const sub of expired) {
     if (active(sub.task_id)) continue;
-    store.transaction(() => {
-      const task = store.get('SELECT * FROM tasks WHERE id=?', sub.task_id);
+    const woke = await store.pg.transaction(async sql => {
+      const [task] = await sql`SELECT id,status FROM tasks WHERE id=${sub.task_id} FOR UPDATE`;
       if (!task || terminalStatuses.includes(String(task.status))) {
-        store.run(
-          "UPDATE event_subscriptions SET state='cancelled',wake_reason='task_inactive',updated_at=?,resolved_at=? WHERE id=? AND state='active'",
-          nowIso,
-          nowIso,
-          sub.id,
-        );
-        return;
+        await sql`UPDATE event_subscriptions SET state='cancelled', wake_reason='task_inactive', updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+          WHERE id=${sub.id} AND state='active'`;
+        return false;
       }
-      const changed = store.run(
-        `UPDATE event_subscriptions
-         SET state='timed_out',
-             wake_reason='timeout',
-             matched_summary=?,
-             updated_at=?,
-             resolved_at=?
-         WHERE id=? AND state='active'`,
-        `等待 ${sub.events.join('/')} 超时`,
-        nowIso,
-        nowIso,
-        sub.id,
-      );
-      if (!changed.changes) return;
-      if (
-        wakeTaskFromSubscription(store, task, {
-          subscription_id: sub.id,
-          wake_reason: 'timeout',
-          woken_at: nowIso,
-          delivery_id: null,
-          event: sub.events[0] ?? null,
-          action: null,
-          summary: formatSubscriptionWaitSummary(sub),
-          note: sub.note || null,
-          hints: sub.hints,
-          payload_excerpt: null,
-        })
-      ) {
-        woken.push(String(task.id));
-      }
+      const changed = await sql`UPDATE event_subscriptions
+        SET state='timed_out', wake_reason='timeout', matched_summary=${`等待 ${sub.events.join('/')} 超时`}, updated_at=${new Date(now)}, resolved_at=${new Date(now)}
+        WHERE id=${sub.id} AND state='active'`;
+      if (!changed.count) return false;
+      return wakeTaskFromSubscription(store, sub.task_id, {
+        subscription_id: sub.id,
+        wake_reason: 'timeout',
+        woken_at: nowIso,
+        delivery_id: null,
+        event: sub.events[0] ?? null,
+        action: null,
+        summary: formatSubscriptionWaitSummary(sub),
+        note: sub.note || null,
+        hints: sub.hints,
+        payload_excerpt: null,
+      });
     });
+    if (woke) woken.push(sub.task_id);
   }
 
   // Safety net: if a webhook matched while a task was still finishing its runner teardown into waiting_event,
   // resume any waiting_event task that no longer holds an active subscription.
-  for (const stranded of store.all(
-    `SELECT * FROM tasks t
-     WHERE t.status='waiting_event'
-       AND NOT EXISTS (SELECT 1 FROM event_subscriptions s WHERE s.task_id=t.id AND s.state='active')
-     LIMIT 100`,
-  )) {
-    if (active(String(stranded.id))) continue;
-    store.transaction(() => {
-      const targetPhase = stranded.phase === 'prepare' ? 'prepare' : 'model';
-      const changed = store.run(
-        `UPDATE tasks
-         SET status='queued',
-             phase=?,
-             error_code=NULL,
-             next_run_at=0,
-             wait_count=0,
-             attempt=attempt+1,
-             updated_at=?
-         WHERE id=? AND status='waiting_event'`,
-        targetPhase,
-        nowIso,
-        stranded.id,
-      );
-      if (changed.changes) woken.push(String(stranded.id));
-    });
+  const stranded = (await store.pg.sql`SELECT t.id FROM tasks t WHERE t.status='waiting_event'
+    AND NOT EXISTS (SELECT 1 FROM event_subscriptions s WHERE s.task_id=t.id AND s.state='active') LIMIT 100`).map(row => String(row.id));
+  for (const id of stranded) {
+    if (active(id)) continue;
+    const resumed = await updateTask(store, id, {
+      status: 'queued',
+      phase: expr(sql => sql`CASE WHEN phase='prepare' THEN 'prepare' ELSE 'model' END`),
+      error_code: null,
+      next_run_at: 0,
+      wait_count: 0,
+      attempt: expr(sql => sql`attempt+1`),
+      updated_at: nowIso,
+    }, sql => sql`status='waiting_event'`);
+    if (resumed) woken.push(id);
   }
 
   return woken;
 }
 
-export function pruneEventSubscriptions(store: Store, repositoryId: string, beforeIso: string, limit = 500): number {
-  if (!store.hasTable('event_subscriptions')) return 0;
-  return Number(
-    store.run(
-      `DELETE FROM event_subscriptions
-       WHERE rowid IN (
-         SELECT rowid FROM event_subscriptions
-         WHERE repository_id=? AND state<>'active' AND COALESCE(resolved_at, updated_at)<?
-         ORDER BY updated_at ASC
-         LIMIT ?
-       )`,
-      repositoryId,
-      beforeIso,
-      limit,
-    ).changes,
-  );
+/** Deletes a repository's resolved subscriptions older than `beforeIso`, oldest first, at most `limit` at a time. */
+export async function pruneEventSubscriptions(store: Store, repositoryId: string, beforeIso: string, limit = 500): Promise<number> {
+  return (await store.pg.sql`DELETE FROM event_subscriptions WHERE id IN (
+      SELECT id FROM event_subscriptions WHERE repository_id=${repositoryId} AND state<>'active' AND COALESCE(resolved_at, updated_at)<${new Date(beforeIso)}
+      ORDER BY updated_at LIMIT ${limit})`).count;
 }

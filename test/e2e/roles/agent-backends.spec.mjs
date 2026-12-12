@@ -12,6 +12,7 @@ import { workswarmLaunch, workswarmRelease } from '../../../runner/acp-products.
 import { consoleSave, compareWithServer, confirmDiscard } from '../helpers/console-save.mjs';
 import { registerRoleHarness, harnesses } from '../../../dist/roles/harness.js';
 
+import { seed, seedRoleHead } from '../../fixtures/store.mjs';
 test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与模型来源', async ({ page }) => {
   const prevToolsDir = process.env.BOT_AGENT_TOOLS_DIR;
   const toolsDir = mkdtempSync(join(tmpdir(), 'e2e-agent-tools-'));
@@ -213,7 +214,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
     const readerPassword = testPassword();
     const createdReader = await admin('/api/users', 'POST', { username: 'role-reader', password: readerPassword, role: 'project_admin', repository_ids: ['101'] });
     expect(createdReader.status).toBe(201);
-    h.store.run("UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=(SELECT id FROM principals WHERE user_id=?)", createdReader.value.user.id);
+    await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=(SELECT id FROM principals WHERE user_id=?)", createdReader.value.user.id);
     const readerContext = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
     const readerPage = await readerContext.newPage();
     try {
@@ -235,10 +236,11 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       await readerContext.close();
     }
     // Load an unmarked old V2 definition: the UI always resubmits its saved harness id.
-    const old = JSON.parse(h.store.get("SELECT value FROM settings WHERE key='roles:101'").value);
+    const [head] = await h.store.pg.sql`SELECT config FROM role_config_heads WHERE repository_id='101'`;
+    const old = JSON.parse(head.config);
     const dev = old.roles.find(r => r.role_id === 'dev');
     delete dev.entry_harness_source; dev.harness_ref = { id: 'codex', version: '1' };
-    h.store.run("UPDATE settings SET value=? WHERE key='roles:101'", JSON.stringify(old));
+    await seedRoleHead(h.store, '101', old);
     await page.reload();
     await goRolePage(page, { role: 'dev' });
     const warning = page.getByText('检视与 Actions 的开发执行器仍为 Pi，直到该角色的后端选择发生变更', { exact: true });

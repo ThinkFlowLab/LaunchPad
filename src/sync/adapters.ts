@@ -4,7 +4,7 @@ import { access, chmod, lstat, mkdir, open, readdir, readlink, realpath } from '
 import { join, posix, resolve, sep } from 'node:path';
 import type { Store } from '../storage/database.js';
 import type { Manager } from '../projects/service.js';
-import type { ProjectToolsService } from '../projects/tools.js';
+import { projectToolRevision, type ProjectToolsService } from '../projects/tools.js';
 import type { StagedToolEntry } from '../projects/tools-archive.js';
 import type { AssistantHomes } from '../service-roles/assistant-computers.js';
 import { DEFAULT_AGENT_TOOLS_ROOT, resolveSupportedArch } from '../harness/agent-tools.js';
@@ -24,6 +24,7 @@ import {
   validateInternalSymlinkTarget,
 } from './paths.js';
 import { hasPersistedSyncScope } from './storage.js';
+import { activeResults, resultOf } from '../storage/repo/trajectories.js';
 import type {
   SyncAdapterCommitInput,
   SyncEntry,
@@ -568,7 +569,7 @@ export class ManagerProjectNotesAdapter implements SyncNamespaceAdapter {
 
   async snapshot(scope: string, options?: { paths?: readonly string[] }): Promise<SyncManifestSnapshot> {
     this.validateScope(scope);
-    const persisted = Boolean(this.store && hasPersistedSyncScope(this.store, 'project-notes', scope));
+    const persisted = Boolean(this.store && await hasPersistedSyncScope(this.store, 'project-notes', scope));
     const files = await this.listTree(scope, persisted);
     // Defense-in-depth: with `include_deleted=1`, even a scope whose files were all soft-deleted still lists
     // tombstones in `.write-history`. An empty list for a previously synced scope means the backing notes
@@ -766,20 +767,14 @@ export class ToolResultsSyncAdapter implements SyncNamespaceAdapter {
     return join(this.baseRoot(), scope);
   }
 
-  private activeResultNames(scope: string): Set<string> | null {
-    if (!this.store.hasTable('tool_result_files')) return null;
-    const rows = this.store.all(
-      'SELECT file FROM tool_result_files WHERE owner=? AND expires_at>?',
-      scope,
-      new Date().toISOString(),
-    );
-    return new Set(rows.map(row => `${String(row.file)}.utf8`));
+  private async activeResultNames(scope: string): Promise<Set<string>> {
+    return new Set((await activeResults(this.store.pg, scope)).map(file => `${file}.utf8`));
   }
 
   async snapshot(scope: string, options?: { paths?: readonly string[] }): Promise<SyncManifestSnapshot> {
     this.validateScope(scope);
-    const activeInDb = this.activeResultNames(scope);
-    const expectsFiles = Boolean((activeInDb && activeInDb.size > 0) || hasPersistedSyncScope(this.store, 'tool-results', scope));
+    const activeInDb = await this.activeResultNames(scope);
+    const expectsFiles = activeInDb.size > 0 || await hasPersistedSyncScope(this.store, 'tool-results', scope);
     const rootState = await checkDirectoryReadable(this.baseRoot());
     if (rootState === 'missing') {
       if (expectsFiles) return fail(503, 'sync_scope_unavailable');
@@ -789,7 +784,7 @@ export class ToolResultsSyncAdapter implements SyncNamespaceAdapter {
     const ownerDir = this.ownerRoot(scope);
     const ownerState = await checkDirectoryReadable(ownerDir);
     if (ownerState === 'missing') {
-      if (activeInDb && activeInDb.size > 0) return fail(503, 'sync_scope_unavailable');
+      if (activeInDb.size > 0) return fail(503, 'sync_scope_unavailable');
       return { revision: 0, entries: [] };
     }
     const canonicalOwner = await realpath(ownerDir);
@@ -815,9 +810,9 @@ export class ToolResultsSyncAdapter implements SyncNamespaceAdapter {
     }
 
     for (const name of candidates) {
-      if (activeInDb && activeInDb.size > 0 && !activeInDb.has(name)) {
-        const row = this.store.get('SELECT expires_at FROM tool_result_files WHERE owner=? AND file=?', scope, name.slice(0, -5));
-        if (row && String(row.expires_at) <= new Date().toISOString()) continue;
+      if (activeInDb.size > 0 && !activeInDb.has(name)) {
+        const row = await resultOf(this.store.pg, scope, name.slice(0, -5));
+        if (row && row.expires_at <= new Date().toISOString()) continue;
       }
       const full = join(canonicalOwner, name);
       const info = await lstat(full).catch(() => null);
@@ -889,20 +884,9 @@ export class ProjectToolsSyncAdapter implements SyncNamespaceAdapter {
     return fromEnv ? resolve(fromEnv) : null;
   }
 
-  private resolveRevisionRow(scope: string): { repositoryId: string; revision: number; files: StagedToolEntry[]; createdAt: string | null } | null {
+  private async resolveRevisionRow(scope: string): Promise<{ repositoryId: string; revision: number; files: StagedToolEntry[]; createdAt: string | null } | null> {
     const { repositoryId, pinnedRevision } = this.parseScope(scope);
-    if (!this.store.hasTable('project_tool_state') || !this.store.hasTable('project_tool_revisions')) return null;
-    let revision = pinnedRevision;
-    if (revision === null) {
-      const state = this.store.get('SELECT active_revision FROM project_tool_state WHERE repository_id=?', repositoryId);
-      if (!Number.isSafeInteger(state?.active_revision) || Number(state!.active_revision) < 1) return null;
-      revision = Number(state!.active_revision);
-    }
-    const row = this.store.get(
-      "SELECT revision,manifest,created_at FROM project_tool_revisions WHERE repository_id=? AND revision=? AND status IN ('active','retained')",
-      repositoryId,
-      revision,
-    );
+    const row = await projectToolRevision(this.store, repositoryId, pinnedRevision);
     if (!row) return null;
     let files: StagedToolEntry[] = [];
     try {
@@ -921,7 +905,7 @@ export class ProjectToolsSyncAdapter implements SyncNamespaceAdapter {
       const rootState = await checkDirectoryReadable(root);
       if (rootState === 'missing') fail(503, 'sync_scope_unavailable');
     }
-    const resolved = this.resolveRevisionRow(scope);
+    const resolved = await this.resolveRevisionRow(scope);
     if (!resolved) return { revision: 0, entries: [] };
     if (!root) return fail(503, 'sync_scope_unavailable');
     const revDir = join(root, resolved.repositoryId, `rev-${resolved.revision}`);
@@ -972,7 +956,7 @@ export class ProjectToolsSyncAdapter implements SyncNamespaceAdapter {
     assertSha256(sha256);
     const root = this.resolveRoot();
     if (!root) return null;
-    const resolved = this.resolveRevisionRow(scope);
+    const resolved = await this.resolveRevisionRow(scope);
     if (!resolved) return null;
     const revDir = join(root, resolved.repositoryId, `rev-${resolved.revision}`);
     const candidates = hintPath
@@ -1073,7 +1057,7 @@ export class AgentToolsSyncAdapter implements SyncNamespaceAdapter {
         if (!manifest?.arch || manifest.arch === arch) {
           subtrees.add(`acp/${product}/${version}`);
         }
-      } else if (this.store && hasPersistedSyncScope(this.store, 'agent-tools', scope)) {
+      } else if (this.store && await hasPersistedSyncScope(this.store, 'agent-tools', scope)) {
         fail(503, 'sync_scope_unavailable');
       }
     } else {
@@ -1170,7 +1154,7 @@ export class SkillStoreSyncAdapter implements SyncNamespaceAdapter {
     this.validateScope(scope);
     const root = this.resolveRoot();
     if (!root) return fail(503, 'sync_scope_unavailable');
-    const expectsDir = scope.includes('/sets/') || hasPersistedSyncScope(this.store, 'skill-store', scope);
+    const expectsDir = scope.includes('/sets/') || await hasPersistedSyncScope(this.store, 'skill-store', scope);
     if ((await checkDirectoryReadable(root)) === 'missing') {
       if (expectsDir) return fail(503, 'sync_scope_unavailable');
       return { revision: 0, entries: [] };
@@ -1240,7 +1224,7 @@ export function createProjectNotesDirectoryAdapter(
       if (dirState === 'missing') {
         if (!create) {
           // A previously synced scope whose directory vanished must fail closed instead of emitting an empty manifest!
-          if (store && hasPersistedSyncScope(store, 'project-notes', scope)) {
+          if (store && await hasPersistedSyncScope(store, 'project-notes', scope)) {
             fail(503, 'sync_scope_unavailable');
           }
           return null;
@@ -1274,7 +1258,7 @@ export function createAssistantHomesAdapter(
         return fail(503, 'sync_scope_unavailable');
       }
 
-      const row = assistantHomes?.row(owner);
+      const row = await assistantHomes?.row(owner);
       if (generation === null) {
         if (row && Number.isSafeInteger(row.generation)) {
           generation = Number(row.generation);
@@ -1288,14 +1272,14 @@ export function createAssistantHomesAdapter(
       if (!create) {
         const homeState = await checkDirectoryReadable(homeDir);
         if (homeState === 'missing') {
-          if (row || (effectiveStore && hasPersistedSyncScope(effectiveStore, 'assistant-homes', scope))) {
+          if (row || (effectiveStore && await hasPersistedSyncScope(effectiveStore, 'assistant-homes', scope))) {
             fail(503, 'sync_scope_unavailable');
           }
           return null;
         }
         const memState = await checkDirectoryReadable(memoryDir);
         if (memState === 'missing') {
-          if (effectiveStore && hasPersistedSyncScope(effectiveStore, 'assistant-homes', scope)) {
+          if (effectiveStore && await hasPersistedSyncScope(effectiveStore, 'assistant-homes', scope)) {
             fail(503, 'sync_scope_unavailable');
           }
           return null;

@@ -65,13 +65,15 @@ npm run test:e2e
 - 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程；Windows 上无进程组，用 `taskkill /T /F` 结束整棵进程树），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
 - 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`（E2E 临时文件自动隔离在 `.tmp/e2e-tmp/` 并在结束后清理）
 - 复现 PR 或合并队列的一片可用 `BOT_E2E_SHARD=1/2 npm run test:e2e` 或 `BOT_E2E_SHARD=2/2 npm run test:e2e`。不同片在独立工作树运行，避免覆盖构建和浏览器产物。不设置该变量时仍跑全量。
+- PostgreSQL：`npm test` 和浏览器 E2E（`test/e2e/global-setup.mjs`）开跑前都用 Docker 起一个临时 PostgreSQL 容器（`launchpad-test-pg-*`，数据放 tmpfs，结束即删），按 `db/migrations/` 为控制面和 manager 各建一个模板库，整轮共用；需要数据库的测试用 `test/fixtures/postgres.mjs` 的 `testDatabase(t)` 从模板克隆一个独立库。已有 PostgreSQL 服务（如 CI 的服务容器）时设置 `BOT_TEST_DATABASE_URL` 指向它（超级用户连接 `postgres` 库），测试只在上面建删自己的模板库；既没有 Docker 也没有这个变量时，只有需要数据库的测试失败并说明原因。构造 `Store` 的测试一律用 `test/fixtures/store.mjs` 的 `await openStore(path, key)`，不直接 `new Store(...)`：每个 `Store` 克隆一个独立库，同一文件路径再次打开回到同一个库（模拟重启），子进程要打开同一个 `Store` 时用 `storeDatabaseUrl(path)` 取库地址。已迁到 PostgreSQL 的表（如 `accounts`、`repositories`）在 SQLite 中只剩只读副本，测试造数改用 `await seed(store, sql, ...参数)`：SQL 先在 SQLite 执行，再把涉及的已迁表按 SQLite 当前内容同步到 PostgreSQL 并刷新副本；时间列写 `'now'` 等非时间值时取当前时间。身份表（`users`、`principals`、`scoped_grants`、`external_identities` 等）在 SQLite 里没有副本：`seed` 和读取它们的 `copyGet(store, sql, ...参数)` / `copyAll(...)`（`test/fixtures/identity-copies.mjs`）先把 SQL 用到的身份表按旧结构从 PostgreSQL 读进同一 SQLite 连接的临时表，执行完立即删除；`seed` 只把 SQL 改动的行写回 PostgreSQL。造数不能放进同步的 `store.transaction(() => ...)` 里，要放在它之前（新建）或之后（删除）。E2E 用例不传 `t`，库在同一 worker 的下一个用例要库时删除（Playwright 的一个 worker 同时只跑一个用例）。单独运行某个测试文件（`node --test <文件>`）时，第一个需要数据库的测试会为本进程起一个 PostgreSQL 容器，进程退出时删除。测试用 `t.mock.timers` 模拟 `setInterval` 时，要在 `Store` 关闭前 `t.mock.timers.reset()`：PostgreSQL 的 LISTEN 连接用真实的 `setInterval` 保活，被模拟的 `clearInterval` 清不掉它，测试进程会一直不退出。
+- `npm run check` 包含 `scripts/check-floating-promises.mjs`：`src/` 里丢弃 Promise 的语句（没有 `await`、`return`，也不是 `void … .catch(…)`）直接报错。postgres.js 的查询在被 `await` 之前根本不会发出，这类遗漏不能留给检视。
 
 ### 测试分层与编写约定
 
 全部测试集中在 `test/` 下：
 
 - `test/ut/`：单元测试，目录结构与源码对应；纯前端文案、错误码格式化、分页与轮询状态机应优先放在 `test/ut/static/`（通过 `loadConsole` 在毫秒级完成覆盖）。
-- `test/st/`：进程内服务集成测试（启动真实 SQLite、本地 HTTP 服务与本地夹具）。
+- `test/st/`：进程内服务集成测试（启动真实 SQLite 或 PostgreSQL 测试库、本地 HTTP 服务与本地夹具）。
 - `test/e2e/`：Playwright 浏览器端到端测试（配置见 `test/e2e/playwright.config.mjs`），聚焦**用户视角的完整主流程与真实浏览器布局/交互**，避免重复覆盖已在 `test/ut/static/` 测过的纯文案或错误码矩阵。
 - `test/docker/`：真实 Docker 容器与 Compose 系统测试（`npm run test:docker`、`test:agent`、`test:external:docker`、`test:assistant:docker`、`test:deploy:docker`、`test:commands:docker`）。
 - `test/live/`：需要真实外部服务或本机 CLI 的实况/探针测试（`*.live.test.mjs`），不包含在 `npm test` 中。

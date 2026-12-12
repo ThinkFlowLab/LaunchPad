@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed, seedRoleHead } from '../../../fixtures/store.mjs';
 import { TaskRecords } from '../../../../dist/tasks/service.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
@@ -16,12 +16,13 @@ import { runTeam } from '../../../../dist/roles/team.js';
 import { nominationSource } from '../../../../dist/roles/nomination.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { Redactor, stop, blobSha as gitBlobSha, treeSha as gitTreeSha } from '../../../../dist/agent/common.js';
-import { migrateRetireWorkTypes } from '../../../../dist/dispatch/migration.js';
+import { retireLegacyTasks } from '../../../../dist/dispatch/migration.js';
 import { runEventTeam } from '../../../../dist/tasks/event-run.js';
 import { eventWork } from '../../../../dist/tasks/event-adapters.js';
 import '../../../../dist/releases/observe.js';
 import { scriptedHarnesses } from '../../../fixtures/scripted-roles.mjs';
 import '../../../fixtures/scripted-driver.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const tool = name => ({
   type: 'function',
@@ -34,17 +35,16 @@ const call = (name, args, id = 'c' + randomBytes(3).toString('hex')) => ({
 });
 
 async function teamFixture(t, handler, { writes = [], ceiling = 'develop' } = {}) {
-  const s = new Store(':memory:', randomBytes(32));
+  const s = await openStore(':memory:', randomBytes(32));
   const requests = [];
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42',?,'now')", s.secrets.seal({ token: 'ghs_fixture' }, 'account:a'));
-  s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
-  s.run("INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('a','9001','acme-bot[bot]','now')");
-  s.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','Handle request',?,1,1)",
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42',?,'now')", s.secrets.seal({ token: 'ghs_fixture' }, 'account:a'));
+  await seed(s, "INSERT INTO repositories VALUES('r','acme/demo','10','a')");
+  await seed(s, "INSERT INTO github_actors(account_id,actor_id,login,updated_at) VALUES('a','9001','acme-bot[bot]','now')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation) VALUES('t','r','task.request','running','Handle request',?,1,1)",
     JSON.stringify({ generic: true, request: 'Handle request' }),
   );
   const records = new TaskRecords(s);
-  records.contract('t', { goal: 'Handle request', scope: ['demo'], criteria: ['Verified result'], endpoint: 'report' });
+  await records.contract('t', { goal: 'Handle request', scope: ['demo'], criteria: ['Verified result'], endpoint: 'report' });
   const server = createServer(async (req, res) => {
     try {
       let raw = '';
@@ -63,14 +63,14 @@ async function teamFixture(t, handler, { writes = [], ceiling = 'develop' } = {}
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const url = 'http://127.0.0.1:' + server.address().port + '/v1';
-  s.run(
+  await seed(s,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)',
     'm', 'r', url, 'fixture-model', s.secrets.seal({ value: 'fixture-key' }, 'model:m'), 'now',
   );
-  s.run("INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling,development_enabled,review_enabled) VALUES('r','m',1,?,1,1)", ceiling);
-  s.run("INSERT INTO settings VALUES('roles:r',?)", JSON.stringify({ enabled: true, harnesses: scriptedHarnesses(), roles: [] }));
-  const task = s.get("SELECT * FROM tasks WHERE id='t'");
-  setGrant(s, task, writes, 'role:manager', 'fixture grant');
+  await seed(s, "INSERT INTO policies(repository_id,model_id,enabled,capability_ceiling,development_enabled,review_enabled) VALUES('r','m',1,?,1,1)", ceiling);
+  await seedRoleHead(s, 'r', { enabled: true, harnesses: scriptedHarnesses(), roles: [] });
+  const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");
+  await setGrant(s, task, writes, 'role:manager', 'fixture grant');
   t.after(() => new Promise(resolve => { s.close(); server.close(resolve); server.closeAllConnections(); }));
   return { s, task, records, requests };
 }
@@ -98,8 +98,8 @@ test('Task Manager completes simple Q&A directly via submit_report without force
   assert.deepEqual(seenPrompt.bot_identity, { bot_login: 'acme-bot[bot]', bot_actor_id: '9001' });
   assert.equal(seenPrompt.delivery_context.bot_login, 'acme-bot[bot]');
   assert.equal(seenPrompt.delivery_context.bot_actor_id, '9001');
-  assert.equal(f.s.get("SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
-  const direct = f.s.get("SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'");
+  assert.equal(copyGet(f.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
+  const direct = copyGet(f.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'");
   assert.ok(direct, 'manager_direct_delivery trace event must be recorded');
   assert.equal(JSON.parse(direct.data).tool, 'submit_report');
 });
@@ -124,8 +124,8 @@ test('Task Manager completes a routine review directly via post_review and small
   }, { entry: 'review', prepare: async () => {} });
 
   assert.equal(reviewRes.delivery, 'review');
-  assert.equal(f1.s.get("SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
-  assert.equal(JSON.parse(f1.s.get("SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'post_review');
+  assert.equal(copyGet(f1.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
+  assert.equal(JSON.parse(copyGet(f1.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'post_review');
 
   // 2. Direct write_file + open_pull_request with validateOwnNomination invoked
   let step = 0;
@@ -157,8 +157,8 @@ test('Task Manager completes a routine review directly via post_review and small
   assert.deepEqual(written, { path: 'README.md', content: '# Fixed typo\n' });
   assert.equal(prRes.delivery, 'pull_request');
   assert.equal(ownValidated, true, 'direct Manager open_pull_request must still run validateOwnNomination');
-  assert.equal(f2.s.get("SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
-  assert.equal(JSON.parse(f2.s.get("SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'open_pull_request');
+  assert.equal(copyGet(f2.s, "SELECT count(*) n FROM task_history WHERE task_id='t' AND type='role_handoff'").n, 0);
+  assert.equal(JSON.parse(copyGet(f2.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'").data).tool, 'open_pull_request');
 });
 
 test('Task Manager cannot bypass write grants via direct open_pull_request; refused calls fall back cleanly to submit_report', async t => {
@@ -196,20 +196,19 @@ test('Task Manager cannot bypass write grants via direct open_pull_request; refu
   assert.match(result.summary, /pull_request grant is absent/);
 });
 
-test('nominationSource allows latest role_result per delegated worker role (dev, reviewer, test) while rejecting qa, manager, and stale results', t => {
-  const s = new Store(':memory:', randomBytes(32));
+test('nominationSource allows latest role_result per delegated worker role (dev, reviewer, test) while rejecting qa, manager, and stale results', async t => {
+  const s = await openStore(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','work','{}')");
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('r','acme/demo','10','a')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','r','task.request','running','work','{}')");
   const records = new TaskRecords(s);
-  records.contract('t', { goal: 'Work', scope: ['demo'], criteria: ['Done'], endpoint: 'report' });
-  const task = s.get("SELECT * FROM tasks WHERE id='t'");
-  const rev = records.get('t').revision;
+  await records.contract('t', { goal: 'Work', scope: ['demo'], criteria: ['Done'], endpoint: 'report' });
+  const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");
+  const rev = (await records.get('t')).revision;
 
-  const insertRoleResult = (role, summary) => {
-    const res = s.run(
-      "INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES('t','role_result',?,?,?)",
+  const insertRoleResult = async (role, summary) => {
+    const res = await seed(s, "INSERT INTO task_history(task_id,type,data,created_at,actor) VALUES('t','role_result',?,?,?)",
       JSON.stringify({ role, contract_revision: rev, result: { summary, findings: [], inspected_scope: ['src'], unknowns: [] } }),
       new Date().toISOString(),
       'role:' + role,
@@ -217,64 +216,64 @@ test('nominationSource allows latest role_result per delegated worker role (dev,
     return 'task_history:' + res.lastInsertRowid;
   };
 
-  const devOld = insertRoleResult('dev', 'Old dev draft');
-  const devLatest = insertRoleResult('dev', 'Latest dev implementation');
-  const reviewerLatest = insertRoleResult('reviewer', 'Reviewer verification passed');
-  const testLatest = insertRoleResult('test', 'Test suite passed');
-  const qaRef = insertRoleResult('qa', 'QA evaluation');
-  const managerRef = insertRoleResult('manager', 'Manager self note');
+  const devOld = await insertRoleResult('dev', 'Old dev draft');
+  const devLatest = await insertRoleResult('dev', 'Latest dev implementation');
+  const reviewerLatest = await insertRoleResult('reviewer', 'Reviewer verification passed');
+  const testLatest = await insertRoleResult('test', 'Test suite passed');
+  const qaRef = await insertRoleResult('qa', 'QA evaluation');
+  const managerRef = await insertRoleResult('manager', 'Manager self note');
 
   // Latest dev result remains valid even after reviewer and test ran afterwards.
-  const nominatedDev = nominationSource(s, task, devLatest, 'manager');
+  const nominatedDev = await nominationSource(s, task, devLatest, 'manager');
   assert.equal(nominatedDev.role, 'dev');
   assert.equal(nominatedDev.result.summary, 'Latest dev implementation');
 
   // Latest reviewer and test results are also directly nominable.
-  assert.equal(nominationSource(s, task, reviewerLatest, 'manager').role, 'reviewer');
-  assert.equal(nominationSource(s, task, testLatest, 'manager').role, 'test');
+  assert.equal((await nominationSource(s, task, reviewerLatest, 'manager')).role, 'reviewer');
+  assert.equal((await nominationSource(s, task, testLatest, 'manager')).role, 'test');
 
   // Stale dev result is rejected as role_nomination_stale / newer_dev_result_available.
-  assert.throws(
+  await assert.rejects(
     () => nominationSource(s, task, devOld, 'manager'),
     err => err.code === 'role_nomination_stale' && JSON.parse(err.detail).reason === 'newer_dev_result_available',
   );
 
   // qa and manager role_result rows are strictly rejected with role_mismatch.
-  assert.throws(
+  await assert.rejects(
     () => nominationSource(s, task, qaRef, 'manager'),
     err => err.code === 'role_nomination_invalid' && JSON.parse(err.detail).reason === 'role_mismatch',
   );
-  assert.throws(
+  await assert.rejects(
     () => nominationSource(s, task, managerRef, 'manager'),
     err => err.code === 'role_nomination_invalid' && JSON.parse(err.detail).reason === 'role_mismatch',
   );
 });
 
-test('migrateRetireWorkTypes settles non-terminal legacy single-agent tasks while preserving terminal history and active unified tasks', t => {
-  const s = new Store(':memory:', randomBytes(32));
+test('retireLegacyTasks settles non-terminal legacy single-agent tasks while preserving terminal history and active unified tasks', async t => {
+  const s = await openStore(':memory:', randomBytes(32));
   t.after(() => s.close());
-  s.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
-  s.run("INSERT INTO repositories VALUES('r','acme/demo','10','a')");
-  s.run("INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
+  await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','acme-app','github_app','42','{}','now')");
+  await seed(s, "INSERT INTO repositories VALUES('r','acme/demo','10','a')");
+  await seed(s, "INSERT INTO policies(repository_id,enabled) VALUES('r',1)");
 
   const legacyKinds = ['review.issue', 'review.pr', 'development.issue', 'development.pr', 'workflow.issue', 'workflow.pr', 'actions.failures'];
   for (const kind of legacyKinds) {
-    s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'r',?,'queued','pending legacy','{}')", 'active-' + kind, kind);
-    s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'r',?,'succeeded','finished legacy','{}')", 'done-' + kind, kind);
+    await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'r',?,'queued','pending legacy','{}')", 'active-' + kind, kind);
+    await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'r',?,'succeeded','finished legacy','{}')", 'done-' + kind, kind);
   }
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('active-req','r','task.request','queued','active request','{}')");
-  s.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('active-rel','r','release.observe','queued','active release','{}')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('active-req','r','task.request','queued','active request','{}')");
+  await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('active-rel','r','release.observe','queued','active release','{}')");
 
-  migrateRetireWorkTypes(s);
+  await retireLegacyTasks(s);
 
   for (const kind of legacyKinds) {
-    const active = s.get('SELECT status,error_code FROM tasks WHERE id=?', 'active-' + kind);
+    const active = copyGet(s, 'SELECT status,error_code FROM tasks WHERE id=?', 'active-' + kind);
     assert.deepEqual({ status: active.status, error_code: active.error_code }, { status: 'cancelled', error_code: 'legacy_work_retired' }, kind);
-    const done = s.get('SELECT status,error_code FROM tasks WHERE id=?', 'done-' + kind);
+    const done = copyGet(s, 'SELECT status,error_code FROM tasks WHERE id=?', 'done-' + kind);
     assert.deepEqual({ status: done.status, error_code: done.error_code }, { status: 'succeeded', error_code: null }, 'terminal ' + kind);
   }
-  assert.equal(s.get("SELECT status FROM tasks WHERE id='active-req'").status, 'queued');
-  assert.equal(s.get("SELECT status FROM tasks WHERE id='active-rel'").status, 'queued');
+  assert.equal(copyGet(s, "SELECT status FROM tasks WHERE id='active-req'").status, 'queued');
+  assert.equal(copyGet(s, "SELECT status FROM tasks WHERE id='active-rel'").status, 'queued');
 });
 
 test('release.observe runs through runEventTeam -> unified Manager team with bot_identity and direct finish_observation', async t => {
@@ -288,9 +287,9 @@ test('release.observe runs through runEventTeam -> unified Manager team with bot
     });
   }, { writes: [], ceiling: 'read' });
 
-  f.s.run("UPDATE tasks SET kind='release.observe' WHERE id='t'");
-  const task = f.s.get("SELECT * FROM tasks WHERE id='t'");
-  const repo = f.s.get("SELECT * FROM repositories WHERE id='r'");
+  await seed(f.s, "UPDATE tasks SET kind='release.observe' WHERE id='t'");
+  const task = copyGet(f.s, "SELECT * FROM tasks WHERE id='t'");
+  const repo = copyGet(f.s, "SELECT * FROM repositories WHERE id='r'");
   const adapter = eventWork('release.observe');
   assert.ok(adapter, 'release.observe adapter must exist');
 
@@ -335,7 +334,7 @@ test('release.observe runs through runEventTeam -> unified Manager team with bot
   assert.deepEqual(seenPrompt.bot_identity, { bot_login: 'acme-bot[bot]', bot_actor_id: '9001' });
   assert.equal(seenPrompt.event_work.adapter, 'release.observe');
   assert.equal(seenPrompt.event_work.release.tag, 'v1.2.3');
-  const direct = f.s.get("SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'");
+  const direct = copyGet(f.s, "SELECT data FROM task_history WHERE task_id='t' AND type='manager_direct_delivery'");
   assert.ok(direct, 'release.observe direct Manager finish must record manager_direct_delivery');
   assert.equal(JSON.parse(direct.data).tool, 'finish_observation');
 });
@@ -408,15 +407,14 @@ async function reviewEndpointE2EFixture(t, modelHandler) {
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: modelUrl, api_key: 'fixture-key', model_name: 'fixture-model' })).value.model;
   const patched = await admin('/api/repositories/101/policy', 'PATCH', { capability_ceiling: 'comment', model_id: model.id });
   assert.equal(patched.status, 200, JSON.stringify(patched.value));
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
   const taskId = 'rev-endpoint-' + randomBytes(4).toString('hex');
   const contract = { goal: 'Review PR #42', scope: ['PR #42'], criteria: ['Publish grounded review via post_review'], endpoint: 'review' };
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','queued','Review PR #42',?,42,?,'2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES(?,'101','task.request','queued','Review PR #42',?,42,?,'2026-11-29T00:00:00Z','2026-11-29T00:00:00Z')",
     taskId, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 42, ref: head }, contract, request: 'Review PR #42' }), head,
   );
-  new TaskRecords(h.store).contract(taskId, contract);
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', taskId), ['review'], 'role:manager', 'Allow PR review');
+  await new TaskRecords(h.store).contract(taskId, contract);
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId), ['review'], 'role:manager', 'Allow PR review');
   t.after(async () => {
     await engine.close();
     await computer.recover();
@@ -428,11 +426,11 @@ async function reviewEndpointE2EFixture(t, modelHandler) {
   return {
     h, engine, taskId, postedComments,
     async run() {
-      h.store.run("UPDATE tasks SET status='running',claim_token='claim-rev',next_run_at=0 WHERE id=?", taskId);
-      h.store.run("INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-rev','now')", taskId);
+      await seed(h.store, "UPDATE tasks SET status='running',claim_token='claim-rev',next_run_at=0 WHERE id=?", taskId);
+      await seed(h.store, "INSERT OR REPLACE INTO task_claims VALUES(?,'101','claim-rev','now')", taskId);
       await engine.run(taskId, 'claim-rev');
-      h.store.run('DELETE FROM task_claims WHERE task_id=?', taskId);
-      return h.store.get('SELECT * FROM tasks WHERE id=?', taskId);
+      await seed(h.store, 'DELETE FROM task_claims WHERE task_id=?', taskId);
+      return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', taskId);
     },
   };
 }
@@ -463,7 +461,7 @@ test('review-contract task refuses direct submit_report and publishes to GitHub 
   });
 
   const done = await f.run();
-  const logs = () => JSON.stringify(f.h.store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  const logs = () => JSON.stringify(copyAll(f.h.store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   assert.equal(done.status, 'succeeded', `${done.status} ${done.error_code} ${logs()}`);
   assert.equal(sawContractRefusal, true, 'direct submit_report on endpoint:"review" must be refused with contract_endpoint_mismatch');
   assert.equal(qaInvoked, true, 'QA must run before publishing the review');
@@ -507,12 +505,59 @@ test('review-contract task refuses delivery:"report" nomination and defaults rev
   });
 
   const done = await f.run();
-  const logs = () => JSON.stringify(f.h.store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  const logs = () => JSON.stringify(copyAll(f.h.store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
   assert.equal(done.status, 'succeeded', `${done.status} ${done.error_code} ${logs()}`);
   assert.equal(sawNominationRefusal, true, 'nominate_delivery(delivery:"report") on endpoint:"review" must be refused');
   assert.equal(qaInvoked, true, 'QA must run on nominated reviewer delivery');
   assert.equal(f.postedComments.length, 1, 'nominated reviewer result must publish a GitHub review comment');
   assert.match(f.postedComments[0].body, /calc\.mjs subtracts b from a/);
+});
+
+// #476 with a delegation: a higher priority task takes the slot while the reviewer works. The reviewer's holder lost its
+// claim, so it cannot record its assignment's end; once the task runs again, the Manager's same delegation continues that
+// assignment under the new claim instead of being refused as already running.
+test('a review preempted while its reviewer works continues the same assignment when it runs again', { timeout: 60000 }, async t => {
+  const { updateTask } = await import('../../../../dist/tasks/repo/tasks.js');
+  const { guardChanged } = await import('../../../../dist/tasks/guard-state.js');
+  let f, preempted = false;
+  // The scheduler's own preemption, as tasks/priority.ts does it: queued again, claim gone, the code says why.
+  const preempt = async () => f.h.store.pg.transaction(async sql => {
+    await updateTask(f.h.store, f.taskId, { status: 'queued', claim_token: null, error_code: 'preempted_by_priority', next_run_at: 0, updated_at: new Date().toISOString() });
+    await sql`DELETE FROM task_claims WHERE task_id=${f.taskId}`;
+    await f.h.store.changes.changed('task_claims');
+    await guardChanged(f.h.store, [f.taskId]);
+  });
+  f = await reviewEndpointE2EFixture(t, async body => {
+    const tools = (body.tools || []).map(x => x.function.name);
+    const toolOutputs = body.messages.filter(m => m.role === 'tool').map(m => { try { return JSON.parse(m.content); } catch { return {}; } });
+    if (tools.includes('submit_acceptance')) return call('submit_acceptance', { pass: true, issues: [] });
+    if (tools.includes('submit_role_result')) {
+      if (!toolOutputs.length) {
+        if (!preempted) { preempted = true; await preempt(); }
+        const ref = /task_history:\d+/.exec(JSON.stringify(body.messages))?.[0];
+        return call('read_task_record', { ref });
+      }
+      return call('submit_role_result', { summary: 'calc.mjs subtracts b from a on line 1.', findings: [{ description: 'add(a, b) returns a - b', evidence: ['calc.mjs:1'], severity: 'high' }], inspected_scope: ['calc.mjs'], unknowns: [] });
+    }
+    const delegatedRef = toolOutputs.find(o => typeof o?.result_ref === 'string')?.result_ref;
+    if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
+    return call('nominate_delivery', { result_ref: delegatedRef });
+  });
+  const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  const reviewer = () => copyAll(store, "SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
+  await seed(store, "UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
+  await f.engine.tick();
+  assert.ok(f.engine.active.has(f.taskId), 'the engine claimed the task');
+  await f.engine.active.get(f.taskId);
+  let task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', f.taskId);
+  assert.deepEqual([task.status, task.error_code], ['queued', 'preempted_by_priority'], logs());
+  assert.deepEqual(reviewer().map(a => a.status), ['running'], 'the preempted holder could not end the assignment');
+
+  task = await f.run();
+  assert.equal(task.status, 'succeeded', `${task.status} ${task.error_code} ${logs()}`);
+  assert.ok(!logs().includes('role_run_already_active'), logs());
+  assert.deepEqual(reviewer().map(a => a.status), ['completed'], 'the same assignment continued');
+  assert.equal(f.postedComments.length, 1, 'the review is published once');
 });
 
 // Safe shutdown (#1463): a run stops at its next model request while the control plane is paused. The task waits queued
@@ -541,13 +586,13 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
     if (!delegatedRef) return call('delegate_role', { role: 'reviewer', purpose: 'Inspect PR #42 diff for bugs', refs: [] });
     return call('nominate_delivery', { result_ref: delegatedRef });
   });
-  const store = f.h.store, logs = () => JSON.stringify(store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId));
-  const reads = () => store.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='role_record_read'", f.taskId).n;
+  const store = f.h.store, logs = () => JSON.stringify(copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId));
+  const reads = () => copyGet(store, "SELECT count(*) n FROM task_history WHERE task_id=? AND type='role_record_read'", f.taskId).n;
 
   // Claimed by the engine itself, so the task is in its running work while it runs.
-  store.run("UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
-  const ticket = store.get('SELECT queue_seq FROM tasks WHERE id=?', f.taskId).queue_seq;
-  f.engine.tick();
+  await seed(store, "UPDATE tasks SET status='queued',claim_token=NULL,next_run_at=0 WHERE id=?", f.taskId);
+  const ticket = copyGet(store, 'SELECT queue_seq FROM tasks WHERE id=?', f.taskId).queue_seq;
+  await f.engine.tick();
   assert.ok(f.engine.active.has(f.taskId), 'the engine claimed the task');
   await f.engine.active.get(f.taskId);
   assert.equal(seen.state, 'pausing', 'the pause waits while the task runs');
@@ -555,31 +600,31 @@ test('a review paused at the reviewer\'s model boundary continues after a restar
   assert.match(seen.working.find(w => w.id === f.taskId).detail, /reviewer/, 'the report names the role working now');
   safeShutdown.tick();
   assert.equal(safeShutdown.current.state, 'paused', 'the pause completes once the run stopped at its boundary');
-  let task = store.get('SELECT * FROM tasks WHERE id=?', f.taskId);
+  let task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', f.taskId);
   assert.deepEqual([task.status, task.error_code, task.attempt], ['queued', 'maintenance_paused', 1], logs());
   assert.equal(task.queue_seq, ticket, 'a paused task keeps its place in line');
   const workspace = task.workspace_id, phase = task.phase;
   assert.ok(workspace, 'the workspace is kept');
   assert.equal(reads(), 1, 'the tool that had started finished and its result was recorded');
-  const assignment = store.get("SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
+  const assignment = copyGet(store, "SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
   assert.equal(assignment.status, 'paused', 'a paused worker keeps its assignment');
-  const reviewerRun = store.get("SELECT status,stop_reason FROM task_runs WHERE task_id=? AND role='reviewer' ORDER BY rowid LIMIT 1", f.taskId);
+  const reviewerRun = copyGet(store, "SELECT status,stop_reason FROM task_runs WHERE task_id=? AND role='reviewer' ORDER BY rowid LIMIT 1", f.taskId);
   assert.deepEqual([reviewerRun.status, reviewerRun.stop_reason], ['stopped', 'maintenance_paused']);
-  const contents = store.all('SELECT content FROM task_logs WHERE task_id=?', f.taskId).map(r => JSON.parse(r.content));
+  const contents = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', f.taskId).map(r => JSON.parse(r.content));
   assert.ok(contents.some(c => c.type === 'paused' && c.code === 'maintenance_paused'));
   assert.ok(!contents.some(c => c.type === 'fault'), 'a pause is no fault');
   assert.equal(f.postedComments.length, 0);
   // While paused, nothing is claimed: the paused task is queued and due, yet the engine leaves it.
-  f.engine.tick();
+  await f.engine.tick();
   assert.equal(f.engine.active.size, 0);
 
   // The next process: the pause is gone and the restart ends whatever was left running.
-  safeShutdown.reset(); interruptRuns(store);
+  safeShutdown.reset(); await interruptRuns(store);
   task = await f.run();
   assert.equal(task.status, 'succeeded', `${task.status} ${task.error_code} ${logs()}`);
   assert.deepEqual([task.attempt, task.workspace_id], [1, workspace], `continued in phase ${phase} with the same attempt and workspace`);
   assert.equal(reads(), 1, 'the reviewer continued from its transcript instead of running its tool again');
-  const assignments = store.all("SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
+  const assignments = copyAll(store, "SELECT a.status FROM role_assignments a JOIN role_instances i ON i.id=a.instance_id WHERE a.task_id=? AND i.role='reviewer'", f.taskId);
   assert.deepEqual(assignments.map(a => a.status), ['completed'], 'the same assignment continued');
   assert.equal(f.postedComments.length, 1, 'the review is published once');
 });

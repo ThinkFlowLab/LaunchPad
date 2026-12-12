@@ -17,8 +17,9 @@
 
 `src/installations/sync.ts` 负责后台安装同步和已验签 Webhook 的仓库投影。控制台安装路由在 `src/app/installations.ts`，由路由处理器按请求授权调用同步器或读取本地档案。
 
-- **事务内事件归档**：已验签的 `installation`、`installation_repositories`、`installation_target` 事件在同一事务中落库永久加密事件（`installation_events`）、投影变更与持久化同步任务（`installation_sync_jobs`），Webhook 响应链路绝不同步调用 GitHub API。
-- **租约式全量同步**：后台 Worker 每秒扫描待处理与过期租约（60 秒租约自动续期）任务，并每 10 分钟全量对账；仅当所有分页完整性校验通过后才原子提交快照，任何局部失败（403/429/网络/分页不一致）保留上一份有效快照并标记 `completeness = error`，绝不误判为卸载或零仓库。
+- **事务内事件归档**：已验签的 `installation`、`installation_repositories`、`installation_target` 事件在同一个 PostgreSQL 事务中写入永久加密事件（`installation_events`）、投影变更并把账号排入同步队列（`account_syncs`），该事务先于投递记录提交；Webhook 响应链路绝不同步调用 GitHub API。
+- **读取路径（W11c）**：账号、安装档案、受信组织与待启动仓库的读取直接查 PostgreSQL，项目登记与归属读 `IdentityDirectory` 快照。决定写入的读取在写事务里完成：安装事件在 `lockAccount` 锁住账号后核对 `scope_owner_id`，不符则不归档；`selfStart` 对受信组织行加 `FOR SHARE`，组织在启动提交前被移除时启动失败；切换账号在迁移事务里重读在装记录与执行拒绝。
+- **租约式全量同步**：每个账号在 `account_syncs` 中一行，入队时 `generation` 加一并 `NOTIFY account_sync`，Worker 收到通知立即认领，另以 30 秒轮询兜底丢失的通知，并在最早的重试到期时唤醒。认领是一条条件 `UPDATE`，多个进程同时认领只有一个拿到 60 秒租约（读取 GitHub 期间自动续期）；提交快照时按 `ref` 顺序锁定该 App 的 `github_installations` 行，再锁队列行，核对起始修订号、`generation` 与租约，任一变化即以 `github_installation_sync_superseded` 放弃并重新排队，并每 10 分钟全量对账；仅当所有分页完整性校验通过后才原子提交快照，任何局部失败（403/429/网络/分页不一致）保留上一份有效快照并标记 `completeness = error`，绝不误判为卸载或零仓库。
 - **即时撤权与自动恢复**：
   - 卸载、暂停、移出仓库或 `all → selected` 范围收缩在 Webhook 事务内立即阻断受影响任务（进入 `waiting_permission` / `github_installation_access_revoked`）。
   - 范围重算确认仓库重新合法后，引擎自动将等待中的任务放回队列，无需人工点击重试。
@@ -31,7 +32,7 @@
     - **手工登记**：`POST /api/org-github-apps` 签发 App JWT 实时调用 `GET /app` 校验 `owner.id === scope_owner_id`（不匹配拒绝 `403 app_owner_mismatch`）。
     - **日常治理**：支持脱敏详情、定向安装链接、单账号安装同步、权限核对、改名/私钥轮换撤销/Webhook 密钥轮换、本组织内可管理项目的原子批量迁移（`POST /api/org-github-apps/organizations/:ownerId/migrate-projects` / `POST /api/org-github-apps/:id/migrate-projects`），以及迁空后自助删除；接口永不回传私钥或 Webhook 密钥明文。
 - **多 App 候选就绪与项目无损切换 / 批量迁移（`src/app/account-switch.ts`）**：
-  - `GET /api/installations`、受信任待启动仓（`pending_repositories` 在 `self_start=true` 时附带）与具备 `config.write` 或 `super_admin` 视角的 `GET /api/repositories/:id` 为每个仓库聚合全部满足 `scope_owner_id IS NULL OR scope_owner_id = owner_id` 且 `installed=1` 的覆盖账号作为 `available_accounts`（逐项校验密封凭据存在与 `!installationExecutionDenied` 并标明 `ready` 与 `not_ready_reason`）；新仓库启动（`POST /api/installations/:id/activate`，含超管全量启动与受信任组织 `selfStart` 及管理助手 `start_repository`）均支持显式传入 `account_id`（`selfStart` 仍严格拒绝 `model_id`/`capability_ceiling`/`development_enabled`/`trust_organization`）。
+  - `GET /api/installations`、受信任待启动仓（`pending_repositories` 在 `self_start=true` 时附带）与具备 `config.write` 或 `super_admin` 视角的 `GET /api/repositories/:id` 为每个仓库聚合全部满足 `scope_owner_id IS NULL OR scope_owner_id = owner_id` 且 `installed=1` 的覆盖账号作为 `available_accounts`（逐项校验密封凭据存在与执行未被拒绝并标明 `ready` 与 `not_ready_reason`；候选列表固定三次 PostgreSQL 查询：安装列表、`executionDenials` 的批量拒绝判定与所有者名称，不随仓库或账号数量增长）；新仓库启动（`POST /api/installations/:id/activate`，含超管全量启动与受信任组织 `selfStart` 及管理助手 `start_repository`）均支持显式传入 `account_id`（`selfStart` 仍严格拒绝 `model_id`/`capability_ceiling`/`development_enabled`/`trust_organization`）。
   - 单项目热切换（`PATCH /api/repositories/:id/account`）对 `super_admin` 与具备该项目 `config.write` 的项目管理员开放（普通成员/读者及无权项目仍返回 `403`）；超管跨组织按旧账号批量迁移（`POST /api/accounts/:id/migrate-projects`）保持仅限 `super_admin`，受信任组织管理员按本组织批量迁移经 `/api/org-github-apps/.../migrate-projects` 逐仓校验 `owner_id`、`scope_owner_id` 与 `config.write`。所有切换/迁移均在单一写事务内复核目标归属、目标凭据、目标 `installed_repositories(installed=1)`、非 `installationExecutionDenied` 及无并发运行任务/认领/在途 Webhook/看板采集（批次校验失败整批原子回滚），随后更新 `repositories.account_id`、无冲突迁移 `public_board_consents` 与 `public_board_jobs`（`publishedRepositories` 优先采用项目当前绑定的 `repositories.account_id`）、标记仓库成员缓存待刷新并写审计日志（`repository.account_switched` / `account.projects_migrated` / `org_github_app.projects_migrated`）；不触动项目电脑、工作卷/笔记、策略/角色/密钥、历史任务与 `bot_pull_requests`。旧账号下无剩余项目后即可删除（超管 `DELETE /api/accounts/:id`，组织管理员 `DELETE /api/org-github-apps/:id`）。
 
 ## 3. 本地成员缓存与派生授权（`src/identity/`）
@@ -51,7 +52,10 @@ flowchart LR
 
 - **纯仓库权限下的成员发现**：在默认无组织 `Members` 权限时，同步器使用只读安装令牌，以 `/repos/{owner}/{repo}/assignees`（真实仓库成员，排除 Public 仓外部陌生人）合并 `/collaborators`，再按已绑定账号查询 `/collaborators/{username}/permission` 定档五级角色（`admin`/`maintain`/`write`/`triage`/`read`），全程利用 `ETag` / `304 Not Modified` 节省配额，并回读 `repository_id` 防止改名/转移串库。
 - **刷新节奏（#1411）**：Webhook、登录和 `scheduleRepositoryMemberSync` 按事件刷新相关安装；每次定时安装同步之后只刷新成员缓存需要刷新的安装（冷、脏、失败到期，或 revision/target/selection 变化），无变化时不发 GitHub 请求；`GitHubRefresh` 启动时和此后每 8 小时做一轮全量 `checkAll` 兜底。因此没有 Webhook 或登录触发时，GitHub 上被移除的协作者最长 8 小时后才失去派生授权。
-- **只读令牌复用（#1411）**：只读安装令牌按账号、安装和权限集缓存在控制面内存（`src/identity/read-tokens.ts`），跨轮复用到剩余不足 15 分钟；GitHub 的 ETag 与令牌绑定，令牌存活期内的条件请求才能得到 `304`。换新令牌或账号凭据变化时吊销旧令牌（仍有同步轮持有时等其释放后吊销），GitHub 返回 401 时丢弃，控制面关闭时全部吊销；提交前仍核对账号凭据未变，变化则整轮作废。
+- **缓存读取**：是否需要同步、缓存是否已就绪（登录、飞书续期、`githubProof`）都先在一个 `REPEATABLE READ READ ONLY` 事务里从 PostgreSQL 读出安装、成员缓存、在装仓库，以及相关绑定账号的属主行和协作者行，再用纯函数判断；派生授权的对账在它自己的写事务里读这些行，所以判断依据就是本事务看到的数据。
+- **只读令牌复用（#1411）**：只读安装令牌按账号、安装和权限集缓存在控制面内存（`src/identity/read-tokens.ts`），跨轮复用到剩余不足 15 分钟；GitHub 的 ETag 与令牌绑定，令牌存活期内的条件请求才能得到 `304`。换新令牌或账号凭据变化时吊销旧令牌（仍有同步轮持有时等其释放后吊销；取令牌时一次查询核对全部缓存账号的凭据），GitHub 返回 401 时丢弃，控制面关闭时全部吊销；提交缓存的事务对账号行加 `FOR SHARE` 再核对凭据，正在进行的轮换先提交、之后的轮换等本轮提交，凭据变化则整轮作废。
+- **并发同步**：登录用的实例和兜底刷新（或多个进程）可能同时同步同一安装。提交缓存的 PostgreSQL 事务先按安装取咨询锁（`pg_advisory_xact_lock`），两次提交串行；每个缓存行的 `dirty` 计数在同步开始时记下，提交时只有没变才清零，所以同步期间 Webhook 新标记的变化会留到下一轮再查。
+- **登录配置围栏**：保存 GitHub 登录配置时独占一把咨询锁，登录回调、令牌刷新与核验在各自事务里共享这把锁并重读配置；配置在它们开始后变了就以 `github_login_configuration_changed` 失败，保存配置时读到的外部身份也就包含了刚提交的登录。
 - **秒级登录与容错**：OAuth 登录命中就绪缓存时直接派生授权并生效；冷启动尚未完成首次同步时登录不阻塞，后台单飞同步并通过 `/api/auth/me` 报告进度。遇到 429/5xx/网络故障时保留上一份已证实缓存并退避，不误撤有效权限。非超级管理员若持有独立显式委派（非 `project_delegation`），豁免 GitHub 校验并清理 `github_derived` 授权；已绑定 GitHub 身份的超级管理员在平台级控制台写操作与全平台入口继续免于阻塞式 OAuth 核验，但仍从本地成员缓存正常派生自身在各组织/仓库的真实 `github_derived` 授权，供组织专属飞书应用经 `confineActor` 剥离平台权限后按实际组织权限降级生效。
 - **Webhook 联动撤权**：`github_app_authorization.revoked`（严格按当前生效的登录配置隔离，仅对当前作为登录认证源的平台共享 GitHub App 生效，组织专属 App、无关 App 及独立 OAuth App 模式下的 GitHub App 事件不会误伤现有登录会话）、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。
 
@@ -61,7 +65,8 @@ flowchart LR
 - **两类委派与防固化**：
   - 超级管理员显式委派（`policy: independent`）独立持久；
   - 项目管理员项目内委派（`policy: project_delegation`）动态依赖授予人自身有效权限，检测授予链防循环互授，授予人失权时受授权限自动暂停。
-- **`authorization_revision` 语义**：仅在账号**失去**原有有效权限时递增（增权或不变不递增）。
-  - 控制台 Web 写请求在落库与调 GitHub 前按实时授权重验，不因版本数字变化误拒正常写操作；
+- **授权读模型（`src/identity/directory.ts`）**：授权判定读进程内的身份快照 `IdentityDirectory`（用户、会话、主体、授权、外部身份状态、租户、项目归属、安装状态与在装仓库），同步读取、不访问数据库；判定规则写成对「身份视图」的纯函数。写这些表的事务同事务 `NOTIFY identity`，提交后、`transaction()` 返回前刷新本进程快照；其他进程收到通知刷新对应部分，监听连接重建时全量刷新。显示名、项目所属租户、绑定列表、授权列表等业务读取同样读这份快照；快照不含凭据，登录口令校验、外部身份令牌和写前需要加锁的读取直接查 PostgreSQL。
+- **`authorization_revision` 语义**：仅在账号**失去**原有有效权限时递增（增权或不变不递增）。改授权的写事务在开始时和写完后各加载一次目标主体的局部视图（读本事务未提交的数据），比较有效权限，失权就在同一事务里递增（`changeAuthority`）；安装档案修订也在修订它的事务里让依赖旧修订、此前仍可用的派生授权失效并判定（`invalidateStaleGrants`）。
+  - 控制台 Web 写请求在落库与调 GitHub 前按实时授权重验，不因版本数字变化误拒正常写操作。守卫下开启的 PostgreSQL 写事务先对请求主体的 `principals` 行加 `FOR SHARE` 锁并比较版本，快照落后（别的进程刚撤权、通知未到）时先刷新快照再执行检查；撤权的更新要等这个事务结束；
   - 后台长链路（管理助手对话历史分段、待发渠道消息、定时投递、个人助手电脑围栏）绑定授权版本，一旦降权立即隔离旧上下文并阻断后续敏感投递。
 - **外部身份绑定（`ExternalBindings`）**：采用 5 分钟一次性双端证明 challenge，在事务内消费并绑定 `(provider, connector, external_tenant, external_actor)` 到平台 `principal_id`，无自填外部 ID 接口，解绑后原归属不可被他人接管。

@@ -7,6 +7,7 @@ import { account, harness, repository, setup, testPassword } from '../../../fixt
 import { browserEvidenceRoot, listBrowserEvidence, redactBrowserValue, redactRecordedUrl } from '../../../../dist/browser/evidence.js';
 import { browserEvidenceDir } from '../../../../dist/browser/runtime.js';
 
+import { seed } from '../../../fixtures/store.mjs';
 const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
 const pngSha = createHash('sha256').update(png).digest('hex');
 
@@ -29,7 +30,7 @@ test('task detail and historical evidence routes expose stored screenshots and r
   const { admin } = await setup(h);
   const acct = await account(admin);
   await repository(admin, acct.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-1','101','task.request','succeeded','Fixture',?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-1','101','task.request','succeeded','Fixture',?)",
     JSON.stringify({ request: 'Inspect the fixture' }));
   const dir = browserEvidenceDir(browserEvidenceRoot(h.store), 'browse-1');
   mkdirSync(dir, { recursive: true });
@@ -83,7 +84,7 @@ test('historical evidence routes reject a bad percent-encoding and a checksum mi
   const { admin } = await setup(h);
   const acct = await account(admin);
   await repository(admin, acct.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-bad','101','task.request','succeeded','Fixture',?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('browse-bad','101','task.request','succeeded','Fixture',?)",
     JSON.stringify({ request: 'Inspect the fixture' }));
   const dir = browserEvidenceDir(browserEvidenceRoot(h.store), 'browse-bad');
   mkdirSync(dir, { recursive: true });

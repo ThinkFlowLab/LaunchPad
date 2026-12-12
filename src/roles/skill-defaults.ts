@@ -1,3 +1,4 @@
+import { lockProjectConfiguration } from '../projects/repo/configuration.js';
 import { createHash } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import type { RoleSnapshot } from './definition.js';
@@ -40,20 +41,13 @@ export interface PinnedRepositorySkills {
 }
 
 /** Pins a task's trusted base-branch `.agents/skills/` files in `skill_bundle_revisions` without bloating `tasks.input`. */
-export function pinRepositorySkillEntries(s: Store, repositoryId: string, sha: string | null, files: Record<string, string>, persist = true): PinnedRepositorySkills | null {
+export async function pinRepositorySkillEntries(s: Store, repositoryId: string, sha: string | null, files: Record<string, string>, persist = true): Promise<PinnedRepositorySkills | null> {
   const extracted = extractRepositorySkillFiles(files);
   if (!extracted.length) return null;
   const listing = extracted.map(({ content: _c, encoding: _e, executable: _x, ...file }) => file);
   const source = { type: 'repository_auto', path_root: '.agents/skills', commit: sha };
   const content_hash = hash(JSON.stringify({ path_root: '.agents/skills', files: listing })), id = '@repository-skills';
-  const pin = () => {
-    const existing = s.get('SELECT revision FROM skill_bundle_revisions WHERE repository_id=? AND id=? AND content_hash=? ORDER BY revision DESC LIMIT 1', repositoryId, id, content_hash);
-    if (existing) return Number(existing.revision);
-    const revision = Number(s.get('SELECT max(revision) revision FROM skill_bundle_revisions WHERE repository_id=? AND id=?', repositoryId, id)?.revision ?? 0) + 1;
-    if (persist) s.run('INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)', repositoryId, id, revision, JSON.stringify(source), JSON.stringify(extracted), content_hash, new Date().toISOString());
-    return revision;
-  };
-  const revision = persist ? s.transaction(pin) : pin();
+  const revision = await pinSkillBundle(s, repositoryId, id, content_hash, source, extracted, persist);
   return { id, revision, content_hash, sha };
 }
 
@@ -136,14 +130,14 @@ export function composeRoleSkillFiles(
  * for non-evaluator roles, auto-overlaid trusted base-branch `.agents/skills/`. Supplemental working material only;
  * never a role permission or task contract change.
  */
-export function roleSkills(
+export async function roleSkills(
   s: Store,
   repositoryId: string,
   role: { id: string; kind: string },
   boundBundles: readonly BoundRoleBundle[],
   persist: boolean,
   repositorySource?: { sha: string | null; files: Record<string, string> } | null,
-): Bundle | null {
+): Promise<Bundle | null> {
   const autoEligible = role.kind !== 'evaluator';
   const autoFiles = autoEligible && repositorySource
     ? extractRepositorySkillFiles(repositorySource.files).map(file => ({ ...file, path: 'repository/' + file.path.slice('.agents/skills/'.length) }))
@@ -190,13 +184,26 @@ export function roleSkills(
     ? { ...source, repository: { commit: repositorySource?.sha ?? null, path_prefix: 'repository/', source_path_root: '.agents/skills/' } }
     : source;
   const content_hash = hash(JSON.stringify({ source, files: listing })), id = '@role-skills/' + role.id;
-  const pin = () => {
-    const existing = s.get('SELECT revision FROM skill_bundle_revisions WHERE repository_id=? AND id=? AND content_hash=? ORDER BY revision DESC LIMIT 1', repositoryId, id, content_hash);
+  const revision = await pinSkillBundle(s, repositoryId, id, content_hash, storedSource, files, persist);
+  return { id, revision, content_hash, source, files: listing };
+}
+
+
+async function pinSkillBundle(s: Store, repositoryId: string, id: string, contentHash: string, source: object, files: ComposedSkillFile[], persist: boolean): Promise<number> {
+  const readOrPin = async () => {
+    const sql = s.pg.sql;
+    if (persist) await lockProjectConfiguration(sql, repositoryId);
+    const [existing] = await sql`SELECT revision FROM skill_bundle_revisions
+      WHERE repository_id=${repositoryId} AND id=${id} AND content_hash=${contentHash} ORDER BY revision DESC LIMIT 1`;
     if (existing) return Number(existing.revision);
-    const revision = Number(s.get('SELECT max(revision) revision FROM skill_bundle_revisions WHERE repository_id=? AND id=?', repositoryId, id)?.revision ?? 0) + 1;
-    if (persist) s.run('INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)', repositoryId, id, revision, JSON.stringify(storedSource), JSON.stringify(files), content_hash, new Date().toISOString());
+    const [latest] = await sql`SELECT revision FROM skill_bundle_revisions
+      WHERE repository_id=${repositoryId} AND id=${id} ORDER BY revision DESC LIMIT 1`;
+    const revision = Number(latest?.revision ?? 0) + 1;
+    if (persist) {
+      await sql`INSERT INTO skill_bundle_revisions(repository_id,id,revision,source,files,content_hash,created_at)
+        VALUES(${repositoryId},${id},${revision},${JSON.stringify(source)},${JSON.stringify(files)},${contentHash},now())`;
+    }
     return revision;
   };
-  const revision = persist ? s.transaction(pin) : pin();
-  return { id, revision, content_hash, source, files: listing };
+  return persist ? s.pg.transaction(readOrPin) : readOrPin();
 }

@@ -1,9 +1,12 @@
 import type { Store, Row } from '../storage/database.js';
-import { fail, fields, randomId, type Json } from '../core/security.js';
+import { fail, fields, HttpError, randomId, type Json } from '../core/security.js';
 import { resolvePrincipalActor, type ActorContext } from '../identity/authorization.js';
 import { installationApi } from '../app/installations.js';
 import { trustedOrganization } from '../app/trusted-organizations.js';
-import { isCeiling, projectCeiling } from '../projects/ceiling.js';
+import { currentCeiling, isCeiling } from '../projects/ceiling.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import { onboardingSharedModel } from '../onboarding/settings.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
 import type { ManagementService } from './service.js';
 
 /**
@@ -19,15 +22,14 @@ import type { ManagementService } from './service.js';
  * There is no time limit: an open request stays in the super administrators' list until someone decides.
  */
 export type RequestState = 'pending' | 'approved' | 'rejected' | 'withdrawn' | 'lapsed';
-const now = () => new Date().toISOString();
 
 /** What the requests need from the onboarding: the repository, the applying engine and the notifications. */
 export interface RequestHost {
   store: Store; service: ManagementService;
-  repository(id: string): Row | undefined;
-  actor(base: ActorContext, id: string): ActorContext;
+  repository(id: string): Promise<Row | undefined>;
+  actor(base: ActorContext, id: string): Promise<ActorContext>;
   /** Records the start item's outcome on its application. */
-  startOutcome(applicationId: string, outcome: { state: 'succeeded' | 'failed'; error?: string; detail: Json; executed_by: string }): void;
+  startOutcome(applicationId: string, outcome: { state: 'succeeded' | 'failed'; error?: string; detail: Json; executed_by: string }): Promise<void>;
   /** Goes on applying the application's waiting items, as `base` (the requester). */
   resume(applicationId: string, base: ActorContext): Promise<void>;
   /** Whether the repository is applying a confirmation right now. */
@@ -57,62 +59,66 @@ export class OnboardingRequests {
    * Tells people (principal ids) about a request in their Feishu private chat, set by the channels when they run; the console
    * list holds every request anyway. Best effort: a person without a bound private chat is told only in the console.
    */
-  notify?: (principals: string[], text: string, about: RequestNotice) => void;
+  notify?: (principals: string[], text: string, about: RequestNotice) => void | Promise<void>;
   constructor(readonly host: RequestHost) {}
   get store() { return this.host.store; }
+  private get sql() { return this.store.pg.sql; }
+  private async row(query: Promise<readonly Record<string, unknown>[]>): Promise<Row | undefined> {
+    const [row] = await query;
+    return row ? oldRow(row) : undefined;
+  }
 
   /** The open request of a repository, or the one just filed for this application. Called by the start item. */
-  open(actor: ActorContext, application: Row, plan: Json): Row {
-    const id = String(application.repository_id);
-    const existing = this.store.get("SELECT * FROM onboarding_requests WHERE repository_id=? AND state='pending'", id);
-    if (existing) {
+  async open(actor: ActorContext, application: Row, plan: Json): Promise<Row> {
+    const id = String(application.repository_id), sql = this.sql;
+    // One open request per repository (onboarding_open_request): a second confirmation at the same time takes the first over.
+    const request = randomId();
+    const [created] = await sql`INSERT INTO onboarding_requests(id,repository_id,application_id,requested_by,requested_at,state,updated_at)
+      VALUES(${request},${id},${String(application.id)},${actor.principal_id},now(),'pending',now()) ON CONFLICT (repository_id) WHERE state='pending' DO NOTHING RETURNING *`;
+    if (!created) {
       // A newer confirmation takes the open request over: it is the plan the super administrator decides on now.
-      if (existing.application_id !== application.id) this.store.run('UPDATE onboarding_requests SET application_id=?,updated_at=? WHERE id=?', application.id, now(), existing.id);
-      return { ...existing, application_id: application.id };
+      const [existing] = await sql`UPDATE onboarding_requests SET application_id=${String(application.id)},updated_at=now() WHERE repository_id=${id} AND state='pending' RETURNING *`;
+      if (!existing) return this.open(actor, application, plan);
+      return oldRow(existing);
     }
-    const request = randomId(), time = now();
-    this.store.transaction(() => {
-      this.store.run(`INSERT INTO onboarding_requests(id,repository_id,application_id,requested_by,requested_at,state,updated_at) VALUES(?,?,?,?,?,'pending',?)`,
-        request, id, application.id, actor.principal_id, time, time);
-      this.store.audit(actor.principal_id, 'onboarding.start_requested', request, id);
-    });
-    const repository = this.host.repository(id)!;
+    this.store.audit(actor.principal_id, 'onboarding.start_requested', request, id);
+    const repository = (await this.host.repository(id))!;
     // Where to decide depends on the chat it reaches, so the channels add it (channels/service.ts).
-    this.notify?.(this.superAdministrators(), `仓库 ${repository.full_name} 申请启动：${summary(plan)}`,
+    await this.notify?.(this.superAdministrators(), `仓库 ${repository.full_name} 申请启动：${summary(plan)}`,
       { request_id: request, repository_id: id, state: 'pending', tenant: 'github.com:' + repository.owner_id, audience: 'super_admin' });
-    return this.store.get('SELECT * FROM onboarding_requests WHERE id=?', request)!;
+    return oldRow(created);
   }
 
   /** Files or updates an open start request directly from a management assistant conversation (#1133), without a plan draft. */
-  openDirect(actor: ActorContext, repository: Row, options: { capability_ceiling?: string; summary?: string } = {}): Row {
-    const id = String(repository.id), time = now();
+  async openDirect(actor: ActorContext, repository: Row, options: { capability_ceiling?: string; summary?: string } = {}): Promise<Row> {
+    const id = String(repository.id), sql = this.sql;
     const saved = JSON.stringify({ profile: options.summary?.trim().slice(0, 2000) || null, capability_ceiling: options.capability_ceiling ?? null });
-    const existing = this.store.get("SELECT * FROM onboarding_requests WHERE repository_id=? AND state='pending'", id);
-    if (existing) {
-      if (existing.application_id)
-        this.host.startOutcome(String(existing.application_id), { state: 'failed', error: 'start_request_superseded', detail: {}, executed_by: actor.principal_id });
-      this.store.run('UPDATE onboarding_requests SET application_id=NULL,requested_by=?,summary=?,updated_at=? WHERE id=?', actor.principal_id, saved, time, existing.id);
-      return this.store.get('SELECT * FROM onboarding_requests WHERE id=?', existing.id)!;
-    }
     const request = randomId();
-    this.store.transaction(() => {
-      this.store.run(`INSERT INTO onboarding_requests(id,repository_id,application_id,requested_by,requested_at,state,summary,updated_at) VALUES(?,?,NULL,?,?,'pending',?,?)`,
-        request, id, actor.principal_id, time, saved, time);
-      this.store.audit(actor.principal_id, 'onboarding.start_requested', request, id);
-    });
-    this.notify?.(this.superAdministrators(), `仓库 ${repository.full_name} 申请启动：${directSummary(options)}`,
+    const [created] = await sql`INSERT INTO onboarding_requests(id,repository_id,application_id,requested_by,requested_at,state,summary,updated_at)
+      VALUES(${request},${id},NULL,${actor.principal_id},now(),'pending',${saved},now()) ON CONFLICT (repository_id) WHERE state='pending' DO NOTHING RETURNING *`;
+    if (!created) {
+      const [existing] = await sql`SELECT * FROM onboarding_requests WHERE repository_id=${id} AND state='pending'`;
+      if (!existing) return this.openDirect(actor, repository, options);
+      if (existing.application_id)
+        await this.host.startOutcome(String(existing.application_id), { state: 'failed', error: 'start_request_superseded', detail: {}, executed_by: actor.principal_id });
+      const [updated] = await sql`UPDATE onboarding_requests SET application_id=NULL,requested_by=${actor.principal_id},summary=${saved},updated_at=now() WHERE id=${existing.id} RETURNING *`;
+      return oldRow(updated!);
+    }
+    this.store.audit(actor.principal_id, 'onboarding.start_requested', request, id);
+    await this.notify?.(this.superAdministrators(), `仓库 ${repository.full_name} 申请启动：${directSummary(options)}`,
       { request_id: request, repository_id: id, state: 'pending', tenant: 'github.com:' + repository.owner_id, audience: 'super_admin' });
-    return this.store.get('SELECT * FROM onboarding_requests WHERE id=?', request)!;
+    return oldRow(created);
   }
 
   /** Requests as a super administrator sees them, newest first; `state` filters (pending by default). */
-  list(actor: ActorContext, state: string | null): Json {
-    this.superAdministrator(actor); this.lapse();
+  async list(actor: ActorContext, state: string | null): Promise<Json> {
+    this.superAdministrator(actor); await this.lapse();
     if (state !== null && !['pending', 'approved', 'rejected', 'withdrawn', 'lapsed', 'all'].includes(state)) fail(400, 'invalid_request_state', 'state');
-    const rows = this.store.all(`SELECT * FROM onboarding_requests ${state === 'all' ? '' : 'WHERE state=?'} ORDER BY requested_at DESC LIMIT 100`, ...(state === 'all' ? [] : [state ?? 'pending']));
-    return { requests: rows.map(row => this.view(row)) };
+    const sql = this.sql;
+    const rows = oldRows(await sql`SELECT * FROM onboarding_requests ${state === 'all' ? sql`` : sql`WHERE state=${state ?? 'pending'}`} ORDER BY requested_at DESC,seq DESC LIMIT 100`);
+    return { requests: await Promise.all(rows.map(row => this.view(row))) };
   }
-  read(actor: ActorContext, id: string): Json { this.superAdministrator(actor); this.lapse(); return { request: this.view(this.request(id)) }; }
+  async read(actor: ActorContext, id: string): Promise<Json> { this.superAdministrator(actor); await this.lapse(); return { request: await this.view(await this.request(id)) }; }
   /** Whether the person may decide requests: a super administrator, never through an organization's app (it confines them). */
   decides(actor: ActorContext): boolean { return this.host.service.user(actor).role === 'super_admin'; }
   /** The start_requests tool of the management assistant: the same list and decisions as the console's 待处理. */
@@ -123,9 +129,9 @@ export class OnboardingRequests {
     return action === 'approve' ? this.approve(actor, id, input) : this.reject(actor, id, input);
   }
   /** The repository's latest request, for its onboarding page. */
-  latest(repositoryId: string): Json | null {
-    this.lapse(repositoryId);
-    const row = this.store.get('SELECT * FROM onboarding_requests WHERE repository_id=? ORDER BY requested_at DESC,rowid DESC LIMIT 1', repositoryId);
+  async latest(repositoryId: string): Promise<Json | null> {
+    await this.lapse(repositoryId);
+    const row = await this.row(this.sql`SELECT * FROM onboarding_requests WHERE repository_id=${repositoryId} ORDER BY requested_at DESC,seq DESC LIMIT 1`);
     return row ? this.view(row) : null;
   }
 
@@ -136,62 +142,70 @@ export class OnboardingRequests {
    */
   async approve(actor: ActorContext, id: string, input: Json): Promise<Json> {
     fields(input, ['model_id', 'capability_ceiling', 'trust_organization']);
-    const user = this.superAdministrator(actor), request = this.pending(id);
-    // The rest of the plan is applied right after the start: not while the repository applies another confirmation.
-    if (this.host.busy(String(request.repository_id))) fail(409, 'onboarding_apply_running');
+    const user = this.superAdministrator(actor);
     if (input.capability_ceiling !== undefined && !isCeiling(input.capability_ceiling)) fail(400, 'invalid_capability_ceiling', 'capability_ceiling');
     if (input.model_id !== undefined && (typeof input.model_id !== 'string' || !input.model_id)) fail(400, 'invalid_model', 'model_id');
     if (input.trust_organization !== undefined && typeof input.trust_organization !== 'boolean') fail(400, 'invalid_field', 'trust_organization');
-    const application = request.application_id ? this.store.get('SELECT * FROM onboarding_applications WHERE id=?', request.application_id) : undefined;
-    const plan = application ? parseJsonObject(this.store.get('SELECT plan FROM onboarding_plans WHERE id=?', application.plan_id)?.plan) : {};
-    const saved = application ? {} : parseJsonObject(request.summary);
-    const planned = application
-      ? (this.store.get("SELECT state FROM onboarding_receipts WHERE application_id=? AND item='capability_ceiling'", application.id)?.state === 'pending' ? (plan.capability_ceiling as Json | undefined)?.value : undefined)
-      : (isCeiling(saved.capability_ceiling) ? saved.capability_ceiling : undefined);
-    const ceiling = input.capability_ceiling ?? planned;
-    const model = input.model_id ?? this.store.get("SELECT m.id FROM settings s JOIN models m ON m.id=json_extract(s.value,'$') AND m.repository_id IS NULL WHERE s.key='onboarding.model' AND json_valid(s.value)")?.id;
-    await installationApi(this.store, undefined, user, 'POST', new URL(`http://local/api/installations/${request.repository_id}/activate`),
-      { ...(ceiling ? { capability_ceiling: ceiling } : {}), ...(model ? { model_id: model } : {}), ...(input.trust_organization ? { trust_organization: true } : {}) });
-    this.host.service.reconcileProjects?.();
-    const decision = { capability_ceiling: projectCeiling(this.store, String(request.repository_id)), model_id: this.store.get('SELECT model_id FROM policies WHERE repository_id=?', request.repository_id)?.model_id ?? null,
-      trust_organization: input.trust_organization === true };
-    this.decide(request, 'approved', actor.principal_id, { decision });
-    if (application) {
+    // Two super administrators deciding at once: the request's row lock lets one start the project and decide, the other
+    // then finds it closed (409 onboarding_request_closed) and starts nothing.
+    const { request, application, decision } = await this.store.pg.transaction(async sql => {
+      await sql`SELECT id FROM onboarding_requests WHERE id=${id} FOR UPDATE`;
+      const request = await this.pending(id);
+      // The rest of the plan is applied right after the start: not while the repository applies another confirmation.
+      if (this.host.busy(String(request.repository_id))) fail(409, 'onboarding_apply_running');
+      const application = request.application_id ? await this.row(sql`SELECT * FROM onboarding_applications WHERE id=${String(request.application_id)}`) : undefined;
+      const plan = application ? parseJsonObject((await sql`SELECT plan FROM onboarding_plans WHERE id=${String(application.plan_id)}`)[0]?.plan) : {};
+      const saved = application ? {} : parseJsonObject(request.summary);
+      const planned = application
+        ? ((await sql`SELECT state FROM onboarding_receipts WHERE application_id=${String(application.id)} AND item='capability_ceiling'`)[0]?.state === 'pending' ? (plan.capability_ceiling as Json | undefined)?.value : undefined)
+        : (isCeiling(saved.capability_ceiling) ? saved.capability_ceiling : undefined);
+      const ceiling = input.capability_ceiling ?? planned;
+      const model = input.model_id ?? onboardingSharedModel(this.store) ?? undefined;
+      await installationApi(this.store, undefined, user, 'POST', new URL(`http://local/api/installations/${request.repository_id}/activate`),
+        { ...(ceiling ? { capability_ceiling: ceiling } : {}), ...(model ? { model_id: model } : {}), ...(input.trust_organization ? { trust_organization: true } : {}) });
+      const policy = await readPolicy(this.store, String(request.repository_id));
+      const decision = { capability_ceiling: await currentCeiling(this.store, String(request.repository_id)), model_id: policy?.model_id ?? null,
+        trust_organization: input.trust_organization === true };
+      await this.decide(request, 'approved', actor.principal_id, { decision });
       // The level the super administrator chose is the project's level: the plan's level item does not move it again.
-      if (input.capability_ceiling !== undefined && input.capability_ceiling !== planned)
-        this.store.run("UPDATE onboarding_receipts SET state='skipped',error='decided_by_approval',detail=?,updated_at=? WHERE application_id=? AND item='capability_ceiling' AND state='pending'",
-          JSON.stringify({ approved: decision.capability_ceiling }), now(), application.id);
-      const requester = resolvePrincipalActor(this.store, String(request.requested_by), 'github.com:' + this.host.repository(String(request.repository_id))!.owner_id, undefined, 'web');
-      this.host.startOutcome(String(application.id), { state: 'succeeded', detail: { by: 'approval', approved_by: actor.principal_id, ...decision }, executed_by: actor.principal_id });
+      if (application && input.capability_ceiling !== undefined && input.capability_ceiling !== planned)
+        await sql`UPDATE onboarding_receipts SET state='skipped',error='decided_by_approval',detail=${JSON.stringify({ approved: decision.capability_ceiling })},updated_at=now()
+          WHERE application_id=${String(application.id)} AND item='capability_ceiling' AND state='pending'`;
+      return { request, application, decision };
+    });
+    this.host.service.reconcileProjects?.();
+    if (application) {
+      const requester = resolvePrincipalActor(this.store, String(request.requested_by), 'github.com:' + (await this.host.repository(String(request.repository_id)))!.owner_id, undefined, 'web');
+      await this.host.startOutcome(String(application.id), { state: 'succeeded', detail: { by: 'approval', approved_by: actor.principal_id, ...decision }, executed_by: actor.principal_id });
       await this.host.resume(String(application.id), requester);
-      this.tell(request, 'approved', `仓库 ${this.fullName(request)} 的启动申请已同意，项目已启动，方案其余各项正按你的确认应用，可在管理助手查看。`);
+      await this.tell(request, 'approved', `仓库 ${await this.fullName(request)} 的启动申请已同意，项目已启动，方案其余各项正按你的确认应用，可在管理助手查看。`);
     } else {
-      this.tell(request, 'approved', `仓库 ${this.fullName(request)} 的启动申请已同意，项目已启动，可在管理助手继续配置。`);
+      await this.tell(request, 'approved', `仓库 ${await this.fullName(request)} 的启动申请已同意，项目已启动，可在管理助手继续配置。`);
     }
     return this.read(actor, id);
   }
 
   /** Rejects with a reason, which the requester is told; they may request again later. */
-  reject(actor: ActorContext, id: string, input: Json): Json {
+  async reject(actor: ActorContext, id: string, input: Json): Promise<Json> {
     fields(input, ['reason']);
     this.superAdministrator(actor);
-    const request = this.pending(id);
+    const request = await this.pending(id);
     const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
     if (!reason || reason.length > 2000) fail(400, 'rejection_reason_required', 'reason');
-    this.decide(request, 'rejected', actor.principal_id, { reason });
-    if (request.application_id) this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_rejected', detail: { reason, rejected_by: actor.principal_id }, executed_by: actor.principal_id });
-    this.tell(request, 'rejected', `仓库 ${this.fullName(request)} 的启动申请被拒绝：${reason}`);
+    await this.decide(request, 'rejected', actor.principal_id, { reason });
+    if (request.application_id) await this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_rejected', detail: { reason, rejected_by: actor.principal_id }, executed_by: actor.principal_id });
+    await this.tell(request, 'rejected', `仓库 ${await this.fullName(request)} 的启动申请被拒绝：${reason}`);
     return this.read(actor, id);
   }
 
   /** Withdraws the repository's open request (any administrator of the repository). */
-  withdraw(base: ActorContext, repositoryId: string, input: Json): void {
+  async withdraw(base: ActorContext, repositoryId: string, input: Json): Promise<void> {
     fields(input, []);
-    const actor = this.host.actor(base, repositoryId);
-    const request = this.store.get("SELECT * FROM onboarding_requests WHERE repository_id=? AND state='pending'", repositoryId);
+    const actor = await this.host.actor(base, repositoryId);
+    const request = await this.row(this.sql`SELECT * FROM onboarding_requests WHERE repository_id=${repositoryId} AND state='pending'`);
     if (!request) return fail(404, 'onboarding_request_not_found');
-    this.decide(request, 'withdrawn', actor.principal_id, {});
-    if (request.application_id) this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_request_withdrawn', detail: { withdrawn_by: actor.principal_id }, executed_by: actor.principal_id });
+    await this.decide(request, 'withdrawn', actor.principal_id, {});
+    if (request.application_id) await this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_request_withdrawn', detail: { withdrawn_by: actor.principal_id }, executed_by: actor.principal_id });
   }
 
   /**
@@ -199,54 +213,59 @@ export class OnboardingRequests {
    * or its organization became trusted (its administrators then start it themselves: retrying the start does). Checked
    * whenever requests are read or a repository is started directly, so no background job is needed.
    */
-  lapse(repositoryId?: string): void {
-    for (const request of this.store.all(`SELECT * FROM onboarding_requests WHERE state='pending'${repositoryId ? ' AND repository_id=?' : ''}`, ...(repositoryId ? [repositoryId] : []))) {
-      const repository = this.host.repository(String(request.repository_id));
-      const reason = this.store.get('SELECT 1 FROM repositories WHERE id=?', request.repository_id) ? 'project_started' : !repository ? 'repository_not_installed'
-        : trustedOrganization(this.store, String(repository.owner_id)) ? 'organization_trusted' : null;
+  async lapse(repositoryId?: string): Promise<void> {
+    const sql = this.sql;
+    for (const request of oldRows(await sql`SELECT * FROM onboarding_requests WHERE state='pending'${repositoryId ? sql` AND repository_id=${repositoryId}` : sql``}`)) {
+      const repository = await this.host.repository(String(request.repository_id));
+      const reason = this.store.directory.project(String(request.repository_id)) ? 'project_started' : !repository ? 'repository_not_installed'
+        : await trustedOrganization(this.store, String(repository.owner_id)) ? 'organization_trusted' : null;
       if (!reason) continue;
-      this.decide(request, 'lapsed', null, { reason });
+      // Another reader may lapse it first: then this one has nothing left to do.
+      try { await this.decide(request, 'lapsed', null, { reason }); }
+      catch (error) { if (error instanceof HttpError && error.code === 'onboarding_request_closed') continue; throw error; }
       if (reason !== 'project_started' && request.application_id)
-        this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_request_lapsed', detail: { reason }, executed_by: String(request.requested_by) });
+        await this.host.startOutcome(String(request.application_id), { state: 'failed', error: 'start_request_lapsed', detail: { reason }, executed_by: String(request.requested_by) });
     }
   }
-  private decide(request: Row, state: RequestState, by: string | null, extra: { reason?: string; decision?: Json }): void {
-    this.store.transaction(() => {
-      const changed = this.store.run(`UPDATE onboarding_requests SET state=?,decided_by=?,decided_at=?,reason=?,decision=?,updated_at=? WHERE id=? AND state='pending'`,
-        state, by, now(), extra.reason ?? null, extra.decision ? JSON.stringify(extra.decision) : null, now(), request.id);
-      if (!Number(changed.changes)) fail(409, 'onboarding_request_closed');
-      this.store.audit(by ?? String(request.requested_by), 'onboarding.request_' + state, String(request.id), String(request.repository_id));
-    });
+  /** Closes a pending request once: a conditional update, so of two deciders one closes it and the other is refused. */
+  private async decide(request: Row, state: RequestState, by: string | null, extra: { reason?: string; decision?: Json }): Promise<void> {
+    const changed = await this.sql`UPDATE onboarding_requests SET state=${state},decided_by=${by},decided_at=now(),reason=${extra.reason ?? null},
+      decision=${extra.decision ? JSON.stringify(extra.decision) : null},updated_at=now() WHERE id=${String(request.id)} AND state='pending' RETURNING id`;
+    if (!changed.length) fail(409, 'onboarding_request_closed');
+    this.store.audit(by ?? String(request.requested_by), 'onboarding.request_' + state, String(request.id), String(request.repository_id));
   }
-  private pending(id: string): Row {
-    this.lapse();
-    const request = this.request(id);
+  private async pending(id: string): Promise<Row> {
+    await this.lapse();
+    const request = await this.request(id);
     if (request.state !== 'pending') fail(409, 'onboarding_request_closed');
     return request;
   }
-  private request(id: string): Row { return this.store.get('SELECT * FROM onboarding_requests WHERE id=?', id) ?? fail(404, 'onboarding_request_not_found'); }
+  private async request(id: string): Promise<Row> { return await this.row(this.sql`SELECT * FROM onboarding_requests WHERE id=${id}`) ?? fail(404, 'onboarding_request_not_found'); }
   private superAdministrator(actor: ActorContext) {
     const user = this.host.service.user(actor);
     if (user.role !== 'super_admin') fail(403, 'super_admin_required');
     return user;
   }
   private superAdministrators(): string[] {
-    return this.store.all("SELECT p.id FROM principals p JOIN users u ON u.id=p.user_id WHERE p.kind='human' AND p.active=1 AND u.active=1 AND u.role='super_admin'").map(row => String(row.id));
+    const directory = this.store.directory;
+    return directory.principals().filter(p => directory.activePerson(p.id) && directory.user(p.user_id!)?.role === 'super_admin').map(p => p.id);
   }
-  private fullName(request: Row): string { return String(this.host.repository(String(request.repository_id))?.full_name ?? request.repository_id); }
-  private tell(request: Row, state: RequestState, text: string): void {
-    const repository = this.host.repository(String(request.repository_id)) ?? this.store.get('SELECT owner_id FROM repositories WHERE id=?', request.repository_id);
-    if (repository) this.notify?.([String(request.requested_by)], text, { request_id: String(request.id), repository_id: String(request.repository_id), state, tenant: 'github.com:' + repository.owner_id, audience: 'requester' });
+  private async fullName(request: Row): Promise<string> { return String((await this.host.repository(String(request.repository_id)))?.full_name ?? request.repository_id); }
+  private async tell(request: Row, state: RequestState, text: string): Promise<void> {
+    const repository = await this.host.repository(String(request.repository_id)) ?? this.store.directory.project(String(request.repository_id));
+    if (repository) await this.notify?.([String(request.requested_by)], text, { request_id: String(request.id), repository_id: String(request.repository_id), state, tenant: 'github.com:' + repository.owner_id, audience: 'requester' });
   }
-  private view(row: Row): Json {
-    const application = row.application_id ? this.store.get('SELECT plan_id,version FROM onboarding_applications WHERE id=?', row.application_id) : undefined;
-    const plan = application ? parseJsonObject(this.store.get('SELECT plan FROM onboarding_plans WHERE id=?', application.plan_id)?.plan) : {};
+  private async view(row: Row): Promise<Json> {
+    const sql = this.sql;
+    const [application] = row.application_id ? await sql`SELECT a.version,p.plan FROM onboarding_applications a JOIN onboarding_plans p ON p.id=a.plan_id WHERE a.id=${String(row.application_id)}` : [];
+    const plan = application ? parseJsonObject(application.plan) : {};
     const saved = application ? {} : parseJsonObject(row.summary);
     // A GitHub account's username is an internal id: the console names it by its GitHub login (#934).
-    const requester = this.store.get(`SELECT u.username,(SELECT i.display_name FROM external_identities i WHERE i.principal_id=p.id AND i.provider='github' AND i.status<>'revoked' ORDER BY i.verified_at DESC LIMIT 1) AS login
-      FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=?`, row.requested_by);
-    const repository = this.host.repository(String(row.repository_id));
-    return { id: row.id, state: row.state, repository: { id: row.repository_id, full_name: repository?.full_name ?? null, organization_trusted: repository ? !!trustedOrganization(this.store, String(repository.owner_id)) : false },
+    const user = this.store.directory.userOfPrincipal(String(row.requested_by));
+    const requester = user && { username: user.username, login: this.store.directory.identities(String(row.requested_by)).filter(i => i.provider === 'github' && i.status !== 'revoked')
+      .sort((a, b) => b.verified_at - a.verified_at)[0]?.display_name ?? null };
+    const repository = await this.host.repository(String(row.repository_id));
+    return { id: row.id, state: row.state, repository: { id: row.repository_id, full_name: repository?.full_name ?? null, organization_trusted: repository ? !!await trustedOrganization(this.store, String(repository.owner_id)) : false },
       requested_by: { principal_id: row.requested_by, name: requester?.username ?? null, github_login: requester?.login ?? null }, requested_at: row.requested_at, plan_version: application?.version ?? null,
       summary: application
         ? { profile: (plan.profile as Json | undefined)?.summary ?? null, capability_ceiling: (plan.capability_ceiling as Json | undefined)?.value ?? null,

@@ -2,7 +2,6 @@ export {
   AGENT_API_SCOPES,
   AGENT_API_SCOPE_CATALOG,
   AGENT_TOKEN_LIMITS,
-  agentTokenStorage,
   agentTokensConsoleApi,
   authenticateAgentToken,
   createAgentToken,

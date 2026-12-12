@@ -4,6 +4,8 @@ import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpe
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { dispatchPayloads } from '../../../../dist/storage/dispatch-payloads.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 // A revision of the bot's own pull request that people asked for (#1104), through the real engine: it carries their comments
 // instead of review findings, and answers them on the pull request even when it changes nothing.
 const commit = 'a'.repeat(40);
@@ -32,15 +34,15 @@ test('a revision people asked for runs without review findings, sees their comme
       if (req.type === 'workspace_finalize') return { ok: true, result: { tree_sha: 'b'.repeat(40), files: [] } };
     } });
   h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('source','101','task.request','pr_opened','source',?,9)",
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('source','101','task.request','pr_opened','source',?,9)",
     JSON.stringify({ target: { type: 'issue', number: 9 }, manager: { brief: { goal: 'Keep the last line of CRLF files.' } } }));
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/issue-9-source',?,'source',0)", commit);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/issue-9-source',?,'source',0)", commit);
   // What the Manager created from the comment: no review findings, only the request it quotes.
-  h.store.run('UPDATE tasks SET input=?,head_sha=? WHERE id=?', JSON.stringify({ generic: true, target: { type: 'pr', number: 1, ref: commit }, request: 'Address comments on PR #1', revision: { source: 'request', requests: [request] } }), commit, h.taskId);
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR revision');
+  await seed(h.store, 'UPDATE tasks SET input=?,head_sha=? WHERE id=?', JSON.stringify({ generic: true, target: { type: 'pr', number: 1, ref: commit }, request: 'Address comments on PR #1', revision: { source: 'request', requests: [request] } }), commit, h.taskId);
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR revision');
   const task = await h.run();
-  const logs = h.store.all('SELECT content FROM task_logs WHERE task_id=?', h.taskId).map(row => row.content);
+  const logs = copyAll(h.store, 'SELECT content FROM task_logs WHERE task_id=?', h.taskId).map(row => row.content);
   assert.ok(['completed', 'succeeded'].includes(task.status), JSON.stringify([task.status, task.error_code, logs.slice(-3)]));
   assert.ok(!logs.some(line => /revision_scope_unconfirmed/.test(line)));
   // The revision's context carries the comment with its author, and the goal of the development that opened the pull request.
@@ -60,14 +62,14 @@ test('a comment continued into a revision after it prepared goes back to the Man
   const later = { ...request, id: '302', body: 'Also log the rejected line.', url: 'https://github.invalid/pull/1#issuecomment-302' };
   const h = await emptyRepositoryFixture(t, { taskKind: 'task.request',
     github(path, send) { if (path.endsWith('/pulls/1')) { send(pull); return true; } if (/\/pulls\/1\/(files|reviews|comments)$/.test(path)) { send([]); return true; } },
-    execute(call) {
+    async execute(call) {
       if (call.type === 'workspace_agent_start') return { ok: true, result: { started: true } };
       if (call.type === 'workspace_agent_poll') {
         if (!h.answered) {
           h.answered = true;
           // While the revision works, the Manager continues another comment into it (dispatch/store.ts join adds it).
-          const input = JSON.parse(h.store.get('SELECT input FROM tasks WHERE id=?', h.taskId).input);
-          h.store.run('UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...input, revision: { ...input.revision, requests: [...input.revision.requests, later] } }), h.taskId);
+          const input = JSON.parse(copyGet(h.store, 'SELECT input FROM tasks WHERE id=?', h.taskId).input);
+          await seed(h.store, 'UPDATE tasks SET input=? WHERE id=?', JSON.stringify({ ...input, revision: { ...input.revision, requests: [...input.revision.requests, later] } }), h.taskId);
         }
         return { ok: true, result: { state: 'completed', result: { submitted: true, submission_name: 'open_pull_request', submission: {
           summary: 'An empty line ends the record by design; no change.',
@@ -79,20 +81,22 @@ test('a comment continued into a revision after it prepared goes back to the Man
       if (call.type === 'workspace_finalize') return { ok: true, result: { tree_sha: 'b'.repeat(40), files: [] } };
     } });
   h.setBranch('ready');
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('source','101','task.request','pr_opened','source',?,9)",
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number) VALUES('source','101','task.request','pr_opened','source',?,9)",
     JSON.stringify({ target: { type: 'issue', number: 9 }, manager: { brief: { goal: 'Keep the last line of CRLF files.' } } }));
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/issue-9-source',?,'source',0)", commit);
-  h.store.run('UPDATE tasks SET input=?,head_sha=? WHERE id=?', JSON.stringify({ generic: true, target: { type: 'pr', number: 1, ref: commit }, request: 'Address comments on PR #1', revision: { source: 'request', requests: [request] } }), commit, h.taskId);
-  setGrant(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR revision');
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',1,'123','999','101','bot/issue-9-source',?,'source',0)", commit);
+  await seed(h.store, 'UPDATE tasks SET input=?,head_sha=? WHERE id=?', JSON.stringify({ generic: true, target: { type: 'pr', number: 1, ref: commit }, request: 'Address comments on PR #1', revision: { source: 'request', requests: [request] } }), commit, h.taskId);
+  await setGrant(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', h.taskId), ['pull_request'], 'role:manager', 'Allow PR revision');
   const task = await h.run();
   assert.ok(['completed', 'succeeded'].includes(task.status), task.status);
   // Only the comment it worked from is answered; the later one is handed back with a revision to start.
   assert.match(h.comments[0].body, /^Answering @alice \(https:\/\/github\.invalid\/pull\/1#issuecomment-301\)/);
-  const event = h.store.get("SELECT * FROM dispatch_events WHERE type='pull_request.updated' AND source='control_plane'");
-  assert.ok(event, JSON.stringify(h.store.all('SELECT type,state FROM dispatch_events')));
+  const event = copyGet(h.store, "SELECT * FROM dispatch_events WHERE type='pull_request.updated' AND source='control_plane'");
+  assert.ok(event, JSON.stringify(copyAll(h.store, 'SELECT type,state FROM dispatch_events')));
   assert.equal(JSON.parse(event.facts).carried_from, h.taskId);
   assert.deepEqual(JSON.parse(event.facts).revisions, { for_requests: 0, for_this_author: 0 });
-  const [option] = dispatchPayloads(h.store, event).options();
+  const payloads = dispatchPayloads(h.store, event);
+  await payloads.load();
+  const [option] = payloads.options();
   assert.deepEqual([option.work, option.spec.head, option.spec.input.revision.requests.map(r => r.id)], ['development.pr', commit, ['302']]);
 });

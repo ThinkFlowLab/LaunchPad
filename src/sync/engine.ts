@@ -18,7 +18,6 @@ import {
   recordSyncConflict,
   registerSyncBlobRef,
   removeStagedSyncBlobRef,
-  syncStorage,
   touchSyncBlobRef,
 } from './storage.js';
 import type {
@@ -73,7 +72,6 @@ export class FileSyncEngine {
     this.store = options.store;
     this.blobStore = options.blobStore;
     this.clock = options.clock ?? (() => Date.now());
-    syncStorage(this.store);
     if (options.adapters) {
       for (const adapter of options.adapters) {
         this.register(adapter);
@@ -138,11 +136,11 @@ export class FileSyncEngine {
     staged: boolean,
   ): Promise<{ sha256: string; size: number; deduplicated: boolean }> {
     // Register scope ref BEFORE writing blob so concurrent GC sweeps never race with an in-flight write.
-    registerSyncBlobRef(this.store, namespace, scope, sha256, bytes.length, staged, this.clock());
+    await registerSyncBlobRef(this.store, namespace, scope, sha256, bytes.length, staged, this.clock());
     try {
       return await this.blobStore.put(bytes, sha256);
     } catch (error) {
-      if (staged) removeStagedSyncBlobRef(this.store, namespace, scope, sha256);
+      if (staged) await removeStagedSyncBlobRef(this.store, namespace, scope, sha256);
       throw error;
     }
   }
@@ -186,7 +184,7 @@ export class FileSyncEngine {
     }
 
     const forcedRevision = adapter.policy.name === 'project-tools' ? snap.revision : undefined;
-    const delta = reconcileScopeManifestDelta(this.store, adapter.policy.name, scope, snap.entries, forcedRevision);
+    const delta = await reconcileScopeManifestDelta(this.store, adapter.policy.name, scope, snap.entries, forcedRevision);
     const currentRevision = delta.revision;
 
     if (sinceRev === 0 || sinceRev > currentRevision) {
@@ -222,7 +220,7 @@ export class FileSyncEngine {
       };
     }
 
-    const changed = listScopeEntriesSince(this.store, adapter.policy.name, scope, sinceRev);
+    const changed = await listScopeEntriesSince(this.store, adapter.policy.name, scope, sinceRev);
     const byPath = new Map(snap.entries.map(e => [e.path, e]));
     const entries: SyncEntry[] = [];
     for (const [path, meta] of changed) {
@@ -281,7 +279,7 @@ export class FileSyncEngine {
 
     const cached = await this.blobStore.get(cleanHash);
     if (cached) {
-      touchSyncBlobRef(this.store, adapter.policy.name, scope, cleanHash, this.clock());
+      await touchSyncBlobRef(this.store, adapter.policy.name, scope, cleanHash, this.clock());
       return cached;
     }
 
@@ -325,7 +323,7 @@ export class FileSyncEngine {
       if (entry) {
         data = await this.blobStore.get(hash);
         if (data) {
-          touchSyncBlobRef(this.store, adapter.policy.name, scope, hash, this.clock());
+          await touchSyncBlobRef(this.store, adapter.policy.name, scope, hash, this.clock());
         } else {
           data = await adapter.readBlob(scope, hash, entry.path);
           if (data) {
@@ -466,7 +464,7 @@ export class FileSyncEngine {
       }
 
       const afterSnap = await adapter.snapshot(scope);
-      const delta = reconcileScopeManifestDelta(this.store, adapter.policy.name, scope, afterSnap.entries);
+      const delta = await reconcileScopeManifestDelta(this.store, adapter.policy.name, scope, afterSnap.entries);
 
       if (conflicts.length > 0) {
         return {
@@ -525,7 +523,7 @@ export class FileSyncEngine {
     requestedSha: string,
     currentByPath: ReadonlyMap<string, SyncEntry>,
   ): Promise<Buffer> {
-    if (hasSyncBlobRef(this.store, adapter.policy.name, scope, requestedSha)) {
+    if (await hasSyncBlobRef(this.store, adapter.policy.name, scope, requestedSha)) {
       const fromCas = await this.blobStore.get(requestedSha);
       if (fromCas) return fromCas;
     }
@@ -641,7 +639,7 @@ export class FileSyncEngine {
     // Fast path 1: convergent state (already matches server).
     if ((isDelete && currentDeleted) || (!isDelete && !currentDeleted && currentSha === localSha)) {
       if (localBytes && localSha) {
-        registerSyncBlobRef(this.store, adapter.policy.name, scope, localSha, localBytes.length, false, this.clock());
+        await registerSyncBlobRef(this.store, adapter.policy.name, scope, localSha, localBytes.length, false, this.clock());
       }
       return {
         path,
@@ -691,7 +689,7 @@ export class FileSyncEngine {
       const history = await adapter.versions(scope, path);
       const humanEdit = history.find(v => v.revision > change.base_revision && isHumanActor(v.actor));
       if (humanEdit) {
-        recordSyncConflict(this.store, {
+        await recordSyncConflict(this.store, {
           namespace: adapter.policy.name,
           scope,
           path,
@@ -754,7 +752,7 @@ export class FileSyncEngine {
           conflict_markers: detail.conflictMarkers,
           hunks: detail.hunks,
         };
-        recordSyncConflict(this.store, {
+        await recordSyncConflict(this.store, {
           namespace: adapter.policy.name,
           scope,
           path,
@@ -801,7 +799,7 @@ export class FileSyncEngine {
         existingPaths.add(candidatePath);
       }
 
-      recordSyncConflict(this.store, {
+      await recordSyncConflict(this.store, {
         namespace: adapter.policy.name,
         scope,
         path,
@@ -888,7 +886,7 @@ export class FileSyncEngine {
     };
   }
 
-  listConflicts(namespace: SyncNamespaceName, scope: string, limit = 50): SyncConflictRecord[] {
+  async listConflicts(namespace: SyncNamespaceName, scope: string, limit = 50): Promise<SyncConflictRecord[]> {
     const adapter = this.requireAdapter(namespace);
     adapter.validateScope(scope);
     return listSyncConflicts(this.store, adapter.policy.name, scope, limit);

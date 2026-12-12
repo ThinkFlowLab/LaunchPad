@@ -3,6 +3,7 @@ import { consoleNavigate } from '../helpers/console-navigation.mjs';
 import { test,expect } from '@playwright/test';
 import { rmSync,writeFileSync } from 'node:fs';
 import { command,managementFixture,query,settled } from '../../fixtures/management-fixture.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 test('mobile management opens its conversation list and sends on the first press while the editor is focused', async ({ page }) => {
   const f = await managementFixture(), errors = [];
@@ -44,7 +45,7 @@ test('mobile management opens its conversation list and sends on the first press
     await message.fill('任务为什么没有继续？'); await message.focus(); await expect(message).toBeFocused();
     await send.click();
     await expect(page.getByRole('log', { name: '管理会话记录' })).toContainText('任务正在等待项目电脑');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390); expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -76,24 +77,24 @@ test('management UI, direct API and model tools agree on real persisted query, c
     await message.fill('暂停这个任务');await page.getByRole('button',{name:'发送',exact:true}).click();
     await expect(feed).toContainText('操作 暂停任务 · 已执行');await expect(page.getByRole('button',{name:'停止',exact:true})).toBeHidden();
     expect((await query(admin,'get_task',{project_id:'101',task_id:'blocked'})).value.task.status).toBe('paused');expect((await admin('/api/tasks/blocked')).value.task.status).toBe('paused');
-    const writes=h.store.get('SELECT count(*) n FROM management_commands').n;
+    const writes=copyGet(h.store, 'SELECT count(*) n FROM management_commands').n;
     // The explicit project address reopens the same scope on reload.
     await page.reload();await expect(page).toHaveURL(/#\/projects\/101\/management$/);
     await expect(page.locator('.management-scope-name')).toHaveAttribute('data-scope', 'project:101');
     await switchConsoleProject(page, '101');
     // The receipt is persisted on the server, so the project's conversation still shows it once that scope is chosen.
-    await expect(feed).toContainText('操作 暂停任务 · 已执行');expect(h.store.get('SELECT count(*) n FROM management_commands').n).toBe(writes);
+    await expect(feed).toContainText('操作 暂停任务 · 已执行');expect(copyGet(h.store, 'SELECT count(*) n FROM management_commands').n).toBe(writes);
     await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     const audit=(await query(admin,'list_audit',{project_id:'101'})).value.audit;
     expect(audit.length).toBeGreaterThan(0);
-    expect(errors).toEqual([]);expect(h.store.get('SELECT count(*) n FROM tasks').n).toBe(2);
+    expect(errors).toEqual([]);expect(copyGet(h.store, 'SELECT count(*) n FROM tasks').n).toBe(2);
   }finally{await f.close();rmSync(h.directory,{recursive:true,force:true});}
 });
 
 test('the management page keeps drafts and a running conversation across console navigation without replaying writes', async ({ page }) => {
   test.setTimeout(60000);
   const f = await managementFixture(), errors = []; let release;
-  const writes = f.h.store.get('SELECT count(*) n FROM management_commands').n;
+  const writes = copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n;
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.goto(f.h.admin + '/#/projects');
@@ -119,8 +120,8 @@ test('the management page keeps drafts and a running conversation across console
     await expect(assistant).toHaveAttribute('data-unread', '1'); await assistant.click();
     const feed = page.getByRole('log', { name: '管理会话记录' });
     await expect(feed).toContainText('任务正在等待项目电脑'); await expect(feed.locator('.management-user')).toHaveCount(1);
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
-    expect(f.h.store.get('SELECT count(*) n FROM management_commands').n).toBe(writes);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_commands').n).toBe(writes);
     await expect(message).toBeInViewport(); await expect(page.getByRole('button', { name: '发送', exact: true })).toBeInViewport();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await page.locator('#console-account').click();
@@ -173,7 +174,7 @@ test('project chat links select the project, and a delayed old read cannot repla
     await sessions.click(); await expect(original).toBeVisible(); await expect(original).toHaveAttribute('aria-current', 'true');
     await original.click(); await expect(page.getByRole('complementary', { name: '会话记录', exact: true })).toBeHidden();
     await expect(message).toHaveValue('101 的草稿');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
     expect(errors).toEqual([]);
   } finally { release?.(); await page.unrouteAll({ behavior: 'wait' }); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -201,15 +202,15 @@ test('a delayed send receipt clears only the submitted draft even when its conve
       await switchConsoleProject(page, '101'); await expect(message).toHaveValue(newerDraft ?? ''); await expect(send).toBeEnabled();
     }
     await delayedSend('send this only once');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
     // New text typed before leaving is another draft, not the text covered by the old receipt.
     await delayedSend('send this second message once', '下一条尚未发送的草稿');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(2);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(2);
     // A rejected POST must leave the unsent draft available after changing scope.
     await page.route('**/api/management/conversations/*/messages', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'fixture_unavailable' }) }));
     await message.fill('发送失败的草稿'); await send.click(); await expect(page.locator('.management-status')).toContainText('fixture_unavailable');
     await switchConsoleProject(page, '102'); await expect(send).toBeEnabled(); await switchConsoleProject(page, '101'); await expect(message).toHaveValue('发送失败的草稿');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(2); expect(errors).toEqual([]);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(2); expect(errors).toEqual([]);
   } finally { release?.(); await page.unrouteAll({ behavior: 'wait' }); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -238,7 +239,7 @@ test('loading a scope disables composing until its draft is restored, and abando
     await switchConsoleProject(page, '101'); await expect(message).toHaveValue('101 保留的草稿');
     await switchConsoleProject(page, '102'); await expect(message).toBeEnabled(); await message.fill('102 载入后的新草稿');
     await switchConsoleProject(page, '201'); await expect(message).toHaveValue('201 载入后的新草稿');
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(0); expect(errors).toEqual([]);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(0); expect(errors).toEqual([]);
   } finally { release?.(); await page.unrouteAll({ behavior: 'wait' }); await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
@@ -289,15 +290,15 @@ test('management uses one shell header and a persistent conversation sidebar on 
     await expect(page.locator('#console-mobile-nav a[data-page="assistant"]')).toHaveAttribute('aria-current', 'page');
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await sessions.click();
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(1);
-    expect(f.h.store.get("SELECT count(*) n FROM management_conversations WHERE scope='project:101'").n).toBe(2); expect(errors).toEqual([]);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(1);
+    expect(copyGet(f.h.store, "SELECT count(*) n FROM management_conversations WHERE scope='project:101'").n).toBe(2); expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 
 test('a rollback previews the command it would send, and sends it only after it is confirmed', async ({ page }) => {
   test.setTimeout(60000);
   const f = await managementFixture(), { h, admin, password } = f;
-  const commands = () => h.store.get('SELECT count(*) n FROM management_commands').n;
+  const commands = () => copyGet(h.store, 'SELECT count(*) n FROM management_commands').n;
   const prompt = async () => (await query(admin, 'get_effective_config', { project_id: '101' })).value.manager.prompt.content;
   try {
     await page.setViewportSize({ width: 1440, height: 1000 });
@@ -454,7 +455,7 @@ test('管理助手空闲时提供符合项目范围的推荐，发送和执行�
     await expect(composer).toHaveValue(/^请帮我核对并优化仓库 agent-test-zone\/admin-fixture-101 的接入配置：/);
     await welcomeList.getByRole('button', { name: /分析 Actions 运行/ }).click();
     await expect(composer).toHaveValue(/分析仓库 agent-test-zone\/admin-fixture-101 的 GitHub Actions 运行/);
-    expect(f.h.store.get('SELECT count(*) n FROM management_messages').n).toBe(0);
+    expect(copyGet(f.h.store, 'SELECT count(*) n FROM management_messages').n).toBe(0);
 
     // Once the conversation has a turn, welcome hides and the compact recommendation bar appears above the composer.
     await composer.fill('任务为什么没有继续？');

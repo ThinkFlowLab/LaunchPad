@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, testPassword } from '../../../fixtures/helpers.mjs';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { InstallationSync, recordInstallationEvent } from '../../../../dist/app/installations.js';
 import { commitInstallationProjection } from '../../../../dist/installations/projection.js';
 import { archiveInstallationEvent } from '../../../../dist/installations/archive.js';
@@ -18,6 +18,8 @@ import { RepositoryOnboarding } from '../../../../dist/management/onboarding.js'
 import { RuleService } from '../../../../dist/rules/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const pem = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
@@ -35,12 +37,11 @@ function sessionClient(h, creds) {
   };
 }
 
-function seedInstall(store, acc, installationId, owner, repos, options = {}) {
+async function seedInstall(store, acc, installationId, owner, repos, options = {}) {
   const now = new Date().toISOString();
   const status = options.status ?? 'active';
   for (const repo of repos) {
-    store.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?,?,?,?,?,?,?,1,?,?,?,?)
        ON CONFLICT(account_id,repository_id) DO UPDATE SET installation_id=excluded.installation_id,full_name=excluded.full_name,
          owner_id=excluded.owner_id,owner_login=excluded.owner_login,private=excluded.private,installed=1,synced_at=excluded.synced_at`,
@@ -57,8 +58,8 @@ function seedInstall(store, acc, installationId, owner, repos, options = {}) {
       now,
     );
   }
-  const accountRow = store.get('SELECT * FROM accounts WHERE id=?', acc.id);
-  commitInstallationProjection(
+  const accountRow = copyGet(store, 'SELECT * FROM accounts WHERE id=?', acc.id);
+  await commitInstallationProjection(
     store,
     accountRow,
     [{
@@ -128,8 +129,8 @@ test('organization-exclusive GitHub App enforces strict scope_owner_id isolation
   const platformApp = await account(admin, { name: 'Platform App', type: 'github_app', app_id: '7000', private_key: keyPlatform, token: undefined });
   const orgAApp = await account(admin, { name: 'Org A App', type: 'github_app', app_id: '7001', private_key: keyA, token: undefined });
   const orgBApp = await account(admin, { name: 'Org B App', type: 'github_app', app_id: '7002', private_key: keyB, token: undefined });
-  h.store.run("UPDATE accounts SET scope_owner_id='100' WHERE id=?", orgAApp.id);
-  h.store.run("UPDATE accounts SET scope_owner_id='200' WHERE id=?", orgBApp.id);
+  await seed(h.store, "UPDATE accounts SET scope_owner_id='100' WHERE id=?", orgAApp.id);
+  await seed(h.store, "UPDATE accounts SET scope_owner_id='200' WHERE id=?", orgBApp.id);
 
   // 1) InstallationSync filters out foreign org-b (200) installation when syncing Org A App (scope_owner_id = 100).
   const sync = new InstallationSync(h.store, githubUrl);
@@ -137,11 +138,11 @@ test('organization-exclusive GitHub App enforces strict scope_owner_id isolation
   assert.equal(syncResult.account_id, orgAApp.id);
   assert.equal(syncResult.repositories, 1);
   assert.deepEqual(
-    h.store.all('SELECT repository_id,owner_id FROM installed_repositories WHERE account_id=?', orgAApp.id).map(r => ({ ...r })),
+    copyAll(h.store, 'SELECT repository_id,owner_id FROM installed_repositories WHERE account_id=?', orgAApp.id).map(r => ({ ...r })),
     [{ repository_id: '1001', owner_id: '100' }],
   );
   assert.deepEqual(
-    h.store.all('SELECT target_id FROM github_installations WHERE account_id=?', orgAApp.id).map(r => String(r.target_id)),
+    copyAll(h.store, 'SELECT target_id FROM github_installations WHERE account_id=?', orgAApp.id).map(r => String(r.target_id)),
     ['100'],
   );
 
@@ -152,25 +153,25 @@ test('organization-exclusive GitHub App enforces strict scope_owner_id isolation
     repositories: [{ id: 2001, full_name: 'org-b/repo-1', private: false }],
   };
   assert.equal(
-    archiveInstallationEvent(h.store, orgAApp.id, orgAApp.endpoints[0].id, 'del-foreign-1', 'rec-1', 'installation', foreignPayload, Buffer.from(JSON.stringify(foreignPayload))),
-    false,
+    await archiveInstallationEvent(h.store, orgAApp.id, orgAApp.endpoints[0].id, 'del-foreign-1', 'installation', foreignPayload, Buffer.from(JSON.stringify(foreignPayload))),
+    'ignored',
   );
-  assert.equal(recordInstallationEvent(h.store, orgAApp.id, 'installation', foreignPayload), false);
-  assert.equal(h.store.get("SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id='2001'", orgAApp.id), undefined);
+  assert.equal(await recordInstallationEvent(h.store, orgAApp.id, 'installation', foreignPayload), false);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id='2001'", orgAApp.id), undefined);
 
   // 3) Webhook private=true narrowing from Org A App cannot mutate foreign org-b's installed_repositories row.
-  seedInstall(h.store, platformApp, '8000', { id: '100', login: 'org-a' }, [{ id: '1001', full_name: 'org-a/repo-1', private: false }]);
-  seedInstall(h.store, platformApp, '8001', { id: '200', login: 'org-b' }, [{ id: '2001', full_name: 'org-b/repo-1', private: false }]);
-  seedInstall(h.store, orgBApp, '8201', { id: '200', login: 'org-b' }, [{ id: '2001', full_name: 'org-b/repo-1', private: false }]);
+  await seedInstall(h.store, platformApp, '8000', { id: '100', login: 'org-a' }, [{ id: '1001', full_name: 'org-a/repo-1', private: false }]);
+  await seedInstall(h.store, platformApp, '8001', { id: '200', login: 'org-b' }, [{ id: '2001', full_name: 'org-b/repo-1', private: false }]);
+  await seedInstall(h.store, orgBApp, '8201', { id: '200', login: 'org-b' }, [{ id: '2001', full_name: 'org-b/repo-1', private: false }]);
   const spoofBody = Buffer.from(JSON.stringify({ action: 'opened', repository: { id: 2001, full_name: 'org-b/repo-1', private: true, owner: { id: 200, login: 'org-b' } } }));
   const sig = 'sha256=' + createHmac('sha256', orgAApp.secret).update(spoofBody).digest('hex');
   await acceptWebhook(h.store, orgAApp.id, orgAApp.endpoints[0].id, { 'x-hub-signature-256': sig, 'x-github-delivery': 'del-spoof-priv', 'x-github-event': 'issues' }, spoofBody, true);
-  assert.equal(h.store.get("SELECT private FROM installed_repositories WHERE account_id=? AND repository_id='2001'", platformApp.id).private, 0);
+  assert.equal(copyGet(h.store, "SELECT private FROM installed_repositories WHERE account_id=? AND repository_id='2001'", platformApp.id).private, 0);
 
   // 4) InstallationSetup.begin pins expected_target_id to scope_owner_id and rejects foreign target.
   const setupSvc = new InstallationSetup(h.store);
-  assert.throws(() => setupSvc.begin(orgAApp.id, '200'), /account_scope_mismatch/);
-  const allowedIntent = setupSvc.begin(orgAApp.id, null);
+  await assert.rejects(setupSvc.begin(orgAApp.id, '200'), /account_scope_mismatch/);
+  const allowedIntent = await setupSvc.begin(orgAApp.id, null);
   assert.ok(allowedIntent.state);
 
   // 5) Onboarding use-app rejects org-scoped app.
@@ -179,8 +180,7 @@ test('organization-exclusive GitHub App enforces strict scope_owner_id isolation
   assert.equal(useScoped.value.error, 'org_scoped_app_not_allowed');
 
   // 6) Even if a stale foreign installed_repositories row were forced in DB, candidates/activate/switch all reject cross-org binding!
-  h.store.run(
-    `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
      VALUES(?,'2001','8200','org-b/repo-1','200','org-b',0,1,?)`,
     orgAApp.id, new Date().toISOString(),
   );
@@ -257,21 +257,19 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
 
   // Seed an untrusted organization (30) and a second trusted organization (20) alongside fixture (10).
   const now = new Date().toISOString();
-  h.store.run(
-    `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
      VALUES(?,'301','78','untrusted-org/repo-301','30','untrusted-org',0,1,?)`,
     f.a.id, now,
   );
-  h.store.run(
-    `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
      VALUES(?,'201','79','other/project-201','20','other',0,1,?)
      ON CONFLICT(account_id,repository_id) DO UPDATE SET owner_id='20',owner_login='other',full_name='other/project-201',installed=1`,
     f.a.id, now,
   );
   // Seed global onboarding public origin & existing global onboarding.app to verify org manifest NEVER overwrites it.
-  h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test', verified_at: now }));
+  await h.store.settings.set('onboarding.public', { origin: 'https://bot.example.test', verified_at: now });
   const sentinelGlobalApp = { account_id: f.a.id, app_id: '123', slug: 'platform-global-bot', owner: 'platform' };
-  h.store.run("INSERT OR REPLACE INTO settings VALUES('onboarding.app',?)", JSON.stringify(sentinelGlobalApp));
+  await h.store.settings.set('onboarding.app', sentinelGlobalApp);
 
   // Sign in an org admin (uid 42) and a plain member (uid 43, write/no config.write) for fixture (10).
   state.accessible = ['101', '103'];
@@ -286,16 +284,15 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
     ],
   });
   const loginAdmin = await f.login();
-  const orgAdmin = sessionClient(h, session(h.store, loginAdmin.result.principal_id, loginAdmin.result.identity_id));
+  const orgAdmin = sessionClient(h, await createSession(h.store, loginAdmin.result.principal_id, loginAdmin.result.identity_id));
 
   Object.assign(state, { id: 43, login: 'org-member', owner: false, permission: 'write' });
   const loginMember = await f.login();
-  const orgMember = sessionClient(h, session(h.store, loginMember.result.principal_id, loginMember.result.identity_id));
+  const orgMember = sessionClient(h, await createSession(h.store, loginMember.result.principal_id, loginMember.result.identity_id));
 
   // Give orgAdmin explicit org_admin on untrusted org 30 too, to verify untrusted org is still blocked.
-  h.store.run("INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:30','github.com','30','untrusted-org')");
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant-untrusted-30',?,'github.com:30','tenant','tenant','org_admin','[\"config.write\",\"tasks.read\"]','explicit_delegation','independent','test org admin',?)",
+  await seed(h.store, "INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:30','github.com','30','untrusted-org')");
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant-untrusted-30',?,'github.com:30','tenant','tenant','org_admin','[\"config.write\",\"tasks.read\"]','explicit_delegation','independent','test org admin',?)",
     loginAdmin.result.principal_id, Date.now(),
   );
 
@@ -336,11 +333,11 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
   assert.equal((await orgAdmin('/api/org-github-apps/manifest', 'POST', { owner_id: '20', name: 'Other Org' })).value.error, 'org_github_app_forbidden');
 
   // Tenant-confined session pinned to org 20 cannot act on org 10.
-  const confinedCreds = session(h.store, loginAdmin.result.principal_id, loginAdmin.result.identity_id);
-  h.store.run("UPDATE sessions SET tenant_id='github.com:20' WHERE token_hash IS NOT NULL");
+  const confinedCreds = await createSession(h.store, loginAdmin.result.principal_id, loginAdmin.result.identity_id);
+  await seed(h.store, "UPDATE sessions SET tenant_id='github.com:20' WHERE token_hash IS NOT NULL");
   const confinedClient = sessionClient(h, confinedCreds);
   assert.equal((await confinedClient('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Wrong Tenant' })).value.error, 'tenant_forbidden');
-  h.store.run("UPDATE sessions SET tenant_id=NULL");
+  await seed(h.store, "UPDATE sessions SET tenant_id=NULL");
 
   // 1) Manifest preparation: Organization & User URLs, default public=false, full allPermissions + allEvents with zero gaps.
   const prepOrg = await orgAdmin('/api/org-github-apps/manifest', 'POST', { owner_id: '10', name: 'Fixture Private Bot' });
@@ -367,19 +364,19 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
   const cbMismatch = await fetch(`${h.admin}/onboarding/github/callback?code=code-bad-owner&state=${stateMismatch}`, { redirect: 'manual' });
   assert.equal(cbMismatch.status, 403);
   assert.equal((await cbMismatch.json()).error, 'manifest_owner_mismatch');
-  assert.equal(h.store.get('SELECT status FROM app_manifest_states WHERE state=?', stateMismatch).status, 'failed');
-  assert.equal(h.store.get('SELECT 1 FROM accounts WHERE id=?', prepOrg.value.account_id), undefined);
+  assert.equal(copyGet(h.store, 'SELECT status FROM app_manifest_states WHERE state=?', stateMismatch).status, 'failed');
+  assert.equal(copyGet(h.store, 'SELECT 1 FROM accounts WHERE id=?', prepOrg.value.account_id), undefined);
 
   // 3) Manifest callback succeeds when owner.id === scope_owner_id, persists scope_owner_id & github_actors, does NOT overwrite global onboarding.app!
   mockState.manifestOwnerId = 10;
   const cbOk = await fetch(`${h.admin}/onboarding/github/callback?code=code-good-owner&state=${stateSuccess}`, { redirect: 'manual' });
   assert.equal(cbOk.status, 303);
   assert.equal(cbOk.headers.get('location'), `/#/settings/github/org-apps/${prepUser.value.account_id}?created=1`);
-  const createdRow = h.store.get('SELECT * FROM accounts WHERE id=?', prepUser.value.account_id);
+  const createdRow = copyGet(h.store, 'SELECT * FROM accounts WHERE id=?', prepUser.value.account_id);
   assert.equal(String(createdRow.scope_owner_id), '10');
   assert.equal(String(createdRow.created_by), loginAdmin.result.principal_id);
-  assert.match(h.store.get('SELECT login FROM github_actors WHERE account_id=?', prepUser.value.account_id).login, /^fixture-manifest-bot-\d+\[bot\]$/);
-  assert.deepEqual(JSON.parse(h.store.get("SELECT value FROM settings WHERE key='onboarding.app'").value), sentinelGlobalApp);
+  assert.match(copyGet(h.store, 'SELECT login FROM github_actors WHERE account_id=?', prepUser.value.account_id).login, /^fixture-manifest-bot-\d+\[bot\]$/);
+  assert.deepEqual(h.store.settings.get('onboarding.app'), sentinelGlobalApp);
   // Replay rejected.
   const cbReplay = await fetch(`${h.admin}/onboarding/github/callback?code=code-good-owner&state=${stateSuccess}`, { redirect: 'manual' });
   assert.equal(cbReplay.status, 409);
@@ -451,7 +448,7 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   const { createControlPlane } = await import('../../../../dist/server.js');
   const { GitHubIdentity } = await import('../../../../dist/identity/github.js');
   const { fixtureStore } = await import('../../../fixtures/database-fixture.mjs');
-  const store2 = fixtureStore(h.database, h.key);
+  const store2 = await fixtureStore(h.database, h.key);
   const ghIdentity2 = new GitHubIdentity(store2, { clientId: 'fixture-client', clientSecret: 'fixture-secret', redirectUri: 'http://127.0.0.1/auth/github/callback', apiUrl: base, webUrl: base });
   const sync2 = new InstallationSync(store2, base);
   const cp2 = createControlPlane({ store: store2, staticDirectory: 'static', githubIdentity: ghIdentity2, githubUrl: base, installations: sync2 }, {});
@@ -463,11 +460,11 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
     await store2.closeAsync();
   });
   const h2 = { store: store2, admin: adminBase2 };
-  const adminRow = store2.get("SELECT id FROM users WHERE role='super_admin'");
-  const admin2 = sessionClient(h2, session(store2, adminRow.id));
+  const adminRow = copyGet(store2, "SELECT id FROM users WHERE role='super_admin'");
+  const admin2 = sessionClient(h2, await createSession(store2, adminRow.id));
 
   const now = new Date().toISOString();
-  store2.run("INSERT OR REPLACE INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: 'https://bot.example.test', verified_at: now }));
+  await store2.settings.set('onboarding.public', { origin: 'https://bot.example.test', verified_at: now });
 
   // Configure mock GitHub server for our Org A Exclusive App (app_id 9100).
   state.route = async (path, method, _body, send) => {
@@ -519,23 +516,21 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
 
   // Seed pending repos 103 & 104 on platform App (f.a), plus untrusted org 30 pending repo 301.
   for (const rid of ['103', '104']) {
-    store2.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(store2, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?,?,'77',?,'10','fixture',0,1,?,?,?,?)`,
       f.a.id, rid, `fixture/project-${rid}`, now,
       JSON.stringify({ contents: 'write', issues: 'write', pull_requests: 'write', metadata: 'read' }),
       JSON.stringify(['issues', 'pull_request']), now,
     );
-    store2.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77',?,?,'10','fixture',0,1,?)", rid, `fixture/project-${rid}`, now);
+    await seed(store2, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77',?,?,'10','fixture',0,1,?)", rid, `fixture/project-${rid}`, now);
   }
-  store2.run(
-    `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(store2, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
      VALUES(?,'301','78','untrusted/repo-301','30','untrusted',0,1,?)`,
     f.a.id, now,
   );
   // Seed another org's exclusive App (org 20) to verify it NEVER leaks into fixture's candidates.
   const otherOrgApp = await account(admin2, { name: 'Other Org Exclusive', type: 'github_app', app_id: '9200', private_key: pem(), token: undefined });
-  store2.run("UPDATE accounts SET scope_owner_id='20' WHERE id=?", otherOrgApp.id);
+  await seed(store2, "UPDATE accounts SET scope_owner_id='20' WHERE id=?", otherOrgApp.id);
 
   // Trust fixture (10).
   const model = (await admin2('/api/models', 'POST', { model_name: 'Shared M', api_url: 'http://127.0.0.1:9/v1', api_key: 'k' })).value.model;
@@ -543,7 +538,7 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
 
   // Sign in orgAdmin (uid 42) and orgMember (uid 43) via ghIdentity2.
   const signIn = async () => {
-    const begun = ghIdentity2.begin('b-test', 'login', ''), url = new URL(begun.url);
+    const begun = await ghIdentity2.begin('b-test', 'login', ''), url = new URL(begun.url);
     const authorized = await fetch(begun.url, { redirect: 'manual' });
     const code = new URL(authorized.headers.get('location')).searchParams.get('code');
     const result = await ghIdentity2.callback('b-test', url.searchParams.get('state'), code, '');
@@ -562,11 +557,11 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
     ],
   });
   const resAdmin = await signIn();
-  const orgAdmin = sessionClient(h2, session(store2, resAdmin.principal_id, resAdmin.identity_id));
+  const orgAdmin = sessionClient(h2, await createSession(store2, resAdmin.principal_id, resAdmin.identity_id));
 
   Object.assign(state, { id: 43, login: 'org-member', owner: false, permission: 'write' });
   const resMember = await signIn();
-  const orgMember = sessionClient(h2, session(store2, resMember.principal_id, resMember.identity_id));
+  const orgMember = sessionClient(h2, await createSession(store2, resMember.principal_id, resMember.identity_id));
 
   // 1) orgAdmin registers org-exclusive GitHub App for fixture (10).
   const created = await orgAdmin('/api/org-github-apps', 'POST', {
@@ -589,7 +584,7 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   assert.equal(synced.status, 201);
   assert.equal(synced.value.result.account_id, orgAppId);
   assert.equal(synced.value.result.repositories, 3);
-  assert.equal(store2.get("SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id='201'", orgAppId), undefined);
+  assert.equal(copyGet(store2, "SELECT 1 FROM installed_repositories WHERE account_id=? AND repository_id='201'", orgAppId), undefined);
 
   const perms = await orgAdmin(`/api/org-github-apps/${orgAppId}/permissions`);
   assert.equal(perms.status, 200);
@@ -636,9 +631,9 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   // Self-start 103 explicitly with org-exclusive App!
   const started103 = await orgAdmin('/api/installations/103/activate', 'POST', { account_id: orgAppId });
   assert.equal(started103.status, 201);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id, orgAppId);
-  assert.equal(store2.get("SELECT model_id FROM policies WHERE repository_id='103'").model_id, model.id);
-  assert.equal(store2.get("SELECT capability_ceiling FROM policies WHERE repository_id='103'").capability_ceiling, 'develop');
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id, orgAppId);
+  assert.equal(copyGet(store2, "SELECT model_id FROM policies WHERE repository_id='103'").model_id, model.id);
+  assert.equal(copyGet(store2, "SELECT capability_ceiling FROM policies WHERE repository_id='103'").capability_ceiling, 'develop');
 
   // Self-start 104 via management assistant `start_repository` tool with explicit account_id!
   const rules = new RuleService(store2);
@@ -648,7 +643,7 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   const actorAdmin = resolvePrincipalActor(store2, resAdmin.principal_id, undefined, undefined, 'web');
   const toolStart104 = await onboardingTools.tool(actorAdmin, { repository: 'fixture/project-104', account_id: orgAppId });
   assert.equal(toolStart104.state, 'started');
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='104'").account_id, orgAppId);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='104'").account_id, orgAppId);
 
   // 4) Project admin single-project hot switch (PATCH /api/repositories/:id/account): allowed for orgAdmin, forbidden for orgMember!
   const repo103View = (await orgAdmin('/api/repositories/103')).value;
@@ -662,11 +657,10 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
 
   const switchedBack = await orgAdmin('/api/repositories/103/account', 'PATCH', { account_id: f.a.id });
   assert.equal(switchedBack.status, 200);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
 
   // 5) Org-scoped batch migration: platform App -> org App, atomic rollback on running task, then offboard org App -> platform App & delete org App!
-  store2.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('t-busy-101','101','review.issue','running','busy','{}',1,'2026-01-01','2026-01-01')",
+  await seed(store2, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('t-busy-101','101','review.issue','running','busy','{}',1,'2026-01-01','2026-01-01')",
   );
   const blockedBatch = await orgAdmin('/api/org-github-apps/organizations/10/migrate-projects', 'POST', {
     target_account_id: orgAppId,
@@ -675,8 +669,8 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   assert.equal(blockedBatch.status, 409);
   assert.equal(blockedBatch.value.error, 'project_has_running_tasks');
   // Atomic: 103 was NOT moved when 101 failed!
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
-  store2.run("UPDATE tasks SET status='completed' WHERE id='t-busy-101'");
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
+  await seed(store2, "UPDATE tasks SET status='completed' WHERE id='t-busy-101'");
 
   const migratedToOrg = await orgAdmin('/api/org-github-apps/organizations/10/migrate-projects', 'POST', {
     target_account_id: orgAppId,
@@ -684,9 +678,9 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   });
   assert.equal(migratedToOrg.status, 201);
   assert.deepEqual(migratedToOrg.value.repository_ids.sort(), ['101', '103']);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='101'").account_id, orgAppId);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id, orgAppId);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='104'").account_id, orgAppId);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='101'").account_id, orgAppId);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id, orgAppId);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='104'").account_id, orgAppId);
 
   // Deleting org App while projects remain bound -> 409 account_has_projects.
   const delBlocked = await orgAdmin(`/api/org-github-apps/${orgAppId}`, 'DELETE', { confirm: true });
@@ -699,15 +693,15 @@ test('trusted-org self-service lifecycle: install-link, sync, self-start account
   });
   assert.equal(offboarded.status, 201);
   assert.equal(offboarded.value.source_remaining_projects, 0);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='101'").account_id, f.a.id);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
-  assert.equal(store2.get("SELECT account_id FROM repositories WHERE id='104'").account_id, f.a.id);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='101'").account_id, f.a.id);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='103'").account_id, f.a.id);
+  assert.equal(copyGet(store2, "SELECT account_id FROM repositories WHERE id='104'").account_id, f.a.id);
 
   // Now delete succeeds cleanly!
   const deleted = await orgAdmin(`/api/org-github-apps/${orgAppId}`, 'DELETE', { confirm: true });
   assert.equal(deleted.status, 200);
   assert.equal(deleted.value.deleted, true);
-  assert.equal(store2.get('SELECT 1 FROM accounts WHERE id=?', orgAppId), undefined);
+  assert.equal(copyGet(store2, 'SELECT 1 FROM accounts WHERE id=?', orgAppId), undefined);
 
   // 6) Verify EVERY remaining super-admin boundary stays strictly super-admin-only for orgAdmin!
   const superOnlyCalls = [

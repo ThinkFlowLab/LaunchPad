@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 
 
 async function login(page, h, password) {
@@ -54,7 +55,7 @@ test('desktop removes the top bar and places brand, scope, permission, language,
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run('UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h, password);
     await page.goto(h.admin + '/#/projects/101/inbox');
@@ -100,7 +101,7 @@ test('mobile keeps a compact single-row sticky header and attaches permission ba
   try {
     const { admin, password } = await setup(h), a = await account(admin);
     await repository(admin, a.id, '101');
-    h.store.run('UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
+    await seed(h.store, 'UPDATE installed_repositories SET permissions=? WHERE repository_id=?', JSON.stringify({ pull: true }), '101');
     await login(page, h, password);
     for (const width of [320, 390]) {
       await page.setViewportSize({ width, height: 700 });

@@ -1,6 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import{createServer}from'node:http';import{once}from'node:events';
 import{externalFixture}from'../../../fixtures/external-helpers.mjs';
+import{copyGet}from'../../../fixtures/identity-copies.mjs';
 
 const filters={events:['pull_request'],actions:['opened','ready_for_review','synchronize'],exclude_drafts:true};
 async function subscription(h,client,url){const r=await h.admin('/api/external/subscriptions','POST',{client_id:client.id,name:'PR review',url,filters});assert.equal(r.status,201);return r.value;}
@@ -20,8 +21,8 @@ test('a forwarded delivery replaces credential-named fields and leaves every oth
    nested:{secret:'fixture-nested-secret',keep:'visible value'},
    items:[{password:'fixture-array-password'},'plain item'],
    pasted:'ghp_fixture_shape_is_not_guessed'},{'X-GitHub-Event':'pull_request'});
- const row=h.store.get('SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);
- assert.equal(h.store.get('SELECT state FROM external_deliveries WHERE id=?',row.id).state,'succeeded');
+ const row=copyGet(h.store, 'SELECT * FROM external_deliveries');await h.external.forwarder.deliver(row);
+ assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',row.id).state,'succeeded');
  assert.equal(received.length,1);
  const body=JSON.parse(received[0]),payload=body.payload;
  assert.equal(body.event,'pull_request');

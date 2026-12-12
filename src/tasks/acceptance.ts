@@ -1,3 +1,4 @@
+import { taskWorktree } from '../projects/worktrees.js';
 import { commandTool, resolveCommandTimeout, runCommand } from '../agent/command.js';
 import { taskTraceAccess } from '../memory/access.js';
 import { runRole, roleExecutionModel } from '../roles/run.js';
@@ -50,11 +51,9 @@ export const acceptanceRequirements = (completeness?: string) =>
     ? 'The explicit contract defines this delivery. Use the listed original sources when needed to check its referenced requirements.'
     : 'This contract is a condensed summary, not the complete original requirements. Read the original request in context_files (object.json contains the full Issue/PR body) if needed to check whether the delivery addresses the user request.';
 
-const hasExternalTaskWrite = (store: Store, taskId: string): boolean =>
-  Boolean(
-    store.get("SELECT 1 FROM github_effects WHERE task_id=? AND state<>'pending' LIMIT 1", taskId) ||
-      store.get("SELECT 1 FROM task_history WHERE task_id=? AND type='execution_evidence' AND json_extract(data,'$.name') IN ('post_review','github_write') LIMIT 1", taskId),
-  );
+const hasExternalTaskWrite = async (store: Store, taskId: string): Promise<boolean> =>
+  (await store.pg.sql`SELECT 1 FROM github_effects WHERE task_id=${taskId} AND state<>'pending' LIMIT 1`).length > 0 ||
+    (await store.pg.sql`SELECT 1 FROM task_history WHERE task_id=${taskId} AND type='execution_evidence' AND task_history_field(data,'name') IN ('post_review','github_write') LIMIT 1`).length > 0;
 
 /**
  * Tiered QA gate (#1121):
@@ -63,7 +62,7 @@ const hasExternalTaskWrite = (store: Store, taskId: string): boolean =>
  * - Runs Lightweight Gatekeeper QA (`true`) before opening/updating a PR, publishing a formal PR/Issue review, filing an Issue,
  *   or publishing an external diagnostic/release report.
  */
-export function shouldRunQa(store: Store, task: Row, candidate?: any): boolean {
+export async function shouldRunQa(store: Store, task: Row, candidate?: any): Promise<boolean> {
   const kind = String(task.kind ?? '');
   const hasCode = Boolean(candidate?.artifacts?.some((a: any) => a?.kind === 'code' && !(a.content as any)?.no_changes));
   if (hasCode) return true;
@@ -76,7 +75,7 @@ export function shouldRunQa(store: Store, task: Row, candidate?: any): boolean {
   }
   if (kind === 'actions.failures') {
     const report = candidate?.artifacts?.find((a: any) => a?.kind === 'report')?.content as any;
-    const filesIssue = Boolean(report?.action === 'file_issue' || report?.report_issue || report?.issue || hasExternalTaskWrite(store, String(task.id)));
+    const filesIssue = Boolean(report?.action === 'file_issue' || report?.report_issue || report?.issue || await hasExternalTaskWrite(store, String(task.id)));
     return filesIssue;
   }
   if (genericTask(task) && !softwareRequest(task)) {
@@ -90,16 +89,16 @@ export function shouldRunQa(store: Store, task: Row, candidate?: any): boolean {
         return false;
       }
     })();
-    if (isTestDiagnosis) return hasExternalTaskWrite(store, String(task.id));
+    if (isTestDiagnosis) return await hasExternalTaskWrite(store, String(task.id));
     const hasFileDeliverable = Array.isArray(report?.artifacts) && report.artifacts.length > 0;
-    return hasFileDeliverable || hasExternalTaskWrite(store, String(task.id));
+    return hasFileDeliverable || await hasExternalTaskWrite(store, String(task.id));
   }
   return true;
 }
 
-export function skipQa(store: Store, task: Row, candidate: any, method = 'qa_not_required'): Verdict {
+export async function skipQa(store: Store, task: Row, candidate: any, method = 'qa_not_required'): Promise<Verdict> {
   const verdict = validateVerdict({ pass: true, issues: [], reason: '纯问答或内部状态交付，无需触发守门员 QA。' });
-  new TaskRecords(store).history(task.id, 'acceptance_evaluated', {
+  await new TaskRecords(store).history(task.id, 'acceptance_evaluated', {
     evaluation_id: 'skip:' + candidate.id,
     candidate_id: candidate.id,
     elapsed_ms: 0,
@@ -211,9 +210,9 @@ export async function evaluateDelivery(store: Store, task: Row, workspace: Works
 async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, redactor: Redactor, guard: () => Promise<void>, shell = true): Promise<Verdict> {
   // Acceptance checks the submitted files themselves (deterministic checks, delivery handoff, the QA's bounded view):
   // the candidate's file lists are read back from their blobs (#1403).
-  const records = new TaskRecords(store), record = records.get(task.id), candidate = resolvedTaskCandidate(store, record.candidate);
+  const records = new TaskRecords(store), record = await records.get(task.id), candidate = resolvedTaskCandidate(store, record.candidate);
   if (!candidate) throw new Error('acceptance_candidate_required');
-  const related = relatedDeliveries(store, task), relatedIndex = relatedDeliveryIndex(related);
+  const related = await relatedDeliveries(store, task), relatedIndex = relatedDeliveryIndex(related);
   const parentContext = related.find(r => r.description.relationship === 'parent');
   const contextFiles = storedContextFileNames(store, taskInput(store, task.input), parentContext ? taskInput(store, parentContext.row.input) : null);
   if (parentContext) contextFiles.push('../context/parent-delivery.json', '../context/related-deliveries.json');
@@ -225,7 +224,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
   if (related.length) tools.push(relatedArtifactTool);
   tools.push(...memoryTools.filter(t => t.function.name !== 'remember_project_memory'));
   if (shell) {
-    const cmdBudget = resolveCommandTimeout(store, task, 'qa', 120);
+    const cmdBudget = await resolveCommandTimeout(store, task, 'qa', 120);
     tools.push(commandTool(cmdBudget.defaultSeconds, 'Run spot-check verification in the shared task workspace; do not modify source.', cmdBudget.maxSeconds));
   }
   const validateDecision = (value: any): Verdict => {
@@ -256,7 +255,7 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
   const files = candidate.artifacts.find(a => a.kind === 'files' || a.kind === 'code');
   let snapshot = files?.content as any, sourceTree = files?.version;
   const previousRun = task.trace_run_id;
-  const verificationRun = beginRun(store, task, 'verification', { evaluation_id: evaluationId, role: 'qa', prompt_source: 'configured_role', shell, source_tree: sourceTree });
+  const verificationRun = await beginRun(store, task, 'verification', { evaluation_id: evaluationId, role: 'qa', prompt_source: 'configured_role', shell, source_tree: sourceTree });
   task.trace_run_id = verificationRun?.id;
   let verificationOutcome: string | undefined, verificationFault: string | undefined;
   const verification = workspace;
@@ -268,10 +267,8 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
       snapshot = source;
       sourceTree = source.tree_sha;
     }
-    const worktreeId = store.hasTable('worktree_bindings') && workspace.task?.workspace_id
-      ? store.get('SELECT worktree_id FROM worktree_bindings WHERE task_id=? AND workspace_id=? AND released_at IS NULL', task.id, workspace.task.workspace_id)?.worktree_id ?? null
-      : null;
-    records.history(task.id, 'acceptance_started', {
+    const worktreeId = workspace.task?.workspace_id ? (await taskWorktree(store, { ...workspace.task, id: task.id }))?.worktree_id ?? null : null;
+    await records.history(task.id, 'acceptance_started', {
       evaluation_id: evaluationId,
       candidate_id: candidate.id,
       revision: record.revision,
@@ -285,13 +282,13 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
     const preflightIssues = await deterministicCandidateIssues(store, task, verification, candidate, redactor);
     if (preflightIssues.length) {
       const verdict = validateVerdict({ pass: false, issues: preflightIssues });
-      records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_preflight' }, verificationRun?.id);
+      await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict, method: 'deterministic_preflight' }, verificationRun?.id);
       verificationOutcome = verdict.outcome;
       return verdict;
     }
 
     // Step 2: 1-3 turn minimal checklist model review in the shared task workspace.
-    const model = roleExecutionModel(store, task, 'qa');
+    const model = await roleExecutionModel(store, task, 'qa');
     const { result: verdict } = await runRole(
       {
         store,
@@ -302,16 +299,16 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
         system: acceptanceSystem,
         prompt: JSON.stringify({
           checklist: gatekeeperChecklist,
-          delivery_handoff: buildDeliveryHandoff(store, task, candidate, typeof (snapshot as any)?.head_sha === 'string' ? (snapshot as any).head_sha : null),
+          delivery_handoff: await buildDeliveryHandoff(store, task, candidate, typeof (snapshot as any)?.head_sha === 'string' ? (snapshot as any).head_sha : null),
           contract: record.contract,
           requirements_instruction: acceptanceRequirements(record.contract.completeness),
           scope_differences: record.scope_differences.map(d => ({ ...d, version_matches_candidate: candidate.artifacts.some(a => a.version === d.source_version) })),
           revision: record.revision,
           project: record.project,
           candidate: boundedCandidate(candidate),
-          previous_verification_evidence: previousVerificationEvidence(store, task.id, candidate),
+          previous_verification_evidence: await previousVerificationEvidence(store, task.id, candidate),
           // Who produced results for this candidate (#1250): the facts the Manager nominated with, not a checklist item.
-          candidate_participation: acceptanceParticipation(store, task.id),
+          candidate_participation: await acceptanceParticipation(store, task.id),
           related_deliveries: relatedIndex.deliveries,
           related_deliveries_page: { ...relatedIndex, deliveries: undefined },
           context_files: [...new Set(contextFiles)],
@@ -338,9 +335,9 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
             name === 'read_related_artifact'
               ? await readRelatedArtifact(store, task, verification, args)
               : name === 'read_evidence'
-                ? readEvidence(store, task.id, candidate, args, taskTraceAccess(store, { ...task, active_role: 'qa' }))
+                ? await readEvidence(store, task.id, candidate, args, await taskTraceAccess(store, { ...task, active_role: 'qa' }))
                 : name === 'read_task_history'
-                  ? records.tool(task.id, name, args, taskTraceAccess(store, task))
+                  ? await records.tool(task.id, name, args, await taskTraceAccess(store, task))
                   : name === 'read_file'
                     ? await verification.call(`accept:${evaluationId}:read:${randomId()}`, {
                         type: 'workspace_read',
@@ -348,12 +345,14 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
                         ...(snapshot?.local_sha && typeof args?.path === 'string' && !args.path.startsWith('../') && !args.path.startsWith('/') ? { sha: snapshot.local_sha } : {}),
                       })
                     : await runCommand(verification, `accept:${evaluationId}:verify:${randomId()}`, args, 120, 'qa');
-          records.history(task.id, 'acceptance_evidence', { evaluation_id: evaluationId, name, arguments: redactor.clean(args), result: redactor.clean(result) });
+          await records.history(task.id, 'acceptance_evidence', { evaluation_id: evaluationId, name, arguments: redactor.clean(args), result: redactor.clean(result) });
           return result;
         },
         repairInvalid: error => {
           if ((error as any).code !== 'acceptance_output_invalid') return undefined;
-          records.history(task.id, 'acceptance_format_error', { evaluation_id: evaluationId, candidate_id: candidate.id, detail: String((error as any).detail || 'invalid_verdict') });
+          // The hook is synchronous: the row is written in the background, and failing to write it does not stop the repair.
+          void records.history(task.id, 'acceptance_format_error', { evaluation_id: evaluationId, candidate_id: candidate.id, detail: String((error as any).detail || 'invalid_verdict') })
+            .catch(fault => console.error('[acceptance] format error row not recorded:', fault));
           return 'The verdict failed schema validation. Call submit_acceptance with { "pass": true, "issues": [] } when clean, or { "pass": false, "issues": ["concrete blocking issue"] } when returning for repair. Validation detail: ' + String((error as any).detail || 'invalid_verdict');
         },
         validate: content => {
@@ -368,20 +367,21 @@ async function evaluateCandidate(store: Store, task: Row, workspace: Workspace, 
       undefined,
       { prepare: roleBackendWorkspace(verification) },
     );
-    records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict }, verificationRun?.id);
+    await records.history(task.id, 'acceptance_evaluated', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, verdict }, verificationRun?.id);
     verificationOutcome = verdict.outcome;
     return verdict;
   } catch (error) {
     verificationFault = (error as any).code || 'runtime_fault';
-    records.history(task.id, 'acceptance_fault', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, code: (error as any).code || 'runtime_fault' });
+    await records.history(task.id, 'acceptance_fault', { evaluation_id: evaluationId, candidate_id: candidate.id, elapsed_ms: Date.now() - start, code: (error as any).code || 'runtime_fault' });
     if (['acceptance_output_invalid', 'agent_turn_limit', 'acceptance_budget_exhausted'].includes((error as any).code)) {
-      const failures = store.get("SELECT count(*) n FROM task_history WHERE task_id=? AND type='acceptance_fault' AND json_extract(data,'$.candidate_id')=? AND json_extract(data,'$.code') IN ('acceptance_output_invalid','agent_turn_limit','acceptance_budget_exhausted')", task.id, candidate.id)?.n || 0;
+      const failures = Number((await store.pg.sql`SELECT count(*)::int AS n FROM task_history WHERE task_id=${String(task.id)} AND type='acceptance_fault' AND task_history_field(data,'candidate_id')=${candidate.id}
+        AND task_history_field(data,'code') IN ('acceptance_output_invalid','agent_turn_limit','acceptance_budget_exhausted')`)[0]?.n || 0);
       if (failures >= 3) return stop('acceptance_unavailable', 'needs_replan', '轻量 QA 未能产生有效结论，候选与故障记录已保留；交回 Manager 决定恢复方法。');
     }
     if ((error as any).code === 'agent_turn_limit') return stop('acceptance_output_invalid', 'retry_wait', '轻量 QA 达到本轮轮次上限，候选已保留，自动重试。');
     throw error;
   } finally {
-    endRun(store, verificationRun, verificationOutcome ? 'succeeded' : 'fault', verificationFault || verificationOutcome);
+    await endRun(store, verificationRun, verificationOutcome ? 'succeeded' : 'fault', verificationFault || verificationOutcome);
     task.trace_run_id = previousRun;
   }
 }

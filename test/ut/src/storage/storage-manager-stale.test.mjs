@@ -4,18 +4,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { HttpError } from '../../../../dist/core/security.js';
 
 // The storage page keeps the last manager snapshot when a read fails (#793): a timeout or a 5xx must not turn the
 // project computers, the manager's database and Docker figures and the disk alert into "unknown", and the page has to
 // say which read the numbers come from.
-function fixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'storage-stale-')), store = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
+async function fixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'storage-stale-')), store = await openStore(join(directory, 'control.sqlite'), Buffer.alloc(32, 4));
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','10','a')");
   const state = { error: null, reads: 0, answer: null };
   const manager = { async call(method, path) {
     assert.equal(`${method} ${path}`, 'GET /v1/storage'); state.reads++;
@@ -38,7 +38,7 @@ const admin = { id: 'admin', role: 'super_admin', repositories: [] };
 const project = (view, id) => view.projects.find(row => row.repository_id === id);
 
 test('a manager read that fails keeps the last snapshot and says so; a recovery clears the error', async t => {
-  const { report, state } = fixture(t);
+  const { report, state } = await fixture(t);
   const first = await report.api(admin, 'GET', '/api/storage');
   assert.equal(first.manager_error, null, 'a successful read records no error');
   assert.ok(first.manager_read_at, 'a successful read records when it happened');
@@ -79,7 +79,7 @@ test('a manager read that fails keeps the last snapshot and says so; a recovery 
 });
 
 test('a manager that never answered reports the error without inventing numbers', async t => {
-  const { report, state } = fixture(t);
+  const { report, state } = await fixture(t);
   // A failure that is not the manager client's own refusal (an unexpected socket error, for instance) must not put its
   // message into the answer: the page gets the code, never a host, address or manager response body.
   state.error = new Error('connect ECONNREFUSED 10.0.0.5:8080');

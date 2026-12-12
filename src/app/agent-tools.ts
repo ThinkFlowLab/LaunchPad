@@ -13,10 +13,10 @@ import {
   type AgentToolProduct,
 } from '../harness/agent-tools.js';
 
-const RETAIN_COUNT_KEY = 'agent_tools.retain_count';
+const RETAIN_COUNT_KEY = 'agent_tools.retain_count' as const;
 
 export function agentToolsRetainCount(store: Store): number {
-  const raw = Number(store.get('SELECT value FROM settings WHERE key=?', RETAIN_COUNT_KEY)?.value);
+  const raw = Number(store.settings.get(RETAIN_COUNT_KEY));
   return Number.isSafeInteger(raw) && raw >= CLI_RETAIN_BOUNDS[0] && raw <= CLI_RETAIN_BOUNDS[1]
     ? raw
     : DEFAULT_CLI_RETAIN_COUNT;
@@ -37,8 +37,8 @@ function validateProduct(value: unknown): AgentToolProduct {
 }
 
 /** The one writer of the saved default: call it only on the success path, so a failed call never changes the setting. */
-function saveRetainCount(store: Store, retainCount: number): void {
-  store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', RETAIN_COUNT_KEY, String(retainCount));
+async function saveRetainCount(store: Store, retainCount: number): Promise<void> {
+  await store.settings.set(RETAIN_COUNT_KEY, retainCount);
 }
 
 function mapToolError(err: unknown): never {
@@ -96,8 +96,10 @@ export async function agentToolsApi(
         retainCount,
         protectedVersions: () => activeCliVersions(store, cli),
       });
-      if (input.retain_count !== undefined) saveRetainCount(store, retainCount);
-      store.audit(user.id, mode === 'upgrade' ? 'agent_tools.upgraded' : 'agent_tools.installed', `${cli}@${ver.raw}`);
+      await store.pg.transaction(async () => {
+        if (input.retain_count !== undefined) await saveRetainCount(store, retainCount);
+        store.audit(user.id, mode === 'upgrade' ? 'agent_tools.upgraded' : 'agent_tools.installed', `${cli}@${ver.raw}`);
+      });
       return {
         installed: outcome.installed as unknown as Json,
         compatible: outcome.compatible,
@@ -143,8 +145,10 @@ export async function agentToolsApi(
     const retainCount = input.retain_count === undefined ? agentToolsRetainCount(store) : validateRetainCount(input.retain_count);
     try {
       const outcome = await tools.prune({ cli, retainCount, protectedVersions: c => activeCliVersions(store, c) });
-      if (input.retain_count !== undefined) saveRetainCount(store, retainCount);
-      store.audit(user.id, 'agent_tools.pruned', cli ?? 'all');
+      await store.pg.transaction(async () => {
+        if (input.retain_count !== undefined) await saveRetainCount(store, retainCount);
+        store.audit(user.id, 'agent_tools.pruned', cli ?? 'all');
+      });
       return {
         pruned: outcome.pruned as unknown as Json,
         protected_invalid: outcome.protected_invalid as unknown as Json,

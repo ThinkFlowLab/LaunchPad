@@ -61,7 +61,7 @@ test('card markdown renders admitted mentions natively, writes the rest as text 
   assert.equal(sanitizeCardMarkdown('<at id=ou_alice></at> hi'), '@用户 hi');
 });
 
-test('a staged card mentions only in markdown and lark_md text, and tells the model which mentions became text', () => {
+test('a staged card mentions only in markdown and lark_md text, and tells the model which mentions became text', async () => {
   const card = { card: { elements: [
     { tag: 'markdown', content: '<at user_id="ou_alice">A</at> 请处理，<at user_id="ou_eve">Eve</at>' },
     { tag: 'div', text: { tag: 'lark_md', content: '<at id=ou_bob></at>' } },
@@ -72,13 +72,13 @@ test('a staged card mentions only in markdown and lark_md text, and tells the mo
   assert.equal(markdown.content, '<at id=ou_alice></at> 请处理，@Eve');
   assert.equal(div.text.content, '<at id=ou_bob></at>');
   assert.equal(table.rows[0].who, '@用户');
-  const turn = new FeishuCardTurn('', s => s, undefined, () => known), result = turn.execute(card);
+  const turn = new FeishuCardTurn('', s => s, undefined, () => known), result = (await turn.execute(card));
   assert.equal(result.staged, true);
   assert.equal(result.mentions_as_text, 1);
   assert.match(result.mention_notice, /list_chat_members/);
   // A chat without mentions (a private chat) reports nothing and renders none.
   const personal = new FeishuCardTurn('', s => s);
-  assert.equal(personal.execute(card).mentions_as_text, undefined);
+  assert.equal((await personal.execute(card)).mentions_as_text, undefined);
   assert.ok(!JSON.stringify(personal.staged.spec).includes('<at'));
 });
 

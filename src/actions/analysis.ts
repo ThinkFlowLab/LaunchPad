@@ -10,7 +10,7 @@ export const actionsFailurePrompt = readFileSync(resolve(import.meta.dirname, '.
 
 type Failed = { job: any; output: ReturnType<typeof failedStepOutput> };
 
-export function requestAnalysis(store: Store, github: GitHub, run: any, failed: Failed[], tag: string | null): void {
+export async function requestAnalysis(store: Store, github: GitHub, run: any, failed: Failed[], tag: string | null): Promise<void> {
   const facts = github.redactor.clean({
     run: {
       id: run.id, attempt: run.run_attempt, workflow: run.name, event: run.event,
@@ -26,9 +26,9 @@ export function requestAnalysis(store: Store, github: GitHub, run: any, failed: 
   const repositoryId = String(github.repository.id);
   const tagged = tag ? `（版本标签运行 ${github.redactor.text(tag).slice(0, 100)}）` : '';
   const title = `Actions 失败分析${tagged} run ${run.id} / attempt ${run.run_attempt}`;
-  recordEvent(store, {
+  await recordEvent(store, {
     repositoryId, key: `${repositoryId}:actions.run_failed:${run.id}:${run.run_attempt}`, type: 'actions.run_failed', source: 'actions',
     summary: `Actions 运行失败${tagged}：${String(facts.run.workflow || '').slice(0, 120)} run ${run.id} / attempt ${run.run_attempt}`,
     facts, options: [{ id: 'analysis', work: 'task.request', title, default: true, spec: { type: 'generic' } }],
-  });
+  }, true);
 }

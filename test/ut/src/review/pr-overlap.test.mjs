@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   extractLinkedIssueNumbers,
   queryRepositoryActiveWork,
@@ -15,22 +15,23 @@ import { validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { setGrant } from '../../../../dist/tasks/grants.js';
 import { captureTaskConfiguration } from '../../../../dist/tasks/configuration.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const HEAD_A = 'a'.repeat(40);
 const HEAD_B = 'b'.repeat(40);
 const HEAD_BOT = 'c'.repeat(40);
 
-function createStore(t) {
-  const store = new Store(':memory:', randomBytes(32));
+async function createStore(t) {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
   const now = '2026-11-28T06:00:00.000Z';
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
-  store.run("INSERT INTO repositories VALUES('101','acme/demo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,1,'develop')");
-  scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/demo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,1,'develop')");
+  await scriptedRoles(store, '101');
 
-  const seedTask = (id, {
+  const seedTask = async (id, {
     kind = 'task.request',
     status = 'running',
     objectNumber = 12,
@@ -40,14 +41,13 @@ function createStore(t) {
     summary = `Task ${id}`,
   } = {}) => {
     const input = { generic: kind === 'task.request', target, round: 1 };
-    store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
+    await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,head_sha,attempt,created_at,updated_at)
        VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
       id, '101', kind, status, 'model', summary, JSON.stringify(input), objectNumber, headSha, now, now,
     );
-    if (writes.length) setGrant(store, { id, repository_id: '101' }, writes, 'role:manager', null);
-    captureTaskConfiguration(store, id);
-    return store.get('SELECT * FROM tasks WHERE id=?', id);
+    if (writes.length) await setGrant(store, { id, repository_id: '101' }, writes, 'role:manager', null);
+    await captureTaskConfiguration(store, id);
+    return copyGet(store, 'SELECT * FROM tasks WHERE id=?', id);
   };
 
   return { store, now, seedTask };
@@ -77,8 +77,8 @@ test('extractLinkedIssueNumbers parses GitHub closing keywords accurately and ig
   assert.deepEqual(extractLinkedIssueNumbers('', 'acme/demo'), []);
 });
 
-test('idle repository keeps pull_request.opened fast path with zero linked-Issue events and no repository_active_work', t => {
-  const { store } = createStore(t);
+test('idle repository keeps pull_request.opened fast path with zero linked-Issue events and no repository_active_work', async t => {
+  const { store } = await createStore(t);
   const pr50 = {
     number: 50,
     state: 'open',
@@ -91,36 +91,33 @@ test('idle repository keeps pull_request.opened fast path with zero linked-Issue
     html_url: 'https://github.com/acme/demo/pull/50',
   };
 
-  assert.equal(queueWebhook(store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: pr50,
   }, 'deliv-idle-1'), 1);
 
-  const events = store.all('SELECT * FROM dispatch_events ORDER BY rowid');
+  const events = copyAll(store, 'SELECT * FROM dispatch_events ORDER BY rowid');
   assert.equal(events.length, 1);
   assert.equal(events[0].type, 'pull_request.opened');
   const facts = JSON.parse(events[0].facts);
   assert.equal(facts.repository_active_work, undefined);
 
-  const ctx = dispatchContext(store, events[0]);
-  const ruled = ruleDecision(store, ctx, () => true);
+  const ctx = await dispatchContext(store, events[0]);
+  const ruled = await ruleDecision(store, ctx, () => true);
   assert.equal(ruled?.decision, 'create');
   assert.equal(ruled?.role, null);
   assert.deepEqual(ruled?.writes, ['review']);
 });
 
-test('human PR linking an Issue with active dev task or open bot PR emits idempotent issue.linked_pull_request to Issue thread while keeping PR review fast path', t => {
-  const { store, now, seedTask } = createStore(t);
-  seedTask('dev-12', { status: 'running', objectNumber: 12, target: { type: 'issue', number: 12 }, summary: 'Implement Issue #12' });
-  seedTask('dev-15', { status: 'pr_opened', objectNumber: 15, target: { type: 'issue', number: 15 }, summary: 'Implement Issue #15' });
-  store.run("INSERT INTO bot_pull_requests VALUES('101',30,'pr-30','999','101','bot/issue-15',?,'dev-15',0)", HEAD_BOT);
-  store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
-     VALUES('101',30,'open',0,'main',?,'Bot fix for #15','https://github.com/acme/demo/pull/30',?)`,
-    HEAD_BOT, now,
-  );
-  assert.equal(isBotPrOpen(store, '101', 30), true);
+test('human PR linking an Issue with active dev task or open bot PR emits idempotent issue.linked_pull_request to Issue thread while keeping PR review fast path', async t => {
+  const { store, now, seedTask } = await createStore(t);
+  await seedTask('dev-12', { status: 'running', objectNumber: 12, target: { type: 'issue', number: 12 }, summary: 'Implement Issue #12' });
+  await seedTask('dev-15', { status: 'pr_opened', objectNumber: 15, target: { type: 'issue', number: 15 }, summary: 'Implement Issue #15' });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',30,'pr-30','999','101','bot/issue-15',?,'dev-15',0)", HEAD_BOT);
+  await seed(store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
+     VALUES('101',30,'open',0,'main',?,'Bot fix for #15','https://github.com/acme/demo/pull/30',?)`, HEAD_BOT, now);
+  assert.equal(await isBotPrOpen(store, '101', 30), true);
 
   // Draft PR must NOT emit linked-Issue event yet.
   const draftPr = {
@@ -134,33 +131,33 @@ test('human PR linking an Issue with active dev task or open bot PR emits idempo
     user: { id: 5, login: 'alice' },
     html_url: 'https://github.com/acme/demo/pull/50',
   };
-  assert.equal(queueWebhook(store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: draftPr,
   }, 'deliv-draft'), 0);
-  assert.equal(store.all("SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 0);
+  assert.equal(copyAll(store, "SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 0);
 
   // Ready for review emits BOTH pull_request.opened (with repository_active_work) AND issue.linked_pull_request for #12 and #15.
   const readyPr = { ...draftPr, draft: false };
-  assert.equal(queueWebhook(store, '101', 'pull_request', {
+  assert.equal(await queueWebhook(store, '101', 'pull_request', {
     action: 'ready_for_review',
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: readyPr,
   }, 'deliv-ready'), 3);
 
-  const prOpened = store.get("SELECT * FROM dispatch_events WHERE type='pull_request.opened' AND state='pending'");
+  const prOpened = copyGet(store, "SELECT * FROM dispatch_events WHERE type='pull_request.opened' AND state='pending'");
   assert.ok(prOpened);
   const prFacts = JSON.parse(prOpened.facts);
   assert.equal(prFacts.repository_active_work.active_development_tasks.length, 1);
   assert.equal(prFacts.repository_active_work.open_bot_pull_requests.length, 1);
-  assert.equal(ruleDecision(store, dispatchContext(store, prOpened), () => true)?.decision, 'create', 'PR review fast path stays intact');
+  assert.equal((await ruleDecision(store, await dispatchContext(store, prOpened), () => true))?.decision, 'create', 'PR review fast path stays intact');
 
-  const linked = store.all("SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request' ORDER BY object_number");
+  const linked = copyAll(store, "SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request' ORDER BY object_number");
   assert.equal(linked.length, 2);
   assert.equal(linked[0].thread_key, '101:issue:12');
   assert.equal(linked[1].thread_key, '101:issue:15');
-  assert.equal(ruleDecision(store, dispatchContext(store, linked[0]), () => true), null, 'issue.linked_pull_request goes to Issue Manager, not standing rule');
+  assert.equal(await ruleDecision(store, await dispatchContext(store, linked[0]), () => true), null, 'issue.linked_pull_request goes to Issue Manager, not standing rule');
   assert.equal(JSON.parse(linked[0].merge).head, null, 'merge.head must stay null so continue_task never moves bot PR head to human PR head');
   const facts12 = JSON.parse(linked[0].facts);
   assert.equal(facts12.linked_pull_request.number, 50);
@@ -169,18 +166,18 @@ test('human PR linking an Issue with active dev task or open bot PR emits idempo
   assert.equal(facts15.open_bot_pull_requests[0].number, 30);
 
   // Editing PR body without new linked Issues deduplicates cleanly; adding a new closing keyword emits once.
-  seedTask('dev-18', { status: 'queued', objectNumber: 18, target: { type: 'issue', number: 18 }, summary: 'Implement Issue #18' });
-  assert.equal(queueWebhook(store, '101', 'pull_request', {
+  await seedTask('dev-18', { status: 'queued', objectNumber: 18, target: { type: 'issue', number: 18 }, summary: 'Implement Issue #18' });
+  assert.equal(await queueWebhook(store, '101', 'pull_request', {
     action: 'edited',
     changes: { body: { from: readyPr.body } },
     sender: { type: 'User', login: 'alice', id: 5 },
     pull_request: { ...readyPr, body: 'Fixes #12, Closes #15, Resolves #18' },
   }, 'deliv-edit'), 2); // 1 new issue.linked_pull_request (#18) + 1 pull_request.updated (#50)
-  assert.equal(store.all("SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 3);
+  assert.equal(copyAll(store, "SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 3);
 
   // Bot's own PR opening never triggers issue.linked_pull_request.
-  store.run("INSERT INTO bot_pull_requests VALUES('101',31,'pr-31','999','101','bot/issue-12',?,'dev-12',0)", HEAD_BOT);
-  assert.equal(queueWebhook(store, '101', 'pull_request', {
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',31,'pr-31','999','101','bot/issue-12',?,'dev-12',0)", HEAD_BOT);
+  assert.equal(await queueWebhook(store, '101', 'pull_request', {
     action: 'opened',
     sender: { type: 'Bot', login: 'launchpad[bot]', id: 999 },
     pull_request: {
@@ -189,29 +186,23 @@ test('human PR linking an Issue with active dev task or open bot PR emits idempo
       user: { id: 999, login: 'launchpad[bot]' },
     },
   }, 'deliv-bot-own'), 0);
-  assert.equal(store.all("SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 3);
+  assert.equal(copyAll(store, "SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request'").length, 3);
 });
 
-test('validateReviewDelivery and emitReviewOverlapEvents validate implicit overlap and route to matching Issue or standalone bot PR thread', t => {
-  const { store, now, seedTask } = createStore(t);
-  seedTask('dev-40', { status: 'pr_opened', objectNumber: 40, target: { type: 'issue', number: 40 }, summary: 'Issue #40 dev' });
-  store.run("INSERT INTO bot_pull_requests VALUES('101',41,'pr-41','999','101','bot/issue-40',?,'dev-40',0)", HEAD_BOT);
-  store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
-     VALUES('101',41,'open',0,'main',?,'Bot PR #41','https://github.com/acme/demo/pull/41',?)`,
-    HEAD_BOT, now,
-  );
+test('validateReviewDelivery and emitReviewOverlapEvents validate implicit overlap and route to matching Issue or standalone bot PR thread', async t => {
+  const { store, now, seedTask } = await createStore(t);
+  await seedTask('dev-40', { status: 'pr_opened', objectNumber: 40, target: { type: 'issue', number: 40 }, summary: 'Issue #40 dev' });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',41,'pr-41','999','101','bot/issue-40',?,'dev-40',0)", HEAD_BOT);
+  await seed(store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
+     VALUES('101',41,'open',0,'main',?,'Bot PR #41','https://github.com/acme/demo/pull/41',?)`, HEAD_BOT, now);
   // Standalone bot PR without root issue
-  seedTask('standalone-dev', { status: 'pr_opened', objectNumber: null, target: { type: 'branch', ref: 'main' }, summary: 'Standalone dev' });
-  store.run("INSERT INTO bot_pull_requests VALUES('101',42,'pr-42','999','101','bot/standalone',?,'standalone-dev',0)", HEAD_BOT);
-  store.run(
-    `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
-     VALUES('101',42,'open',0,'main',?,'Standalone Bot PR #42','https://github.com/acme/demo/pull/42',?)`,
-    HEAD_BOT, now,
-  );
+  await seedTask('standalone-dev', { status: 'pr_opened', objectNumber: null, target: { type: 'branch', ref: 'main' }, summary: 'Standalone dev' });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',42,'pr-42','999','101','bot/standalone',?,'standalone-dev',0)", HEAD_BOT);
+  await seed(store, `INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,head_sha,title,html_url,updated_at)
+     VALUES('101',42,'open',0,'main',?,'Standalone Bot PR #42','https://github.com/acme/demo/pull/42',?)`, HEAD_BOT, now);
 
-  const reviewTask = seedTask('rev-60', { status: 'running', objectNumber: 60, target: { type: 'pr', number: 60, ref: HEAD_B }, headSha: HEAD_B, writes: ['review'] });
-  assert.equal(hasRepositoryActiveWork(queryRepositoryActiveWork(store, '101', 60)), true);
+  const reviewTask = await seedTask('rev-60', { status: 'running', objectNumber: 60, target: { type: 'pr', number: 60, ref: HEAD_B }, headSha: HEAD_B, writes: ['review'] });
+  assert.equal(hasRepositoryActiveWork(await queryRepositoryActiveWork(store, '101', 60)), true);
 
   // Validation rejects invalid overlapping_work shapes and accepts valid ones.
   assert.equal(validateReviewDelivery(reviewTask, { summary: 'Ok', overlapping_work: [{ reason: 'missing ref' }] }).ok, false);
@@ -231,11 +222,11 @@ test('validateReviewDelivery and emitReviewOverlapEvents validate implicit overl
     target: { type: 'pr', number: 60 },
     object: { number: 60, state: 'open', draft: false, title: 'Parser edge case fix', body: 'No Closes keyword', head: { sha: HEAD_B, ref: 'fix/edge' }, base: { ref: 'main' }, user: { login: 'bob' }, html_url: 'https://github.com/acme/demo/pull/60' },
   };
-  assert.equal(emitReviewOverlapEvents(store, reviewTask, pr60Input, valid.value.overlapping_work), 2);
+  assert.equal(await emitReviewOverlapEvents(store, reviewTask, pr60Input, valid.value.overlapping_work), 2);
   // Repeating emits 0 (idempotent)
-  assert.equal(emitReviewOverlapEvents(store, reviewTask, pr60Input, valid.value.overlapping_work), 0);
+  assert.equal(await emitReviewOverlapEvents(store, reviewTask, pr60Input, valid.value.overlapping_work), 0);
 
-  const emitted = store.all("SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request' ORDER BY thread_key");
+  const emitted = copyAll(store, "SELECT * FROM dispatch_events WHERE type='issue.linked_pull_request' ORDER BY thread_key");
   assert.equal(emitted.length, 2);
   assert.deepEqual(emitted.map(e => e.thread_key), ['101:issue:40', '101:pr:42']);
   assert.equal(JSON.parse(emitted[0].facts).linked_pull_request.matched_by, 'review_overlap');

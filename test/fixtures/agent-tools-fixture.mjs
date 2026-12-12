@@ -382,9 +382,11 @@ export async function startMockToolUpstream(t, arch = 'x64') {
         return;
       }
       const item = codexVersions.get(codexDlMatch[1]);
-      beforeCodexDownload?.(codexDlMatch[1]);
-      res.writeHead(200, { 'content-type': 'application/gzip' });
-      res.end(item.tar);
+      // The hook may be async (a run admitted in PostgreSQL): the download answers once it is done.
+      Promise.resolve(beforeCodexDownload?.(codexDlMatch[1])).then(() => {
+        res.writeHead(200, { 'content-type': 'application/gzip' });
+        res.end(item.tar);
+      }, error => { res.writeHead(500); res.end(String(error)); });
       return;
     }
 

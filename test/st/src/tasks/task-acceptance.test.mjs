@@ -9,6 +9,8 @@ import { historyData } from '../../../../dist/storage/payloads.js';
 import { evaluateDelivery, acceptanceContextFiles, shouldRunQa, deterministicCandidateIssues } from '../../../../dist/tasks/acceptance.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 const pass={outcome:'pass',reason:'Raw artifact meets the requested contract',gaps:[],residuals:[],core_complete:true,required_evidence_complete:true,acceptable_risk:true};
 async function fixture(t,respond){
  const requests=[];
@@ -16,13 +18,13 @@ async function fixture(t,respond){
  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>{server.close(r);server.closeAllConnections();}));
  const h=await harness(t),{admin}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
  // These cases drive QA in process against stub checkouts; the default Pi backend has its own coverage.
- scriptedRoles(h.store,'101');
+ await scriptedRoles(h.store,'101');
  const m=(await admin('/api/models','POST',{repository_id:'101',api_url:`http://127.0.0.1:${server.address().port}/v1`,model_name:'fixture',api_key:'fixture-model-credential'})).value.model;
  await admin('/api/repositories/101/policy','PATCH',{model_id:m.id});
- h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,messages) VALUES('delivery','101','review.issue','running','Report actual observations',?)",JSON.stringify([{role:'assistant',content:'PRIVATE_EXECUTOR_CONVERSATION_SENTINEL'}]));
- const records=new TaskRecords(h.store);records.contract('delivery',{goal:'Report actual observations',scope:['report'],criteria:['Read artifact and verify its observed contents'],endpoint:'report',source:'request'});
- records.submit('delivery',[{kind:'report',reference:'report.md',version:'v1',content:'Executor claims verified'}],[{source:'executor',version:'v1',verified:false,result:'self-reported success'}],{summary:'claim'});
- const task=h.store.get("SELECT * FROM tasks WHERE id='delivery'");return {h,admin,records,task,requests};
+ await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,messages) VALUES('delivery','101','review.issue','running','Report actual observations',?)",JSON.stringify([{role:'assistant',content:'PRIVATE_EXECUTOR_CONVERSATION_SENTINEL'}]));
+ const records=new TaskRecords(h.store);await records.contract('delivery',{goal:'Report actual observations',scope:['report'],criteria:['Read artifact and verify its observed contents'],endpoint:'report',source:'request'});
+ await records.submit('delivery',[{kind:'report',reference:'report.md',version:'v1',content:'Executor claims verified'}],[{source:'executor',version:'v1',verified:false,result:'self-reported success'}],{summary:'claim'});
+ const task=copyGet(h.store, "SELECT * FROM tasks WHERE id='delivery'");return {h,admin,records,task,requests};
 }
 test('real evaluator starts fresh, can inspect raw artifacts, records separate model cost and exposes no publication tools',async t=>{
  const f=await fixture(t,(body,n)=>n===1?{role:'assistant',content:null,tool_calls:[{id:'read1',type:'function',function:{name:'read_file',arguments:JSON.stringify({path:'report.md'})}}]}:{role:'assistant',content:JSON.stringify(pass)});
@@ -31,8 +33,8 @@ test('real evaluator starts fresh, can inspect raw artifacts, records separate m
  assert.equal(verdict.outcome,'pass');assert.equal(reads[0].path,'report.md');
  assert.equal(f.requests[0].messages.length,2);assert.ok(!JSON.stringify(f.requests).includes('PRIVATE_EXECUTOR_CONVERSATION_SENTINEL'));
  assert.deepEqual(f.requests[0].tools.map(t=>t.function.name),['read_evidence','read_task_history','read_file','search_project_memory','read_project_memory','submit_acceptance','read_tool_result','submit_feedback','list_project_secrets']);
- assert.equal(f.h.store.get("SELECT count(*) n FROM task_history WHERE type='acceptance_evidence'").n,1);
- assert.equal(f.h.store.get('SELECT count(*) n FROM model_requests WHERE task_id=?',f.task.id).n,2);
+ assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_history WHERE type='acceptance_evidence'").n,1);
+ assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM model_requests WHERE task_id=?',f.task.id).n,2);
 });
 test('QA receives the actual Issue source path and reads the original behind a derived summary',async t=>{
  const f=await fixture(t,(body,n)=>{
@@ -41,14 +43,14 @@ test('QA receives the actual Issue source path and reads the original behind a d
   assert.match(input.requirements_instruction,/condensed summary/);
   return n===1?{role:'assistant',content:null,tool_calls:[{id:'source',type:'function',function:{name:'read_file',arguments:JSON.stringify({path:input.context_files[0]})}}]}:{role:'assistant',content:JSON.stringify({...pass,outcome:'return',reason:'Original FR3 requires normalized bounds',gaps:['min>max must yield the minimum depth'],core_complete:false})};
  });
- f.h.store.run("UPDATE tasks SET input=? WHERE id=?",JSON.stringify({context:{context_files:[{path:'../context/object.json',content:'Full original request'},{path:'../context/comments.json',content:'Comments'}]}}),f.task.id);
- f.task.input=f.h.store.get('SELECT input FROM tasks WHERE id=?',f.task.id).input;
- f.h.store.run('UPDATE task_records SET contract=? WHERE task_id=?',JSON.stringify({...f.records.get(f.task.id).contract,completeness:'derived_from_source'}),f.task.id);
+ await seed(f.h.store, "UPDATE tasks SET input=? WHERE id=?",JSON.stringify({context:{context_files:[{path:'../context/object.json',content:'Full original request'},{path:'../context/comments.json',content:'Comments'}]}}),f.task.id);
+ f.task.input=copyGet(f.h.store, 'SELECT input FROM tasks WHERE id=?',f.task.id).input;
+ await seed(f.h.store, 'UPDATE task_records SET contract=? WHERE task_id=?',JSON.stringify({...(await f.records.get(f.task.id)).contract,completeness:'derived_from_source'}),f.task.id);
  const paths=[];
  const result=await evaluateDelivery(f.h.store,f.task,{call:async(_key,r)=>{paths.push(r.path);return {content:JSON.stringify({body:'FR3: min>max yields [min,min]'})};}},new Redactor(),async()=>{},false);
  assert.equal(result.outcome,'return');assert.deepEqual(paths,['../context/object.json']);
- const evidence=f.h.store.all("SELECT type,data FROM task_history WHERE task_id=? AND type='acceptance_evidence'",f.task.id);
- assert.equal(evidence.filter(row=>JSON.parse(historyData(f.h.store,row)).arguments?.path==='../context/object.json').length,1);
+ const evidence=copyAll(f.h.store, "SELECT type,data FROM task_history WHERE task_id=? AND type='acceptance_evidence'",f.task.id);
+ assert.equal((await Promise.all(evidence.map(async row=>JSON.parse(await historyData(f.h.store,row)).arguments?.path))).filter(path=>path==='../context/object.json').length,1);
 });
 test('QA source paths support existing nested indexes and legacy/parent file maps without numeric filenames',()=>{
  assert.deepEqual(acceptanceContextFiles({context_files:{'request.md':'original'},context:{context_files:[{path:'../context/object.json'},'../context/comments.json']}},{context_files:{'parent.md':'source','object.json':'duplicate'}}),['../context/request.md','../context/object.json','../context/comments.json','../context/parent.md']);
@@ -58,7 +60,7 @@ test('the evaluator gets a bounded candidate: a workspace file list and old evid
  // Production: a files artifact listing 9,500 files (1.5 MB) put the evaluator's first request over 2 MiB.
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
  const evidence=Array.from({length:109},(_,i)=>({source:'task_log:'+i,version:'v'+i,verified:true,result:{type:'tool',name:'run_command',output:'command output '.repeat(200)}}));
- f.records.submit('delivery',[{kind:'report',reference:'report.md',version:'v2',content:'Executor claims verified'},
+ await f.records.submit('delivery',[{kind:'report',reference:'report.md',version:'v2',content:'Executor claims verified'},
    {kind:'files',reference:'workspace:w',version:'t1',content:{files:Array.from({length:12000},(_,i)=>({path:'src/file-'+i+'.ts',sha:'a'.repeat(40),size:i})),local_sha:'b'.repeat(40),base_sha:'c'.repeat(40)}}],evidence,{summary:'claim'});
  const verdict=await evaluateDelivery(f.h.store,f.task,{call:async()=>({content:'Actual observed artifact'})},new Redactor(),async()=>{},false);
  assert.equal(verdict.outcome,'pass');
@@ -73,9 +75,9 @@ test('an evaluator outage is recoverable infrastructure failure, does not reject
  // An outage that outlasts the transport's five retries (six requests).
  const f=await fixture(t,(_b,n)=>n<=6?{status:503}:{role:'assistant',content:JSON.stringify(pass)});
  await assert.rejects(evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{}),{code:'model_http_503',state:'retry_wait'});
- assert.equal(f.records.get(f.task.id).acceptance,null);assert.equal(f.records.get(f.task.id).rounds,0);
- const verdict=await evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{});const c=f.records.get(f.task.id).candidate;f.records.decide(f.task.id,c.id,c.revision,verdict);
- assert.equal(f.records.get(f.task.id).progress.status,'completed');
+ assert.equal((await f.records.get(f.task.id)).acceptance,null);assert.equal((await f.records.get(f.task.id)).rounds,0);
+ const verdict=await evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{});const c=(await f.records.get(f.task.id)).candidate;await f.records.decide(f.task.id,c.id,c.revision,verdict);
+ assert.equal((await f.records.get(f.task.id)).progress.status,'completed');
 });
 test('a self report without required raw evidence is insufficient, and malformed passing verdict is rejected',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify({...pass,outcome:'insufficient_evidence',required_evidence_complete:false,gaps:['Read raw artifact before accepting']})}));
@@ -87,25 +89,25 @@ test('ordinary request API validates contracts, creates structured tasks and enf
  const user={id:'u',role:'project_admin',repositories:['101'],username:'u',csrf:'csrf'};
  const body={repository_id:'101',request:'Inspect the current code',contract:{goal:'Inspect current code',scope:['report'],criteria:['Cite actual paths'],endpoint:'report'}};
  const result=await engine.api(user,'POST',new URL('http://local/api/tasks'),body);
- assert.equal(new TaskRecords(f.h.store).get(result.id).contract.completeness,'explicit');
+ assert.equal((await new TaskRecords(f.h.store).get(result.id)).contract.completeness,'explicit');
  await assert.rejects(engine.api({...user,repositories:[]},'POST',new URL('http://local/api/tasks'),body),{code:'repository_forbidden'});
  await assert.rejects(engine.api(user,'POST',new URL('http://local/api/tasks'),{...body,contract:{goal:'Missing criteria'}}),{code:'invalid_task_contract'});
- assert.equal(f.h.store.get('SELECT count(*) n FROM tasks').n,2);
+ assert.equal(copyGet(f.h.store, 'SELECT count(*) n FROM tasks').n,2);
 });
 
 test('human contract revision resumes a paused task, preserves history and rejects stale or published rewrites',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
  const engine=new TaskEngine(f.h.store,{call:async()=>null});engine.tick=()=>{};
  const user={id:'u',role:'project_admin',repositories:['101'],username:'u',csrf:'csrf'};
- const c=f.records.get('delivery').candidate;
- f.records.decide('delivery',c.id,c.revision,{...pass,outcome:'needs_human',core_complete:false,gaps:['Decide report scope']});
+ const c=(await f.records.get('delivery')).candidate;
+ await f.records.decide('delivery',c.id,c.revision,{...pass,outcome:'needs_human',core_complete:false,gaps:['Decide report scope']});
  const contract={goal:'Use the clarified scope',scope:['report'],criteria:['Cite the decided source'],endpoint:'report'};
  const url=new URL('http://local/api/tasks/delivery/contract');
  const result=await engine.api(user,'PATCH',url,{expected_revision:c.revision,contract});
  assert.equal(result.task.progress.status,'queued');assert.equal(result.task.contract.goal,contract.goal);assert.equal(result.task.candidate,null);
- assert.ok(f.h.store.get("SELECT 1 FROM task_history WHERE task_id='delivery' AND type='acceptance'"));
+ assert.ok(copyGet(f.h.store, "SELECT 1 FROM task_history WHERE task_id='delivery' AND type='acceptance'"));
  await assert.rejects(engine.api(user,'PATCH',url,{expected_revision:c.revision,contract}),{code:'task_revision_changed'});
- f.h.store.run("INSERT INTO github_effects VALUES('effect','delivery','comment','{}','sent','{}','marker')");
+ await seed(f.h.store, "INSERT INTO github_effects VALUES('effect','delivery','comment','{}','sent','{}','marker')");
  await assert.rejects(engine.api(user,'PATCH',url,{expected_revision:result.task.revision,contract}),{code:'task_contract_after_publication'});
 });
 test('project context API persists sourced facts, rejects lost updates and checks access',async t=>{
@@ -119,12 +121,12 @@ test('project context API persists sourced facts, rejects lost updates and check
 
 test('failed verifier preparation is released and leaves no passing decision',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- f.h.store.run("UPDATE tasks SET workspace_id=?,generation=1,input=? WHERE id=?",'a'.repeat(48),JSON.stringify({snapshot_tree:'b'.repeat(40)}),f.task.id);
- const task=f.h.store.get('SELECT * FROM tasks WHERE id=?',f.task.id);
- f.records.submit(f.task.id,[{kind:'report',reference:'candidate',version:'v1',content:'claim'}],[],{summary:'claim'});
+ await seed(f.h.store, "UPDATE tasks SET workspace_id=?,generation=1,input=? WHERE id=?",'a'.repeat(48),JSON.stringify({snapshot_tree:'b'.repeat(40)}),f.task.id);
+ const task=copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?',f.task.id);
+ await f.records.submit(f.task.id,[{kind:'report',reference:'candidate',version:'v1',content:'claim'}],[],{summary:'claim'});
  const workspace={task,call:async()=>({error:'injected snapshot failure'}),log:()=>{}};
  await assert.rejects(evaluateDelivery(f.h.store,task,workspace,new Redactor(),async()=>{}),{code:'acceptance_snapshot_unavailable'});
- assert.equal(f.records.get(f.task.id).acceptance,null);
+ assert.equal((await f.records.get(f.task.id)).acceptance,null);
 });
 
 test('only a trusted runtime budget can raise provider output tokens; model request fields remain bounded',async t=>{
@@ -139,9 +141,9 @@ test('only a trusted runtime budget can raise provider output tokens; model requ
 
 test('evaluateDelivery ignores legacy policies.test_command and still blocks deterministic preflight issues without model calls',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- f.h.store.run("UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");f.task.workspace_id='a'.repeat(48);f.task.generation=1;
+ await seed(f.h.store, "UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");f.task.workspace_id='a'.repeat(48);f.task.generation=1;
  // 1. Clean candidate passes QA without ever running legacy policies.test_command or leaking it into the QA prompt.
- f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40)}}],[],{});
+ await f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40)}}],[],{});
  const calls=[],workspace={task:f.task,call:async(_k,request)=>{calls.push(request);return request.type==='workspace_command'?{exit_code:1,output:'legacy policy command must never run'}:{tree_sha:'b'.repeat(40)};},log:()=>{}};
  const passed=await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{});
  assert.equal(passed.outcome,'pass');assert.equal(passed.pass,true);
@@ -151,13 +153,13 @@ test('evaluateDelivery ignores legacy policies.test_command and still blocks det
 
  // 2. Deterministic safety preflight (dirty files / conflict markers) still returns immediately with 0 model calls.
  const unsafe=await fixture(t,()=>({role:'assistant',content:JSON.stringify(pass)}));
- unsafe.h.store.run("UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");unsafe.task.workspace_id='a'.repeat(48);unsafe.task.generation=1;
- unsafe.records.submit(unsafe.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40),snapshot_files:[],files:[{path:'.env.production',sha:'1'.repeat(40)}]}}],[],{});
+ await seed(unsafe.h.store, "UPDATE policies SET test_command='exit 1' WHERE repository_id='101'");unsafe.task.workspace_id='a'.repeat(48);unsafe.task.generation=1;
+ await unsafe.records.submit(unsafe.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),tree_sha:'b'.repeat(40),snapshot_files:[],files:[{path:'.env.production',sha:'1'.repeat(40)}]}}],[],{});
  const blocked=await evaluateDelivery(unsafe.h.store,unsafe.task,{task:unsafe.task,call:async()=>({}),log:()=>{}},new Redactor(),async()=>{});
  assert.equal(blocked.outcome,'return');assert.equal(blocked.pass,false);assert.match(blocked.gaps[0],/\.env\.production/);assert.equal(unsafe.requests.length,0);
- const c=unsafe.records.get(unsafe.task.id).candidate;unsafe.records.decide(unsafe.task.id,c.id,c.revision,blocked);
- const final=unsafe.h.store.get("SELECT run_id,caused_by FROM task_history WHERE task_id=? AND type='acceptance' ORDER BY id DESC LIMIT 1",unsafe.task.id);
- const verification=unsafe.h.store.get("SELECT id FROM task_runs WHERE task_id=? AND kind='verification' ORDER BY rowid DESC LIMIT 1",unsafe.task.id);
+ const c=(await unsafe.records.get(unsafe.task.id)).candidate;await unsafe.records.decide(unsafe.task.id,c.id,c.revision,blocked);
+ const final=copyGet(unsafe.h.store, "SELECT run_id,caused_by FROM task_history WHERE task_id=? AND type='acceptance' ORDER BY id DESC LIMIT 1",unsafe.task.id);
+ const verification=copyGet(unsafe.h.store, "SELECT id FROM task_runs WHERE task_id=? AND kind='verification' ORDER BY rowid DESC LIMIT 1",unsafe.task.id);
  assert.equal(final.run_id,verification.id);assert.equal(JSON.parse(final.caused_by).length,1);
 });
 
@@ -165,7 +167,7 @@ test('lightweight QA runs verification commands in-place inside the shared task 
  const source='a'.repeat(48),calls=[];
  const f=await fixture(t,(_body,n)=>n===1?{role:'assistant',content:null,tool_calls:[{id:'command1',type:'function',function:{name:'run_command',arguments:JSON.stringify({command:'cat /workspace/tasks/'+source+'/repo/report.md'})}}]}:{role:'assistant',content:null,tool_calls:[{id:'done',type:'function',function:{name:'submit_acceptance',arguments:JSON.stringify({pass:true,issues:[]})}}]});
  f.task.workspace_id=source;f.task.generation=1;
- f.records.submit(f.task.id,[{kind:'files',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40)}}],[],{});
+ await f.records.submit(f.task.id,[{kind:'files',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40)}}],[],{});
  const workspace={task:f.task,store:f.h.store,call:async(_k,request)=>{calls.push({...request,workspace_id:source});return request.type==='workspace_command'?{exit_code:0,output:'shared report'}:{tree_sha:'b'.repeat(40)};},log:()=>{}};
  const verdict=await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{});
  assert.equal(verdict.outcome,'pass');assert.equal(verdict.pass,true);
@@ -182,19 +184,19 @@ test('verdict format repair keeps fresh inspection evidence and does not rerun s
  });
  let reads=0;const result=await evaluateDelivery(f.h.store,f.task,{call:async()=>{reads++;return {content:'Actual report'};}},new Redactor(),async()=>{});
  assert.equal(result.outcome,'pass');assert.equal(reads,1);assert.equal(f.requests.length,3);
- assert.equal(f.h.store.get("SELECT count(*) n FROM task_history WHERE type='acceptance_format_error'").n,1);
- assert.equal(f.h.store.get("SELECT count(*) n FROM task_history WHERE type='acceptance_fault'").n,0);
- assert.equal(f.records.get(f.task.id).acceptance,null,'format repair cannot finalize delivery');
+ assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_history WHERE type='acceptance_format_error'").n,1);
+ assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_history WHERE type='acceptance_fault'").n,0);
+ assert.equal((await f.records.get(f.task.id)).acceptance,null,'format repair cannot finalize delivery');
 });
 test('format feedback can correct an invalid pass into a truthful return instead of relaxing core conditions',async t=>{
  const f=await fixture(t,(_body,n)=>({role:'assistant',content:JSON.stringify(n===1?{pass:true,issues:['Missing test']}:{pass:false,issues:['A required behavior is absent']})}));
  const result=await evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{});
- assert.equal(result.outcome,'return');assert.equal(result.pass,false);assert.deepEqual(result.issues,['A required behavior is absent']);assert.equal(f.requests.length,2);assert.equal(f.records.get(f.task.id).acceptance,null);
+ assert.equal(result.outcome,'return');assert.equal(result.pass,false);assert.deepEqual(result.issues,['A required behavior is absent']);assert.equal(f.requests.length,2);assert.equal((await f.records.get(f.task.id)).acceptance,null);
 });
 test('text without a structured verdict exhausts each lightweight QA 6-turn budget and reports repeated faults',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:'{}'}));
  for(let i=0;i<3;i++)await assert.rejects(evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{}),{code:i===2?'acceptance_unavailable':'acceptance_output_invalid'});
- assert.equal(f.requests.length,18);assert.equal(f.records.get(f.task.id).rounds,0);assert.equal(f.records.get(f.task.id).acceptance,null);
+ assert.equal(f.requests.length,18);assert.equal((await f.records.get(f.task.id)).rounds,0);assert.equal((await f.records.get(f.task.id)).acceptance,null);
 });
 
 test('typed acceptance submission repairs schema errors while preserving a real core gap',async t=>{
@@ -202,7 +204,7 @@ test('typed acceptance submission repairs schema errors while preserving a real 
  const verdict=await evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{});
  assert.equal(verdict.outcome,'return');assert.equal(verdict.core_complete,false);assert.equal(f.requests.length,2);
  assert.ok(f.requests[1].messages.some(m=>m.role==='tool'&&m.content.includes('invalid_submission')));
- assert.equal(f.records.get(f.task.id).acceptance,null);
+ assert.equal((await f.records.get(f.task.id)).acceptance,null);
 });
 test('a fresh evaluation reuses hash-addressed raw verification only for the same candidate and revision',async t=>{
  const {readEvidence,previousVerificationEvidence}=await import('../../../../dist/tasks/evidence.js');
@@ -216,21 +218,21 @@ test('a fresh evaluation reuses hash-addressed raw verification only for the sam
  let reads=0;const workspace={call:async()=>{reads++;return {content:'Raw previously observed report',version:'report-v1'};}};
  await assert.rejects(evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{}),{code:'model_http_503'});
  assert.equal((await evaluateDelivery(f.h.store,f.task,workspace,new Redactor(),async()=>{})).outcome,'pass');assert.equal(reads,1);
- const candidate=f.records.get(f.task.id).candidate,prior=previousVerificationEvidence(f.h.store,f.task.id,candidate);assert.equal(prior.length,1);
- const raw=readEvidence(f.h.store,f.task.id,candidate,{source:prior[0].source});assert.equal(raw.verification_candidate,candidate.id);assert.equal(raw.historical,true);assert.equal(raw.version,'report-v1');
- const next=f.records.submit(f.task.id,[{kind:'report',reference:'report.md',version:'v2',content:'New candidate'}],[],{});
- assert.equal(previousVerificationEvidence(f.h.store,f.task.id,next).length,0);assert.equal(readEvidence(f.h.store,f.task.id,next,{source:prior[0].source}).error,'evidence_not_offered');
+ const candidate=(await f.records.get(f.task.id)).candidate,prior=await previousVerificationEvidence(f.h.store,f.task.id,candidate);assert.equal(prior.length,1);
+ const raw=await readEvidence(f.h.store,f.task.id,candidate,{source:prior[0].source});assert.equal(raw.verification_candidate,candidate.id);assert.equal(raw.historical,true);assert.equal(raw.version,'report-v1');
+ const next=await f.records.submit(f.task.id,[{kind:'report',reference:'report.md',version:'v2',content:'New candidate'}],[],{});
+ assert.equal((await previousVerificationEvidence(f.h.store,f.task.id,next)).length,0);assert.equal((await readEvidence(f.h.store,f.task.id,next,{source:prior[0].source})).error,'evidence_not_offered');
 });
 test('an unfinished evaluation is an infrastructure fault, never evidence insufficiency or a business rejection',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:null,tool_calls:[{id:'unfinished',type:'function',function:{name:'submit_acceptance',arguments:JSON.stringify({...pass,outcome:'evaluation_incomplete',reason:'Verification budget cannot finish the judgment',core_complete:false})}}]}));
  for(let i=0;i<3;i++)await assert.rejects(evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{}),{code:i===2?'acceptance_unavailable':'acceptance_budget_exhausted'});
- assert.equal(f.requests.length,3);assert.equal(f.records.get(f.task.id).rounds,0);assert.equal(f.records.get(f.task.id).acceptance,null);
- assert.equal(f.h.store.get("SELECT count(*) n FROM task_history WHERE type='acceptance_fault'").n,3);
+ assert.equal(f.requests.length,3);assert.equal((await f.records.get(f.task.id)).rounds,0);assert.equal((await f.records.get(f.task.id)).acceptance,null);
+ assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_history WHERE type='acceptance_fault'").n,3);
 });
 test('#769/#1121 QA of a report pins the report\'s source in place without cloning workspace_acceptance',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify({pass:true,issues:[]})}));
- f.h.store.run("UPDATE tasks SET workspace_id=?,input=? WHERE id='delivery'",'c'.repeat(48),JSON.stringify({snapshot_tree:'b'.repeat(40)}));
- const task=f.h.store.get("SELECT * FROM tasks WHERE id='delivery'"),calls=[];
+ await seed(f.h.store, "UPDATE tasks SET workspace_id=?,input=? WHERE id='delivery'",'c'.repeat(48),JSON.stringify({snapshot_tree:'b'.repeat(40)}));
+ const task=copyGet(f.h.store, "SELECT * FROM tasks WHERE id='delivery'"),calls=[];
  const workspace=state=>({task,store:f.h.store,plannedWorktree:()=>({state}),log:()=>{},call:async(_key,request)=>{calls.push([state,request.type]);return request.type==='workspace_source'?{local_sha:'a'.repeat(40),tree_sha:'b'.repeat(40)}:{tree_sha:'b'.repeat(40)};}});
  assert.equal((await evaluateDelivery(f.h.store,task,workspace('planned'),new Redactor(),async()=>{},false)).outcome,'pass');
  assert.deepEqual(calls,[['planned','workspace_source']]);
@@ -239,17 +241,17 @@ test('#769/#1121 QA of a report pins the report\'s source in place without cloni
 test('#1121 deterministic preflight rejects .env files, merge conflict markers and leaked credentials with zero model calls, and shouldRunQa skips pure Q&A',async t=>{
  const f=await fixture(t,()=>({role:'assistant',content:JSON.stringify({pass:true,issues:[]})}));
  const redactor=new Redactor();redactor.add('ghp_SECRETTOKEN12345678901234567890');
- f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),snapshot_files:[{path:'src/a.js',sha:'1'.repeat(40)}],files:[{path:'.env.production',sha:'2'.repeat(40),size:20},{path:'src/a.js',sha:'3'.repeat(40),size:60}]}}],[],{summary:'clean summary'});
+ await f.records.submit(f.task.id,[{kind:'code',reference:'candidate',version:'b'.repeat(40),content:{local_sha:'c'.repeat(40),snapshot_files:[{path:'src/a.js',sha:'1'.repeat(40)}],files:[{path:'.env.production',sha:'2'.repeat(40),size:20},{path:'src/a.js',sha:'3'.repeat(40),size:60}]}}],[],{summary:'clean summary'});
  const workspace={task:f.task,store:f.h.store,call:async(_k,req)=>req.path==='src/a.js'?{content:'<<<<<<< HEAD\nconst a=1;\n=======\nconst a=2;\n>>>>>>> branch\n'}:{content:'API=1'},log:()=>{}};
  const preflight=await evaluateDelivery(f.h.store,f.task,workspace,redactor,async()=>{},false);
  assert.equal(preflight.pass,false);assert.equal(preflight.outcome,'return');assert.equal(f.requests.length,0,'deterministic preflight uses zero model calls');
  assert.ok(preflight.issues.some(i=>i.includes('.env.production')));
  assert.ok(preflight.issues.some(i=>i.includes('conflict markers')));
  // Tiered trigger: pure Q&A skips QA; PRs and formal reviews run QA.
- assert.equal(shouldRunQa(f.h.store,{id:f.task.id,kind:'task.request',repository_id:'101',input:JSON.stringify({generic:true,delivery:'report'})},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),false);
- assert.equal(shouldRunQa(f.h.store,{id:f.task.id,kind:'workflow.issue_reply',repository_id:'101',input:'{}'},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),false);
- assert.equal(shouldRunQa(f.h.store,{id:f.task.id,kind:'review.pr',repository_id:'101',input:'{}'},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),true);
- assert.equal(shouldRunQa(f.h.store,{id:f.task.id,kind:'development.issue',repository_id:'101',input:'{}'},preflight),true);
+ assert.equal(await shouldRunQa(f.h.store,{id:f.task.id,kind:'task.request',repository_id:'101',input:JSON.stringify({generic:true,delivery:'report'})},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),false);
+ assert.equal(await shouldRunQa(f.h.store,{id:f.task.id,kind:'workflow.issue_reply',repository_id:'101',input:'{}'},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),false);
+ assert.equal(await shouldRunQa(f.h.store,{id:f.task.id,kind:'review.pr',repository_id:'101',input:'{}'},{artifacts:[{kind:'report',reference:'r',version:'v1'}]}),true);
+ assert.equal(await shouldRunQa(f.h.store,{id:f.task.id,kind:'development.issue',repository_id:'101',input:'{}'},preflight),true);
 });
 test('QA receives compact related indexes rather than repeated repository manifests',async t=>{
  const f=await fixture(t,body=>{
@@ -264,12 +266,12 @@ test('QA receives compact related indexes rather than repeated repository manife
  });
  for(let i=0;i<6;i++){
   const id='qa-child-'+i;
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'101','task.request','running','Related delivery','{}')",id);
-  f.records.contract(id,{goal:'Complete related behavior',scope:['behavior'],criteria:['regression checks'],endpoint:'artifact'});
-  f.h.store.run("INSERT INTO task_children VALUES('delivery',?,'now')",id);
-  const revision=f.records.get(id).revision;
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES(?,'101','task.request','running','Related delivery','{}')",id);
+  await f.records.contract(id,{goal:'Complete related behavior',scope:['behavior'],criteria:['regression checks'],endpoint:'artifact'});
+  await seed(f.h.store, "INSERT INTO task_children VALUES('delivery',?,'now')",id);
+  const revision=(await f.records.get(id)).revision;
   const candidate={id:'c-'+i,revision,artifacts:[{kind:'code',reference:'task:'+id,version:'tree',content:{local_sha:'a'.repeat(40),files:Array.from({length:2200},(_,n)=>({path:'src/file-'+n,sha:'b'.repeat(40)}))}}]};
-  f.h.store.run('UPDATE task_records SET candidate=? WHERE task_id=?',JSON.stringify(candidate),id);
+  await seed(f.h.store, 'UPDATE task_records SET candidate=? WHERE task_id=?',JSON.stringify(candidate),id);
  }
  const result=await evaluateDelivery(f.h.store,f.task,{call:async()=>({})},new Redactor(),async()=>{},false);
  assert.equal(result.outcome,'pass');
@@ -277,8 +279,8 @@ test('QA receives compact related indexes rather than repeated repository manife
 test('QA sees which roles produced results for the candidate and the Manager\'s note, as facts beside its checklist (#1250)',async t=>{
  const {traceEvent}=await import('../../../../dist/tasks/trace.js');
  const seen=[];const f=await fixture(t,body=>{seen.push(JSON.parse(body.messages[1].content));return {role:'assistant',content:JSON.stringify(pass)};});
- const dev=traceEvent(f.h.store,'delivery','role_result',{role:'dev',result:{summary:'implemented'}});
- traceEvent(f.h.store,'delivery','delivery_nominated',{result_ref:dev,candidate_participation:{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate'},checks_note:'Wording-only change.'});
+ const dev=await traceEvent(f.h.store,'delivery','role_result',{role:'dev',result:{summary:'implemented'}});
+ await traceEvent(f.h.store,'delivery','delivery_nominated',{result_ref:dev,candidate_participation:{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate'},checks_note:'Wording-only change.'});
  await evaluateDelivery(f.h.store,f.task,{call:async()=>({content:'Actual observed artifact'})},new Redactor(),async()=>{},false);
  assert.deepEqual(seen[0].candidate_participation,{candidate_ref:dev,dev_results:1,inspected_by:[],earlier_candidates_only:[],summary:'dev only: no independent role inspected this candidate',checks_note:'Wording-only change.'});
  assert.equal(seen[0].checklist.length,3,'the facts add no checklist item');
@@ -289,16 +291,16 @@ test('a forbidden file inside a large stored file list is still found before QA,
   const f = await fixture(t, () => { throw new Error('QA must not run: the deterministic preflight returns first'); });
   const baseline = Array.from({ length: 80 }, (_, i) => ({ path: `src/module-${i}/file-${i}.ts`, sha: 'a'.repeat(40) }));
   const changed = [...baseline.slice(0, 40), { path: '.env', sha: 'b'.repeat(40) }];
-  f.records.submit('delivery', [{ kind: 'report', reference: 'report.md', version: 'v3', content: 'Changed files' },
+  await f.records.submit('delivery', [{ kind: 'report', reference: 'report.md', version: 'v3', content: 'Changed files' },
     { kind: 'code', reference: 'task:delivery:candidate', version: 'c'.repeat(40), content: { files: changed, snapshot_files: baseline, local_sha: 'd'.repeat(40) } }],
     [{ source: 'executor', version: 'v3', verified: false, result: 'changed' }], { summary: 'changed' });
-  const stored = JSON.parse(f.h.store.get("SELECT candidate FROM task_records WHERE task_id='delivery'").candidate).artifacts[1].content;
+  const stored = JSON.parse(copyGet(f.h.store, "SELECT candidate FROM task_records WHERE task_id='delivery'").candidate).artifacts[1].content;
   assert.ok(stored.files.$blob && stored.snapshot_files.$blob, 'both lists are blobs in the row');
   const verdict = await evaluateDelivery(f.h.store, f.task, { call: async () => ({ content: 'plain text' }) }, new Redactor(), async () => {}, false);
   assert.equal(verdict.outcome, 'return');
   assert.match(JSON.stringify(verdict), /Forbidden or dirty file staged in candidate: \.env/);
   // With the pull-request QA gate off, the preflight gets the candidate as TaskRecords.get() returns it (references).
-  const issues = await deterministicCandidateIssues(f.h.store, f.task, { call: async () => ({ content: 'plain text' }) }, f.records.get('delivery').candidate, new Redactor());
+  const issues = await deterministicCandidateIssues(f.h.store, f.task, { call: async () => ({ content: 'plain text' }) }, (await f.records.get('delivery')).candidate, new Redactor());
   assert.ok(issues.some(issue => issue.includes('Forbidden or dirty file staged in candidate: .env')), JSON.stringify(issues));
   const paused = await f.admin('/api/tasks/delivery/pause', 'POST', {});
   assert.equal(paused.status, 201);

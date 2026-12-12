@@ -14,6 +14,8 @@ import { RepositoryExplorer } from '../../../../dist/agent/exploration.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { createReadGrant } from '../../../../runner/token-exchange.mjs';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 // #711: GitHub answers 401 "Bad credentials" for an installation token that expired or was revoked. In production every
 // review stopped this way had run 61-83 minutes on the token its attempt minted at the start (tokens live an hour), and a
 // review session's runner kept handing commands a read token the control plane revoked when the previous round ended.
@@ -78,7 +80,7 @@ async function controlPlane(t, github, poll = async () => ({ state: 'completed',
   const a = await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey, token: undefined }); await repository(admin, a.id, '101');
   const model = (await admin('/api/models', 'POST', { repository_id: '101', api_url: 'https://model.invalid/v1', api_key: 'fixture-model-key', model_name: 'fixture' })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, model_id: model.id });
-  const repository101 = h.store.get("SELECT * FROM repositories WHERE id='101'");
+  const repository101 = copyGet(h.store, "SELECT * FROM repositories WHERE id='101'");
   return { h, engine, admin, repository: repository101,
     client: purpose => { const client = new GitHub(h.store, repository101, new Redactor(), async () => {}, github.url); client.purpose = purpose; return client; } };
 }
@@ -99,11 +101,11 @@ const pullRequest = (path, method, raw, send) => {
 const review = { submitted: true, submission_name: 'post_review', submission: { summary: 'Reviewed.', findings: [], recommendation: 'comment' } };
 async function runReview(f) {
   const id = randomBytes(12).toString('hex');
-  f.h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
+  await seed(f.h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES(?,'101','task.request','queued','Review PR #7',7,?,?)",
     id, head, JSON.stringify({ generic: true, intent: 'review', target: { type: 'pr', number: 7, ref: head }, request: 'Review PR #7' }));
-  setGrant(f.h.store, f.h.store.get('SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
-  f.engine.tick(); await f.engine.active.get(id);
-  return f.h.store.get('SELECT * FROM tasks WHERE id=?', id);
+  await setGrant(f.h.store, copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id), ['review'], 'fixture', null);
+  await f.engine.tick(); await f.engine.active.get(id);
+  return copyGet(f.h.store, 'SELECT * FROM tasks WHERE id=?', id);
 }
 
 test('#711 a review that outlives the token its attempt minted mints a new one instead of waiting for permission', async t => {
@@ -124,7 +126,7 @@ test('#711 a review that outlives the token its attempt minted mints a new one i
   const pulls = github.sent('GET /repos/fixture/project-101/pulls/7'), refused = pulls.findIndex(r => r.endsWith(' 401'));
   assert.ok(refused > 0 && pulls[refused + 1].endsWith(' 200') && pulls[refused + 1].split(' ')[0] !== pulls[refused].split(' ')[0], JSON.stringify(pulls));
   assert.deepEqual(github.sent('POST /repos/fixture/project-101/issues/7/comments'), [pulls[refused + 1].split(' ')[0] + ' 201']);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM task_logs WHERE task_id=? AND content LIKE '%github_permission_401%'", task.id).n, 0);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM task_logs WHERE task_id=? AND content LIKE '%github_permission_401%'", task.id).n, 0);
 });
 
 test('#711 a second 401 after minting again waits for permission and names both tokens without their values', async t => {
@@ -137,10 +139,10 @@ test('#711 a second 401 after minting again waits for permission and names both 
   assert.deepEqual(after.map(r => `${r.method} ${r.path.replace(repo, '')} ${r.credential.startsWith('token') ? 'token' : r.credential} ${r.status}`),
     ['GET /repositories/101 token 401', 'POST /app/installations/55/access_tokens jwt 201', 'GET /repositories/101 token 401']);
   assert.notEqual(after[0].credential, after[2].credential);
-  const fault = JSON.parse(f.h.store.get("SELECT content FROM task_logs WHERE task_id=? AND content LIKE '%\"fault\"%' ORDER BY rowid DESC LIMIT 1", task.id).content);
+  const fault = JSON.parse(copyGet(f.h.store, "SELECT content FROM task_logs WHERE task_id=? AND content LIKE '%\"fault\"%' ORDER BY rowid DESC LIMIT 1", task.id).content);
   assert.match(fault.detail, /^GitHub 请求 GET \/repositories\/101 返回 HTTP 401：Bad credentials。bot 签发的安装令牌被拒绝后已重新签发并重试一次，仍返回 401。/);
   assert.match(fault.detail, /被拒的令牌：\w+ 客户端 \S+ 签发（connect），\S+ 到期，未被 bot 吊销；重新签发的令牌：\w+ 客户端 \S+ 签发（after_401）/);
-  for (const { token } of github.state.minted) assert.ok(!JSON.stringify(f.h.store.all('SELECT content FROM task_logs')).includes(token));
+  for (const { token } of github.state.minted) assert.ok(!JSON.stringify(copyAll(f.h.store, 'SELECT content FROM task_logs')).includes(token));
 });
 
 test('#711 two holders of one read token: the round that ends revokes it, and the session asks for a new one before its next command', async t => {

@@ -7,7 +7,7 @@ import type { ChannelService } from '../channels/service.js';
 import type { ManagementService } from '../management/service.js';
 import { normalizeAssistantMemoryPath, type AssistantComputerService } from '../service-roles/assistant-computers.js';
 import { modelGaps } from '../service-roles/roles.js';
-import { visibleModel } from '../agent/model.js';
+import { readVisibleModel } from '../agent/model.js';
 import { memoryAuthorize } from './access.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, fields, HttpError, text, type Json } from '../core/security.js';
@@ -24,6 +24,7 @@ import {
   type ConsolidationScopeKind,
 } from './consolidation-storage.js';
 import { isPersonalAssistantEligible, type MemoryConsolidationService } from './consolidation-engine.js';
+import { channelAll, channelGet } from '../channels/repo.js';
 
 const MAX_MEMORY_READ_BYTES = 256 * 1024;
 
@@ -38,25 +39,22 @@ function modelSummary(row: Row): Json {
   };
 }
 
-function sharedModels(store: Store): Json[] {
-  return store.all(
-    'SELECT id,provider_name,model_name,api_url,api_key,repository_id FROM models WHERE repository_id IS NULL ORDER BY updated_at DESC, id',
-  ).map(modelSummary);
+async function sharedModels(store: Store): Promise<Json[]> {
+  return (await store.pg.sql`SELECT id,provider_name,model_name,api_url,api_key,repository_id FROM models
+    WHERE repository_id IS NULL ORDER BY updated_at DESC, id`).map(modelSummary);
 }
 
-function projectModels(store: Store, repoId: string): Json[] {
-  return store.all(
-    `SELECT m.id,m.provider_name,m.model_name,m.api_url,m.api_key,m.repository_id
-     FROM models m
-     WHERE m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?)))
-     ORDER BY m.repository_id IS NOT NULL, m.updated_at DESC, m.id`,
-    repoId, repoId,
-  ).map(modelSummary);
+async function projectModels(store: Store, repoId: string): Promise<Json[]> {
+  return (await store.pg.sql`SELECT m.id,m.provider_name,m.model_name,m.api_url,m.api_key,m.repository_id
+    FROM models m
+    WHERE m.repository_id=${repoId} OR (m.repository_id IS NULL AND (NOT m.restricted OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=${repoId})))
+    ORDER BY m.repository_id IS NOT NULL, m.updated_at DESC, m.id`).map(modelSummary);
 }
 
-function groupModels(store: Store, binding: Row): Json[] {
+async function groupModels(store: Store, binding: Row): Promise<Json[]> {
   const projects = scopeProjects(store, String(binding.principal_id));
-  return store.all('SELECT id,provider_name,model_name,api_url,api_key,repository_id,restricted FROM models ORDER BY repository_id IS NOT NULL, updated_at DESC, id')
+  return (await store.pg.sql`SELECT id,provider_name,model_name,api_url,api_key,repository_id,restricted FROM models
+    ORDER BY repository_id IS NOT NULL, updated_at DESC, id`)
     .filter(m => {
       if (binding.scope === 'organization' && m.repository_id !== null) return false;
       if (binding.scope === 'organization' && m.restricted && !projects.length) return false;
@@ -65,48 +63,42 @@ function groupModels(store: Store, binding: Row): Json[] {
     .map(modelSummary);
 }
 
-function scopeLabel(store: Store, kind: ConsolidationScopeKind, scopeId: string): string {
-  if (kind === 'project') {
-    const repo = store.get('SELECT full_name FROM repositories WHERE id=?', scopeId);
-    return repo?.full_name ? String(repo.full_name) : scopeId;
-  }
+function scopeLabel(store: Store, kind: ConsolidationScopeKind, scopeId: string, chats: ReadonlyMap<string, Row>, repos: ReadonlyMap<string, string>): string {
+  if (kind === 'project') return repos.get(scopeId) ?? scopeId;
   if (kind === 'group_assistant') {
-    if (store.hasTable('channel_chats')) {
-      const chat = store.get('SELECT display_name,chat_id FROM channel_chats WHERE id=?', scopeId);
-      if (chat) return String(chat.display_name || chat.chat_id || scopeId);
-    }
-    return scopeId;
+    const chat = chats.get(scopeId);
+    return chat ? String(chat.display_name || chat.chat_id || scopeId) : scopeId;
   }
   const { principalId, tenant } = parsePersonalScopeId(scopeId);
-  const user = store.get(
-    'SELECT u.username FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=?',
-    principalId,
-  );
+  const user = store.directory.userOfPrincipal(principalId);
   const name = user?.username ? String(user.username) : principalId;
-  if (tenant && store.hasTable('tenants')) {
+  if (tenant) {
     const tName = tenantName(store, tenant);
     return tName ? `${name}（${tName}）` : name;
   }
   return name;
 }
 
-function enrichRuns(store: Store, runs: ConsolidationRunRow[]): Json[] {
-  const modelCache = new Map<string, string | null>();
+async function enrichRuns(store: Store, runs: ConsolidationRunRow[]): Promise<Json[]> {
+  // The group chats', projects' and models' names, one read each.
+  const ids = (kind: ConsolidationScopeKind) => [...new Set(runs.filter(run => run.scope_kind === kind).map(run => String(run.scope_id)))];
+  const groups = ids('group_assistant'), projects = ids('project');
+  const modelIds = [...new Set(runs.map(run => run.model_id).filter((id): id is string => !!id))];
+  const [chatRows, repoRows, modelRows] = await Promise.all([
+    groups.length ? channelAll(store, 'SELECT id,display_name,chat_id FROM channel_chats WHERE id=ANY(?::text[])', groups) : [],
+    projects.length ? store.pg.sql`SELECT id,full_name FROM repositories WHERE id=ANY(${projects}::text[])` : [],
+    modelIds.length ? store.pg.sql`SELECT id,model_name,provider_name FROM models WHERE id=ANY(${modelIds}::text[])` : [],
+  ]);
+  const chats = new Map(chatRows.map(row => [String(row.id), row]));
+  const repos = new Map(repoRows.filter(row => row.full_name).map(row => [String(row.id), String(row.full_name)]));
+  const models = new Map(modelRows.map(row => [String(row.id), row.provider_name ? `${row.provider_name} / ${row.model_name}` : String(row.model_name)]));
   const labelCache = new Map<string, string>();
-  const modelName = (id: string | null): string | null => {
-    if (!id) return null;
-    if (!modelCache.has(id)) {
-      const row = store.get('SELECT model_name,provider_name FROM models WHERE id=?', id);
-      modelCache.set(id, row ? (row.provider_name ? `${row.provider_name} / ${row.model_name}` : String(row.model_name)) : null);
-    }
-    return modelCache.get(id)!;
-  };
   return runs.map(run => {
     const key = `${run.scope_kind}:${run.scope_id}`;
-    if (!labelCache.has(key)) labelCache.set(key, scopeLabel(store, run.scope_kind, run.scope_id));
+    if (!labelCache.has(key)) labelCache.set(key, scopeLabel(store, run.scope_kind, run.scope_id, chats, repos));
     return {
       ...run,
-      model_name: modelName(run.model_id),
+      model_name: run.model_id ? models.get(run.model_id) ?? null : null,
       scope_label: labelCache.get(key)!,
     };
   });
@@ -132,10 +124,10 @@ function parseOverrideInput(input: Json): { enabled_override?: boolean | null; m
   return out;
 }
 
-function decorateScopeView(store: Store, view: Json): Json {
+async function decorateScopeView(store: Store, view: Json): Promise<Json> {
   return {
     ...view,
-    runs: enrichRuns(store, (view.runs ?? []) as ConsolidationRunRow[]),
+    runs: await enrichRuns(store, (view.runs ?? []) as ConsolidationRunRow[]),
   };
 }
 
@@ -243,13 +235,13 @@ export class MemoryConsolidationApi {
 
     assertCurrent(actor);
     const chatId = (consMatch ?? filesMatch)![1]!;
-    const chat = this.store.get("SELECT * FROM channel_chats WHERE id=? AND chat_type='group'", chatId);
+    const chat = (await channelGet(this.store, "SELECT * FROM channel_chats WHERE id=? AND chat_type='group'", chatId));
     if (!chat) return fail(404, 'channel_chat_not_found');
-    const binding = this.channels.serviceBindings.get(chatId);
+    const binding = await this.channels.serviceBindings.get(chatId);
     if (!binding) return fail(404, 'channel_service_binding_not_found');
 
-    const canManage = this.channels.serviceBindings.canManage(actor, chatId);
-    const canView = platformManager(actor) || !!this.channels.serviceBindings.canView(actor, chatId);
+    const canManage = await this.channels.serviceBindings.canManage(actor, chatId);
+    const canView = platformManager(actor) || !!(await this.channels.serviceBindings.canView(actor, chatId));
     if (method === 'GET' ? !canView : !canManage) {
       fail(403, 'channel_service_binding_forbidden');
     }
@@ -259,8 +251,8 @@ export class MemoryConsolidationApi {
       if (!action) {
         if (method === 'GET') {
           return {
-            ...decorateScopeView(this.store, this.consolidation.scopeView('group_assistant', chatId)),
-            available_models: groupModels(this.store, binding),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('group_assistant', chatId)),
+            available_models: await groupModels(this.store, binding),
             can_manage: canManage,
             binding_enabled: !!binding.enabled,
           };
@@ -269,7 +261,7 @@ export class MemoryConsolidationApi {
           const parsed = parseOverrideInput(input);
           if (parsed.model_id) {
             const projects = scopeProjects(this.store, String(binding.principal_id));
-            const modelRow = this.store.get('SELECT * FROM models WHERE id=?', parsed.model_id);
+            const [modelRow] = await this.store.pg.sql`SELECT id,repository_id,restricted FROM models WHERE id=${parsed.model_id}`;
             if (!modelRow) return fail(404, 'model_not_found', 'model_id');
             if (binding.scope === 'organization' && modelRow.repository_id !== null) {
               return fail(400, 'shared_model_required', 'model_id');
@@ -281,10 +273,10 @@ export class MemoryConsolidationApi {
               return fail(409, 'channel_service_model_unavailable', 'model_id');
             }
           }
-          saveConsolidationScopeConfig(this.store, 'group_assistant', chatId, parsed, actor.principal_id);
+          await saveConsolidationScopeConfig(this.store, 'group_assistant', chatId, parsed, actor.principal_id);
           return {
-            ...decorateScopeView(this.store, this.consolidation.scopeView('group_assistant', chatId)),
-            available_models: groupModels(this.store, binding),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('group_assistant', chatId)),
+            available_models: await groupModels(this.store, binding),
             can_manage: canManage,
             binding_enabled: !!binding.enabled,
           };
@@ -294,23 +286,23 @@ export class MemoryConsolidationApi {
       if (action === 'run' && method === 'POST') {
         fields(input, []);
         if (!binding.enabled) fail(409, 'channel_service_binding_disabled');
-        this.channels.serviceBindings.assertUsable(binding);
-        const run = this.consolidation.triggerManual('group_assistant', chatId);
+        await this.channels.serviceBindings.assertUsable(binding);
+        const run = await this.consolidation.triggerManual('group_assistant', chatId);
         return {
           run,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('group_assistant', chatId)),
-          available_models: groupModels(this.store, binding),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('group_assistant', chatId)),
+          available_models: await groupModels(this.store, binding),
           can_manage: canManage,
           binding_enabled: !!binding.enabled,
         };
       }
       if (action === 'stop' && method === 'POST') {
         fields(input, []);
-        const stopped = this.consolidation.stopScope('group_assistant', chatId);
+        const stopped = await this.consolidation.stopScope('group_assistant', chatId);
         return {
           ...stopped,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('group_assistant', chatId)),
-          available_models: groupModels(this.store, binding),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('group_assistant', chatId)),
+          available_models: await groupModels(this.store, binding),
           can_manage: canManage,
           binding_enabled: !!binding.enabled,
         };
@@ -347,23 +339,23 @@ export class MemoryConsolidationApi {
     if (path === '/api/memory/consolidation/settings') {
       superAdmin(user);
       if (method === 'GET') {
-        const { runs, total } = listConsolidationRuns(this.store, { limit: 30 });
+        const { runs, total } = await listConsolidationRuns(this.store, { limit: 30 });
         return {
           settings: consolidationSettings(this.store),
           defaults: consolidationDefaults,
           bounds: { max_concurrency: [...CONSOLIDATION_CONCURRENCY_BOUNDS] },
-          models: sharedModels(this.store),
-          recent_runs: enrichRuns(this.store, runs),
+          models: await sharedModels(this.store),
+          recent_runs: await enrichRuns(this.store, runs),
           runs_total: total,
         };
       }
       if (method === 'PUT') {
-        const saved = saveConsolidationSettings(this.store, user.id, input);
+        const saved = await saveConsolidationSettings(this.store, user.id, input);
         return {
           settings: saved,
           defaults: consolidationDefaults,
           bounds: { max_concurrency: [...CONSOLIDATION_CONCURRENCY_BOUNDS] },
-          models: sharedModels(this.store),
+          models: await sharedModels(this.store),
         };
       }
       return fail(405, 'method_not_allowed');
@@ -378,14 +370,14 @@ export class MemoryConsolidationApi {
       const scopeId = url.searchParams.get('scope_id') || undefined;
       const offset = url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : 0;
       const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : 30;
-      const listed = listConsolidationRuns(this.store, {
+      const listed = await listConsolidationRuns(this.store, {
         scope_kind: scopeKind as ConsolidationScopeKind | undefined,
         scope_id: scopeId,
         offset,
         limit,
       });
       return {
-        runs: enrichRuns(this.store, listed.runs),
+        runs: await enrichRuns(this.store, listed.runs),
         total: listed.total,
         next_offset: listed.next_offset,
       };
@@ -407,20 +399,20 @@ export class MemoryConsolidationApi {
       if (!action) {
         if (method === 'GET') {
           return {
-            ...decorateScopeView(this.store, this.consolidation.scopeView('project', repoId)),
-            available_models: projectModels(this.store, repoId),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('project', repoId)),
+            available_models: await projectModels(this.store, repoId),
             can_manage: canManage,
           };
         }
         if (method === 'PUT') {
           const parsed = parseOverrideInput(input);
-          if (parsed.model_id && !visibleModel(this.store, repoId, parsed.model_id)) {
+          if (parsed.model_id && !(await readVisibleModel(this.store, repoId, parsed.model_id))) {
             fail(400, 'model_unavailable', 'model_id');
           }
-          saveConsolidationScopeConfig(this.store, 'project', repoId, parsed, user.id, repoId);
+          await saveConsolidationScopeConfig(this.store, 'project', repoId, parsed, user.id, repoId);
           return {
-            ...decorateScopeView(this.store, this.consolidation.scopeView('project', repoId)),
-            available_models: projectModels(this.store, repoId),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('project', repoId)),
+            available_models: await projectModels(this.store, repoId),
             can_manage: canManage,
           };
         }
@@ -428,21 +420,21 @@ export class MemoryConsolidationApi {
       }
       if (action === 'run' && method === 'POST') {
         fields(input, []);
-        const run = this.consolidation.triggerManual('project', repoId);
+        const run = await this.consolidation.triggerManual('project', repoId);
         return {
           run,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('project', repoId)),
-          available_models: projectModels(this.store, repoId),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('project', repoId)),
+          available_models: await projectModels(this.store, repoId),
           can_manage: canManage,
         };
       }
       if (action === 'stop' && method === 'POST') {
         fields(input, []);
-        const stopped = this.consolidation.stopScope('project', repoId);
+        const stopped = await this.consolidation.stopScope('project', repoId);
         return {
           ...stopped,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('project', repoId)),
-          available_models: projectModels(this.store, repoId),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('project', repoId)),
+          available_models: await projectModels(this.store, repoId),
           can_manage: canManage,
         };
       }
@@ -455,14 +447,14 @@ export class MemoryConsolidationApi {
       const action = persCons[1];
       const tenant = context.tenant_id ?? '';
       const scopeId = personalScopeId(context.principal_id, tenant);
-      const eligible = isPersonalAssistantEligible(this.store, this.management, context);
+      const eligible = await isPersonalAssistantEligible(this.store, this.management, context);
       if (!action) {
         if (method === 'GET') {
           return {
             eligible,
             available: !!this.assistants.homes,
-            ...decorateScopeView(this.store, this.consolidation.scopeView('personal_assistant', scopeId)),
-            available_models: sharedModels(this.store),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('personal_assistant', scopeId)),
+            available_models: await sharedModels(this.store),
             can_manage: eligible,
           };
         }
@@ -470,16 +462,16 @@ export class MemoryConsolidationApi {
           if (!eligible) fail(403, 'capability_forbidden');
           const parsed = parseOverrideInput(input);
           if (parsed.model_id) {
-            const row = this.store.get('SELECT id,repository_id FROM models WHERE id=?', parsed.model_id);
+            const [row] = await this.store.pg.sql`SELECT id,repository_id FROM models WHERE id=${parsed.model_id}`;
             if (!row) return fail(404, 'model_not_found', 'model_id');
             if (row.repository_id !== null) return fail(400, 'shared_model_required', 'model_id');
           }
-          saveConsolidationScopeConfig(this.store, 'personal_assistant', scopeId, parsed, user.id);
+          await saveConsolidationScopeConfig(this.store, 'personal_assistant', scopeId, parsed, user.id);
           return {
             eligible,
             available: !!this.assistants.homes,
-            ...decorateScopeView(this.store, this.consolidation.scopeView('personal_assistant', scopeId)),
-            available_models: sharedModels(this.store),
+            ...await decorateScopeView(this.store, await this.consolidation.scopeView('personal_assistant', scopeId)),
+            available_models: await sharedModels(this.store),
             can_manage: eligible,
           };
         }
@@ -488,26 +480,26 @@ export class MemoryConsolidationApi {
       if (action === 'run' && method === 'POST') {
         fields(input, []);
         if (!eligible) fail(403, 'capability_forbidden');
-        const run = this.consolidation.triggerManual('personal_assistant', scopeId);
+        const run = await this.consolidation.triggerManual('personal_assistant', scopeId);
         return {
           run,
           eligible,
           available: !!this.assistants.homes,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('personal_assistant', scopeId)),
-          available_models: sharedModels(this.store),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('personal_assistant', scopeId)),
+          available_models: await sharedModels(this.store),
           can_manage: eligible,
         };
       }
       if (action === 'stop' && method === 'POST') {
         fields(input, []);
         if (!eligible) fail(403, 'capability_forbidden');
-        const stopped = this.consolidation.stopScope('personal_assistant', scopeId);
+        const stopped = await this.consolidation.stopScope('personal_assistant', scopeId);
         return {
           ...stopped,
           eligible,
           available: !!this.assistants.homes,
-          ...decorateScopeView(this.store, this.consolidation.scopeView('personal_assistant', scopeId)),
-          available_models: sharedModels(this.store),
+          ...await decorateScopeView(this.store, await this.consolidation.scopeView('personal_assistant', scopeId)),
+          available_models: await sharedModels(this.store),
           can_manage: eligible,
         };
       }
@@ -518,7 +510,7 @@ export class MemoryConsolidationApi {
     if (persFiles) {
       const isContent = Boolean(persFiles[1]);
       const tenant = context.tenant_id ?? '';
-      const eligible = isPersonalAssistantEligible(this.store, this.management, context);
+      const eligible = await isPersonalAssistantEligible(this.store, this.management, context);
       if (!eligible) {
         if (method === 'GET' && !isContent) {
           return { available: false, eligible: false, read_only: true, can_write: false, can_delete: false, files: [] };
@@ -529,9 +521,9 @@ export class MemoryConsolidationApi {
         canWrite: true,
         actorId: user.id,
         auditPrefix: `person:${context.principal_id}:${tenant}`,
-        prepare: () => this.assistants.homes!.prepare(
+        prepare: async () => this.assistants.homes!.prepare(
           { kind: 'person', subject: context.principal_id, tenant },
-          { repositories: [...new Set([...this.management.projects(context), ...this.management.pendingRepositories(context).map(r => r.id)])] },
+          { repositories: [...new Set([...this.management.projects(context), ...(await this.management.pendingRepositories(context)).map(r => r.id)])] },
           { touch: false },
         ),
       });

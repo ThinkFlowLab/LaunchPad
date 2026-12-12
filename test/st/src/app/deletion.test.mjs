@@ -8,15 +8,18 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { InstallationSync } from '../../../../dist/app/installations.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { assertNotLastSuperAdmin, createUser, setUserActive } from '../../../../dist/identity/users.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Projects } from '../../../../manager/projects.mjs';
 import { FakeDocker } from '../../../fixtures/fake-docker.mjs';
 import { loadConsole } from '../../../fixtures/console-page.mjs';
 import { externalFixture } from '../../../fixtures/external-helpers.mjs';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { executeSubmitFeedback } from '../../../../dist/feedback/tool.js';
 import { builtinRules } from '../../../../dist/dispatch/rules.js';
 import { managerFixture as sharedManagerFixture } from '../../../fixtures/project-manager-fixture.mjs';
+import { managerDatabase } from '../../../fixtures/manager-database.mjs';
+import { copyGet, copyAll, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const events = ['issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment'];
 const full = { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' };
@@ -54,10 +57,11 @@ async function appAccount(admin) {
   return { ...await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey, token: undefined }), privateKey };
 }
 // The real manager project logic over a Docker stand-in, called directly instead of over HTTP.
-function managerFixture(t) {
-  const directory = mkdtempSync(join(tmpdir(), 'delete-manager-')), docker = new FakeDocker();
-  const projects = new Projects({ database: join(directory, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' });
-  t.after(() => { projects.db.close(); rmSync(directory, { recursive: true, force: true }); });
+async function managerFixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), 'delete-manager-')), docker = new FakeDocker(), db = await managerDatabase(t);
+  const projects = new Projects({ db, data: directory, docker, deployment: 'fixture', image: 'approved' });
+  db.beforeClose(() => projects.trajectories.settle());
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const call = async (method, path, input) => {
     const [, id, action] = /^\/v1\/projects\/(\d+)(?:\/(\w+))?$/.exec(path);
     if (method === 'GET' && !action) return projects.describe(id);
@@ -67,17 +71,19 @@ function managerFixture(t) {
   };
   return { docker, projects, manager: { call } };
 }
-function tablesWith(store, column) {
-  return store.all("SELECT name FROM sqlite_master WHERE type='table'").map(row => row.name).filter(name => store.all(`PRAGMA table_info(${name})`).some(c => c.name === column));
+async function tablesWith(store, column) {
+  return (await store.pg.sql`SELECT c.table_name FROM information_schema.columns c
+    JOIN information_schema.tables t USING (table_catalog, table_schema, table_name)
+    WHERE c.table_schema = 'public' AND c.column_name = ${column} AND t.table_type = 'BASE TABLE'`).map(row => row.table_name);
 }
 
 test('a project whose repository GitHub answers 404 for is deleted with its records; its computer goes, its work volumes and audit stay', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t), running = new Map(), engine = { working: id => running.has(id) ? [running.get(id)] : [], api: async () => undefined };
+  const github = await fakeGitHub(t), env = await managerFixture(t), running = new Map(), engine = { working: id => running.has(id) ? [running.get(id)] : [], api: async () => undefined };
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine }));
   const { admin } = await setup(h), a = await account(admin), now = new Date().toISOString();
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
   for (let i = 0; i < 3; i++) await h.projects.reconcile();
-  assert.deepEqual([env.projects.get('101').state, env.projects.get('202').state], ['ready', 'ready']);
+  assert.deepEqual([(await env.projects.get('101')).state, (await env.projects.get('202')).state], ['ready', 'ready']);
   // A reset leaves the first generation's volume behind; deletion must not remove it either.
   assert.equal((await admin('/api/environments/101/reset', 'POST', { operation_id: random(), generation: 1 })).status, 201);
   assert.equal(env.docker.volumes.size, 5);
@@ -90,37 +96,36 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   assert.equal((await admin('/api/repositories/101/policy', 'PATCH', { model_id: own.id })).status, 200);
   const member = (await admin('/api/users', 'POST', { username: 'member', password: testPassword(), repository_ids: ['101', '202'] })).value.user;
   await h.hook(a.path, a.secret, 'issue-101', { repository: { id: 101 }, action: 'opened', issue: { number: 5, title: 'Fixture issue', body: 'x' } });
-  const delivery = h.store.get("SELECT id FROM deliveries WHERE repository_id='101'").id;
-  const task = (id, status, repositoryId = '101') => h.store.run(`INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
+  const delivery = copyGet(h.store, "SELECT id FROM deliveries WHERE repository_id='101'").id;
+  const task = async (id, status, repositoryId = '101') => await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at)
     VALUES(?,?,'review.issue',?,'fixture',5,?,?)`, id, repositoryId, status, now, now);
-  task('running-101', 'running'); task('queued-101', 'queued'); task('done-101', 'succeeded'); task('done-202', 'succeeded', '202');
-  h.store.run("INSERT INTO task_logs(id,task_id,content,created_at) VALUES('log-101','done-101','{}',?)", now);
-  h.store.run("INSERT INTO task_tools(id,task_id,request,result,state) VALUES('tool-101','done-101','{}',NULL,'completed')");
-  h.store.run("INSERT INTO github_effects VALUES('effect-101','done-101','comment','{}','sent',NULL,'marker')");
-  h.store.run("INSERT INTO development_candidates VALUES('done-101','{}')");
-  h.store.run("INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at) VALUES('usage-101','done-101','101','request',?,'own',?)", own.id, now);
-  h.store.run("INSERT INTO task_claims VALUES('running-101','101','claim',?)", now);
-  h.store.run("INSERT INTO bot_branches VALUES('101','bot/issue-5','done-101')");
+  await task('running-101', 'running'); await task('queued-101', 'queued'); await task('done-101', 'succeeded'); await task('done-202', 'succeeded', '202');
+  await seed(h.store, "INSERT INTO task_logs(id,task_id,content,created_at) VALUES('log-101','done-101','{}',?)", now);
+  await seed(h.store, "INSERT INTO task_tools(id,task_id,request,result,state) VALUES('tool-101','done-101','{}',NULL,'completed')");
+  await seed(h.store, "INSERT INTO github_effects VALUES('effect-101','done-101','comment','{}','sent',NULL,'marker')");
+  await seed(h.store, "INSERT INTO development_candidates VALUES('done-101','{}')");
+  await seed(h.store, "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at) VALUES('usage-101','done-101','101','request',?,'own',?)", own.id, now);
+  await seed(h.store, "INSERT INTO task_claims VALUES('running-101','101','claim',?)", now);
+  await seed(h.store, "INSERT INTO bot_branches VALUES('101','bot/issue-5','done-101')");
   // The computer's shared worktrees and who held them (#769).
   for (const repo of ['101', '202']) {
-    h.store.run(`INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES(?,?,1,?,?,'read','ready','done-101',?,?)`, repo, repo.repeat(16), 'a'.repeat(40), 'b'.repeat(40), now, now);
-    h.store.run(`INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at) VALUES(?,?,?,?,'read',?,?,?)`, repo, repo.repeat(16), repo === '101' ? 'done-101' : 'done-202', 'c'.repeat(48), 'a'.repeat(40), 'b'.repeat(40), now);
+    await seed(h.store, `INSERT INTO worktrees(repository_id,id,generation,head_sha,tree_sha,mode,state,created_by,created_at,used_at) VALUES(?,?,1,?,?,'read','ready','done-101',?,?)`, repo, repo.repeat(16), 'a'.repeat(40), 'b'.repeat(40), now, now);
+    await seed(h.store, `INSERT INTO worktree_bindings(repository_id,worktree_id,task_id,workspace_id,mode,head_sha,tree_sha,bound_at) VALUES(?,?,?,?,'read',?,?,?)`, repo, repo.repeat(16), repo === '101' ? 'done-101' : 'done-202', 'c'.repeat(48), 'a'.repeat(40), 'b'.repeat(40), now);
   }
-  h.store.run("INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',6,'pr','1','101','bot/issue-5','abc','done-101')");
+  await seed(h.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id) VALUES('101',6,'pr','1','101','bot/issue-5','abc','done-101')");
   for (const repoId of ['101', '202']) {
-    h.store.run("INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,html_url,updated_at) VALUES(?,6,'open',0,'main',?,?,1,'clean','Bot PR',NULL,?)", repoId, 'a'.repeat(40), 'b'.repeat(40), now);
+    await seed(h.store, "INSERT INTO bot_pr_states(repository_id,number,state,draft,base_ref,base_sha,head_sha,mergeable,mergeable_state,title,html_url,updated_at) VALUES(?,6,'open',0,'main',?,?,1,'clean','Bot PR',NULL,?)", repoId, 'a'.repeat(40), 'b'.repeat(40), now);
   }
-  h.store.run("INSERT INTO automation_runs VALUES('automation-101','101',NULL,'issues','issues.opened',1,'[]','[]',?)", now);
-  h.store.run("INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at) VALUES('client-101','101','Fixture','private_key_jwt','{}',?)", now);
-  h.store.run("INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES('grant-101','client-101','request-101',0,'issued')");
-  h.store.run("INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub-101','client-101','101','s','https://receiver.invalid','x','{}',?)", now);
-  h.store.run("INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
-  h.store.run("INSERT INTO external_event_cursors VALUES('client-101',1)");
-  h.store.run("INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
-  h.store.run(`INSERT INTO settings(key,value) VALUES('board_scripts_rev:101','3')`);
-  h.store.run(`INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at) VALUES('ext-101','101','e2e','E2E','node build.mjs','u1','u1',?,?)`, now, now);
-  h.store.run(`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at) VALUES('ext-run-101','ext-101','101','publish','manual','succeeded',?)`, now);
-  h.store.run("INSERT INTO repo_integrations(repository_id,checked_at) VALUES('101',?)", now);
+  await seed(h.store, "INSERT INTO external_clients(id,repository_id,name,auth_type,trust,created_at) VALUES('client-101','101','Fixture','private_key_jwt','{}',?)", now);
+  await seed(h.store, "INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES('grant-101','client-101','request-101',0,'issued')");
+  await seed(h.store, "INSERT INTO external_subscriptions(id,client_id,repository_id,name,url,secret,filters,created_at) VALUES('sub-101','client-101','101','s','https://receiver.invalid','x','{}',?)", now);
+  await seed(h.store, "INSERT INTO external_deliveries(id,subscription_id,repository_id,source_id,version,created_at) VALUES('forward-101','sub-101','101',?,1,?)", delivery, now);
+  await seed(h.store, "INSERT INTO external_event_cursors VALUES('client-101',1)");
+  await seed(h.store, "INSERT INTO public_board_settings(repository_id,enabled,enabled_explicit,config_json,revision) VALUES('101',0,1,'{\"title_label\":\"fixture\"}',2)");
+  await h.store.settings.set('board_scripts_rev:101', 3);
+  await seed(h.store, `INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at) VALUES('ext-101','101','e2e','E2E','node build.mjs','u1','u1',?,?)`, now, now);
+  await seed(h.store, `INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at) VALUES('ext-run-101','ext-101','101','publish','manual','succeeded',?)`, now);
+  await seed(h.store, "INSERT INTO repo_integrations(repository_id,checked_at) VALUES('101',?)", now);
   for (const repoId of ['101', '202']) {
     const createdEnv = await admin(`/api/repositories/${repoId}/secrets`, 'POST', {
       name: 'staging',
@@ -132,21 +137,23 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
     });
     assert.equal(createdEnv.status, 201);
   }
-  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_environments WHERE repository_id='101'").n, 1);
-  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_variables WHERE repository_id='101'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_secret_environments WHERE repository_id='101'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_secret_variables WHERE repository_id='101'").n, 2);
   // Standing rules are kept with the Manager's revisions (#815) and go with the project, so a project added again starts
   // from the built-in rules and can save its own.
   const manager = (await admin('/api/repositories/101/manager')).value.manager;
   assert.equal((await admin('/api/repositories/101/manager', 'PUT', { expected_revision: manager.prompt.revision,
     standing_rules: [{ id: 'issues', event: 'issue.opened', action: 'create', work: 'review.issue', reason: 'fixture' }] })).status, 200);
-  assert.ok(h.store.get("SELECT 1 FROM manager_rules WHERE repository_id='101'"));
-  const adminUser = h.store.get("SELECT id FROM users ORDER BY rowid LIMIT 1").id;
+  assert.ok(copyGet(h.store, "SELECT 1 FROM manager_rules WHERE repository_id='101'"));
+  const adminUser = copyGet(h.store, "SELECT id FROM users WHERE role='super_admin'").id;
   const field = { id: 'f-del-priority' };
-  h.store.run("INSERT INTO board_fields(id,user_id,name) VALUES(?,?,?)", field.id, adminUser, 'Priority');
-  h.store.run("INSERT INTO board_options(id,field_id,name,position) VALUES('opt-del-high',?,'High',0)", field.id);
-  h.store.run("INSERT INTO board_values(user_id,repository_id,object_type,object_number,field_id,option_id) VALUES(?,'101','issue',5,?,'opt-del-high')", adminUser, field.id);
-  assert.ok(h.store.get("SELECT 1 FROM external_events WHERE repository_id='101'"));
-  const feedback101 = executeSubmitFeedback({
+  // The retired Kanban's saved rows live in PostgreSQL only.
+  const pg = h.store.pg.sql;
+  await pg`INSERT INTO board_fields(id,user_id,name) VALUES(${field.id},${adminUser},'Priority')`;
+  await pg`INSERT INTO board_options(id,field_id,name,position) VALUES('opt-del-high',${field.id},'High',0)`;
+  await pg`INSERT INTO board_values(user_id,repository_id,object_type,object_number,field_id,option_id) VALUES(${adminUser},'101','issue',5,${field.id},'opt-del-high')`;
+  assert.ok(copyGet(h.store, "SELECT 1 FROM external_events WHERE repository_id='101'"));
+  const feedback101 = (await executeSubmitFeedback({
     store: h.store,
     idempotencyScope: 'del:101',
     snapshot: () => ({
@@ -163,13 +170,13 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
     category: 'tool', severity: 'medium', title: 'Retained across project deletion',
     context: 'Running in project 101', problem: 'Observed issue', suggestion: 'Keep feedback after deletion',
     idempotency_key: 'k1',
-  });
+  }));
   assert.equal(feedback101.accepted, true);
-  for(const repoId of ['101','202']){h.store.run("INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,state,created_at) VALUES(?,?,?,'probe','fixture','failure cleanup','{}','[]','failed',?)",'failure-'+repoId,repoId,'failure-'+repoId,now);h.store.run('INSERT INTO dispatch_failures VALUES(?,?,?,?,?,?)','failure-'+repoId,1,now,JSON.stringify({code:'fixture_failure'}),0,0);h.store.run("INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at) VALUES('github.com/123/77',?,'10',?,'full',1,NULL,1,1,0,0,NULL,0)",repoId,'fixture/project-'+repoId);h.store.run("INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role) VALUES('github.com/123/77',?,'42','member','write')",repoId);h.store.run("INSERT INTO github_repository_assignees VALUES('github.com/123/77',?,'42','member')",repoId);h.store.run("INSERT INTO event_subscriptions(id,repository_id,task_id,events,hints,note,state,timeout_at,created_at,updated_at) VALUES(?,?,?,'[\"workflow_run\"]','{}','fixture','active',9999999999999,?,?)",'sub-'+repoId,repoId,'done-'+repoId,now,now);h.store.run("INSERT INTO memory_consolidation_state(scope_kind,scope_id,enabled_override,model_id,updated_at) VALUES('project',?,1,?,?)",repoId,repoId==='101'?own.id:shared.id,now);h.store.run("INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,trigger,status,logical_day,model_id,started_at,finished_at,summary,changed_files_json,deleted_files_json) VALUES(?,'project',?,'nightly','completed','2026-11-24',?,?,?,'done','[]','[]')",'cons-run-'+repoId,repoId,repoId==='101'?own.id:shared.id,now,now);}
+  for(const repoId of ['101','202']){await seed(h.store, "INSERT INTO dispatch_events(id,repository_id,event_key,type,source,summary,facts,options,state,created_at) VALUES(?,?,?,'probe','fixture','failure cleanup','{}','[]','failed',?)",'failure-'+repoId,repoId,'failure-'+repoId,now);await h.store.pg.sql`INSERT INTO dispatch_failures VALUES(${'failure-'+repoId},1,${now},${JSON.stringify({code:'fixture_failure'})},0,0)`;await seed(h.store, "INSERT INTO github_repository_member_cache(installation_ref,repository_id,owner_id,full_name,tier,in_installation,etag,synced_at,checked_at,dirty,failures,last_error,next_retry_at) VALUES('github.com/123/77',?,'10',?,'full',1,NULL,1,1,0,0,NULL,0)",repoId,'fixture/project-'+repoId);await seed(h.store, "INSERT INTO github_repository_collaborators(installation_ref,repository_id,github_user_id,login,role) VALUES('github.com/123/77',?,'42','member','write')",repoId);await seed(h.store, "INSERT INTO github_repository_assignees VALUES('github.com/123/77',?,'42','member')",repoId);await seed(h.store, "INSERT INTO event_subscriptions(id,repository_id,task_id,events,hints,note,state,timeout_at,created_at,updated_at) VALUES(?,?,?,'[\"workflow_run\"]','{}','fixture','active',9999999999999,?,?)",'sub-'+repoId,repoId,'done-'+repoId,now,now);await seed(h.store, "INSERT INTO memory_consolidation_state(scope_kind,scope_id,enabled_override,model_id,updated_at) VALUES('project',?,1,?,?)",repoId,repoId==='101'?own.id:shared.id,now);await seed(h.store, "INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,trigger,status,logical_day,model_id,started_at,finished_at,summary,changed_files_json,deleted_files_json) VALUES(?,'project',?,'nightly','completed','2026-11-24',?,?,?,'done','[]','[]')",'cons-run-'+repoId,repoId,repoId==='101'?own.id:shared.id,now,now);}
   // The running task stops at its next checkpoint once it is cancelled, as the engine's guard does.
   let stoppedAs = null;
   running.set('101', new Promise(resolve => { const timer = setInterval(() => {
-    const status = h.store.get("SELECT status FROM tasks WHERE id='running-101'")?.status;
+    const status = copyGet(h.store, "SELECT status FROM tasks WHERE id='running-101'")?.status;
     if (status === 'cancelled') { stoppedAs = status; clearInterval(timer); running.delete('101'); resolve(); }
   }, 5); }));
 
@@ -177,35 +184,40 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   const result = await remove(admin, '101');
   assert.equal(result.status, 200); assert.deepEqual(result.value, { deleted: true, repository_id: '101', registered: true });
   assert.equal(stoppedAs, 'cancelled');
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-101'").n,0);assert.equal(h.store.get("SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-202'").n,1);
-  assert.equal(h.store.get("SELECT count(*) n FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'").n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM memory_consolidation_runs WHERE scope_kind='project' AND scope_id='101'").n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='202'").n, 1);
-  assert.equal(h.store.get("SELECT count(*) n FROM memory_consolidation_runs WHERE scope_kind='project' AND scope_id='202'").n, 1);
+  assert.equal((await h.store.pg.sql`SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-101'`)[0].n,0);assert.equal((await h.store.pg.sql`SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-202'`)[0].n,1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM memory_consolidation_runs WHERE scope_kind='project' AND scope_id='101'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='202'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM memory_consolidation_runs WHERE scope_kind='project' AND scope_id='202'").n, 1);
   assert.deepEqual(await listedIds(admin), ['202']);
   assert.ok(github.requests.includes('GET /repositories/101'));
   // Nothing that names 101 is left except the audit and feedback_entries, which retain historical records.
-  for (const table of tablesWith(h.store, 'repository_id').filter(name => !['audit', 'feedback_entries'].includes(name))) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE repository_id='101'`).n, 0, table);
+  for (const table of (await tablesWith(h.store, 'repository_id')).filter(name => !['audit', 'feedback_entries'].includes(name))) {
+    const [row] = await h.store.pg.sql`SELECT count(*) AS n FROM ${h.store.pg.sql(table)} WHERE repository_id='101'`;
+    assert.equal(row.n, 0, table);
+  }
+  assert.equal(h.store.settings.get('board_scripts_rev:101'), undefined);
   const retainedFeedback = await admin(`/api/feedback/${feedback101.feedback_id}`);
   assert.equal(retainedFeedback.status, 200);
   assert.equal(retainedFeedback.value.entry.repository_full_name, 'fixture/project-101');
   assert.equal(retainedFeedback.value.entry.repository_deleted, true);
   assert.equal(retainedFeedback.value.payload.feedback.title, 'Retained across project deletion');
-  for (const table of ['worktrees', 'worktree_bindings', 'bot_pr_states', 'github_repository_member_cache', 'github_repository_collaborators', 'github_repository_assignees', 'event_subscriptions', 'project_secret_environments']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE repository_id='202'`).n, 1, table);
-  assert.equal(h.store.get("SELECT count(*) n FROM project_secret_variables WHERE repository_id='202'").n, 2);
-  for (const table of ['task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE task_id LIKE '%-101'`).n, 0, table);
-  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE client_id='client-101'`).n, 0, table);
-  for (const table of ['models', 'model_pricing', 'model_projects']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE ${table === 'models' ? 'id' : 'model_id'}=?`, own.id).n, 0, table);
-  assert.equal(h.store.get('SELECT count(*) n FROM repositories WHERE id=?', '101').n, 0);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.deleted'"));
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.activated'"));
+  for (const table of ['worktrees', 'worktree_bindings', 'bot_pr_states', 'github_repository_member_cache', 'github_repository_collaborators', 'github_repository_assignees', 'event_subscriptions', 'project_secret_environments']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE repository_id='202'`).n, 1, table);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM project_secret_variables WHERE repository_id='202'").n, 2);
+  for (const table of ['task_logs', 'task_tools', 'github_effects', 'development_candidates', 'task_metrics']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE task_id LIKE '%-101'`).n, 0, table);
+  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE client_id='client-101'`).n, 0, table);
+  for (const table of ['models', 'model_pricing', 'model_projects']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE ${table === 'models' ? 'id' : 'model_id'}=?`, own.id).n, 0, table);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM repositories WHERE id=?', '101').n, 0);
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.deleted'")));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.activated'")));
   // 202 keeps everything: its task, policy, shared model grant and assignment.
-  assert.ok(h.store.get("SELECT 1 FROM tasks WHERE id='done-202'")); assert.ok(h.store.get("SELECT 1 FROM policies WHERE repository_id='202'"));
-  assert.deepEqual(h.store.all('SELECT repository_id FROM model_projects WHERE model_id=?', shared.id).map(r => r.repository_id), ['202']);
-  assert.deepEqual(h.store.all('SELECT repository_id FROM project_admin_assignments WHERE user_id=?', member.id).map(r => r.repository_id), ['202']);
-  assert.ok(h.store.get('SELECT 1 FROM board_fields WHERE id=?', field.id));
+  assert.ok(copyGet(h.store, "SELECT 1 FROM tasks WHERE id='done-202'")); assert.ok(copyGet(h.store, "SELECT 1 FROM policies WHERE repository_id='202'"));
+  assert.deepEqual(copyAll(h.store, 'SELECT repository_id FROM model_projects WHERE model_id=?', shared.id).map(r => r.repository_id), ['202']);
+  assert.deepEqual(copyAll(h.store, 'SELECT repository_id FROM project_admin_assignments WHERE user_id=?', member.id).map(r => r.repository_id), ['202']);
+  assert.equal((await pg`SELECT 1 FROM board_fields WHERE id=${field.id}`).length, 1);
+  assert.equal((await pg`SELECT 1 FROM board_values WHERE repository_id='101'`).length, 0);
   // The existing environment deletion ran: containers and networks of both generations went; only the stable notes volume was removed.
-  assert.equal(env.projects.get('101').state, 'deleted');
+  assert.equal((await env.projects.get('101')).state, 'deleted');
   assert.ok(env.docker.calls.includes('DELETE /containers/' + env.projects.names('101', 1).container));
   assert.ok(env.docker.calls.includes('DELETE /containers/' + env.projects.names('101', 2).container));
   assert.deepEqual(env.docker.calls.filter(call => call.startsWith('DELETE /volumes')), ['DELETE /volumes/' + env.projects.notesName('101')]);
@@ -218,7 +230,10 @@ test('a project whose repository GitHub answers 404 for is deleted with its reco
   const again = (await admin('/api/installations')).value.repositories.find(row => row.id === '101');
   assert.deepEqual([again.registered, again.installed, again.enabled], [false, true, false]);
   await repository(admin, a.id, '101');
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-101'").n,0);assert.equal((await admin('/api/repositories/101/dispatch/failure-101/retry','POST',{})).status,409);
+  // Registering again starts a reconcile pass that records the new computer; its desired state is part of the project's
+  // management revision, so the pass ends before the revision is read for the save below.
+  await h.projects.reconcile();
+  assert.equal((await h.store.pg.sql`SELECT count(*) n FROM dispatch_failures WHERE event_id='failure-101'`)[0].n,0);assert.equal((await admin('/api/repositories/101/dispatch/failure-101/retry','POST',{})).status,409);
   const freshManager = (await admin('/api/repositories/101/manager')).value.manager;
   assert.deepEqual(freshManager.standing_rules, { revision: 0, source: 'builtin', rules: builtinRules });
   const savedAgain = await admin('/api/repositories/101/manager', 'PUT', { expected_revision: freshManager.prompt.revision,
@@ -235,7 +250,7 @@ test('a GitHub App project is deleted only when GitHub, asked right then, says t
   await sync.sync(a.id);
   for (const id of ['101', '202', '303']) await repository(admin, a.id, id);
   const row = async id => (await admin('/api/installations')).value.repositories.find(r => r.id === id);
-  const kept = async id => assert.ok(h.store.get('SELECT 1 FROM repositories WHERE id=?', id), id + ' should be kept');
+  const kept = async id => assert.ok(copyGet(h.store, 'SELECT 1 FROM repositories WHERE id=?', id), id + ' should be kept');
 
   // Still listed and readable, but the installation grants less than the bot needs: shown on the list, and not deletable.
   const limited = await row('101');
@@ -251,7 +266,7 @@ test('a GitHub App project is deleted only when GitHub, asked right then, says t
   github.listed[77] = ['202', '303']; github.down = true;
   result = await remove(admin, '101');
   assert.deepEqual([result.status, result.value.error], [502, 'github_http_503']); await kept('101');
-  assert.equal(h.store.get("SELECT enabled FROM policies WHERE repository_id='101'").enabled, 1);
+  assert.equal(copyGet(h.store, "SELECT enabled FROM policies WHERE repository_id='101'").enabled, 1);
   github.down = false;
   // Removed from the installation: deleted, although the public repository is still readable by anyone.
   result = await remove(admin, '101');
@@ -275,8 +290,8 @@ test('a GitHub App project is deleted only when GitHub, asked right then, says t
   github.listed[77] = []; delete github.repos['505'];
   result = await remove(admin, '505');
   assert.deepEqual([result.status, result.value.registered], [200, false]);
-  assert.equal(h.store.get("SELECT count(*) n FROM installed_repositories WHERE repository_id='505'").n, 0);
-  assert.equal(h.store.get('SELECT count(*) n FROM project_admin_assignments WHERE user_id=?', early.id).n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM installed_repositories WHERE repository_id='505'").n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM project_admin_assignments WHERE user_id=?', early.id).n, 0);
   assert.deepEqual(await listedIds(admin), []);
   assert.equal((await remove(admin, '505')).status, 404);
   // Only super administrators delete projects.
@@ -290,56 +305,57 @@ test('project removal deletes scheduling children and project accounting while r
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
   const projectTables = ['notification_outbox', 'schedule_occurrences', 'schedules', 'notification_subscriptions', 'schedule_events', 'schedule_operations', 'schedule_audit', 'schedule_migrations'];
   const accounting = ['schedule_usage', 'schedule_notification_slots', 'schedule_budgets'];
-  store.transaction(() => {
+  // Each table in its own write, as the scheduler and the commands write them; nothing runs on them meanwhile.
+  {
     for (const id of ['101', '202']) {
-      store.run(`INSERT INTO schedules(id,tenant_id,project_id,creator_id,owner_id,maintainer_id,actor_id,kind,authorization_revision,grant_snapshot,spec,revision,state,created_at,updated_at)
+      await seed(store, `INSERT INTO schedules(id,tenant_id,project_id,creator_id,owner_id,maintainer_id,actor_id,kind,authorization_revision,grant_snapshot,spec,revision,state,created_at,updated_at)
         VALUES(?,'github.com:10',?,'creator','owner','maintainer','service','project',1,'{}','{}',1,'active',0,0)`, 'schedule-' + id, id);
-      store.run(`INSERT INTO schedule_occurrences(id,schedule_id,tenant_id,project_id,revision,logical_key,logical_at,scheduled_at,source,snapshot,authorization,run_id,state)
+      await seed(store, `INSERT INTO schedule_occurrences(id,schedule_id,tenant_id,project_id,revision,logical_key,logical_at,scheduled_at,source,snapshot,authorization,run_id,state)
         VALUES(?,?,'github.com:10',?,1,'time:0',0,0,'timer','{}','{}',?,'pending')`, 'occurrence-' + id, 'schedule-' + id, id, 'run-' + id);
-      store.run("INSERT INTO schedule_business_runs VALUES(?,?,'report.daily','report','queued','{}',0)", 'run-' + id, 'occurrence-' + id);
-      store.run(`INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,event_cursor,created_at,updated_at)
+      await seed(store, "INSERT INTO schedule_business_runs VALUES(?,?,'report.daily','report','queued','{}',0)", 'run-' + id, 'occurrence-' + id);
+      await seed(store, `INSERT INTO notification_subscriptions(id,tenant_id,project_id,principal_id,spec,revision,state,event_cursor,created_at,updated_at)
         VALUES(?,'github.com:10',?,'owner','{}',1,'active',0,0,0)`, 'subscription-' + id, id);
       for (const state of ['pending', 'retry']) {
         const message = state + '-' + id;
-        store.run(`INSERT INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,actor_id,authorization,logical_key,incident,payload,state,next_attempt,created_at)
+        await seed(store, `INSERT INTO notification_outbox(id,tenant_id,project_id,destination_id,schedule_id,occurrence_id,subscription_id,actor_id,authorization,logical_key,incident,payload,state,next_attempt,created_at)
           VALUES(?,'github.com:10',?,'destination',?,?,?,'service','{}',?,'incident','{}',?,0,0)`, message, id, 'schedule-' + id, 'occurrence-' + id, 'subscription-' + id, message, state);
-        store.run("INSERT INTO notification_attempts(outbox_id,attempt,worker,state,started_at) VALUES(?,1,'worker','unknown',0)", message);
+        await seed(store, "INSERT INTO notification_attempts(outbox_id,attempt,worker,state,started_at) VALUES(?,1,'worker','unknown',0)", message);
       }
-      store.run("INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES(?,?,'task.failed','incident','{}',0)", 'event-' + id, id);
-      store.run("INSERT INTO schedule_operations VALUES(?,?,'{}')", 'operation-' + id, id);
-      store.run(`INSERT INTO schedule_audit(project_id,resource_id,initiator,actor_id,authorization_revision,revision,source,action,detail,created_at)
+      await seed(store, "INSERT INTO schedule_events(event_key,project_id,type,incident,payload,created_at) VALUES(?,?,'task.failed','incident','{}',0)", 'event-' + id, id);
+      await seed(store, "INSERT INTO schedule_operations VALUES(?,?,'{}')", 'operation-' + id, id);
+      await seed(store, `INSERT INTO schedule_audit(project_id,resource_id,initiator,actor_id,authorization_revision,revision,source,action,detail,created_at)
         VALUES(?,'schedule','creator','service',1,1,'timer','created','{}',0)`, id);
       // The daily report migration report (#1027) belongs to the project too.
-      store.run(`INSERT INTO schedule_migrations(schedule_id,project_id,plan_name,plan_state,outcome,reason,detail,created_at)
+      await seed(store, `INSERT INTO schedule_migrations(schedule_id,project_id,plan_name,plan_state,outcome,reason,detail,created_at)
         VALUES(?,?,'项目日报','active','failed','schedule_destination_unavailable','{}',0)`, 'schedule-' + id, id);
     }
     for (const [scope, id] of [['project', '101'], ['project', '202'], ['schedule', 'schedule-101'], ['schedule', 'subscription-101'], ['schedule', 'schedule-202'], ['schedule', 'subscription-202'], ['tenant', 'github.com:10']]) {
-      store.run("INSERT INTO schedule_budgets VALUES(?,?,'report','{}')", scope, id);
-      store.run("INSERT INTO schedule_usage(scope,scope_id,category,day,runs) VALUES(?,?,'report',0,3)", scope, id);
-      store.run('INSERT INTO schedule_notification_slots VALUES(?,?,0,2)', scope, id);
+      await seed(store, "INSERT INTO schedule_budgets VALUES(?,?,'report','{}')", scope, id);
+      await seed(store, "INSERT INTO schedule_usage(scope,scope_id,category,day,runs) VALUES(?,?,'report',0,3)", scope, id);
+      await seed(store, 'INSERT INTO schedule_notification_slots VALUES(?,?,0,2)', scope, id);
     }
-    store.run("INSERT INTO notification_channel_limits VALUES('shared-connector',5000)");
-  });
-  const otherRows = projectTables.map(table => store.all(`SELECT * FROM ${table} WHERE project_id='202'`));
-  const retainedAccounting = accounting.map(table => store.all(`SELECT * FROM ${table} WHERE scope='tenant' OR scope_id IN ('202','schedule-202','subscription-202')`));
+    await seed(store, "INSERT INTO notification_channel_limits VALUES('shared-connector',5000)");
+  }
+  const otherRows = projectTables.map(table => copyAll(store, `SELECT * FROM ${table} WHERE project_id='202'`));
+  const retainedAccounting = accounting.map(table => copyAll(store, `SELECT * FROM ${table} WHERE scope='tenant' OR scope_id IN ('202','schedule-202','subscription-202')`));
   assert.equal((await admin('/api/projects/101', 'DELETE', { confirm: true })).status, 200);
   for (const [index, table] of projectTables.entries()) {
-    assert.equal(store.get(`SELECT count(*) n FROM ${table} WHERE project_id='101'`).n, 0, table);
-    assert.deepEqual(store.all(`SELECT * FROM ${table} WHERE project_id='202'`), otherRows[index], table);
+    assert.equal(copyGet(store, `SELECT count(*) n FROM ${table} WHERE project_id='101'`).n, 0, table);
+    assert.deepEqual(copyAll(store, `SELECT * FROM ${table} WHERE project_id='202'`), otherRows[index], table);
   }
-  assert.equal(store.get("SELECT count(*) n FROM schedule_business_runs WHERE id='run-101'").n, 0);
-  assert.equal(store.get("SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-101','retry-101')").n, 0);
-  assert.equal(store.get("SELECT count(*) n FROM schedule_business_runs WHERE id='run-202'").n, 1);
-  assert.equal(store.get("SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-202','retry-202')").n, 2);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM schedule_business_runs WHERE id='run-101'").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-101','retry-101')").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM schedule_business_runs WHERE id='run-202'").n, 1);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM notification_attempts WHERE outbox_id IN ('pending-202','retry-202')").n, 2);
   for (const [index, table] of accounting.entries()) {
-    assert.equal(store.get(`SELECT count(*) n FROM ${table} WHERE (scope='project' AND scope_id='101') OR (scope='schedule' AND scope_id IN ('schedule-101','subscription-101'))`).n, 0, table);
-    assert.deepEqual(store.all(`SELECT * FROM ${table} WHERE scope='tenant' OR scope_id IN ('202','schedule-202','subscription-202')`), retainedAccounting[index], table);
+    assert.equal(copyGet(store, `SELECT count(*) n FROM ${table} WHERE (scope='project' AND scope_id='101') OR (scope='schedule' AND scope_id IN ('schedule-101','subscription-101'))`).n, 0, table);
+    assert.deepEqual(copyAll(store, `SELECT * FROM ${table} WHERE scope='tenant' OR scope_id IN ('202','schedule-202','subscription-202')`), retainedAccounting[index], table);
   }
-  assert.equal(store.get("SELECT next_at FROM notification_channel_limits WHERE connector_id='shared-connector'").next_at, 5000);
-  assert.ok(store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.deleted'"));
+  assert.equal(copyGet(store, "SELECT next_at FROM notification_channel_limits WHERE connector_id='shared-connector'").next_at, 5000);
+  assert.ok((await auditGet(store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.deleted'")));
   await repository(admin, a.id, '101');
-  assert.equal(store.get("SELECT count(*) n FROM schedules WHERE project_id='101'").n, 0);
-  assert.equal(store.get("SELECT count(*) n FROM notification_outbox WHERE project_id='101'").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM schedules WHERE project_id='101'").n, 0);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM notification_outbox WHERE project_id='101'").n, 0);
 });
 
 test('a bot account project is not deletable while it is still listed, even with less than write access', async t => {
@@ -353,7 +369,7 @@ test('a bot account project is not deletable while it is still listed, even with
   // A rate-limited 403 says nothing about access; a plain 403 means no access at all.
   github.repos = { 101: 403 }; github.rateLimited = true;
   const limited = await remove(admin, '101');
-  assert.deepEqual([limited.status, limited.value.error], [502, 'github_rate_limited']); assert.ok(h.store.get("SELECT 1 FROM repositories WHERE id='101'"));
+  assert.deepEqual([limited.status, limited.value.error], [502, 'github_rate_limited']); assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"));
   github.rateLimited = false;
   const retried = await remove(admin, '101'); assert.equal(retried.status, 200);
 });
@@ -363,7 +379,7 @@ test('the permission check refreshes installation permissions and events and exc
   const h = await harness(t, undefined, store => ({ installations: sync = new InstallationSync(store, github.url) })), { admin } = await setup(h), a = await appAccount(admin);
   github.installations = [installation(77)]; github.listed = { 77: ['101', '202'] };
   await sync.sync(a.id);
-  h.store.run("UPDATE installed_repositories SET permissions_at='2026-01-01T00:00:00.000Z'");
+  await seed(h.store, "UPDATE installed_repositories SET permissions_at='2026-01-01T00:00:00.000Z'");
   let rows = (await admin('/api/installations')).value.repositories;
   assert.deepEqual(rows.map(r => [r.id, r.permission_missing.length, r.events_missing, r.permissions_stale]), [['101', 0, [], true], ['202', 0, [], true]]);
   // Someone lowers the installation's Actions access on GitHub; the next check shows it on every repository it covers.
@@ -422,10 +438,10 @@ test('repository rows report every feature\'s access gaps, whether or not the fe
   assert.deepEqual(checked.value.repositories.map(r => [r.id, r.full_name, r.access_gaps.length, r.actions_failures_enabled]),
     [['101', 'fixture/project-101', 0, true], ['202', 'fixture/project-202', 0, false], ['303', 'fixture/project-303', 1, false]]);
   // A bot account below write also cannot review, close fixed review threads or develop.
-  h.store.run("UPDATE installed_repositories SET permissions=? WHERE repository_id='303'", JSON.stringify({ pull: true }));
+  await seed(h.store, "UPDATE installed_repositories SET permissions=? WHERE repository_id='303'", JSON.stringify({ pull: true }));
   assert.deepEqual((await gaps())['303'][0], { kind: 'role', name: 'repository_role', required: 'write', current: 'read', features: ['review', 'review_threads', 'development', 'actions_dispatch'] });
   // Events not read yet are unknown rather than missing.
-  h.store.run("UPDATE installed_repositories SET events=NULL WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installed_repositories SET events=NULL WHERE repository_id='101'");
   const unread = (await admin('/api/installations')).value.repositories.find(r => r.id === '101');
   assert.deepEqual([unread.access_gaps, unread.permissions_stale], [null, true]);
 });
@@ -442,8 +458,8 @@ test('users are deleted with their sessions and assignments, but never the last 
   assert.equal((await memberClient(`/api/users/${member.id}`, 'DELETE', { confirm: true })).status, 403);
   assert.equal((await admin(`/api/users/${member.id}`, 'DELETE', { confirm: true })).status, 200);
   assert.equal((await memberClient('/api/auth/me')).status, 401);
-  assert.equal(h.store.get('SELECT count(*) n FROM project_admin_assignments WHERE user_id=?', member.id).n, 0);
-  assert.equal(h.store.get('SELECT count(*) n FROM project_admin_organizations WHERE user_id=?', member.id).n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM project_admin_assignments WHERE user_id=?', member.id).n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM project_admin_organizations WHERE user_id=?', member.id).n, 0);
   assert.equal((await admin('/api/users', 'POST', { username: 'member', password, repository_ids: [] })).status, 201);
   assert.equal((await admin('/api/users/missing', 'DELETE', { confirm: true })).status, 404);
   // With a second active super administrator, the first may delete itself; its session ends and its audit records stay.
@@ -451,11 +467,26 @@ test('users are deleted with their sessions and assignments, but never the last 
   result = await admin(`/api/users/${self.id}`, 'DELETE', { confirm: true });
   assert.deepEqual([result.status, result.value.self], [200, true]);
   assert.equal((await admin('/api/auth/me')).status, 401);
-  assert.ok(h.store.get('SELECT count(*) n FROM audit WHERE user_id=?', self.id).n > 0);
+  assert.ok((await auditGet(h.store, 'SELECT count(*) n FROM audit WHERE user_id=?', self.id)).n > 0);
   const second = h.client(); await second('/api/auth/login', 'POST', { username: 'second', password });
   assert.deepEqual((await second('/api/users')).value.users.map(u => u.username), ['member', 'second']);
   const secondId = (await second('/api/auth/me')).value.id;
   assert.equal((await second(`/api/users/${secondId}`, 'DELETE', { confirm: true })).value.error, 'last_super_admin');
+});
+
+test('of two writes racing on the last two super administrators or on one login name in two letter cases, one wins', async t => {
+  const h = await harness(t), { admin } = await setup(h), password = testPassword();
+  const self = (await admin('/api/auth/me')).value.id;
+  const second = (await admin('/api/users', 'POST', { username: 'second', password, role: 'super_admin' })).value.user.id;
+  const disable = id => h.store.pg.transaction(async sql => { await assertNotLastSuperAdmin(sql, id); await setUserActive(sql, id, false); });
+  const disabled = await Promise.allSettled([disable(self), disable(second)]);
+  assert.deepEqual(disabled.map(outcome => outcome.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(disabled.find(outcome => outcome.status === 'rejected').reason.code, 'last_super_admin');
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM users WHERE role = 'super_admin' AND active`)[0].n, 1);
+  const create = username => h.store.pg.transaction(sql => createUser(sql, { id: username + '-id', username, passwordHash: 'unused', role: 'project_admin' }));
+  const created = await Promise.allSettled([create('Twin'), create('twin')]);
+  assert.deepEqual(created.map(outcome => outcome.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal(created.find(outcome => outcome.status === 'rejected').reason.code, 'username_exists');
 });
 
 test('an account is removed from this system only, and only once no project uses it', async t => {
@@ -463,18 +494,20 @@ test('an account is removed from this system only, and only once no project uses
   const h = await harness(t, undefined, store => ({ installations: new InstallationSync(store, github.url) })), { admin } = await setup(h);
   const a = await account(admin), app = await appAccount(admin), other = await account(admin, { name: 'Other' });
   await repository(admin, a.id, '101'); await repository(admin, app.id, '202');
-  h.store.run("INSERT INTO installation_syncs VALUES(?,?,NULL,1)", a.id, new Date().toISOString());
+  await h.store.pg.sql`INSERT INTO account_syncs (account_id, generation) VALUES (${a.id}, 1) ON CONFLICT (account_id) DO NOTHING`;
   for (const target of [a, app]) {
     const result = await admin(`/api/accounts/${target.id}`, 'DELETE', { confirm: true });
     assert.deepEqual([result.status, result.value.error], [409, 'account_has_projects']);
   }
   github.installations = [installation(77)];
   assert.equal((await remove(admin, '101')).status, 200); assert.equal((await remove(admin, '202')).status, 200);
-  h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(?,'909','fixture/other','10',1,?)`, a.id, new Date().toISOString());
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,installed,synced_at) VALUES(?,'909','fixture/other','10',1,?)`, a.id, new Date().toISOString());
   assert.equal((await admin(`/api/accounts/${a.id}`, 'DELETE', {})).status, 400);
   for (const target of [a, app]) assert.equal((await admin(`/api/accounts/${target.id}`, 'DELETE', { confirm: true })).status, 200);
   assert.deepEqual((await admin('/api/accounts')).value.accounts.map(row => row.id), [other.id]);
-  for (const table of ['endpoints', 'installation_syncs', 'installed_repositories']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE account_id IN (?,?)`, a.id, app.id).n, 0, table);
+  for (const table of ['endpoints', 'installed_repositories'])
+    assert.equal((await h.store.pg.sql`SELECT count(*)::integer AS n FROM ${h.store.pg.sql(table)} WHERE account_id IN (${a.id}, ${app.id})`)[0].n, 0, table);
+  assert.equal((await h.store.pg.sql`SELECT count(*)::integer AS n FROM account_syncs WHERE account_id IN (${a.id}, ${app.id})`)[0].n, 0);
   assert.equal((await h.hook(a.path, a.secret, 'after-delete', { repository: { id: 101 }, action: 'opened' })).status, 404);
   // Nothing was uninstalled or deleted on GitHub.
   assert.ok(!github.requests.some(request => request.startsWith('DELETE')));
@@ -486,9 +519,9 @@ test('deleting an external client takes its grants, subscriptions, cursor and pe
   const sub = (await h.admin('/api/repositories/101/external/subscriptions', 'POST', { client_id: first.client.id, name: 'Issues', url: 'https://receiver.invalid/hook',
     filters: { events: ['issues'], actions: [], exclude_drafts: false } })).value.subscription;
   assert.equal((await h.exchange(first.client.id, first.privateKey)).status, 200);
-  h.store.run('INSERT INTO external_event_cursors VALUES(?,1)', first.client.id);
+  await seed(h.store, 'INSERT INTO external_event_cursors VALUES(?,1)', first.client.id);
   await h.hook(h.a.path, h.a.secret, 'forwarded', { repository: { id: 101 }, action: 'opened', issue: { number: 1, title: 'x' } });
-  assert.equal(h.store.get("SELECT state FROM external_deliveries WHERE subscription_id=?", sub.id).state, 'pending');
+  assert.equal(copyGet(h.store, "SELECT state FROM external_deliveries WHERE subscription_id=?", sub.id).state, 'pending');
   // A project administrator deletes clients of assigned projects only.
   const password = testPassword(), member = h.managementClient();
   await h.admin('/api/users', 'POST', { username: 'member', password, repository_ids: ['101'] }); await member('/api/auth/login', 'POST', { username: 'member', password });
@@ -496,27 +529,13 @@ test('deleting an external client takes its grants, subscriptions, cursor and pe
   assert.equal((await member(`/api/external/clients/${outside.client.id}`, 'DELETE', { confirm: true })).status, 404);
   assert.equal((await member(`/api/repositories/101/external/clients/${first.client.id}`, 'DELETE', {})).status, 400);
   assert.equal((await member(`/api/repositories/101/external/clients/${first.client.id}`, 'DELETE', { confirm: true })).status, 200);
-  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(h.store.get(`SELECT count(*) n FROM ${table} WHERE client_id=?`, first.client.id).n, 0, table);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_deliveries WHERE subscription_id=?', sub.id).n, 0);
+  for (const table of ['external_grants', 'external_subscriptions', 'external_event_cursors']) assert.equal(copyGet(h.store, `SELECT count(*) n FROM ${table} WHERE client_id=?`, first.client.id).n, 0, table);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_deliveries WHERE subscription_id=?', sub.id).n, 0);
   assert.deepEqual((await h.admin('/api/repositories/101/external/clients')).value.clients.map(c => c.id), [second.client.id]);
   // A super administrator deletes any project's client, here through the global page's path; the projects stay.
   assert.equal((await h.admin(`/api/external/clients/${outside.client.id}`, 'DELETE', { confirm: true })).status, 200);
-  assert.ok(h.store.get("SELECT 1 FROM policies WHERE repository_id='101' AND enabled=1")); assert.ok(h.store.get("SELECT 1 FROM repositories WHERE id='202'"));
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='external.client.deleted' AND resource_id=?", first.client.id));
-});
-
-test('an older audit with foreign keys is rebuilt without them and keeps its records', async t => {
-  const directory = mkdtempSync(join(tmpdir(), 'audit-')), path = join(directory, 'control.sqlite'), key = randomBytes(32);
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  let store = new Store(path, key);
-  store.db.exec(`DROP TABLE audit; CREATE TABLE audit(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), repository_id TEXT REFERENCES repositories(id),
-    action TEXT NOT NULL, resource_id TEXT NOT NULL, created_at TEXT NOT NULL);
-    INSERT INTO users(id,username,password_hash,role) VALUES('u','someone','x','super_admin');`);
-  store.audit('u', 'system.initialized', 'u'); store.close();
-  store = new Store(path, key); t.after(() => store.close());
-  assert.deepEqual(store.all('PRAGMA foreign_key_list(audit)'), []);
-  store.run("DELETE FROM users WHERE id='u'");
-  assert.deepEqual(store.all('SELECT user_id,action FROM audit').map(row => ({ ...row })), [{ user_id: 'u', action: 'system.initialized' }]);
+  assert.ok(copyGet(h.store, "SELECT 1 FROM policies WHERE repository_id='101' AND enabled=1")); assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='202'"));
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='external.client.deleted' AND resource_id=?", first.client.id)));
 });
 
 test('the project list marks reduced permissions, refreshes stale ones once, and links to global project administration', async () => {
@@ -657,36 +676,39 @@ test('global project actions remove a started project from this system, never Gi
 });
 
 test('a deletion stopped by an environment failure or by a task still working at the settle stage keeps the trajectory files, blobs and notes volume; a successful retry removes them', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t); let workingTasks = []; const engine = { working: () => workingTasks, api: async () => undefined };
+  const github = await fakeGitHub(t), env = await managerFixture(t); let workingTasks = []; const engine = { working: () => workingTasks, api: async () => undefined };
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine }));
-  const { admin } = await setup(h), a = await account(admin), now = new Date().toISOString();
+  const { admin } = await setup(h), a = await account(admin), now = new Date();
   await repository(admin, a.id, '101');
   for (let i = 0; i < 3; i++) await h.projects.reconcile();
 
   // One trajectory file and one blob of project 101, on disk and in the database.
   const record = join(h.store.trajectories.root, '101', 'task', 'run', 'record.jsonl');
   mkdirSync(dirname(record), { recursive: true }); writeFileSync(record, '{"type":"log"}\n');
-  h.store.run("INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-101','101','101/task/run/record.jsonl',?,10,1,'{}')", now);
+  await h.store.pg.sql`INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-101','101','101/task/run/record.jsonl',${now},10,1,'{}')`;
   const hash = 'a'.repeat(64), blob = join(h.store.trajectories.blobs, 'sha256', hash.slice(0, 2), hash);
   mkdirSync(dirname(blob), { recursive: true }); writeFileSync(blob, 'blob');
-  h.store.run("INSERT INTO trajectory_blobs(repository_id,sha256,bytes,created_at) VALUES('101',?,4,?)", hash, now);
+  await h.store.pg.sql`INSERT INTO trajectory_blobs(repository_id,sha256,bytes,created_at) VALUES('101',${hash},4,${now})`;
 
-  // The read-only check only validates the database rows: it must touch no file.
-  h.store.db.exec('SAVEPOINT project_removal_check');
-  try { deleteProjectRecords(h.store, '101', { files: false }); } finally { h.store.db.exec('ROLLBACK TO project_removal_check; RELEASE project_removal_check'); }
+  // A rollback of the database transaction must keep rows and any files queued for deletion.
+  const rollback = new Error('rollback project removal');
+  await assert.rejects(h.store.pg.transaction(async () => {
+    await removeProjectRecords(h.store, '101', { files: true });
+    throw rollback;
+  }), rollback);
   assert.equal(existsSync(record), true, 'the pre-check leaves the trajectory file');
   assert.equal(existsSync(blob), true, 'the pre-check leaves the blob');
-  assert.equal(h.store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 1, 'the rollback restores the rows');
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM trajectory_files WHERE repository_id='101'`)[0].n, 1, 'the rollback restores the rows');
 
   // A failed second environment removal leaves the project and its evidence in place.
   const realRemove = h.projects.removeEnvironment.bind(h.projects);
   let calls = 0; h.projects.removeEnvironment = async (...args) => { calls += 1; if (calls === 1) throw new Error('container_removal_failed'); return realRemove(...args); };
   const failed = await remove(admin, '101');
   assert.ok(failed.status >= 500, 'the failed deletion is reported, not swallowed');
-  assert.ok(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), 'the project records stay');
+  assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), 'the project records stay');
   assert.equal(existsSync(record), true, 'the trajectory file survives the failed removal');
   assert.equal(existsSync(blob), true, 'the blob survives the failed removal');
-  assert.equal(h.store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 1, 'the rows still point at it');
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM trajectory_files WHERE repository_id='101'`)[0].n, 1, 'the rows still point at it');
   assert.ok(env.docker.volumes.has(env.projects.notesName('101')), 'the notes volume survives the failed removal');
 
   // A task that is already working is refused at the settle stage: removal.ts:111 fails before the dry run and before
@@ -695,7 +717,7 @@ test('a deletion stopped by an environment failure or by a task still working at
   workingTasks = ['task-101'];
   const refused = await remove(admin, '101');
   assert.equal(refused.status, 409);
-  assert.ok(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), 'the settle-stage refusal keeps the project');
+  assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), 'the settle-stage refusal keeps the project');
   assert.equal(existsSync(record), true, 'the settle-stage refusal keeps the trajectory file');
   assert.equal(existsSync(blob), true, 'the settle-stage refusal keeps the blob');
   assert.ok(env.docker.volumes.has(env.projects.notesName('101')), 'the settle-stage refusal never removed the notes volume');
@@ -705,12 +727,12 @@ test('a deletion stopped by an environment failure or by a task still working at
   assert.equal((await remove(admin, '101')).status, 200);
   assert.equal(existsSync(record), false, 'the trajectory file goes with the deleted project');
   assert.equal(existsSync(blob), false, 'the blob goes too');
-  assert.equal(h.store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 0);
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM trajectory_files WHERE repository_id='101'`)[0].n, 0);
   assert.equal(env.docker.volumes.has(env.projects.notesName('101')), false, 'the notes volume goes after the rows committed');
 });
 
 test('a deletion whose manager cannot identify the notes volume still commits and audits the leftover volume', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t);
+  const github = await fakeGitHub(t), env = await managerFixture(t);
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine: { working: () => [], api: async () => undefined } }));
   const { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
@@ -724,15 +746,15 @@ test('a deletion whose manager cannot identify the notes volume still commits an
   };
   const response = await remove(admin, '101');
   assert.equal(response.status, 200, 'the committed deletion is not reported as failed');
-  assert.equal(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the committed project row is gone');
+  assert.equal(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the committed project row is gone');
   assert.ok(env.docker.volumes.has(env.projects.notesName('101')), 'the volume stays because it was never identified');
   assert.equal((await env.projects.notes('101', 'GET', 'repository.md')).content, 'keep-101', 'the notes stay readable with the volume');
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_removal_failed'"), 'the missing notes removal is audited');
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE repository_id='101' AND action='repository.deleted'").n, 1, 'the committed deletion is audited once');
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE repository_id='101' AND action='repository.notes_removal_failed'")), 'the missing notes removal is audited');
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE repository_id='101' AND action='repository.deleted'")).n, 1, 'the committed deletion is audited once');
 });
 
 test('the in-transaction working-task re-check refuses the deletion and keeps the rows, the notes volume and its notes', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t);
+  const github = await fakeGitHub(t), env = await managerFixture(t);
   // Empty at settled() and at the pre-transaction check; the task appears only for the transaction's own re-check.
   let calls = 0; const engine = { working: () => (++calls > 2 ? ['task-101'] : []), api: async () => undefined };
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine }));
@@ -747,58 +769,58 @@ test('the in-transaction working-task re-check refuses the deletion and keeps th
   assert.equal(refused.value.error, 'tasks_still_stopping');
   assert.equal(calls, 3, 'settled, the pre-transaction check and the re-check each asked the engine');
   assert.deepEqual(notesRemoved, [], 'the notes removal runs only after the rows commit, and they did not');
-  assert.ok(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), 'the project rows stay');
-  assert.ok(h.store.get("SELECT 1 FROM policies WHERE repository_id='101'"), 'the policy row stays');
+  assert.ok(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), 'the project rows stay');
+  assert.ok(copyGet(h.store, "SELECT 1 FROM policies WHERE repository_id='101'"), 'the policy row stays');
   assert.ok(env.docker.volumes.has(env.projects.notesName('101')), 'the notes volume is still there');
   assert.equal((await env.projects.notes('101', 'GET', 'repository.md')).content, 'keep-101', 'the notes are still readable');
-  assert.equal(h.store.get("SELECT count(*) n FROM audit WHERE repository_id='101' AND action='repository.deleted'").n, 0, 'no audit claims a committed deletion');
+  assert.equal((await auditGet(h.store, "SELECT count(*) n FROM audit WHERE repository_id='101' AND action='repository.deleted'")).n, 0, 'no audit claims a committed deletion');
 });
 
 test('a deletion whose evidence cleanup fails still succeeds, is audited against the project, and leaves no project rows', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t);
+  const github = await fakeGitHub(t), env = await managerFixture(t);
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine: { working: () => [], api: async () => undefined } }));
-  const { admin } = await setup(h), a = await account(admin), now = new Date().toISOString();
+  const { admin } = await setup(h), a = await account(admin), now = new Date();
   await repository(admin, a.id, '101');
   for (let i = 0; i < 3; i++) await h.projects.reconcile();
   // The rows are committed before the evidence files go, so a failing cleanup must be audited rather than fail the deletion.
   const record = join(h.store.trajectories.root, '101', 'task', 'run', 'record.jsonl');
   mkdirSync(dirname(record), { recursive: true }); writeFileSync(record, '{"type":"log"}\n');
-  h.store.run("INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-101','101','101/task/run/record.jsonl',?,10,1,'{}')", now);
+  await h.store.pg.sql`INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-101','101','101/task/run/record.jsonl',${now},10,1,'{}')`;
   const removeEvidence = h.store.trajectories.remove.bind(h.store.trajectories);
   h.store.trajectories.remove = () => { throw new Error('evidence_removal_failed'); };
   t.after(() => { h.store.trajectories.remove = removeEvidence; });
   const response = await remove(admin, '101');
   assert.equal(response.status, 200, 'the committed deletion is not reported as failed');
   assert.deepEqual(response.value, { deleted: true, repository_id: '101', registered: true });
-  assert.equal(h.store.get("SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the committed project row is gone');
-  assert.equal(h.store.get("SELECT 1 FROM policies WHERE repository_id='101'"), undefined, 'the committed policy row is gone');
-  const audit = h.store.get("SELECT repository_id,resource_id FROM audit WHERE action='repository.evidence_removal_failed'");
+  assert.equal(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='101'"), undefined, 'the committed project row is gone');
+  assert.equal(copyGet(h.store, "SELECT 1 FROM policies WHERE repository_id='101'"), undefined, 'the committed policy row is gone');
+  const audit = (await auditGet(h.store, "SELECT repository_id,resource_id FROM audit WHERE action='repository.evidence_removal_failed'"));
   assert.deepEqual([audit.repository_id, audit.resource_id], ['101', '101'], 'the failed evidence cleanup names the deleted project');
   assert.equal(existsSync(record), true, 'the evidence the audit names is still on disk');
-  assert.equal(h.store.get("SELECT count(*) n FROM trajectory_files WHERE repository_id='101'").n, 1, 'its row stays as evidence until a later sweep');
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM trajectory_files WHERE repository_id='101'`)[0].n, 1, 'its row stays as evidence until a later sweep');
 });
 
 test('a blob another project also stored survives this project deletion', async t => {
-  const github = await fakeGitHub(t), env = managerFixture(t);
+  const github = await fakeGitHub(t), env = await managerFixture(t);
   let sync; const h = await harness(t, env.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine: { working: () => [], api: async () => undefined } }));
-  const { admin } = await setup(h), a = await account(admin), now = new Date().toISOString();
+  const { admin } = await setup(h), a = await account(admin), now = new Date();
   await repository(admin, a.id, '101'); await repository(admin, a.id, '202');
   for (let i = 0; i < 2; i++) await h.projects.reconcile();
   // The same content stored by both projects: the blob belongs to neither alone.
   const hash = 'b'.repeat(64), blob = join(h.store.trajectories.blobs, 'sha256', hash.slice(0, 2), hash);
   mkdirSync(dirname(blob), { recursive: true }); writeFileSync(blob, 'shared');
   for (const id of ['101', '202']) {
-    h.store.run("INSERT INTO trajectory_blobs(repository_id,sha256,bytes,created_at) VALUES(?,?,6,?)", id, hash, now);
-    h.store.run("INSERT INTO trajectory_usage(repository_id,kind,count,bytes) VALUES(?,'files',1,6)", id);
+    await h.store.pg.sql`INSERT INTO trajectory_blobs(repository_id,sha256,bytes,created_at) VALUES(${id},${hash},6,${now})`;
+    await h.store.pg.sql`INSERT INTO trajectory_usage(repository_id,kind,count,bytes) VALUES(${id},'files',1,6)`;
   }
   const record = join(h.store.trajectories.root, '101', 'task', 'run', 'record.jsonl');
   mkdirSync(dirname(record), { recursive: true }); writeFileSync(record, '{"type":"log"}\n');
-  h.store.run("INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-shared','101','101/task/run/record.jsonl',?,11,1,'{}')", now);
+  await h.store.pg.sql`INSERT INTO trajectory_files(id,repository_id,path,created_at,bytes,records,counts) VALUES('tf-shared','101','101/task/run/record.jsonl',${now},11,1,'{}')`;
   assert.equal((await remove(admin, '101')).status, 200);
   assert.equal(existsSync(record), false, 'the deleted project keeps no file');
-  assert.ok(h.store.get("SELECT 1 FROM trajectory_blobs WHERE repository_id='202' AND sha256=?", hash), 'the other project keeps its row');
-  assert.equal(h.store.get("SELECT count(*) n FROM trajectory_usage WHERE repository_id='101'").n, 0, 'the deleted project takes its usage totals with it');
-  assert.equal(h.store.get("SELECT bytes FROM trajectory_usage WHERE repository_id='202' AND kind='files'").bytes, 6, 'another project keeps its own totals unchanged');
+  assert.ok((await h.store.pg.sql`SELECT 1 FROM trajectory_blobs WHERE repository_id='202' AND sha256=${hash}`)[0], 'the other project keeps its row');
+  assert.equal((await h.store.pg.sql`SELECT count(*)::int AS n FROM trajectory_usage WHERE repository_id='101'`)[0].n, 0, 'the deleted project takes its usage totals with it');
+  assert.equal((await h.store.pg.sql`SELECT bytes FROM trajectory_usage WHERE repository_id='202' AND kind='files'`)[0].bytes, 6, 'another project keeps its own totals unchanged');
   assert.equal(existsSync(blob), true, 'the shared blob is not removed while another project refers to it');
   assert.equal((await remove(admin, '202')).status, 200);
   assert.equal(existsSync(blob), false, 'the last project to hold it removes it');
@@ -809,17 +831,17 @@ test('a start the manager refuses because the old notes cannot be cleared is spa
   let sync; const h = await harness(t, f.manager, store => ({ installations: sync = new InstallationSync(store, github.url), engine: { working: () => [], api: async () => undefined } }));
   const { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  const starts = () => h.store.get("SELECT count(*) AS n FROM environment_operations WHERE repository_id='101' AND action='start'").n;
+  const starts = () => copyGet(h.store, "SELECT count(*) AS n FROM environment_operations WHERE repository_id='101' AND action='start'").n;
   await h.projects.reconcile();
   const before = starts();
   // A deletion whose notes volume the manager cannot remove still commits: the deletion is done, the purge is owed.
   f.docker.failVolume = true;
   await assert.rejects(f.projects.operate('101', 'delete', { operation_id: random(), generation: 1, request: { delete_notes: true } }), /injected_volume_failure/);
-  assert.equal(Number(f.projects.get('101').notes_purge), 1, 'the cleanup is still owed');
+  assert.equal((await f.projects.get('101')).notes_purge, true, 'the cleanup is still owed');
   // The enable is sent once and refused, and the row keeps reading as the committed deletion it is.
   await h.projects.reconcile();
   assert.equal(starts(), before + 1, 'the enable is attempted');
-  assert.equal(f.projects.get('101').state, 'deleted', 'a refused enable leaves the deletion committed');
+  assert.equal((await f.projects.get('101')).state, 'deleted', 'a refused enable leaves the deletion committed');
   // The pass after that does not ask again while the refusal is fresh: the manager already said why it could not clear.
   await h.projects.reconcile();
   assert.equal(starts(), before + 1, 'no start is sent while the refusal is still fresh');
@@ -828,8 +850,8 @@ test('a start the manager refuses because the old notes cannot be cleared is spa
   t.after(() => { Date.now = realNow; });
   offset = 31_000; f.docker.failVolume = false;
   await h.projects.reconcile();
-  assert.equal(f.projects.get('101').state, 'ready', 'the retry clears the residue and starts the project');
-  assert.equal(Number(f.projects.get('101').notes_purge), 0, 'the purge is done');
+  assert.equal((await f.projects.get('101')).state, 'ready', 'the retry clears the residue and starts the project');
+  assert.equal((await f.projects.get('101')).notes_purge, false, 'the purge is done');
   assert.equal(starts(), before + 2);
   await h.projects.reconcile();
   assert.equal(starts(), before + 2, 'the answered start clears the retry slot, so the ready project is not started again');

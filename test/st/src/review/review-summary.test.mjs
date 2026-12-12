@@ -12,10 +12,12 @@ import { validateReview } from '../../../../dist/review/findings.js';
 import { reviewLanguage, summaryComment, promptedBy, humanItems, implementationText } from '../../../../dist/github/text.js';
 import { appGaps } from '../../../../dist/app/access.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 // A fake GitHub for one pull request (#7): conversation comments that can be edited, reviews with inline comments, and the
 // GraphQL review threads those comments start. `deny` makes GraphQL refuse the way GitHub does for a missing permission.
 async function fixture(t) {
-  const state = { comments: [], reviewComments: [], reviews: [], threads: [], requests: [], mutations: [], tokens: [], revoked: [], deny: false, grant: true, next: 100 };
+  const state = { comments: [], reviewComments: [], reviews: [], threads: [], requests: [], mutations: [], tokens: [], revoked: [], failPatch: false, deny: false, grant: true, next: 100 };
   const repo = '/repos/fixture/project-101';
   const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
@@ -30,7 +32,10 @@ async function fixture(t) {
     }
     if (comment) {
       const found = state.comments.find(c => String(c.id) === comment[1]); if (!found) return send({ message: 'Not Found' }, 404);
-      if (req.method === 'PATCH') found.body = body.body;
+      if (req.method === 'PATCH') {
+        if (state.failPatch) return send({ message: 'Write not confirmed' }, 503);
+        found.body = body.body;
+      }
       return send(found);
     }
     if (path === repo + '/pulls/7/reviews' && req.method === 'POST') {
@@ -66,14 +71,14 @@ async function fixture(t) {
   const logs = [];
   // Each review is its own task at its own head, as the engine queues them; `round` publishes a later round of task `id` (#770).
   const review = async (head, result, options = { language: 'zh' }, app = true, next = null) => {
-    if (next) h.store.run("UPDATE tasks SET head_sha=?,input=json_set(input,'$.round',?) WHERE id=?", head.repeat(40), next.round, next.id);
-    const id = next?.id ?? enqueue(h.store, '101', 'review.pr', 7, head.repeat(40), { number: 7 }), task = h.store.get('SELECT * FROM tasks WHERE id=?', id);
-    const github = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, 'http://127.0.0.1:' + server.address().port);
+    if (next) await seed(h.store, "UPDATE tasks SET head_sha=?,input=json_set(input,'$.round',?) WHERE id=?", head.repeat(40), next.round, next.id);
+    const id = next?.id ?? await enqueue(h.store, '101', 'review.pr', 7, head.repeat(40), { number: 7 }), task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', id);
+    const github = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, 'http://127.0.0.1:' + server.address().port);
     // An App account keeps its JWT and installation from connect, which the fixture skips.
     Object.assign(github, { token: 'ghs_fixture', fullName: 'fixture/project-101', actorId: '999' }, app ? { jwt: 'eyJfixture', jwtAt: Date.now(), installationId: '55' } : {});
     const outputs = await new Publisher(h.store, github, task, async () => {}, undefined, entry => logs.push(entry)).review(
       { findings: [], coverage: ['all files'], ...result, reviewed_sha: head.repeat(40) }, files, options);
-    h.store.run("UPDATE tasks SET status='succeeded' WHERE id=?", id);
+    await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id=?", id);
     return { id, outputs };
   };
   return { h, state, review, logs };
@@ -174,7 +179,7 @@ test('a summary comment someone deleted is posted again, and later reviews edit 
   const gone = f.state.comments.pop();
   await f.review('b', { summary: 'second' }, { language: 'en' });
   assert.equal(f.state.comments.length, 1); assert.notEqual(f.state.comments[0].id, gone.id);
-  assert.equal(f.h.store.get('SELECT comment_id FROM review_summaries').comment_id, String(f.state.comments[0].id));
+  assert.equal((await f.h.store.pg.sql`SELECT comment_id FROM review_summaries`)[0].comment_id, String(f.state.comments[0].id));
   await f.review('c', { summary: 'third' }, { language: 'en' });
   assert.equal(f.state.comments.length, 1); assert.match(f.state.comments[0].body, /^\*Review 3,.*\n\nthird/);
 });
@@ -187,7 +192,7 @@ test('a later round of the same review publishes anew and edits the summary comm
   await f.review('b', { summary: 'second', findings: [{ ...inlineFinding, id: 'f-round-2', body: 'Still off by one.' }] }, { language: 'en' }, true, { id, round: 2 });
   assert.equal(f.state.comments.length, 1); assert.match(f.state.comments[0].body, /^\*Review 2,.*reviewed commit bbbbbbb.*\n\nsecond/);
   assert.deepEqual(f.state.reviews.map(r => r.commit_id), ['a'.repeat(40), 'b'.repeat(40)]);
-  assert.equal(f.h.store.get("SELECT count(*) n FROM github_effects WHERE task_id=? AND kind='comment' AND state='sent'", id).n, 2);
+  assert.equal(copyGet(f.h.store, "SELECT count(*) n FROM github_effects WHERE task_id=? AND kind='comment' AND state='sent'", id).n, 2);
   // Publishing the same round again is answered from its receipt; another review task counts as the next review.
   await f.review('b', { summary: 'second', findings: [{ ...inlineFinding, id: 'f-round-2', body: 'Still off by one.' }] }, { language: 'en' }, true, { id, round: 2 });
   assert.equal(f.state.reviews.length, 2);
@@ -201,7 +206,7 @@ test('an object reviewed before summaries were recorded keeps its earliest summa
   await f.review('a', { summary: 'oldest' }, { language: 'en' });
   const earliest = f.state.comments[0].id;
   f.state.comments.push({ id: 900, body: 'a later comment of an older review', user: { id: 999 } });
-  f.h.store.run('DELETE FROM review_summaries');
+  await f.h.store.pg.sql`DELETE FROM review_summaries`;
   await f.review('b', { summary: 'newest' }, { language: 'en' });
   assert.deepEqual(f.state.comments.map(c => c.id), [earliest, 900]);
   assert.match(f.state.comments[0].body, /^\*Review 2,.*\n\nnewest/);
@@ -320,3 +325,28 @@ test('a development PR body keeps the summary as written and adds Markdown tests
   assert.ok(closing.includes('\n````\necho ```x```\n````\n'));
 });
 
+
+test('an unconfirmed summary PATCH can be replayed against its existing anchor', async t => {
+  const f = await fixture(t);
+  await f.review('a', { summary: 'first review' });
+  const anchor = f.state.comments[0].id;
+  f.state.failPatch = true;
+  await assert.rejects(f.review('b', { summary: 'second review' }), error => error.code === 'github_response_unknown');
+  const [receipt] = await f.h.store.pg.sql`SELECT task_id,state FROM github_effects WHERE state='unknown' AND kind='comment'`;
+  f.state.failPatch = false;
+  await f.review('b', { summary: 'second review' }, undefined, true, { id: receipt.task_id, round: 1 });
+  assert.deepEqual(f.state.comments.map(c => c.id), [anchor]);
+  assert.match(f.state.comments[0].body, /second review/);
+});
+
+test('an unconfirmed summary replay recovers the remote comment and rebuilds its index', async t => {
+  const f = await fixture(t);
+  const { id } = await f.review('a', { summary: 'one review' }, { language: 'en' });
+  const commentId = String(f.state.comments[0].id), writes = f.state.requests.length;
+  await f.h.store.pg.sql`UPDATE github_effects SET state='unknown',response=NULL WHERE task_id=${id} AND kind='comment'`;
+  await f.h.store.pg.sql`DELETE FROM review_summaries`;
+  await f.review('a', { summary: 'one review' }, { language: 'en' }, true, { id, round: 1 });
+  assert.equal(f.state.comments.length, 1);
+  assert.ok(f.state.requests.slice(writes).some(request => request === 'GET /repos/fixture/project-101/issues/7/comments'));
+  assert.equal((await f.h.store.pg.sql`SELECT comment_id FROM review_summaries`)[0].comment_id, commentId);
+});

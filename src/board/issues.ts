@@ -1,10 +1,11 @@
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
-import { type Actor, repository, scope } from '../app/auth.js';
+import { type Actor, repository } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { ceilingTitles, covers, projectCeiling, type Ceiling } from '../projects/ceiling.js';
-import { readDispatchThread } from '../dispatch/threads.js';
+import { policyColumns } from '../projects/repo/configuration.js';
+import { oldRow } from '../tasks/repo/shape.js';
+import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBoardTasks, latestDispatch, objectKeys } from './projection-reads.js';
 import { synthesizeHumanDecision } from './decision.js';
 
 export type IssueDevStatus =
@@ -272,205 +273,77 @@ export function deriveIssueRow(
   };
 }
 
-const sqlInChunkSize = 500;
-function chunkArray<T>(items: T[], size = sqlInChunkSize): T[][] {
-  const result: T[][] = [];
-  for (let i = 0; i < items.length; i += size) result.push(items.slice(i, i + size));
-  return result;
-}
-
-function groupObjectNumbersByRepo(objects: Row[]): Map<string, number[]> {
-  const byRepo = new Map<string, number[]>();
-  const seen = new Map<string, Set<number>>();
-  for (const obj of objects) {
-    const repoId = String(obj.repository_id ?? '');
-    const num = Number(obj.object_number);
-    if (!repoId || !Number.isSafeInteger(num) || num < 1) continue;
-    let nums = seen.get(repoId);
-    if (!nums) seen.set(repoId, nums = new Set());
-    if (nums.has(num)) continue;
-    nums.add(num);
-    let list = byRepo.get(repoId);
-    if (!list) byRepo.set(repoId, list = []);
-    list.push(num);
-  }
-  return byRepo;
-}
-
-export function loadContextMaps(store: ReadStore, objects: Row[]) {
-  const numbersByRepo = groupObjectNumbersByRepo(objects);
-  const uniqueRepos = [...numbersByRepo.keys()];
+export async function loadContextMaps(store: Store, objects: Row[]) {
+  const sql = store.pg.sql, keys = objectKeys(objects);
   const ceilings = new Map<string, Ceiling>();
-  const latestReview = new Map<string, Row>();
-  const latestDev = new Map<string, Row>();
   const latestPr = new Map<string, PrInfo>();
-  const latestReviewDispatch = new Map<string, Row>();
-  const latestIntakeDispatch = new Map<string, Row>();
   const progressByTask = new Map<string, { plan?: any; stopped?: any }>();
-  if (!uniqueRepos.length) return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch, latestIntakeDispatch, progressByTask };
-
-  for (const repoBatch of chunkArray(uniqueRepos)) {
-    const marks = repoBatch.map(() => '?').join(',');
-    for (const row of store.all(`SELECT * FROM policies WHERE repository_id IN (${marks})`, ...repoBatch)) {
-      ceilings.set(String(row.repository_id), projectCeiling(store, String(row.repository_id), row));
-    }
+  const repos = [...new Set(keys.repos)];
+  const [{ review: latestReview, development: latestDev }, dispatch, prRows, policies] = await Promise.all([
+    latestBoardTasks(sql, 'board_issue_tasks', keys),
+    latestDispatch(sql, 'issue', keys, ['issue.opened', 'issue.reopened', 'issue.labeled']),
+    // The bot PRs each Issue's development tasks opened, newest first, with what the PR board knows of each.
+    keys.repos.length ? sql`SELECT p.repository_id, t.object_number AS issue_number, p.number AS pr_number, p.sha, r.full_name, o.github_state, o.draft
+      FROM board_issue_tasks t
+      JOIN unnest(${keys.repos}::text[], ${keys.numbers}::bigint[]) AS k(r, n) ON t.repository_id=k.r AND t.object_number=k.n
+      JOIN bot_pull_requests p ON p.source_task_id=t.task_id AND p.repository_id=t.repository_id
+      JOIN repositories r ON r.id=t.repository_id
+      LEFT JOIN board_objects o ON o.repository_id=p.repository_id AND o.object_type='pr' AND o.object_number=p.number
+      WHERE t.role_kind='development'
+      ORDER BY p.number DESC` : Promise.resolve([]),
+    // Each project's ceiling, from its policy as the console's other reads of it.
+    repos.length ? sql`SELECT ${sql([...policyColumns])} FROM policies WHERE repository_id = ANY(${repos}::text[])` : Promise.resolve([]),
+  ]);
+  const policyOf = new Map(policies.map(row => [String(row.repository_id), oldRow(row) as Row]));
+  for (const id of repos) ceilings.set(id, projectCeiling(store, id, policyOf.get(id)));
+  const shas = new Map<string, { repoId: string; sha: string }>();
+  for (const r of prRows) if (typeof r.sha === 'string' && r.sha) shas.set(`${r.repository_id}:${r.sha}`, { repoId: String(r.repository_id), sha: r.sha });
+  const checksBySha = await checkSummaries(sql, [...shas.values()]);
+  for (const row of prRows) {
+    const key = `${row.repository_id}:${row.issue_number}`;
+    if (latestPr.has(key)) continue;
+    const fullName = String(row.full_name || '');
+    const sha = row.sha ? String(row.sha) : null;
+    latestPr.set(key, {
+      number: Number(row.pr_number),
+      url: /^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${row.pr_number}` : null,
+      github_state: row.github_state ? String(row.github_state) : null,
+      draft: Number(row.draft) === 1,
+      sha,
+      checks: sha ? (checksBySha.get(`${row.repository_id}:${sha}`) ?? null) : null,
+    });
   }
-  for (const id of uniqueRepos) {
-    if (!ceilings.has(id)) ceilings.set(id, projectCeiling(store, id));
-  }
-
-  if (store.hasTable('board_issue_tasks')) {
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        const taskRows = store.all(
-          `SELECT * FROM (
-             SELECT t.*, row_number() OVER (
-               PARTITION BY t.repository_id, t.object_number, t.role_kind
-               ORDER BY t.updated_at DESC, t.created_at DESC, t.rowid DESC
-             ) AS rn
-             FROM board_issue_tasks t
-             WHERE t.repository_id=? AND t.object_number IN (${numMarks})
-           ) WHERE rn=1`,
-          repoId,
-          ...batch,
-        );
-        for (const row of taskRows) {
-          const key = `${row.repository_id}:${row.object_number}`;
-          if (row.role_kind === 'review') latestReview.set(key, row);
-          else if (row.role_kind === 'development') latestDev.set(key, row);
-        }
-      }
-    }
-  }
-
-  if (store.hasTable('bot_pull_requests') && store.hasTable('board_issue_tasks')) {
-    const prRows: Row[] = [];
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        prRows.push(
-          ...store.all(
-            `SELECT p.repository_id, t.object_number AS issue_number, p.number AS pr_number, p.sha,
-               r.full_name, o.github_state, o.draft
-             FROM board_issue_tasks t
-             CROSS JOIN bot_pull_requests p ON p.source_task_id=t.task_id AND +p.repository_id=t.repository_id
-             JOIN repositories r ON r.id=t.repository_id
-             LEFT JOIN board_objects o ON o.repository_id=p.repository_id AND o.object_type='pr' AND o.object_number=p.number
-             WHERE t.repository_id=? AND t.object_number IN (${numMarks}) AND t.role_kind='development'
-             ORDER BY p.number DESC`,
-            repoId,
-            ...batch,
-          ),
-        );
-      }
-    }
-    const checksBySha = new Map<string, { total: number; passed: number; failed: number; running: number }>();
-    if (prRows.length && store.hasTable('commit_checks')) {
-      const shasByRepo = new Map<string, Set<string>>();
-      for (const r of prRows) {
-        if (typeof r.sha !== 'string' || !r.sha) continue;
-        const repoId = String(r.repository_id);
-        let set = shasByRepo.get(repoId);
-        if (!set) shasByRepo.set(repoId, set = new Set());
-        set.add(r.sha);
-      }
-      for (const [repoId, shaSet] of shasByRepo.entries()) {
-        for (const batch of chunkArray([...shaSet])) {
-          const shaMarks = batch.map(() => '?').join(',');
-          for (const c of store.all(
-            `SELECT repository_id, head_sha, status, conclusion FROM commit_checks WHERE repository_id=? AND head_sha IN (${shaMarks})`,
-            repoId,
-            ...batch,
-          )) {
-            const ck = `${c.repository_id}:${c.head_sha}`;
-            const acc = checksBySha.get(ck) ?? { total: 0, passed: 0, failed: 0, running: 0 };
-            acc.total++;
-            const st = String(c.status || '').toLowerCase(), conc = String(c.conclusion || '').toLowerCase();
-            if (st !== 'completed') acc.running++;
-            else if (['success', 'neutral', 'skipped'].includes(conc)) acc.passed++;
-            else acc.failed++;
-            checksBySha.set(ck, acc);
-          }
-        }
-      }
-    }
-    for (const row of prRows) {
-      const key = `${row.repository_id}:${row.issue_number}`;
-      if (latestPr.has(key)) continue;
-      const fullName = String(row.full_name || '');
-      const sha = row.sha ? String(row.sha) : null;
-      latestPr.set(key, {
-        number: Number(row.pr_number),
-        url: /^[\w.-]+\/[\w.-]+$/.test(fullName) ? `https://github.com/${fullName}/pull/${row.pr_number}` : null,
-        github_state: row.github_state ? String(row.github_state) : null,
-        draft: Number(row.draft) === 1,
-        sha,
-        checks: sha ? (checksBySha.get(`${row.repository_id}:${sha}`) ?? null) : null,
-      });
-    }
-  }
-
-  if (store.hasTable('dispatch_events')) {
-    for (const [repoId, nums] of numbersByRepo.entries()) {
-      for (const batch of chunkArray(nums)) {
-        const numMarks = batch.map(() => '?').join(',');
-        const dispatchRows = store.all(
-          `SELECT id, repository_id, object_number, type, state, decision, reason, summary, created_at, decided_at, bucket
-           FROM (
-             SELECT id, repository_id, object_number, type, state, decision, reason, summary, created_at, decided_at,
-               CASE WHEN type='review.published' THEN 'review' ELSE 'intake' END AS bucket,
-               row_number() OVER (
-                 PARTITION BY repository_id, object_number, CASE WHEN type='review.published' THEN 'review' ELSE 'intake' END
-                 ORDER BY coalesce(nullif(decided_at,''), created_at) DESC, created_at DESC, rowid DESC
-               ) AS rn
-             FROM dispatch_events
-             WHERE repository_id=? AND object_type='issue' AND object_number IN (${numMarks})
-               AND type IN ('review.published','issue.opened','issue.reopened','issue.labeled')
-           ) WHERE rn=1`,
-          repoId,
-          ...batch,
-        );
-        for (const row of dispatchRows) {
-          const key = `${row.repository_id}:${row.object_number}`;
-          if (row.bucket === 'review') latestReviewDispatch.set(key, row);
-          else latestIntakeDispatch.set(key, row);
-        }
-      }
-    }
-  }
-
   const devTaskIds = [...new Set([...latestDev.values()].map(r => String(r.task_id)))];
-  if (devTaskIds.length && store.hasTable('issue_development_progress')) {
-    for (const batch of chunkArray(devTaskIds)) {
-      const taskMarks = batch.map(() => '?').join(',');
-      for (const row of store.all(`SELECT task_id, milestones FROM issue_development_progress WHERE task_id IN (${taskMarks})`, ...batch)) {
-        const parsed = parseJson(row.milestones);
-        if (parsed && typeof parsed === 'object') progressByTask.set(String(row.task_id), { plan: parsed.plan, stopped: parsed.stopped });
-      }
+  if (devTaskIds.length) {
+    for (const row of await sql`SELECT task_id, milestones FROM issue_development_progress WHERE task_id=ANY(${devTaskIds}::text[])`) {
+      const parsed = parseJson(row.milestones);
+      if (parsed && typeof parsed === 'object') progressByTask.set(String(row.task_id), { plan: parsed.plan, stopped: parsed.stopped });
     }
   }
-
-  return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch, latestIntakeDispatch, progressByTask };
+  return { ceilings, latestReview, latestDev, latestPr, latestReviewDispatch: dispatch.review, latestIntakeDispatch: dispatch.intake, progressByTask };
 }
 
-export interface BoardIssuesListQuery {
-  accessSql: string;
-  accessArgs: (string | number)[];
-  repoId: string;
-  statusFilter: string;
-  includeClosed: boolean;
-  q: string;
-  limit: number;
-  offset: number;
+function deriveWithMaps(obj: Row, maps: Awaited<ReturnType<typeof loadContextMaps>>): Json {
+  const key = `${obj.repository_id}:${obj.object_number}`;
+  const dev = maps.latestDev.get(key);
+  return deriveIssueRow(
+    obj,
+    maps.latestReview.get(key),
+    dev,
+    maps.latestPr.get(key) ?? null,
+    maps.latestReviewDispatch.get(key),
+    maps.latestIntakeDispatch.get(key),
+    dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
+    maps.ceilings.get(String(obj.repository_id)) ?? 'issue',
+  );
 }
 
-export interface BoardIssueDetailQuery {
-  repoId: string;
-  issueNumber: number;
-}
-
-function parseBoardIssuesList(store: Store, user: Actor, url: URL): BoardIssuesListQuery {
+/**
+ * The Issue board: every matching Issue is derived (its status comes from its tasks, so filtering and counting need all
+ * of them), then a page of the filtered list is returned. The objects are a project's Issues the bot has seen, read in
+ * one statement, and their context in one statement per kind.
+ */
+export async function listBoardIssues(store: Store, user: Actor, url: URL): Promise<Json> {
   const repoId = url.searchParams.get('repository_id')?.trim() || '';
   if (repoId) repository(store, user, repoId);
 
@@ -487,209 +360,54 @@ function parseBoardIssuesList(store: Store, user: Actor, url: URL): BoardIssuesL
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0 || offset > 100000) {
     fail(400, 'invalid_pagination');
   }
-  const access = scope(user, 'o.repository_id');
-  return { accessSql: access.sql, accessArgs: access.args, repoId, statusFilter, includeClosed, q, limit, offset };
-}
 
-export function queryBoardIssuesList(store: ReadStore, input: BoardIssuesListQuery): Json {
-  return store.readTransaction(() => {
-    const clauses: string[] = [input.accessSql, "o.object_type='issue'"];
-    const args: (string | number)[] = [...input.accessArgs];
-    if (input.repoId) { clauses.push('o.repository_id=?'); args.push(input.repoId); }
-    if (!input.includeClosed) clauses.push("coalesce(o.github_state,'open')<>'closed'");
-    if (input.q) {
-      const numMatch = /^#?([1-9]\d*)$/.exec(input.q);
-      const pattern = '%' + input.q.replace(/[\\%_]/g, '\\$&') + '%';
-      if (numMatch && Number.isSafeInteger(Number(numMatch[1]))) {
-        clauses.push("(o.object_number=? OR o.title LIKE ? ESCAPE '\\')");
-        args.push(Number(numMatch[1]), pattern);
-      } else {
-        clauses.push("o.title LIKE ? ESCAPE '\\'");
-        args.push(pattern);
-      }
-    }
-
-    const objects = store.all(
-      `SELECT o.repository_id, o.object_number, o.title, o.github_state, o.last_seen, r.full_name
-       FROM board_objects o
-       JOIN repositories r ON r.id=o.repository_id
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY o.last_seen DESC, o.repository_id, o.object_number DESC`,
-      ...args,
-    );
-
-    const maps = loadContextMaps(store, objects);
-    const counts: Record<string, number> = {
-      all: 0,
-      pr_opened: 0,
-      developing: 0,
-      needs_human: 0,
-      needs_information: 0,
-      human_decision_required: 0,
-      blocked: 0,
-      skipped: 0,
-      pending: 0,
-    };
-
-    const derived = objects.map(obj => {
-      const key = `${obj.repository_id}:${obj.object_number}`;
-      const dev = maps.latestDev.get(key);
-      const item = deriveIssueRow(
-        obj,
-        maps.latestReview.get(key),
-        dev,
-        maps.latestPr.get(key) ?? null,
-        maps.latestReviewDispatch.get(key),
-        maps.latestIntakeDispatch.get(key),
-        dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
-        maps.ceilings.get(String(obj.repository_id)) ?? 'issue',
-      );
-      const st = String(item.status) as IssueDevStatus;
-      counts.all = (counts.all ?? 0) + 1;
-      counts[st] = (counts[st] ?? 0) + 1;
-      if (needsHumanSet.has(st)) counts.needs_human = (counts.needs_human ?? 0) + 1;
-      return item;
-    });
-
-    derived.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
-
-    const filtered = input.statusFilter === 'all'
-      ? derived
-      : input.statusFilter === 'needs_human'
-        ? derived.filter(item => needsHumanSet.has(item.status as IssueDevStatus))
-        : derived.filter(item => item.status === input.statusFilter);
-
-    const page = filtered.slice(input.offset, input.offset + input.limit);
-    return {
-      issues: page,
-      counts,
-      total: filtered.length,
-      has_more: input.offset + page.length < filtered.length,
-      limit: input.limit,
-      offset: input.offset,
-      sampled_at: new Date().toISOString(),
-    };
+  const objects = await boardObjects(store, user, 'issue', { repoId, includeClosed, q });
+  const maps = await loadContextMaps(store, objects);
+  const counts: Record<string, number> = {
+    all: 0,
+    pr_opened: 0,
+    developing: 0,
+    needs_human: 0,
+    needs_information: 0,
+    human_decision_required: 0,
+    blocked: 0,
+    skipped: 0,
+    pending: 0,
+  };
+  const derived = objects.map(obj => {
+    const item = deriveWithMaps(obj, maps);
+    const st = String(item.status) as IssueDevStatus;
+    counts.all = (counts.all ?? 0) + 1;
+    counts[st] = (counts[st] ?? 0) + 1;
+    if (needsHumanSet.has(st)) counts.needs_human = (counts.needs_human ?? 0) + 1;
+    return item;
   });
+
+  derived.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
+
+  const filtered = statusFilter === 'all'
+    ? derived
+    : statusFilter === 'needs_human'
+      ? derived.filter(item => needsHumanSet.has(item.status as IssueDevStatus))
+      : derived.filter(item => item.status === statusFilter);
+
+  const page = filtered.slice(offset, offset + limit);
+  return {
+    issues: page,
+    counts,
+    total: filtered.length,
+    has_more: offset + page.length < filtered.length,
+    limit,
+    offset,
+    sampled_at: new Date().toISOString(),
+  };
 }
 
-export function listBoardIssues(store: Store, user: Actor, url: URL): Json {
-  return queryBoardIssuesList(store, parseBoardIssuesList(store, user, url));
-}
-
-export async function listBoardIssuesAsync(store: Store, user: Actor, url: URL): Promise<Json> {
-  const input = parseBoardIssuesList(store, user, url);
-  if (store.canUseReadPool()) return store.readPool!.run('board.issues.list', input, { priority: 'interactive' });
-  return queryBoardIssuesList(store, input);
-}
-
-export function queryBoardIssueDetail(store: ReadStore, { repoId, issueNumber }: BoardIssueDetailQuery): Json {
-  return store.readTransaction(() => {
-    const obj = store.get(
-      `SELECT o.repository_id, o.object_number, o.title, o.github_state, o.last_seen, r.full_name
-       FROM board_objects o
-       JOIN repositories r ON r.id=o.repository_id
-       WHERE o.repository_id=? AND o.object_type='issue' AND o.object_number=?`,
-      repoId, issueNumber,
-    );
-    if (!obj) return fail(404, 'board_issue_not_found');
-
-    const maps = loadContextMaps(store, [obj]);
-    const key = `${repoId}:${issueNumber}`;
-    const dev = maps.latestDev.get(key);
-    const issue = deriveIssueRow(
-      obj,
-      maps.latestReview.get(key),
-      dev,
-      maps.latestPr.get(key) ?? null,
-      maps.latestReviewDispatch.get(key),
-      maps.latestIntakeDispatch.get(key),
-      dev ? (maps.progressByTask.get(String(dev.task_id)) ?? null) : null,
-      maps.ceilings.get(repoId) ?? 'issue',
-    );
-
-    const roleByTask = new Map<string, string>();
-    if (store.hasTable('board_issue_tasks')) {
-      for (const r of store.all('SELECT task_id, role_kind FROM board_issue_tasks WHERE repository_id=? AND object_number=?', repoId, issueNumber)) {
-        roleByTask.set(String(r.task_id), String(r.role_kind));
-      }
-    }
-
-    const taskWhere = `repository_id=? AND object_number=?
-      AND (kind IN ('review.issue','development.issue','workflow.issue')
-        OR (kind='task.request' AND (NOT json_valid(input) OR json_extract(input,'$.target.type') IS NULL OR json_extract(input,'$.target.type')='issue')))`;
-    const tasksTotal = Number(store.get(`SELECT count(*) AS n FROM tasks WHERE ${taskWhere}`, repoId, issueNumber)?.n ?? 0);
-    // `+created_at`: keep SQLite on board_task_object(repository_id,object_number) instead of scanning tasks_repo_created (#1457).
-    const tasks = store.all(
-      `SELECT id, kind, status, summary, error_code, created_at, updated_at
-       FROM tasks
-       WHERE ${taskWhere}
-       ORDER BY +created_at DESC, rowid DESC
-       LIMIT 20`,
-      repoId, issueNumber,
-    ).map(t => ({
-      id: String(t.id),
-      kind: String(t.kind),
-      role_kind: roleByTask.get(String(t.id)) ?? (String(t.kind).startsWith('development.') ? 'development' : String(t.kind).startsWith('review.') ? 'review' : null),
-      status: String(t.status),
-      summary: t.summary ? String(t.summary) : null,
-      error_code: t.error_code ? String(t.error_code) : null,
-      error_cause: explainFailure(t.error_code, t.status),
-      created_at: String(t.created_at),
-      updated_at: String(t.updated_at || t.created_at),
-    }));
-
-    const tKey = `${repoId}:issue:${issueNumber}`;
-    const dispatchEventsTotal = store.hasTable('dispatch_events')
-      ? Number(store.get(
-          `SELECT count(*) AS n FROM dispatch_events WHERE repository_id=? AND (thread_key=? OR (object_type='issue' AND object_number=?))`,
-          repoId, tKey, issueNumber,
-        )?.n ?? 0)
-      : 0;
-    const dispatchEvents = store.hasTable('dispatch_events')
-      ? store.all(
-          `SELECT id, type, source, state, decision, reason, summary, created_at, decided_at
-           FROM dispatch_events
-           WHERE repository_id=? AND (thread_key=? OR (object_type='issue' AND object_number=?))
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT 20`,
-          repoId, tKey, issueNumber,
-        ).map(e => ({
-          id: String(e.id),
-          type: String(e.type),
-          source: String(e.source),
-          state: String(e.state),
-          decision: e.decision ? String(e.decision) : null,
-          reason: e.reason ? String(e.reason) : null,
-          summary: String(e.summary || ''),
-          created_at: String(e.created_at),
-          decided_at: e.decided_at ? String(e.decided_at) : null,
-        }))
-      : [];
-
-    const thread = readDispatchThread(store, tKey, repoId);
-
-    return {
-      issue,
-      tasks,
-      tasks_total: tasksTotal,
-      tasks_truncated: tasksTotal > tasks.length,
-      dispatch_events: dispatchEvents,
-      dispatch_events_total: dispatchEventsTotal,
-      dispatch_events_truncated: dispatchEventsTotal > dispatchEvents.length,
-      thread_summary: thread.summary,
-    };
-  });
-}
-
-export function boardIssueDetail(store: Store, user: Actor, repoId: string, issueNumber: number): Json {
+export async function boardIssueDetail(store: Store, user: Actor, repoId: string, issueNumber: number): Promise<Json> {
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) fail(400, 'invalid_object_number');
   repository(store, user, repoId);
-  return queryBoardIssueDetail(store, { repoId, issueNumber });
-}
-
-export async function boardIssueDetailAsync(store: Store, user: Actor, repoId: string, issueNumber: number): Promise<Json> {
-  if (!Number.isSafeInteger(issueNumber) || issueNumber < 1) fail(400, 'invalid_object_number');
-  repository(store, user, repoId);
-  if (store.canUseReadPool()) return store.readPool!.run('board.issues.detail', { repoId, issueNumber }, { priority: 'interactive' });
-  return queryBoardIssueDetail(store, { repoId, issueNumber });
+  const obj = await boardObject(store, 'issue', repoId, issueNumber);
+  if (!obj) return fail(404, 'board_issue_not_found');
+  const issue = deriveWithMaps(obj, await loadContextMaps(store, [obj]));
+  return { issue, ...await boardDetailHistory(store, 'issue', repoId, issueNumber) as Record<string, Json> };
 }

@@ -2,11 +2,13 @@
 // and different sets run at the same time. Each set gets its own TMPDIR and HOME inside one run directory under .tmp/,
 // and its processes may only connect to loopback (test/framework/test-network-guard.mjs). Rules for writing tests that fit
 // this: CONTRIBUTING.md, section 检查与测试.
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { availableParallelism, cpus } from 'node:os';
 import { join, resolve } from 'node:path';
 import { discoverSets, planShards } from './test-plan.mjs';
+import { testRunDatabase } from './postgres.mjs';
 
 const usage = 'usage: node test/framework/test-sets.mjs [--jobs N] [--shard INDEX/TOTAL] [test/.../<name>.test.mjs ...]';
 const DEFAULT_MAX_JOBS = 8;
@@ -56,7 +58,9 @@ const queue = [...sets.values()].sort((a, b) => rank(b) - rank(a) || b.size - a.
 const run = mkdtempSync(resolve('.tmp/tests-')), guard = new URL('./test-network-guard.mjs', import.meta.url).href;
 const began = Date.now(), seconds = at => ((at - began) / 1000).toFixed(1), results = [], children = new Set();
 let active = 0, peak = 0, stopping = false;
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { stopping = true; for (const child of children) stop(child, signal); });
+// One PostgreSQL server and template databases for every set of this run (test/framework/postgres.mjs).
+const database = await testRunDatabase();
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { stopping = true; database.stopSync(); for (const child of children) stop(child, signal); });
 console.log(`# ${sets.size} test sets, up to ${jobs} at a time, in ${run}; a set still running after ${limit}s is stopped (BOT_TEST_SET_TIMEOUT)`);
 // #973: without the runner's dependencies role-conversation stops at pi_runtime_unavailable and integration-engine at
 // waiting_environment, and neither error names the missing install step, so a full local run reads as two
@@ -69,7 +73,8 @@ if (!existsSync(join(runnerDir, 'node_modules', '@earendil-works', 'pi-coding-ag
 
 async function runSet(set) {
   const root = join(run, set.name), network = join(root, 'network.log');
-  const env = { ...process.env, BOT_TEST_SET: set.name, BOT_TEST_SET_ROOT: root,
+  const prefix = `t_${createHash('sha256').update(set.name).digest('hex').slice(0, 10)}`;
+  const env = { ...process.env, ...database.env, BOT_TEST_DATABASE_PREFIX: prefix, BOT_TEST_SET: set.name, BOT_TEST_SET_ROOT: root,
     BOT_GITHUB_PACING_DISABLED: process.env.BOT_GITHUB_PACING_DISABLED ?? '1',
     TMPDIR: join(root, 'tmp'), HOME: join(root, 'home'), BOT_TEST_NETWORK_LOG: network,
     NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${guard}`.trim() };
@@ -100,6 +105,8 @@ async function runSet(set) {
   clearTimeout(timer);
   const reaped = settle(child);
   children.delete(child); active--;
+  // Databases the set's tests did not drop themselves (a store never closed, a stopped set) go with the set.
+  await database.dropPrefix(prefix).catch(error => process.stdout.write(`# set ${set.name}: dropping its databases failed: ${error.message}\n`));
   const text = Buffer.concat(output).toString(), blocked = existsSync(network) ? readFileSync(network, 'utf8') : '', counts = {};
   // node --test ends its TAP output with "# tests N", "# pass N", ... for everything it ran. A stopped one prints the
   // tests that finished and no totals.
@@ -115,6 +122,7 @@ async function runSet(set) {
   if (ok) rmSync(root, { recursive: true, force: true });
 }
 await Promise.all(Array.from({ length: Math.min(jobs, queue.length) }, async () => { while (queue.length && !stopping) await runSet(queue.shift()); }));
+await database.stop();
 
 writeFileSync(`${timings}.${process.pid}`, JSON.stringify({ ...previous, ...Object.fromEntries(results.map(r => [r.set.name, (r.end - r.start) / 1000])) }));
 renameSync(`${timings}.${process.pid}`, timings);

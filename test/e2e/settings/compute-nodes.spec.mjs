@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
+import { seed } from '../../fixtures/store.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 
 test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and project machine node binding across desktop & mobile', async ({ page }) => {
@@ -84,7 +85,7 @@ test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and
     // 2. Register a second online node and verify project「运行环境 → 电脑与资源」node binding UI for super_admin
     const second = await admin('/api/nodes', 'POST', { id: 'worker-online', name: '在线远端节点' });
     expect(second.status).toBe(201);
-    h.store.run("UPDATE compute_nodes SET status='online', last_heartbeat_at=? WHERE id='worker-online'", new Date().toISOString());
+    await seed(h.store, "UPDATE compute_nodes SET status='online', last_heartbeat_at=? WHERE id='worker-online'", new Date().toISOString());
 
     await page.goto(h.admin + '/#/projects/101/machine');
     const bindingCard = page.getByTestId('machine-node-binding');

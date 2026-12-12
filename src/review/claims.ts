@@ -46,7 +46,7 @@ export async function issueClaims(github: GitHub, store: Store, issue: any, opti
   const facts: ClaimFacts = { assignees: assigned.map(login => ({ login, assigned_by: null, by_bot: false })), pull_requests: [] };
   const reason = (error: unknown) => error instanceof TaskError ? error.code : 'read_failed';
   const number = Number(issue?.number), [owner, name] = github.fullName.split('/'), self = login(github.actorLogin);
-  const own = new Set(store.all('SELECT number FROM bot_pull_requests WHERE repository_id=?', String(github.repository.id)).map(row => Number(row.number)));
+  const own = new Set((await store.pg.sql`SELECT number FROM bot_pull_requests WHERE repository_id=${String(github.repository.id)}`).map(row => Number(row.number)));
   try {
     const data = await github.graphql(linked, { owner, name, number });
     const found = new Map<string, LinkedPullRequest>(), node = data?.repository?.issue;

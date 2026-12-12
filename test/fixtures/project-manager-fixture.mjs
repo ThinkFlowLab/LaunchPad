@@ -4,16 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Projects } from '../../manager/projects.mjs';
 import { FakeDocker } from './fake-docker.mjs';
+import { managerDatabase } from './manager-database.mjs';
 
 export async function managerFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'project-files-')), docker = new FakeDocker();
   docker.cliConfigRoot = join(root, 'cli-config-workspaces');
-  const options = { database: join(root, 'manager.sqlite'), docker, deployment: 'fixture', image: 'approved' };
+  const db = await managerDatabase(t);
+  const options = { db, data: root, docker, deployment: 'fixture', image: 'approved' };
   let projects = new Projects(options);
   // #385: the notes volume can still be receiving a write when teardown starts, so the recursive rmdir
   // occasionally hit ENOTEMPTY on project-notes/<id>. fs.rm retries that race itself (no fixed sleep),
   // the delete stays exhaustive and every other error keeps surfacing.
-  t.after(async () => { projects.db.close(); await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+  db.beforeClose(() => projects.trajectories.settle());
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const manager = { async call(method, path, input) {
     try {
     const url = new URL('http://manager'+path);
@@ -36,5 +39,6 @@ export async function managerFixture(t) {
     return await projects.operate(repo,action,input);
     } catch(error) { if(typeof error.status==='number') throw new HttpError(error.status,error.message); throw error; }
   } };
-  return {root,docker,manager,get projects(){return projects;},restart(){projects.db.close();projects=new Projects(options);}};
+  // restart(): a new manager process on the same database and data directory.
+  return {root,docker,manager,db,get projects(){return projects;},restart(){projects.trajectories.closeAll();projects=new Projects(options);}};
 }

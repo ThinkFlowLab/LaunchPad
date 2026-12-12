@@ -1,6 +1,7 @@
 import type { Store } from '../storage/database.js';
 import { randomId, type Json } from '../core/security.js';
 import { diskFull } from '../storage/disk.js';
+import { oldSql } from '../db/old-sql.js';
 import {
   buildFeedbackRedactor,
   DEFAULT_FEEDBACK_HOURLY_LIMIT,
@@ -263,8 +264,9 @@ function validateFeedbackArgs(raw: unknown): { ok: true; value: FeedbackBody } |
  * Never throws on validation, rate limiting, disk pressure, redaction failure, or I/O failure —
  * always returns a structured observation so the caller's primary task is never interrupted.
  */
-export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unknown): SubmitFeedbackObservation {
+export async function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unknown): Promise<SubmitFeedbackObservation> {
   const { store } = ctx;
+  const db = oldSql(store.pg);
   try {
     const settings = feedbackSettings(store);
     if (!settings.enabled) {
@@ -293,13 +295,13 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
       ? sanitizeFeedbackText(store, body.idempotency_key, redactor)
       : null;
 
-    const countInScope = () => Number(
-      store.get('SELECT count(*) AS n FROM feedback_entries WHERE idempotency_scope=?', scope)?.n ?? 0,
+    const countInScope = async () => Number(
+      (await db.get('SELECT count(*) AS n FROM feedback_entries WHERE idempotency_scope=?', scope))?.n ?? 0,
     );
 
     // 1. Idempotency check BEFORE per-run and hourly rate limits so retries reuse the existing record without extra quota.
     if (cleanIdempotencyKey) {
-      const existing = store.get(
+      const existing = await db.get(
         'SELECT id FROM feedback_entries WHERE idempotency_scope=? AND idempotency_key=?',
         scope,
         cleanIdempotencyKey,
@@ -309,13 +311,13 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
           accepted: true,
           deduplicated: true,
           feedback_id: String(existing.id),
-          remaining_in_run: Math.max(0, settings.max_per_run - countInScope()),
+          remaining_in_run: Math.max(0, settings.max_per_run - await countInScope()),
         };
       }
     }
 
     // 2. Per-run/turn cap.
-    const usedInScope = countInScope();
+    const usedInScope = await countInScope();
     if (usedInScope >= settings.max_per_run) {
       return {
         accepted: false,
@@ -329,7 +331,7 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
     // 3. Collect authoritative server-side snapshot (never trusting model claims).
     const snapshotInput = ctx.snapshot();
     const repoId = snapshotInput.repository_id ? String(snapshotInput.repository_id) : null;
-    const repoRow = repoId ? store.get('SELECT full_name FROM repositories WHERE id=?', repoId) : undefined;
+    const repoRow = repoId ? await db.get('SELECT full_name FROM repositories WHERE id=?', repoId) : undefined;
     const repoFullName = snapshotInput.repository_full_name
       ?? (repoRow?.full_name ? String(repoRow.full_name) : null);
 
@@ -337,8 +339,8 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
     const hourlyLimit = Math.max(1, ctx.hourlyLimit ?? DEFAULT_FEEDBACK_HOURLY_LIMIT);
     const hourAgoIso = new Date(nowMs - 3600_000).toISOString();
     const recentCount = repoId
-      ? Number(store.get('SELECT count(*) AS n FROM feedback_entries WHERE repository_id=? AND created_at>=?', repoId, hourAgoIso)?.n ?? 0)
-      : Number(store.get('SELECT count(*) AS n FROM feedback_entries WHERE repository_id IS NULL AND source_kind=? AND created_at>=?', snapshotInput.source_kind, hourAgoIso)?.n ?? 0);
+      ? Number((await db.get('SELECT count(*) AS n FROM feedback_entries WHERE repository_id=? AND created_at>=?', repoId, hourAgoIso))?.n ?? 0)
+      : Number((await db.get('SELECT count(*) AS n FROM feedback_entries WHERE repository_id IS NULL AND source_kind=? AND created_at>=?', snapshotInput.source_kind, hourAgoIso))?.n ?? 0);
     if (recentCount >= hourlyLimit) {
       return {
         accepted: false,
@@ -360,7 +362,7 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
 
     // 6. Build & deeply redact payload + index metadata, then assertSecretFree fail-closed.
     const id = randomId();
-    const envSnapshot = buildEnvironmentSnapshot(store, snapshotInput, nowMs);
+    const envSnapshot = await buildEnvironmentSnapshot(store, snapshotInput, nowMs);
     const rawPayload: FeedbackPayloadFile = {
       schema_version: 1,
       id,
@@ -380,11 +382,13 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
     // 7. Write plaintext .json.gz atomically (0o600 tmp -> fdatasync -> rename) BEFORE SQLite index commit.
     const written = writeFeedbackPayload(store, id, sanitizedPayload, redactor.values);
 
-    // 8. Commit lightweight SQLite index row. Clean up the file if the commit fails (e.g. concurrent idempotency race or ENOSPC).
+    // 8. Commit the index row. Clean up the file if the commit fails (e.g. concurrent idempotency race or ENOSPC). The
+    // scope's lock makes the idempotency check, the per-run count and the insert one step for concurrent submissions.
     try {
-      const inserted = store.transaction(() => {
+      const inserted = await store.pg.transaction(async sql => {
+        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'feedback:' + scope}, 0))`;
         if (cleanIdempotencyKey) {
-          const raceExisting = store.get(
+          const raceExisting = await db.get(
             'SELECT id FROM feedback_entries WHERE idempotency_scope=? AND idempotency_key=?',
             scope,
             cleanIdempotencyKey,
@@ -393,11 +397,11 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
             return { deduplicated: true as const, id: String(raceExisting.id) };
           }
         }
-        const liveUsed = countInScope();
+        const liveUsed = await countInScope();
         if (liveUsed >= settings.max_per_run) {
           return { limitReached: true as const };
         }
-        store.run(
+        await db.run(
           `INSERT INTO feedback_entries(
             id, status, category, severity, title, source_kind,
             repository_id, repository_full_name, role_id, harness_id, model_name,
@@ -448,14 +452,14 @@ export function executeSubmitFeedback(ctx: SubmitFeedbackContext, rawArgs: unkno
           accepted: true,
           deduplicated: true,
           feedback_id: inserted.id,
-          remaining_in_run: Math.max(0, settings.max_per_run - countInScope()),
+          remaining_in_run: Math.max(0, settings.max_per_run - await countInScope()),
         };
       }
       return {
         accepted: true,
         deduplicated: false,
         feedback_id: inserted.id,
-        remaining_in_run: Math.max(0, settings.max_per_run - countInScope()),
+        remaining_in_run: Math.max(0, settings.max_per_run - await countInScope()),
       };
     } catch (dbError) {
       try { removeFeedbackFile(store, id); } catch { /* swept by orphan cleanup */ }

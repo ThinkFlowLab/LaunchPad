@@ -3,10 +3,12 @@ import { harness, setup, testPassword } from '../../fixtures/helpers.mjs';
 import { nextFrames } from '../helpers/settle.mjs';
 import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 // #547: one platform user per row, with the login methods and the GitHub binding the server reports. A phone keeps the
 // table readable: the wrapper scrolls on its own, the page does not, and every row's entries stay reachable.
 // Playwright results and screenshots live under .tmp/ (CONTRIBUTING.md); nothing here writes into the tracked tree.
-const identity = (h, principal, login, status) => h.store.run(`INSERT INTO external_identities(id,principal_id,provider,host,
+const identity = async (h, principal, login, status) => await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,
   connector,external_tenant,external_actor,display_name,status,verified_at) VALUES(?,?,'github','github.com','','',?,?,?,?)`,
   'ext-' + principal, principal, 'gh-' + principal, login, status, Date.now());
 const widths = view => view.evaluate(() => {
@@ -24,14 +26,14 @@ test('the user list is one table: local, GitHub and both, with the binding state
   try {
     const { admin, password } = await setup(h);
     const local = await create(admin, 'mike');
-    const both = await create(admin, 'bob'); identity(h, both.id, 'bob-dev', 'active');
-    const pending = await create(admin, 'carol'); identity(h, pending.id, 'carol-gh', 'pending_verification');
-    const unbind = await create(admin, 'dave'); identity(h, unbind.id, 'dave-old', 'revoked');
-    h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('gh-zen','github:9002:ef567890','!external-only','project_admin')");
-    identity(h, 'gh-zen', 'octozen', 'active');
+    const both = await create(admin, 'bob'); await identity(h, both.id, 'bob-dev', 'active');
+    const pending = await create(admin, 'carol'); await identity(h, pending.id, 'carol-gh', 'pending_verification');
+    const unbind = await create(admin, 'dave'); await identity(h, unbind.id, 'dave-old', 'revoked');
+    await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('gh-zen','github:9002:ef567890','!external-only','project_admin')");
+    await identity(h, 'gh-zen', 'octozen', 'active');
     // Neither way in is left: no local password and the GitHub binding was revoked.
-    h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('gh-lost','github:9003:deadbeef','!external-only','project_admin')");
-    identity(h, 'gh-lost', 'lost-gh', 'revoked');
+    await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('gh-lost','github:9003:deadbeef','!external-only','project_admin')");
+    await identity(h, 'gh-lost', 'lost-gh', 'revoked');
     expect(local.id).toBeTruthy(); expect(pending.id).toBeTruthy();
 
     await page.goto(h.admin + '/#/settings/users');
@@ -118,17 +120,18 @@ test.describe('settings-details', () => {
   test('installation and user detail pages address one record and keep missing evidence explicit', async ({ page }) => {
     const f = await identityFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
     try {
-      const admin = f.h.store.get("SELECT id FROM users WHERE role='super_admin'").id;
+      const admin = copyGet(f.h.store, "SELECT id FROM users WHERE role='super_admin'").id;
       // A second installation on the same App with no repository at all: a real zero-repository installation.
-      f.h.store.run(`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,
+      await seed(f.h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,
         target_login,repository_selection,status,completeness,revision,updated_at)
         VALUES('github.com/123/88','github.com','123','88',?,77,'Organization','empty-org','selected','active','complete',1,?)`,
         f.a.id, new Date().toISOString());
       // A delivery whose signature did not verify must not read as a normal event.
-      f.h.store.run(`INSERT INTO installation_events(id,installation_ref,account_id,endpoint_id,delivery_id,event,action,
-        signature_verified,received_at,payload_hash,payload,sender,requester,evidence_type,result,revision)
-        VALUES('ev-bad','github.com/123/77',?,?,'d-bad','installation_repositories','added',0,?,'hash-bad','{}',NULL,NULL,'unsigned','rejected',2)`,
-        f.a.id, f.a.endpoints[0].id, new Date().toISOString());
+      // The event archive lives in PostgreSQL only.
+      await f.h.store.pg.sql`INSERT INTO installation_events (id, installation_ref, account_id, endpoint_id, delivery_id, event, action, signature_verified,
+        received_at, payload_hash, payload, sender, requester, evidence_type, result, revision)
+        VALUES ('ev-bad', 'github.com/123/77', ${f.a.id}, ${f.a.endpoints[0].id}, 'd-bad', 'installation_repositories', 'added', false, now(),
+          'hash-bad', '{}', NULL, NULL, 'unsigned', 'rejected', 2)`;
 
       await login(page, f, '/#/settings/installations/github.com/123/77');
       const panel = page.locator('#settings-panel');
@@ -190,12 +193,13 @@ test.describe('settings-table-captions', () => {
   function tableIn(panel, heading) {
     return panel.getByRole('heading', { name: heading }).locator('..').locator('table.rule-table');
   }
-  // One delivery: the widest of the three tables, and only rendered when a delivery was recorded.
-  function recordDelivery(f) {
-    f.h.store.run(`INSERT INTO installation_events(id,installation_ref,account_id,endpoint_id,delivery_id,event,action,
-      signature_verified,received_at,payload_hash,payload,sender,requester,evidence_type,result,revision)
-      VALUES('ev-a11y','github.com/123/77',?,?,'d-a11y','installation_repositories','added',1,?,'hash-a11y','{}',NULL,NULL,'signed','accepted',1)`,
-      f.a.id, f.a.endpoints[0].id, new Date().toISOString());
+  // One delivery: the widest of the three tables, and only rendered when a delivery was recorded. The event archive lives in
+  // PostgreSQL only.
+  async function recordDelivery(f) {
+    await f.h.store.pg.sql`INSERT INTO installation_events (id, installation_ref, account_id, endpoint_id, delivery_id, event, action, signature_verified,
+      received_at, payload_hash, payload, sender, requester, evidence_type, result, revision)
+      VALUES ('ev-a11y', 'github.com/123/77', ${f.a.id}, ${f.a.endpoints[0].id}, 'd-a11y', 'installation_repositories', 'added', true, now(),
+        'hash-a11y', '{}', NULL, NULL, 'signed', 'accepted', 1)`;
   }
   // The three tables this change covers, with the column names their headers already carry.
   const tables = [
@@ -205,7 +209,7 @@ test.describe('settings-table-captions', () => {
   ];
   // The installation sync records which installation listed each repository; the console-side fixture starts without it, and
   // the account page's installation table only lists rows the sync bound to an installation.
-  const bound = f => f.h.store.run("UPDATE installed_repositories SET installation_id='77', installed=1 WHERE account_id=? AND repository_id='101'", f.a.id);
+  const bound = async f => await seed(f.h.store, "UPDATE installed_repositories SET installation_id='77', installed=1 WHERE account_id=? AND repository_id='101'", f.a.id);
   // The installation page carries the first two tables, the account page the third. The session survives navigation, so only
   // the first page of a test logs in.
   const hashes = f => ['/#/settings/installations/github.com/123/77', '/#/settings/installations/github.com/123/77', '/#/settings/accounts/' + encodeURIComponent(f.a.id)];
@@ -218,7 +222,7 @@ test.describe('settings-table-captions', () => {
     const f = await identityFixture(), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
-      recordDelivery(f); bound(f);
+      await recordDelivery(f); await bound(f);
       const seen = [];
       await login(page, f, hashes(f)[0]);
       for (const [index, table] of tables.entries()) {
@@ -243,7 +247,7 @@ test.describe('settings-table-captions', () => {
     const f = await identityFixture(), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
-      recordDelivery(f); bound(f);
+      await recordDelivery(f); await bound(f);
       await login(page, f, hashes(f)[0]);
       for (const [index, table] of tables.entries()) {
         const panel = await openTable(page, f, index);

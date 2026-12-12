@@ -3,8 +3,10 @@ import { constants, existsSync, mkdirSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { basename, join, resolve } from 'node:path';
-import type { Store } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
+import type { Queryable } from '../db/database.js';
+import type { Row, Store } from '../storage/database.js';
+import { oldRow, oldRows } from '../tasks/repo/shape.js';
+import { lockProjectConfiguration } from './repo/configuration.js';
 import type { Actor } from '../app/auth.js';
 import { repository } from '../app/auth.js';
 import { configuredRedactor } from '../core/redaction.js';
@@ -24,7 +26,7 @@ import {
 } from './tools-archive.js';
 
 export const DEFAULT_PROJECT_TOOLS_ROOT = '/project-tools';
-export const PROJECT_TOOLS_QUOTA_KEY = 'project_tools.quota_gb';
+export const PROJECT_TOOLS_QUOTA_KEY = 'project_tools.quota_gb' as const;
 export const DEFAULT_PROJECT_TOOLS_QUOTA_GB = 20;
 export const projectToolsQuotaBounds = [1, 200] as const;
 export const PROJECT_TOOLS_RETAIN_PREVIOUS = 3;
@@ -39,44 +41,30 @@ export function validateProjectToolsQuotaGb(value: unknown): number {
   return value as number;
 }
 
-export function projectToolsQuotaGb(store: ReadStore): number {
-  const raw = Number(store.get('SELECT value FROM settings WHERE key=?', PROJECT_TOOLS_QUOTA_KEY)?.value);
-  return Number.isSafeInteger(raw) && raw >= projectToolsQuotaBounds[0] && raw <= projectToolsQuotaBounds[1]
+export function projectToolsQuotaGb(store: Store): number {
+  const raw = store.settings.get(PROJECT_TOOLS_QUOTA_KEY);
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= projectToolsQuotaBounds[0] && raw <= projectToolsQuotaBounds[1]
     ? raw
     : DEFAULT_PROJECT_TOOLS_QUOTA_GB;
 }
 
-export function projectToolsQuotaBytes(store: ReadStore): number {
+export function projectToolsQuotaBytes(store: Store): number {
   return projectToolsQuotaGb(store) * GIB;
 }
 
-/** Ensures the control-plane tables for per-project immutable tool revisions exist. */
-export function projectToolsStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS project_tool_state(
-      repository_id TEXT PRIMARY KEY,
-      active_revision INTEGER,
-      next_revision INTEGER NOT NULL DEFAULT 1,
-      updated_at TEXT NOT NULL,
-      updated_by TEXT
-    );
-    CREATE TABLE IF NOT EXISTS project_tool_revisions(
-      repository_id TEXT NOT NULL,
-      revision INTEGER NOT NULL,
-      status TEXT NOT NULL,
-      mode TEXT NOT NULL,
-      files_count INTEGER NOT NULL,
-      total_bytes INTEGER NOT NULL,
-      manifest TEXT NOT NULL,
-      sha256 TEXT NOT NULL,
-      actor TEXT NOT NULL,
-      source TEXT NOT NULL,
-      note TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL,
-      PRIMARY KEY(repository_id, revision)
-    );
-    CREATE INDEX IF NOT EXISTS project_tool_revisions_repo_rev ON project_tool_revisions(repository_id, revision DESC);
-  `);
+// The tool state and revisions live in PostgreSQL (design/postgresql W9a). A project's state row is the lock of its
+// writes: a publish takes it (after the project configuration lock) to choose its revision number, move the staged files
+// to rev-<n> and record the revision in one transaction; a rollback or clear takes it to switch the active revision; the
+// garbage collection holds the project configuration lock while it removes revision directories. Two control planes on one tools volume therefore
+// never give two publishes one number, nor remove a revision another is recording. The in-process `exclusive` queue
+// still keeps one control plane from working on one project's directory twice at once.
+
+/** Locks a project's tool state for a write: the repository must still exist; returns the state row if there is one. */
+async function lockToolState(sql: Queryable, repositoryId: string): Promise<Row | undefined> {
+  await lockProjectConfiguration(sql, repositoryId);
+  if (!(await sql`SELECT 1 FROM repositories WHERE id=${repositoryId}`).length) fail(404, 'repository_not_found');
+  const [state] = await sql`SELECT active_revision,next_revision FROM project_tool_state WHERE repository_id=${repositoryId} FOR UPDATE`;
+  return state;
 }
 
 export interface ProjectToolMountSpec {
@@ -94,17 +82,19 @@ export function sanitizeProjectMountName(fullName: string, repositoryId: string)
 }
 
 /** Resolves active project tool revisions for a set of authorized projects (used for group assistant read-only mounts). */
-export function activeProjectToolsForProjects(
+export async function activeProjectToolsForProjects(
   store: Store,
   projects: { id: string; full_name: string }[],
-): ProjectToolMountSpec[] {
-  if (!projects.length || !store.hasTable('project_tool_state')) return [];
+): Promise<ProjectToolMountSpec[]> {
+  if (!projects.length) return [];
+  const active = new Map((await store.pg.sql`SELECT repository_id,active_revision FROM project_tool_state
+    WHERE repository_id=ANY(${projects.map(project => project.id)}::text[]) AND active_revision IS NOT NULL`)
+    .map(row => [String(row.repository_id), Number(row.active_revision)]));
   const usedNames = new Set<string>();
   const mounts: ProjectToolMountSpec[] = [];
   for (const project of [...projects].sort((a, b) => a.full_name.localeCompare(b.full_name) || a.id.localeCompare(b.id))) {
     if (!REPO_ID_RE.test(project.id)) continue;
-    const row = store.get('SELECT active_revision FROM project_tool_state WHERE repository_id=?', project.id);
-    const rev = row?.active_revision;
+    const rev = active.get(project.id);
     if (!Number.isSafeInteger(rev) || (rev as number) < 1) continue;
     let mountName = sanitizeProjectMountName(project.full_name, project.id);
     if (usedNames.has(mountName)) mountName = `${mountName}__${project.id}`.slice(0, 140);
@@ -114,10 +104,28 @@ export function activeProjectToolsForProjects(
   return mounts;
 }
 
-export function activeProjectToolRevision(store: Store, repositoryId: string): number | null {
-  if (!store.hasTable('project_tool_state')) return null;
-  const rev = store.get('SELECT active_revision FROM project_tool_state WHERE repository_id=?', repositoryId)?.active_revision;
+export async function activeProjectToolRevision(store: Store, repositoryId: string): Promise<number | null> {
+  const [row] = await store.pg.sql`SELECT active_revision FROM project_tool_state WHERE repository_id=${repositoryId}`;
+  const rev = row?.active_revision == null ? null : Number(row.active_revision);
   return Number.isSafeInteger(rev) && (rev as number) >= 1 ? Number(rev) : null;
+}
+
+/** Each project's tool state with its active revision's size and how many revisions it keeps, for the storage view. */
+export async function projectToolUsage(store: Store): Promise<Row[]> {
+  return oldRows(await store.pg.sql`SELECT s.repository_id, s.active_revision,
+      (SELECT count(*)::integer FROM project_tool_revisions r WHERE r.repository_id=s.repository_id AND r.status IN ('active','retained')) AS revisions_count,
+      coalesce((SELECT r.total_bytes FROM project_tool_revisions r WHERE r.repository_id=s.repository_id AND r.revision=s.active_revision), 0) AS logical_bytes
+    FROM project_tool_state s`) as Row[];
+}
+
+/** A project's active or retained revision (its manifest included); `revision` null reads the active one. */
+export async function projectToolRevision(store: Store, repositoryId: string, revision: number | null): Promise<Row | undefined> {
+  const sql = store.pg.sql;
+  const [row] = revision === null
+    ? await sql`SELECT r.* FROM project_tool_state s JOIN project_tool_revisions r ON r.repository_id=s.repository_id AND r.revision=s.active_revision
+        WHERE s.repository_id=${repositoryId} AND r.status IN ('active','retained')`
+    : await sql`SELECT * FROM project_tool_revisions WHERE repository_id=${repositoryId} AND revision=${revision} AND status IN ('active','retained')`;
+  return row ? oldRow(row) as Row : undefined;
 }
 
 export interface PublishToolsInput {
@@ -213,7 +221,6 @@ export class ProjectToolsService {
   private stopped = false;
 
   constructor(readonly store: Store, readonly options: ProjectToolsOptions = {}) {
-    projectToolsStorage(store);
     this.root = options.root ? resolve(options.root) : null;
   }
 
@@ -254,6 +261,12 @@ export class ProjectToolsService {
     return join(this.repoDir(root, repositoryId), `rev-${revision}`);
   }
 
+  /** The number a new revision of the project takes: past the state's counter and every revision ever written. */
+  private async nextRevision(sql: Queryable, repositoryId: string, state: Row | undefined): Promise<number> {
+    const [row] = await sql`SELECT coalesce(max(revision),0)+1 AS n FROM project_tool_revisions WHERE repository_id=${repositoryId}`;
+    return Math.max(Number(state?.next_revision ?? 1), Number(row!.n));
+  }
+
   private exclusive<T>(repositoryId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.locks.get(repositoryId) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -266,7 +279,7 @@ export class ProjectToolsService {
   private track(work: Promise<unknown>): void {
     if (this.stopped) return;
     const settled = work.catch(error => {
-      if (this.stopped || !this.store.db.isOpen) return;
+      if (this.stopped || this.store.isClosed) return;
       console.error('[project-tools] background task failed:', error instanceof Error ? error.message : 'unknown');
     })
       .finally(() => this.pendingWork.delete(settled));
@@ -300,14 +313,13 @@ export class ProjectToolsService {
     this.assertRepoId(repositoryId);
     const quotaGb = projectToolsQuotaGb(this.store);
     const quotaBytes = quotaGb * GIB;
-    const stateRow = this.store.get('SELECT * FROM project_tool_state WHERE repository_id=?', repositoryId);
-    const activeRevision = Number.isSafeInteger(stateRow?.active_revision) ? Number(stateRow!.active_revision) : null;
-    const revisions = this.store.all(
-      "SELECT revision,status,mode,files_count,total_bytes,sha256,actor,source,note,created_at FROM project_tool_revisions WHERE repository_id=? AND status IN ('active','retained') ORDER BY revision DESC",
-      repositoryId,
-    );
+    const sql = this.store.pg.sql;
+    const [stateRow] = oldRows(await sql`SELECT * FROM project_tool_state WHERE repository_id=${repositoryId}`);
+    const activeRevision = stateRow?.active_revision == null ? null : Number(stateRow.active_revision);
+    const revisions = oldRows(await sql`SELECT revision,status,mode,files_count,total_bytes,sha256,actor,source,note,created_at FROM project_tool_revisions
+      WHERE repository_id=${repositoryId} AND status IN ('active','retained') ORDER BY revision DESC`);
     const activeRow = activeRevision !== null
-      ? this.store.get('SELECT * FROM project_tool_revisions WHERE repository_id=? AND revision=?', repositoryId, activeRevision)
+      ? oldRows(await sql`SELECT * FROM project_tool_revisions WHERE repository_id=${repositoryId} AND revision=${activeRevision}`)[0]
       : null;
     let files: StagedToolEntry[] = [];
     if (options.includeFiles !== false && activeRow?.manifest) {
@@ -338,10 +350,9 @@ export class ProjectToolsService {
     for (const r of revisions) if (r.actor) actorIds.add(String(r.actor));
     const actorLabels = new Map<string, string>();
     if (actorIds.size) {
-      const ids = [...actorIds];
-      const placeholders = ids.map(() => '?').join(',');
-      for (const row of this.store.all(`SELECT id,username FROM users WHERE id IN (${placeholders})`, ...ids)) {
-        if (row.username) actorLabels.set(String(row.id), String(row.username));
+      for (const id of actorIds) {
+        const username = this.store.directory.user(String(id))?.username;
+        if (username) actorLabels.set(String(id), username);
       }
     }
     const labelFor = (value: unknown): string | null => {
@@ -396,7 +407,7 @@ export class ProjectToolsService {
     this.assertDiskSpace(root);
 
     return this.exclusive(input.repositoryId, async () => {
-      if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', input.repositoryId)) {
+      if (!(await this.store.pg.sql`SELECT 1 FROM repositories WHERE id=${input.repositoryId}`).length) {
         fail(404, 'repository_not_found');
       }
       this.assertDiskSpace(root);
@@ -411,8 +422,8 @@ export class ProjectToolsService {
       await mkdir(stageDir, { mode: 0o700 });
 
       try {
-        const currentState = this.store.get('SELECT active_revision,next_revision FROM project_tool_state WHERE repository_id=?', input.repositoryId);
-        const activeRev = Number.isSafeInteger(currentState?.active_revision) ? Number(currentState!.active_revision) : null;
+        const [currentState] = await this.store.pg.sql`SELECT active_revision,next_revision FROM project_tool_state WHERE repository_id=${input.repositoryId}`;
+        const activeRev = currentState?.active_revision == null ? null : Number(currentState.active_revision);
         if (input.mode === 'merge' && activeRev !== null) {
           const prevDir = join(repoPath, `rev-${activeRev}`);
           const prevInfo = await lstat(prevDir).catch(() => null);
@@ -491,53 +502,31 @@ export class ProjectToolsService {
           registeredSecrets: redactor.values,
         });
 
-        const nextRevision = Math.max(
-          Number(currentState?.next_revision ?? 1),
-          Number(this.store.get('SELECT coalesce(max(revision),0)+1 AS n FROM project_tool_revisions WHERE repository_id=?', input.repositoryId)!.n),
-        );
-        const revDir = join(repoPath, `rev-${nextRevision}`);
-        // Any pre-existing directory at rev-${nextRevision} is an uncommitted crash orphan
-        // (nextRevision exceeds every committed revision in SQLite, so no container can mount it); sweep before rename.
-        if (await lstat(revDir).catch(() => null)) {
-          await rm(revDir, { recursive: true, force: true });
-        }
-        await rename(stageDir, revDir);
-
         const createdAt = new Date().toISOString();
+        let revDir: string | null = null, nextRevision = 0;
         try {
-          this.store.transaction(() => {
-            if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', input.repositoryId)) {
-              fail(404, 'repository_not_found');
-            }
-            this.store.run("UPDATE project_tool_revisions SET status='retained' WHERE repository_id=? AND status='active'", input.repositoryId);
-            this.store.run(
-              `INSERT INTO project_tool_revisions(repository_id,revision,status,mode,files_count,total_bytes,manifest,sha256,actor,source,note,created_at)
-               VALUES(?,?,'active',?,?,?,?,?,?,?,?,?)`,
-              input.repositoryId,
-              nextRevision,
-              input.mode,
-              finalized.filesCount,
-              finalized.totalBytes,
-              JSON.stringify(finalized.files),
-              finalized.sha256,
-              input.actorId,
-              input.source,
-              note,
-              createdAt,
-            );
-            this.store.run(
-              `INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by) VALUES(?,?,?,?,?)
-               ON CONFLICT(repository_id) DO UPDATE SET active_revision=excluded.active_revision,next_revision=excluded.next_revision,updated_at=excluded.updated_at,updated_by=excluded.updated_by`,
-              input.repositoryId,
-              nextRevision,
-              nextRevision + 1,
-              createdAt,
-              input.actorId,
-            );
+          await this.store.pg.transaction(async sql => {
+            const state = await lockToolState(sql, input.repositoryId);
+            // A merge staged on the revision active when it started: one that another publish replaced since is refused.
+            if (input.mode === 'merge' && (state?.active_revision == null ? null : Number(state.active_revision)) !== activeRev) fail(409, 'project_tools_busy');
+            nextRevision = await this.nextRevision(sql, input.repositoryId, state);
+            const target = join(repoPath, `rev-${nextRevision}`);
+            // A directory already there is an uncommitted crash orphan: no committed revision has this number, and the
+            // lock keeps another publish from recording it meanwhile.
+            if (await lstat(target).catch(() => null)) await rm(target, { recursive: true, force: true });
+            await rename(stageDir, target);
+            revDir = target;
+            await sql`UPDATE project_tool_revisions SET status='retained' WHERE repository_id=${input.repositoryId} AND status='active'`;
+            await sql`INSERT INTO project_tool_revisions(repository_id,revision,status,mode,files_count,total_bytes,manifest,sha256,actor,source,note,created_at)
+              VALUES(${input.repositoryId},${nextRevision},'active',${input.mode},${finalized.filesCount},${finalized.totalBytes},${JSON.stringify(finalized.files)},
+                ${finalized.sha256},${input.actorId},${input.source},${note},${createdAt})`;
+            await sql`INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by)
+              VALUES(${input.repositoryId},${nextRevision},${nextRevision + 1},${createdAt},${input.actorId})
+              ON CONFLICT(repository_id) DO UPDATE SET active_revision=excluded.active_revision,next_revision=excluded.next_revision,updated_at=excluded.updated_at,updated_by=excluded.updated_by`;
             this.store.audit(input.actorId, 'project_tools.published', `rev-${nextRevision}`, input.repositoryId);
           });
         } catch (error) {
-          await rm(revDir, { recursive: true, force: true }).catch(() => {});
+          if (revDir) await rm(revDir, { recursive: true, force: true }).catch(() => {});
           throw error;
         }
 
@@ -568,30 +557,23 @@ export class ProjectToolsService {
     const root = this.ensureRoot();
 
     return this.exclusive(repositoryId, async () => {
-      if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', repositoryId)) fail(404, 'repository_not_found');
-      const row = this.store.get(
-        "SELECT * FROM project_tool_revisions WHERE repository_id=? AND revision=? AND status IN ('active','retained')",
-        repositoryId,
-        targetRevision,
-      );
-      if (!row) fail(404, 'project_tools_revision_not_found');
+      if (!(await this.store.pg.sql`SELECT 1 FROM repositories WHERE id=${repositoryId}`).length) fail(404, 'repository_not_found');
+      if (!await projectToolRevision(this.store, repositoryId, targetRevision)) fail(404, 'project_tools_revision_not_found');
       const revDir = join(this.repoDir(root, repositoryId), `rev-${targetRevision}`);
       const info = await lstat(revDir).catch(() => null);
       if (!info?.isDirectory() || info.isSymbolicLink()) fail(409, 'project_tools_revision_missing_on_disk');
 
       const updatedAt = new Date().toISOString();
-      this.store.transaction(() => {
-        this.store.run("UPDATE project_tool_revisions SET status='retained' WHERE repository_id=? AND status='active'", repositoryId);
-        this.store.run("UPDATE project_tool_revisions SET status='active' WHERE repository_id=? AND revision=?", repositoryId, targetRevision);
-        this.store.run(
-          `INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by) VALUES(?,?,?, ?,?)
-           ON CONFLICT(repository_id) DO UPDATE SET active_revision=excluded.active_revision,updated_at=excluded.updated_at,updated_by=excluded.updated_by`,
-          repositoryId,
-          targetRevision,
-          targetRevision + 1,
-          updatedAt,
-          actorId,
-        );
+      await this.store.pg.transaction(async sql => {
+        await lockToolState(sql, repositoryId);
+        // A pruning that committed since the check above leaves nothing to activate.
+        if (!(await sql`SELECT 1 FROM project_tool_revisions WHERE repository_id=${repositoryId} AND revision=${targetRevision} AND status IN ('active','retained')`).length)
+          fail(404, 'project_tools_revision_not_found');
+        await sql`UPDATE project_tool_revisions SET status='retained' WHERE repository_id=${repositoryId} AND status='active'`;
+        await sql`UPDATE project_tool_revisions SET status='active' WHERE repository_id=${repositoryId} AND revision=${targetRevision}`;
+        await sql`INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by)
+          VALUES(${repositoryId},${targetRevision},${targetRevision + 1},${updatedAt},${actorId})
+          ON CONFLICT(repository_id) DO UPDATE SET active_revision=excluded.active_revision,updated_at=excluded.updated_at,updated_by=excluded.updated_by`;
         this.store.audit(actorId, 'project_tools.rolled_back', `rev-${targetRevision}:${source}`, repositoryId);
       });
 
@@ -610,20 +592,14 @@ export class ProjectToolsService {
   async clear(repositoryId: string, actorId: string, source: 'console' | 'assistant' | 'api' = 'console'): Promise<Json> {
     this.assertRepoId(repositoryId);
     return this.exclusive(repositoryId, async () => {
-      if (!this.store.get('SELECT 1 FROM repositories WHERE id=?', repositoryId)) fail(404, 'repository_not_found');
       const updatedAt = new Date().toISOString();
-      const currentState = this.store.get('SELECT next_revision FROM project_tool_state WHERE repository_id=?', repositoryId);
-      const nextRev = Number(currentState?.next_revision ?? 1);
-      this.store.transaction(() => {
-        this.store.run("UPDATE project_tool_revisions SET status='retained' WHERE repository_id=? AND status='active'", repositoryId);
-        this.store.run(
-          `INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by) VALUES(?,NULL,?,?,?)
-           ON CONFLICT(repository_id) DO UPDATE SET active_revision=NULL,updated_at=excluded.updated_at,updated_by=excluded.updated_by`,
-          repositoryId,
-          nextRev,
-          updatedAt,
-          actorId,
-        );
+      await this.store.pg.transaction(async sql => {
+        const currentState = await lockToolState(sql, repositoryId);
+        const nextRev = Number(currentState?.next_revision ?? 1);
+        await sql`UPDATE project_tool_revisions SET status='retained' WHERE repository_id=${repositoryId} AND status='active'`;
+        await sql`INSERT INTO project_tool_state(repository_id,active_revision,next_revision,updated_at,updated_by)
+          VALUES(${repositoryId},NULL,${nextRev},${updatedAt},${actorId})
+          ON CONFLICT(repository_id) DO UPDATE SET active_revision=NULL,updated_at=excluded.updated_at,updated_by=excluded.updated_by`;
         this.store.audit(actorId, 'project_tools.cleared', `clear:${source}`, repositoryId);
       });
 
@@ -674,26 +650,26 @@ export class ProjectToolsService {
    */
   async gc(onlyRepositoryId?: string, now = Date.now()): Promise<{ pruned: number; skipped_mounted: number; staging_cleaned: number; orphans_removed: number }> {
     const result = { pruned: 0, skipped_mounted: 0, staging_cleaned: 0, orphans_removed: 0 };
-    if (this.stopped || !this.store.db.isOpen || !this.root || !existsSync(this.root)) return result;
+    if (this.stopped || this.store.isClosed || !this.root || !existsSync(this.root)) return result;
     const mounted = await this.readMountedRevisions();
-    if (mounted === null || this.stopped || !this.store.db.isOpen) return result;
+    if (mounted === null || this.stopped || this.store.isClosed) return result;
 
     const repoIds = onlyRepositoryId
       ? [onlyRepositoryId]
       : [...new Set([
-        ...this.store.all('SELECT repository_id FROM project_tool_state').map(r => String(r.repository_id)),
-        ...this.store.all("SELECT DISTINCT repository_id FROM project_tool_revisions WHERE status IN ('active','retained')").map(r => String(r.repository_id)),
+        ...(await this.store.pg.sql`SELECT repository_id FROM project_tool_state
+          UNION SELECT repository_id FROM project_tool_revisions WHERE status IN ('active','retained')`).map(r => String(r.repository_id)),
         ...(await readdir(this.root).catch(() => [])).filter(name => REPO_ID_RE.test(name)),
       ])];
 
     for (const repoId of repoIds) {
       if (!REPO_ID_RE.test(repoId)) continue;
       await this.exclusive(repoId, async () => {
-        if (this.stopped || !this.store.db.isOpen) return;
+        if (this.stopped || this.store.isClosed) return;
         const repoPath = this.repoDir(this.root!, repoId);
-        const existsInDb = !!this.store.get('SELECT 1 FROM repositories WHERE id=?', repoId);
+        const existsInDb = (await this.store.pg.sql`SELECT 1 FROM repositories WHERE id=${repoId}`).length > 0;
         const entries = await readdir(repoPath, { withFileTypes: true }).catch(() => null);
-        if (this.stopped || !this.store.db.isOpen) return;
+        if (this.stopped || this.store.isClosed) return;
 
         // Orphaned project directory (project deleted, no container mounts any revision of it)
         if (!existsInDb) {
@@ -705,57 +681,63 @@ export class ProjectToolsService {
           return;
         }
 
-        const activeRev = activeProjectToolRevision(this.store, repoId);
-        const rows = this.store.all(
-          "SELECT revision FROM project_tool_revisions WHERE repository_id=? AND status IN ('active','retained') ORDER BY revision DESC",
-          repoId,
-        ).map(r => Number(r.revision));
+        // The project configuration lock, which a publish takes first, stays held while the directories are removed: a
+        // publish in another control plane cannot record a revision whose directory this one is about to take for an orphan.
+        await this.store.pg.transaction(async sql => {
+          await lockProjectConfiguration(sql, repoId);
+          const activeRev = await activeProjectToolRevision(this.store, repoId);
+          const rows = (await sql`SELECT revision FROM project_tool_revisions WHERE repository_id=${repoId}
+            AND status IN ('active','retained') ORDER BY revision DESC`).map(r => Number(r.revision));
+          // Marks a revision pruned; an active one never is.
+          const prune = (rev: number) => sql`UPDATE project_tool_revisions SET status='pruned'
+            WHERE repository_id=${repoId} AND revision=${rev} AND status='retained'`;
 
-        const keep = new Set<number>();
-        if (activeRev !== null) keep.add(activeRev);
-        let keptPrevious = 0;
-        for (const rev of rows) {
-          if (rev === activeRev) continue;
-          if (keptPrevious < PROJECT_TOOLS_RETAIN_PREVIOUS) {
-            keep.add(rev);
-            keptPrevious++;
+          const keep = new Set<number>();
+          if (activeRev !== null) keep.add(activeRev);
+          let keptPrevious = 0;
+          for (const rev of rows) {
+            if (rev === activeRev) continue;
+            if (keptPrevious < PROJECT_TOOLS_RETAIN_PREVIOUS) {
+              keep.add(rev);
+              keptPrevious++;
+            }
           }
-        }
 
-        const diskRevisions = new Set<number>();
-        if (entries) {
-          for (const entry of entries) {
-            const fullPath = join(repoPath, entry.name);
-            if (entry.name.startsWith('staging-')) {
-              const info = await lstat(fullPath).catch(() => null);
-              if (info && now - info.mtimeMs > ORPHAN_STAGING_MAX_AGE_MS) {
-                await rm(fullPath, { recursive: true, force: true }).catch(() => {});
-                result.staging_cleaned++;
+          const diskRevisions = new Set<number>();
+          if (entries) {
+            for (const entry of entries) {
+              const fullPath = join(repoPath, entry.name);
+              if (entry.name.startsWith('staging-')) {
+                const info = await lstat(fullPath).catch(() => null);
+                if (info && now - info.mtimeMs > ORPHAN_STAGING_MAX_AGE_MS) {
+                  await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+                  result.staging_cleaned++;
+                }
+                continue;
               }
-              continue;
+              const revMatch = /^rev-([1-9]\d*)$/.exec(entry.name);
+              if (!revMatch) continue;
+              const rev = Number(revMatch[1]);
+              diskRevisions.add(rev);
+              if (keep.has(rev)) continue;
+              if (mounted.has(`${repoId}:${rev}`)) {
+                result.skipped_mounted++;
+                continue;
+              }
+              await rm(fullPath, { recursive: true, force: true });
+              await prune(rev);
+              result.pruned++;
             }
-            const revMatch = /^rev-([1-9]\d*)$/.exec(entry.name);
-            if (!revMatch) continue;
-            const rev = Number(revMatch[1]);
-            diskRevisions.add(rev);
-            if (keep.has(rev)) continue;
-            if (mounted.has(`${repoId}:${rev}`)) {
-              result.skipped_mounted++;
-              continue;
-            }
-            await rm(fullPath, { recursive: true, force: true });
-            this.store.run("UPDATE project_tool_revisions SET status='pruned' WHERE repository_id=? AND revision=?", repoId, rev);
-            result.pruned++;
           }
-        }
 
-        // Mark DB rows whose revision is outside `keep` and already absent on disk as pruned.
-        for (const rev of rows) {
-          if (!keep.has(rev) && !diskRevisions.has(rev) && !mounted.has(`${repoId}:${rev}`)) {
-            this.store.run("UPDATE project_tool_revisions SET status='pruned' WHERE repository_id=? AND revision=?", repoId, rev);
-            result.pruned++;
+          // Mark DB rows whose revision is outside `keep` and already absent on disk as pruned.
+          for (const rev of rows) {
+            if (!keep.has(rev) && !diskRevisions.has(rev) && !mounted.has(`${repoId}:${rev}`)) {
+              await prune(rev);
+              result.pruned++;
+            }
           }
-        }
+        });
       });
     }
     return result;

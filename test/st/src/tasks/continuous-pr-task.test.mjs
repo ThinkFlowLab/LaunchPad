@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { GitCache } from '../../../../dist/agent/git-cache.js';
@@ -38,6 +38,7 @@ import { saveConfiguration } from '../../../../dist/roles/definition.js';
 import { gitServer, git } from '../../../fixtures/git-server.mjs';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { scriptedHarness } from '../../../fixtures/scripted-driver.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const toolCall = (id, name, args) => ({
   role: 'assistant',
@@ -45,85 +46,84 @@ const toolCall = (id, name, args) => ({
   tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
 });
 
-test('#1331 continuations, genericRefusal, multi-baseline isolation, legacy fallback, close stop, continueDevelopmentTask, and revisionFacts', t => {
-  const store = new Store(':memory:', randomBytes(32));
+test('#1331 continuations, genericRefusal, multi-baseline isolation, legacy fallback, close stop, continueDevelopmentTask, and revisionFacts', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
   const now = '2026-11-24T08:00:00.000Z';
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
-  scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
+  await scriptedRoles(store, '101');
 
-  const seedTask = (id, { kind = 'task.request', status = 'pr_opened', objectNumber = 42, target = { type: 'issue', number: 42 }, workspaceId = 'a'.repeat(48), generation = 1, grantPr = true } = {}) => {
+  const seedTask = async (id, { kind = 'task.request', status = 'pr_opened', objectNumber = 42, target = { type: 'issue', number: 42 }, workspaceId = 'a'.repeat(48), generation = 1, grantPr = true } = {}) => {
     const input = { generic: kind === 'task.request', target, round: 1, ...(kind === 'task.request' ? { delivery: 'pull_request' } : {}) };
-    store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,object_number,head_sha,workspace_id,generation,attempt,created_at,updated_at)
+    await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,object_number,head_sha,workspace_id,generation,attempt,created_at,updated_at)
        VALUES(?,?,?,'queued','prepare',?,?,?,?,?,?,?,?,?,?)`,
       id, '101', kind, `Task ${id}`, JSON.stringify(input),
       JSON.stringify({ pr_number: objectNumber, pr_url: `https://github.invalid/pull/${objectNumber}`, branch: 'bot/issue-42', sha: '1'.repeat(40), summary: `Done ${id}` }),
       objectNumber, '1'.repeat(40), workspaceId, generation, 1, now, now,
     );
-    new TaskRecords(store).contract(id, { goal: `Goal ${id}`, scope: ['app.mjs'], criteria: ['Pass'], endpoint: 'reviewable_pull_request', source: { type: 'test' }, completeness: 'explicit' });
-    store.run("UPDATE tasks SET status=?,phase='done' WHERE id=?", status, id);
-    if (grantPr) setGrant(store, { id, repository_id: '101' }, ['pull_request'], 'role:manager', null);
-    captureTaskConfiguration(store, id);
+    await new TaskRecords(store).contract(id, { goal: `Goal ${id}`, scope: ['app.mjs'], criteria: ['Pass'], endpoint: 'reviewable_pull_request', source: { type: 'test' }, completeness: 'explicit' });
+    await seed(store, "UPDATE tasks SET status=?,phase='done' WHERE id=?", status, id);
+    if (grantPr) await setGrant(store, { id, repository_id: '101' }, ['pull_request'], 'role:manager', null);
+    await captureTaskConfiguration(store, id);
   };
 
   // 1. #1314 multi-baseline PRs on the SAME Issue #42: PR #88 (main) and PR #89 (release/v1) never collide!
-  seedTask('t-main', { objectNumber: 42, target: { type: 'issue', number: 42 }, workspaceId: 'a'.repeat(48) });
-  seedTask('t-rel', { objectNumber: 42, target: { type: 'issue', number: 42, ref: 'release/v1' }, status: 'completed', workspaceId: 'b'.repeat(48) });
-  store.run("INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'t-main',0)", '1'.repeat(40));
-  store.run("INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-42-release-v1',?,'t-rel',0)", '2'.repeat(40));
+  await seedTask('t-main', { objectNumber: 42, target: { type: 'issue', number: 42 }, workspaceId: 'a'.repeat(48) });
+  await seedTask('t-rel', { objectNumber: 42, target: { type: 'issue', number: 42, ref: 'release/v1' }, status: 'completed', workspaceId: 'b'.repeat(48) });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'t-main',0)", '1'.repeat(40));
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/issue-42-release-v1',?,'t-rel',0)", '2'.repeat(40));
 
-  assert.equal(isBotPrOpen(store, '101', 88), true);
-  assert.equal(isBotPrOpen(store, '101', 89), true);
-  assert.equal(findResumableBotPrTask(store, '101', 88)?.id, 't-main');
-  assert.equal(findResumableBotPrTask(store, '101', 89)?.id, 't-rel', 'completed open-PR task is also resumable');
+  assert.equal(await isBotPrOpen(store, '101', 88), true);
+  assert.equal(await isBotPrOpen(store, '101', 89), true);
+  assert.equal((await findResumableBotPrTask(store, '101', 88))?.id, 't-main');
+  assert.equal((await findResumableBotPrTask(store, '101', 89))?.id, 't-rel', 'completed open-PR task is also resumable');
 
-  const mkPrEvent = (prNumber, delivery, commentId = 501) => {
+  const mkPrEvent = async (prNumber, delivery, commentId = 501) => {
     const prObj = { number: prNumber, state: 'open', draft: false, title: `PR #${prNumber}`, user: { id: 999, login: 'bot', type: 'Bot' }, head: { sha: '1'.repeat(40), ref: prNumber === 88 ? 'bot/issue-42' : 'bot/issue-42-release-v1' }, base: { ref: prNumber === 88 ? 'main' : 'release/v1' } };
-    queueWebhook(store, '101', 'issue_comment', {
+    await queueWebhook(store, '101', 'issue_comment', {
       action: 'created',
       sender: { id: 5, login: 'alice', type: 'User' },
       issue: { number: prNumber, state: 'open', title: prObj.title, pull_request: {}, user: { id: 999 } },
       comment: { id: commentId, body: 'Please adjust error handling.', author_association: 'MEMBER', html_url: `https://github.invalid/pull/${prNumber}#c${commentId}`, user: { id: 5, login: 'alice', type: 'User' } },
     }, delivery, prObj);
-    return store.get('SELECT * FROM dispatch_events WHERE delivery_id=?', delivery);
+    return copyGet(store, 'SELECT * FROM dispatch_events WHERE delivery_id=?', delivery);
   };
 
-  const ev88 = mkPrEvent(88, 'd-88-1', 501);
-  const ev89 = mkPrEvent(89, 'd-89-1', 502);
-  const cont88 = continuations(store, ev88);
-  const cont89 = continuations(store, ev89);
+  const ev88 = await mkPrEvent(88, 'd-88-1', 501);
+  const ev89 = await mkPrEvent(89, 'd-89-1', 502);
+  const cont88 = await continuations(store, ev88);
+  const cont89 = await continuations(store, ev89);
   assert.deepEqual(cont88.map(c => c.task_id), ['t-main'], 'PR #88 exposes ONLY t-main');
   assert.deepEqual(cont89.map(c => c.task_id), ['t-rel'], 'PR #89 exposes ONLY t-rel');
 
   // Duplicate pull_request create_task for PR #88 is refused with bot_pr_task_resumable
-  const ref88 = genericRefusal(store, dispatchContext(store, ev88), null, ['pull_request'], { type: 'pr', number: 88 });
+  const ref88 = await genericRefusal(store, await dispatchContext(store, ev88), null, ['pull_request'], { type: 'pr', number: 88 });
   assert.equal(ref88?.code, 'bot_pr_task_resumable');
   assert.equal(ref88?.task_id, 't-main');
 
   // 2. Seed role_instances + task_history + model_requests + stale candidate on t-main, then wake via applyDecision(continue)
-  store.run(
+  await seed(store,
     "INSERT INTO role_instances(id,task_id,role,definition,harness,session,harness_state,updated_at) VALUES('ri-dev','t-main','dev','{}','process',?,?,?)",
     JSON.stringify([{ role: 'user', content: 'round 1 prompt' }, { role: 'assistant', content: 'round 1 reply' }]),
     JSON.stringify({ harness: 'pi', sessionId: 'pi-sess-1', stateWorkspaceId: 'c'.repeat(48) }),
     now,
   );
-  const h1 = traceEvent(store, 't-main', 'role_result', { role: 'dev', contract_revision: 1, result: { summary: 'R1' } });
-  store.run(
+  const h1 = await traceEvent(store, 't-main', 'role_result', { role: 'dev', contract_revision: 1, result: { summary: 'R1' } });
+  await seed(store,
     "INSERT INTO model_requests(id,task_id,repository_id,request_id,model_id,model_name,requested_at,input_tokens,output_tokens) VALUES('mr-1','t-main','101','req-1','m','fixture',?,100,50)",
     now,
   );
-  store.run("UPDATE task_records SET candidate='{\"id\":\"c1\"}',acceptance='{\"outcome\":\"pass\"}',pending='{\"outcome\":\"pass\"}',rounds=1 WHERE task_id='t-main'");
-  store.run("UPDATE policies SET review_language='zh' WHERE repository_id='101'");
+  await seed(store, "UPDATE task_records SET candidate='{\"id\":\"c1\"}',acceptance='{\"outcome\":\"pass\"}',pending='{\"outcome\":\"pass\"}',rounds=1 WHERE task_id='t-main'");
+  await seed(store, "UPDATE policies SET review_language='zh' WHERE repository_id='101'");
 
-  const applied = applyDecision(store, ev88, { decision: 'continue', option_ids: ['continue:t-main'], reason: '在原任务第 2 轮修订 PR #88' }, null);
+  const applied = await applyDecision(store, ev88, { decision: 'continue', option_ids: ['continue:t-main'], reason: '在原任务第 2 轮修订 PR #88' }, null);
   assert.deepEqual(applied.continued, ['t-main']);
 
-  const woken = store.get('SELECT * FROM tasks WHERE id=?', 't-main');
+  const woken = copyGet(store, 'SELECT * FROM tasks WHERE id=?', 't-main');
   const wokenInput = JSON.parse(woken.input);
   assert.equal(woken.status, 'queued');
   assert.equal(woken.phase, 'prepare');
@@ -138,59 +138,59 @@ test('#1331 continuations, genericRefusal, multi-baseline isolation, legacy fall
   assert.equal(wokenInput.revision_requests?.[0]?.id, '501');
 
   // Role instance session/harness_state, task_history, and model_requests are preserved; per-round slots cleared; config refreshed
-  const ri = store.get('SELECT session,harness_state FROM role_instances WHERE id=?', 'ri-dev');
+  const ri = copyGet(store, 'SELECT session,harness_state FROM role_instances WHERE id=?', 'ri-dev');
   assert.equal(JSON.parse(ri.session).length, 2, 'dev session preserved');
   assert.equal(JSON.parse(ri.harness_state).sessionId, 'pi-sess-1', 'dev harness_state preserved');
-  const rec = store.get('SELECT candidate,acceptance,pending,rounds FROM task_records WHERE task_id=?', 't-main');
+  const rec = copyGet(store, 'SELECT candidate,acceptance,pending,rounds FROM task_records WHERE task_id=?', 't-main');
   assert.deepEqual([rec.candidate, rec.acceptance, rec.pending, rec.rounds], [null, null, null, 0]);
-  assert.equal(store.get("SELECT count(*) n FROM model_requests WHERE task_id='t-main'").n, 1);
-  const refreshedCfg = JSON.parse(store.get('SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't-main').snapshot);
+  assert.equal(copyGet(store, "SELECT count(*) n FROM model_requests WHERE task_id='t-main'").n, 1);
+  const refreshedCfg = JSON.parse(copyGet(store, 'SELECT snapshot FROM task_execution_configs WHERE task_id=?', 't-main').snapshot);
   assert.equal(refreshedCfg.policy.review_language, 'zh', 'task_execution_configs refreshed for round 2');
 
   // Multi-round revisionFacts counts distinct (task_id, round): round 2 request 501 => 1; another comment in same round 2 => still 1; round 3 request => 2!
-  assert.equal(revisionFacts(store, '101', 88, '5').for_requests, 1);
-  const ev88SameRound = mkPrEvent(88, 'd-88-2', 503);
-  applyDecision(store, ev88SameRound, { decision: 'continue', option_ids: ['continue:t-main'], reason: '同轮补充意见' }, null);
-  assert.equal(revisionFacts(store, '101', 88, '5').for_requests, 1, 'two comments in same round count as 1 revision round');
+  assert.equal((await revisionFacts(store, '101', 88, '5')).for_requests, 1);
+  const ev88SameRound = await mkPrEvent(88, 'd-88-2', 503);
+  await applyDecision(store, ev88SameRound, { decision: 'continue', option_ids: ['continue:t-main'], reason: '同轮补充意见' }, null);
+  assert.equal((await revisionFacts(store, '101', 88, '5')).for_requests, 1, 'two comments in same round count as 1 revision round');
 
   // Finish round 2 and wake round 3 at a later timestamp
-  store.run("UPDATE tasks SET status='pr_opened',phase='done',result='{\"pr_number\":88}' WHERE id='t-main'");
+  await seed(store, "UPDATE tasks SET status='pr_opened',phase='done',result='{\"pr_number\":88}' WHERE id='t-main'");
   // Ensure timestamp advances by >= 2ms for deterministic round boundary in revisionFacts
   const waitUntil = Date.now() + 5;
   while (Date.now() < waitUntil) { /* busy wait 5ms */ }
-  const ev88Round3 = mkPrEvent(88, 'd-88-3', 504);
-  applyDecision(store, ev88Round3, { decision: 'continue', option_ids: ['continue:t-main'], reason: '第 3 轮修订' }, null);
-  assert.equal(revisionFacts(store, '101', 88, '5').for_requests, 2, 'round 2 and round 3 on same task_id count as 2 revision rounds');
-  assert.equal(revisionFacts(store, '101', 88, '5').for_this_author, 2);
+  const ev88Round3 = await mkPrEvent(88, 'd-88-3', 504);
+  await applyDecision(store, ev88Round3, { decision: 'continue', option_ids: ['continue:t-main'], reason: '第 3 轮修订' }, null);
+  assert.equal((await revisionFacts(store, '101', 88, '5')).for_requests, 2, 'round 2 and round 3 on same task_id count as 2 revision rounds');
+  assert.equal((await revisionFacts(store, '101', 88, '5')).for_this_author, 2);
 
   // 3. Closing PR #88 cancels its active Issue-rooted source_task_id AND stops continuations!
-  queueWebhook(store, '101', 'pull_request', {
+  await queueWebhook(store, '101', 'pull_request', {
     action: 'closed',
     sender: { id: 5, login: 'alice', type: 'User' },
     pull_request: { number: 88, state: 'closed', merged: true, draft: false, title: 'PR #88', user: { id: 999 }, head: { sha: '1'.repeat(40), ref: 'bot/issue-42' }, base: { ref: 'main' } },
   }, 'd-88-closed');
-  assert.equal(store.get('SELECT status,error_code FROM tasks WHERE id=?', 't-main').status, 'cancelled');
-  assert.equal(isBotPrOpen(store, '101', 88), false);
-  assert.equal(findResumableBotPrTask(store, '101', 88), undefined);
+  assert.equal(copyGet(store, 'SELECT status,error_code FROM tasks WHERE id=?', 't-main').status, 'cancelled');
+  assert.equal(await isBotPrOpen(store, '101', 88), false);
+  assert.equal(await findResumableBotPrTask(store, '101', 88), undefined);
   // Also closing PR #89 via syncBotPullRequestState (without review_objects) stops continuations
-  syncBotPullRequestState(store, '101', { number: 89, state: 'closed', draft: false, head: { sha: '2'.repeat(40), ref: 'bot/issue-42-release-v1' }, base: { ref: 'release/v1' } });
-  assert.equal(isBotPrOpen(store, '101', 89), false);
-  assert.equal(findResumableBotPrTask(store, '101', 89), undefined);
+  await syncBotPullRequestState(store, '101', { number: 89, state: 'closed', draft: false, head: { sha: '2'.repeat(40), ref: 'bot/issue-42-release-v1' }, base: { ref: 'release/v1' } });
+  assert.equal(await isBotPrOpen(store, '101', 89), false);
+  assert.equal(await findResumableBotPrTask(store, '101', 89), undefined);
 
   // 4. Legacy development.issue PR fallback: does NOT force continuation of legacy kind; creates unified task.request, then reuses it!
-  seedTask('legacy-dev', { kind: 'development.issue', status: 'pr_opened', objectNumber: 70, grantPr: false });
-  store.run("INSERT INTO bot_pull_requests VALUES('101',95,'5095','999','101','bot/issue-70',?,'legacy-dev',0)", '3'.repeat(40));
-  const ev95a = mkPrEvent(95, 'd-95-1', 601);
-  assert.deepEqual(continuations(store, ev95a), [], 'legacy development.issue is not forced into continuations');
-  assert.equal(genericRefusal(store, dispatchContext(store, ev95a), null, ['pull_request'], { type: 'pr', number: 95 }), null);
-  const created95 = applyDecision(store, ev95a, { decision: 'create', option_ids: ['development'], reason: '旧 PR 建统一任务' }, null).created[0];
+  await seedTask('legacy-dev', { kind: 'development.issue', status: 'pr_opened', objectNumber: 70, grantPr: false });
+  await seed(store, "INSERT INTO bot_pull_requests VALUES('101',95,'5095','999','101','bot/issue-70',?,'legacy-dev',0)", '3'.repeat(40));
+  const ev95a = await mkPrEvent(95, 'd-95-1', 601);
+  assert.deepEqual(await continuations(store, ev95a), [], 'legacy development.issue is not forced into continuations');
+  assert.equal(await genericRefusal(store, await dispatchContext(store, ev95a), null, ['pull_request'], { type: 'pr', number: 95 }), null);
+  const created95 = (await applyDecision(store, ev95a, { decision: 'create', option_ids: ['development'], reason: '旧 PR 建统一任务' }, null)).created[0];
   assert.ok(created95);
-  assert.equal(store.get('SELECT executor_role FROM task_origins WHERE task_id=?', created95).executor_role, null, 'fallback task unifies onto Task Manager team');
+  assert.equal(copyGet(store, 'SELECT executor_role FROM task_origins WHERE task_id=?', created95).executor_role, null, 'fallback task unifies onto Task Manager team');
   // Once that unified task finishes (pr_opened), subsequent events on PR #95 DO expose and reuse it!
-  store.run("UPDATE tasks SET status='pr_opened',phase='done',result='{\"pr_number\":95}' WHERE id=?", created95);
-  const ev95b = mkPrEvent(95, 'd-95-2', 602);
-  assert.deepEqual(continuations(store, ev95b).map(c => c.task_id), [created95], 'subsequent round reuses the unified task.request');
-  assert.equal(genericRefusal(store, dispatchContext(store, ev95b), null, ['pull_request'], { type: 'pr', number: 95 })?.code, 'bot_pr_task_resumable');
+  await seed(store, "UPDATE tasks SET status='pr_opened',phase='done',result='{\"pr_number\":95}' WHERE id=?", created95);
+  const ev95b = await mkPrEvent(95, 'd-95-2', 602);
+  assert.deepEqual((await continuations(store, ev95b)).map(c => c.task_id), [created95], 'subsequent round reuses the unified task.request');
+  assert.equal((await genericRefusal(store, await dispatchContext(store, ev95b), null, ['pull_request'], { type: 'pr', number: 95 }))?.code, 'bot_pr_task_resumable');
 });
 
 test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (GitCache + workspace.advance), human commit preservation, dev session continuity, stale nomination guard, scoped PATCH, and container-rebuild fallback', { timeout: 120000 }, async t => {
@@ -530,7 +530,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   await once(modelServer, 'listening');
   t.after(() => new Promise(r => { modelServer.close(r); modelServer.closeAllConnections(); }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   const localManager = new LocalManager('101', join(root, 'computer'));
   const gitCache = new GitCache(join(root, 'git-cache'));
   const engine = new TaskEngine(store, localManager, ghUrl, gitCache);
@@ -543,22 +543,22 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   });
 
   const now = new Date().toISOString();
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: ghToken }, 'account:a'), now);
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${modelServer.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'model-key' }, 'model:m'), now);
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
-  scriptedRoles(store, '101');
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: ghToken }, 'account:a'), now);
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${modelServer.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'model-key' }, 'model:m'), now);
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
+  await scriptedRoles(store, '101');
   await localManager.call('PUT', '/v1/projects/101');
 
   const drainTask = async (taskId, expectedStatus) => {
     const deadline = Date.now() + 25000;
     const readTask = () => taskId
-      ? store.get('SELECT * FROM tasks WHERE id=?', taskId)
-      : store.get("SELECT * FROM tasks WHERE repository_id='101' ORDER BY rowid DESC LIMIT 1");
+      ? copyGet(store, 'SELECT * FROM tasks WHERE id=?', taskId)
+      : copyGet(store, "SELECT * FROM tasks WHERE repository_id='101' ORDER BY rowid DESC LIMIT 1");
     while (Date.now() < deadline) {
       dispatcher.tick();
       await dispatcher.idle();
-      engine.tick();
+      await engine.tick();
       if (engine.working('101').length) await Promise.allSettled(engine.working('101'));
       const tRow = readTask();
       if (tRow && tRow.status === expectedStatus) return tRow;
@@ -568,14 +568,13 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
       await new Promise(r => setTimeout(r, 25));
     }
     // Only report control-plane markers. Requests, transcripts and error details can contain secrets.
-    const dispatch = store.get(
-      "SELECT state, decision, attempts, json_extract(error,'$.code') AS error_code FROM dispatch_events WHERE repository_id='101' AND delivery_id=? ORDER BY rowid DESC LIMIT 1",
+    const dispatch = copyGet(store, "SELECT state, decision, attempts, json_extract(error,'$.code') AS error_code FROM dispatch_events WHERE repository_id='101' AND delivery_id=? ORDER BY rowid DESC LIMIT 1",
       `del-r${currentRoundPhase}`,
     );
     const row = readTask();
     const task = row && {
       status: row.status, phase: row.phase, error_code: row.error_code,
-      last_event: store.get('SELECT type FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 1', row.id)?.type ?? null,
+      last_event: copyGet(store, 'SELECT type FROM task_history WHERE task_id=? ORDER BY id DESC LIMIT 1', row.id)?.type ?? null,
     };
     const snapshot = { round: currentRoundPhase, dispatch: dispatch ?? null, task: task ?? null };
     assert.fail(`Timed out waiting for status ${expectedStatus}: ${JSON.stringify(snapshot)}`);
@@ -583,7 +582,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
 
   // === ROUND 1: Issue #42 labeled -> unified Task Manager team opens PR #88 ===
   currentRoundPhase = 1;
-  queueWebhook(store, '101', 'issues', {
+  await queueWebhook(store, '101', 'issues', {
     action: 'labeled',
     label: { name: 'bot-develop' },
     issue: ghState.issue42,
@@ -593,9 +592,9 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   const round1Task = await drainTask(null, 'pr_opened');
   const taskId = round1Task.id;
   const round1WorkspaceId = round1Task.workspace_id;
-  const round1Worktrees = store.all("SELECT id,head_sha FROM worktrees WHERE repository_id='101'");
+  const round1Worktrees = copyAll(store, "SELECT id,head_sha FROM worktrees WHERE repository_id='101'");
   assert.equal(round1Worktrees.length, 1, 'round 1 created 1 worktree');
-  const round1DevInstance = store.get("SELECT id FROM role_instances WHERE task_id=? AND role='dev'", taskId);
+  const round1DevInstance = copyGet(store, "SELECT id FROM role_instances WHERE task_id=? AND role='dev'", taskId);
   assert.ok(round1DevInstance, 'round 1 created dev role_instance');
   assert.equal(ghState.prs.size, 1);
   const pr88 = ghState.prs.get(88);
@@ -603,7 +602,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   const prHead1 = pr88.head.sha;
   const issueCommentAfterR1 = (ghState.comments.get(42) || [])[0]?.body || '';
   assert.match(issueCommentAfterR1, /Pull request #88 opened|已开出 PR #88/);
-  const r1ModelReqs = store.get('SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;
+  const r1ModelReqs = copyGet(store, 'SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;
   assert.ok(r1ModelReqs >= 3, 'round 1 model_requests recorded under taskId');
 
   // === HUMAN PUSHES COMMIT ONTO bot/issue-42 + COMMENTS ON PR #88 ===
@@ -619,7 +618,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
 
   // === ROUND 2: PR #88 comment wakes SAME task -> workspace.advance in-place, dev session reused, stale nomination rejected, PATCH with round:2 scope ===
   currentRoundPhase = 2;
-  queueWebhook(store, '101', 'issue_comment', {
+  await queueWebhook(store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 88, state: 'open', title: pr88.title, pull_request: {}, user: { id: 999 } },
@@ -627,9 +626,9 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   }, 'del-r2', pr88);
 
   const round2Task = await drainTask(taskId, 'pr_opened');
-  assert.equal(store.get("SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 1, 'still ONLY ONE task row for PR #88');
+  assert.equal(copyGet(store, "SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 1, 'still ONLY ONE task row for PR #88');
   assert.equal(round2Task.workspace_id, round1WorkspaceId, 'round 2 reused the EXACT SAME workspace_id in place');
-  const round2Worktrees = store.all("SELECT id,head_sha FROM worktrees WHERE repository_id='101'");
+  const round2Worktrees = copyAll(store, "SELECT id,head_sha FROM worktrees WHERE repository_id='101'");
   assert.equal(round2Worktrees.length, 1, 'round 2 reused the EXACT SAME worktree without creating a second one');
   assert.equal(round2Worktrees[0].id, round1Worktrees[0].id);
   assert.equal(round2Worktrees[0].head_sha, prHeadHuman, 'worktreeMoved recorded prHeadHuman');
@@ -645,7 +644,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   assert.equal(observed.round2CachePreserved, true, 'gitignored node_modules/cached.txt survived in-place workspace.advance');
   assert.equal(observed.round2HumanFilePreserved, true, 'human commit file human.txt was fetched into worktree by workspace.advance');
   assert.equal(observed.round2ReviewerRan, true, 'Task Manager delegated independent reviewer in round 2');
-  assert.equal(store.get("SELECT id FROM role_instances WHERE task_id=? AND role='dev'", taskId).id, round1DevInstance.id, 'same dev role_instance reused');
+  assert.equal(copyGet(store, "SELECT id FROM role_instances WHERE task_id=? AND role='dev'", taskId).id, round1DevInstance.id, 'same dev role_instance reused');
 
   // Verify Round 2 commit was built on top of prHeadHuman (not clobbering human.txt!) and PR #88 was PATCHed with round:2 scope
   const r2Head = git(bare, 'rev-parse', 'refs/heads/bot/issue-42');
@@ -657,13 +656,13 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   assert.match(git(bare, 'cat-file', 'blob', r2Tree.find(e => e.path === 'app.mjs').sha), /"v2"/);
   assert.equal(ghState.prPatches.length, 1, 'round 2 updated PR #88 in place via PATCH');
   assert.equal(ghState.prPatches[0].number, 88);
-  const r2Effects = store.all("SELECT id,kind FROM github_effects WHERE task_id=?", taskId);
+  const r2Effects = copyAll(store, "SELECT id,kind FROM github_effects WHERE task_id=?", taskId);
   assert.ok(r2Effects.length >= 4, 'round 1 and round 2 effects coexist without colliding');
   // Verify Issue #42 progress comment stayed on PR #88 without regressing to "In development"
   assert.equal((ghState.comments.get(42) || [])[0]?.body, issueCommentAfterR1, 'Issue #42 progress comment was not regressed in round 2');
-  const r2ModelReqs = store.get('SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;
+  const r2ModelReqs = copyGet(store, 'SELECT count(*) n FROM model_requests WHERE task_id=?', taskId).n;
   assert.ok(r2ModelReqs > r1ModelReqs, 'round 2 model_requests aggregated under the same taskId');
-  const logsR2 = store.all('SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
+  const logsR2 = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
   assert.ok(logsR2.some(l => l.type === 'workspace_reused' && l.round === 2), 'workspace_reused log recorded');
 
   // === ROUND 3: Container rebuilt (generation incremented) -> seamless fallback + non-code report completion ===
@@ -673,7 +672,7 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   projState.generation += 1;
   rmSync(join(root, 'computer', 'worktrees'), { recursive: true, force: true });
   rmSync(join(root, 'computer', 'tasks'), { recursive: true, force: true });
-  queueWebhook(store, '101', 'issue_comment', {
+  await queueWebhook(store, '101', 'issue_comment', {
     action: 'created',
     sender: { id: 5, login: 'alice', type: 'User' },
     issue: { number: 88, state: 'open', title: pr88.title, pull_request: {}, user: { id: 999 } },
@@ -681,49 +680,48 @@ test('#1331 end-to-end 3-round continuous bot PR task: in-place worktree reuse (
   }, 'del-r3', pr88);
 
   const round3Task = await drainTask(taskId, 'completed');
-  assert.equal(store.get("SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 1, 'still ONLY ONE task row after round 3');
+  assert.equal(copyGet(store, "SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 1, 'still ONLY ONE task row after round 3');
   assert.notEqual(round3Task.workspace_id, round1WorkspaceId, 'round 3 degraded seamlessly to a new workspace_id after container rebuild');
   assert.equal(JSON.parse(round3Task.input).round, 3);
   assert.equal(observed.round3DevSawFallback, true);
-  const logsR3 = store.all('SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
+  const logsR3 = copyAll(store, 'SELECT content FROM task_logs WHERE task_id=?', taskId).map(r => JSON.parse(r.content));
   assert.ok(logsR3.some(l => l.type === 'workspace_reuse_fallback' && l.round === 3 && l.reason === 'generation_changed'), 'workspace_reuse_fallback logged cleanly');
   // Completed open-PR task remains resumable for round 4!
-  assert.equal(findResumableBotPrTask(store, '101', 88)?.id, taskId);
+  assert.equal((await findResumableBotPrTask(store, '101', 88))?.id, taskId);
 });
 
 test('#1331 rebind clears session and harness_state when role harness changes between rounds', async t => {
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
   const now = new Date().toISOString();
-  store.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
-  store.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
+  await seed(store, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)', 'a', 'fixture', 'bot_account', null, store.secrets.seal({ token: 'gh-tok' }, 'account:a'), now);
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','10','a')");
+  await seed(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', 'http://127.0.0.1:9/v1', 'fixture', store.secrets.seal({ value: 'k' }, 'model:m'), now);
+  await seed(store, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,capability_ceiling) VALUES('101','m',1,1,'develop')");
   // V2 role config starts with dev on pi (default), then admin switches dev to scriptedHarness before round 2.
-  saveConfiguration(store, '101', { expected_revision: 0, enabled: true, roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] }, 'owner');
+  await saveConfiguration(store, '101', { expected_revision: 0, enabled: true, roles: [{ role_id: 'dev', harness_ref: { id: 'pi' } }] }, 'owner');
 
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES('t-rebind','101','task.request','queued','prepare','Rebind',?,42,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,object_number,created_at,updated_at) VALUES('t-rebind','101','task.request','queued','prepare','Rebind',?,42,?,?)",
     JSON.stringify({ generic: true, target: { type: 'issue', number: 42 } }),
     now,
     now,
   );
-  new TaskRecords(store).contract('t-rebind', { goal: 'Test rebind', scope: ['app.mjs'], criteria: ['ok'], endpoint: 'reviewable_pull_request', source: { type: 'test' }, completeness: 'explicit' });
-  store.run("UPDATE tasks SET status='pr_opened',phase='done' WHERE id='t-rebind'");
-  setGrant(store, { id: 't-rebind', repository_id: '101' }, ['pull_request'], 'role:manager', null);
-  captureTaskConfiguration(store, 't-rebind');
+  await new TaskRecords(store).contract('t-rebind', { goal: 'Test rebind', scope: ['app.mjs'], criteria: ['ok'], endpoint: 'reviewable_pull_request', source: { type: 'test' }, completeness: 'explicit' });
+  await seed(store, "UPDATE tasks SET status='pr_opened',phase='done' WHERE id='t-rebind'");
+  await setGrant(store, { id: 't-rebind', repository_id: '101' }, ['pull_request'], 'role:manager', null);
+  await captureTaskConfiguration(store, 't-rebind');
   // Simulate round 1 ran on pi with saved harness_state + session
-  store.run(
+  await seed(store,
     "INSERT INTO role_instances(id,task_id,role,definition,harness,session,harness_state,updated_at) VALUES('ri-switch','t-rebind','dev','{\"version\":\"old\"}','pi',?,?,?)",
     JSON.stringify([{ role: 'user', content: 'old pi transcript' }]),
     JSON.stringify({ harness: 'pi', sessionId: 'pi-old-123' }),
     now,
   );
   // Admin switches dev role harness from pi -> scriptedHarness (process), then round 2 wakes the task!
-  saveConfiguration(store, '101', { expected_revision: 1, enabled: true, roles: [{ role_id: 'dev', harness_ref: { id: scriptedHarness } }] }, 'owner');
-  assert.equal(continueDevelopmentTask(store, 't-rebind'), true);
+  await saveConfiguration(store, '101', { expected_revision: 1, enabled: true, roles: [{ role_id: 'dev', harness_ref: { id: scriptedHarness } }] }, 'owner');
+  assert.equal(await continueDevelopmentTask(store, 't-rebind'), true);
   // Before runRole, harness_state was preserved; on runRole rebind sees pi !== process and clears it!
-  const before = store.get("SELECT harness,harness_state,session FROM role_instances WHERE id='ri-switch'");
+  const before = copyGet(store, "SELECT harness,harness_state,session FROM role_instances WHERE id='ri-switch'");
   assert.equal(before.harness, 'pi');
   assert.equal(JSON.parse(before.harness_state).sessionId, 'pi-old-123');
 
@@ -736,11 +734,11 @@ test('#1331 rebind clears session and harness_state when role harness changes be
   model.listen(0, '127.0.0.1');
   await once(model, 'listening');
   t.after(() => new Promise(r => { model.close(r); model.closeAllConnections(); }));
-  store.run('UPDATE models SET api_url=? WHERE id=?', `http://127.0.0.1:${model.address().port}/v1`, 'm');
-  store.run('DELETE FROM task_execution_configs WHERE task_id=?', 't-rebind');
-  captureTaskConfiguration(store, 't-rebind');
+  await seed(store, 'UPDATE models SET api_url=? WHERE id=?', `http://127.0.0.1:${model.address().port}/v1`, 'm');
+  await seed(store, 'DELETE FROM task_execution_configs WHERE task_id=?', 't-rebind');
+  await captureTaskConfiguration(store, 't-rebind');
 
-  const task = store.get('SELECT * FROM tasks WHERE id=?', 't-rebind');
+  const task = copyGet(store, 'SELECT * FROM tasks WHERE id=?', 't-rebind');
   await runRole(
     {
       store,
@@ -755,8 +753,8 @@ test('#1331 rebind clears session and harness_state when role harness changes be
     },
     'dev',
   );
-  const after = store.get("SELECT harness,harness_state FROM role_instances WHERE id='ri-switch'");
+  const after = copyGet(store, "SELECT harness,harness_state FROM role_instances WHERE id='ri-switch'");
   assert.equal(after.harness, scriptedHarness);
   assert.equal(after.harness_state, '{}', 'incompatible pi harness_state cleared on harness switch');
-  assert.ok(store.get("SELECT 1 FROM task_history WHERE task_id='t-rebind' AND type='role_harness_changed'"), 'role_harness_changed traced');
+  assert.ok(copyGet(store, "SELECT 1 FROM task_history WHERE task_id='t-rebind' AND type='role_harness_changed'"), 'role_harness_changed traced');
 });

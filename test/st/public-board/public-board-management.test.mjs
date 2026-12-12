@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../dist/storage/database.js';
+import { openStore, seed } from '../../fixtures/store.mjs';
 import { ManagementService } from '../../../dist/management/service.js';
 import { RuleService } from '../../../dist/rules/service.js';
 import { TaskCommands } from '../../../dist/tasks/commands.js';
@@ -20,11 +20,13 @@ import { resolveServiceRoleSkills, readSkill } from '../../../dist/service-roles
 import { managementAssistant, groupAssistant } from '../../../dist/service-roles/roles.js';
 import { createProjectSecretEnvironment } from '../../../dist/projects/secrets.js';
 import { validateCall } from '../../../manager/project-runner-calls.mjs';
+import { channelGet } from '../../../dist/channels/repo.js';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 const testAppPrivateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
 async function createFixture(t) {
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
   const readmeContent = '# board-mgmt\n';
@@ -52,57 +54,47 @@ async function createFixture(t) {
   t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections?.(); }));
   const githubUrl = `http://127.0.0.1:${github.address().port}`;
 
-  store.run(
-    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','github_app','1',?,'now')",
     store.secrets.seal({ private_key: String(testAppPrivateKey) }, 'account:acc-1'),
   );
-  store.run("INSERT INTO repositories VALUES('101','acme/board-mgmt','10','acc-1')");
-  store.run("INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','1','acme/board-mgmt','10',0,1,0,'now')");
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
-  store.run("INSERT INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','acme')");
-  store.run("INSERT INTO identity_projects(project_id,tenant_id) VALUES('101','github.com:10')");
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/board-mgmt','10','acc-1')");
+  await seed(store, "INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,private,installed,hidden,synced_at) VALUES('acc-1','101','1','acme/board-mgmt','10',0,1,0,'now')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
 
   // Users: super_admin, project_admin (config.write), collaborator (tasks.write only), Feishu group service principal.
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','super','h','super_admin',1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','projadmin','h','project_admin',1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-collab','collab','h','project_admin',1)");
-  store.run("INSERT INTO principals(id,kind,authorization_revision,active,project_id,tenant_id,maintenance) VALUES('p-group','service',1,1,NULL,'github.com:10','feishu-group-binding')");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','super','h','super_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-admin','projadmin','h','project_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-collab','collab','h','project_admin',1)");
+  await seed(store, "INSERT INTO principals(id,kind,authorization_revision,active,project_id,tenant_id,maintenance) VALUES('p-group','service',1,1,NULL,'github.com:10','feishu-group-binding')");
 
   const now = Date.now();
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-admin','u-admin','github.com:10','101','project','project_admin',?,'console','u-super','direct','test',?)",
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-admin','u-admin','github.com:10','101','project','project_admin',?,'console','u-super','direct','test',?)",
     JSON.stringify(['tasks.read', 'tasks.write', 'config.write']),
     now,
   );
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-collab','u-collab','github.com:10','101','project','collaborator',?,'console','u-super','direct','test',?)",
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-collab','u-collab','github.com:10','101','project','collaborator',?,'console','u-super','direct','test',?)",
     JSON.stringify(['tasks.read', 'tasks.write']),
     now,
   );
   // Even if a service principal somehow held config.write, human-only board admin guard must refuse it.
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-group','p-group','github.com:10','101','project','service',?,'explicit_delegation','u-super','channel_service_binding','chat:1',?)",
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-group','p-group','github.com:10','101','project','service',?,'explicit_delegation','u-super','channel_service_binding','chat:1',?)",
     JSON.stringify(['tasks.read', 'config.write']),
     now,
   );
 
   // Also test a human principal bound in channel_service_bindings (belt-and-suspenders guard).
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-bound-svc','bound','h','project_admin',1)");
-  store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-bound','u-bound-svc','github.com:10','101','project','project_admin',?,'console','u-super','direct','test',?)",
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-bound-svc','bound','h','project_admin',1)");
+  await seed(store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at) VALUES('g-bound','u-bound-svc','github.com:10','101','project','project_admin',?,'console','u-super','direct','test',?)",
     JSON.stringify(['tasks.read', 'config.write']),
     now,
   );
-  store.run(
-    "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at) VALUES('conn-1','feishu','cli_1','github.com:10','ou_bot','self_built','websocket','cred',1,1,?)",
+  await seed(store, "INSERT INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at) VALUES('conn-1','feishu','cli_1','github.com:10','ou_bot','self_built','websocket','cred',1,1,?)",
     now,
   );
-  store.run(
-    "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,state,revision,context_revision,created_at,last_received_at) VALUES('chat-1','feishu','cli_1','github.com:10','oc_1','group','conn-1','active',1,1,?,?)",
+  await seed(store, "INSERT INTO channel_chats(id,provider,app_id,installation_tenant,chat_id,chat_type,connector_id,state,revision,context_revision,created_at,last_received_at) VALUES('chat-1','feishu','cli_1','github.com:10','oc_1','group','conn-1','active',1,1,?,?)",
     now, now,
   );
-  store.run(
-    "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,participation,enabled,revision,created_at,updated_at,owner_id) VALUES('bind-1','chat-1','group-assistant','repositories','u-bound-svc','u-super','mentions',1,1,?,?,'u-super')",
+  await seed(store, "INSERT INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,participation,enabled,revision,created_at,updated_at,owner_id) VALUES('bind-1','chat-1','group-assistant','repositories','u-bound-svc','u-super','mentions',1,1,?,?,'u-super')",
     now, now,
   );
 
@@ -174,7 +166,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   const groupActor = resolvePrincipalActor(store, 'p-group', 'github.com:10', undefined, 'im');
   const boundActor = resolvePrincipalActor(store, 'u-bound-svc', 'github.com:10', undefined, 'im');
 
-  createProjectSecretEnvironment(store, '101', {
+  await createProjectSecretEnvironment(store, '101', {
     name: 'board-obs',
     variables: [{ name: 'OBS_SK', is_secret: true, value: 'SUPER_SECRET_OBS_VALUE_987654' }],
   }, 'u-admin');
@@ -248,7 +240,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   });
   assert.equal(leakedScriptReceipt.state, 'failed');
   assert.equal(leakedScriptReceipt.result.error, 'board_script_secret_blocked');
-  const scriptAuditRow = store.get('SELECT arguments, result FROM management_commands WHERE id=?', leakedScriptReceipt.id);
+  const scriptAuditRow = copyGet(store, 'SELECT arguments, result FROM management_commands WHERE id=?', leakedScriptReceipt.id);
   assert.doesNotMatch(String(scriptAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
   assert.doesNotMatch(String(scriptAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
   const persistedScriptArgs = JSON.parse(scriptAuditRow.arguments);
@@ -304,10 +296,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.equal(noOriginReceipt.state, 'failed');
   assert.equal(noOriginReceipt.result.error, 'board_origin_required');
 
-  store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: 'https://boards.mgmt.test', checked_at: new Date().toISOString() }),
-  );
+  await store.settings.set('public_board.origin', { origin: 'https://boards.mgmt.test', checked_at: new Date().toISOString() });
 
   // Secret in command is rejected fail-closed and NEVER stored in management_commands.
   const leakedCmdReceipt = await service.submit(adminActor, {
@@ -325,7 +314,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   });
   assert.equal(leakedCmdReceipt.state, 'failed');
   assert.equal(leakedCmdReceipt.result.error, 'board_extension_secret_in_source');
-  const rawAuditRow = store.get('SELECT arguments, result FROM management_commands WHERE id=?', leakedCmdReceipt.id);
+  const rawAuditRow = copyGet(store, 'SELECT arguments, result FROM management_commands WHERE id=?', leakedCmdReceipt.id);
   assert.doesNotMatch(String(rawAuditRow.arguments), /SUPER_SECRET_OBS_VALUE_987654/);
   assert.doesNotMatch(String(rawAuditRow.result), /SUPER_SECRET_OBS_VALUE_987654/);
 
@@ -407,17 +396,17 @@ test('ManagementService supports board config, independent scripts, static-site 
 
   // 4. RBAC boundaries: collaborator (no config.write), group service principal, channel-bound principal, and ChannelServiceBindings are ALL refused.
   const bindings = new ChannelServiceBindings(store, new ChannelEmployees(store));
-  const bindingRow = store.get("SELECT * FROM channel_service_bindings WHERE id='bind-1'");
+  const bindingRow = (await channelGet(store, "SELECT * FROM channel_service_bindings WHERE id='bind-1'"));
   for (const op of BOARD_MANAGEMENT_QUERIES) {
-    assert.throws(
-      () => bindings.checkOperation(bindingRow, op, false),
+    await assert.rejects(
+      async () => bindings.checkOperation(bindingRow, op, false),
       err => err.status === 403 && err.code === 'operation_not_allowed',
       `ChannelServiceBindings.checkOperation must reject query ${op}`,
     );
   }
   for (const op of BOARD_MANAGEMENT_COMMANDS) {
-    assert.throws(
-      () => bindings.checkOperation(bindingRow, op, true),
+    await assert.rejects(
+      async () => bindings.checkOperation(bindingRow, op, true),
       err => err.status === 403 && err.code === 'operation_not_allowed',
       `ChannelServiceBindings.checkOperation must reject command ${op}`,
     );
@@ -493,8 +482,8 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.deepEqual((await service.query(adminActor, { operation: 'list_board_scripts', target: { project_id: '101' }, arguments: {} })).files, []);
 });
 
-test('built-in public-board-customization skill is bound to management-assistant (not group-assistant) and documents static tabs & board scripts', t => {
-  const store = new Store(':memory:', randomBytes(32));
+test('built-in public-board-customization skill is bound to management-assistant (not group-assistant) and documents static tabs & board scripts', async t => {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
 
   const mgmtWeb = resolveServiceRoleSkills(store, null, managementAssistant, 'web');

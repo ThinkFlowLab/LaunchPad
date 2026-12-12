@@ -1,9 +1,10 @@
+import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { githubWrite } from '../../../../dist/github/write.js';
 import { agentReadPermissions } from '../../../../dist/github/client.js';
@@ -50,11 +51,11 @@ async function writeFixture(t, ceiling, tier) {
     return send({ message: 'Not Found' }, 404);
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening'); t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  const store = new Store(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
+  const store = await openStore(':memory:', Buffer.alloc(32, 7)); t.after(() => store.close());
   const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('r','fixture/r','1','a')"); store.run("INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,?)", ceiling);
-  const repository = store.get("SELECT * FROM repositories WHERE id='r'"), apiUrl = 'http://127.0.0.1:' + server.address().port;
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','github_app','123',?,'now')", store.secrets.seal({ private_key: privateKey }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','1','a')"); await seed(store, "INSERT INTO policies(repository_id,enabled,capability_ceiling) VALUES('r',1,?)", ceiling);
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'"), apiUrl = 'http://127.0.0.1:' + server.address().port;
   const write = args => githubWrite({ store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl, scope: 'skill-boundary', actor: { kind: 'task', role: 'reviewer', task_id: 't' },
     tier: () => tier }, args);
   return { requests, write, store };
@@ -71,13 +72,13 @@ test('the writes such a skill asks for are refused by the existing checks before
   // A project that allows merging and direct branch writes, with a review role that opens pull requests but does not
   // write branches (#1540).
   const develop = await writeFixture(t, 'merge', 'develop');
-  develop.store.run('UPDATE policies SET direct_branch_writes=1');
+  await seed(develop.store, 'UPDATE policies SET direct_branch_writes=1');
   assert.equal((await develop.write(push)).error, 'github_write_tier_insufficient');
   assert.equal((await develop.write(workflow)).error, 'github_workflow_write_forbidden');
   // Another repository is not a route of this repository's github_write: paths are relative to it.
   assert.equal((await develop.write({ method: 'PATCH', path: '/repos/other/repo/git/refs/heads/main', key: 'other', body: { sha: 'a'.repeat(40) } })).error, 'github_write_route_unsupported');
   assert.deepEqual([...review.requests, ...develop.requests].filter(request => !request.endsWith('/installation')), [], 'no write and no write token reached GitHub');
   // Each refusal is recorded.
-  assert.deepEqual(develop.store.all("SELECT error FROM github_writes WHERE state='refused' ORDER BY rowid").map(row => row.error),
+  assert.deepEqual(copyAll(develop.store, "SELECT error FROM github_writes WHERE state='refused' ORDER BY rowid").map(row => row.error),
     ['github_write_tier_insufficient', 'github_workflow_write_forbidden', 'github_write_route_unsupported']);
 });

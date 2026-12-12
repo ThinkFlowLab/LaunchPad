@@ -80,7 +80,6 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_RUNNER_SOCKETS_DIR` | `/run/bot-runner`（`manager` 标准 Compose 配置） | `manager` 挂载 `runner-sockets` 运行时卷的目录，按容器生成独立子路径的私有 Unix Domain Socket 供常驻 `runner/daemon.mjs` 通信；未配置时 `manager` 回退 `docker exec` 通道 |
 | `BOT_AGENT_TOOLS_AUTO_INSTALL` | `1` | 设为 `0` 关闭控制面启动时后台自动安装工具卷默认版本（仅由 `src/main.ts` 触发；设为 `0` 后仍可在控制台按 Agent 手动安装） |
 | `BOT_HOST_STORAGE_DIR` | 空 | 可选宿主机整机磁盘采样目录（配合 `scripts/host-storage.py` 定时写入） |
-| `BOT_SQLITE_SYNCHRONOUS` | `NORMAL` | SQLite WAL 同步级别（默认 `NORMAL` 兼顾崩溃一致性与云盘 IOPS；设为 `FULL` 强制每次提交 `fdatasync`） |
 | `BOT_STORAGE_SCAN_TIME` / `BOT_STORAGE_SCAN_TIMEZONE` | `04:00` / `Asia/Shanghai` | 后台磁盘扫描（控制面与 manager 目录 `du`、项目工作卷 `du`、Docker `/system/df`）每日一次的默认触发时间（24 小时制 `HH:MM`）与 IANA 时区；亦可在控制台「系统设置 → 存储与清理」动态修改并持久化（控制台配置优先于环境变量） |
 | `BOT_GITHUB_API_URL` | `https://api.github.com` | GitHub API 地址 |
 | `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1500` / `30` / `250` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入软上限（遵循 GitHub Secondary Rate Limit 建议；设为 `0` 关闭对应限制） |
@@ -158,11 +157,27 @@ docker compose up -d
 
 > `docker compose down` 会保留数据卷；**切勿在日常升级或维护时执行 `docker compose down -v`**，否则会删除主密钥、数据库和账本。
 
+### 从 SQLite 切换到 PostgreSQL
+
+先运行最后一个 SQLite 版本，确认历史正文已外置，旧助手记忆已搬到持久助手 HOME。安全停机并停止控制面与 manager 后，备份源库、对应的数据卷和加密密钥。使用切换版本的镜像和 Compose，在启动业务服务前运行导入。只执行仍持有 SQLite 源库的服务对应的命令。
+
+```sh
+docker compose stop bot manager
+docker compose up -d --wait postgres
+docker compose run --rm --no-deps db-init
+docker compose run --rm --no-deps bot node dist/db/import/main.js /data/control.sqlite
+docker compose run --rm --no-deps manager node dist/db/import/manager-main.js /data/manager.sqlite
+docker compose run --rm --no-deps db-init
+docker compose up -d
+```
+
+最后一次 `db-init` 读取导入后的项目，准备 manager 恢复容器要挂载的工具结果子目录。每个导入器只写入其对应的空 PostgreSQL 库，抽样回读后在同一事务提交迁移标记，报告每张表读取、写入和跳过的行。包含原始 NUL 字符的 SQLite TEXT 会使导入在写入前失败。旧库留在原处供核验，轨迹、Blob、工具结果与加密密钥继续使用已有卷。源库仍在时，业务服务要求相应的 PostgreSQL 迁移标记才启动。
+
 ### 安全停机（更新前暂停在途工作）
 
 安全停机让正在运行的工作在安全点暂停并保存，新版本启动后从暂停处自动继续，而不是像直接重建容器那样被中断后重跑。
 
-- **触发方式**：在运行中的 `bot` 容器里执行 `node dist/safe-shutdown.js`（部署脚本用法），或由超级管理员调用 `POST /api/maintenance/safe-shutdown`（`{"wait_seconds": 900}`）。两者是同一个暂停：CLI 在另一个进程里运行，把请求写进 `control.sqlite`，运行中的控制面每秒读取并把进度写回；管理 API 就在控制面进程里，直接发起或解除。
+- **触发方式**：在运行中的 `bot` 容器里执行 `node dist/safe-shutdown.js`（部署脚本用法），或由超级管理员调用 `POST /api/maintenance/safe-shutdown`（`{"wait_seconds": 900}`）。两者是同一个暂停：CLI 在另一个进程里运行，把请求写进 PostgreSQL 的 `settings`，运行中的控制面每秒读取并把进度写回；管理 API 就在控制面进程里，直接发起或解除。
   - `--wait <时长>`：等待上限，默认 15 分钟（默认的单条命令上限 10 分钟加上前后的模型请求）。
   - `--annotate`：把没能暂停的工作打印成 GitHub Actions 警告。
   - `--cancel`：解除暂停，已暂停和排队的工作在当前进程里继续；`--status` 打印当前状态。
@@ -190,6 +205,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
   docker compose -f docker/compose.node.yaml -p bot-node-worker-01 up -d
 ```
 
+- **节点的 manager 数据库**：`compose.node.yaml` 自带一个只在内部网络可达的 PostgreSQL 容器（数据库 `bot_manager`，`postgres-data` 卷，密码由一次性的 `database-key` 服务生成在 `database-keys` 卷），节点的项目电脑状态、运行调用账本与轨迹索引保存在其中；备份节点时一并导出该数据库。旧节点的 `/data/manager.sqlite` 按上文升级步骤在节点上以 `node-agent` 镜像导入。
 - **身份与凭据**：首次配对成功后，`node-agent` 将自动生成的 Ed25519 密钥对持久化在 `data` 卷（`/data/node-identity.json`），一次性配对令牌立即失效，后续重启无需再提供 `BOT_NODE_PAIRING_TOKEN`；节点通过 Ed25519 签名断言换取绑定到自身 `node_id` 的短期会话（`bnsess_...`）及按范围授权的短期文件同步令牌（`bsync_...`）。
 - **网络连接与模型代理**：`node-agent` 主动反向连接控制面（优先 WebSocket `/cluster/nodes/ws`，反向代理不支持 Upgrade 或被阻断时自动降级为 `<=25s` HTTPS 长轮询 `/cluster/nodes/poll`，亦可通过 `BOT_NODE_TRANSPORT=long_poll` 显式指定）。容器模型请求经节点本地 UDS（`/run/model-gateway/gateway.sock`）持短期 `rrt_...` 运行令牌中转至控制面模型网关，模型长期 API Key 永不离开控制面。
 - **调度标签与能力边界**：`arch` 与 `gpu` 仅作为节点调度标签与容量展示字段，**不包含容器 GPU 设备直通（`DeviceRequests`）**；宿主机直跑驱动（`host`）仅预留接口占位（返回 `501 host_driver_not_implemented`），当前仅支持 Linux Docker（`docker`）节点。
@@ -232,10 +248,10 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 | 卷名 | 内容与重要性 |
 | --- | --- |
-| `bot-data` | 控制面 `control.sqlite`、轨迹文件 `trajectories/`、Webhook 正文 `webhook-bodies/`（每条被接受的投递一个文件，数据库只存位置与哈希）、角色意见箱 `feedback/`（明文 gzip 压缩 `.json.gz`）、共享 `blobs/`、文件同步对象缓存 `sync-blobs/`（可按权威卷重建的暂存与读透 CAS 缓存）、Git 镜像缓存、公开看板快照、飞书加密附件 `channel-resources/` 与历史浏览器证据 |
+| `bot-data` | 控制面轨迹文件 `trajectories/`、Webhook 正文 `webhook-bodies/`（每条被接受的投递一个文件，数据库只存位置与哈希）、角色意见箱 `feedback/`（明文 gzip 压缩 `.json.gz`）、共享 `blobs/`、文件同步对象缓存 `sync-blobs/`（可按权威卷重建的暂存与读透 CAS 缓存）、Git 镜像缓存、公开看板快照、飞书加密附件 `channel-resources/` 与历史浏览器证据 |
 | `bot-keys` | AES-256-GCM 加密主密钥（**丢了主密钥将无法解密任何已存凭据**） |
 | `internal-keys` | 控制面与 manager 内部认证材料及部署 ID 种子 |
-| `manager-data` | `manager.sqlite`、manager 轨迹与项目知识物理文件（`project-notes/` 及版本历史） |
+| `manager-data` | manager 轨迹文件与项目知识物理文件（`project-notes/` 及版本历史）；manager 状态（项目电脑、运行调用账本、轨迹索引、预编译镜像等）在 PostgreSQL 数据库 `bot_manager`，位于 `postgres-data` 卷 |
 | `assistant-homes` | 群聊与管理助手电脑的持久 HOME，承载助手私有长期记忆（`~/memory/`）与跨轮个人/群文件（须纳入一致备份） |
 | `agent-tools` | 受信任的第三方容器 Agent 统一工具卷（Claude Code、Codex、iCode、WorkSwarm 及其受管 Node / `uv` 运行时与版本清单；内置 Pi 不在此卷）。各版本可并存 |
 | `project-tools` | 按项目隔离的只读二进制工具快照卷（`/project-tools/<repository_id>/rev-<N>`，默认单项目配额 20 GiB、保留当前版本与最近 3 个回滚旧版，须纳入一致备份） |
@@ -246,10 +262,11 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 ### 备份与恢复要点
 
-- **停写一致备份**：备份前先停止 `bot` 和 `manager`，保持 `control.sqlite`、`trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与 `control.sqlite` 一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败。
+- **停写一致备份**：备份前先停止 `bot` 和 `manager`，用 `docker compose exec postgres pg_dump -U postgres -Fc bot` 与 `… -Fc bot_manager` 导出两个数据库（或在 PostgreSQL 也停止后备份 `postgres-data` 卷），并保持 `trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与控制面 PostgreSQL 数据库一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败。
 - **知识卷恢复（`note_move_uncertain`）**：若项目知识文件因异常移动进入 `note_move_uncertain` 只读保护，切勿手工删除 `.write-history` 里的 pending journal、改 file ID 或直接降级镜像。标准恢复步骤：① 停止该项目的任务派发、项目电脑与访问该卷的 manager 操作；② 对当前整个笔记卷（含 `.write-history`、历史索引与 blob）做只读备份；③ 选取移动前停写状态下生成的整卷备份，在同版 manager/runner 隔离环境中验证目录、正文与历史可读；④ 在停写状态下用验证过的完整备份替换原卷（备份后的新增改动对照第 ② 步通过正常保存接口补录）；⑤ 恢复同版服务并验证读正常后再开放写入。
-- **全局存储与按天数清理（「系统设置 → 存储与清理」）**：超级管理员可查看整机/Launchpad/项目空间占比（含 `feedback/` 角色意见箱目录、`caretaking/` 仓库概览与看护目录、`sync-blobs/` 文件同步对象缓存目录与 `webhook-bodies/` Webhook 正文目录），配置轨迹文件、manager 重复正文（默认 2 天）、已完成/失败任务工作区（默认 1 天 / 7 天）、Webhook 正文、角色意见箱保留天数（`feedback_days`，默认永久保留，支持 1–3650 天，每日清理同步回收超过 1 小时的孤儿 `.json.gz`/`.tmp` 文件；`caretaking/` 同步随轨迹清理保留最新 60 次及受目标引用的快照并回收孤儿临时文件）以及 **项目知识 `.write-history` 保留策略**（默认每文件至少保留 50 个版本且保留最近 30 天，满足两者的并集并始终保留最新版本后安全清理孤立 blob）的保留参数，每日清理与「立即回收」亦会同步清理超龄的 `memory_consolidation_runs` 记录，以及 `sync_conflicts`（30 天 / 单范围 1000 条上限）、超龄暂存/缓存 `sync_blob_refs`、已过期/吊销 7 天以上的 `sync_tokens` 与 `sync-blobs/` 中无引用对象及残留 `.tmp-*` 文件（删除项目或清空助手 HOME 时亦自动级联清理对应同步记录与无引用缓存对象）；项目电脑区域同步列出各未结束任务当前持有的工作区目录数（区分在用与待清理目录），便于定位长时间循环的任务；飞书群聊与私聊记录的保留天数及手工清理在「飞书会话」页（`#/conversations`）按会话配置（仅超管），存储页做汇总展示。存储页同时为超级管理员提供「运行阻塞与慢查询」诊断卡片，展示只读 SQLite Worker 工作池实时状态、最近受界统计信息优化（`PRAGMA optimize`）时间、近 24 小时按整点滚动的事件循环阻塞（次数、累计阻塞秒数、最大/P95 阻塞、慢请求数）与主线程/Worker 慢 SQL 汇总及 Top 10 脱敏 SQL 指纹（不含任何参数值）。
-- **全平台夜间自动记忆整理（「系统设置 → 平台助手与记忆 → 夜间记忆整理」）**：默认全平台开启（默认窗口 `02:00`–`05:00`、`Asia/Shanghai`，支持跨零点窗口，最大并发默认 `2`，范围 `1–8`），纯控制面内部后台运行且固定使用 Pi 后端，覆盖全部已启用项目 `../notes/`、已绑定群聊助手 `~/memory/` 与有权限个人管理助手 `~/memory/`，状态与运行记录保存在 `control.sqlite` 的 `memory_consolidation_state` / `memory_consolidation_runs` 表中；用量统一计入 `model_requests`，不进入用户定时任务，也不产生飞书消息或 GitHub 写入。
+- **全局存储与按天数清理（「系统设置 → 存储与清理」）**：超级管理员可查看整机/Launchpad/项目空间占比（含 `feedback/` 角色意见箱目录、`caretaking/` 仓库概览与看护目录、`sync-blobs/` 文件同步对象缓存目录与 `webhook-bodies/` Webhook 正文目录），配置轨迹文件、manager 重复正文（默认 2 天）、已完成/失败任务工作区（默认 1 天 / 7 天）、Webhook 正文、角色意见箱保留天数（`feedback_days`，默认永久保留，支持 1–3650 天，每日清理同步回收超过 1 小时的孤儿 `.json.gz`/`.tmp` 文件；`caretaking/` 同步随轨迹清理保留最新 60 次及受目标引用的快照并回收孤儿临时文件）以及 **项目知识 `.write-history` 保留策略**（默认每文件至少保留 50 个版本且保留最近 30 天，满足两者的并集并始终保留最新版本后安全清理孤立 blob）的保留参数，每日清理与「立即回收」亦会同步清理超龄的 `memory_consolidation_runs` 记录，以及 `sync_conflicts`（30 天 / 单范围 1000 条上限）、超龄暂存/缓存 `sync_blob_refs`、已过期/吊销 7 天以上的 `sync_tokens` 与 `sync-blobs/` 中无引用对象及残留 `.tmp-*` 文件（删除项目或清空助手 HOME 时亦自动级联清理对应同步记录与无引用缓存对象）；项目电脑区域同步列出各未结束任务当前持有的工作区目录数（区分在用与待清理目录），便于定位长时间循环的任务；飞书群聊与私聊记录的保留天数及手工清理在「飞书会话」页（`#/conversations`）按会话配置（仅超管），存储页做汇总展示。存储页同时为超级管理员提供「运行阻塞与慢查询」诊断卡片，展示近 24 小时的事件循环阻塞和 PostgreSQL 慢查询统计，以及按累计耗时排序的脱敏 SQL 指纹。数据库明细提供两个库的大小、控制面连接数、临时文件、死锁、最大的表和待自动回收行数。
+- **轨迹索引与存储页用量**：备份或切换 PostgreSQL 时，随数据库保留原有轨迹、Blob 与工具结果目录。升级前须在旧版本完成控制面的历史载荷外置。存储页的轨迹用量每 10 秒批量更新，异常停机可能丢失最后一次写入后的用量增量，已写入的批次重启后不会重复计入。
+- **全平台夜间自动记忆整理（「系统设置 → 平台助手与记忆 → 夜间记忆整理」）**：默认全平台开启（默认窗口 `02:00`–`05:00`、`Asia/Shanghai`，支持跨零点窗口，最大并发默认 `2`，范围 `1–8`），纯控制面内部后台运行且固定使用 Pi 后端，覆盖全部已启用项目 `../notes/`、已绑定群聊助手 `~/memory/` 与有权限个人管理助手 `~/memory/`，状态与运行记录保存在 PostgreSQL 的 `memory_consolidation_state` / `memory_consolidation_runs` 表中；用量统一计入 `model_requests`，不进入用户定时任务，也不产生飞书消息或 GitHub 写入。
 - **Agent CLI 工具卷（「系统设置 → 工作电脑与工具 → Agent CLI 工具卷」）**：仅超管可用，统一管理除内置 Pi 外的所有第三方容器 Agent（`Claude Code`、`Codex`、`iCode`、`WorkSwarm`）：
   - **启动自动安装**：控制面启动时（`src/main.ts`）会在后台无阻塞检查工具卷，对尚未安装兼容版本且未被手动删除的 Agent 自动下载并校验 SHA-256 安装默认版本；失败原因与指数退避重试时间持久化保存在工具卷 `.state.json`，设置 `BOT_AGENT_TOOLS_AUTO_INSTALL=0` 可关闭自动安装。
   - **按 Agent 安装 / 升级 / 删除**：页面按 Agent 分别提供「安装」「升级」「删除」按钮及按版本删除入口。运行中任务或角色会话正在使用的版本（含 Node/`uv` 运行时）受保护，修改或删除会返回 `409 agent_tool_version_in_use`；整项删除或删除最后一个版本会写入「已手动删除」标记，重启后不再自动重装，手动点击「安装」可恢复启用。
@@ -304,14 +321,14 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
 - **GitHub 限流与平台排队状态**：在「系统设置 → GitHub 接入」可同时查看「平台排队限流状态」（实时读写队列深度、近 1 分钟/1 小时请求与积分数值、近 60 分钟请求节奏与退让/截停趋势图、各凭据桶软上限水位进度图，点「刷新状态」纯读控制面不耗 GitHub 额度）与「GitHub 请求额度」（每个安装与 Token 账号的官方每小时剩余配额与重置时间，限流等待不消耗重试次数）。剩余配额不是每个响应都落库：额度用完、窗口重置或配额变化时立即记录，其余时候最多滞后 30 秒或配额的 1%。REST 请求记在 `core` 窗口，GraphQL 查询记在独立的 `graphql` 窗口，各自用完只挡住各自的请求；bot PR 兜底对账的定期读取主要消耗 `graphql` 窗口。
 - **数据库索引、候选大载荷外置与通道保护**：
   - 升级启动后控制面自动补齐 `task_runs` 的 `operation_id`、`(lease_scope, status)` 与 `role_instance_id` 索引，避免任务量增长后出现高频 `[slow-sql]` 全表扫描；
-  - `development_candidates` 中超过 2 KiB 的文件列表（`files`、`snapshot_files`、`skipped_files`）自动去重外置到 `bot-data` 的共享 `blobs/` 目录，后台迁移会自动瘦身存量旧行，且 PR 发布确认后自动剥离内联 base64 正文（不影响其他任务共享的内容寻址 blob）；
-  - 每次运行的上下文与配置快照超过 2 KiB 时写入运行轨迹文件，数据库只留表头和定位串；升级后后台迁移分批搬出存量旧行（存储页「历史数据迁移」中的 `task_runs` 行显示进度）。搬出的空间要等数据库压缩后才还给磁盘；
-  - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；升级后后台迁移的 `task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 阶段分批搬出存量；
-  - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；#1266 之前复制进 `task_history` 的日志副本（`runtime_log` 行）在 `task_logs` 原日志行还在时删除，按日志 id 查看照常。升级后后台迁移的 `task_history_copies` 阶段分批瘦身存量，读到的内容与迁移前相同；
-  - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情、外部执行端拉取与转发读到的仍是收到的原文。存量旧行由后台迁移的 `deliveries` 阶段搬出；Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
-  - 分派选项和续接记录通过投递 id 或内容哈希取回载荷。升级后可在「历史数据迁移」查看 `dispatch_event_payloads` 阶段的进度。Webhook 正文按已配置的天数从投递归档到期，分派仍使用的字段由内容寻址存储保留，供在途任务及历史记录读取。
-  - 相同的任务执行配置共用冻结的规则文件和角色配置文件。升级后「历史数据迁移」里的 `task_execution_configs` 阶段会分批转换存量快照，进行中的任务继续使用已冻结的配置。
-  - 大型任务历史与检视更新的正文随 `bot-data` 内的 `blobs/` 持久化。升级后可在「历史数据迁移」查看 `task_history_large_bodies` 和 `review_update_bodies` 的进度，迁移期间仍可读取旧记录。
+  - `development_candidates` 中超过 2 KiB 的文件列表（`files`、`snapshot_files`、`skipped_files`）自动去重外置到 `bot-data` 的共享 `blobs/` 目录，且 PR 发布确认后自动剥离内联 base64 正文（不影响其他任务共享的内容寻址 blob）；
+  - 每次运行的上下文与配置快照超过 2 KiB 时写入运行轨迹文件，数据库只留表头和定位串；
+  - 任务候选里超过 2 KiB 的值（代码/文件产物的文件清单、报告文本、证据结果、`claims`）和任务输入里超过 2 KiB 的值（`context_files`、需求原文、Webhook 正文里的 Issue/PR/评论副本、上一轮结果等）存为共享 `blobs/` 下的内容寻址文件，数据库只留引用和查询要读的小字段；存量由最后一个 SQLite 版本的后台迁移（`task_records_files`、`tasks_context_files`、`task_history_candidates`、`task_records_bodies`、`task_history_candidate_bodies`、`tasks_input_values` 等阶段）分批搬出，切换到 PostgreSQL 前须等这些阶段走完，否则导入会拒绝并列出未完成的阶段；
+  - 任务时间线里每次工具调用状态变化的 `operation` 记录只保存调用 id、当时的状态和是否已有结果，请求与结果从 `task_tools` 读取，不再在 `task_history` 里再存一份；
+  - 被接受的 Webhook 正文超过 2 KiB 时每条存为 `bot-data` 下 `webhook-bodies/<项目>/` 中的一个文件，数据库只留哈希、大小、文件位置和事件列表要显示的几个字段；控制台事件详情、外部执行端拉取与转发读到的仍是收到的原文。Webhook 正文保留天数到期时删除对应文件，删除项目时一并删除该项目的正文目录；
+  - 分派选项和续接记录通过投递 id 或内容哈希取回载荷。Webhook 正文按已配置的天数从投递归档到期，分派仍使用的字段由内容寻址存储保留，供在途任务及历史记录读取。
+  - 相同的任务执行配置共用冻结的规则文件和角色配置文件。进行中的任务继续使用已冻结的配置。
+  - 大型任务历史与检视更新的正文随 `bot-data` 内的 `blobs/` 持久化。
   - 验收预检自动按真实字节数跳过 >256 KiB 文件与二进制文件，`workspace_read` 对 >1 MiB 文件返回首尾预览与容器内可读路径（同时保留 manager 对 Docker API 的默认 4 MiB 响应上限保护）。
 - **孤儿笔记卷与 `/readyz` 自愈**：删除仓库后若遗留仍挂载 `-notes` 卷的本部署已停止孤儿容器，manager 会在 `reclaimNotes`、`reclaimStaleNotes`（重连/读笔记/重启前）及项目删除流程中按容器实际挂载自动清理这些已停止容器与对应代次网络/资源后再删除笔记卷，使 `/readyz` 自动恢复 200；若仍有运行中容器挂载该卷，会拒绝误删并返回 `409 notes_volume_in_use`（`/readyz` 保持告警直到人为处理或容器停止）。
 - **服务日志与健康检查**：

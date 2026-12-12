@@ -1,4 +1,5 @@
 import type { Store } from '../storage/database.js';
+import { oldSql } from '../db/old-sql.js';
 import { authorize, type ActorContext } from '../identity/authorization.js';
 import { fail, type Json } from '../core/security.js';
 import {
@@ -71,21 +72,21 @@ const linkObjectTypeSet = new Set<string>(CARETAKING_LINK_OBJECT_TYPES);
 const linkSourceSet = new Set<string>(CARETAKING_LINK_SOURCES);
 const dimKeySet = new Set<string>(CARETAKING_DIMENSION_KEYS);
 
-export function runCaretakingManagementQuery(
+export async function runCaretakingManagementQuery(
   store: Store,
   actor: ActorContext,
   operation: string,
   projectId: string,
   args: Record<string, any>,
   projectRevision: string,
-): Json {
+): Promise<Json> {
   authorize(actor, 'tasks.read', { project_id: projectId });
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
+  const repo = await oldSql(store.pg).get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
   if (!repo) return fail(404, 'repository_not_found');
   const consolePath = overviewConsolePath(projectId);
 
   if (operation === 'get_repo_overview') {
-    const overview = buildRepositoryOverview(store, projectId);
+    const overview = (await buildRepositoryOverview(store, projectId));
     return {
       ...overview,
       project_id: projectId,
@@ -100,18 +101,18 @@ export function runCaretakingManagementQuery(
     const kind = typeof args.kind === 'string' && args.kind ? args.kind : undefined;
     if (status && !goalStatusSet.has(status)) return fail(400, 'invalid_management_arguments', 'status');
     if (kind && !goalKindSet.has(kind)) return fail(400, 'invalid_management_arguments', 'kind');
-    const goalRows = listCaretakingGoals(store, projectId, {
+    const goalRows = (await listCaretakingGoals(store, projectId, {
       status: status as CaretakingGoalStatus | undefined,
       kind: kind as CaretakingGoalKind | undefined,
-    });
-    const allLinks = listGoalLinks(store, projectId);
+    }));
+    const allLinks = (await listGoalLinks(store, projectId));
     const linksByGoal = new Map<string, typeof allLinks>();
     for (const l of allLinks) {
       const list = linksByGoal.get(l.goal_id) ?? [];
       list.push(l);
       linksByGoal.set(l.goal_id, list);
     }
-    const settings = getCaretakingSettings(store, projectId);
+    const settings = (await getCaretakingSettings(store, projectId));
     return {
       project_id: projectId,
       project_name: String(repo.full_name),
@@ -131,7 +132,7 @@ export function runCaretakingManagementQuery(
       ? args.goal_id.trim()
       : (typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '');
     if (!goalId) return fail(400, 'invalid_management_arguments', 'goal_id');
-    const detail = buildGoalDetailView(store, projectId, goalId);
+    const detail = (await buildGoalDetailView(store, projectId, goalId));
     return {
       project_id: projectId,
       project_name: String(repo.full_name),
@@ -146,8 +147,8 @@ export function runCaretakingManagementQuery(
       ? args.run_id.trim()
       : (typeof args.id === 'string' && args.id.trim() ? args.id.trim() : '');
     const run = requestedRunId
-      ? getCaretakingRun(store, projectId, requestedRunId)
-      : getLatestSucceededRun(store, projectId);
+      ? (await getCaretakingRun(store, projectId, requestedRunId))
+      : (await getLatestSucceededRun(store, projectId));
     if (!run) {
       if (requestedRunId) return fail(404, 'caretaking_run_not_found');
       return {
@@ -175,15 +176,15 @@ export function runCaretakingManagementQuery(
   return fail(400, 'unknown_management_query');
 }
 
-export function executeCaretakingManagementCommand(
+export async function executeCaretakingManagementCommand(
   store: Store,
   actor: ActorContext,
   operation: string,
   projectId: string,
   args: Json,
-): Json {
+): Promise<Json> {
   authorize(actor, 'tasks.write', { project_id: projectId });
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
+  const repo = await oldSql(store.pg).get('SELECT id, full_name FROM repositories WHERE id=?', projectId);
   if (!repo) return fail(404, 'repository_not_found');
   const actorId = actor.principal_id;
   const consolePath = overviewConsolePath(projectId);
@@ -201,24 +202,24 @@ export function executeCaretakingManagementCommand(
           return fail(400, 'invalid_management_arguments', createOnlyKey);
         }
       }
-      const existing = getCaretakingGoal(store, projectId, goalId);
+      const existing = (await getCaretakingGoal(store, projectId, goalId));
       if (!existing) return fail(404, 'caretaking_goal_not_found');
       const expectedGoalRev = args.expected_goal_revision !== undefined ? Number(args.expected_goal_revision) : undefined;
-      const updated = updateCaretakingGoalDefinition(store, projectId, goalId, actorId, {
+      const updated = (await updateCaretakingGoalDefinition(store, projectId, goalId, actorId, {
         ...(args.title !== undefined ? { title: String(args.title) } : {}),
         ...(args.description !== undefined ? { description: String(args.description) } : {}),
         ...(Array.isArray(args.criteria) ? { criteria: args.criteria.map(String) } : {}),
         ...(args.target_date !== undefined ? { target_date: args.target_date === null ? null : String(args.target_date) } : {}),
         ...(dimKey !== undefined ? { dimension_key: dimKey } : {}),
         ...(expectedGoalRev !== undefined ? { expected_revision: expectedGoalRev } : {}),
-      });
+      }));
       return {
         saved: true,
         created: false,
         project_id: projectId,
         goal: updated.goal,
         definition: updated.definition,
-        links: listGoalLinks(store, projectId, goalId),
+        links: (await listGoalLinks(store, projectId, goalId)),
         console_path: consolePath,
       } as unknown as Json;
     }
@@ -240,7 +241,7 @@ export function executeCaretakingManagementCommand(
       ? (args.source_evidence as unknown as CaretakingEvidence[])
       : undefined;
 
-    const created = createCaretakingGoal(store, projectId, actorId, {
+    const created = (await createCaretakingGoal(store, projectId, actorId, {
       kind,
       title: typeof args.title === 'string' ? args.title : '',
       description: typeof args.description === 'string' ? args.description : undefined,
@@ -251,14 +252,14 @@ export function executeCaretakingManagementCommand(
       source_run_id: typeof args.source_run_id === 'string' ? args.source_run_id : null,
       source_evidence: sourceEvidence,
       pinned_links: pinnedLinks,
-    });
+    }));
     return {
       saved: true,
       created: created.created,
       project_id: projectId,
       goal: created.goal,
       definition: created.definition,
-      links: listGoalLinks(store, projectId, created.goal.id),
+      links: (await listGoalLinks(store, projectId, created.goal.id)),
       console_path: consolePath,
     } as unknown as Json;
   }
@@ -277,7 +278,7 @@ export function executeCaretakingManagementCommand(
       ? args.source
       : 'agent_created') as CaretakingLinkSource;
 
-    const mutated = mutateCaretakingGoalLink(store, projectId, goalId, actorId, {
+    const mutated = (await mutateCaretakingGoalLink(store, projectId, goalId, actorId, {
       action: action as 'link' | 'pin' | 'exclude' | 'remove',
       object_type: objectType,
       object_ref: objectRef,
@@ -285,7 +286,7 @@ export function executeCaretakingManagementCommand(
       object_state: typeof args.object_state === 'string' ? args.object_state : null,
       object_title: typeof args.object_title === 'string' ? args.object_title : null,
       relation_note: typeof args.relation_note === 'string' ? args.relation_note : null,
-    });
+    }));
     return {
       linked: action === 'link' || action === 'pin',
       action,
@@ -301,7 +302,7 @@ export function executeCaretakingManagementCommand(
     const status = typeof args.status === 'string' ? args.status : '';
     if (!goalId) return fail(400, 'invalid_management_arguments', 'goal_id');
     if (!goalStatusSet.has(status)) return fail(400, 'caretaking_goal_status_invalid');
-    const goal = updateCaretakingGoalStatus(store, projectId, goalId, actorId, status as CaretakingGoalStatus);
+    const goal = (await updateCaretakingGoalStatus(store, projectId, goalId, actorId, status as CaretakingGoalStatus));
     return {
       updated: true,
       project_id: projectId,
@@ -317,13 +318,13 @@ export function executeCaretakingManagementCommand(
     if (!['open', 'dismissed', 'snoozed'].includes(state)) return fail(400, 'caretaking_finding_state_invalid');
     const dimRaw = args.dimension_key;
     const dimKey = typeof dimRaw === 'string' && dimKeySet.has(dimRaw) ? (dimRaw as CaretakingDimensionKey) : undefined;
-    const finding = updateCaretakingFindingState(store, projectId, fingerprint, actorId, {
+    const finding = (await updateCaretakingFindingState(store, projectId, fingerprint, actorId, {
       state: state as 'open' | 'dismissed' | 'snoozed',
       snoozed_until: typeof args.snoozed_until === 'string' ? args.snoozed_until : null,
       dismiss_reason: typeof args.dismiss_reason === 'string' ? args.dismiss_reason : null,
       primary_ref: typeof args.primary_ref === 'string' ? args.primary_ref : undefined,
       dimension_key: dimKey,
-    });
+    }));
     return {
       updated: true,
       project_id: projectId,
@@ -335,7 +336,7 @@ export function executeCaretakingManagementCommand(
   if (operation === 'overview.evaluate_now') {
     const reason = typeof args.reason === 'string' ? args.reason : undefined;
     const instruction = typeof args.instruction === 'string' ? args.instruction : undefined;
-    const result = triggerCaretakingEvaluation(store, projectId, {
+    const result = await triggerCaretakingEvaluation(store, projectId, {
       source: 'assistant',
       actorId,
       reason,

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
-import { boardStorage } from '../../../../dist/board/storage.js';
 
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 test('retired legacy Kanban board endpoints answer 410 board_retired while Issue & PR progress endpoints work (#1222)', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
@@ -64,20 +65,15 @@ test('verified webhooks project draft, closed and comment objects into board_obj
   assert.equal(issues[0].title, 'Open issue');
 });
 
-test('one-time board_pr_tasks_v1 backfill projects historical legacy and #1122 PR tasks cleanly', async t => {
+test('a PR review task is projected into board_pr_tasks in the transaction that writes it', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   const now = '2026-11-20T10:00:00.000Z';
-  h.store.run(
-    `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,result,created_at,updated_at) VALUES('backfill-pr-1','101','review.pr','succeeded','Review PR #9',9,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?, ?, ?)`,
+  await seed(h.store, `INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,result,created_at,updated_at) VALUES('backfill-pr-1','101','review.pr','succeeded','Review PR #9',9,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?, ?, ?)`,
     JSON.stringify({ conclusion: 'ready_for_development', recommendation: 'Looks good.' }),
     now, now,
   );
-  // Clear projection and migration flag, then re-run boardStorage to verify backfill
-  h.store.run('DELETE FROM board_pr_tasks');
-  h.store.run("DELETE FROM settings WHERE key='board_pr_tasks_v1'");
-  boardStorage(h.store);
-  const row = h.store.get("SELECT * FROM board_pr_tasks WHERE task_id='backfill-pr-1'");
+  const row = copyGet(h.store, "SELECT * FROM board_pr_tasks WHERE task_id='backfill-pr-1'");
   assert.ok(row);
   assert.equal(row.object_number, 9);
   assert.equal(row.role_kind, 'review');

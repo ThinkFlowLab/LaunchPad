@@ -1,10 +1,11 @@
 import type { Row, Store } from '../storage/database.js';
+import type { Queryable, TransactionSql } from '../db/database.js';
 import { superAdmin, type Actor } from '../app/auth.js';
 import { fail, fields, text, type Json } from '../core/security.js';
-import { activeScopes, invalidateIfLost } from './authorization.js';
+import { changeAuthority } from './authorization.js';
 import { GitHubIdentity, type GitHubOAuthConfig } from './github.js';
 import { loginCallbackPath, verifiedOrigin } from '../onboarding/public-url.js';
-import { accountActorSummary } from '../github/mentions.js';
+import { accountActorSummaries } from '../github/mentions.js';
 import { accountAppSettingsUrl } from '../app/github-links.js';
 
 const key = 'identity.github_login';
@@ -50,22 +51,37 @@ function resolveApplicationType(config: Configuration): GitHubLoginApplicationTy
 }
 
 function readStoredConfiguration(store: Store): { value: string; config: Configuration } | undefined {
-  const row = store.get('SELECT value FROM settings WHERE key=?', key);
-  return row ? { value: row.value, config: store.secrets.open(row.value, key) as unknown as Configuration } : undefined;
+  const value = store.settings.get(key);
+  return typeof value === 'string' ? { value, config: store.secrets.open(value, key) as unknown as Configuration } : undefined;
 }
 
-function invalidateGithubLogins(store: Store, credentialsChanged: boolean): void {
+/**
+ * Saves a login configuration and invalidates the GitHub logins made under the one before: their pending callbacks go,
+ * their derived grants wait for verification again, and when the credentials changed their tokens and sessions go too.
+ * Sign-in steps in flight commit first; any that start later see the new configuration and fail (GitHubLogin.fence).
+ */
+async function saveConfiguration(store: Store, config: Configuration, actor: string | null, credentialsChanged: boolean): Promise<void> {
+  const known = store.directory.allIdentities().filter(i => i.provider === 'github' && i.status !== 'revoked').map(i => i.principal_id);
+  await changeAuthority(store, known, async sql => {
+    await sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
+    await store.settings.set(key, store.secrets.seal(config, key), actor);
+    await invalidateGithubLogins(store, sql, credentialsChanged);
+  });
+}
+
+async function invalidateGithubLogins(store: Store, sql: TransactionSql, credentialsChanged: boolean): Promise<void> {
   // Neither outstanding nor in-flight callbacks may commit under a newly configured login application.
-  store.run('DELETE FROM github_oauth_states');
-  for (const identity of store.all("SELECT id,principal_id FROM external_identities WHERE provider='github' AND status<>'revoked'")) {
-    const before = activeScopes(store, identity.principal_id);
-    if (credentialsChanged) {
-      store.run("UPDATE external_identities SET credentials=NULL,status='pending_verification' WHERE id=?", identity.id);
-      store.run('DELETE FROM sessions WHERE identity_id=?', identity.id);
-    }
-    store.run("UPDATE scoped_grants SET expires_at=0 WHERE principal_id=? AND source='github_derived' AND revoked_at IS NULL", identity.principal_id);
-    invalidateIfLost(store, identity.principal_id, before, 'github.login_configuration_changed');
+  await sql`DELETE FROM github_oauth_states`;
+  // Read under the lock, so an identity a sign-in just committed is among them.
+  const identities = await sql`SELECT id, principal_id FROM external_identities WHERE provider = 'github' AND status <> 'revoked' FOR UPDATE`;
+  const ids = identities.map(identity => String(identity.id)), principals = identities.map(identity => String(identity.principal_id));
+  if (credentialsChanged && ids.length) {
+    await sql`UPDATE external_identities SET credentials = NULL, status = 'pending_verification' WHERE id = ANY(${ids}::text[])`;
+    await sql`DELETE FROM sessions WHERE identity_id = ANY(${ids}::text[])`;
   }
+  if (principals.length) await sql`UPDATE scoped_grants SET expires_at = to_timestamp(0) WHERE principal_id = ANY(${principals}::text[])
+    AND source = 'github_derived' AND revoked_at IS NULL`;
+  await store.changes.changed('external_identities', 'sessions', 'scoped_grants');
 }
 
 /** Platform-shared GitHub App account currently active for console GitHub login, if any. */
@@ -82,12 +98,13 @@ export function isAccountUsedForGithubLogin(store: Store, accountId: string): bo
 }
 
 /** Clears a stale `account_id` reference on a disabled GitHub login config when its account is removed. */
-export function cleanupDisabledGithubLoginAccountRef(store: Store, accountId: string): void {
+export async function cleanupDisabledGithubLoginAccountRef(store: Store, accountId: string): Promise<void> {
   const stored = readStoredConfiguration(store);
   if (!stored || stored.config.enabled) return;
   if (stored.config.account_id !== String(accountId)) return;
   const next: Configuration = { ...stored.config, account_id: null };
-  store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, store.secrets.seal(next, key));
+  // A disabled configuration has no sign-in to fence, so nothing else is invalidated.
+  await store.settings.set(key, store.secrets.seal(next, key));
 }
 
 /**
@@ -95,16 +112,15 @@ export function cleanupDisabledGithubLoginAccountRef(store: Store, accountId: st
  * if that App is linked to GitHub login, disables login, drops its sealed OAuth secret,
  * and ends active GitHub login sessions while keeping local admin sessions intact.
  */
-export function revokeGithubLoginForAccount(store: Store, userId: string, accountId: string): boolean {
+export async function revokeGithubLoginForAccount(store: Store, userId: string, accountId: string): Promise<boolean> {
   const stored = readStoredConfiguration(store);
   if (!stored) return false;
   const config = stored.config;
   if (resolveApplicationType(config) !== 'github_app' || config.account_id !== String(accountId)) return false;
   const wasEnabled = Boolean(config.enabled);
   const next: Configuration = { ...config, enabled: false, client_secret: '', secret_revoked: true };
-  store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, store.secrets.seal(next, key));
-  invalidateGithubLogins(store, true);
-  if (wasEnabled) store.audit(userId, 'github_login.disabled', String(accountId));
+  await saveConfiguration(store, next, userId, true);
+  if (wasEnabled) store.auditCommitted(userId, 'github_login.disabled', String(accountId));
   return wasEnabled;
 }
 
@@ -113,8 +129,8 @@ export function revokeGithubLoginForAccount(store: Store, userId: string, accoun
  * active GitHub login provider. Organization-scoped Apps, unrelated Apps, and independent OAuth App
  * configurations are isolated so revoking an old or unrelated App never disrupts another login session.
  */
-export function shouldRevokeGithubLoginOnAppWebhook(store: Store, accountId: string): boolean {
-  const account = store.get('SELECT id,type,scope_owner_id,credentials FROM accounts WHERE id=?', accountId);
+export async function shouldRevokeGithubLoginOnAppWebhook(store: Store, accountId: string): Promise<boolean> {
+  const [account] = await store.pg.sql`SELECT id, type, scope_owner_id, credentials FROM accounts WHERE id = ${accountId}`;
   if (!account || account.scope_owner_id) return false;
   const stored = readStoredConfiguration(store);
   // No wizard configuration saved (deployment environment variable or test harness): preserve platform-shared App revocation.
@@ -125,7 +141,7 @@ export function shouldRevokeGithubLoginOnAppWebhook(store: Store, accountId: str
   if (config.account_id) return String(config.account_id) === String(accountId);
   // Legacy unlinked GitHub App login (no account_id): match oauth_client_id when recorded.
   try {
-    const accountClientId = store.secrets.open(account.credentials, `account:${account.id}`).oauth_client_id;
+    const accountClientId = store.secrets.open(String(account.credentials), `account:${account.id}`).oauth_client_id;
     if (typeof accountClientId === 'string' && accountClientId.trim() && config.client_id) {
       return accountClientId.trim() === config.client_id;
     }
@@ -133,21 +149,26 @@ export function shouldRevokeGithubLoginOnAppWebhook(store: Store, accountId: str
   return true;
 }
 
-function summarizeAvailableApp(store: Store, row: Row): AvailableLoginApp {
-  const secrets = store.secrets.open(row.credentials, `account:${row.id}`);
-  const actor = accountActorSummary(store, String(row.id), 'github_app');
-  const oauthClientId = typeof secrets.oauth_client_id === 'string' ? secrets.oauth_client_id.trim() : '';
-  const oauthSecretConfigured = typeof secrets.oauth_client_secret === 'string' && Boolean(secrets.oauth_client_secret.trim());
-  return {
-    id: String(row.id),
-    name: String(row.name || ''),
-    app_id: String(row.app_id || ''),
-    app_slug: actor.app_slug || null,
-    settings_url: accountAppSettingsUrl(store, row) || null,
-    credentials_configured: Boolean(secrets.private_key),
-    oauth_client_id: oauthClientId,
-    oauth_secret_configured: oauthSecretConfigured,
-  };
+/** The platform-shared GitHub Apps a login can use, with their actors read in one query. */
+async function availableLoginApps(store: Store): Promise<AvailableLoginApp[]> {
+  const rows = await store.pg.sql`SELECT * FROM accounts WHERE type = 'github_app' AND scope_owner_id IS NULL ORDER BY created_at, id` as Row[];
+  const actors = await accountActorSummaries(store, rows);
+  return Promise.all(rows.map(async row => {
+    const secrets = store.secrets.open(row.credentials, `account:${row.id}`);
+    const actor = actors.get(String(row.id))!;
+    const oauthClientId = typeof secrets.oauth_client_id === 'string' ? secrets.oauth_client_id.trim() : '';
+    const oauthSecretConfigured = typeof secrets.oauth_client_secret === 'string' && Boolean(secrets.oauth_client_secret.trim());
+    return {
+      id: String(row.id),
+      name: String(row.name || ''),
+      app_id: String(row.app_id || ''),
+      app_slug: actor.app_slug || null,
+      settings_url: await accountAppSettingsUrl(store, row, actor) || null,
+      credentials_configured: Boolean(secrets.private_key),
+      oauth_client_id: oauthClientId,
+      oauth_secret_configured: oauthSecretConfigured,
+    };
+  }));
 }
 
 /** Wizard configuration overrides deployment defaults without writing files or exposing secrets. */
@@ -158,6 +179,16 @@ export class GitHubLogin {
   constructor(readonly store: Store, readonly options: Options = {}) {}
   private stored(): { value: string; config: Configuration } | undefined {
     return readStoredConfiguration(this.store);
+  }
+  /**
+   * Fails a sign-in step once the configuration it started under (the sealed value, or null for the deployment's) is no
+   * longer the saved one. Inside a transaction the step holds a shared lock until it commits; saving a configuration
+   * takes it exclusively, so a step either commits before the save or sees it.
+   */
+  private async fence(expected: string | null, sql?: Queryable): Promise<void> {
+    if (sql) await sql`SELECT pg_advisory_xact_lock_shared(hashtext(${key}))`;
+    const [row] = await (sql ?? this.store.pg.sql)`SELECT value FROM settings WHERE key = ${key}`;
+    if ((row?.value ?? null) !== expected) fail(409, 'github_login_configuration_changed');
   }
   private environment(): GitHubOAuthConfig | undefined {
     if (this.options.identity) return this.options.identity.config;
@@ -181,11 +212,6 @@ export class GitHubLogin {
       source: stored ? 'wizard' : environment ? 'deployment' : 'empty',
     };
   }
-  private availableApps(): AvailableLoginApp[] {
-    return this.store
-      .all("SELECT * FROM accounts WHERE type='github_app' AND scope_owner_id IS NULL ORDER BY created_at, id")
-      .map(row => summarizeAvailableApp(this.store, row));
-  }
   /** The single public entry: the address the wizard verified, else the deployment's BOT_PUBLIC_ORIGIN. */
   get entry(): string | undefined { return verifiedOrigin(this.store) || this.options.defaultOrigin || undefined; }
   /** The origin saved with the wizard configuration; before the single entry it could be a separate console address. */
@@ -206,9 +232,7 @@ export class GitHubLogin {
           ...config,
           applicationType: config.applicationType || (/^Iv/.test(config.clientId) ? 'github_app' : 'oauth_app'),
           redirectUri: (origin || '') + loginCallbackPath,
-        }, () => {
-          if (this.store.get('SELECT 1 FROM settings WHERE key=?', key)) fail(409, 'github_login_configuration_changed');
-        }),
+        }, sql => this.fence(null, sql)),
       };
       return this.cached.identity;
     }
@@ -226,19 +250,17 @@ export class GitHubLogin {
           redirectUri: origin + loginCallbackPath,
           apiUrl: this.options.apiUrl || this.options.identity?.config.apiUrl,
           webUrl: this.options.webUrl || this.options.identity?.config.webUrl,
-        }, () => {
-          if (this.store.get('SELECT value FROM settings WHERE key=?', key)?.value !== stored.value) fail(409, 'github_login_configuration_changed');
-        }),
+        }, sql => this.fence(stored.value, sql)),
       };
     }
     return this.cached.identity;
   }
   /** requestOrigin is where the administrator reached the console; it only counts when there is no public entry. */
-  view(requestOrigin: string): Json {
+  async view(requestOrigin: string): Promise<Json> {
     const { config, source } = this.configuration(requestOrigin), saved = this.savedOrigin;
     const origin = this.entry || saved || config.admin_origin || requestOrigin;
     const appType = this.applicationType(config);
-    const availableApps = this.availableApps();
+    const availableApps = await availableLoginApps(this.store);
     const linkedAccount = appType === 'github_app' && config.account_id
       ? availableApps.find(app => app.id === config.account_id) || null
       : null;
@@ -262,7 +284,7 @@ export class GitHubLogin {
       source,
     };
   }
-  update(user: Actor, input: Json, requestOrigin: string): Json {
+  async update(user: Actor, input: Json, requestOrigin: string): Promise<Json> {
     superAdmin(user);
     fields(input, ['enabled', 'application_type', 'account_id', 'client_id', 'client_secret', 'revoke_secret']);
     if (typeof input.enabled !== 'boolean' || input.revoke_secret !== undefined && typeof input.revoke_secret !== 'boolean') {
@@ -299,10 +321,10 @@ export class GitHubLogin {
     }
 
     // Collect known oauth_client_ids of registered GitHub Apps to enforce clear separation and prevent mis-pairing.
-    const registeredGithubApps = this.store.all("SELECT id,credentials,scope_owner_id FROM accounts WHERE type='github_app'");
+    const registeredGithubApps = await this.store.pg.sql`SELECT id, credentials, scope_owner_id FROM accounts WHERE type = 'github_app'`;
     const clientIdOwner = new Map<string, string>();
     for (const row of registeredGithubApps) {
-      const oauthId = this.store.secrets.open(row.credentials, `account:${row.id}`).oauth_client_id;
+      const oauthId = this.store.secrets.open(String(row.credentials), `account:${row.id}`).oauth_client_id;
       if (typeof oauthId === 'string' && oauthId.trim()) clientIdOwner.set(oauthId.trim(), String(row.id));
     }
 
@@ -340,7 +362,7 @@ export class GitHubLogin {
       if (input.enabled && !requestedAccountId) return fail(400, 'github_login_account_required');
 
       const account = requestedAccountId
-        ? this.store.get("SELECT * FROM accounts WHERE id=? AND type='github_app'", requestedAccountId)
+        ? (await this.store.pg.sql`SELECT * FROM accounts WHERE id = ${requestedAccountId} AND type = 'github_app'`)[0]
         : undefined;
       if (requestedAccountId && !account) {
         if (input.enabled) return fail(404, 'github_app_not_found');
@@ -349,7 +371,7 @@ export class GitHubLogin {
       }
       if (account?.scope_owner_id) return fail(409, 'org_scoped_app_not_allowed');
 
-      const accountSecrets = account ? this.store.secrets.open(account.credentials, `account:${account.id}`) : {};
+      const accountSecrets: Json = account ? this.store.secrets.open(String(account.credentials), `account:${account.id}`) : {};
       if (input.enabled && account && !accountSecrets.private_key) return fail(409, 'github_credentials_missing');
 
       accountId = account ? String(account.id) : null;
@@ -407,16 +429,13 @@ export class GitHubLogin {
       ...(secretRevoked ? { secret_revoked: true } : {}),
     };
 
-    this.store.transaction(() => {
-      this.store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, this.store.secrets.seal(config, key));
-      const credentialsChanged =
-        old.client_id !== id
-        || oldType !== nextType
-        || (nextType === 'github_app' && (old.account_id || null) !== (config.account_id || null))
-        || !config.enabled;
-      invalidateGithubLogins(this.store, credentialsChanged);
-      this.store.audit(user.id, config.enabled ? 'github_login.configured' : 'github_login.disabled', config.account_id || 'system');
-    });
+    const credentialsChanged =
+      old.client_id !== id
+      || oldType !== nextType
+      || (nextType === 'github_app' && (old.account_id || null) !== (config.account_id || null))
+      || !config.enabled;
+    await saveConfiguration(this.store, config, user.id, credentialsChanged);
+    this.store.auditCommitted(user.id, config.enabled ? 'github_login.configured' : 'github_login.disabled', config.account_id || 'system');
     return this.view(requestOrigin);
   }
 }

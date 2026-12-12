@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 import { LocalManager } from '../../../../dist/projects/local-manager.js';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { ManagementService } from '../../../../dist/management/service.js';
 import { ManagementAgent } from '../../../../dist/management/agent.js';
 import { RuleService } from '../../../../dist/rules/service.js';
@@ -18,27 +18,28 @@ import { AssistantComputerService, ownerId } from '../../../../dist/service-role
 import { MemoryConsolidationService } from '../../../../dist/memory/consolidation-engine.js';
 import { getConsolidationState, listConsolidationRuns, personalScopeId } from '../../../../dist/memory/consolidation-storage.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { releaseModel } from '../../../../dist/service-roles/roles.js';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
-function seedFeishuGroup(store, adminUserId, repoId, modelId, chatHex) {
+async function seedFeishuGroup(store, adminUserId, repoId, modelId, chatHex) {
   const connId = 'a'.repeat(48), credId = 'b'.repeat(48), chatId = chatHex || 'c'.repeat(48);
   const bindingId = 'd'.repeat(48), bindPrincipal = 'p-group-' + chatId.slice(0, 8);
   const now = Date.now();
-  store.run('INSERT OR IGNORE INTO channel_credentials VALUES(?,?)', credId, store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
-  store.run(`INSERT OR IGNORE INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by)
+  await seed(store, 'INSERT OR IGNORE INTO channel_credentials VALUES(?,?)', credId, store.secrets.seal({ app_secret: 'sec' }, 'channel-credential:' + credId));
+  await seed(store, `INSERT OR IGNORE INTO channel_connectors(id,provider,app_id,installation_tenant,bot_open_id,application_type,transport,credential_ref,enabled,revision,created_at,owner_tenant,created_by)
     VALUES(?,'feishu','cli_app','tenant_1','ou_bot','enterprise','websocket',?,1,1,?,'',?)`, connId, credId, now, adminUserId);
-  store.run(`INSERT OR IGNORE INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at)
+  await seed(store, `INSERT OR IGNORE INTO channel_chats(id,connector_id,provider,app_id,installation_tenant,chat_id,chat_type,state,display_name,context_revision,revision,retained_after,created_at,last_received_at)
     VALUES(?,?,'feishu','cli_app','tenant_1','oc_group_1','group','active','研发协作群',1,1,0,?,?)`, chatId, connId, now, now);
-  store.run("INSERT OR IGNORE INTO principals(id,kind,active,authorization_revision,maintenance) VALUES(?,'service',1,1,?)", bindPrincipal, 'channel-binding:' + chatId);
-  const tenantId = store.get('SELECT tenant_id FROM identity_projects WHERE project_id=?', repoId)?.tenant_id || 't1';
-  store.run(`INSERT OR IGNORE INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at)
+  await seed(store, "INSERT OR IGNORE INTO principals(id,kind,active,authorization_revision,maintenance) VALUES(?,'service',1,1,?)", bindPrincipal, 'channel-binding:' + chatId);
+  const tenantId = copyGet(store, 'SELECT tenant_id FROM identity_projects WHERE project_id=?', repoId)?.tenant_id || 't1';
+  await seed(store, `INSERT OR IGNORE INTO channel_service_bindings(id,chat_id,service_role_id,scope,principal_id,configured_by,owner_id,participation,permissions,model_id,prompt,harness,enabled,revision,created_at,updated_at)
     VALUES(?,?,'group-assistant','repositories',?,?,?,'mentions',?,?,?,'pi',1,1,?,?)`,
     bindingId, chatId, bindPrincipal, adminUserId, adminUserId,
     JSON.stringify({ github_issues: 'read', github_pull_requests: 'read', github_actions: 'read', github_contents: 'read', github_checks: 'read', github_statuses: 'read', project_tasks: 'read', project_memory: 'read', project_configuration: 'none', schedules: 'none', delegation: 'deny' }),
     modelId, '', now, now);
-  store.run(`INSERT OR IGNORE INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
+  await seed(store, `INSERT OR IGNORE INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,grantor_id,policy,evidence,verified_at)
     VALUES(?,?,?,?,'project','service',?,'explicit_delegation',?,'channel_service_binding',?,?)`,
     'grant-' + chatId.slice(0, 8), bindPrincipal, tenantId, repoId, JSON.stringify(['tasks.read', 'knowledge.read']), adminUserId, 'channel:' + chatId, now);
   return { connId, chatId, bindingId, bindPrincipal };
@@ -84,25 +85,25 @@ test('scheduler runs all three tracks with zero activity gate, respects override
     provider_name: 'Fixture', api_url: 'http://127.0.0.1:9999/v1', model_name: 'shared-nightly', api_key: 'sk-shared-key-123456',
   })).value.model;
   await admin('/api/repositories/101/policy', 'PATCH', { model_id: shared.id });
-  const roleRow = h.store.get("SELECT revision FROM service_roles WHERE id='management-assistant'");
+  const roleRow = copyGet(h.store, "SELECT revision FROM service_roles WHERE id='management-assistant'");
   const roleRes = await admin('/api/service-roles/management-assistant', 'PATCH', {
     name: '管理助手', responsibility: 'test', prompt: '', model_id: shared.id, expected_revision: roleRow.revision,
   });
   assert.equal(roleRes.status, 200, JSON.stringify(roleRes));
 
-  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
-  const { chatId } = seedFeishuGroup(h.store, adminPrincipal, '101', shared.id);
+  const adminPrincipal = copyGet(h.store, "SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const { chatId } = await seedFeishuGroup(h.store, adminPrincipal, '101', shared.id);
 
   // Set concurrency high enough for all 3 tracks, keep zero tasks/messages/conversations (NO activity gate!)
   await admin('/api/memory/consolidation/settings', 'PUT', { max_concurrency: 4 });
 
   // Simulate real-time activity on group chat -> group should defer while project & personal run
-  h.store.run(`INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
+  await seed(h.store, `INSERT INTO channel_service_turns(id,chat_id,binding_id,binding_revision,service_role_id,source_message,fence,state,created_at,updated_at)
     VALUES('turn-1',?,?,1,'group-assistant','m1','f1','running',?,?)`, chatId, 'd'.repeat(48), Date.now(), Date.now());
 
   const firstTick = await consolidation.tick();
-  assert.equal(firstTick.deferred, 1, 'active group turn defers nightly consolidation: ' + JSON.stringify({ firstTick, candidates: consolidation.enumerateCandidates() }));
-  assert.equal(firstTick.launched, 2, 'project and personal tracks launch with zero incremental activity: ' + JSON.stringify({ firstTick, candidates: consolidation.enumerateCandidates(), runs: listConsolidationRuns(h.store) }));
+  assert.equal(firstTick.deferred, 1, 'active group turn defers nightly consolidation: ' + JSON.stringify({ firstTick, candidates: (await consolidation.enumerateCandidates()) }));
+  assert.equal(firstTick.launched, 2, 'project and personal tracks launch with zero incremental activity: ' + JSON.stringify({ firstTick, candidates: (await consolidation.enumerateCandidates()), runs: (await listConsolidationRuns(h.store)) }));
   await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
 
   assert.ok(executed.some(e => e.kind === 'project' && e.id === '101'));
@@ -110,7 +111,7 @@ test('scheduler runs all three tracks with zero activity gate, respects override
   assert.ok(!executed.some(e => e.kind === 'group_assistant'));
 
   // Finish the real-time group turn -> next tick launches the deferred group track
-  h.store.run("UPDATE channel_service_turns SET state='completed' WHERE id='turn-1'");
+  await seed(h.store, "UPDATE channel_service_turns SET state='completed' WHERE id='turn-1'");
   const secondTick = await consolidation.tick();
   assert.equal(secondTick.launched, 1);
   await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
@@ -124,7 +125,7 @@ test('scheduler runs all three tracks with zero activity gate, respects override
   const unkeyed = (await admin('/api/models', 'POST', {
     provider_name: 'NoKey', api_url: 'http://127.0.0.1:9999/v1', model_name: 'revoked-model', api_key: 'sk-temp-123456',
   })).value.model;
-  h.store.run('UPDATE models SET api_key=NULL WHERE id=?', unkeyed.id);
+  await seed(h.store, 'UPDATE models SET api_key=NULL WHERE id=?', unkeyed.id);
   await admin('/api/repositories/101/memory-consolidation', 'PUT', { model_id: unkeyed.id });
   const manualRes = await admin('/api/repositories/101/memory-consolidation/run', 'POST', {});
   assert.equal(manualRes.status, 201);
@@ -133,15 +134,17 @@ test('scheduler runs all three tracks with zero activity gate, respects override
 
   // Releasing a deleted model clears both global & per-scope consolidation model references
   await admin('/api/memory/consolidation/settings', 'PUT', { model_id: shared.id });
-  releaseModel(h.store, shared.id, adminPrincipal);
+  await releaseModel(h.store, shared.id, adminPrincipal);
   assert.equal((await admin('/api/memory/consolidation/settings')).value.settings.model_id, null);
-  releaseModel(h.store, unkeyed.id, adminPrincipal);
-  assert.equal(getConsolidationState(h.store, 'project', '101').model_id, null);
+  // A scope's reference is cleared in the transaction that deletes the model (the global setting stays in SQLite, above).
+  const deleted = await admin(`/api/models/${unkeyed.id}`, 'DELETE', {});
+  assert.equal(deleted.status, 200, JSON.stringify(deleted.value));
+  assert.equal((await getConsolidationState(h.store, 'project', '101')).model_id, null);
 });
 
 test('real Pi SDK runs project consolidation end-to-end with full-history tools, redaction, soft-delete restore, billing, and zero git checkout', async t => {
   const root = mkdtempSync(join(tmpdir(), 'mc-real-pi-'));
-  const store = new Store(':memory:', Buffer.alloc(32, 9));
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
   const manager = new LocalManager('101', root);
   const requests = [];
   let step = 0;
@@ -228,20 +231,19 @@ test('real Pi SDK runs project consolidation end-to-end with full-history tools,
     rmSync(root, { recursive: true, force: true });
   });
 
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')",
     store.secrets.seal({ token: secretToken }, 'account:a'));
-  store.run("INSERT INTO repositories VALUES('101','fixture/real-pi','10','a')");
-  store.run("INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,'pi-consolidation-model',?,'now')",
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/real-pi','10','a')");
+  await seed(store, "INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES('m1','101',?,'pi-consolidation-model',?,'now')",
     `http://127.0.0.1:${mockProvider.address().port}/v1`, store.secrets.seal({ value: 'sk-pi-test-key' }, 'model:m1'));
-  store.run("INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m1')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,model_id) VALUES('101',1,'m1')");
 
   // Seed historical task, task_history, dispatch_thread, and initial project notes
-  store.run(`INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,created_at,updated_at)
+  await seed(store, `INSERT INTO tasks(id,repository_id,kind,status,phase,summary,input,result,created_at,updated_at)
     VALUES('task-hist-1','101','task.request','completed','done','Migrated listener to port 8791','{}','{"summary":"Single port 8791 verified"}','2026-06-14T10:00:00Z','2026-06-14T11:00:00Z')`);
-  store.run(`INSERT INTO task_history(task_id,type,data,created_at) VALUES('task-hist-1','note',?,'2026-06-14T10:30:00Z')`,
+  await seed(store, `INSERT INTO task_history(task_id,type,data,created_at) VALUES('task-hist-1','note',?,'2026-06-14T10:30:00Z')`,
     JSON.stringify({ detail: 'Verified port 8791 in production config' }));
-  store.db.exec(`CREATE TABLE IF NOT EXISTS dispatch_threads(thread_key TEXT PRIMARY KEY,repository_id TEXT NOT NULL,object_type TEXT NOT NULL,object_number INTEGER NOT NULL,messages TEXT NOT NULL,summary TEXT,active_task_id TEXT,updated_at TEXT NOT NULL)`);
-  store.run(`INSERT INTO dispatch_threads VALUES('issue:42','101','issue',42,?,'Port 8791 confirmed',NULL,'2026-06-14T12:00:00Z')`,
+  await seed(store, `INSERT INTO dispatch_threads VALUES('issue:42','101','issue',42,?,'Port 8791 confirmed',NULL,'2026-06-14T12:00:00Z')`,
     JSON.stringify([{ role: 'user', content: 'Confirm port 8791 on main and keep branch-v2 notes.' }]));
 
   await manager.call('POST', '/v1/projects/101/file-tree', { path: 'obsolete.md', content: 'Temporary scratchpad', actor: 'user:1' });
@@ -259,12 +261,12 @@ test('real Pi SDK runs project consolidation end-to-end with full-history tools,
   const management = new ManagementService(store, rules, taskCommands, trackedManager);
   const consolidation = new MemoryConsolidationService({ store, manager: trackedManager, management });
 
-  const started = consolidation.triggerManual('project', '101');
+  const started = await consolidation.triggerManual('project', '101');
   assert.equal(started.status, 'running');
   await Promise.allSettled([...consolidation.active.values()].map(e => e.promise));
 
   // Verify run completed cleanly with ground-truth changed_files & deleted_files
-  const runs = listConsolidationRuns(store, { scope_kind: 'project', scope_id: '101' }).runs;
+  const runs = (await listConsolidationRuns(store, { scope_kind: 'project', scope_id: '101' })).runs;
   assert.equal(runs.length, 1);
   assert.equal(runs[0].status, 'completed', JSON.stringify(runs[0]));
   assert.ok(runs[0].summary.includes('INDEX.md'));
@@ -338,7 +340,7 @@ test('real Pi SDK runs project consolidation end-to-end with full-history tools,
   assert.equal(restore.content, 'Temporary scratchpad');
 
   // Verify model_requests recorded billable usage for memory.consolidation
-  const billed = store.all("SELECT * FROM model_requests WHERE repository_id='101' AND role_id='memory-consolidation'");
+  const billed = copyAll(store, "SELECT * FROM model_requests WHERE repository_id='101' AND role_id='memory-consolidation'");
   assert.ok(billed.length >= 4, 'every Pi gateway model request is billed to model_requests');
 });
 
@@ -394,7 +396,7 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   assert.equal(badSensitive.status, 400);
 
   // Active rw assistant container fails closed console manual PUT/DELETE with 409 assistant_computer_busy
-  const adminPrincipal = h.store.get("SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
+  const adminPrincipal = copyGet(h.store, "SELECT id FROM principals WHERE kind='human' LIMIT 1").id;
   const adminOwner = ownerId({ kind: 'person', subject: adminPrincipal, tenant: '' });
   busyAssistantComputers = [{ owner: adminOwner, state: 'busy', home: { mode: 'rw' } }];
   const busyPut = await admin('/api/identity/memory-files/content', 'PUT', { path: 'prefs/style.md', content: 'conflict' });
@@ -406,7 +408,7 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
 
   // Even when assistant_homes.over_limit flipped to 1 (prepared.mode='ro'), DELETE MUST still fail closed if a sibling
   // still holds the container mounted rw; once the container mounts ro (or exits), DELETE succeeds to recover quota.
-  h.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
+  await seed(h.store, 'UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
   const busyOverLimitDel = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
   assert.equal(busyOverLimitDel.status, 409);
   assert.equal(busyOverLimitDel.value.error, 'assistant_computer_busy');
@@ -416,23 +418,23 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   const downDel = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
   assert.equal(downDel.status, 409);
   assert.equal(downDel.value.error, 'assistant_computer_busy');
-  h.store.run('UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
+  await seed(h.store, 'UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
   const downPut = await admin('/api/identity/memory-files/content', 'PUT', { path: 'prefs/style.md', content: 'while-down' });
   assert.equal(downPut.status, 409);
   assert.equal(downPut.value.error, 'assistant_computer_busy');
   failAssistantList = false;
 
   // Deleting works when over_limit=1 and the running container is mounted ro (quota recovery)
-  h.store.run('UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
+  await seed(h.store, 'UPDATE assistant_homes SET over_limit=1 WHERE owner=?', adminOwner);
   busyAssistantComputers = [{ owner: adminOwner, state: 'busy', home: { mode: 'ro' } }];
   const delMem = await admin('/api/identity/memory-files/content', 'DELETE', { path: 'prefs/style.md' });
   assert.equal(delMem.status, 200);
   assert.equal(delMem.value.deleted, true);
   busyAssistantComputers = [];
-  h.store.run('UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
+  await seed(h.store, 'UPDATE assistant_homes SET over_limit=0 WHERE owner=?', adminOwner);
 
   // 2. Group ~/memory/ + group consolidation settings + disable cascade cleanup
-  const { chatId } = seedFeishuGroup(h.store, adminPrincipal, '101', shared.id);
+  const { chatId } = await seedFeishuGroup(h.store, adminPrincipal, '101', shared.id);
 
   const groupSettings = await admin(`/api/channels/chats/${chatId}/memory-consolidation`, 'PUT', {
     enabled_override: true, model_id: shared.id,
@@ -452,7 +454,7 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
     enabled: false, expected_revision: 1,
   });
   assert.equal(disableRes.status, 200);
-  assert.equal(h.store.get("SELECT 1 FROM memory_consolidation_state WHERE scope_kind='group_assistant' AND scope_id=?", chatId), undefined);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM memory_consolidation_state WHERE scope_kind='group_assistant' AND scope_id=?", chatId), undefined);
 
   // 3. RetentionCleanup prunes project-notes history and old memory_consolidation_runs
   await admin('/api/repositories/101/knowledge-files', 'POST', { name: 'history.md', content: 'v1' });
@@ -469,16 +471,16 @@ test('console APIs enforce permissions, ~/memory/ redaction, retention pruning, 
   assert.equal(retentionSave.value.settings.project_notes_keep_days, 1);
 
   // Insert an aged finished consolidation run older than 30 days
-  h.store.run(`INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,logical_day,trigger,status,started_at,finished_at)
+  await seed(h.store, `INSERT INTO memory_consolidation_runs(id,scope_kind,scope_id,logical_day,trigger,status,started_at,finished_at)
     VALUES('old-run','project','101','2025-01-01','nightly','completed','2025-01-01T02:00:00Z','2025-01-01T02:05:00Z')`);
   const cleanup = new RetentionCleanup(h.store, mf.manager);
   const summary = await cleanup.pass();
   assert.equal(summary.memory_consolidation_runs.count, 1);
-  assert.equal(h.store.get("SELECT 1 FROM memory_consolidation_runs WHERE id='old-run'"), undefined);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM memory_consolidation_runs WHERE id='old-run'"), undefined);
 
   // 4. Project deletion cascade cleans up memory_consolidation_state & runs
   await admin('/api/repositories/101/memory-consolidation', 'PUT', { enabled_override: false });
-  assert.ok(h.store.get("SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"));
-  deleteProjectRecords(h.store, '101', { files: false });
-  assert.equal(h.store.get("SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"), undefined);
+  assert.ok(copyGet(h.store, "SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"));
+  await removeProjectRecords(h.store, '101', { files: false });
+  assert.equal(copyGet(h.store, "SELECT 1 FROM memory_consolidation_state WHERE scope_kind='project' AND scope_id='101'"), undefined);
 });

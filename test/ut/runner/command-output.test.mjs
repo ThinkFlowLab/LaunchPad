@@ -1,4 +1,4 @@
-import { Store } from '../../../dist/storage/database.js';
+import { openStore } from '../../fixtures/store.mjs';
 import { ResultSession, commandResult } from '../../../dist/agent/tool-results.js';
 import { agentOperation } from '../../../runner/agent.mjs';
 import test from 'node:test';
@@ -50,15 +50,15 @@ test('a complete output file that cannot be written is an explicit failure',asyn
 
 
 import {localCommandResult,prepareLocalResults} from '../../../runner/tool-results.mjs';
-function piResults(t,root) {
-  const store=new Store(':memory:',Buffer.alloc(32,1));t.after(()=>store.close());
+async function piResults(t,root) {
+  const store=await openStore(':memory:',Buffer.alloc(32,1));t.after(()=>store.close());
   const session=new ResultSession(store,store.trajectories.scopeOf({id:'turn',repository_id:'101',conversation_id:'chat'}),()=> 'project-computer',()=>{});
   const save=({output_id,preview})=>session.run(()=>commandResult({...preview,output_file:'journal'},'pi:'+output_id,offset=>agentOperation({type:'workspace_agent_result',request_id:output_id,offset},root)),true);
   return {session,save};
 }
 test('local Pi result files page an immutable command without workspace command permission',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'command-pi-pages-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));await prepareLocalResults(directory);
-  const {session,save}=piResults(t,directory);mkdirSync(join(directory,'agent','results'),{recursive:true});
+  const {session,save}=await piResults(t,directory);mkdirSync(join(directory,'agent','results'),{recursive:true});
   const id='a'.repeat(48),path=join(directory,'agent','results',id+'.utf8'),body='HEAD\n'+'中😀'.repeat(800000)+'\nERROR_END\n';
   const producer="process.stdout.write('HEAD\\n'+'中😀'.repeat(800000)+'\\nERROR_END\\n',()=>{process.exitCode=1})";
   const raw=await command(quote(process.execPath)+' -e '+quote(producer),directory,30000,{outputFile:path});
@@ -70,7 +70,7 @@ test('local Pi result files page an immutable command without workspace command 
 import {Docker} from '../../../manager/docker.mjs';
 test('local Pi background files retain their startup snapshot while later logs grow',async t=>{
   const directory=mkdtempSync(join(tmpdir(),'command-pi-background-'));t.after(()=>rmSync(directory,{recursive:true,force:true}));await prepareLocalResults(directory);
-  const {session,save}=piResults(t,directory);mkdirSync(join(directory,'agent','results'),{recursive:true});
+  const {session,save}=await piResults(t,directory);mkdirSync(join(directory,'agent','results'),{recursive:true});
   const id='b'.repeat(48),path=join(directory,'agent','results',id+'.utf8'),log=join(directory,'live.log'),startup='HEAD\n'+'中😀'.repeat(200000)+'\nSTARTED\n';
   writeFileSync(path,startup);writeFileSync(log,startup);
   const result=await localCommandResult(id,{running:true,exit_code:null,timed_out:false,truncated:true,output_file:path,log_path:log,head:'HEAD\n',tail:'STARTED\n'},save);

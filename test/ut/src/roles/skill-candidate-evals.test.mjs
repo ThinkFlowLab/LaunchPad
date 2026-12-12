@@ -1,3 +1,5 @@
+import { seed } from '../../../fixtures/store.mjs';
+import { oldSql } from '../../../../dist/db/old-sql.js';
 // Unit tests for the paired skill-variant evaluation primitives (src/roles/skill-candidate-evals.ts)
 // and the state-machine / baseline-freeze rules it activates in the candidate pipeline.
 //
@@ -43,23 +45,23 @@ function database(t) {
   return join(directory, 'control.sqlite');
 }
 
-function seedStore(t) {
-  const store = fixtureStore(database(t), randomBytes(32));
+async function seedStore(t) {
+  const store = await fixtureStore(database(t), randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
-  const created = createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
+  const created = await createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Seeded v1.') }] }, 'seeder');
   return { store, skillId: created.skill.id, latestVersion: created.skill.latest_version };
 }
 
 async function evaluatingCandidate(t) {
-  const { store, skillId } = seedStore(t);
+  const { store, skillId } = await seedStore(t);
   const proposal = [
     { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2.') },
     { path: `.agents/skills/${SLUG}/references/runbook.md`, content: '# Runbook\n' },
   ];
-  const candidate = createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
-  beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-1' }, 'admin');
+  const candidate = await createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
+  await beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-1' }, 'admin');
   return { store, skillId, candidate };
 }
 
@@ -103,31 +105,31 @@ test('the pairing prompt appends the skill block after the bank prompt and conte
 test('draft -> evaluating is the only new transition, and evaluating candidates refuse everything else', async t => {
   const { store, skillId, candidate } = await evaluatingCandidate(t);
 
-  const transitions = store.all('SELECT event, from_status, to_status FROM skill_candidate_events WHERE candidate_id=? ORDER BY rowid', candidate.id)
+  const transitions = (await oldSql(store.pg).all('SELECT event, from_status, to_status FROM skill_candidate_events WHERE candidate_id=? ORDER BY created_at, ctid', candidate.id))
     .map(row => `${row.event}:${row.from_status}->${row.to_status}`);
   assert.deepEqual(transitions, ['created:null->draft', 'eval_started:draft->evaluating']);
-  const started = JSON.parse(store.get("SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='eval_started'", candidate.id).detail);
+  const started = JSON.parse((await oldSql(store.pg).get("SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='eval_started'", candidate.id)).detail);
   assert.equal(started.eval_id, 'eval-1');
 
   // The candidate entity carries the evaluation outcome as non-transition events.
-  recordSkillCandidateEvent(store, candidate.id, 'eval_finished', 'evaluating', { eval_id: 'eval-1', status: 'completed' }, 'admin');
-  const events = store.all('SELECT event FROM skill_candidate_events WHERE candidate_id=? ORDER BY rowid', candidate.id).map(row => row.event);
+  await recordSkillCandidateEvent(store, candidate.id, 'eval_finished', 'evaluating', { eval_id: 'eval-1', status: 'completed' }, 'admin');
+  const events = (await oldSql(store.pg).all('SELECT event FROM skill_candidate_events WHERE candidate_id=? ORDER BY created_at, ctid', candidate.id)).map(row => row.event);
   assert.deepEqual(events, ['created', 'eval_started', 'eval_finished']);
 
   // No second evaluation and no withdrawal: evaluating is frozen for this stage.
-  assert.throws(() => beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-2' }, 'admin'),
+  await assert.rejects(() => beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-2' }, 'admin'),
     error => error instanceof HttpError && error.code === 'skill_candidate_not_draft');
-  assert.equal(store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'evaluating');
+  assert.equal((await oldSql(store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'evaluating');
 
   // promoted stays a reserved bit: nothing wrote it, and no code path can record the transition.
-  assert.equal(store.get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'").n, 0);
-  assert.equal(store.get("SELECT count(*) n FROM skill_candidate_events WHERE to_status='promoted'").n, 0);
+  assert.equal((await oldSql(store.pg).get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'")).n, 0);
+  assert.equal((await oldSql(store.pg).get("SELECT count(*) n FROM skill_candidate_events WHERE to_status='promoted'")).n, 0);
 });
 
-test('the stored proposal re-validates to its own content hash (scope gate reuse)', t => {
-  const { store, skillId } = seedStore(t);
+test('the stored proposal re-validates to its own content hash (scope gate reuse)', async t => {
+  const { store, skillId } = await seedStore(t);
   const proposal = [{ path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2.') }];
-  const candidate = createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
+  const candidate = await createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
   const revalidated = validateSkillCandidateProposal(candidate.slug, storedProposalFiles(candidate.files));
   assert.equal(revalidated.content_hash, candidate.content_hash, 're-validation must reproduce the stored identity');
   assert.deepEqual(revalidated.files.map(file => file.path), [`.agents/skills/${SLUG}/SKILL.md`]);
@@ -135,77 +137,77 @@ test('the stored proposal re-validates to its own content hash (scope gate reuse
 
 test('an evaluating candidate freezes the baseline: console edits and deletes refuse with skill_baseline_frozen', async t => {
   const { store, skillId, candidate } = await evaluatingCandidate(t);
-  const latestBefore = getSkill(store, '101', skillId, { include_content: false }).skill.latest_version;
+  const latestBefore = (await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version;
 
-  assert.throws(
+  await assert.rejects(
     () => updateConsoleSkill(store, '101', skillId, { expected_version: latestBefore, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Bumped v2.') }] }, 'admin'),
     error => error instanceof HttpError && error.code === 'skill_baseline_frozen',
   );
-  assert.throws(
+  await assert.rejects(
     () => deleteProjectSkill(store, '101', skillId, latestBefore, 'admin'),
     error => error instanceof HttpError && error.code === 'skill_baseline_frozen',
   );
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, latestBefore, 'latest_version did not move');
-  assert.equal(store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'evaluating');
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, latestBefore, 'latest_version did not move');
+  assert.equal((await oldSql(store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'evaluating');
 
   // Once the candidate is no longer evaluating the freeze lifts.
-  store.run("UPDATE skill_candidates SET status='rejected' WHERE id=?", candidate.id);
-  const bumped = updateConsoleSkill(store, '101', skillId, { expected_version: latestBefore, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Bumped v2.') }] }, 'admin');
+  await oldSql(store.pg).run("UPDATE skill_candidates SET status='rejected' WHERE id=?", candidate.id);
+  const bumped = await updateConsoleSkill(store, '101', skillId, { expected_version: latestBefore, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Bumped v2.') }] }, 'admin');
   assert.equal(bumped.created, true);
   assert.equal(bumped.skill.latest_version, latestBefore + 1);
 });
 
 test('builtin re-sync keeps a frozen baseline and reports it instead of crashing startup', async t => {
-  const { store } = seedStore(t);
+  const { store } = await seedStore(t);
   const dir = await mkdtemp(join(tmpdir(), 'builtin-freeze-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'freeze-check'), { recursive: true });
   await writeFile(join(dir, 'freeze-check', 'SKILL.md'),
     '---\nname: freeze-check\ndescription: Frozen baseline v1.\n---\n# v1\n', 'utf8');
-  const first = syncBuiltinSkills(store, { root: dir, imageTag: 'v1.0.0' });
+  const first = await syncBuiltinSkills(store, { root: dir, imageTag: 'v1.0.0' });
   assert.equal(first.created, 1);
   const skillId = 'builtin:freeze-check';
-  const latestBefore = getSkill(store, '101', skillId, { include_content: false }).skill.latest_version;
+  const latestBefore = (await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version;
 
   const proposal = [{ path: `.agents/skills/freeze-check/SKILL.md`, content: skillMd('freeze-check', 'Proposed freeze v2.') }];
-  const candidate = createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
-  beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-builtin' }, 'admin');
+  const candidate = await createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
+  await beginSkillCandidateEvaluation(store, '101', skillId, candidate.id, { eval_id: 'eval-builtin' }, 'admin');
 
   await writeFile(join(dir, 'freeze-check', 'SKILL.md'),
     '---\nname: freeze-check\ndescription: Frozen baseline v2.\n---\n# v2\n', 'utf8');
-  const resync = syncBuiltinSkills(store, { root: dir, imageTag: 'v2.0.0' });
+  const resync = await syncBuiltinSkills(store, { root: dir, imageTag: 'v2.0.0' });
   assert.equal(resync.updated, 0, 'the changed builtin must not bump while its candidate is evaluating');
   assert.deepEqual(resync.errors, [{ slug: 'freeze-check', error: 'skill_baseline_frozen' }]);
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, latestBefore);
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, latestBefore);
 });
 
-test('the pairing storage migration fails orphaned pairings closed and writes the outcome back', t => {
-  const { store, skillId } = seedStore(t);
+test('the pairing storage migration fails orphaned pairings closed and writes the outcome back', async t => {
+  const { store, skillId } = await seedStore(t);
   const proposal = [{ path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2.') }];
-  const candidate = createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
+  const candidate = await createSkillCandidate(store, '101', skillId, { files: proposal }, 'admin');
   const now = new Date().toISOString();
-  store.run("INSERT INTO eval_sets(id,repository_id,name,created_at) VALUES('set-1','101','bank',?)", now);
-  skillCandidateEvalsStorage(store);
-  store.run(
+  await oldSql(store.pg).run("INSERT INTO eval_sets(id,repository_id,name,created_at) VALUES('set-1','101','bank',?)", now);
+  await skillCandidateEvalsStorage(store);
+  await oldSql(store.pg).run(
     `INSERT INTO skill_candidate_evals(id,candidate_id,repository_id,skill_id,set_id,model_id,model_name,split,status,baseline_version,created_at,created_by)
      VALUES('orphan-run',?,?,?,'set-1','model-1','fixture-model',NULL,'running',1,?,'admin')`,
     candidate.id, '101', skillId, now,
   );
-  store.run(
+  await oldSql(store.pg).run(
     `INSERT INTO skill_candidate_evals(id,candidate_id,repository_id,skill_id,set_id,model_id,model_name,split,status,baseline_version,created_at,created_by)
      VALUES('orphan-pending',?,?,?,'set-1','model-1','fixture-model',NULL,'pending',1,?,'admin')`,
     candidate.id, '101', skillId, now,
   );
-  skillCandidateEvalsStorage(store);
-  const rows = store.all('SELECT id,status,error FROM skill_candidate_evals ORDER BY id').reduce((map, row) => map.set(row.id, row), new Map());
+  await skillCandidateEvalsStorage(store);
+  const rows = (await oldSql(store.pg).all('SELECT id,status,error FROM skill_candidate_evals ORDER BY id')).reduce((map, row) => map.set(row.id, row), new Map());
   assert.equal(rows.get('orphan-run').status, 'failed');
   assert.equal(rows.get('orphan-run').error, 'eval_run_interrupted');
   assert.equal(rows.get('orphan-pending').status, 'failed');
-  const events = store.all("SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='eval_finished' ORDER BY rowid", candidate.id);
+  const events = (await oldSql(store.pg).all("SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='eval_finished' ORDER BY created_at, ctid", candidate.id));
   assert.equal(events.length, 2, 'each interrupted pairing wrote its outcome onto the candidate trail');
   assert.equal(JSON.parse(events[0].detail).error, 'eval_run_interrupted');
   // A terminal row is never touched again by the sweep.
-  store.run("UPDATE skill_candidate_evals SET status='completed', finished_at=? WHERE id='orphan-run'", now);
-  skillCandidateEvalsStorage(store);
-  assert.equal(store.get("SELECT status FROM skill_candidate_evals WHERE id='orphan-run'").status, 'completed');
+  await oldSql(store.pg).run("UPDATE skill_candidate_evals SET status='completed', finished_at=? WHERE id='orphan-run'", now);
+  await skillCandidateEvalsStorage(store);
+  assert.equal((await oldSql(store.pg).get("SELECT status FROM skill_candidate_evals WHERE id='orphan-run'")).status, 'completed');
 });

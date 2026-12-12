@@ -59,7 +59,7 @@ const causes: Record<FailureCause,{label:string,codes:string[]}> = {
     // A nightly memory consolidation run was stopped or cancelled while running.
     'consolidation_stopped','consolidation_cancelled',
     // A RoleRun whose lease was taken over, whose fixed candidate changed, or a second run of one assignment.
-    'candidate_writer_busy','required_stages_incomplete','lease_epoch_stale','candidate_changed','role_run_already_active','run_token_revoked','run_token_expired',
+    'candidate_writer_busy','required_stages_incomplete','lease_epoch_stale','candidate_changed','role_run_already_active','task_not_found','role_assignment_inactive','role_result_already_recorded','run_token_revoked','run_token_expired',
     // A role at its concurrency limit: nothing ran, so the queue retries it without spending an attempt.
     'role_capacity',
     // #476: a strictly higher priority task took this task's slot; it keeps its ticket, attempt and workspace.

@@ -1,8 +1,10 @@
+import { lockProjectConfiguration, readPolicy } from '../projects/repo/configuration.js';
+import { oldRow } from '../tasks/repo/shape.js';
+import { readRepository } from '../tasks/repo/reads.js';
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
 import { parse } from 'yaml';
 import type { Store, Row } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import { configuredRedactor } from '../core/redaction.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import { Redactor, TaskError } from '../agent/common.js';
@@ -468,53 +470,13 @@ function toVersionDetail(row: Row): SkillVersionDetail {
   };
 }
 
-/**
- * Ensures the independent `skills` and `skill_versions` tables exist and auto-registers built-in skills on startup.
- */
-export function skillLibraryStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS skills (
-      id TEXT PRIMARY KEY,
-      scope_kind TEXT NOT NULL CHECK(scope_kind IN ('builtin','project')),
-      repository_id TEXT,
-      slug TEXT NOT NULL,
-      origin TEXT NOT NULL CHECK(origin IN ('builtin','repository','console')),
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      latest_version INTEGER NOT NULL DEFAULT 0,
-      source_path TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      created_by TEXT,
-      updated_by TEXT,
-      CHECK(
-        (scope_kind = 'builtin' AND repository_id IS NULL AND origin = 'builtin')
-        OR (scope_kind = 'project' AND repository_id IS NOT NULL AND origin IN ('repository','console'))
-      )
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS skills_builtin_slug ON skills(slug) WHERE scope_kind = 'builtin';
-    CREATE UNIQUE INDEX IF NOT EXISTS skills_project_origin_slug ON skills(repository_id, origin, slug) WHERE scope_kind = 'project';
-    CREATE INDEX IF NOT EXISTS skills_repository ON skills(repository_id) WHERE repository_id IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS skill_versions (
-      skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
-      version INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      content_hash TEXT NOT NULL,
-      files TEXT NOT NULL,
-      file_count INTEGER NOT NULL,
-      total_bytes INTEGER NOT NULL,
-      source_meta TEXT NOT NULL DEFAULT '{}',
-      created_at TEXT NOT NULL,
-      created_by TEXT,
-      PRIMARY KEY (skill_id, version)
-    );
-    CREATE INDEX IF NOT EXISTS skill_versions_skill_hash ON skill_versions(skill_id, content_hash);
-  `);
-  syncBuiltinSkills(store, { strict: false });
+async function checkBaselineFreeze(store: Store, id: string, exempt?: string): Promise<void> {
+  const [frozen] = await store.pg.sql`SELECT id FROM skill_candidates WHERE skill_id=${id} AND status='evaluating'
+    AND id IS DISTINCT FROM ${exempt ?? null} ORDER BY created_at, id LIMIT 1`;
+  if (frozen) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozen.id) });
 }
 
-function upsertSkillVersion(
+async function upsertSkillVersion(
   store: Store,
   params: {
     id: string;
@@ -529,71 +491,39 @@ function upsertSkillVersion(
     expectedVersion?: number;
     /** Candidate the promotion gate is currently resolving: its own `evaluating` status lifts the freeze for exactly this write. */
     freezeExemptCandidateId?: string;
+    createOnly?: boolean;
   },
-): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
-  const { id, scope_kind, repository_id, slug, origin, source_path, source_meta, validated, actor, expectedVersion } = params;
-  return store.transaction(() => {
-    const existing = store.get('SELECT * FROM skills WHERE id=?', id);
-    const now = nowIso();
-    if (!existing) {
-      if (expectedVersion !== undefined) fail(404, 'skill_not_found');
-      store.run(
-        `INSERT INTO skills(id,scope_kind,repository_id,slug,origin,name,description,latest_version,source_path,created_at,updated_at,created_by,updated_by)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        id, scope_kind, repository_id, slug, origin, validated.name, validated.description, 1, source_path, now, now, actor, actor,
-      );
-      store.run(
-        `INSERT INTO skill_versions(skill_id,version,name,description,content_hash,files,file_count,total_bytes,source_meta,created_at,created_by)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        id, 1, validated.name, validated.description, validated.content_hash, JSON.stringify(validated.files),
-        validated.file_count, validated.total_bytes, JSON.stringify(source_meta), now, actor,
-      );
-      const skillRow = store.get('SELECT * FROM skills WHERE id=?', id)!;
-      const versionRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=1', id)!;
-      return { skill: toSkillSummary(skillRow, versionRow), version: toVersionDetail(versionRow), created: true };
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean; newSkill: boolean }> {
+  const { id, scope_kind, repository_id, slug, origin, source_path, source_meta, validated, actor, expectedVersion, createOnly } = params;
+  return store.pg.transaction(async sql => {
+    if (repository_id !== null) await lockProjectConfiguration(sql, repository_id);
+    else await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'builtin-skill:' + id}, 0))`;
+    const [existing] = await sql`SELECT * FROM skills WHERE id=${id} FOR UPDATE`;
+    if (!existing && expectedVersion !== undefined) return fail(404, 'skill_not_found');
+    if (existing && createOnly) return fail(409, 'skill_already_exists', 'slug');
+    const latest = Number(existing?.latest_version ?? 0);
+    if (expectedVersion !== undefined && expectedVersion !== latest)
+      return fail(409, 'skill_revision_conflict', 'expected_version', { current_version: latest });
+    if (existing) {
+      const [previous] = await sql`SELECT * FROM skill_versions WHERE skill_id=${id} AND version=${latest}`;
+      if (previous && previous.content_hash === validated.content_hash)
+        return { skill: toSkillSummary(oldRow(existing), oldRow(previous)), version: toVersionDetail(oldRow(previous)), created: false, newSkill: false };
     }
-
-    const latestNum = Number(existing.latest_version ?? 0);
-    if (expectedVersion !== undefined && expectedVersion !== latestNum) {
-      fail(409, 'skill_revision_conflict', 'expected_version', { current_version: latestNum });
-    }
-    const latestRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', id, latestNum);
-    if (latestRow && String(latestRow.content_hash) === validated.content_hash) {
-      return { skill: toSkillSummary(existing, latestRow), version: toVersionDetail(latestRow), created: false };
-    }
-
-    // Baseline freeze (paired skill-variant evaluation): while any candidate of this skill sits in
-    // `evaluating`, its baseline `latest_version` is pinned so a pairing run keeps comparing the
-    // variant against the exact version it snapshotted. No candidate can be evaluating unless the
-    // pairing switch was explicitly turned on, so with the feature off this scan reads an empty
-    // indexed range and every write path behaves exactly as before. The one exemption is the
-    // candidate the promotion gate is resolving right now: an approved promotion is itself the
-    // freeze lift, and every other still-evaluating candidate keeps the version pinned.
-    const exempt = params.freezeExemptCandidateId;
-    const frozenBy = store.get(
-      `SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating'${exempt ? ' AND id<>?' : ''} ORDER BY created_at, id LIMIT 1`,
-      ...(exempt ? [id, exempt] as const : [id] as const),
-    );
-    if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
-
-    // Version numbers are never reused: the promotion stage's pointer rollback moves
-    // `latest_version` back while the retained history keeps its slots, so the next version is
-    // allocated above every existing row instead of above the pointer. Before any rollback the
-    // two coincide, so ordinary writes are unaffected.
-    const nextVersion = Number(store.get('SELECT coalesce(max(version),0) AS max_version FROM skill_versions WHERE skill_id=?', id)!.max_version) + 1;
-    store.run(
-      `INSERT INTO skill_versions(skill_id,version,name,description,content_hash,files,file_count,total_bytes,source_meta,created_at,created_by)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-      id, nextVersion, validated.name, validated.description, validated.content_hash, JSON.stringify(validated.files),
-      validated.file_count, validated.total_bytes, JSON.stringify(source_meta), now, actor,
-    );
-    store.run(
-      `UPDATE skills SET name=?,description=?,latest_version=?,source_path=?,updated_at=?,updated_by=? WHERE id=?`,
-      validated.name, validated.description, nextVersion, source_path ?? existing.source_path, now, actor, id,
-    );
-    const skillRow = store.get('SELECT * FROM skills WHERE id=?', id)!;
-    const versionRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', id, nextVersion)!;
-    return { skill: toSkillSummary(skillRow, versionRow), version: toVersionDetail(versionRow), created: true };
+    if (existing) await checkBaselineFreeze(store, id, params.freezeExemptCandidateId);
+    // Rollback moves the pointer but keeps history. Allocate above every retained version.
+    const [history] = await sql`SELECT max(version) AS highest FROM skill_versions WHERE skill_id=${id}`;
+    const now = nowIso(), version = Number(history?.highest ?? 0) + 1;
+    const values = { id, scope_kind, repository_id, slug, origin, name: validated.name, description: validated.description,
+      latest_version: version, source_path: source_path ?? existing?.source_path ?? null, created_at: existing?.created_at ?? now, updated_at: now,
+      created_by: existing ? existing.created_by : actor, updated_by: actor };
+    const [skill] = await sql`INSERT INTO skills ${sql(values)} ON CONFLICT(id) DO UPDATE SET
+      name=excluded.name,description=excluded.description,latest_version=excluded.latest_version,
+      source_path=excluded.source_path,updated_at=excluded.updated_at,updated_by=excluded.updated_by RETURNING *`;
+    const [inserted] = await sql`INSERT INTO skill_versions
+      (skill_id,version,name,description,content_hash,files,file_count,total_bytes,source_meta,created_at,created_by)
+      VALUES(${id},${version},${validated.name},${validated.description},${validated.content_hash},${JSON.stringify(validated.files)},
+        ${validated.file_count},${validated.total_bytes},${JSON.stringify(source_meta)},${now},${actor}) RETURNING *`;
+    return { skill: toSkillSummary(oldRow(skill!), oldRow(inserted!)), version: toVersionDetail(oldRow(inserted!)), created: true, newSkill: !existing };
   });
 }
 
@@ -643,10 +573,10 @@ function loadDefaultBuiltins(strict: boolean): { items: PreparedBuiltinSkill[]; 
  * Scans the built-in `skills/` directory (respecting `BOT_SKILLS_DIR` or explicit override) and registers new immutable
  * versions whenever a skill is new or its content hash changed. Existing versions are never modified or removed.
  */
-export function syncBuiltinSkills(
+export async function syncBuiltinSkills(
   store: Store,
   options: { root?: string | URL; imageTag?: string | null; actor?: string; strict?: boolean } = {},
-): { scanned: number; created: number; updated: number; unchanged: number; skills: SkillSummary[]; errors: { slug: string; error: string }[] } {
+): Promise<{ scanned: number; created: number; updated: number; unchanged: number; skills: SkillSummary[]; errors: { slug: string; error: string }[] }> {
   const actor = options.actor ?? 'system:builtin';
   const imageTag = options.imageTag !== undefined ? options.imageTag : (process.env.BOT_IMAGE_TAG?.trim() || null);
   const useDefaultCache = options.root === undefined && !process.env.BOT_SKILLS_DIR?.trim();
@@ -693,14 +623,13 @@ export function syncBuiltinSkills(
   const skills: SkillSummary[] = [];
 
   for (const item of prepared) {
-    const existed = Boolean(store.get('SELECT 1 FROM skills WHERE id=?', item.id));
     const sourceMeta: Record<string, unknown> = {
       ...(imageTag ? { image_tag: imageTag } : {}),
       ...(item.sourceRevision ? { source_revision: item.sourceRevision } : {}),
     };
-    let res: ReturnType<typeof upsertSkillVersion>;
+    let res: Awaited<ReturnType<typeof upsertSkillVersion>>;
     try {
-      res = upsertSkillVersion(store, {
+      res = await upsertSkillVersion(store, {
         id: item.id,
         scope_kind: 'builtin',
         repository_id: null,
@@ -712,76 +641,100 @@ export function syncBuiltinSkills(
         actor,
       });
     } catch (error) {
-      // A builtin whose content changed while one of its candidates is evaluating keeps its frozen
-      // baseline: the pairing run must keep comparing against the version it snapshotted. The
-      // freeze lifts when the promotion gate resolves the candidate; until then the change
-      // is reported, not applied.
-      if (error instanceof HttpError && error.code === 'skill_baseline_frozen') {
-        errors.push({ slug: item.slug, error: error.code });
-        console.warn(`[skill-library] kept frozen baseline for built-in skill "${item.slug}": ${error.code}`);
-        continue;
-      }
-      throw error;
+      if (!(error instanceof HttpError && error.code === 'skill_baseline_frozen')) throw error;
+      errors.push({ slug: item.slug, error: error.code });
+      console.warn(`[skill-library] kept frozen baseline for built-in skill "${item.slug}": ${error.code}`);
+      continue;
     }
     skills.push(res.skill);
     if (res.created) {
-      if (existed) updated++;
+      if (!res.newSkill) updated++;
       else created++;
     } else {
       unchanged++;
     }
   }
+  await loadBuiltinSkillCatalog(store);
   return { scanned, created, updated, unchanged, skills, errors };
 }
 
-function visibleSkillRow(store: ReadStore, repositoryId: string, skillId: string): Row | undefined {
-  if (!SKILL_ID_PATTERN.test(skillId)) return undefined;
-  return store.get(
-    `SELECT * FROM skills WHERE id=? AND (scope_kind='builtin' OR (scope_kind='project' AND repository_id=?))`,
-    skillId, repositoryId,
-  );
+/** A built-in skill's latest version, as `readSkillVersion` reads it. */
+export interface BuiltinSkillEntry { skill: SkillSummary; version: SkillVersionDetail }
+/** One skill version as bundle resolution reads it; the reader throws 404 skill_not_found / skill_version_not_found. */
+export type ResolvedSkillVersion = BuiltinSkillEntry;
+const builtinCatalogs = new WeakMap<Store, { generation: number; skills: Map<string, BuiltinSkillEntry> }>();
+let builtinCatalogGeneration = 0;
+/**
+ * Reads the latest version of every built-in skill into memory. Built-in skills change only when a control plane
+ * registers the packaged `skills/` at start (syncBuiltinSkills, which reloads this), so the synchronous readers of the
+ * defaults (`defaultRoles`, upgrade notices, service-role skill refs) look them up here instead of a copy of the table.
+ */
+export async function loadBuiltinSkillCatalog(store: Store): Promise<void> {
+  const rows = await store.pg.outside(() => store.pg.sql`SELECT s.id, s.scope_kind, s.repository_id, s.slug, s.origin, s.name, s.description,
+      s.latest_version, s.source_path, s.created_at, s.updated_at, s.created_by, s.updated_by, v.version AS v_version, v.name AS v_name,
+      v.description AS v_description, v.content_hash AS v_content_hash, v.files AS v_files, v.file_count AS v_file_count,
+      v.total_bytes AS v_total_bytes, v.source_meta AS v_source_meta, v.created_at AS v_created_at, v.created_by AS v_created_by
+    FROM skills s JOIN skill_versions v ON v.skill_id = s.id AND v.version = s.latest_version WHERE s.scope_kind = 'builtin'`);
+  const skills = new Map<string, BuiltinSkillEntry>();
+  for (const row of rows.map(item => oldRow(item))) {
+    const version = Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith('v_')).map(([key, value]) => [key.slice(2), value]));
+    skills.set(String(row.id), { skill: toSkillSummary(row, version), version: toVersionDetail({ ...version, skill_id: row.id }) });
+  }
+  builtinCatalogs.set(store, { generation: ++builtinCatalogGeneration, skills });
+}
+/** The latest version of built-in skill `id` from the catalog the store loaded; undefined when not registered. */
+export function builtinSkillEntry(store: Store, id: string): BuiltinSkillEntry | undefined {
+  return builtinCatalogs.get(store)?.skills.get(id);
+}
+/** Every built-in skill's latest version (see builtinSkillEntry). */
+export function builtinSkillEntries(store: Store): BuiltinSkillEntry[] {
+  return [...builtinCatalogs.get(store)?.skills.values() ?? []];
+}
+/** Changes whenever the catalog is read again: what a cache of defaults built from it is keyed on. */
+export const builtinSkillGeneration = (store: Store): number => builtinCatalogs.get(store)?.generation ?? 0;
+
+/** Skill `skillId` when visible to `repositoryId` (built-in or this project's own). */
+async function readVisibleSkill(store: Store, repositoryId: string, skillId: string): Promise<Row | undefined> {
+  if (!SKILL_ID_PATTERN.test(skillId)) return;
+  const [row] = await store.pg.sql`SELECT * FROM skills WHERE id=${skillId} AND (repository_id=${repositoryId} OR scope_kind='builtin')`;
+  return row ? oldRow(row) : undefined;
+}
+
+export async function readSkillVersion(store: Store, repositoryId: string, skillId: string, version: number) {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
+  if (!row) return fail(404, 'skill_not_found');
+  if (!Number.isSafeInteger(version) || version < 1) return fail(400, 'invalid_skill_version', 'version');
+  const rows = await store.pg.sql`SELECT * FROM skill_versions WHERE skill_id=${skillId}
+    AND version IN (${version},${Number(row.latest_version)})`;
+  const chosen = rows.find(item => Number(item.version) === version);
+  if (!chosen) return fail(404, 'skill_version_not_found');
+  const latest = rows.find(item => Number(item.version) === Number(row.latest_version));
+  return { skill: toSkillSummary(row, latest ? oldRow(latest) : undefined), version: toVersionDetail(oldRow(chosen)) };
 }
 
 /** Lists all skills visible to `repositoryId` (built-in + this project's own repository/console skills). */
-export function listSkills(
+export async function listSkills(
   store: Store,
   repositoryId: string,
   options: { origin?: SkillOrigin; query?: string; include_builtin?: boolean; offset?: number; limit?: number } = {},
-): { skills: SkillSummary[]; total: number; next_offset: number | null } {
-  const where: string[] = [];
-  const args: (string | number)[] = [];
-  if (options.include_builtin === false) {
-    where.push(`s.scope_kind='project' AND s.repository_id=?`);
-    args.push(repositoryId);
-  } else {
-    where.push(`(s.scope_kind='builtin' OR (s.scope_kind='project' AND s.repository_id=?))`);
-    args.push(repositoryId);
-  }
-  if (options.origin) {
-    where.push(`s.origin=?`);
-    args.push(options.origin);
-  }
+): Promise<{ skills: SkillSummary[]; total: number; next_offset: number | null }> {
+  const sql = store.pg.sql;
   const q = options.query?.trim().toLowerCase();
-  if (q) {
-    where.push(`(lower(s.slug) LIKE ? OR lower(s.name) LIKE ? OR lower(s.description) LIKE ?)`);
-    const pattern = `%${q.replace(/[%_\\]/g, ch => '\\' + ch)}%`;
-    args.push(pattern, pattern, pattern);
-  }
-  const escapeClause = q ? " ESCAPE '\\'" : '';
-  const whereSql = where.map(clause => (clause.includes('LIKE ?') ? clause.replace(/LIKE \?/g, `LIKE ?${escapeClause}`) : clause)).join(' AND ');
-  const total = Number(store.get(`SELECT count(*) n FROM skills s WHERE ${whereSql}`, ...args)?.n ?? 0);
+  const pattern = q ? `%${q.replace(/[%_\\]/g, ch => '\\' + ch)}%` : null;
+  const where = sql`${options.include_builtin === false ? sql`s.scope_kind='project' AND s.repository_id=${repositoryId}`
+      : sql`(s.scope_kind='builtin' OR (s.scope_kind='project' AND s.repository_id=${repositoryId}))`}
+    ${options.origin ? sql`AND s.origin=${options.origin}` : sql``}
+    ${pattern ? sql`AND (lower(s.slug) LIKE ${pattern} ESCAPE '\\' OR lower(s.name) LIKE ${pattern} ESCAPE '\\' OR lower(s.description) LIKE ${pattern} ESCAPE '\\')` : sql``}`;
+  const [count] = await sql`SELECT count(*)::int AS n FROM skills s WHERE ${where}`;
+  const total = Number(count?.n ?? 0);
   const offset = Math.max(0, options.offset ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const rows = store.all(
-    `SELECT s.*, v.content_hash AS v_content_hash, v.file_count AS v_file_count, v.total_bytes AS v_total_bytes, v.source_meta AS v_source_meta
-     FROM skills s
-     LEFT JOIN skill_versions v ON v.skill_id = s.id AND v.version = s.latest_version
-     WHERE ${whereSql}
-     ORDER BY (CASE s.origin WHEN 'builtin' THEN 0 WHEN 'repository' THEN 1 ELSE 2 END), s.slug ASC, s.id ASC
-     LIMIT ? OFFSET ?`,
-    ...args, limit, offset,
-  );
-  const skills = rows.map(row => toSkillSummary(row, {
+  const rows = await sql`SELECT s.*, v.content_hash AS v_content_hash, v.file_count AS v_file_count, v.total_bytes AS v_total_bytes, v.source_meta AS v_source_meta
+    FROM skills s LEFT JOIN skill_versions v ON v.skill_id = s.id AND v.version = s.latest_version
+    WHERE ${where}
+    ORDER BY (CASE s.origin WHEN 'builtin' THEN 0 WHEN 'repository' THEN 1 ELSE 2 END), s.slug COLLATE "C", s.id COLLATE "C"
+    LIMIT ${limit} OFFSET ${offset}`;
+  const skills = rows.map(item => oldRow(item)).map(row => toSkillSummary(row, {
     content_hash: row.v_content_hash,
     file_count: row.v_file_count,
     total_bytes: row.v_total_bytes,
@@ -791,47 +744,49 @@ export function listSkills(
 }
 
 /** Reads one visible skill with its requested (or latest) immutable version and version history. */
-export function getSkill(
+export async function getSkill(
   store: Store,
   repositoryId: string,
   skillId: string,
   options: { version?: number; include_content?: boolean } = {},
-): { skill: SkillSummary; version: SkillVersionDetail | SkillVersionSummary; versions: SkillVersionSummary[] } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail | SkillVersionSummary; versions: SkillVersionSummary[] }> {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
   if (!row) fail(404, 'skill_not_found');
   const latestNum = Number(row!.latest_version);
   const targetVersion = options.version ?? latestNum;
   if (!Number.isSafeInteger(targetVersion) || targetVersion < 1) fail(400, 'invalid_skill_version', 'version');
-  const latestRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', skillId, latestNum);
-  const targetRow = targetVersion === latestNum
-    ? latestRow
-    : store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', skillId, targetVersion);
+  const sql = store.pg.sql;
+  const [picked, history] = await Promise.all([
+    sql`SELECT * FROM skill_versions WHERE skill_id=${skillId} AND version IN (${latestNum},${targetVersion})`,
+    sql`SELECT * FROM skill_versions WHERE skill_id=${skillId} ORDER BY version DESC LIMIT 50`,
+  ]);
+  const rows = picked.map(item => oldRow(item));
+  const latestRow = rows.find(item => Number(item.version) === latestNum);
+  const targetRow = rows.find(item => Number(item.version) === targetVersion);
   if (!targetRow) fail(404, 'skill_version_not_found');
-  const historyRows = store.all('SELECT * FROM skill_versions WHERE skill_id=? ORDER BY version DESC LIMIT 50', skillId);
   return {
     skill: toSkillSummary(row!, latestRow),
     version: options.include_content === false ? toVersionSummary(targetRow!) : toVersionDetail(targetRow!),
-    versions: historyRows.map(toVersionSummary),
+    versions: history.map(item => toVersionSummary(oldRow(item))),
   };
 }
 
 /** Lists paginated immutable versions of one visible skill. */
-export function listSkillVersions(
+export async function listSkillVersions(
   store: Store,
   repositoryId: string,
   skillId: string,
   options: { offset?: number; limit?: number } = {},
-): { skill_id: string; versions: SkillVersionSummary[]; total: number; next_offset: number | null } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
+): Promise<{ skill_id: string; versions: SkillVersionSummary[]; total: number; next_offset: number | null }> {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
   if (!row) fail(404, 'skill_not_found');
-  const total = Number(store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', skillId)?.n ?? 0);
   const offset = Math.max(0, options.offset ?? 0);
   const limit = Math.min(100, Math.max(1, options.limit ?? 50));
-  const rows = store.all(
-    'SELECT * FROM skill_versions WHERE skill_id=? ORDER BY version DESC LIMIT ? OFFSET ?',
-    skillId, limit, offset,
-  );
-  const versions = rows.map(toVersionSummary);
+  const sql = store.pg.sql;
+  const [count] = await sql`SELECT count(*)::int AS n FROM skill_versions WHERE skill_id=${skillId}`;
+  const total = Number(count?.n ?? 0);
+  const rows = await sql`SELECT * FROM skill_versions WHERE skill_id=${skillId} ORDER BY version DESC LIMIT ${limit} OFFSET ${offset}`;
+  const versions = rows.map(item => toVersionSummary(oldRow(item)));
   return { skill_id: skillId, versions, total, next_offset: offset + versions.length < total ? offset + versions.length : null };
 }
 
@@ -839,20 +794,7 @@ export function listSkillVersions(
  * Resolves exact immutable files of one `(skill_id, version)` visible to `repositoryId` (built-in or project-owned).
  * Throws `404 skill_not_found` / `skill_version_not_found` on missing or cross-project references.
  */
-export function getSkillVersion(
-  store: ReadStore,
-  repositoryId: string,
-  skillId: string,
-  version: number,
-): { skill: SkillSummary; version: SkillVersionDetail } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
-  if (!row) fail(404, 'skill_not_found');
-  if (!Number.isSafeInteger(version) || version < 1) fail(400, 'invalid_skill_version', 'version');
-  const latestRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', skillId, Number(row!.latest_version));
-  const versionRow = store.get('SELECT * FROM skill_versions WHERE skill_id=? AND version=?', skillId, version);
-  if (!versionRow) fail(404, 'skill_version_not_found');
-  return { skill: toSkillSummary(row!, latestRow), version: toVersionDetail(versionRow!) };
-}
+export const getSkillVersion = readSkillVersion;
 
 /** Converts a versioned skill's files into `SkillStoreFile[]` rooted at `<slug>/...` for `materializeSkillSet`. */
 export function toSkillStoreFiles(slug: string, files: SkillVersionFile[], prefix = ''): SkillStoreFile[] {
@@ -868,23 +810,20 @@ export function toSkillStoreFiles(slug: string, files: SkillVersionFile[], prefi
 }
 
 /** Creates a new console-authored project skill (v1) with strict `SKILL.md` frontmatter and secret redaction. */
-export function createConsoleSkill(
+export async function createConsoleSkill(
   store: Store,
   repositoryId: string,
   input: { slug: unknown; files: unknown },
   actor: string,
-): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean }> {
   if (typeof input.slug !== 'string' || !SKILL_SLUG_PATTERN.test(input.slug)) {
     fail(400, 'invalid_skill_slug', 'slug');
   }
   const slug = input.slug as string;
   const id = projectSkillId('console', repositoryId, slug);
-  if (store.get('SELECT 1 FROM skills WHERE id=?', id)) {
-    fail(409, 'skill_already_exists', 'slug');
-  }
   const redactor = configuredRedactor(store);
   const validated = validateSkillFiles(input.files, { redact: value => redactor.text(value), field: 'files' });
-  const result = upsertSkillVersion(store, {
+  const { newSkill: _newSkill, ...result } = await upsertSkillVersion(store, {
     id,
     scope_kind: 'project',
     repository_id: repositoryId,
@@ -894,20 +833,21 @@ export function createConsoleSkill(
     source_meta: { origin: 'console' },
     validated,
     actor,
+    createOnly: true,
   });
   store.audit(actor, 'skill.created', `${id}@${result.version.version}`, repositoryId);
   return result;
 }
 
 /** Saves an edit to a console-authored project skill, minting a new immutable version when content changes. */
-export function updateConsoleSkill(
+export async function updateConsoleSkill(
   store: Store,
   repositoryId: string,
   skillId: string,
   input: { expected_version: unknown; files: unknown },
   actor: string,
-): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean }> {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
   if (!row) fail(404, 'skill_not_found');
   if (String(row!.origin) !== 'console') {
     fail(403, 'skill_read_only', 'id', { origin: String(row!.origin) });
@@ -917,7 +857,7 @@ export function updateConsoleSkill(
   }
   const redactor = configuredRedactor(store);
   const validated = validateSkillFiles(input.files, { redact: value => redactor.text(value), field: 'files' });
-  const result = upsertSkillVersion(store, {
+  const { newSkill: _newSkill, ...result } = await upsertSkillVersion(store, {
     id: skillId,
     scope_kind: 'project',
     repository_id: repositoryId,
@@ -944,7 +884,7 @@ export function updateConsoleSkill(
  * lifts the baseline freeze for exactly the candidate being resolved (every other still-evaluating
  * candidate keeps refusing the bump).
  */
-export function promoteSkillCandidateVersion(
+export async function promoteSkillCandidateVersion(
   store: Store,
   repositoryId: string,
   skillId: string,
@@ -955,8 +895,8 @@ export function promoteSkillCandidateVersion(
     freezeExemptCandidateId: string;
     actor: string;
   },
-): { skill: SkillSummary; version: SkillVersionDetail; created: boolean } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
+): Promise<{ skill: SkillSummary; version: SkillVersionDetail; created: boolean }> {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
   if (!row) fail(404, 'skill_not_found');
   return upsertSkillVersion(store, {
     id: skillId,
@@ -973,9 +913,8 @@ export function promoteSkillCandidateVersion(
   });
 }
 
-/** Checks whether any active role's direct `skill_refs` or legacy skill bundle in the project's current role configuration references `skillId`. */
-export function isSkillReferencedByActiveConfig(store: Store, repositoryId: string, skillId: string): boolean {
-  const raw = store.get('SELECT value FROM settings WHERE key=?', 'roles:' + repositoryId)?.value;
+/** Whether any role's direct `skill_refs` or legacy library bundle in a stored role configuration references `skillId`. */
+function configReferencesSkill(raw: unknown, skillId: string): boolean {
   if (typeof raw !== 'string' || !raw) return false;
   try {
     const config = JSON.parse(raw);
@@ -995,34 +934,30 @@ export function isSkillReferencedByActiveConfig(store: Store, repositoryId: stri
 }
 
 /** Deletes a project-owned skill that is not referenced by the active role configuration. */
-export function deleteProjectSkill(
+export async function deleteProjectSkill(
   store: Store,
   repositoryId: string,
   skillId: string,
   expectedVersion: unknown,
   actor: string,
-): { deleted: true; id: string } {
-  const row = visibleSkillRow(store, repositoryId, skillId);
+): Promise<{ deleted: true; id: string }> {
+  const row = await readVisibleSkill(store, repositoryId, skillId);
   if (!row) fail(404, 'skill_not_found');
   if (String(row!.scope_kind) !== 'project') fail(403, 'skill_read_only', 'id');
   if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 1) {
     fail(400, 'expected_version_required', 'expected_version');
   }
-  return store.transaction(() => {
-    const current = store.get('SELECT * FROM skills WHERE id=? AND repository_id=?', skillId, repositoryId);
-    if (!current) fail(404, 'skill_not_found');
-    if (Number(current!.latest_version) !== Number(expectedVersion)) {
-      fail(409, 'skill_revision_conflict', 'expected_version', { current_version: Number(current!.latest_version) });
-    }
-    // Deleting the skill would cascade-delete any candidate that is still evaluating against it,
-    // so the same baseline freeze that pins `latest_version` pins the row's existence too.
-    const frozenBy = store.get("SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating' ORDER BY created_at, id LIMIT 1", skillId);
-    if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
-    if (isSkillReferencedByActiveConfig(store, repositoryId, skillId)) {
-      fail(409, 'skill_in_use', 'id');
-    }
-    store.run('DELETE FROM skill_versions WHERE skill_id=?', skillId);
-    store.run('DELETE FROM skills WHERE id=? AND repository_id=?', skillId, repositoryId);
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const [current] = await sql`SELECT latest_version FROM skills WHERE id=${skillId} AND repository_id=${repositoryId} FOR UPDATE`;
+    if (!current) return fail(404, 'skill_not_found');
+    if (Number(current.latest_version) !== Number(expectedVersion))
+      return fail(409, 'skill_revision_conflict', 'expected_version', { current_version: Number(current.latest_version) });
+    const [head] = await sql`SELECT config FROM role_config_heads WHERE repository_id=${repositoryId}`;
+    await checkBaselineFreeze(store, skillId);
+    if (configReferencesSkill(head?.config, skillId)) return fail(409, 'skill_in_use', 'id');
+    await sql`DELETE FROM skill_versions WHERE skill_id=${skillId}`;
+    await sql`DELETE FROM skills WHERE id=${skillId} AND repository_id=${repositoryId}`;
     store.audit(actor, 'skill.deleted', skillId, repositoryId);
     return { deleted: true as const, id: skillId };
   });
@@ -1032,17 +967,20 @@ export function deleteProjectSkill(
  * Lists discoverable skills from a repository's verified trusted rule cache (`trustedCachedRuleFiles`),
  * annotated with whether each directory is already imported in the project skill library.
  */
-export function listTrustedCacheRepositorySkills(
+export async function listTrustedCacheRepositorySkills(
   store: Store,
   repositoryId: string,
-): { commit: string; updated_at: string; skills: DiscoveredRepositorySkill[] } | null {
-  const cached = trustedCachedRuleFiles(store, repositoryId);
+): Promise<{ commit: string; updated_at: string; skills: DiscoveredRepositorySkill[] } | null> {
+  const cached = await trustedCachedRuleFiles(store, repositoryId);
   if (!cached) return null;
   const entryPaths = Object.keys(cached.files).filter(skillEntryPath).sort((a, b) => b.length - a.length || (a < b ? -1 : 1));
   const claimed = new Set<string>();
   const importedByPath = new Map<string, { id: string; latest_version: number }>();
-  for (const row of store.all("SELECT id,source_path,latest_version FROM skills WHERE repository_id=? AND origin='repository'", repositoryId)) {
-    if (row.source_path) importedByPath.set(String(row.source_path), { id: String(row.id), latest_version: Number(row.latest_version) });
+  const importedById = new Map<string, { id: string; latest_version: number }>();
+  for (const row of await store.pg.sql`SELECT id,source_path,latest_version FROM skills WHERE repository_id=${repositoryId} AND origin='repository'`) {
+    const imported = { id: String(row.id), latest_version: Number(row.latest_version) };
+    importedById.set(imported.id, imported);
+    if (row.source_path) importedByPath.set(String(row.source_path), imported);
   }
   const discovered: DiscoveredRepositorySkill[] = [];
   for (const entryPath of entryPaths) {
@@ -1065,7 +1003,8 @@ export function listTrustedCacheRepositorySkills(
       const fallbackDesc = String(cached.files[entryPath] ?? '').split('\n').map(l => l.replace(/^#+\s*/, '').trim()).find(Boolean) ?? '';
       description = fallbackDesc.slice(0, 200);
     }
-    const existing = importedByPath.get(dir) ?? store.get("SELECT id,latest_version FROM skills WHERE id=?", projectSkillId('repository', repositoryId, slug));
+    // A repository skill's id is derived from its slug, so one imported from another path is in the same read.
+    const existing = importedByPath.get(dir) ?? importedById.get(projectSkillId('repository', repositoryId, slug));
     discovered.push({
       path: dir,
       slug,
@@ -1247,7 +1186,7 @@ export async function importRepositorySkills(
     source?: unknown;
   },
   actor: string,
-  options: { githubUrl?: string; mirror?: Mirror; beforeCommit?: () => void } = {},
+  options: { githubUrl?: string; mirror?: Mirror; beforeCommit?: () => void | Promise<void> } = {},
 ): Promise<{
   commit: string;
   branch: string | null;
@@ -1272,10 +1211,10 @@ export async function importRepositorySkills(
     return input.source as 'cache' | 'live';
   })() : undefined;
 
-  const repo = store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
+  const repo = await readRepository(store, repositoryId);
   if (!repo) fail(404, 'repository_not_found');
 
-  const cached = trustedCachedRuleFiles(store, repositoryId);
+  const cached = await trustedCachedRuleFiles(store, repositoryId);
   const useCache = requestedSource === 'cache' || (requestedSource === undefined && requestedCommit !== undefined && cached?.sha === requestedCommit);
 
   let commitSha: string;
@@ -1299,7 +1238,7 @@ export async function importRepositorySkills(
     );
   } else {
     try {
-      const policy = store.get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId);
+      const policy = await readPolicy(store, repositoryId);
       const github = new GitHub(store, repo!, new Redactor(), async () => {}, options.githubUrl);
       await github.connect(false);
       const configuredBranch = String(policy?.base_branch || '').trim();
@@ -1359,10 +1298,12 @@ export async function importRepositorySkills(
     };
   });
 
-  const imported = store.transaction(() => {
-    options.beforeCommit?.();
-    return prepared.map(item => {
-      const res = upsertSkillVersion(store, {
+  const imported = await store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    await options.beforeCommit?.();
+    const result = [];
+    for (const item of prepared) {
+      const { newSkill: _newSkill, ...res } = await upsertSkillVersion(store, {
         id: item.id,
         scope_kind: 'project',
         repository_id: repositoryId,
@@ -1381,8 +1322,9 @@ export async function importRepositorySkills(
       if (res.created) {
         store.audit(actor, 'skill.imported', `${item.id}@${res.version.version}`, repositoryId);
       }
-      return res;
-    });
+      result.push(res);
+    }
+    return result;
   });
 
   return { commit: commitSha, branch: branchName, source: sourceUsed, imported };
@@ -1398,7 +1340,7 @@ export function resolveLibraryBundleItems(
   repositoryId: string,
   rawItems: unknown,
   field: string,
-  options: { allowEmpty?: boolean; allowReadFields?: boolean } = {},
+  options: { allowEmpty?: boolean; allowReadFields?: boolean; readVersion: (skillId: string, version: number) => ResolvedSkillVersion },
 ): {
   items: { skill_id: string; version: number; slug: string; origin: SkillOrigin; content_hash: string }[];
   files: { path: string; content: string; encoding?: SkillFileEncoding; executable?: boolean }[];
@@ -1438,7 +1380,7 @@ export function resolveLibraryBundleItems(
 
     let resolved: { skill: SkillSummary; version: SkillVersionDetail };
     try {
-      resolved = getSkillVersion(store, repositoryId, skillId, versionNum);
+      resolved = options.readVersion(skillId, versionNum);
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) {
         fail(400, error.code, `${itemField}.${error.code === 'skill_version_not_found' ? 'version' : 'skill_id'}`);

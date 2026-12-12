@@ -10,9 +10,14 @@ const suffix = randomBytes(4).toString('hex'), project = 'bot-github-163-' + suf
 const env = { ...process.env, DOCKER_CONFIG: resolve(output, 'docker-config'), BUILDX_CONFIG: resolve(output, 'buildx') };
 const docker = args => execFileSync('docker', args, { env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
 const file = resolve(output, 'compose.json'), empty = resolve(output, 'empty.env'); writeFileSync(empty, '');
-writeFileSync(file, JSON.stringify({ services: { identity: { image, command: ['node', 'test/fixtures/github-identity-control.mjs'],
-  volumes: ['data:/data', `${resolve('test/fixtures/github-identity-control.mjs')}:/app/test/fixtures/github-identity-control.mjs:ro`],
-  ports: ['127.0.0.1::8791', '127.0.0.1::8080'], read_only: true, tmpfs: ['/tmp'] } }, volumes: { data: {} } }));
+writeFileSync(file, JSON.stringify({ services: {
+  identity: { image, command: ['node', 'test/fixtures/github-identity-control.mjs'], depends_on: { postgres: { condition: 'service_healthy' } },
+    environment: { BOT_DATABASE_URL: 'postgres://postgres@postgres:5432/postgres' },
+    volumes: ['data:/data', `${resolve('test/fixtures/github-identity-control.mjs')}:/app/test/fixtures/github-identity-control.mjs:ro`],
+    ports: ['127.0.0.1::8791', '127.0.0.1::8080'], read_only: true, tmpfs: ['/tmp'] },
+  postgres: { image: 'postgres:18.7-alpine', environment: { POSTGRES_HOST_AUTH_METHOD: 'trust' }, volumes: ['postgres:/var/lib/postgresql'],
+    healthcheck: { test: ['CMD', 'pg_isready', '-U', 'postgres', '-h', '127.0.0.1'], interval: '1s', retries: 60 } },
+}, volumes: { data: {}, postgres: {} } }));
 const compose = args => docker(['compose', '--env-file', empty, '-p', project, '-f', file, ...args]);
 const evidence = { project, image, checks: [], github: '本地模拟，无真实 GitHub 写入' }; let browser, page, base, fixture;
 const passed = value => { evidence.checks.push(value); console.log('PASS ' + value); };

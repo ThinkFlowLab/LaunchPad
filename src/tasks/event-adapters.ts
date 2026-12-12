@@ -1,11 +1,13 @@
 import { captureTaskConfiguration } from './configuration.js';
-import { storedInput } from '../storage/payloads.js';
+import { insertTaskLog, storedInput } from '../storage/payloads.js';
 import { setGrant } from './grants.js';
 import { TaskRecords } from './service.js';
 import type { Store, Row } from '../storage/database.js';
 import type { GitHub } from '../github/client.js';
 import type { Redactor } from '../agent/common.js';
 import { randomId } from '../core/security.js';
+import { insertTask, readTask } from './repo/tasks.js';
+import { oldRow } from './repo/shape.js';
 
 /** The platform's write tools for an event task, by tool name: the control plane performs the write and answers the agent. */
 export type PlatformTools = Record<string, (id: string, args: any) => Promise<any>>;
@@ -32,12 +34,12 @@ export interface EventRunDescription {
 
 export interface EventWork {
   prepare(store: Store, github: GitHub, task: Row, input: any, redactor: Redactor): Promise<EventTarget>;
-  validate(store: Store, task: Row, input: any): void;
+  validate(store: Store, task: Row, input: any): void | Promise<void>;
   describeRun?(store: Store, task: Row, input: any): EventRunDescription;
   tools?(store: Store, task: Row, input: any, writes: string[], state: Record<string, any>): PlatformTools;
   checkResult?(store: Store, task: Row, input: any, result: any): void;
   finish(store: Store, task: Row, input: any, result: any, state: Record<string, any>): Promise<any> | any;
-  ended?(store: Store, task: Row, code: string, detail?: string): void;
+  ended?(store: Store, task: Row, code: string, detail?: string): void | Promise<void>;
 }
 
 const registry = new Map<string, EventWork>();
@@ -62,7 +64,7 @@ const active = ['queued', 'running', 'preparing', 'retry_wait', 'waiting_configu
 export const eventTaskActive = (task: Row | undefined) => !!task && active.includes(String(task.status));
 
 /** Queues a generic event-bound task (`kind = 'task.request'`) once per key. */
-export function enqueueEventTask(
+export async function enqueueEventTask(
   store: Store,
   repositoryId: string,
   adapterId: string,
@@ -71,9 +73,11 @@ export function enqueueEventTask(
   input: Record<string, unknown>,
   summary: string,
   options: { writes?: string[]; kind?: string } = {},
-): Row {
-  const unique = `${repositoryId}:${adapterId}:${key}`, existing = store.get('SELECT * FROM tasks WHERE unique_key=?', unique);
-  if (existing) return existing;
+): Promise<Row> {
+  const unique = `${repositoryId}:${adapterId}:${key}`;
+  const existing = async () => { const [row] = await store.pg.sql`SELECT * FROM tasks WHERE unique_key=${unique}`; return row ? oldRow(row) : undefined; };
+  const found = await existing();
+  if (found) return found;
   const id = randomId(), now = new Date().toISOString(), kind = options.kind ?? adapterId;
   const payload = kind === 'task.request'
     ? { ...input, generic: true, event_adapter: adapterId, ...(sha ? { target: { type: 'commit', ref: sha } } : {}) }
@@ -86,20 +90,19 @@ export function enqueueEventTask(
     source: { type: 'event', adapter: adapterId },
     completeness: 'explicit' as const,
   };
-  store.transaction(() => {
-    store.run(
-      `INSERT INTO tasks(id,repository_id,kind,status,summary,unique_key,input,object_number,head_sha,created_at,updated_at) VALUES(?,?,?,'queued',?,?,?,NULL,?,?,?)`,
-      id, repositoryId, kind, summary, unique, storedInput(store,kind === 'task.request' ? { ...payload, contract } : payload,repositoryId), sha || null, now, now,
-    );
-    new TaskRecords(store).contract(id, contract as any);
+  const created = await store.pg.transaction(async () => {
+    // Another enqueue of the same key may have committed since the read above: its task stands.
+    if (!await insertTask(store, { id, repository_id: repositoryId, kind, status: 'queued', summary, unique_key: unique,
+      input: await storedInput(store, kind === 'task.request' ? { ...payload, contract } : payload, repositoryId), object_number: null, head_sha: sha || null,
+      created_at: now, updated_at: now }, { ignoreConflict: true })) return false;
+    await new TaskRecords(store).contract(id, contract as any);
     if (kind === 'task.request' && options.writes) {
-      setGrant(store, { id, repository_id: repositoryId }, options.writes, 'role:manager', null);
+      await setGrant(store, { id, repository_id: repositoryId }, options.writes, 'role:manager', null);
     }
-    captureTaskConfiguration(store, id);
-    store.run(
-      'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)',
-      randomId(), id, JSON.stringify({ type: 'queued', repository_id: repositoryId, detail: `排队中，等待仓库 ${repositoryId} 的虚拟电脑空闲…` }), now,
-    );
+    await captureTaskConfiguration(store, id);
+    await insertTaskLog(store, { id, repository_id: repositoryId },
+      JSON.stringify({ type: 'queued', repository_id: repositoryId, detail: `排队中，等待仓库 ${repositoryId} 的虚拟电脑空闲…` }), now);
+    return true;
   });
-  return store.get('SELECT * FROM tasks WHERE id=?', id)!;
+  return (created ? await readTask(store, id) : await existing())!;
 }

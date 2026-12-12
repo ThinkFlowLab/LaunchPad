@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import { harness, setup, account } from './helpers.mjs';
 import { PublicBoards } from '../../dist/public-board/service.js';
 import { commitInstallationProjection } from '../../dist/installations/projection.js';
+import { seed } from './store.mjs';
+import { copyAll, copyGet } from './identity-copies.mjs';
 
 const privateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 export async function publicBoardFixture(t, collector, options = {}, extraServer = undefined) {
@@ -128,19 +130,16 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
   // A service restart preserves snapshots; remove them only when the entire test finishes.
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const { admin, password } = await setup(h), owner = await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey, token: undefined });
-  h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES(?,?,?,?,?,?,0,1,?)`, owner.id, '101', '1', 'octo/hello', '10', 'octo', new Date().toISOString());
   // These publication tests start with an already verified installation, including across database reopen.
-  commitInstallationProjection(h.store, h.store.get('SELECT * FROM accounts WHERE id=?', owner.id),
+  await commitInstallationProjection(h.store, copyGet(h.store, 'SELECT * FROM accounts WHERE id=?', owner.id),
     [{ id: 1, account: { id: 10, login: 'octo', type: 'User' }, repository_selection: 'selected', permissions: {}, events: [] }],
-    h.store.all('SELECT * FROM installed_repositories WHERE account_id=?', owner.id), new Date().toISOString());
-  h.store.run("INSERT INTO settings VALUES('onboarding.public',?)", JSON.stringify({ origin: h.webhook }));
+    copyAll(h.store, 'SELECT * FROM installed_repositories WHERE account_id=?', owner.id), new Date().toISOString());
+  await h.store.settings.set('onboarding.public', { origin: h.webhook });
   const computeBoardOrigin = () => (independentOrigin ? h.webhook.replace('://127.0.0.1:', '://localhost:') : null);
   if (independentOrigin) {
-    h.store.run(
-      "INSERT INTO settings VALUES('public_board.origin',?)",
-      JSON.stringify({ origin: computeBoardOrigin(), checked_at: new Date().toISOString() }),
-    );
+    await h.store.settings.set('public_board.origin', { origin: computeBoardOrigin(), checked_at: new Date().toISOString() });
   }
   const hook = (id, headers) => h.hook(owner.path, owner.secret, id, { repository: { id: 101, full_name: 'octo/hello', private: state.private } }, { 'X-GitHub-Event': 'push', ...headers });
   const get = async path => { const response = await fetch((computeBoardOrigin() || h.webhook) + path); return { status: response.status, data: await response.json() }; };

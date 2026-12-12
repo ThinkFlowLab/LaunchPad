@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { oldSql } from '../db/old-sql.js';
 import { resolve } from 'node:path';
 import type { Row, Store } from '../storage/database.js';
 import type { GitHub } from '../github/client.js';
 import { stop, TaskError, type Redactor } from '../agent/common.js';
 import { randomId } from '../core/security.js';
-import { defaultManagerPrompt, effectiveManagerPrompt } from '../dispatch/settings.js';
+import { defaultManagerPrompt, readEffectiveManagerPrompt } from '../dispatch/settings.js';
 import { registerEventWork } from '../tasks/event-adapters.js';
 import { getRepositoryDeliverySnapshot } from '../pr-metrics/snapshot.js';
 import {
@@ -74,9 +75,9 @@ async function safeGet<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
-function buildWorkPrompt(store: Store, repositoryId: string, instruction?: string): string {
+async function buildWorkPrompt(store: Store, repositoryId: string, instruction?: string): Promise<string> {
   const sections: string[] = [caretakingEvaluateBuiltin.trimEnd()];
-  const managerPrompt = effectiveManagerPrompt(store, repositoryId);
+  const managerPrompt = (await readEffectiveManagerPrompt(store, repositoryId)).content;
   if (managerPrompt.trim() && managerPrompt.trim() !== defaultManagerPrompt.trim()) {
     sections.push(`## Project Manager Prompt (Context Only)\n\n${managerPrompt.trim()}`);
   }
@@ -96,30 +97,30 @@ function validationContextFromInput(input: any): CaretakingValidationContext {
   };
 }
 
-function assertProjectActive(store: Store, task: Row): void {
+async function assertProjectActive(store: Store, task: Row): Promise<void> {
   const repositoryId = String(task.repository_id);
-  const policy = store.get('SELECT enabled FROM policies WHERE repository_id=?', repositoryId);
+  const policy = await oldSql(store.pg).get('SELECT enabled FROM policies WHERE repository_id=?', repositoryId);
   if (!policy?.enabled) {
-    markCaretakingRunEnded(store, String(task.id), 'skipped', 'repository_policy_disabled');
+    await markCaretakingRunEnded(store, String(task.id), 'skipped', 'repository_policy_disabled');
     stop('repository_policy_disabled', 'cancelled', `仓库 ${repositoryId} 已停用，停止仓库概览评估。`);
   }
-  const settings = getCaretakingSettings(store, repositoryId);
+  const settings = await getCaretakingSettings(store, repositoryId);
   if (!settings.enabled) {
-    markCaretakingRunEnded(store, String(task.id), 'skipped', 'caretaking_disabled');
+    await markCaretakingRunEnded(store, String(task.id), 'skipped', 'caretaking_disabled');
     stop('caretaking_disabled', 'cancelled', `仓库 ${repositoryId} 已关闭日常看护评估，跳过本次评估。`);
   }
 }
 
 registerEventWork(CARETAKING_ADAPTER_ID, {
   async prepare(store: Store, github: GitHub, task: Row, input: any, redactor: Redactor) {
-    assertProjectActive(store, task);
+    await assertProjectActive(store, task);
     const repositoryId = String(task.repository_id);
     const triggerSource: CaretakingTriggerSource =
       input?.trigger_source === 'schedule' || input?.trigger_source === 'assistant' ? input.trigger_source : 'manual';
     const createdBy = typeof input?.created_by === 'string' && input.created_by ? input.created_by : null;
 
     // 1. Resolve trusted base branch and its current HEAD SHA (strictly never an unmerged PR branch).
-    const policy = store.get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId);
+    const policy = await oldSql(store.pg).get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId);
     const configuredBase = String(policy?.base_branch || '').trim();
     let baseBranch = configuredBase || github.defaultBranch;
     let ref = await github.ref(baseBranch);
@@ -132,7 +133,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       stop('repository_has_no_commit', 'waiting_configuration', `可信基准分支 ${baseBranch} 没有可读取的提交，无法执行仓库概览评估。`);
     }
 
-    const runRow = ensureRunForTask(store, repositoryId, String(task.id), {
+    const runRow = await ensureRunForTask(store, repositoryId, String(task.id), {
       triggerSource,
       createdBy,
       status: 'running',
@@ -141,7 +142,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     });
 
     // 2. Load previous succeeded snapshot (fail-soft if a historical file is missing/corrupt).
-    const previousRunRow = getLatestSucceededRun(store, repositoryId);
+    const previousRunRow = await getLatestSucceededRun(store, repositoryId);
     let previousSnapshot: CaretakingRunSnapshot | null = null;
     if (previousRunRow?.payload_path && previousRunRow.payload_sha256) {
       try {
@@ -230,8 +231,8 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     }
 
     // 4. Load active goals and refresh live GitHub state of existing links.
-    const activeGoalRows = listCaretakingGoals(store, repositoryId, { status: 'active' });
-    const allLinks = listGoalLinks(store, repositoryId);
+    const activeGoalRows = await listCaretakingGoals(store, repositoryId, { status: 'active' });
+    const allLinks = await listGoalLinks(store, repositoryId);
     const linksByGoal = new Map<string, typeof allLinks>();
     for (const link of allLinks) {
       const list = linksByGoal.get(link.goal_id) ?? [];
@@ -266,15 +267,8 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
           }
         }
         if (info && (info.state !== link.object_state || info.title !== link.object_title)) {
-          store.run(
-            'UPDATE project_caretaking_goal_links SET object_state=?,object_title=?,updated_at=? WHERE goal_id=? AND object_type=? AND object_ref=?',
-            info.state,
-            info.title,
-            nowIso,
-            link.goal_id,
-            link.object_type,
-            link.object_ref,
-          );
+          await store.pg.sql`UPDATE project_caretaking_goal_links SET object_state=${info.state},object_title=${info.title},updated_at=${nowIso}
+            WHERE goal_id=${link.goal_id} AND object_type=${link.object_type} AND object_ref=${link.object_ref}`;
           link.object_state = info.state;
           link.object_title = info.title;
         }
@@ -321,8 +315,8 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     }
 
     // 5. Known findings state table & project caretaking settings.
-    const settings = getCaretakingSettings(store, repositoryId);
-    const knownFindingRows = listCaretakingFindingStates(store, repositoryId);
+    const settings = await getCaretakingSettings(store, repositoryId);
+    const knownFindingRows = await listCaretakingFindingStates(store, repositoryId);
     const knownFindingsContext = knownFindingRows.map(row => ({
       fingerprint: row.fingerprint,
       dimension_key: row.dimension_key,
@@ -489,7 +483,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       known_objects: Object.fromEntries(knownObjects),
     };
 
-    const workPrompt = buildWorkPrompt(store, repositoryId, typeof input?.instruction === 'string' ? input.instruction : undefined);
+    const workPrompt = await buildWorkPrompt(store, repositoryId, typeof input?.instruction === 'string' ? input.instruction : undefined);
 
     return {
       sha: headSha,
@@ -514,8 +508,8 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     };
   },
 
-  validate(store: Store, task: Row) {
-    assertProjectActive(store, task);
+  async validate(store: Store, task: Row) {
+    await assertProjectActive(store, task);
   },
 
   describeRun(_store: Store, _task: Row, input: any) {
@@ -540,14 +534,14 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     validateCaretakingSubmission(result, validationContextFromInput(input));
   },
 
-  finish(store: Store, task: Row, input: any, result: any) {
-    assertProjectActive(store, task);
+  async finish(store: Store, task: Row, input: any, result: any) {
+    await assertProjectActive(store, task);
     const repositoryId = String(task.repository_id);
     const ctx = validationContextFromInput(input);
     const validated = validateCaretakingSubmission(result, ctx);
     const meta = input?.caretaking ?? {};
 
-    const runRow = ensureRunForTask(store, repositoryId, String(task.id), {
+    const runRow = await ensureRunForTask(store, repositoryId, String(task.id), {
       triggerSource: meta.trigger_source ?? 'manual',
       baseBranch: meta.base_branch ?? null,
       headSha: meta.head_sha ?? String(task.head_sha ?? ''),
@@ -591,7 +585,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       stale_issues_30d: meta.objective_signals?.stale_issues_30d ?? null,
     };
 
-    const repoRow = store.get('SELECT full_name FROM repositories WHERE id=?', repositoryId);
+    const repoRow = await oldSql(store.pg).get('SELECT full_name FROM repositories WHERE id=?', repositoryId);
     const snapshot: CaretakingRunSnapshot = {
       schema: CARETAKING_RUN_SCHEMA,
       run_id: runRow.id,
@@ -611,7 +605,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       goal_assessments: enrichedGoalAssessments,
     };
 
-    const committed = commitCaretakingRunSucceeded(store, repositoryId, runRow.id, snapshot, {
+    const committed = await commitCaretakingRunSucceeded(store, repositoryId, runRow.id, snapshot, {
       goalExcludedLinks: ctx.goalExcludedLinks,
     });
 
@@ -626,9 +620,9 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
     };
   },
 
-  ended(store: Store, task: Row, code: string, detail?: string) {
+  async ended(store: Store, task: Row, code: string, detail?: string) {
     const reason = detail ? `${code}: ${detail}` : code;
     const status = code === 'caretaking_disabled' || code === 'repository_policy_disabled' ? 'skipped' : 'failed';
-    markCaretakingRunEnded(store, String(task.id), status, reason);
+    await markCaretakingRunEnded(store, String(task.id), status, reason);
   },
 });

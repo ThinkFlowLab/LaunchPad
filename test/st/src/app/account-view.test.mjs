@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { harness, setup, account, repository } from '../../../fixtures/helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // The account detail page has to answer three questions without a second request: which installations this credential
 // reaches, how many projects use it, and what GitHub granted is short of. An empty installation list is stated as an
 // empty list, never left out, so the page cannot read "no data" as "nothing installed".
 const privateKey = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
-const installation = (h, accountId, installationId, fields) => h.store.run(`INSERT INTO installed_repositories
+const installation = async (h, accountId, installationId, fields) => await seed(h.store, `INSERT INTO installed_repositories
   (account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
   VALUES(?,?,?,?,?,?,0,?,?,?,?,?)`, accountId, `repo-${installationId}-${fields.full_name}`,
   installationId, fields.full_name, fields.owner_id, fields.owner_login, fields.installed === false ? 0 : 1, new Date().toISOString(),
@@ -30,15 +32,15 @@ test('the account view names its installations, its projects and the permissions
   // An App with two installations and one project started from it.
   const app = await account(admin, { type: 'github_app', app_id: '123', private_key: privateKey(), token: undefined });
   await repository(admin, app.id, '101');
-  installation(h, app.id, '77', { full_name: 'fixture/full', owner_id: '10', owner_login: 'fixture',
+  await installation(h, app.id, '77', { full_name: 'fixture/full', owner_id: '10', owner_login: 'fixture',
     permissions: { contents: 'write', issues: 'write', pull_requests: 'write', statuses: 'write', actions: 'write', checks: 'write', metadata: 'read' },
     events: ['issues', 'pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment'],
     permissions_at: new Date().toISOString() });
   // A second installation read a while ago: it is short of four permissions and three events, and that reading is stale.
-  installation(h, app.id, '88', { full_name: 'other/short', owner_id: '20', owner_login: 'other',
+  await installation(h, app.id, '88', { full_name: 'other/short', owner_id: '20', owner_login: 'other',
     permissions: { contents: 'read' }, events: ['issues'], permissions_at: '2026-01-01T00:00:00.000Z' });
   // An installation GitHub removed stays on the account as history, marked not installed rather than silently dropped.
-  installation(h, app.id, '99', { full_name: 'gone/gone', owner_id: '30', owner_login: 'gone', permissions: {}, events: [], installed: false });
+  await installation(h, app.id, '99', { full_name: 'gone/gone', owner_id: '30', owner_login: 'gone', permissions: {}, events: [], installed: false });
   view = (await admin('/api/accounts/' + app.id)).value.account;
   assert.equal(view.project_count, 1);
   assert.deepEqual(view.installations.map(row => [row.installation_id, row.installed]), [['77', true], ['88', true], ['99', false]]);
@@ -64,7 +66,7 @@ test('the account view names its installations, its projects and the permissions
   assert.deepEqual(short.missing_events, ['pull_request', 'issue_comment', 'pull_request_review', 'pull_request_review_comment']);
   assert.equal(short.permissions_stale, true);
   // A grant that was never read leaves the gap unknown (null), not "no gap" and not an omission.
-  installation(h, app.id, '66', { full_name: 'unread/unread', owner_id: '40', owner_login: 'unread' });
+  await installation(h, app.id, '66', { full_name: 'unread/unread', owner_id: '40', owner_login: 'unread' });
   view = (await admin('/api/accounts/' + app.id)).value.account;
   const unread = view.installations.find(row => row.installation_id === '66');
   assert.equal(unread.missing_permissions, null);
@@ -79,7 +81,7 @@ test('the account view names its installations, its projects and the permissions
   assert.equal(view.installations.length, 4);
   // Neither the sealed credential nor the token rides along with the installation list.
   const text = JSON.stringify(view);
-  for (const secret of [app.secret, app.token, h.store.get('SELECT credentials FROM accounts WHERE id=?', app.id).credentials]) assert.ok(!text.includes(secret));
+  for (const secret of [app.secret, app.token, copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', app.id).credentials]) assert.ok(!text.includes(secret));
 });
 
 test('revoking credentials returns only the outcome and leaves no credential fields behind', async t => {
@@ -91,7 +93,7 @@ test('revoking credentials returns only the outcome and leaves no credential fie
   assert.equal(revoked.value.revoked, true);
   const text = JSON.stringify(revoked.value);
   assert.ok(!text.includes('/hooks/github/'));
-  assert.ok(!text.includes(h.store.get('SELECT credentials FROM accounts WHERE id=?', app.id).credentials));
+  assert.ok(!text.includes(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', app.id).credentials));
   const after = (await admin('/api/accounts/' + app.id)).value.account;
   assert.equal(after.credentials_configured, false);
   assert.equal(after.name, 'Test account');

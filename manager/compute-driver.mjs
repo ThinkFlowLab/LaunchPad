@@ -6,7 +6,7 @@ import { computerResultOwner } from '../runner/result-owner.mjs';
 import { Docker, ManagerError } from './docker.mjs';
 import { Projects } from './projects.mjs';
 import { AssistantComputers } from './assistant-computers.mjs';
-import { compactDatabase } from './compaction.mjs';
+import { openManagerDatabase } from './database.mjs';
 
 /**
  * Reserved host-mode compute driver interface (macOS/Windows/bare-metal future support).
@@ -46,14 +46,17 @@ export class HostComputeDriver {
 
 /**
  * Linux Docker compute driver wrapping local `Docker`, `Projects`, and `AssistantComputers`.
- * Retains all local runtime state (`manager.sqlite`, local containers, local precompiled image cache,
+ * Retains all local runtime state (the node's own PostgreSQL database, local containers, local precompiled image cache,
  * and host CPU/memory/disk watermarks) strictly on the node. Never exposes Docker TCP.
  */
 export class DockerComputeDriver {
   constructor(options = {}) {
     this.kind = 'docker';
     this.dataDir = resolve(options.dataDir || '/data');
-    this.databasePath = options.database || join(this.dataDir, 'manager.sqlite');
+    // db: an open manager Database its owner closes; otherwise one is opened from databaseUrl or MANAGER_DATABASE_URL.
+    this.db = options.db || null;
+    this.ownsDb = !options.db;
+    this.databaseUrl = options.databaseUrl || null;
     this.deployment =
       options.deployment ||
       createHash('sha256')
@@ -71,7 +74,6 @@ export class DockerComputeDriver {
     this.toolResultsDir = options.toolResultsDir ?? (process.env.BOT_TOOL_RESULTS_DIR || null);
     this.assistantHomesDir = options.assistantHomesDir ?? (process.env.BOT_ASSISTANT_HOMES || '/assistant-homes');
     this.assistantImage = options.assistantImage || process.env.BOT_ASSISTANT_IMAGE || null;
-    this.compactOnStart = options.compactOnStart !== false;
     this.startedAt = Date.now();
     this.projects = null;
     this.assistants = null;
@@ -82,15 +84,19 @@ export class DockerComputeDriver {
     this._checkingAssistants = false;
   }
 
-  async init() {
-    if (this.projects) return;
+  init() {
+    // A driver given its Projects (a test, or a host that built them) has nothing to open.
+    if (this.projects) return Promise.resolve();
+    this._init ??= this._open().catch(error => { this._init = null; throw error; });
+    return this._init;
+  }
+
+  async _open() {
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
-    let compaction = null;
-    if (this.compactOnStart) {
-      compaction = await compactDatabase(this.databasePath, { log: line => console.log('[node-agent] ' + line) }).catch(() => null);
-    }
+    this.db ??= await openManagerDatabase({ url: this.databaseUrl ?? undefined, data: this.dataDir, log: line => console.log('[node-agent] ' + line) });
     this.projects = new Projects({
-      database: this.databasePath,
+      db: this.db,
+      data: this.dataDir,
       docker: this.docker,
       deployment: this.deployment,
       image: this.image,
@@ -102,14 +108,9 @@ export class DockerComputeDriver {
       runnerSockets: this.runnerSocketsDir,
       results: this.toolResultsDir,
     });
-    if (compaction) {
-      this.projects.db
-        .prepare("INSERT INTO settings VALUES('compaction',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-        .run(JSON.stringify(compaction));
-    }
     this.assistants = new AssistantComputers({
       docker: this.projects.docker,
-      db: this.projects.db,
+      db: this.db,
       deployment: this.projects.deployment,
       disk: this.projects.disk,
       allocatedMemoryMb: () => this.projects.busyMemoryMb(),
@@ -129,8 +130,8 @@ export class DockerComputeDriver {
       skillStoreVolume: () => this.projects.skillStoreVolume(),
       image: this.assistantImage || this.projects.image,
       homes: this.assistantHomesDir,
-      globalEnvironment: () => {
-        const g = this.projects.assistantGlobalEnvironment();
+      globalEnvironment: async () => {
+        const g = await this.projects.assistantGlobalEnvironment();
         return this.assistantImage ? { ...g, image: this.assistantImage, tag: null } : g;
       },
     });
@@ -202,7 +203,7 @@ export class DockerComputeDriver {
     let precompiledImages = 0;
     if (this.projects) {
       try {
-        const list = this.projects.list();
+        const list = await this.projects.list();
         runningProjects = list.filter(p => p.state === 'ready' || p.state === 'busy').length;
       } catch {}
       try {
@@ -212,7 +213,7 @@ export class DockerComputeDriver {
     }
     if (this.assistants) {
       try {
-        const list = this.assistants.list();
+        const list = await this.assistants.list();
         runningAssistants = Array.isArray(list?.computers) ? list.computers.length : 0;
       } catch {}
     }
@@ -402,14 +403,14 @@ export class DockerComputeDriver {
     let removedAssistants = 0;
     let stoppedProjects = 0;
     try {
-      const activeAssistants = this.assistants.list()?.computers || [];
+      const activeAssistants = (await this.assistants.list())?.computers || [];
       for (const comp of activeAssistants) {
         await this.assistants.remove(String(comp.owner)).catch(() => {});
         removedAssistants++;
       }
     } catch {}
     try {
-      const projects = this.projects.list() || [];
+      const projects = await this.projects.list();
       for (const proj of projects) {
         if (proj.state === 'deleted') continue;
         const opId = createHash('sha256').update(`revoke:${proj.repository_id}:${Date.now()}`).digest('hex').slice(0, 48);
@@ -431,6 +432,7 @@ export class DockerComputeDriver {
     if (this._recovered) await this._recovered.catch(() => {});
     if (this.assistants) await this.assistants.shutdown().catch(() => {});
     if (this.projects) await this.projects.shutdown().catch(() => {});
+    if (this.ownsDb && this.db) { await this.db.close().catch(() => {}); this.db = null; }
   }
 }
 

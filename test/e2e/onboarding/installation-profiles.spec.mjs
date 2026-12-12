@@ -4,6 +4,8 @@ import { generateKeyPairSync } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { harness, setup, account } from '../../fixtures/helpers.mjs';
 import { Onboarding } from '../../../dist/onboarding/service.js';
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 // An installation profile has to answer three questions on its own: which registered account is the credential behind it,
 // where the authorization comes from, and which permissions are missing. Unmatched evidence stays "unknown", not blank.
@@ -18,12 +20,14 @@ test('installation profiles name the account, the authorization source and the m
   const f = await identityFixture(), errors = []; page.on('pageerror', error => errors.push(error.message));
   try {
     // The signed installation event is the authorization record behind the matched installation.
-    f.h.store.run(`INSERT INTO installation_events(id,installation_ref,account_id,endpoint_id,delivery_id,event,action,
-      signature_verified,received_at,payload_hash,payload,sender,requester,evidence_type,result,revision)
-      VALUES('ev-created','github.com/123/77',?,?,'d-1','installation','created',1,?,'hash-1','{}',?,?,'signed','accepted',1)`,
-      f.a.id, f.a.endpoints[0].id, new Date().toISOString(), JSON.stringify({ login: 'fixture', id: 10 }), JSON.stringify({ login: 'fixture', id: 10 }));
+    // The event archive lives in PostgreSQL only.
+    const sql = f.h.store.pg.sql, person = sql.json({ login: 'fixture', id: 10 });
+    await sql`INSERT INTO installation_events (id, installation_ref, account_id, endpoint_id, delivery_id, event, action, signature_verified,
+      received_at, payload_hash, payload, sender, requester, evidence_type, result, revision)
+      VALUES ('ev-created', 'github.com/123/77', ${f.a.id}, ${f.a.endpoints[0].id}, 'd-1', 'installation', 'created', true, now(), 'hash-1', '{}',
+        ${person}, ${person}, 'signed', 'accepted', 1)`;
     // An installation whose App is no longer registered: its profile must say the account is unknown, not guess one.
-    f.h.store.run(`INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,
+    await seed(f.h.store, `INSERT INTO github_installations(ref,github_host,app_id,installation_id,account_id,target_id,target_type,
       target_login,repository_selection,status,completeness,revision,updated_at)
       VALUES('github.com/999/88','github.com','999','88','gone','1','Organization','orphan','selected','active','complete',1,?)`,
       new Date().toISOString());
@@ -83,7 +87,7 @@ test.describe('installation-target', () => {
       const personal=path==='/users/personal/installation';return new Response(JSON.stringify(installed?{id:personal?88:77,app_id:123,account:{id:personal?20:10}}:{}),{status:installed?200:404});
     }})})),{admin,password}=await setup(h),errors=[];page.on('pageerror',error=>errors.push(error.message));
     try{
-      const key=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'}),a=await account(admin,{type:'github_app',app_id:'123',private_key:key,token:undefined});onboarding.save('app',{account_id:a.id,app_id:'123',slug:'fixture-app',install_url:'https://github.com/apps/fixture-app/installations/new'});
+      const key=generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'}),a=await account(admin,{type:'github_app',app_id:'123',private_key:key,token:undefined});await onboarding.save('app',{account_id:a.id,app_id:'123',slug:'fixture-app',install_url:'https://github.com/apps/fixture-app/installations/new'});
       await page.goto(h.admin);await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await page.getByRole('link',{name:'系统设置',exact:true}).click();await page.getByTestId('settings-rerun-onboarding').click();await page.getByRole('button',{name:'4. 安装',exact:true}).click();
       const target=page.getByLabel('安装账号',{exact:true}),resolve=page.getByRole('button',{name:'解析账号',exact:true}),result=page.locator('.installation-target-result');
       await target.fill('https://github.com/fixture-org/private-repo/pull/7');await resolve.click();const install=page.getByRole('link',{name:'前往 fixture-org 安装',exact:true});await expect(install).toHaveAttribute('href',/^https:\/\/github\.com\/apps\/fixture-app\/installations\/new\/permissions\?suggested_target_id=10&state=[a-f0-9]{48}$/);await expect(result).toContainText('fixture-org');
@@ -96,7 +100,7 @@ test.describe('installation-target', () => {
       await target.fill('automation');await resolve.click();await expect(page.locator('#onboarding-panel [role=alert]')).toContainText('仅支持 GitHub 组织或个人账号');await expect(page.getByRole('link',{name:'打开 personal 安装设置',exact:true})).toHaveCount(0);
       let release;hold=new Promise(done=>release=done);const started=new Promise(done=>lookupStarted=done);await target.fill('fixture-org');await resolve.click();await started;await expect(resolve).toBeDisabled();await expect(result).toContainText('正在向 GitHub 核对');await target.fill('personal');release();await expect(resolve).toBeEnabled();await expect(install).toHaveCount(0);hold=null;
       installed=true;await target.fill('git@github.com:fixture-org/repo.git');await resolve.click();await expect(page.getByRole('link',{name:'打开 fixture-org 安装设置',exact:true})).toHaveAttribute('href','https://github.com/organizations/fixture-org/settings/installations/77');
-      expect(h.store.get('SELECT count(*) n FROM repositories').n).toBe(0);expect(errors).toEqual([]);
+      expect(copyGet(h.store, 'SELECT count(*) n FROM repositories').n).toBe(0);expect(errors).toEqual([]);
     }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
   });
 });

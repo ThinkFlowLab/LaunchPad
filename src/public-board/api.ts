@@ -1,11 +1,12 @@
-import type { Store } from '../storage/database.js';
+import type { Row, Store } from '../storage/database.js';
 import { type Actor, repository } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
 import { fail, fields, type Json } from '../core/security.js';
 import {
   BOARD_CONFIG_LIMITS,
   parseProjectBoardConfigInput,
-  readProjectBoardSettings,
+  projectBoardSettings,
+  readProjectBoardRows,
   type ProjectBoardConfig,
 } from './config.js';
 import {
@@ -60,6 +61,7 @@ import {
 } from './task-data.js';
 import { assertHumanBoardAdminActor } from './management.js';
 import type { PublicBoards } from './service.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   try {
@@ -70,42 +72,28 @@ function canConfigureRepository(user: Actor, repositoryId: string): boolean {
   }
 }
 
-function canToggleRepositoryVisibility(store: Store, user: Actor, repositoryId: string): boolean {
+async function canToggleRepositoryVisibility(store: Store, user: Actor, repositoryId: string): Promise<boolean> {
   if (!canConfigureRepository(user, repositoryId)) return false;
   if (!user.context) return true;
   try {
-    assertHumanBoardAdminActor(store, user.context);
+    await assertHumanBoardAdminActor(store, user.context);
     return true;
   } catch {
     return false;
   }
 }
 
-function assertBoardScriptsAccess(store: Store, user: Actor, repositoryId: string): void {
+async function assertBoardScriptsAccess(store: Store, user: Actor, repositoryId: string): Promise<void> {
   if (user.context) {
-    assertHumanBoardAdminActor(store, user.context);
+    await assertHumanBoardAdminActor(store, user.context);
     authorize(user.context, 'config.write', { project_id: repositoryId });
   }
 }
 
-function projectBoardView(store: Store, user: Actor, repositoryId: string): Json {
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
-  if (!repo) return fail(404, 'repository_not_found');
-  const fullName = String(repo.full_name);
-  const installedRow = store.get(
-    `SELECT installed, private FROM installed_repositories
-      WHERE repository_id=? ORDER BY installed DESC, synced_at DESC LIMIT 1`,
-    repositoryId,
-  );
-  const jobRow = store.get(
-    `SELECT active_path, last_collected_at, last_error, generation, collected_generation
-       FROM public_board_jobs
-      WHERE repository_id=?
-      ORDER BY last_collected_at DESC, generation DESC LIMIT 1`,
-    repositoryId,
-  );
-  const settings = readProjectBoardSettings(store, repositoryId, fullName);
-  const live = boardStatus(store, repositoryId);
+async function projectBoardView(store: Store, user: Actor, repositoryId: string): Promise<Json> {
+  const [rows, live] = await Promise.all([readProjectBoardRows(store, repositoryId), boardStatus(store, repositoryId)]);
+  if (!rows) return fail(404, 'repository_not_found');
+  const { installed: installedRow, job: jobRow, settings } = rows;
   const origin = boardOriginView(store);
 
   return {
@@ -125,7 +113,7 @@ function projectBoardView(store: Store, user: Actor, repositoryId: string): Json
     },
     board_origin: origin,
     can_configure: canConfigureRepository(user, repositoryId),
-    can_toggle_visibility: canToggleRepositoryVisibility(store, user, repositoryId),
+    can_toggle_visibility: await canToggleRepositoryVisibility(store, user, repositoryId),
     limits: BOARD_CONFIG_LIMITS,
   };
 }
@@ -136,25 +124,27 @@ export interface SaveProjectBoardSettingsResult {
   queued: boolean;
 }
 
-export function saveProjectBoardSettings(
+export async function saveProjectBoardSettings(
   store: Store,
   repositoryId: string,
   input: Json,
   actorId: string,
   options: { expectedRevision?: number } = {},
-): SaveProjectBoardSettingsResult {
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
-  if (!repo) return fail(404, 'repository_not_found');
-  const fullName = String(repo.full_name);
-
-  return store.transaction(() => {
-    const current = readProjectBoardSettings(store, repositoryId, fullName);
+): Promise<SaveProjectBoardSettingsResult> {
+  const saved = await store.pg.transaction(async sql => {
+    const [repo] = await sql`SELECT full_name FROM repositories WHERE id=${repositoryId}`;
+    if (!repo) return fail(404, 'repository_not_found');
+    const fullName = String(repo.full_name);
+    // The saved row, locked: two saves of one revision cannot both pass the check.
+    const [row] = oldRows(await sql`SELECT repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by
+      FROM public_board_settings WHERE repository_id=${repositoryId} FOR UPDATE`) as Row[];
+    const current = projectBoardSettings(repositoryId, fullName, row);
     if (options.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
       fail(409, 'board_config_revision_conflict');
     }
     const nextConfig = parseProjectBoardConfigInput(input, current.config, fullName);
     const nextRevision = current.revision + 1;
-    const now = new Date().toISOString();
+    const now = new Date();
     const internalExplicit = input.internal_contributors === null
       ? false
       : input.internal_contributors !== undefined
@@ -162,32 +152,23 @@ export function saveProjectBoardSettings(
         : current.internal_contributors_explicit;
     const persisted: Record<string, unknown> = { ...nextConfig };
     if (!internalExplicit) delete persisted.internal_contributors;
-    store.run(
-      `INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
-       VALUES(?, 0, 0, ?, ?, ?, ?)
+    await sql`INSERT INTO public_board_settings(repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by)
+       VALUES(${repositoryId}, 0, 0, ${JSON.stringify(persisted)}, ${nextRevision}, ${now}, ${actorId})
        ON CONFLICT(repository_id) DO UPDATE SET
          config_json = excluded.config_json,
          revision = excluded.revision,
          updated_at = excluded.updated_at,
-         updated_by = excluded.updated_by`,
-      repositoryId,
-      JSON.stringify(persisted),
-      nextRevision,
-      now,
-      actorId,
-    );
+         updated_by = excluded.updated_by`;
     store.audit(actorId, 'repository.board.config_updated', repositoryId, repositoryId);
-    const published = publishedRepositories(store).find(row => String(row.repository_id) === repositoryId);
-    const hasBoardOrigin = Boolean(independentBoardOrigin(store));
-    if (published && hasBoardOrigin) {
-      queueBoard(store, String(published.account_id), repositoryId, { immediate: true, scopes: ['all'] });
-    }
-    return {
-      revision: nextRevision,
-      config: nextConfig,
-      queued: Boolean(published && hasBoardOrigin),
-    };
+    return { revision: nextRevision, config: nextConfig };
   });
+  // Whether it is published is read once the settings are saved.
+  const published = (await publishedRepositories(store, repositoryId)).find(row => String(row.repository_id) === repositoryId);
+  const hasBoardOrigin = Boolean(independentBoardOrigin(store));
+  if (published && hasBoardOrigin) {
+    await queueBoard(store, String(published.account_id), repositoryId, { immediate: true, scopes: ['all'] });
+  }
+  return { ...saved, queued: Boolean(published && hasBoardOrigin) };
 }
 
 export async function publicBoardApi(
@@ -207,18 +188,18 @@ export async function publicBoardApi(
     repository(store, user, repoId);
 
     if (!sub && method === 'GET') {
-      return projectBoardView(store, user, repoId);
+      return await projectBoardView(store, user, repoId);
     }
 
     if (!sub && method === 'PATCH') {
       if (user.context) {
-        assertHumanBoardAdminActor(store, user.context);
+        await assertHumanBoardAdminActor(store, user.context);
         authorize(user.context, 'config.write', { project_id: repoId });
       }
       fields(input, ['enabled']);
       if (typeof input.enabled !== 'boolean') return fail(400, 'invalid_board_enabled');
-      setRepositoryBoardVisibility(store, repoId, input.enabled, user.id);
-      return projectBoardView(store, user, repoId);
+      await setRepositoryBoardVisibility(store, repoId, input.enabled, user.id);
+      return await projectBoardView(store, user, repoId);
     }
 
     if (!sub && method === 'PUT') {
@@ -227,21 +208,19 @@ export async function publicBoardApi(
       if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
         return fail(400, 'expected_revision_required', 'expected_revision');
       }
-      saveProjectBoardSettings(store, repoId, input, user.id, { expectedRevision });
-      return projectBoardView(store, user, repoId);
+      await saveProjectBoardSettings(store, repoId, input, user.id, { expectedRevision });
+      return await projectBoardView(store, user, repoId);
     }
 
     if (sub === 'collect' && method === 'POST') {
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
       fields(input, []);
-      return store.transaction(() => {
-        if (!independentBoardOrigin(store)) return fail(409, 'board_origin_required');
-        const published = publishedRepositories(store).find(row => String(row.repository_id) === repoId);
-        if (!published) return fail(409, 'board_not_enabled');
-        queueBoard(store, String(published.account_id), repoId, { immediate: true, scopes: ['all'] });
-        store.audit(user.id, 'repository.board.collect_requested', repoId, repoId);
-        return projectBoardView(store, user, repoId);
-      });
+      if (!independentBoardOrigin(store)) return fail(409, 'board_origin_required');
+      const published = (await publishedRepositories(store, repoId)).find(row => String(row.repository_id) === repoId);
+      if (!published) return fail(409, 'board_not_enabled');
+      await queueBoard(store, String(published.account_id), repoId, { immediate: true, scopes: ['all'] });
+      store.audit(user.id, 'repository.board.collect_requested', repoId, repoId);
+      return await projectBoardView(store, user, repoId);
     }
 
     return fail(405, 'method_not_allowed');
@@ -252,7 +231,7 @@ export async function publicBoardApi(
   if (scriptsMatch) {
     const repoId = scriptsMatch[1]!;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
     if (!boards) return fail(503, 'board_service_unavailable');
 
     if (method === 'GET') {
@@ -285,7 +264,7 @@ export async function publicBoardApi(
   if (dataMatch) {
     const repoId = dataMatch[1]!;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
     if (!boards) return fail(503, 'board_service_unavailable');
 
     if (method === 'GET') {
@@ -324,26 +303,26 @@ export async function publicBoardApi(
     const repoId = oidcRulesMatch[1]!;
     const ruleId = oidcRulesMatch[2] ? decodeURIComponent(oidcRulesMatch[2]!).trim() : undefined;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
 
     if (!ruleId) {
       if (method === 'GET') {
-        return buildBoardOidcConfigView(store, repoId, fallbackPublicOrigin);
+        return await buildBoardOidcConfigView(store, repoId, fallbackPublicOrigin);
       }
       if (method === 'POST') {
-        const rule = createBoardOidcRule(store, repoId, input, user.id);
+        const rule = await createBoardOidcRule(store, repoId, input, user.id);
         return { rule: rule as unknown as Json };
       }
       return fail(405, 'method_not_allowed');
     }
 
     if (method === 'PUT') {
-      const rule = updateBoardOidcRule(store, repoId, ruleId, input, user.id);
+      const rule = await updateBoardOidcRule(store, repoId, ruleId, input, user.id);
       return { rule: rule as unknown as Json };
     }
     if (method === 'DELETE') {
       fields(input, []);
-      return deleteBoardOidcRule(store, repoId, ruleId, user.id) as unknown as Json;
+      return await deleteBoardOidcRule(store, repoId, ruleId, user.id) as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
   }
@@ -353,14 +332,14 @@ export async function publicBoardApi(
   if (oidcUploadsMatch) {
     const repoId = oidcUploadsMatch[1]!;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 30;
     const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
     return {
-      uploads: listBoardOidcUploads(store, repoId, limit, offset) as unknown as Json,
+      uploads: await listBoardOidcUploads(store, repoId, limit, offset) as unknown as Json,
     };
   }
 
@@ -370,26 +349,26 @@ export async function publicBoardApi(
     const repoId = taskDataRulesMatch[1]!;
     const ruleId = taskDataRulesMatch[2] ? decodeURIComponent(taskDataRulesMatch[2]!).trim() : undefined;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
 
     if (!ruleId) {
       if (method === 'GET') {
-        return buildBoardTaskDataConfigView(store, repoId);
+        return await buildBoardTaskDataConfigView(store, repoId);
       }
       if (method === 'POST') {
-        const rule = createBoardTaskDataRule(store, repoId, input, user.id);
+        const rule = await createBoardTaskDataRule(store, repoId, input, user.id);
         return { rule: rule as unknown as Json };
       }
       return fail(405, 'method_not_allowed');
     }
 
     if (method === 'PUT') {
-      const rule = updateBoardTaskDataRule(store, repoId, ruleId, input, user.id);
+      const rule = await updateBoardTaskDataRule(store, repoId, ruleId, input, user.id);
       return { rule: rule as unknown as Json };
     }
     if (method === 'DELETE') {
       fields(input, []);
-      return deleteBoardTaskDataRule(store, repoId, ruleId, user.id) as unknown as Json;
+      return await deleteBoardTaskDataRule(store, repoId, ruleId, user.id) as unknown as Json;
     }
     return fail(405, 'method_not_allowed');
   }
@@ -399,14 +378,14 @@ export async function publicBoardApi(
   if (taskDataWritesMatch) {
     const repoId = taskDataWritesMatch[1]!;
     repository(store, user, repoId);
-    assertBoardScriptsAccess(store, user, repoId);
+    await assertBoardScriptsAccess(store, user, repoId);
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : 30;
     const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
     const taskId = url.searchParams.get('task_id') || undefined;
-    return listBoardTaskDataWrites(store, repoId, { offset, limit, taskId }) as unknown as Json;
+    return await listBoardTaskDataWrites(store, repoId, { offset, limit, taskId }) as unknown as Json;
   }
 
   // 3. Project custom static-site tabs: /api/repositories/:id/board/extensions[/...]
@@ -416,7 +395,7 @@ export async function publicBoardApi(
     repository(store, user, repoId);
     if (method === 'GET') {
       return {
-        extensions: listBoardExtensions(store, repoId) as unknown as Json,
+        extensions: await listBoardExtensions(store, repoId) as unknown as Json,
         board_origin: boardOriginView(store) as unknown as Json,
         can_configure: canConfigureRepository(user, repoId),
         limits: BOARD_EXTENSION_LIMITS as unknown as Json,
@@ -424,7 +403,7 @@ export async function publicBoardApi(
     }
     if (method === 'POST') {
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-      const created = createBoardExtension(store, repoId, input, user.id, {
+      const created = await createBoardExtension(store, repoId, input, user.id, {
         isSuperAdmin: user.role === 'super_admin',
       });
       if (boards) await boards.syncManifestAndPruneExtension(repoId).catch(() => {});
@@ -445,7 +424,7 @@ export async function publicBoardApi(
 
   if (!sub) {
     if (method === 'GET') {
-      const detail = getBoardExtensionDetail(store, repoId, slug);
+      const detail = await getBoardExtensionDetail(store, repoId, slug);
       if (!detail) return fail(404, 'board_extension_not_found');
       return {
         extension: detail as unknown as Json,
@@ -456,7 +435,7 @@ export async function publicBoardApi(
     }
     if (method === 'PUT') {
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-      const updated = updateBoardExtension(store, repoId, slug, input, user.id, {
+      const updated = await updateBoardExtension(store, repoId, slug, input, user.id, {
         isSuperAdmin: user.role === 'super_admin',
       });
       if (boards && updated.metadataChanged) {
@@ -469,7 +448,7 @@ export async function publicBoardApi(
     if (method === 'DELETE') {
       if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
       fields(input, []);
-      const deleted = deleteBoardExtensionRecord(store, repoId, slug, user.id);
+      const deleted = await deleteBoardExtensionRecord(store, repoId, slug, user.id);
       if (boards) await boards.syncManifestAndPruneExtension(repoId, { removeSlug: deleted.slug }).catch(() => {});
       return deleted;
     }
@@ -477,17 +456,17 @@ export async function publicBoardApi(
   }
 
   if (sub === 'runs') {
-    const row = getBoardExtensionRow(store, repoId, slug);
+    const row = await getBoardExtensionRow(store, repoId, slug);
     if (!row) return fail(404, 'board_extension_not_found');
     const extId = String(row.id);
     if (method === 'GET') {
       if (!subId) {
         const limit = Number(url.searchParams.get('limit') || 25);
         return {
-          runs: listBoardExtensionRuns(store, extId, Number.isFinite(limit) ? limit : 25) as unknown as Json,
+          runs: await listBoardExtensionRuns(store, extId, Number.isFinite(limit) ? limit : 25) as unknown as Json,
         };
       }
-      const run = getBoardExtensionRun(store, extId, subId);
+      const run = await getBoardExtensionRun(store, extId, subId);
       if (!run) return fail(404, 'board_extension_run_not_found');
       return { run: run as unknown as Json };
     }
@@ -500,7 +479,7 @@ export async function publicBoardApi(
       let draft: BoardExtensionDraftOverride | undefined;
       if (input.draft !== undefined) {
         if (mode !== 'dry_run') return fail(400, 'board_extension_draft_dry_run_only', 'draft');
-        draft = parseBoardExtensionDraftOverride(store, repoId, slug, input.draft, user.role === 'super_admin');
+        draft = await parseBoardExtensionDraftOverride(store, repoId, slug, input.draft, user.role === 'super_admin');
       }
       if (!boards) return fail(503, 'board_service_unavailable');
       store.audit(user.id, `repository.board.extension_${mode}_requested`, `${repoId}/${slug}`, repoId);
@@ -512,7 +491,7 @@ export async function publicBoardApi(
         triggerRef: `user:${user.id}`,
         draft,
       });
-      const freshDetail = getBoardExtensionDetail(store, repoId, slug);
+      const freshDetail = await getBoardExtensionDetail(store, repoId, slug);
       return {
         run: run as unknown as Json,
         ...(freshDetail ? { extension: freshDetail as unknown as Json } : {}),

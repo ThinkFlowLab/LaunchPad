@@ -12,7 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fixtureStore } from '../../../fixtures/database-fixture.mjs';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   classifySkillCandidatePath,
   createSkillCandidate,
@@ -36,12 +36,12 @@ function database(t) {
   return join(directory, 'control.sqlite');
 }
 
-function seedStore(t) {
-  const store = fixtureStore(database(t), randomBytes(32));
+async function seedStore(t) {
+  const store = await openStore(database(t), randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
-  store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
-  const created = createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd() }] }, 'seeder');
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
+  await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', '101', 'acme/alpha', 'owner-1', 'acct-1');
+  const created = await createConsoleSkill(store, '101', { slug: SLUG, files: [{ path: 'SKILL.md', content: skillMd() }] }, 'seeder');
   return { store, skillId: created.skill.id, latestVersion: created.skill.latest_version };
 }
 
@@ -115,9 +115,9 @@ test('a legal proposal validates against the full skill-library contract', () =>
   ]), /unknown_field/);
 });
 
-test('the feature switch never widens the scope boundary: no_access stays no_access while enabled', t => {
-  const { store } = seedStore(t);
-  store.run("INSERT INTO settings VALUES('eval.skill_candidates_ui','1') ON CONFLICT(key) DO UPDATE SET value='1'");
+test('the feature switch never widens the scope boundary: no_access stays no_access while enabled', async t => {
+  const { store } = await seedStore(t);
+  await store.settings.set('eval.skill_candidates_ui', true);
   assert.throws(
     () => validateSkillCandidateProposal(SLUG, [{ path: 'src/server.ts', content: 'x' }]),
     /skill_candidate_invalid_scope/,
@@ -125,11 +125,11 @@ test('the feature switch never widens the scope boundary: no_access stays no_acc
   assert.equal(classifySkillCandidatePath(SLUG, '.github/workflows/ci.yml'), 'no_access');
 });
 
-test('draft lifecycle: create, list with status filter, withdraw, and the audit trail', t => {
-  const { store, skillId, latestVersion } = seedStore(t);
-  const before = getSkill(store, '101', skillId, { include_content: false }).skill.latest_version;
+test('draft lifecycle: create, list with status filter, withdraw, and the audit trail', async t => {
+  const { store, skillId, latestVersion } = await seedStore(t);
+  const before = (await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version;
 
-  const created = createSkillCandidate(store, '101', skillId, {
+  const created = await createSkillCandidate(store, '101', skillId, {
     files: [{ path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd(SLUG, 'Proposed v2.') }],
   }, 'admin-1');
   assert.equal(created.status, 'draft');
@@ -140,82 +140,89 @@ test('draft lifecycle: create, list with status filter, withdraw, and the audit 
   assert.deepEqual(created.files.map(file => file.path), [`.agents/skills/${SLUG}/SKILL.md`]);
   assert.ok(created.files[0].content.includes('Proposed v2.'));
   // The library is untouched: a candidate is a proposal, latest_version stays as it was.
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, before);
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, before);
 
-  const events = listSkillCandidateEvents(store, '101', skillId, created.id);
+  const events = await listSkillCandidateEvents(store, '101', skillId, created.id);
   assert.deepEqual(events.map(event => [event.event, event.from_status, event.to_status]), [['created', null, 'draft']]);
 
-  assert.equal(listSkillCandidates(store, '101', skillId).total, 1);
-  assert.equal(listSkillCandidates(store, '101', skillId, { status: 'draft' }).total, 1);
-  assert.equal(listSkillCandidates(store, '101', skillId, { status: 'rejected' }).total, 0);
+  assert.equal((await listSkillCandidates(store, '101', skillId)).total, 1);
+  assert.equal((await listSkillCandidates(store, '101', skillId, { status: 'draft' })).total, 1);
+  assert.equal((await listSkillCandidates(store, '101', skillId, { status: 'rejected' })).total, 0);
   // Reserved states are valid filters (empty today); unknown ones are rejected.
-  assert.equal(listSkillCandidates(store, '101', skillId, { status: 'evaluating' }).total, 0);
-  assert.throws(() => listSkillCandidates(store, '101', skillId, { status: 'archived' }), /invalid_skill_candidate_status/);
+  assert.equal((await listSkillCandidates(store, '101', skillId, { status: 'evaluating' })).total, 0);
+  await assert.rejects(() => listSkillCandidates(store, '101', skillId, { status: 'archived' }), /invalid_skill_candidate_status/);
 
-  const withdrawn = withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'superseded by a newer proposal' }, 'admin-1');
+  const withdraw = () => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'superseded by a newer proposal' }, 'admin-1');
+  const contenders = await Promise.allSettled([withdraw(), withdraw()]);
+  const accepted = contenders.find(result => result.status === 'fulfilled');
+  const refused = contenders.find(result => result.status === 'rejected');
+  assert.equal(refused?.reason.code, 'skill_candidate_not_draft');
+  const withdrawn = accepted?.value;
   assert.equal(withdrawn.status, 'rejected');
   assert.equal(withdrawn.rejection_reason, 'superseded by a newer proposal');
-  const eventsAfter = listSkillCandidateEvents(store, '101', skillId, created.id);
+  const eventsAfter = await listSkillCandidateEvents(store, '101', skillId, created.id);
   assert.deepEqual(eventsAfter.map(event => event.event), ['created', 'withdrawn']);
   assert.deepEqual(eventsAfter[1].from_status, 'draft');
   assert.deepEqual(eventsAfter[1].to_status, 'rejected');
 
-  // Rejected is terminal in this stage: no further transition, and the reason is required.
-  assert.throws(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'again' }, 'admin-1'), /skill_candidate_not_draft/);
-  assert.equal(listSkillCandidates(store, '101', skillId, { status: 'rejected' }).total, 1);
-  assert.equal(getSkill(store, '101', skillId, { include_content: false }).skill.latest_version, before);
+  // Rejected is terminal in this knife: no further transition, and the reason is required.
+  await assert.rejects(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'again' }, 'admin-1'), /skill_candidate_not_draft/);
+  assert.equal((await listSkillCandidates(store, '101', skillId, { status: 'rejected' })).total, 1);
+  assert.equal((await getSkill(store, '101', skillId, { include_content: false })).skill.latest_version, before);
 
-  const audits = store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY rowid").map(row => row.action);
+  await store.auditWritten();
+  const audits = (await store.pg.sql`SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq`).map(row => row.action);
   assert.deepEqual(audits, ['skill_candidate.created', 'skill_candidate.withdrawn']);
 });
 
-test('withdraw requires a reason and candidates stay scoped to their skill and project', t => {
-  const { store, skillId } = seedStore(t);
-  const created = createSkillCandidate(store, '101', skillId, {
+test('withdraw requires a reason and candidates stay scoped to their skill and project', async t => {
+  const { store, skillId } = await seedStore(t);
+  const created = await createSkillCandidate(store, '101', skillId, {
     files: [{ path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd() }],
   }, 'admin-1');
-  assert.throws(() => withdrawSkillCandidate(store, '101', skillId, created.id, {}, 'admin-1'), /invalid_skill_candidate_reason/);
-  assert.throws(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: '' }, 'admin-1'), /invalid_skill_candidate_reason/);
-  assert.throws(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'x'.repeat(1001) }, 'admin-1'), /invalid_skill_candidate_reason/);
+  await assert.rejects(() => withdrawSkillCandidate(store, '101', skillId, created.id, {}, 'admin-1'), /invalid_skill_candidate_reason/);
+  await assert.rejects(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: '' }, 'admin-1'), /invalid_skill_candidate_reason/);
+  await assert.rejects(() => withdrawSkillCandidate(store, '101', skillId, created.id, { reason: 'x'.repeat(1001) }, 'admin-1'), /invalid_skill_candidate_reason/);
   // Cross-project and cross-skill reads find nothing: another project gets a 404 for the invisible
   // skill itself, and the candidate lookup is pinned to (repository, skill, candidate) all matching.
-  assert.throws(() => listSkillCandidates(store, '201', skillId), /skill_not_found/);
-  assert.throws(() => getSkillCandidate(store, '201', skillId, created.id), /skill_candidate_not_found/);
-  assert.throws(() => getSkillCandidate(store, '101', skillId, 'missing-candidate'), /skill_candidate_not_found/);
+  await assert.rejects(() => listSkillCandidates(store, '201', skillId), /skill_not_found/);
+  await assert.rejects(() => getSkillCandidate(store, '201', skillId, created.id), /skill_candidate_not_found/);
+  await assert.rejects(() => getSkillCandidate(store, '101', skillId, 'missing-candidate'), /skill_candidate_not_found/);
 });
 
-test('candidate creation rejects unknown skills and pins file count and size caps', t => {
-  const { store, skillId } = seedStore(t);
-  assert.throws(() => createSkillCandidate(store, '101', 'console:101:missing', { files: [{ path: `.agents/skills/x/SKILL.md`, content: skillMd('x') }] }, 'admin-1'), /skill_not_found/);
-  assert.throws(() => createSkillCandidate(store, '101', 'not-an-id', { files: [] }, 'admin-1'), /invalid_skill_id/);
+test('candidate creation rejects unknown skills and pins file count and size caps', async t => {
+  const { store, skillId } = await seedStore(t);
+  await assert.rejects(() => createSkillCandidate(store, '101', 'console:101:missing', { files: [{ path: `.agents/skills/x/SKILL.md`, content: skillMd('x') }] }, 'admin-1'), /skill_not_found/);
+  await assert.rejects(() => createSkillCandidate(store, '101', 'not-an-id', { files: [] }, 'admin-1'), /invalid_skill_id/);
 
   // 256 files ride the library cap (SKILL_MAX_FILES); 257 fail.
   const many = Array.from({ length: 257 }, (_, i) => ({
     path: `.agents/skills/${SLUG}/references/note-${i}.md`, content: `# Note ${i}\n`,
   }));
   many[0] = { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd() };
-  assert.throws(() => createSkillCandidate(store, '101', skillId, { files: many }, 'admin-1'), /too_many_skill_files/);
+  await assert.rejects(() => createSkillCandidate(store, '101', skillId, { files: many }, 'admin-1'), /too_many_skill_files/);
 
   const large = [
     { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd() },
     { path: `.agents/skills/${SLUG}/references/big.md`, content: 'A'.repeat(512 * 1024 + 1) },
   ];
-  assert.throws(() => createSkillCandidate(store, '101', skillId, { files: large }, 'admin-1'), /skill_file_too_large/);
+  await assert.rejects(() => createSkillCandidate(store, '101', skillId, { files: large }, 'admin-1'), /skill_file_too_large/);
 
   // A legal 256-file proposal still fits, and out-of-scope attempts leave an audit event.
   const ok = Array.from({ length: 256 }, (_, i) => ({
     path: `.agents/skills/${SLUG}/references/note-${i}.md`, content: `# Note ${i}\n`,
   }));
   ok[0] = { path: `.agents/skills/${SLUG}/SKILL.md`, content: skillMd() };
-  const candidate = createSkillCandidate(store, '101', skillId, { files: ok }, 'admin-1');
+  const candidate = await createSkillCandidate(store, '101', skillId, { files: ok }, 'admin-1');
   assert.equal(candidate.file_count, 256);
 
   try {
-    createSkillCandidate(store, '101', skillId, { files: [{ path: '.github/workflows/steal.yml', content: 'x' }] }, 'admin-1');
+    await createSkillCandidate(store, '101', skillId, { files: [{ path: '.github/workflows/steal.yml', content: 'x' }] }, 'admin-1');
     assert.fail('out-of-scope proposal was expected to be rejected');
   } catch (error) {
     assert.equal(error.code, 'skill_candidate_invalid_scope');
   }
-  const audits = store.all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY rowid").map(row => row.action);
+  await store.auditWritten();
+  const audits = (await store.pg.sql`SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq`).map(row => row.action);
   assert.deepEqual(audits, ['skill_candidate.created', 'skill_candidate.scope_rejected']);
 });

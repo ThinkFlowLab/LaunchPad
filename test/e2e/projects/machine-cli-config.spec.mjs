@@ -4,6 +4,8 @@ import { rmSync } from 'node:fs';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function createFixture() {
   const cleanup = [];
   const manager = await managerFixture({ after: action => cleanup.push(action) });
@@ -26,9 +28,9 @@ async function createFixture() {
       repository_ids: ['101'],
     });
     expect(created.status).toBe(201);
-    const readerId = created.value?.user?.id ?? created.value?.id ?? h.store.get("SELECT id FROM users WHERE username='cli-reader'")?.id;
+    const readerId = created.value?.user?.id ?? created.value?.id ?? copyGet(h.store, "SELECT id FROM users WHERE username='cli-reader'")?.id;
     expect(readerId).toBeTruthy();
-    h.store.run("UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=?", readerId);
+    await seed(h.store, "UPDATE scoped_grants SET capabilities='[\"tasks.read\"]' WHERE principal_id=?", readerId);
     return { h, admin, password, readerPassword, manager, close };
   } catch (err) {
     await close();

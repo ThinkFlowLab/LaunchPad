@@ -1,3 +1,5 @@
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 import {test,expect} from '@playwright/test';
 import {releaseFixture,run,target,writes} from '../../fixtures/release-fixtures.mjs';
 async function login(page,f){await page.goto(f.h.admin+'/#/projects/101/release');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(f.password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.getByRole('heading',{name:'发版本',level:1,exact:true})).toBeVisible();}
@@ -51,11 +53,11 @@ test('a later workflow attempt cannot inherit a previous attempt success and sta
     f.state.jobs = [{ id: 1, run_id: 800, run_attempt: 1, name: 'release', status: 'completed', conclusion: 'success' }];
     const created = await f.create();
     for (let i = 0; i < 2; i++) await f.service.worker.process(created.value.release.id);
-    const record = f.h.store.get('SELECT * FROM project_releases WHERE id=?', created.value.release.id), data = JSON.parse(record.data);
+    const record = copyGet(f.h.store, 'SELECT * FROM project_releases WHERE id=?', created.value.release.id), data = JSON.parse(record.data);
     data.ci_success = { run_id: 800, attempt: 1 };
     data.run_attempt = 2;
     data.run = { status: 'in_progress', conclusion: null };
-    f.h.store.run("UPDATE project_releases SET stage='running',data=? WHERE id=?", JSON.stringify(data), record.id);
+    await seed(f.h.store, "UPDATE project_releases SET stage='running',data=? WHERE id=?", JSON.stringify(data), record.id);
 
     await login(page, f);
     await expect(page.locator('.release-process')).toContainText('in_progress');
@@ -155,13 +157,11 @@ test('a failed release names the failing step and its error text, a published on
   const SHA = 'a'.repeat(40), NOW = '2026-11-11T00:00:00Z';
   const cleanup = [], f = await releaseFixture({ after: fn => cleanup.push(fn) });
   try {
-    const actor = f.h.store.get('SELECT id FROM users LIMIT 1').id;
-    const insert = (id, version, stage, data) => f.h.store.run(
-      'INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,revision,data,next_poll,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-      id, '101', version, SHA, actor, stage, 0, 1, JSON.stringify(data), 0, NOW, NOW);
-    insert('rel-failed', 'v1.0.1', 'failed', { failure_step: 'save_draft', error: 'draft_save_forbidden', detail: '保存草稿正文时被拒绝：权限不足（HTTP 403）。', run_attempt: 2, expected_attempt: null });
-    insert('rel-rerun', 'v1.0.2', 'failed', { failure_step: 'publishing', error: 'publish_rejected', detail: '发布时 GitHub 拒绝了请求（HTTP 422）。', run_attempt: 2, expected_attempt: 3 });
-    insert('rel-published', 'v1.0.0', 'published', { failure_step: null, error: null, detail: '', run_attempt: 1, expected_attempt: 1 });
+    const actor = copyGet(f.h.store, 'SELECT id FROM users LIMIT 1').id;
+    const insert = (id, version, stage, data) => seed(f.h.store, 'INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,revision,data,next_poll,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', id, '101', version, SHA, actor, stage, 0, 1, JSON.stringify(data), 0, NOW, NOW);
+    await insert('rel-failed', 'v1.0.1', 'failed', { failure_step: 'save_draft', error: 'draft_save_forbidden', detail: '保存草稿正文时被拒绝：权限不足（HTTP 403）。', run_attempt: 2, expected_attempt: null });
+    await insert('rel-rerun', 'v1.0.2', 'failed', { failure_step: 'publishing', error: 'publish_rejected', detail: '发布时 GitHub 拒绝了请求（HTTP 422）。', run_attempt: 2, expected_attempt: 3 });
+    await insert('rel-published', 'v1.0.0', 'published', { failure_step: null, error: null, detail: '', run_attempt: 1, expected_attempt: 1 });
     await page.goto(f.h.admin);
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
@@ -193,16 +193,16 @@ test('a failed release names the failing step and its error text, a published on
 test('the release list names each stage, the exact commit and what is blocking without guessing', async ({ page }) => {
   const cleanup = [], f = await releaseFixture({ after: fn => cleanup.push(fn) }), errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
-    const created = await f.create('v1.2.3'), id = created.value.release.id, row = f.h.store.get('SELECT * FROM project_releases WHERE id=?', id), data = JSON.parse(row.data), now = new Date().toISOString();
-    const actor = f.h.store.get("SELECT id FROM users WHERE username='administrator'").id;
-    const seed = (suffix, version, stage, patch) => f.h.store.run(`INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,data,created_at,updated_at)
+    const created = await f.create('v1.2.3'), id = created.value.release.id, row = copyGet(f.h.store, 'SELECT * FROM project_releases WHERE id=?', id), data = JSON.parse(row.data), now = new Date().toISOString();
+    const actor = copyGet(f.h.store, "SELECT id FROM users WHERE username='administrator'").id;
+    const insert = (suffix, version, stage, patch) => seed(f.h.store, `INSERT INTO project_releases(id,repository_id,version,target_sha,actor_id,stage,active,data,created_at,updated_at)
     VALUES(?,?,?,?,?,?,0,?,?,?)`, 'release-' + suffix, '101', version, target, actor, stage, JSON.stringify({ ...data, version, stage, ...patch }), now, now);
     // One record per state that has to read differently: a failed step, an unconfirmed write, a draft waiting on a person,
     // and a release that needed nothing from anyone.
-    f.h.store.run('UPDATE project_releases SET stage=?,data=? WHERE id=?', 'failed', JSON.stringify({ ...data, stage: 'failed', failure_step: 'tagging', error: 'release_tag_create_failed', detail: '同名标签已存在，未移动或删除。' }), id);
-    seed('write-unknown', 'v1.2.4', 'write_unknown', { failure_step: 'publishing', error: null, detail: '' });
-    seed('draft', 'v1.2.5', 'draft', { failure_step: null, error: null, detail: '', body: 'notes' });
-    seed('published', 'v1.2.6', 'published', { failure_step: null, error: null, detail: '已由仓库工作流／外部操作发布' });
+    await seed(f.h.store, 'UPDATE project_releases SET stage=?,data=? WHERE id=?', 'failed', JSON.stringify({ ...data, stage: 'failed', failure_step: 'tagging', error: 'release_tag_create_failed', detail: '同名标签已存在，未移动或删除。' }), id);
+    await insert('write-unknown', 'v1.2.4', 'write_unknown', { failure_step: 'publishing', error: null, detail: '' });
+    await insert('draft', 'v1.2.5', 'draft', { failure_step: null, error: null, detail: '', body: 'notes' });
+    await insert('published', 'v1.2.6', 'published', { failure_step: null, error: null, detail: '已由仓库工作流／外部操作发布' });
     await login(page, f);
     const list = page.locator('.release-overview');
     await expect(list).toHaveCount(1);

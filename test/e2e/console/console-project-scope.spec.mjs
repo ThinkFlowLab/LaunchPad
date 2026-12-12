@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 async function fixture() {
   const h = await harness();
   const { admin, password } = await setup(h), a = await account(admin);
@@ -199,7 +200,7 @@ test('全部项目的新建任务使用搜索选择，项目草稿各自保留',
 
 test('任务详情读取成功后使用所属项目并记住范围', async ({ page }) => {
   const { h, password } = await fixture();
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('scope-detail','202','review.issue','failed','范围详情','model')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES('scope-detail','202','review.issue','failed','范围详情','model')");
   try {
     await login(page, h, password, '#/tasks/scope-detail');
     await expect(page.locator('#task-view')).toBeVisible();

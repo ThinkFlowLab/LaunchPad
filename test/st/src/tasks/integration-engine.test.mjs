@@ -8,7 +8,7 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomBytes} from 'node:crypto';
-import {fixtureStore} from '../../../fixtures/database-fixture.mjs';
+import { openStore, seed, seedRoleHead } from '../../../fixtures/store.mjs';
 import {LocalManager} from '../../../../dist/projects/local-manager.js';
 import {TaskEngine} from '../../../../dist/agent/engine.js';
 import {Workspace} from '../../../../dist/agent/workspace.js';
@@ -25,6 +25,7 @@ import {acceptanceFixture} from '../../../fixtures/acceptance-fixture.mjs';
 import {scriptedHarnesses} from '../../../fixtures/scripted-roles.mjs';
 import {randomWorkspaceId} from '../../../fixtures/helpers.mjs';
 import {replyChatCompletion} from '../../../fixtures/openai-sse.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const toolCall=(name,args)=>({role:'assistant',content:null,tool_calls:[{id:randomBytes(8).toString('hex'),type:'function',function:{name,arguments:JSON.stringify(args)}}]});
 export async function fixture(t,mode='clean',options={}){
@@ -90,25 +91,25 @@ export async function fixture(t,mode='clean',options={}){
   }
   return send({},404);
  }catch(e){res.writeHead(500);res.end(JSON.stringify({message:e.message}));}});server.listen(0,'127.0.0.1');await once(server,'listening');const endpoint='http://127.0.0.1:'+server.address().port;
- const s=fixtureStore(join(root,'control.sqlite'),key);t.after(()=>{s.close();server.closeAllConnections();server.close();});
- s.run('INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');s.run("INSERT INTO repositories VALUES('101','fixture/project','10','account')");
- s.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',endpoint+'/v1','fixture',s.secrets.seal({value:'fixture-model-key'},'model:m'),'');
- s.run("INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
- s.run("INSERT INTO settings VALUES('roles:101',?)",JSON.stringify({enabled:true,harnesses:scriptedHarnesses(),roles:[]}));
+ const s=await openStore(join(root,'control.sqlite'),key);t.after(()=>{s.close();server.closeAllConnections();server.close();});
+ await seed(s, 'INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,?,?,?)','account','fixture','bot_account',null,s.secrets.seal({token:'fixture-token-for-GitHub'},'account:account'),'');await seed(s, "INSERT INTO repositories VALUES('101','fixture/project','10','account')");
+ await seed(s, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)','m','101',endpoint+'/v1','fixture',s.secrets.seal({value:'fixture-model-key'},'model:m'),'');
+ await seed(s, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled) VALUES('101','m',1,1)");
+ await seedRoleHead(s, '101', {enabled:true,harnesses:scriptedHarnesses(),roles:[]});
  const workspaceId=randomWorkspaceId(),input={object_hash:null,base_branch:'main',snapshot_sha:base,snapshot_tree:treeA,source_tree:treeA,request:'Keep bounded totals and preserve all features.',context:{implementation_goal:'Keep bounded totals and preserve all features.'}};
- s.run("INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,head_sha,created_at) VALUES('t','101','task.request',7,'queued','publish','fixture',?,?,1,?,?)",JSON.stringify(input),workspaceId,base,new Date().toISOString());
- const records=new TaskRecords(s);records.contract('t',{goal:'Keep bounded totals and preserve all features.',scope:['fixture'],criteria:['No feature lost; bounded total'],endpoint:'reviewable_pull_request'});
- s.run("UPDATE tasks SET input=? WHERE id='t'",JSON.stringify({...input,contract:records.get('t').contract}));
- setGrant(s,s.get("SELECT * FROM tasks WHERE id='t'"),['pull_request'],'user:operator','Allow PR delivery');
+ await seed(s, "INSERT INTO tasks(id,repository_id,kind,object_number,status,phase,summary,input,workspace_id,generation,head_sha,created_at) VALUES('t','101','task.request',7,'queued','publish','fixture',?,?,1,?,?)",JSON.stringify(input),workspaceId,base,new Date().toISOString());
+ const records=new TaskRecords(s);await records.contract('t',{goal:'Keep bounded totals and preserve all features.',scope:['fixture'],criteria:['No feature lost; bounded total'],endpoint:'reviewable_pull_request'});
+ await seed(s, "UPDATE tasks SET input=? WHERE id='t'",JSON.stringify({...input,contract:(await records.get('t')).contract}));
+ await setGrant(s,copyGet(s, "SELECT * FROM tasks WHERE id='t'"),['pull_request'],'user:operator','Allow PR delivery');
  const manager=new LocalManager('101',computer);await manager.call('PUT','/v1/projects/101');
- const task=s.get("SELECT * FROM tasks WHERE id='t'"),space=new Workspace(s,manager,task,new Redactor(),async()=>{},()=>{}),gh=new GitHub(s,s.get("SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},endpoint);await gh.connect(true);
+ const task=copyGet(s, "SELECT * FROM tasks WHERE id='t'"),space=new Workspace(s,manager,task,new Redactor(),async()=>{},()=>{}),gh=new GitHub(s,copyGet(s, "SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},endpoint);await gh.connect(true);
  const snapshot=await space.prepare(gh,base);await space.write('change-a','a.txt',Buffer.from('2'));
  if(mode==='qa-return')await space.write('conflict-marker','regression.cjs',Buffer.from('<<<<<<< ours\nmodule.exports=1;\n=======\nmodule.exports=2;\n>>>>>>> theirs\n'));
  const candidate=await space.artifact('original-candidate');
  const code={...candidate,files:await space.contents(candidate.files,snapshot.files),source_tree:treeA,snapshot_files:snapshot.files,skipped_files:[],base_sha:base,base_branch:'main',branch:'bot/issue-7-t',owner_task_id:'t',expected_sha:null,pr_number:null,date:new Date().toISOString(),summary:'feature a',test_command:'node check.cjs',validation:{source:'policy',exit_code:0,command:'node check.cjs'}};
- s.run("INSERT INTO bot_branches VALUES('101','bot/issue-7-t','t')");s.run('INSERT INTO development_candidates VALUES(?,?)','t',JSON.stringify(code));
- records.submit('t',[{kind:'code',reference:'task:t:candidate',version:candidate.tree_sha,content:code}],[],{summary:'feature a',test_command:'node check.cjs'});
- const instance=roleInstance(s,task,'dev');s.run('UPDATE role_instances SET sequence=1 WHERE id=?',instance.id);
+ await seed(s, "INSERT INTO bot_branches VALUES('101','bot/issue-7-t','t')");await seed(s, 'INSERT INTO development_candidates VALUES(?,?)','t',JSON.stringify(code));
+ await records.submit('t',[{kind:'code',reference:'task:t:candidate',version:candidate.tree_sha,content:code}],[],{summary:'feature a',test_command:'node check.cjs'});
+ const instance=await roleInstance(s,task,'dev');await seed(s, 'UPDATE role_instances SET sequence=1 WHERE id=?',instance.id);
  // Another PR advances main before this task publishes. The old fence rejected even this PR creation.
  const changes=['clean','qa-return'].includes(mode)?{'other.txt':'independent feature'}:mode==='conflict'?{'a.txt':'3'}:{'b.txt':'2'};
  const treeB=makeTree(changes,treeA);main=git(['commit-tree',treeB,'-p',base],'other feature\n');git(['update-ref','refs/heads/main',main]);
@@ -117,105 +118,104 @@ export async function fixture(t,mode='clean',options={}){
 }
 
 test('a model-phase restart with a pending integration uses one no_changes source identity',async t=>{
- const h=await fixture(t,'unchanged'),task=h.s.get("SELECT * FROM tasks WHERE id='t'"),snapshot=await h.space.artifact('before-crash');
+ const h=await fixture(t,'unchanged'),task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),snapshot=await h.space.artifact('before-crash');
  const input={...JSON.parse(task.input),snapshot_sha:h.main,snapshot_tree:snapshot.tree_sha,source_tree:snapshot.tree_sha,integration:{id:'fixture',state:'applied',target_base:h.main}};
- h.s.run("UPDATE tasks SET phase='model',input=? WHERE id='t'",JSON.stringify(input));
+ await seed(h.s, "UPDATE tasks SET phase='model',input=? WHERE id='t'",JSON.stringify(input));
  // A checkpoint changes the persisted integration to pending. A process restart retains phase=model.
  await checkpoint(h.s,{...task,input:JSON.stringify(input)},h.space);
- assert.equal(JSON.parse(h.s.get("SELECT input FROM tasks WHERE id='t'").input).integration.state,'pending');
- assert.notEqual(task.head_sha,h.main);h.engine.tick();await Promise.all(h.engine.active.values());
- const result=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(result.status,'completed',JSON.stringify(result));
- const role=latestRoleCandidate(h.s,'t'),delivery=deliveryCandidate(new TaskRecords(h.s).get('t').candidate);
+ assert.equal(JSON.parse(copyGet(h.s, "SELECT input FROM tasks WHERE id='t'").input).integration.state,'pending');
+ assert.notEqual(task.head_sha,h.main);await h.engine.tick();await Promise.all(h.engine.active.values());
+ const result=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");assert.equal(result.status,'completed',JSON.stringify(result));
+ const role=await latestRoleCandidate(h.s,'t'),delivery=deliveryCandidate((await new TaskRecords(h.s).get('t')).candidate);
  assert.equal(role.kind,'no_changes');assert.equal(role.source_ref,'commit:'+task.head_sha);
  assert.equal(delivery.source_ref,role.source_ref);assert.equal(candidateKey(delivery),candidateKey(role));
  assert.equal(h.counts().branchWrites,0);assert.equal(h.counts().qaCalls,1);
 });
 // Explicitly requested revalidation remains available; a main advance alone no longer requests it.
 async function revalidate(h,actor,head,method='merge'){
- const task=h.s.get("SELECT * FROM tasks WHERE id='t'");authorizeMerge(h.s,task,actor,head,method);
- const ref=traceEvent(h.s,'t','version_reference',{purpose:'current_main',commit_sha:h.main,repository_id:'101'});
+ const task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");await authorizeMerge(h.s,task,actor,head,method);
+ const ref=await traceEvent(h.s,'t','version_reference',{purpose:'current_main',commit_sha:h.main,repository_id:'101'});
  const result=await h.engine.api(actor,'POST',new URL('http://local/api/tasks/t/integrate'),{base_ref:ref,reason:'Explicitly verify combined behavior before delivery'});
  return {...result,merged:false};
 }
 
 for(const mode of ['clean','conflict','semantic'])test(`full engine ${mode}: stale-base publication, integration, fresh QA and authorized merge`,async t=>{
- const h=await fixture(t,mode);h.engine.tick();await Promise.all(h.engine.active.values());
- let task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify({status:task.status,error_code:task.error_code}));assert.equal(h.counts().puts,0);
+ const h=await fixture(t,mode);await h.engine.tick();await Promise.all(h.engine.active.values());
+ let task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify({status:task.status,error_code:task.error_code}));assert.equal(h.counts().puts,0);
  h.stalePRBase=true; // GitHub PR metadata deliberately lags the live default-branch ref.
  const before=h.counts().modelCalls,result=await revalidate(h,{id:'operator',role:'super_admin',repositories:[]},JSON.parse(task.result).sha,'squash');
  assert.equal(result.status,'integrating');assert.equal(result.merged,false);
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
- task=h.s.get("SELECT * FROM tasks WHERE id='t'");
- if(mode==='semantic'&&task.status==='queued'){h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");}
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());
+ task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
+ if(mode==='semantic'&&task.status==='queued'){await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");}
  assert.ok(['completed','pr_opened'].includes(task.status),JSON.stringify({status:task.status,error_code:task.error_code}));
- if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),h.s.all("SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),h.s.all('SELECT id,role,sequence FROM role_instances'));
+ if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),copyAll(h.s, "SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),copyAll(h.s, 'SELECT id,role,sequence FROM role_instances'));
  if(mode==='clean')assert.equal(h.counts().modelCalls,before,'clean integration should not ask the developer to reimplement');
- else{assert.equal(h.s.get('SELECT sequence FROM role_instances WHERE id=?',h.dev).sequence,2);assert.ok(h.counts().modelCalls>before);}
+ else{assert.equal(copyGet(h.s, 'SELECT sequence FROM role_instances WHERE id=?',h.dev).sequence,2);assert.ok(h.counts().modelCalls>before);}
  assert.equal(h.counts().qaCalls,mode==='semantic'?3:2,'new integrated candidate needs fresh QA');
- h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging?.values()||[]);
- assert.equal(h.counts().puts,1);assert.equal(h.s.get("SELECT count(*) n FROM task_history WHERE type='repository_evolved'").n,1);
- if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),h.s.all("SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),h.s.all('SELECT id,role,sequence FROM role_instances'));
+ await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();await Promise.all(h.engine.merging?.values()||[]);
+ assert.equal(h.counts().puts,1);assert.equal(copyGet(h.s, "SELECT count(*) n FROM task_history WHERE type='repository_evolved'").n,1);
+ if(process.env.DEBUG_INTEGRATION)console.error(mode,h.counts(),copyAll(h.s, "SELECT data FROM task_history WHERE type IN ('integration_result','integration_validation')").map(r=>JSON.parse(r.data)),copyAll(h.s, 'SELECT id,role,sequence FROM role_instances'));
  if(mode==='clean')assert.equal(h.git(['show',h.main+':other.txt']),'independent feature');
  if(mode==='semantic')assert.equal(h.git(['show',h.main+':b.txt']),'2');
- assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,'merged');
+ assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,'merged');
 });
 
 test('QA return after an existing PR resumes Manager/Dev and updates that PR before merging',async t=>{
- const h=await fixture(t,'qa-return');h.engine.tick();await Promise.all(h.engine.active.values());
- const original=h.s.get("SELECT * FROM tasks WHERE id='t'"),first=JSON.parse(original.result);
+ const h=await fixture(t,'qa-return');await h.engine.tick();await Promise.all(h.engine.active.values());
+ const original=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),first=JSON.parse(original.result);
  await revalidate(h,{id:'operator',role:'super_admin',repositories:[]},first.sha);
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
- const returned=h.s.get("SELECT * FROM tasks WHERE id='t'");
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());
+ const returned=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
  assert.equal(returned.status,'queued');assert.notEqual(returned.error_code,'acceptance_publication_changed');assert.equal(h.counts().puts,0);
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
- const repaired=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.ok(['completed','pr_opened'].includes(repaired.status),JSON.stringify({status:repaired.status,error_code:repaired.error_code}));
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());
+ const repaired=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");assert.ok(['completed','pr_opened'].includes(repaired.status),JSON.stringify({status:repaired.status,error_code:repaired.error_code}));
  assert.equal(JSON.parse(repaired.result).pr_number,first.pr_number);assert.notEqual(JSON.parse(repaired.result).sha,first.sha);
- assert.equal(h.counts().qaCalls,3);assert.ok(h.counts().modelCalls>0);assert.equal(h.s.get('SELECT count(*) n FROM bot_pull_requests').n,1);
- h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging.values());
+ assert.equal(h.counts().qaCalls,3);assert.ok(h.counts().modelCalls>0);assert.equal(copyGet(h.s, 'SELECT count(*) n FROM bot_pull_requests').n,1);
+ await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();await Promise.all(h.engine.merging.values());
  assert.equal(h.counts().puts,1);assert.equal(h.git(['show',h.main+':other.txt']),'independent feature');
  assert.equal(h.git(['show',h.main+':regression.cjs']),'module.exports=1;');
 });
 
 for(const decision of ['continue_retry','investigate'])test(`three failed CI integrations notify Manager, which can ${decision}`,async t=>{
- const h=await fixture(t,'clean',{failedChecks:3,retryDecision:decision});h.engine.tick();await Promise.all(h.engine.active.values());
+ const h=await fixture(t,'clean',{failedChecks:3,retryDecision:decision});await h.engine.tick();await Promise.all(h.engine.active.values());
  // Three actual failed CI attempts; a main advance adds no extra execution.
  for(let attempt=0;attempt<3;attempt++){
-  const task=h.s.get("SELECT * FROM tasks WHERE id='t'");
+  const task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
   const result=await h.engine.api({id:'operator',role:'super_admin',repositories:[]},'POST',new URL('http://local/api/tasks/t/merge'),{expected_sha:JSON.parse(task.result).sha,merge_method:'merge'});
-  assert.equal(result.status,'integrating');h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
+  assert.equal(result.status,'integrating');await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());
  }
- const reports=h.s.all("SELECT data FROM task_history WHERE type='retry_report'").map(r=>JSON.parse(r.data));assert.deepEqual(reports.map(r=>r.count),[3]);
- const decided=h.s.get("SELECT data FROM task_history WHERE type='retry_decision'");assert.equal(JSON.parse(decided.data).action,decision);
- const task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.ok(['completed','pr_opened'].includes(task.status),JSON.stringify({status:task.status,error_code:task.error_code}));
- assert.equal(h.s.get("SELECT sequence FROM role_instances WHERE id=?",h.dev).sequence,decision==='investigate'?2:1);
- h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging.values());assert.equal(h.counts().puts,1);
+ const reports=copyAll(h.s, "SELECT data FROM task_history WHERE type='retry_report'").map(r=>JSON.parse(r.data));assert.deepEqual(reports.map(r=>r.count),[3]);
+ const decided=copyGet(h.s, "SELECT data FROM task_history WHERE type='retry_decision'");assert.equal(JSON.parse(decided.data).action,decision);
+ const task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");assert.ok(['completed','pr_opened'].includes(task.status),JSON.stringify({status:task.status,error_code:task.error_code}));
+ assert.equal(copyGet(h.s, "SELECT sequence FROM role_instances WHERE id=?",h.dev).sequence,decision==='investigate'?2:1);
+ await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();await Promise.all(h.engine.merging.values());assert.equal(h.counts().puts,1);
 });
 
 
 test('an overlapping background merge poll cannot replace or block an integration already requested',async t=>{
- const h=await fixture(t,'clean',{failedChecks:1});h.engine.tick();await Promise.all(h.engine.active.values());
- const task=h.s.get("SELECT * FROM tasks WHERE id='t'"),resume=h.pauseFacts();
+ const h=await fixture(t,'clean',{failedChecks:1});await h.engine.tick();await Promise.all(h.engine.active.values());
+ const task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),resume=h.pauseFacts();
  const initial=h.engine.api({id:'operator',role:'super_admin',repositories:[]},'POST',new URL('http://local/api/tasks/t/merge'),{expected_sha:JSON.parse(task.result).sha,merge_method:'squash'});
  for(let n=0;n<100&&!h.factsEntered;n++)await new Promise(r=>setTimeout(r,10));
- assert.equal(h.factsEntered,true);h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();
+ assert.equal(h.factsEntered,true);await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();
  assert.equal(h.engine.merging.size,1);resume();assert.equal((await initial).status,'integrating');await Promise.all(h.engine.merging.values());
- assert.equal(h.s.get("SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,1);
- assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,'integrating');
- assert.equal(h.s.get("SELECT attempt FROM tasks WHERE id='t'").attempt,2);
+ assert.equal(copyGet(h.s, "SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,1);
+ assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,'integrating');
+ assert.equal(copyGet(h.s, "SELECT attempt FROM tasks WHERE id='t'").attempt,2);
 });
 
 for(const revoked of [false,true])test(`persisted scoped merge intent refreshes current task-write grants (revoked=${revoked})`,async t=>{
- const {identityProjection}=await import('../../../../dist/identity/storage.js');
- const h=await fixture(t,'clean');h.engine.tick();await Promise.all(h.engine.active.values());
- h.s.run("INSERT INTO users VALUES('member','member','fixture-password-hash','project_admin',1)");identityProjection(h.s);
- h.s.run("INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant','member','github.com:10','101','project','project_admin',?,'explicit','manual','fixture',?)",JSON.stringify(['tasks.read','tasks.write']),Date.now());
- const operator={id:'member',role:'project_admin',repositories:['101'],context:(await import('../../../../dist/identity/authorization.js')).resolvePrincipalActor(h.s,'member','github.com:10','101')},task=h.s.get("SELECT * FROM tasks WHERE id='t'");
+ const h=await fixture(t,'clean');await h.engine.tick();await Promise.all(h.engine.active.values());
+ await seed(h.s, "INSERT INTO users VALUES('member','member','fixture-password-hash','project_admin',1)");
+ await seed(h.s, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant','member','github.com:10','101','project','project_admin',?,'explicit','manual','fixture',?)",JSON.stringify(['tasks.read','tasks.write']),Date.now());
+ const operator={id:'member',role:'project_admin',repositories:['101'],context:(await import('../../../../dist/identity/authorization.js')).resolvePrincipalActor(h.s,'member','github.com:10','101')},task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
  await revalidate(h,operator,JSON.parse(task.result).sha,'squash');
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());
- if(revoked)h.s.run("UPDATE scoped_grants SET revoked_at=? WHERE id='grant'",Date.now());
- h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging.values());
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());
+ if(revoked)await seed(h.s, "UPDATE scoped_grants SET revoked_at=? WHERE id='grant'",Date.now());
+ await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();await Promise.all(h.engine.merging.values());
  assert.equal(h.counts().puts,revoked?0:1);
- assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,revoked?'blocked':'merged');
+ assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,revoked?'blocked':'merged');
 });
 
 for(const kind of ['task.request','task.development'])test(`${kind} preserves the integrated tree and carries merge intent through fresh QA and PR update`,async t=>{
@@ -229,70 +229,70 @@ for(const kind of ['task.request','task.development'])test(`${kind} preserves th
    return toolCall(submitName,{summary:'Verified the integrated candidate while preserving main changes',change_title:'Preserve the integrated candidate and main changes',artifacts:[],evidence:[],unknowns:[],test_command:'node check.cjs'});
   },
  });
- if(kind==='task.development'){const {roleApi}=await import('../../../../dist/roles/api.js'),{roleConfiguration}=await import('../../../../dist/roles/definition.js');roleApi(h.s,{id:'operator',role:'super_admin',repositories:[]},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:roleConfiguration(h.s,'101').revision,enabled:true,controller:{role:'manager',entries:{development:true,request:false,review:true,actions:true}}});}
- const {requestPolicyHash}=await import('../../../../dist/tasks/pull-request.js'),{setGrant}=await import('../../../../dist/tasks/grants.js');const records=new TaskRecords(h.s),row=h.s.get("SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data);
- h.s.run("UPDATE tasks SET kind=?,object_number=NULL,input=? WHERE id='t'",kind,JSON.stringify({...JSON.parse(row.input),request:'Preserve both features',contract:records.get('t').contract}));
- if(kind==='task.development')h.s.run("DELETE FROM task_write_grants WHERE task_id='t'");
- if(kind==='task.request')setGrant(h.s,h.s.get("SELECT * FROM tasks WHERE id='t'"),['pull_request'],'user:operator','Allow PR delivery');
- const candidate=records.submit('t',[{kind:'code',reference:'task:t:candidate',version:code.tree_sha,content:code}],[],{summary:'Accepted original candidate'});records.stage('t',candidate.id,candidate.revision,verdict,undefined,{policy_hash:requestPolicyHash(h.s,h.s.get("SELECT * FROM tasks WHERE id='t'"))});
- h.engine.tick();await Promise.all(h.engine.active.values());let task=h.s.get("SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify({status:task.status,error_code:task.error_code}));const oldHead=JSON.parse(task.result).sha;
+ if(kind==='task.development'){const {roleApi}=await import('../../../../dist/roles/api.js'),{liveRoleConfiguration}=await import('../../../../dist/roles/definition.js');await roleApi(h.s,{id:'operator',role:'super_admin',repositories:[]},'PUT',new URL('http://local/api/repositories/101/roles'),{expected_revision:(await liveRoleConfiguration(h.s, '101')).revision,enabled:true,controller:{role:'manager',entries:{development:true,request:false,review:true,actions:true}}});}
+ const {requestPolicyHash}=await import('../../../../dist/tasks/pull-request.js'),{setGrant}=await import('../../../../dist/tasks/grants.js');const records=new TaskRecords(h.s),row=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(copyGet(h.s, "SELECT data FROM development_candidates WHERE task_id='t'").data);
+ await seed(h.s, "UPDATE tasks SET kind=?,object_number=NULL,input=? WHERE id='t'",kind,JSON.stringify({...JSON.parse(row.input),request:'Preserve both features',contract:(await records.get('t')).contract}));
+ if(kind==='task.development')await seed(h.s, "DELETE FROM task_write_grants WHERE task_id='t'");
+ if(kind==='task.request')await setGrant(h.s,copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),['pull_request'],'user:operator','Allow PR delivery');
+ const candidate=await records.submit('t',[{kind:'code',reference:'task:t:candidate',version:code.tree_sha,content:code}],[],{summary:'Accepted original candidate'});await records.stage('t',candidate.id,candidate.revision,verdict,undefined,{policy_hash:await requestPolicyHash(h.s,copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"))});
+ await h.engine.tick();await Promise.all(h.engine.active.values());let task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");assert.equal(task.status,'pr_opened',JSON.stringify({status:task.status,error_code:task.error_code}));const oldHead=JSON.parse(task.result).sha;
  const request=await revalidate(h,{id:'operator',role:'super_admin',repositories:[]},oldHead);assert.equal(request.status,'integrating');
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");
- if(task.status==='queued'){h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");}
- assert.equal(task.status,'pr_opened',JSON.stringify(h.s.all("SELECT type,data FROM task_history WHERE type IN ('retry_failure','checkpoint_fault')")));
- const result=JSON.parse(task.result);assert.notEqual(result.sha,oldHead);assert.equal(h.git(['show',result.sha+':other.txt']),'independent feature');assert.equal(h.git(['show',result.sha+':a.txt']),'2');assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,'waiting');assert.ok(h.s.get("SELECT id FROM task_history WHERE type='integration_result'"));assert.ok(h.s.get("SELECT id FROM task_history WHERE type='merge_candidate_revalidated'"));assert.equal(JSON.parse(h.s.get("SELECT data FROM task_history WHERE type='controller_entry' ORDER BY id DESC LIMIT 1").data).entry,kind==='task.development'?'development':'request');
- h.s.run('UPDATE task_merge_requests SET next_run_at=0');h.engine.tick();await Promise.all(h.engine.merging.values());assert.equal(h.counts().puts,1);assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,'merged');
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
+ if(task.status==='queued'){await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");}
+ assert.equal(task.status,'pr_opened',JSON.stringify(copyAll(h.s, "SELECT type,data FROM task_history WHERE type IN ('retry_failure','checkpoint_fault')")));
+ const result=JSON.parse(task.result);assert.notEqual(result.sha,oldHead);assert.equal(h.git(['show',result.sha+':other.txt']),'independent feature');assert.equal(h.git(['show',result.sha+':a.txt']),'2');assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,'waiting');assert.ok(copyGet(h.s, "SELECT id FROM task_history WHERE type='integration_result'"));assert.ok(copyGet(h.s, "SELECT id FROM task_history WHERE type='merge_candidate_revalidated'"));assert.equal(JSON.parse(copyGet(h.s, "SELECT data FROM task_history WHERE type='controller_entry' ORDER BY id DESC LIMIT 1").data).entry,kind==='task.development'?'development':'request');
+ await seed(h.s, 'UPDATE task_merge_requests SET next_run_at=0');await h.engine.tick();await Promise.all(h.engine.merging.values());assert.equal(h.counts().puts,1);assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,'merged');
 });
 
 
 test('integration replays identical operations but accepts a changed checkpoint within the same attempt',async t=>{
  const {applyIntegration}=await import('../../../../dist/tasks/integration.js');
- const h=await fixture(t,'clean'),task=h.s.get("SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data);
+ const h=await fixture(t,'clean'),task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),code=JSON.parse(copyGet(h.s, "SELECT data FROM development_candidates WHERE task_id='t'").data);
  const integration={id:'checkpoint-retry',state:'pending',source_workspace_id:task.workspace_id,sha:code.local_sha,tree_sha:code.tree_sha,base_tree:code.source_tree};
- const target={...task,attempt:task.attempt+1,workspace_id:randomWorkspaceId()};h.s.run("UPDATE tasks SET workspace_id=?,attempt=? WHERE id='t'",target.workspace_id,target.attempt);
- const space=new Workspace(h.s,h.manager,target,new Redactor(),async()=>{},()=>{}),gh=new GitHub(h.s,h.s.get("SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},h.endpoint);await gh.connect(true);await space.prepare(gh,task.head_sha);
+ const target={...task,attempt:task.attempt+1,workspace_id:randomWorkspaceId()};await seed(h.s, "UPDATE tasks SET workspace_id=?,attempt=? WHERE id='t'",target.workspace_id,target.attempt);
+ const space=new Workspace(h.s,h.manager,target,new Redactor(),async()=>{},()=>{}),gh=new GitHub(h.s,copyGet(h.s, "SELECT * FROM repositories WHERE id='101'"),new Redactor(),async()=>{},h.endpoint);await gh.connect(true);await space.prepare(gh,task.head_sha);
  const first=await applyIntegration(h.s,target,space,task.head_sha,integration);
  assert.equal((await applyIntegration(h.s,target,space,task.head_sha,integration)).result_ref!==undefined,true);
- h.s.run("UPDATE tasks SET input=? WHERE id='t'",JSON.stringify({...JSON.parse(task.input),integration:first}));
+ await seed(h.s, "UPDATE tasks SET input=? WHERE id='t'",JSON.stringify({...JSON.parse(task.input),integration:first}));
  await space.write('repair-checkpoint','repair.txt',Buffer.from('retained progress'));
  await checkpoint(h.s,target,space);
- const next=JSON.parse(h.s.get("SELECT input FROM tasks WHERE id='t'").input).integration;
+ const next=JSON.parse(copyGet(h.s, "SELECT input FROM tasks WHERE id='t'").input).integration;
  assert.equal(next.state,'pending');assert.notEqual(next.tree_sha,integration.tree_sha);
  await applyIntegration(h.s,target,space,task.head_sha,next);
  const file=await space.call('read-retained-repair',{type:'workspace_read',path:'repair.txt'});assert.equal(file.content,'retained progress');
- assert.equal(h.s.get("SELECT count(*) n FROM task_tools WHERE json_extract(request,'$.request.type')='workspace_integrate'").n,1);
+ assert.equal(copyGet(h.s, "SELECT count(*) n FROM task_tools WHERE json_extract(request,'$.request.type')='workspace_integrate'").n,1);
 });
 
 
 test('independent PR merges its accepted head after main advances, retaining both changes without reexecution',async t=>{
- const h=await fixture(t,'clean');h.engine.tick();await Promise.all(h.engine.active.values());
- const before=h.counts(),task=h.s.get("SELECT * FROM tasks WHERE id='t'"),head=JSON.parse(task.result).sha;h.stalePRBase=true;
+ const h=await fixture(t,'clean');await h.engine.tick();await Promise.all(h.engine.active.values());
+ const before=h.counts(),task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),head=JSON.parse(task.result).sha;h.stalePRBase=true;
  const merged=await h.engine.api({id:'operator',role:'super_admin',repositories:[]},'POST',new URL('http://local/api/tasks/t/merge'),{expected_sha:head,merge_method:'merge'});
  assert.equal(merged.merged,true);assert.equal(h.counts().modelCalls,before.modelCalls);assert.equal(h.counts().qaCalls,before.qaCalls);
  assert.equal(h.git(['show',h.main+':a.txt']),'2');assert.equal(h.git(['show',h.main+':other.txt']),'independent feature');
- assert.equal(h.s.get("SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,0);
- assert.equal(JSON.parse(h.s.get("SELECT data FROM task_history WHERE type='repository_evolved'").data).head_sha,head);
+ assert.equal(copyGet(h.s, "SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,0);
+ assert.equal(JSON.parse(copyGet(h.s, "SELECT data FROM task_history WHERE type='repository_evolved'").data).head_sha,head);
 });
 
 
 test('a reported Git conflict still requests repair while an ordinary main advance does not',async t=>{
- const h=await fixture(t,'conflict',{mergeable:false});h.engine.tick();await Promise.all(h.engine.active.values());
- const task=h.s.get("SELECT * FROM tasks WHERE id='t'"),head=JSON.parse(task.result).sha;
+ const h=await fixture(t,'conflict',{mergeable:false});await h.engine.tick();await Promise.all(h.engine.active.values());
+ const task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'"),head=JSON.parse(task.result).sha;
  const result=await h.engine.api({id:'operator',role:'super_admin',repositories:[]},'POST',new URL('http://local/api/tasks/t/merge'),{expected_sha:head,merge_method:'merge'});
  assert.equal(result.status,'integrating');assert.equal(h.counts().puts,0);
- assert.equal(JSON.parse(h.s.get("SELECT data FROM task_history WHERE type='integration_requested'").data).reason,'pull_request_conflict');
- assert.equal(h.s.get("SELECT state FROM task_merge_requests WHERE task_id='t'").state,'integrating');
+ assert.equal(JSON.parse(copyGet(h.s, "SELECT data FROM task_history WHERE type='integration_requested'").data).reason,'pull_request_conflict');
+ assert.equal(copyGet(h.s, "SELECT state FROM task_merge_requests WHERE task_id='t'").state,'integrating');
 });
 
 
 test('a legacy SHA fence resumes Manager with retained facts instead of forcing an integration',async t=>{
- const h=await fixture(t,'clean'),saved=h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data,started=[];
- h.s.run("UPDATE tasks SET status='needs_replan',error_code='base_branch_changed' WHERE id='t'");h.engine.run=async id=>{started.push(id);};
- h.engine.tick();await Promise.all(h.engine.active.values());
- assert.deepEqual(started,['t']);assert.equal(h.s.get("SELECT data FROM development_candidates WHERE task_id='t'").data,saved);
- const input=JSON.parse(h.s.get("SELECT input FROM tasks WHERE id='t'").input);assert.equal(input.manager_feedback.code,'base_branch_changed');assert.equal(input.integration,undefined);
- const facts=new TaskRecords(h.s).context('t').facts;assert.equal(facts.recovery_events[0].code,'base_branch_changed');assert.ok(facts.recovery_events[0].ref.startsWith('task_history:'));assert.equal(new TaskRecords(h.s).tool('t','read_task_history',{}).observations.some(x=>x.type==='manager_recovery_queued'),true);
- assert.equal(h.s.get("SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,0);
+ const h=await fixture(t,'clean'),saved=copyGet(h.s, "SELECT data FROM development_candidates WHERE task_id='t'").data,started=[];
+ await seed(h.s, "UPDATE tasks SET status='needs_replan',error_code='base_branch_changed' WHERE id='t'");h.engine.run=async id=>{started.push(id);};
+ await h.engine.tick();await Promise.all(h.engine.active.values());
+ assert.deepEqual(started,['t']);assert.equal(copyGet(h.s, "SELECT data FROM development_candidates WHERE task_id='t'").data,saved);
+ const input=JSON.parse(copyGet(h.s, "SELECT input FROM tasks WHERE id='t'").input);assert.equal(input.manager_feedback.code,'base_branch_changed');assert.equal(input.integration,undefined);
+ const facts=(await new TaskRecords(h.s).context('t')).facts;assert.equal(facts.recovery_events[0].code,'base_branch_changed');assert.ok(facts.recovery_events[0].ref.startsWith('task_history:'));assert.equal((await new TaskRecords(h.s).tool('t','read_task_history',{})).observations.some(x=>x.type==='manager_recovery_queued'),true);
+ assert.equal(copyGet(h.s, "SELECT count(*) n FROM task_history WHERE type='integration_requested'").n,0);
 });
 
 test('publication head divergence preserves candidate and wakes normal Manager to query facts and decide',async t=>{
@@ -305,9 +305,9 @@ test('publication head divergence preserves candidate and wakes normal Manager t
   return toolCall('finish_coordination',{action:'continue',reason:'Read the publication mismatch; investigate before deciding whether to update this branch.'});
  }});
  h.git(['update-ref','refs/heads/bot/issue-7-t',h.main]);
- h.engine.tick();await Promise.all(h.engine.active.values());let task=h.s.get("SELECT * FROM tasks WHERE id='t'");
+ await h.engine.tick();await Promise.all(h.engine.active.values());let task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
  assert.equal(task.status,'retry_wait');assert.equal(task.phase,'prepare');assert.equal(task.error_code,'branch_head_changed');
  const input=JSON.parse(task.input);assert.ok(input.recovery.tree_sha);assert.equal(input.manager_feedback.discovery.tool,'read_publication_context');assert.equal(h.counts().branchWrites,0);
- h.s.run("UPDATE tasks SET next_run_at=0 WHERE id='t'");h.engine.tick();await Promise.all(h.engine.active.values());task=h.s.get("SELECT * FROM tasks WHERE id='t'");
- assert.equal(observed,true,JSON.stringify({status:task.status,phase:task.phase,error:task.error_code,history:h.s.all("SELECT type,data FROM task_history WHERE type IN ('runtime_log','role_assignment_fault','tool_observation') ORDER BY id DESC LIMIT 6")}));assert.equal(task.error_code,'manager_deferred');assert.equal(task.status,'retry_wait');assert.equal(h.counts().branchWrites,0);
+ await seed(h.s, "UPDATE tasks SET next_run_at=0 WHERE id='t'");await h.engine.tick();await Promise.all(h.engine.active.values());task=copyGet(h.s, "SELECT * FROM tasks WHERE id='t'");
+ assert.equal(observed,true,JSON.stringify({status:task.status,phase:task.phase,error:task.error_code,history:copyAll(h.s, "SELECT type,data FROM task_history WHERE type IN ('runtime_log','role_assignment_fault','tool_observation') ORDER BY id DESC LIMIT 6")}));assert.equal(task.error_code,'manager_deferred');assert.equal(task.status,'retry_wait');assert.equal(h.counts().branchWrites,0);
 });

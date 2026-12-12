@@ -35,34 +35,34 @@ export function createManagerServer({ projects, token, assistants = null }) {
       const output = /^\/v1\/projects\/([1-9]\d{0,19})\/output\/([a-f0-9]{48})$/.exec(path);
       const asyncCmd = /^\/v1\/projects\/([1-9]\d{0,19})\/commands(?:\/([a-f0-9]{48})(?:\/(wait|cancel))?)?$/.exec(path);
       let result;
-      if (req.method === 'GET' && path === '/v1/projects') result = projects.list();
+      if (req.method === 'GET' && path === '/v1/projects') result = await projects.list();
       else if (req.method === 'GET' && path === '/v1/defaults') result = await projects.defaultsView();
       else if (req.method === 'GET' && path === '/v1/notes-volumes') result = await projects.notesVolumes();
       else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/notes\/reclaim$/.test(path)) result = await projects.reclaimNotes(path.split('/')[3]);
-      else if (req.method === 'GET' && path === '/v1/storage') result = projects.storage();
+      else if (req.method === 'GET' && path === '/v1/storage') result = await projects.storage();
       else if (req.method === 'POST' && path === '/v1/storage/reclaim') {
-        projects.setRetention(await json(req));
+        await projects.setRetention(await json(req));
         result = await projects.expiry.pass();
         await projects.readingFootprint;
         projects.footprint = null;
         await projects.refreshFootprint(Date.now(), { force: true });
       }
       // The window of the manager's copies of runner-call bodies, set from the control plane's storage settings (#671).
-      else if (req.method === 'PUT' && path === '/v1/storage/retention') result = projects.setRetention(await json(req));
-      else if (req.method === 'PUT' && path === '/v1/storage/scan-schedule') result = projects.setScanSchedule(await json(req));
+      else if (req.method === 'PUT' && path === '/v1/storage/retention') result = await projects.setRetention(await json(req));
+      else if (req.method === 'PUT' && path === '/v1/storage/scan-schedule') result = await projects.setScanSchedule(await json(req));
       else if (req.method === 'PUT' && path === '/v1/defaults') {
         const input = await json(req);
         result = await projects.setDefaults(input);
         if (input?.egress === false) await assistants?.cleanupEgressNetworkIfUnused?.();
       }
-      else if (req.method === 'POST' && path === '/v1/defaults/build/cancel') result = projects.cancelGlobalBuild();
+      else if (req.method === 'POST' && path === '/v1/defaults/build/cancel') result = await projects.cancelGlobalBuild();
       else if (req.method === 'GET' && path === '/v1/precompiled-images') result = await projects.listPrecompiledImages(assistants?.activeImages());
       else if (req.method === 'POST' && path === '/v1/precompiled-images/prune') result = await projects.prunePrecompiledImages(assistants?.activeImages(), { force: true });
-      else if (req.method === 'GET' && path === '/v1/project-tools/mounts') result = projects.activeProjectToolMounts(assistants);
+      else if (req.method === 'GET' && path === '/v1/project-tools/mounts') result = await projects.activeProjectToolMounts(assistants);
       else if (req.method === 'PUT' && /^\/v1\/projects\/[1-9]\d{0,19}\/tools$/.test(path)) {
         const input = await json(req);
         if (Object.keys(input).some(k => k !== 'revision')) throw new ManagerError('invalid_input', 400);
-        result = projects.setToolsRevision(path.split('/')[3], input.revision === undefined ? null : input.revision);
+        result = await projects.setToolsRevision(path.split('/')[3], input.revision === undefined ? null : input.revision);
       }
       else if (req.method === 'POST' && path === '/v1/agent-tools/install-acp') result = await projects.installAcpProduct(await json(req));
       else if (['GET', 'PUT', 'DELETE'].includes(req.method) && /^\/v1\/projects\/[1-9]\d{0,19}\/cli-config$/.test(path)) {
@@ -73,7 +73,7 @@ export function createManagerServer({ projects, token, assistants = null }) {
             : await json(req, 64 * 1024);
         result = await projects.cliConfig(repoId, req.method, bodyInput);
       }
-      else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/build\/cancel$/.test(path)) result = projects.cancelBuild(path.split('/')[3]);
+      else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/build\/cancel$/.test(path)) result = await projects.cancelBuild(path.split('/')[3]);
       else if (req.method === 'GET' && output) result = await projects.output(output[1], output[2], Number(url.searchParams.get('offset') || 0));
       else if (asyncCmd && req.method === 'POST' && !asyncCmd[2]) {
         const input = await json(req, EXECUTE_BODY_LIMIT);
@@ -115,11 +115,11 @@ export function createManagerServer({ projects, token, assistants = null }) {
       else if (req.method === 'PUT' && /^\/v1\/projects\/[1-9]\d{0,19}\/parallel$/.test(path)) {
         const input = await json(req);
         if (Object.keys(input).some(k => k !== 'tasks')) throw new ManagerError('invalid_input', 400);
-        result = projects.parallelism(path.split('/')[3], input.tasks);
+        result = await projects.parallelism(path.split('/')[3], input.tasks);
       } else if (assistants && path.startsWith('/v1/assistant-computers')) {
         // Assistant computers of conversation owners (assistant-computers.mjs, #457).
         const [, , , owner, action] = path.split('/');
-        if (path === '/v1/assistant-computers' && req.method === 'GET') result = assistants.list();
+        if (path === '/v1/assistant-computers' && req.method === 'GET') result = await assistants.list();
         else if (path === '/v1/assistant-computers/settings' && req.method === 'GET') result = await assistants.settingsView();
         else if (path === '/v1/assistant-computers/settings' && req.method === 'PUT') result = await assistants.setSettings(await json(req));
         else if (path === '/v1/assistant-computers/reconcile' && req.method === 'POST') result = await assistants.reconcile(await json(req));
@@ -129,13 +129,13 @@ export function createManagerServer({ projects, token, assistants = null }) {
         else if (req.method === 'DELETE' && !action) result = await assistants.remove(owner);
         else if (req.method === 'POST' && action === 'output') result = await assistants.output(owner,await json(req));
         else if (req.method === 'POST' && action === 'execute') result = await assistants.execute(owner, await json(req, EXECUTE_BODY_LIMIT));
-        else if (req.method === 'POST' && action === 'renew') result = assistants.renew(owner, await json(req));
+        else if (req.method === 'POST' && action === 'renew') result = await assistants.renew(owner, await json(req));
         else if (req.method === 'POST' && action === 'release') result = await assistants.release(owner, await json(req));
         else throw new ManagerError('not_found', 404);
       } else {
         const match = /^\/v1\/projects\/([1-9]\d{0,19})(?:\/(start|stop|reset|delete|execute|configure|refresh))?$/.exec(path);
         if (!match) throw new ManagerError('not_found', 404);
-        if (req.method === 'GET' && !match[2]) result = projects.describe(match[1]);
+        if (req.method === 'GET' && !match[2]) result = await projects.describe(match[1]);
         else if (req.method === 'PUT' && !match[2]) result = await projects.register(match[1]);
         else if (req.method === 'POST' && match[2]) {
           const input = await json(req, match[2] === 'execute' ? EXECUTE_BODY_LIMIT : undefined);

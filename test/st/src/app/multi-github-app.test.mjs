@@ -13,16 +13,17 @@ import { Publisher } from '../../../../dist/github/publisher.js';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { reportMilestone, settleProgress, startProgress } from '../../../../dist/review/progress.js';
 import { recordBasis } from '../../../../dist/dispatch/basis.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
 
 const pem = () => generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
 
-function seedInstallation(store, acc, installationId, repos, options = {}) {
+async function seedInstallation(store, acc, installationId, repos, options = {}) {
   const now = new Date().toISOString();
   const status = options.status ?? 'active';
   const scopePending = options.scopePending ?? false;
   for (const repo of repos) {
-    store.run(
-      `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
+    await seed(store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at,permissions,events,permissions_at)
        VALUES(?,?,?,?,?,?,?,1,?,?,?,?)
        ON CONFLICT(account_id,repository_id) DO UPDATE SET installation_id=excluded.installation_id,full_name=excluded.full_name,
          owner_id=excluded.owner_id,owner_login=excluded.owner_login,private=excluded.private,installed=1,synced_at=excluded.synced_at`,
@@ -40,8 +41,8 @@ function seedInstallation(store, acc, installationId, repos, options = {}) {
     );
   }
   if (acc.type === 'github_app') {
-    const accountRow = store.get('SELECT * FROM accounts WHERE id=?', acc.id);
-    commitInstallationProjection(
+    const accountRow = copyGet(store, 'SELECT * FROM accounts WHERE id=?', acc.id);
+    await commitInstallationProjection(
       store,
       accountRow,
       [{
@@ -64,7 +65,7 @@ function seedInstallation(store, acc, installationId, repos, options = {}) {
       now,
     );
     if (scopePending) {
-      store.run("UPDATE github_installations SET scope_pending=1 WHERE account_id=? AND installation_id=?", acc.id, String(installationId));
+      await seed(store, "UPDATE github_installations SET scope_pending=1 WHERE account_id=? AND installation_id=?", acc.id, String(installationId));
     }
   }
 }
@@ -82,17 +83,17 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
   const appB = await account(admin, { name: 'New App', type: 'github_app', app_id: '202', private_key: pem(), token: undefined });
   const appPending = await account(admin, { name: 'Pending Scope App', type: 'github_app', app_id: '303', private_key: pem(), token: undefined });
   const appSuspended = await account(admin, { name: 'Suspended App', type: 'github_app', app_id: '304', private_key: pem(), token: undefined });
-  h.store.run("INSERT INTO github_actors VALUES(?,'9001','legacy-app[bot]',?)", appA.id, new Date().toISOString());
-  h.store.run("INSERT INTO github_actors VALUES(?,'9002','new-app[bot]',?)", appB.id, new Date().toISOString());
+  await seed(h.store, "INSERT INTO github_actors VALUES(?,'9001','legacy-app[bot]',?)", appA.id, new Date().toISOString());
+  await seed(h.store, "INSERT INTO github_actors VALUES(?,'9002','new-app[bot]',?)", appB.id, new Date().toISOString());
 
   const repo101 = { id: '101', full_name: 'fixture/project-101', owner_id: '10', owner_login: 'fixture', private: false };
   const repo202 = { id: '202', full_name: 'fixture/project-202', owner_id: '10', owner_login: 'fixture', private: true };
-  seedInstallation(h.store, appA, '701', [repo101, repo202]);
-  seedInstallation(h.store, appB, '702', [repo101, repo202]);
-  seedInstallation(h.store, appPending, '703', [repo101], { scopePending: true });
-  seedInstallation(h.store, appSuspended, '704', [repo101], { status: 'suspended' });
+  await seedInstallation(h.store, appA, '701', [repo101, repo202]);
+  await seedInstallation(h.store, appB, '702', [repo101, repo202]);
+  await seedInstallation(h.store, appPending, '703', [repo101], { scopePending: true });
+  await seedInstallation(h.store, appSuspended, '704', [repo101], { status: 'suspended' });
   // Suspended installations are marked installed=0 by projection; verify they stay excluded from ready candidates.
-  h.store.run("UPDATE installed_repositories SET installed=0 WHERE account_id=? AND repository_id='101'", appSuspended.id);
+  await seed(h.store, "UPDATE installed_repositories SET installed=0 WHERE account_id=? AND repository_id='101'", appSuspended.id);
 
   // /api/installations exposes available_accounts with readiness flags.
   const list = (await admin('/api/installations')).value.repositories;
@@ -108,8 +109,8 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
   // Explicit account_id selection on initial activation chooses App A for 101 and App B for 202.
   assert.equal((await admin('/api/installations/101/activate', 'POST', { account_id: appA.id })).status, 201);
   assert.equal((await admin('/api/installations/202/activate', 'POST', { account_id: appB.id })).status, 201);
-  assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id, appA.id);
-  assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='202'").account_id, appB.id);
+  assert.equal(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id, appA.id);
+  assert.equal(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='202'").account_id, appB.id);
 
   // Project detail exposes scoped available_accounts to super_admin and project_admin (with config.write),
   // while hiding it from a non-admin reader/member and rejecting their switch requests.
@@ -132,10 +133,9 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
 
   const readerUser = h.client(), readerPassword = testPassword();
   await admin('/api/users', 'POST', { username: 'projreader', password: readerPassword, role: 'project_admin', repository_ids: [] });
-  const readerRow = h.store.get("SELECT id FROM users WHERE username='projreader'");
-  h.store.run("INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','fixture')");
-  h.store.run(
-    "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant-reader-101',?,'github.com:10','101','project','reader','[\"tasks.read\"]','explicit_delegation','independent','test reader',?)",
+  const readerRow = copyGet(h.store, "SELECT id FROM users WHERE username='projreader'");
+  await seed(h.store, "INSERT OR IGNORE INTO tenants(id,github_host,github_account_id,display_name) VALUES('github.com:10','github.com','10','fixture')");
+  await seed(h.store, "INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at) VALUES('grant-reader-101',?,'github.com:10','101','project','reader','[\"tasks.read\"]','explicit_delegation','independent','test reader',?)",
     readerRow.id, Date.now(),
   );
   await readerUser('/api/auth/login', 'POST', { username: 'projreader', password: readerPassword });
@@ -149,19 +149,16 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
 
   // Seed historical records on 101 (policy, public_board_consents/jobs, bot_pull_requests, waiting_permission task, project environment).
   await admin('/api/repositories/101/policy', 'PATCH', { review_enabled: true, review_issue_updates: false, review_pr_discussion: false });
-  h.store.run("INSERT INTO public_board_consents VALUES(?,'101')", appA.id);
-  h.store.run(
+  await seed(h.store, "INSERT INTO public_board_consents VALUES(?,'101')", appA.id);
+  await seed(h.store,
     "INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,dirty_scopes) VALUES(?,'101',3,3,'/tmp/board-101',0,0,'')",
     appA.id,
   );
-  h.store.run(
+  await seed(h.store,
     "INSERT INTO project_environments(repository_id,generation,state,desired) VALUES('101',4,'ready','ready')",
   );
-  h.store.run(
-    "INSERT INTO bot_pull_requests VALUES('101',15,'55515','9001','101','bot/issue-15','a'.repeat(40),'task-old',1)".replace("'a'.repeat(40)", `'${'a'.repeat(40)}'`),
-  );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('task-wait','101','review.issue','waiting_permission','old wait','{}',1,'2026-01-01','2026-01-01')",
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',15,'55515','9001','101','bot/issue-15','a'.repeat(40),'task-old',1)".replace("'a'.repeat(40)", `'${'a'.repeat(40)}'`));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('task-wait','101','review.issue','waiting_permission','old wait','{}',1,'2026-01-01','2026-01-01')",
   );
 
   // Refuses switch to pending-scope installation, suspended installation, same account, or while a task is actively running.
@@ -169,13 +166,12 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
   assert.equal((await admin('/api/repositories/101/account', 'PATCH', { account_id: appSuspended.id })).value.error, 'target_account_not_installed');
   assert.equal((await admin('/api/repositories/101/account', 'PATCH', { account_id: appA.id })).value.error, 'account_unchanged');
 
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('task-run','101','review.issue','running','active','{}',2,'2026-01-01','2026-01-01')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES('task-run','101','review.issue','running','active','{}',2,'2026-01-01','2026-01-01')",
   );
   const blockedByRunning = await admin('/api/repositories/101/account', 'PATCH', { account_id: appB.id });
   assert.equal(blockedByRunning.status, 409);
   assert.equal(blockedByRunning.value.error, 'project_has_running_tasks');
-  h.store.run("UPDATE tasks SET status='completed' WHERE id='task-run'");
+  await seed(h.store, "UPDATE tasks SET status='completed' WHERE id='task-run'");
 
   // Perform lossless switch 101: appA -> appB (while waiting_permission task still exists — allowed!).
   const switched = await admin('/api/repositories/101/account', 'PATCH', { account_id: appB.id });
@@ -186,17 +182,17 @@ test('multi-App candidate discovery, explicit start selection, lossless single s
   assert.deepEqual(switched.value.mention_names, ['bot', 'agent-ci-infra-bot', 'new-app']);
 
   // Verify database state: repositories updated, public_board migrated, all history & environment preserved, audit written.
-  assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id, appB.id);
-  assert.equal(h.store.get("SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appA.id).n, 0);
-  assert.equal(h.store.get("SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appB.id).n, 1);
-  const migratedJob = h.store.get("SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appB.id);
+  assert.equal(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id, appB.id);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appA.id).n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appB.id).n, 1);
+  const migratedJob = copyGet(h.store, "SELECT * FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appB.id);
   assert.equal(migratedJob.active_path, '/tmp/board-101');
-  assert.equal(h.store.get("SELECT count(*) n FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appA.id).n, 0);
-  assert.equal(publishedRepositories(h.store).find(r => String(r.repository_id) === '101').account_id, appB.id);
-  assert.equal(h.store.get("SELECT generation FROM project_environments WHERE repository_id='101'").generation, 4);
-  assert.equal(h.store.get("SELECT author_id FROM bot_pull_requests WHERE repository_id='101' AND number=15").author_id, '9001');
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 2);
-  const auditRow = h.store.get("SELECT action,resource_id,repository_id FROM audit WHERE action='repository.account_switched' ORDER BY rowid DESC LIMIT 1");
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appA.id).n, 0);
+  assert.equal((await publishedRepositories(h.store)).find(r => String(r.repository_id) === '101').account_id, appB.id);
+  assert.equal(copyGet(h.store, "SELECT generation FROM project_environments WHERE repository_id='101'").generation, 4);
+  assert.equal(copyGet(h.store, "SELECT author_id FROM bot_pull_requests WHERE repository_id='101' AND number=15").author_id, '9001');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE repository_id='101'").n, 2);
+  const auditRow = (await auditGet(h.store, "SELECT action,resource_id,repository_id FROM audit WHERE action='repository.account_switched' ORDER BY rowid DESC LIMIT 1"));
   assert.deepEqual({ ...auditRow }, { action: 'repository.account_switched', resource_id: `${appA.id} -> ${appB.id}`, repository_id: '101' });
 
   // Adaptive mentions take effect immediately on webhooks after switch!
@@ -233,17 +229,17 @@ test('atomic batch migration rolls back on any blocked repo, handles board PK co
   const appNew = await account(admin, { name: 'Target App', type: 'github_app', app_id: '502', private_key: pem(), token: undefined });
   const repo1 = { id: '101', full_name: 'fixture/one', owner_id: '10', owner_login: 'fixture', private: false };
   const repo2 = { id: '202', full_name: 'fixture/two', owner_id: '10', owner_login: 'fixture', private: false };
-  seedInstallation(h.store, appOld, '801', [repo1, repo2]);
-  seedInstallation(h.store, appNew, '802', [repo1]); // Only repo1 installed on appNew initially.
+  await seedInstallation(h.store, appOld, '801', [repo1, repo2]);
+  await seedInstallation(h.store, appNew, '802', [repo1]); // Only repo1 installed on appNew initially.
 
   assert.equal((await admin('/api/installations/101/activate', 'POST', { account_id: appOld.id })).status, 201);
   assert.equal((await admin('/api/installations/202/activate', 'POST', { account_id: appOld.id })).status, 201);
 
   // Seed conflicting public_board_consents & public_board_jobs rows on BOTH old and new accounts for repo 101.
-  h.store.run("INSERT INTO public_board_consents VALUES(?,'101')", appOld.id);
-  h.store.run("INSERT INTO public_board_consents VALUES(?,'101')", appNew.id);
-  h.store.run("INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path) VALUES(?,'101',2,2,'/tmp/old-snap')", appOld.id);
-  h.store.run("INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path) VALUES(?,'101',1,0,NULL)", appNew.id);
+  await seed(h.store, "INSERT INTO public_board_consents VALUES(?,'101')", appOld.id);
+  await seed(h.store, "INSERT INTO public_board_consents VALUES(?,'101')", appNew.id);
+  await seed(h.store, "INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path) VALUES(?,'101',2,2,'/tmp/old-snap')", appOld.id);
+  await seed(h.store, "INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path) VALUES(?,'101',1,0,NULL)", appNew.id);
 
   // GET /api/accounts/:id reports full projects and migration_targets readiness.
   const detail = (await admin(`/api/accounts/${appOld.id}`)).value;
@@ -256,22 +252,22 @@ test('atomic batch migration rolls back on any blocked repo, handles board PK co
   const failedBatch = await admin(`/api/accounts/${appOld.id}/migrate-projects`, 'POST', { target_account_id: appNew.id });
   assert.equal(failedBatch.status, 409);
   assert.equal(failedBatch.value.error, 'target_account_not_installed');
-  assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id, appOld.id);
-  assert.equal(h.store.get("SELECT account_id FROM repositories WHERE id='202'").account_id, appOld.id);
+  assert.equal(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='101'").account_id, appOld.id);
+  assert.equal(copyGet(h.store, "SELECT account_id FROM repositories WHERE id='202'").account_id, appOld.id);
 
   // Partial batch migrate of just ['101'] succeeds and resolves public_board_jobs PK conflict preserving active_path!
   const partial = await admin(`/api/accounts/${appOld.id}/migrate-projects`, 'POST', { target_account_id: appNew.id, repository_ids: ['101'] });
   assert.equal(partial.status, 201);
   assert.deepEqual(partial.value.repository_ids, ['101']);
   assert.equal(partial.value.source_remaining_projects, 1);
-  assert.equal(h.store.get("SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appNew.id).active_path, '/tmp/old-snap');
-  assert.equal(h.store.get("SELECT count(*) n FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appOld.id).n, 0);
+  assert.equal(copyGet(h.store, "SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appNew.id).active_path, '/tmp/old-snap');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appOld.id).n, 0);
 
   // Old account still has repo 202 -> DELETE rejected.
   assert.equal((await admin(`/api/accounts/${appOld.id}`, 'DELETE', { confirm: true })).value.error, 'account_has_projects');
 
   // Install repo 202 on appNew, revoke appNew credentials -> rejected; restore credentials -> migrate remaining succeeds!
-  seedInstallation(h.store, appNew, '802', [repo1, repo2]);
+  await seedInstallation(h.store, appNew, '802', [repo1, repo2]);
   await admin(`/api/accounts/${appNew.id}/credentials/revoke`, 'POST', {});
   assert.equal((await admin(`/api/accounts/${appOld.id}/migrate-projects`, 'POST', { target_account_id: appNew.id })).value.error, 'github_credentials_missing');
   await admin(`/api/accounts/${appNew.id}`, 'PATCH', { private_key: pem() });
@@ -283,8 +279,8 @@ test('atomic batch migration rolls back on any blocked repo, handles board PK co
 
   // Old account now deletes cleanly, and migrated public_board rows survive deletion!
   assert.equal((await admin(`/api/accounts/${appOld.id}`, 'DELETE', { confirm: true })).status, 200);
-  assert.equal(h.store.get("SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appNew.id).n, 1);
-  assert.equal(h.store.get("SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appNew.id).active_path, '/tmp/old-snap');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM public_board_consents WHERE account_id=? AND repository_id='101'", appNew.id).n, 1);
+  assert.equal(copyGet(h.store, "SELECT active_path FROM public_board_jobs WHERE account_id=? AND repository_id='101'", appNew.id).active_path, '/tmp/old-snap');
 });
 
 test('InstallationSync persists GitHub App slug into github_actors before any task runs', async t => {
@@ -303,7 +299,7 @@ test('InstallationSync persists GitHub App slug into github_actors before any ta
   const sync = new InstallationSync(h.store, `http://127.0.0.1:${server.address().port}`);
   await sync.sync(app.id);
 
-  const actor = h.store.get('SELECT actor_id,login FROM github_actors WHERE account_id=?', app.id);
+  const actor = copyGet(h.store, 'SELECT actor_id,login FROM github_actors WHERE account_id=?', app.id);
   assert.deepEqual({ actor_id: actor.actor_id, login: actor.login }, { actor_id: '', login: 'synced-launchpad-app[bot]' });
   const view = (await admin(`/api/accounts/${app.id}`)).value.account;
   assert.equal(view.app_slug, 'synced-launchpad-app');
@@ -345,26 +341,26 @@ test('Onboarding callback, use-app, and refreshApp persist GitHub App slug into 
   const { Onboarding } = await import('../../../../dist/onboarding/service.js');
   const h = await harness(t, undefined, store => ({ onboarding: new Onboarding(store, { githubUrl }) }));
   const { admin } = await setup(h);
-  const adminUser = h.store.get("SELECT id FROM users WHERE role='super_admin'");
+  const adminUser = copyGet(h.store, "SELECT id FROM users WHERE role='super_admin'");
   const state = 'a'.repeat(48), accountId = 'b'.repeat(48), endpointId = 'c'.repeat(48);
-  h.store.run("INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status) VALUES(?,?,?,?,?,'pending')", state, adminUser.id, accountId, endpointId, Date.now() + 60_000);
+  await seed(h.store, "INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status) VALUES(?,?,?,?,?,'pending')", state, adminUser.id, accountId, endpointId, Date.now() + 60_000);
 
   // 1) Manifest callback persists slug into github_actors.
   const cb = await fetch(`${h.admin}/onboarding/github/callback?code=code-123&state=${state}`, { redirect: 'manual' });
   assert.equal(cb.status, 303);
-  assert.equal(h.store.get('SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v1[bot]');
+  assert.equal(copyGet(h.store, 'SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v1[bot]');
 
   // 2) use-app updates github_actors when slug changes.
   appSlug = 'wizard-app-v2';
   const used = await admin('/api/onboarding/use-app', 'POST', { account_id: accountId });
   assert.equal(used.status, 201);
-  assert.equal(h.store.get('SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v2[bot]');
+  assert.equal(copyGet(h.store, 'SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v2[bot]');
 
   // 3) refreshApp updates github_actors when slug changes again.
   appSlug = 'wizard-app-v3';
   const refreshed = await admin('/api/onboarding/app/refresh', 'POST', { account_id: accountId });
   assert.equal(refreshed.status, 201);
-  assert.equal(h.store.get('SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v3[bot]');
+  assert.equal(copyGet(h.store, 'SELECT login FROM github_actors WHERE account_id=?', accountId)?.login, 'wizard-app-v3[bot]');
 });
 
 test('cross-App PATCH 403 falls back to POST and updates comment_id in both Publisher.summary and settleProgress without swallowing real 403 or rate limits', async t => {
@@ -423,39 +419,39 @@ test('cross-App PATCH 403 falls back to POST and updates comment_id in both Publ
 
   const h = await harness(t), { admin } = await setup(h);
   const appB = await account(admin, { name: 'App B', type: 'bot_account' });
-  seedInstallation(h.store, appB, '0', [{ id: '101', full_name: 'fixture/project-101', owner_id: '10', owner_login: 'fixture', private: false }]);
+  await seedInstallation(h.store, appB, '0', [{ id: '101', full_name: 'fixture/project-101', owner_id: '10', owner_login: 'fixture', private: false }]);
   await admin('/api/installations/101/activate', 'POST', { account_id: appB.id });
 
   const makeClient = () => {
-    const gh = new GitHub(h.store, h.store.get("SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, apiUrl);
+    const gh = new GitHub(h.store, copyGet(h.store, "SELECT * FROM repositories WHERE id='101'"), new Redactor(), async () => {}, apiUrl);
     Object.assign(gh, { token: 'ghs_app_b', fullName: 'fixture/project-101', actorId: '2222' });
     return gh;
   };
 
   // 1) Publisher.summary: non-rate-limit 403 on PATCH falls back to POST and updates review_summaries.comment_id.
-  h.store.run("INSERT INTO review_summaries VALUES('101',7,'100',?)", new Date().toISOString());
-  const reviewTaskId = enqueue(h.store, '101', 'review.pr', 7, 'a'.repeat(40), { number: 7 });
+  await h.store.pg.sql`INSERT INTO review_summaries VALUES ('101',7,'100',${new Date().toISOString()})`;
+  const reviewTaskId = await enqueue(h.store, '101', 'review.pr', 7, 'a'.repeat(40), { number: 7 });
   const logs = [];
-  const pub1 = new Publisher(h.store, makeClient(), h.store.get('SELECT * FROM tasks WHERE id=?', reviewTaskId), async () => {}, undefined, e => logs.push(e));
+  const pub1 = new Publisher(h.store, makeClient(), copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', reviewTaskId), async () => {}, undefined, e => logs.push(e));
   const res1 = await pub1.summary('Updated review by App B', 7);
   assert.equal(res1.id, 300);
-  assert.equal(h.store.get("SELECT comment_id FROM review_summaries WHERE repository_id='101' AND object_number=7").comment_id, '300');
+  assert.equal((await h.store.pg.sql`SELECT comment_id FROM review_summaries WHERE repository_id='101' AND object_number=7`)[0].comment_id, '300');
   assert.ok(logs.some(l => l.type === 'summary_comment_edit_fallback' && l.comment_id === '100'));
 
   // Subsequent review edits new anchor 300 directly (no extra POST).
   const postsBefore = state.requests.filter(r => r === `POST ${repo}/issues/7/comments`).length;
-  const reviewTaskId2 = enqueue(h.store, '101', 'review.pr', 7, 'b'.repeat(40), { number: 7 });
-  const res2 = await new Publisher(h.store, makeClient(), h.store.get('SELECT * FROM tasks WHERE id=?', reviewTaskId2), async () => {}).summary('Third review by App B', 7);
+  const reviewTaskId2 = await enqueue(h.store, '101', 'review.pr', 7, 'b'.repeat(40), { number: 7 });
+  const res2 = await new Publisher(h.store, makeClient(), copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', reviewTaskId2), async () => {}).summary('Third review by App B', 7);
   assert.equal(res2.id, 300);
   assert.equal(state.requests.filter(r => r === `POST ${repo}/issues/7/comments`).length, postsBefore);
 
   // 2) Publisher.summary: rate-limit 403 must NOT fall back to POST.
-  h.store.run("UPDATE review_summaries SET comment_id='100' WHERE repository_id='101' AND object_number=7");
+  await h.store.pg.sql`UPDATE review_summaries SET comment_id='100' WHERE repository_id='101' AND object_number=7`;
   state.patchMode = 'rate_limit_403';
   const postsBeforeRL = state.requests.filter(r => r === `POST ${repo}/issues/7/comments`).length;
-  const reviewTaskId3 = enqueue(h.store, '101', 'review.pr', 7, 'c'.repeat(40), { number: 7 });
+  const reviewTaskId3 = await enqueue(h.store, '101', 'review.pr', 7, 'c'.repeat(40), { number: 7 });
   await assert.rejects(
-    () => new Publisher(h.store, makeClient(), h.store.get('SELECT * FROM tasks WHERE id=?', reviewTaskId3), async () => {}).summary('Rate-limited review', 7),
+    () => new Publisher(h.store, makeClient(), copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', reviewTaskId3), async () => {}).summary('Rate-limited review', 7),
     err => err instanceof TaskError && err.code === 'github_rate_limited' && err.state === 'retry_wait',
   );
   assert.equal(state.requests.filter(r => r === `POST ${repo}/issues/7/comments`).length, postsBeforeRL);
@@ -463,45 +459,46 @@ test('cross-App PATCH 403 falls back to POST and updates comment_id in both Publ
   // 3) Publisher.summary: PATCH 403 + POST 403 exposes real waiting_permission (does not swallow).
   state.patchMode = 'cross_app_403';
   state.postMode = 'permission_403';
-  const reviewTaskId4 = enqueue(h.store, '101', 'review.pr', 7, 'd'.repeat(40), { number: 7 });
+  const reviewTaskId4 = await enqueue(h.store, '101', 'review.pr', 7, 'd'.repeat(40), { number: 7 });
   await assert.rejects(
-    () => new Publisher(h.store, makeClient(), h.store.get('SELECT * FROM tasks WHERE id=?', reviewTaskId4), async () => {}).summary('No write perm', 7),
+    () => new Publisher(h.store, makeClient(), copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', reviewTaskId4), async () => {}).summary('No write perm', 7),
     err => err instanceof TaskError && err.code === 'github_permission_403' && err.state === 'waiting_permission',
   );
-  assert.equal(h.store.get("SELECT comment_id FROM review_summaries WHERE repository_id='101' AND object_number=7").comment_id, '100');
+  assert.equal((await h.store.pg.sql`SELECT comment_id FROM review_summaries WHERE repository_id='101' AND object_number=7`)[0].comment_id, '100');
 
   // 4) settleProgress: non-rate-limit 403 on PATCH falls back to POST and updates issue_development_progress.comment_id.
   state.postMode = 'ok';
   const now = new Date().toISOString();
   const devTaskId = '1'.repeat(48);
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','development.issue','running','dev','{}',5,?,?)", devTaskId, now, now);
-  recordBasis(h.store, devTaskId, { kind: 'project_rule', passage: 'rule', prompt_revision: 'builtin:x' });
-  startProgress(h.store, h.store.get('SELECT * FROM tasks WHERE id=?', devTaskId), { number: 5, title: 'Fix bug', body: 'details' });
-  h.store.run("UPDATE issue_development_progress SET comment_id='200', label_on=1 WHERE task_id=?", devTaskId);
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,created_at,updated_at) VALUES(?,'101','development.issue','running','dev','{}',5,?,?)", devTaskId, now, now);
+  await recordBasis(h.store, devTaskId, { kind: 'project_rule', passage: 'rule', prompt_revision: 'builtin:x' });
+  await startProgress(h.store, copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', devTaskId), { number: 5, title: 'Fix bug', body: 'details' });
+  await h.store.pg.sql`UPDATE issue_development_progress SET comment_id='200', label_on=1 WHERE task_id=${devTaskId}`;
 
   assert.equal(await settleProgress(h.store, devTaskId, makeClient()), true);
-  const progressRow = h.store.get('SELECT comment_id, error FROM issue_development_progress WHERE task_id=?', devTaskId);
+  const [progressRow] = await h.store.pg.sql`SELECT comment_id, error FROM issue_development_progress WHERE task_id=${devTaskId}`;
   assert.equal(progressRow.comment_id, '301');
   assert.equal(progressRow.error, null);
 
   // Next milestone edits comment 301 directly without another POST.
   const progPostsBefore = state.requests.filter(r => r === `POST ${repo}/issues/5/comments`).length;
-  assert.equal(reportMilestone(h.store, devTaskId, { milestone: 'plan', conclusion: 'Found root cause.', changes: ['Update parser.'] }).recorded, true);
+  assert.equal((await reportMilestone(h.store, devTaskId, { milestone: 'plan', conclusion: 'Found root cause.', changes: ['Update parser.'] })).recorded, true);
   assert.equal(await settleProgress(h.store, devTaskId, makeClient()), true);
   assert.equal(state.requests.filter(r => r === `POST ${repo}/issues/5/comments`).length, progPostsBefore);
 
   // 5) settleProgress: rate-limit 403 does NOT fall back to POST; PATCH 403 + POST 403 records github_permission_403.
-  h.store.run("UPDATE issue_development_progress SET comment_id='200', body_sha='stale', pending=1, next_at=0 WHERE task_id=?", devTaskId);
+  await h.store.pg.sql`UPDATE issue_development_progress SET comment_id='200', body_sha='stale', pending=1, next_at=0 WHERE task_id=${devTaskId}`;
   state.patchMode = 'rate_limit_403';
   const progPostsRL = state.requests.filter(r => r === `POST ${repo}/issues/5/comments`).length;
   assert.equal(await settleProgress(h.store, devTaskId, makeClient()), false);
   assert.equal(state.requests.filter(r => r === `POST ${repo}/issues/5/comments`).length, progPostsRL);
-  assert.equal(h.store.get('SELECT error FROM issue_development_progress WHERE task_id=?', devTaskId).error, 'github_rate_limited');
+  assert.equal((await h.store.pg.sql`SELECT error FROM issue_development_progress WHERE task_id=${devTaskId}`)[0].error, 'github_rate_limited');
 
   state.patchMode = 'cross_app_403';
   state.postMode = 'permission_403';
-  h.store.run("UPDATE issue_development_progress SET next_at=0 WHERE task_id=?", devTaskId);
+  await h.store.pg.sql`UPDATE issue_development_progress SET next_at=0 WHERE task_id=${devTaskId}`;
   assert.equal(await settleProgress(h.store, devTaskId, makeClient()), false);
-  assert.equal(h.store.get('SELECT error, comment_id FROM issue_development_progress WHERE task_id=?', devTaskId).error, 'github_permission_403');
-  assert.equal(h.store.get('SELECT comment_id FROM issue_development_progress WHERE task_id=?', devTaskId).comment_id, '200');
+  const [refused] = await h.store.pg.sql`SELECT error, comment_id FROM issue_development_progress WHERE task_id=${devTaskId}`;
+  assert.equal(refused.error, 'github_permission_403');
+  assert.equal(refused.comment_id, '200');
 });

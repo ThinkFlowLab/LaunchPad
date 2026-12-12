@@ -1,9 +1,13 @@
 import type { Store, Row } from '../storage/database.js';
+import { randomId } from '../core/security.js';
+import type { Queryable } from '../db/database.js';
+import { oldRow } from '../tasks/repo/shape.js';
 import { taskInput as inputOf } from '../storage/payloads.js';
 import type { GitHub } from '../github/client.js';
 import { Redactor, sha, TaskError } from '../agent/common.js';
 import { configuredRedactor, publicText, registeredRedactor } from '../core/redaction.js';
 import { taskBasis } from '../dispatch/basis.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { developedLabel, developingIssueLabel, hasLabelName, needsHumanIssueLabel } from './labels.js';
 import { developingLabel, needsHumanLabel } from '../rules/service.js';
 import { reviewLanguage, testEvidence } from '../github/text.js';
@@ -19,18 +23,6 @@ import { reviewLanguage, testEvidence } from '../github/text.js';
  * it to GitHub; a write that fails is retried from the table by the engine's sweep, which also settles developments that
  * ended outside a run (a person cancelled or paused one, the Issue was closed). Nothing here fails the development itself.
  */
-export function progressStorage(store: Store) {
-  store.db.exec(`CREATE TABLE IF NOT EXISTS issue_development_progress(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    repository_id TEXT NOT NULL,number INTEGER NOT NULL,language TEXT NOT NULL,label TEXT,label_on INTEGER NOT NULL DEFAULT 0,
-    needs_human_label TEXT,needs_human_on INTEGER NOT NULL DEFAULT 0,
-    comment_id TEXT,posting INTEGER NOT NULL DEFAULT 0,milestones TEXT NOT NULL DEFAULT '{}',body_sha TEXT,settled_status TEXT,
-    pending INTEGER NOT NULL DEFAULT 1,final INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL DEFAULT 0,error TEXT,
-    created_at TEXT NOT NULL,updated_at TEXT NOT NULL)`);
-  const cols = new Set(store.all('PRAGMA table_info(issue_development_progress)').map(r => String(r.name)));
-  if (!cols.has('needs_human_label')) store.db.exec('ALTER TABLE issue_development_progress ADD COLUMN needs_human_label TEXT');
-  if (!cols.has('needs_human_on')) store.db.exec('ALTER TABLE issue_development_progress ADD COLUMN needs_human_on INTEGER NOT NULL DEFAULT 0');
-  store.db.exec('CREATE INDEX IF NOT EXISTS issue_development_progress_open ON issue_development_progress(final,next_at)');
-}
 
 /** The tool a development agent reports a milestone with; only an Issue development is offered it. */
 export const milestoneToolName = 'report_development_milestone';
@@ -68,9 +60,7 @@ const excerpt = (value: unknown, limit: number, redactor: PublicationValues) => 
  * Checks and keeps a milestone the agent reported. Returns what the agent is told: the recorded milestone, or what to correct.
  * The comment itself is written by settleProgress.
  */
-export function reportMilestone(store: Store, taskId: string, args: any): { recorded: true; milestone: string } | { error: string; message: string } {
-  const row = store.get('SELECT milestones,language FROM issue_development_progress WHERE task_id=?', taskId);
-  if (!row) return { error: 'milestone_unavailable', message: 'This development has no status comment yet; report the milestone again later.' };
+export async function reportMilestone(store: Store, taskId: string, args: any): Promise<{ recorded: true; milestone: string } | { error: string; message: string }> {
   const redactor = configuredRedactor(store);
   const field = (value: unknown, limit: number) => excerpt(value, limit, redactor);
   const strings = (value: unknown) => Array.isArray(value) ? value.filter(v => typeof v === 'string' && v.trim()).slice(0, 12).map(v => field(v, maxItem)) : [];
@@ -99,13 +89,17 @@ export function reportMilestone(store: Store, taskId: string, args: any): { reco
   } else return invalid('milestone must be plan, completed or stopped.');
   // The comment has one language, the one its headings use (the Issue's, unless the project sets one): a milestone in the
   // other is sent back once, so the comment does not mix them. Chinese is told by its characters, as for review comments.
-  const chinese = /[㐀-鿿]/.test(JSON.stringify(value));
-  if (row.language === 'en' && chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in English: report the milestone again in English.' };
-  if (row.language === 'zh' && !chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in Simplified Chinese: report the milestone again in Simplified Chinese.' };
-  const milestones = JSON.parse(row.milestones);
-  milestones[kind] = { ...value, at: new Date().toISOString() };
-  store.run('UPDATE issue_development_progress SET milestones=?,pending=1,next_at=0,updated_at=? WHERE task_id=?', JSON.stringify(milestones), new Date().toISOString(), taskId);
-  return { recorded: true, milestone: kind };
+  return store.pg.transaction(async sql => {
+    const [row] = await sql`SELECT milestones,language FROM issue_development_progress WHERE task_id=${taskId} FOR UPDATE`;
+    if (!row) return { error: 'milestone_unavailable', message: 'This development has no status comment yet; report the milestone again later.' };
+    const chinese = /[㐀-鿿]/.test(JSON.stringify(value));
+    if (row.language === 'en' && chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in English: report the milestone again in English.' };
+    if (row.language === 'zh' && !chinese) return { error: 'milestone_language', message: 'This Issue\'s status comment is in Simplified Chinese: report the milestone again in Simplified Chinese.' };
+    const milestones = JSON.parse(row.milestones);
+    milestones[kind] = { ...value, at: new Date().toISOString() };
+    await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},pending=1,next_at=0,updated_at=${new Date().toISOString()} WHERE task_id=${taskId}`;
+    return { recorded: true, milestone: kind };
+  });
 }
 
 /**
@@ -113,41 +107,42 @@ export function reportMilestone(store: Store, taskId: string, args: any): { reco
  * and brief), the label it puts on and the language of the comment. A development that runs again (a person's retry, the
  * label added again) drops how it stopped, so the label goes back on and the comment says it is working again.
  */
-export function startProgress(store: Store, task: Row, issue: any, options?: { baseBranch?: string; defaultBranch?: string }) {
+export async function startProgress(store: Store, task: Row, issue: any, options?: { baseBranch?: string; defaultBranch?: string }) {
   const now = new Date().toISOString(), id = String(task.id);
   const parsedInput = (() => { try { return inputOf(store, task.input); } catch { return {}; } })();
   const redactor = configuredRedactor(store);
   const resolvedBaseBranch = String(options?.baseBranch || parsedInput.base_branch || '').trim();
   const resolvedDefaultBranch = String(options?.defaultBranch || parsedInput.default_branch || '').trim();
   const nonDefaultBase = resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch !== resolvedDefaultBranch ? excerpt(resolvedBaseBranch, maxItem, redactor) : null;
-  const existing = store.get('SELECT milestones FROM issue_development_progress WHERE task_id=?', id);
-  if (existing) {
-    const milestones = JSON.parse(existing.milestones);
-    delete milestones.stopped;
-    if (nonDefaultBase) milestones.start = { ...(milestones.start ?? {}), base_branch: nonDefaultBase };
-    else if (resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch === resolvedDefaultBranch && milestones.start?.base_branch) delete milestones.start.base_branch;
-    store.run('UPDATE issue_development_progress SET milestones=?,final=0,pending=1,next_at=0,settled_status=NULL,updated_at=? WHERE task_id=?', JSON.stringify(milestones), now, id);
-    return;
-  }
-  const manager = parsedInput.manager;
-  const brief = manager?.brief, basis = taskBasis(store, id);
-  const setting = store.get('SELECT review_language FROM policies WHERE repository_id=?', task.repository_id)?.review_language;
-  const start = { ...(basis ? { basis } : {}), ...(manager?.reason ? { reason: excerpt(manager.reason, maxText, redactor) } : {}),
-    ...(nonDefaultBase ? { base_branch: nonDefaultBase } : {}),
-    ...(brief?.goal ? { goal: excerpt(brief.goal, maxText * 2, redactor) } : {}), ...(Array.isArray(brief?.criteria) ? { criteria: brief.criteria.slice(0, 12).map((c: unknown) => excerpt(c, maxItem, redactor)) } : {}) };
-  const nhLabel = needsHumanLabel(store, task.repository_id) || null;
-  const priorNeedsHuman = nhLabel
-    ? !!store.get(
-        'SELECT 1 FROM issue_development_progress WHERE repository_id=? AND number=? AND needs_human_on=1 AND lower(coalesce(needs_human_label,\'\'))=lower(?) LIMIT 1',
-        task.repository_id,
-        Number(task.object_number),
-        nhLabel,
-      )
-    : false;
-  const nhOn = nhLabel && (hasLabelName(issue?.labels, nhLabel) || priorNeedsHuman) ? 1 : 0;
-  store.run(`INSERT INTO issue_development_progress(task_id,repository_id,number,language,label,needs_human_label,needs_human_on,milestones,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(task_id) DO NOTHING`, id, task.repository_id, Number(task.object_number), reviewLanguage(setting, `${issue?.title ?? ''}\n${issue?.body ?? ''}`),
-    developingLabel(store, task.repository_id) || null, nhLabel, nhOn, JSON.stringify({ start }), now, now);
+  await store.pg.transaction(async sql => {
+    const [live] = await sql`SELECT id FROM tasks WHERE id=${id} FOR UPDATE`;
+    if (!live) return;
+    const [existing] = await sql`SELECT milestones FROM issue_development_progress WHERE task_id=${id} FOR UPDATE`;
+    if (existing) {
+      const milestones = JSON.parse(existing.milestones);
+      delete milestones.stopped;
+      if (nonDefaultBase) milestones.start = { ...(milestones.start ?? {}), base_branch: nonDefaultBase };
+      else if (resolvedBaseBranch && resolvedDefaultBranch && resolvedBaseBranch === resolvedDefaultBranch && milestones.start?.base_branch) delete milestones.start.base_branch;
+      await sql`UPDATE issue_development_progress SET milestones=${JSON.stringify(milestones)},final=0,pending=1,next_at=0,settled_status=NULL,updated_at=${now} WHERE task_id=${id}`;
+      return;
+    }
+    const manager = parsedInput.manager;
+    const brief = manager?.brief, basis = await taskBasis(store, id);
+    const setting = (await readPolicy(store, String(task.repository_id)))?.review_language;
+    const start = { ...(basis ? { basis } : {}), ...(manager?.reason ? { reason: excerpt(manager.reason, maxText, redactor) } : {}),
+      ...(nonDefaultBase ? { base_branch: nonDefaultBase } : {}),
+      ...(brief?.goal ? { goal: excerpt(brief.goal, maxText * 2, redactor) } : {}), ...(Array.isArray(brief?.criteria) ? { criteria: brief.criteria.slice(0, 12).map((c: unknown) => excerpt(c, maxItem, redactor)) } : {}) };
+    const nhLabel = await needsHumanLabel(store, task.repository_id) || null, developing = await developingLabel(store, task.repository_id) || null;
+    const [priorNeedsHuman] = nhLabel ? await sql`SELECT 1 FROM issue_development_progress
+      WHERE repository_id=${String(task.repository_id)} AND number=${Number(task.object_number)} AND needs_human_on=1
+        AND lower(coalesce(needs_human_label,''))=lower(${nhLabel}) LIMIT 1` : [];
+    const nhOn = nhLabel && (hasLabelName(issue?.labels, nhLabel) || priorNeedsHuman) ? 1 : 0;
+    await sql`INSERT INTO issue_development_progress
+      (task_id,repository_id,number,language,label,needs_human_label,needs_human_on,milestones,created_at,updated_at)
+      VALUES (${id},${String(task.repository_id)},${Number(task.object_number)},${reviewLanguage(setting, `${issue?.title ?? ''}\n${issue?.body ?? ''}`)},
+        ${developing},${nhLabel},${nhOn},${JSON.stringify({ start })},${now},${now})
+      ON CONFLICT (task_id) DO NOTHING`;
+  });
 }
 
 // Stopped: the development is not working and waits for a person or has ended without a pull request. Ended: it is over.
@@ -160,22 +155,16 @@ function needsHumanWhenStopped(task: Row, now: ReturnType<typeof state>): boolea
   return true;
 }
 /** Safety-net lookup: an open bot PR recorded in `bot_pull_requests` for this completed task. */
-function ownedOpenPrForTask(store: Store | undefined, task: Row): { number: number; url: string } | null {
-  if (!store || !store.hasTable('bot_pull_requests')) return null;
-  const hasStates = store.hasTable('bot_pr_states');
-  const hasReviewObjects = store.hasTable('review_objects');
-  const row = store.get(
-    `SELECT b.number, ${hasStates ? 's.html_url' : 'NULL AS html_url'}, r.full_name
-     FROM bot_pull_requests b
-     ${hasStates ? 'LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number' : ''}
-     LEFT JOIN repositories r ON r.id=b.repository_id
-     WHERE b.repository_id=? AND b.source_task_id=?
-       ${hasStates ? "AND COALESCE(lower(s.state),'open')='open'" : ''}
-       ${hasReviewObjects ? "AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)" : ''}
-     ORDER BY b.number DESC LIMIT 1`,
-    task.repository_id,
-    String(task.id),
-  );
+async function ownedOpenPrForTask(store: Store, task: Row): Promise<{ number: number; url: string } | null> {
+  const [row] = await store.pg.sql`SELECT b.number,s.html_url,r.full_name
+    FROM bot_pull_requests b
+    LEFT JOIN bot_pr_states s ON s.repository_id=b.repository_id AND s.number=b.number
+    LEFT JOIN repositories r ON r.id=b.repository_id
+    WHERE b.repository_id=${String(task.repository_id)} AND b.source_task_id=${String(task.id)}
+      AND coalesce(lower(s.state),'open')='open'
+      AND NOT EXISTS (SELECT 1 FROM review_objects ro WHERE ro.repository_id=b.repository_id
+        AND ro.kind='review.pr' AND ro.object_number=b.number AND ro.closed_at IS NOT NULL)
+    ORDER BY b.number DESC LIMIT 1`;
   if (!row) return null;
   const prNum = Number(row.number);
   if (!Number.isSafeInteger(prNum) || prNum < 1) return null;
@@ -186,14 +175,13 @@ function ownedOpenPrForTask(store: Store | undefined, task: Row): { number: numb
 }
 
 /** Where the development is, from the task as the engine left it. */
-function state(task: Row, store?: Store) {
+function state(task: Row, owned: { number: number; url: string } | null = null) {
   const result = (() => { try { return JSON.parse(task.result || 'null'); } catch { return null; } })(), status = String(task.status);
   const unchanged = status === 'completed' && result?.status === 'no_changes';
   let pr = ['pr_opened', 'completed'].includes(status) && result?.pr_url
     ? { number: Number(result.pr_number), url: String(result.pr_url), updated: status === 'completed', result }
     : null;
   if (!pr && !unchanged && ['pr_opened', 'completed', 'succeeded'].includes(status)) {
-    const owned = ownedOpenPrForTask(store, task);
     if (owned) pr = { number: owned.number, url: owned.url, updated: false, result: result ?? {} };
   }
   const endedWithoutPr = !pr && (status === 'completed' || status === 'succeeded');
@@ -239,8 +227,8 @@ function controlStop(language: Language, status: string, code: string): { reason
 }
 
 /** The status comment of a development, as it reads for the task's current state. */
-export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), store?: Store): string {
-  const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}'), now = state(task, store);
+export function renderProgress(row: Row, task: Row, redactor: PublicationValues = new Redactor(), now = state(task)): string {
+  const language: Language = row.language === 'zh' ? 'zh' : 'en', w = words[language], m = JSON.parse(row.milestones || '{}');
   // Only the branch names are read: small values stay in the row (#1403).
   const taskInput = (() => { try { return JSON.parse(task.input || '{}'); } catch { return {}; } })();
   const colon = language === 'zh' ? '：' : ': ', field = (name: string, value: string) => `**${name}**${colon}${value}`;
@@ -291,49 +279,67 @@ export function renderProgress(row: Row, task: Row, redactor: PublicationValues 
   return publicText(parts.join('\n\n'), redactor);
 }
 
-async function addIssueLabel(github: GitHub, number: number, label: typeof developedLabel) {
+async function addIssueLabel(github: GitHub, number: number, label: typeof developedLabel, write: GitHub['request']) {
   if (!await github.request('GET', github.path('/labels/' + encodeURIComponent(label.name)), undefined, true)) {
-    await github.request('POST', github.path('/labels'), label).catch(error => {
+    await write('POST', github.path('/labels'), label).catch(error => {
       // A concurrent development may have created the label after our GET.
       if (!(error instanceof TaskError && error.code === 'github_http_422')) throw error;
     });
   }
-  await github.request('POST', github.path(`/issues/${number}/labels`), { labels: [label.name] });
+  await write('POST', github.path(`/issues/${number}/labels`), { labels: [label.name] });
 }
-// Settling is serialized per development: a run and the sweep never write the same comment at once.
-const locks = new Map<string, Promise<unknown>>();
 const maxFailures = 12;
-/**
- * Brings the Issue in line with the development's state: the label on or off, and the comment created or edited when its
- * text changed. Returns whether the Issue is up to date; a failure is recorded and retried later with growing waits.
- * `github` may be a function that connects a client: it is called only when something has to be written.
- */
+const progressLeaseMs = 5 * 60_000;
+const progressClock = (sql: Queryable) => sql`(extract(epoch FROM clock_timestamp())*1000)::bigint`;
+
+interface ProgressClaim { repository: string; number: number; token: string }
+function holdsProgressClaim(sql: Queryable, claim: ProgressClaim) {
+  return sql`EXISTS (SELECT 1 FROM issue_progress_claims WHERE repository_id=${claim.repository} AND number=${claim.number}
+    AND token=${claim.token} AND lease_until>${progressClock(sql)} FOR SHARE)`;
+}
+
+/** Settles the comment and labels while this worker owns the project/Issue pair. */
 export async function settleProgress(store: Store, taskId: string, github: GitHub | (() => Promise<GitHub>)): Promise<boolean> {
-  const target = store.get('SELECT repository_id,number FROM issue_development_progress WHERE task_id=?', taskId);
-  const lockKey = target ? `issue:${target.repository_id}:${target.number}` : `task:${taskId}`;
-  const previous = locks.get(lockKey) ?? Promise.resolve();
-  const work = previous.then(() => settle(store, taskId, github), () => settle(store, taskId, github));
-  locks.set(lockKey, work); work.finally(() => { if (locks.get(lockKey) === work) locks.delete(lockKey); }).catch(() => {});
-  return work;
+  const sql = store.pg.sql, token = randomId(), now = progressClock(sql);
+  const [target] = await sql`SELECT repository_id,number FROM issue_development_progress WHERE task_id=${taskId}`;
+  if (!target) return true;
+  const repository = String(target.repository_id), number = Number(target.number);
+  const [claim] = await sql`INSERT INTO issue_progress_claims (repository_id,number,token,lease_until)
+    VALUES (${repository},${number},${token},${now}+${progressLeaseMs})
+    ON CONFLICT (repository_id,number) DO UPDATE SET token=excluded.token,lease_until=excluded.lease_until
+    WHERE issue_progress_claims.lease_until<=${now} RETURNING token`;
+  if (!claim) return false;
+  const renew = async () => {
+    const rows = await sql`UPDATE issue_progress_claims SET lease_until=${now}+${progressLeaseMs}
+      WHERE repository_id=${repository} AND number=${number} AND token=${token} AND lease_until>${now} RETURNING token`;
+    if (!rows.length) throw new Error('issue_progress_claim_lost');
+  };
+  try {
+    return await settle(store, taskId, github, { repository, number, token }, renew);
+  } finally {
+    await sql`DELETE FROM issue_progress_claims WHERE repository_id=${repository} AND number=${number} AND token=${token}`;
+  }
 }
-function hasNewerIssueProgress(store: Store, row: Row): boolean {
-  return !!store.get(
-    `SELECT 1 FROM issue_development_progress
-     WHERE repository_id=? AND number=? AND task_id<>?
-       AND (created_at>? OR (created_at=? AND rowid>?))
-     LIMIT 1`,
-    row.repository_id, row.number, row.task_id, row.created_at, row.created_at, row.rowid,
-  );
+async function hasNewerIssueProgress(store: Store, row: Row): Promise<boolean> {
+  const [newer] = await store.pg.sql`SELECT 1 FROM issue_development_progress
+    WHERE repository_id=${String(row.repository_id)} AND number=${Number(row.number)}
+      AND (created_at,seq)>(${String(row.created_at)},${Number(row.seq)}) LIMIT 1`;
+  return !!newer;
 }
-async function settle(store: Store, taskId: string, client: GitHub | (() => Promise<GitHub>)): Promise<boolean> {
-  const row = store.get('SELECT rowid,* FROM issue_development_progress WHERE task_id=?', taskId), task = store.get('SELECT * FROM tasks WHERE id=?', taskId);
-  if (!row || !task) return true;
-  const now = state(task, store), number = Number(row.number);
+
+async function settle(store: Store, taskId: string, client: GitHub | (() => Promise<GitHub>), claim: ProgressClaim, renew: () => Promise<void>): Promise<boolean> {
+  const sql = store.pg.sql;
+  const [row] = await sql<Row[]>`SELECT * FROM issue_development_progress WHERE task_id=${taskId}`;
+  const [saved] = await sql`SELECT * FROM tasks WHERE id=${taskId}`;
+  if (!row || !saved) return true;
+  const task = oldRow(saved);
+  const owned = ['pr_opened', 'completed', 'succeeded'].includes(String(task.status)) ? await ownedOpenPrForTask(store, task) : null;
+  const now = state(task, owned), number = Number(row.number);
   // Once a continuous multi-round task enters Round 2+ PR revisions, never mutate or regress the
   // original Issue's labels or status comment once PR opening has been settled (or while non-PR states run).
   const inputRound = (() => { try { return Number(inputOf(store, task.input).round || 1); } catch { return 1; } })();
   if (inputRound > 1 && (row.settled_status === 'pr_opened' || !now.pr)) return true;
-  const supersededByNewer = hasNewerIssueProgress(store, row);
+  const supersededByNewer = await hasNewerIssueProgress(store, row);
   const wanted = !now.pr && !now.stopped ? developingIssueLabel(String(row.label ?? '')) : null;
   // An older development settling after a newer one started on the same Issue must not remove the newer task's
   // developing label or re-add needs_human_label; the newer row owns the Issue's label state.
@@ -342,47 +348,64 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
   const wantNeedsHuman = !!nhDef && needsHumanWhenStopped(task, now);
   const changeNeedsHuman = !supersededByNewer && !!nhDef && wantNeedsHuman !== !!row.needs_human_on;
   const markDeveloped = !!now.pr && (row.settled_status !== now.status || !!row.needs_human_on);
-  const update = (fields: Record<string, unknown>) => store.run(`UPDATE issue_development_progress SET ${Object.keys(fields).map(key => key + '=?').join(',')},updated_at=? WHERE task_id=?`,
-    ...Object.values(fields) as any[], new Date().toISOString(), taskId);
-  const settled = () => update({ settled_status: now.status, pending: 0, final: now.ended ? 1 : 0, failures: 0, next_at: 0, error: null });
+  const update = async (fields: Record<string, unknown>) => {
+    await renew();
+    const patch = { ...fields, updated_at: new Date().toISOString() };
+    const rows = await sql`UPDATE issue_development_progress SET ${sql(patch as never)}
+      WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
+    if (!rows.length) throw new Error('issue_progress_claim_lost');
+  };
+  const settled = async () => {
+    await renew();
+    // A milestone reported while this worker was writing still needs a later pass.
+    await sql`UPDATE issue_development_progress SET settled_status=${now.status},pending=0,final=${now.ended ? 1 : 0},
+      failures=0,next_at=0,error=NULL,updated_at=${new Date().toISOString()}
+      WHERE task_id=${taskId} AND milestones=${String(row.milestones)} AND ${holdsProgressClaim(sql, claim)}
+        AND EXISTS (SELECT 1 FROM tasks WHERE id=${taskId} AND status=${now.status})`;
+  };
   try {
-    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && sha(renderProgress(row, task, configuredRedactor(store), store)) === row.body_sha) {
-      settled();
+    if (typeof client === 'function' && !changeDeveloping && !changeNeedsHuman && !markDeveloped && sha(renderProgress(row, task, configuredRedactor(store), now)) === row.body_sha) {
+      await settled();
       return true;
     }
     const github = typeof client === 'function' ? await client() : client;
+    const write: GitHub['request'] = async (...args) => {
+      await renew();
+      return github.request(...args);
+    };
     if (changeDeveloping) {
-      if (wanted) await addIssueLabel(github, number, wanted);
-      else await github.request('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(row.label)}`), undefined, true);
-      update({ label_on: wanted ? 1 : 0 });
+      if (wanted) await addIssueLabel(github, number, wanted, write);
+      else await write('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(row.label)}`), undefined, true);
+      await update({ label_on: wanted ? 1 : 0 });
     }
     if (changeNeedsHuman && nhDef) {
-      if (wantNeedsHuman) await addIssueLabel(github, number, nhDef);
-      else await github.request('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(nhDef.name)}`), undefined, true);
-      update({ needs_human_on: wantNeedsHuman ? 1 : 0 });
+      if (wantNeedsHuman) await addIssueLabel(github, number, nhDef, write);
+      else await write('DELETE', github.path(`/issues/${number}/labels/${encodeURIComponent(nhDef.name)}`), undefined, true);
+      await update({ needs_human_on: wantNeedsHuman ? 1 : 0 });
       if (!wantNeedsHuman) {
-        store.run('UPDATE issue_development_progress SET needs_human_on=0 WHERE repository_id=? AND number=? AND task_id<>? AND needs_human_on=1',
-          row.repository_id, number, taskId);
+        await renew();
+        const others = await sql`UPDATE issue_development_progress SET needs_human_on=0 WHERE repository_id=${String(row.repository_id)}
+          AND number=${number} AND task_id<>${taskId} AND needs_human_on=1 AND ${holdsProgressClaim(sql, claim)} RETURNING task_id`;
       }
     }
     // The PR label and the linked comment can succeed independently. Keep the row pending until both are on GitHub.
     let labelError: unknown;
     if (markDeveloped) {
       try {
-        await addIssueLabel(github, number, developedLabel);
-        update({ settled_status: now.status, pending: 1 });
+        await addIssueLabel(github, number, developedLabel, write);
+        await update({ settled_status: now.status, pending: 1 });
       } catch (error) { labelError = error; }
     }
     const redactor = registeredRedactor(store);
     for (const value of github.redactor?.values ?? []) redactor.add(value);
-    const body = renderProgress(row, task, redactor, store), digest = sha(body);
+    const body = renderProgress(row, task, redactor, now), digest = sha(body);
     if (digest !== row.body_sha) {
       const marker = `<!-- dept-bot:development-status:${taskId} -->`;
       let id: string | null = row.comment_id ? String(row.comment_id) : null;
       if (id) {
         try {
-          if (!await github.request('PATCH', github.path('/issues/comments/' + id), { body }, true)) id = null;
-          else update({ body_sha: digest });
+          if (!await write('PATCH', github.path('/issues/comments/' + id), { body }, true)) id = null;
+          else await update({ body_sha: digest });
         } catch (error) {
           // Editing a comment created by an earlier GitHub App returns non-rate-limit 403; fall back to posting a new
           // comment and updating comment_id. A subsequent 403 on POST still surfaces as github_permission_403.
@@ -393,17 +416,19 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
       if (!id) {
         // A create whose answer was lost may still have made the comment: find it by its marker before creating another.
         const made = row.posting ? (await github.pages(github.path(`/issues/${number}/comments`))).find(c => String(c.user?.id) === github.actorId && String(c.body ?? '').includes(marker)) : null;
-        if (made && String(made.body) !== body) await github.request('PATCH', github.path('/issues/comments/' + made.id), { body });
-        update({ posting: 1 });
-        const created = made ?? await github.request('POST', github.path(`/issues/${number}/comments`), { body });
-        update({ comment_id: String(created.id), posting: 0, body_sha: digest });
+        if (made && String(made.body) !== body) await write('PATCH', github.path('/issues/comments/' + made.id), { body });
+        await update({ posting: 1 });
+        const created = made ?? await write('POST', github.path(`/issues/${number}/comments`), { body });
+        await update({ comment_id: String(created.id), posting: 0, body_sha: digest });
       }
     }
     if (labelError) throw labelError;
-    settled();
+    await settled();
     return true;
   } catch (error) {
-    deferProgress(store, taskId, error instanceof TaskError ? error.code : 'progress_write_failed');
+    if (error instanceof Error && error.message === 'issue_progress_claim_lost') return false;
+    await renew();
+    await deferProgress(store, taskId, error instanceof TaskError ? error.code : 'progress_write_failed', claim);
     return false;
   }
 }
@@ -411,14 +436,18 @@ async function settle(store: Store, taskId: string, client: GitHub | (() => Prom
  * A write to the Issue failed, or no client could be made for it: try again later, waiting longer each time. A development
  * whose Issue cannot be written for hours is given up; the task itself is not affected.
  */
-export function deferProgress(store: Store, taskId: string, code: string) {
-  const failures = Number(store.get('SELECT failures FROM issue_development_progress WHERE task_id=?', taskId)?.failures ?? 0) + 1;
-  store.run('UPDATE issue_development_progress SET failures=?,error=?,pending=1,next_at=?,final=?,updated_at=? WHERE task_id=?', failures, code,
-    Date.now() + Math.min(30_000 * 2 ** (failures - 1), 3600_000), failures >= maxFailures ? 1 : 0, new Date().toISOString(), taskId);
+async function deferProgress(store: Store, taskId: string, code: string, claim: ProgressClaim) {
+  const sql = store.pg.sql, now = Date.now();
+  await sql`UPDATE issue_development_progress SET failures=failures+1,error=${code},pending=1,
+    next_at=${now}+least(30000 * power(2, least(failures, 12)), 3600000)::bigint,
+    final=CASE WHEN failures+1>=${maxFailures} THEN 1 ELSE 0 END,updated_at=${new Date(now).toISOString()}
+    WHERE task_id=${taskId} AND ${holdsProgressClaim(sql, claim)}`;
 }
 
 /** The developments whose Issue is behind their state: a write to retry, or a state the sweep has not settled yet. */
-export function dueProgress(store: Store, now = Date.now()): { task_id: string; repository_id: string }[] {
-  return store.all(`SELECT p.task_id,p.repository_id FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
-    WHERE p.final=0 AND p.next_at<=? AND (p.pending=1 OR p.settled_status IS NULL OR p.settled_status<>t.status) ORDER BY p.repository_id,p.updated_at LIMIT 50`, now) as any;
+export async function dueProgress(store: Store, now = Date.now()): Promise<{ task_id: string; repository_id: string }[]> {
+  return store.pg.sql<{ task_id: string; repository_id: string }[]>`SELECT p.task_id,p.repository_id
+    FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
+    WHERE p.final=0 AND p.next_at<=${now} AND (p.pending=1 OR p.settled_status IS NULL OR p.settled_status<>t.status)
+    ORDER BY p.repository_id,p.updated_at LIMIT 50`;
 }

@@ -4,30 +4,8 @@ import { dirname, join, resolve, sep } from 'node:path';
 import type { Store } from '../storage/database.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import type { SanitizedCardSpec } from './cards.js';
+import { channelAll } from './repo.js';
 
-export function interactiveCardStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS channel_interactive_cards(
-      id TEXT PRIMARY KEY,
-      connector_id TEXT NOT NULL,
-      chat_id TEXT NOT NULL REFERENCES channel_chats(id) ON DELETE CASCADE,
-      chat_type TEXT NOT NULL,
-      remote_message_id TEXT,
-      outbox_id TEXT,
-      owner_kind TEXT NOT NULL,
-      owner_id TEXT NOT NULL,
-      fence TEXT NOT NULL,
-      spec TEXT NOT NULL,
-      state TEXT NOT NULL,
-      revision INTEGER NOT NULL DEFAULT 1,
-      expires_at INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS channel_interactive_cards_message ON channel_interactive_cards(connector_id,remote_message_id);
-    CREATE INDEX IF NOT EXISTS channel_interactive_cards_chat ON channel_interactive_cards(chat_id,expires_at);
-  `);
-}
 
 export const cardSpecFileMarker = 'file';
 const cardFileIdPattern = /^[a-zA-Z0-9_-]{2,120}$/;
@@ -113,7 +91,7 @@ export function removeCardSpecFiles(store: Store, ids: Iterable<string>): { remo
 }
 
 /** Sweeps unreferenced encrypted card spec files and stale temp files left by crashes or cascaded chat deletions. */
-export function sweepOrphanChannelCards(store: Store, now = Date.now(), graceMs = 3600_000): { count: number; bytes: number; failed: number } {
+export async function sweepOrphanChannelCards(store: Store, now = Date.now(), graceMs = 3600_000): Promise<{ count: number; bytes: number; failed: number }> {
   const result = { count: 0, bytes: 0, failed: 0 };
   const root = resolve(store.channelCardsDir);
   if (!existsSync(root)) return result;
@@ -121,9 +99,12 @@ export function sweepOrphanChannelCards(store: Store, now = Date.now(), graceMs 
   try { shards = readdirSync(root, { withFileTypes: true }); }
   catch (error) { result.failed++; console.error('[channel-cards] orphan sweep failed reading root:', error); return result; }
   const cutoff = now - graceMs;
+  // Old files of every shard first, then one query for the ids that still have a row, then the removals.
+  const candidates: { path: string; id?: string; size: number }[] = [], shardDirs: string[] = [];
   for (const shard of shards) {
     if (!shard.isDirectory() || !/^[a-zA-Z0-9_-]{2}$/.test(shard.name)) continue;
     const shardDir = join(root, shard.name);
+    shardDirs.push(shardDir);
     let entries;
     try { entries = readdirSync(shardDir, { withFileTypes: true }); }
     catch (error) { result.failed++; console.error('[channel-cards] orphan sweep failed reading shard ' + shard.name + ':', error); continue; }
@@ -135,11 +116,16 @@ export function sweepOrphanChannelCards(store: Store, now = Date.now(), graceMs 
       let st;
       try { st = lstatSync(path); } catch (error) { result.failed++; console.error('[channel-cards] orphan sweep stat failed:', error); continue; }
       if (!st.isFile() || st.mtimeMs >= cutoff) continue;
-      if (encMatch && store.get('SELECT 1 FROM channel_interactive_cards WHERE id=?', encMatch[1]!)) continue;
-      try { rmSync(path, { force: true }); result.count++; result.bytes += st.size; }
-      catch (error) { result.failed++; console.error('[channel-cards] orphan sweep remove failed:', error); }
+      candidates.push({ path, ...(encMatch ? { id: encMatch[1]! } : {}), size: st.size });
     }
-    try { rmdirSync(shardDir); } catch { /* Non-empty shard stays. */ }
   }
+  const ids = candidates.flatMap(candidate => candidate.id ? [candidate.id] : []);
+  const kept = new Set(ids.length ? (await channelAll(store, 'SELECT id FROM channel_interactive_cards WHERE id=ANY(?::text[])', ids)).map(row => String(row.id)) : []);
+  for (const { path, id, size } of candidates) {
+    if (id && kept.has(id)) continue;
+    try { rmSync(path, { force: true }); result.count++; result.bytes += size; }
+    catch (error) { result.failed++; console.error('[channel-cards] orphan sweep remove failed:', error); }
+  }
+  for (const shardDir of shardDirs) try { rmdirSync(shardDir); } catch { /* Non-empty shard stays. */ }
   return result;
 }

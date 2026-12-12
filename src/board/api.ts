@@ -1,8 +1,8 @@
 import type { Store } from '../storage/database.js';
 import { type Actor } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
-import { boardIssueDetailAsync, listBoardIssuesAsync } from './issues.js';
-import { boardPrDetailAsync, listBoardPrsAsync } from './prs.js';
+import { boardIssueDetail, listBoardIssues } from './issues.js';
+import { boardPrDetail, listBoardPrs } from './prs.js';
 
 export const boardRetiredMessage =
   '控制台旧任务看板与自定义字段已下线：单项目请使用项目总览（角色视图、任务视图、Issue 进展、PR 进展），全局异常请使用待处理中心。';
@@ -16,13 +16,13 @@ export async function boardApi(store: Store, user: Actor, method: string, url: U
   const path = url.pathname;
   if (path !== '/api/board' && !path.startsWith('/api/board/')) return undefined;
 
-  if (method === 'GET' && path === '/api/board/issues') return listBoardIssuesAsync(store, user, url);
+  if (method === 'GET' && path === '/api/board/issues') return listBoardIssues(store, user, url);
   const issueDetail = /^\/api\/board\/issues\/([^/]+)\/([1-9]\d*)$/.exec(path);
-  if (method === 'GET' && issueDetail) return boardIssueDetailAsync(store, user, issueDetail[1]!, Number(issueDetail[2]!));
+  if (method === 'GET' && issueDetail) return boardIssueDetail(store, user, issueDetail[1]!, Number(issueDetail[2]!));
 
-  if (method === 'GET' && path === '/api/board/prs') return listBoardPrsAsync(store, user, url);
+  if (method === 'GET' && path === '/api/board/prs') return listBoardPrs(store, user, url);
   const prDetail = /^\/api\/board\/prs\/([^/]+)\/([1-9]\d*)$/.exec(path);
-  if (method === 'GET' && prDetail) return boardPrDetailAsync(store, user, prDetail[1]!, Number(prDetail[2]!));
+  if (method === 'GET' && prDetail) return boardPrDetail(store, user, prDetail[1]!, Number(prDetail[2]!));
 
   if (
     path === '/api/board'

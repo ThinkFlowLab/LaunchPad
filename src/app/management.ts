@@ -1,28 +1,36 @@
-import { identityProjection } from '../identity/storage.js';
+import { liveRoleConfiguration } from '../roles/definition.js';
+import { grantPolicyModel, lockProjectConfiguration, readPolicy, writePolicy } from '../projects/repo/configuration.js';
+import { holdModel } from '../models/repo.js';
+import type { TransactionSql } from '../db/database.js';
+import { grantDelegations, identityChanged, removeDelegations } from '../identity/records.js';
+import { assertNotLastSuperAdmin, createUser, deleteUser, setUserActive, usersChanged } from '../identity/users.js';
 import { syncEventFilters } from '../dispatch/settings.js';
-import { projectActivityColumns, projectActivityJoin } from './project-activity.js';
+import { activityOf, projectActivity } from './project-activity.js';
+import { oldShape } from '../db/old-sql.js';
+import { oldRows } from '../tasks/repo/shape.js';
 import { projectListPage } from './project-list.js';
 import { PERMISSIONS_FRESH_MS, permissionGap } from '../installations/sync.js';
 import { missingEvents } from '../github/client.js';
 import { accessGaps } from './access.js';
 import { createPrivateKey } from 'node:crypto';
 import { Store, type Row } from '../storage/database.js';
-import { type Actor, repository, scope, superAdmin } from './auth.js';
+import { type Actor, pgScope, repository, superAdmin } from './auth.js';
 import { fail, fields, hashPassword, password, randomId, text, type Json } from '../core/security.js';
+import { accountRow, accountRows, createAccount, createEndpoint, updateAccount, updateEndpointSecret, type AccountType } from './accounts.js';
 import { concurrencyValue, defaultConcurrency } from './settings.js';
 import { setDeliveryGates } from '../tasks/grants.js';
 import { policyView, roleBoard, roleConcurrency, roleConcurrencyValue } from '../roles/board.js';
-import { activateActions } from '../actions/storage.js';
+import { activateActions, actionsScanView } from '../actions/storage.js';
 import { requestScheduleGuardScan } from '../actions/schedule-guard-storage.js';
 import { authorize, listEffectiveProjectAccess, listEffectiveScopes } from '../identity/authorization.js';
 import { isCeiling, legacySwitchCeiling, projectCeiling, setCeiling, type Ceiling } from '../projects/ceiling.js';
 import { autoMergePolicy, directBranchWrites, isAutoMergePolicy } from '../github/merge-policy.js';
-import { saveLabels, validLabel } from '../rules/service.js';
+import { checkedLabels, saveLabels, type Labels } from '../rules/service.js';
 import { sshAccess } from '../projects/ssh-access.js';
 import { secretAccess } from '../projects/secret-access.js';
-import { accountActorSummary } from '../github/mentions.js';
+import { accountActorSummaries } from '../github/mentions.js';
 import { accountMigrationTargets, accountRegisteredProjects, projectAccountSummary, repositoryAccountCandidates } from './account-switch.js';
-import { accountScopeSummary, deleteAccountRecord } from './account-scope.js';
+import { accountScopeSummary, deleteAccountRecord, ownerNames } from './account-scope.js';
 import { accountAppPermissionsUrl } from './github-links.js';
 import { isAccountUsedForGithubLogin, revokeGithubLoginForAccount } from '../identity/github-login.js';
 
@@ -32,8 +40,9 @@ export const publicUser = (row: Row) => ({ id: row.id, username: row.username, r
 const EXTERNAL_ONLY_PASSWORD = '!external-only';
 function userAccessView(store: Store, row: Row): Json {
   // One GitHub identity per host and actor; a pending one outranks a revoked one so a re-bind in flight stays visible.
-  const identity = store.get("SELECT display_name,status FROM external_identities WHERE principal_id=? AND provider='github' AND host='github.com' "
-    + "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'pending_verification' THEN 1 ELSE 2 END, verified_at DESC LIMIT 1", row.id);
+  const rank = (status: string) => status === 'active' ? 0 : status === 'pending_verification' ? 1 : 2;
+  const identity = store.directory.identities(String(row.id)).filter(i => i.provider === 'github' && i.host === 'github.com')
+    .sort((a, b) => rank(a.status) - rank(b.status) || b.verified_at - a.verified_at)[0];
   const scopes = listEffectiveScopes(store, row.id), status = identity ? String(identity.status) : null;
   // #547: an unbound account is told exactly that. The login it used before is not kept on the page: once the binding is
   // revoked the name is no longer a way in, and showing it would read as if the account could still use it.
@@ -66,51 +75,74 @@ function grantIds(value: unknown, code: string): string[] {
 // A repository may still be installed but not enabled: enabling keeps its id, so the grant applies then. An organization
 // must own a repository that is installed now, or already be granted to the user being edited: one whose repositories all
 // left the installation is kept until an administrator deselects it. A list left out stays as it is.
-function grants(store: Store, body: Json, userId: string | null = null): Grants {
+async function grants(store: Store, body: Json, userId: string | null = null): Promise<Grants> {
   const repositories = body.repository_ids === undefined ? undefined : grantIds(body.repository_ids, 'invalid_repository_ids');
   const organizations = body.organization_ids === undefined ? undefined : grantIds(body.organization_ids, 'invalid_organization_ids');
-  if (repositories?.some(id => !store.get(`SELECT 1 FROM installed_repositories WHERE repository_id=? AND installed=1
-    UNION ALL SELECT 1 FROM repositories WHERE id=?`, id, id))) fail(400, 'repository_not_found');
-  if (organizations?.some(id => !store.get(`SELECT 1 FROM installed_repositories WHERE owner_id=? AND installed=1
-    UNION ALL SELECT 1 FROM project_admin_organizations WHERE owner_id=? AND user_id=?`, id, id, userId))) fail(400, 'organization_not_found');
+  const sql = store.pg.sql;
+  if (repositories?.length) {
+    const known = new Set((await sql`SELECT repository_id AS id FROM installed_repositories WHERE repository_id = ANY(${repositories}::text[]) AND installed
+      UNION SELECT id FROM repositories WHERE id = ANY(${repositories}::text[])`).map(row => String(row.id)));
+    if (repositories.some(id => !known.has(id))) fail(400, 'repository_not_found');
+  }
+  if (organizations?.length) {
+    const known = new Set((await sql`SELECT owner_id AS id FROM installed_repositories WHERE owner_id = ANY(${organizations}::text[]) AND installed
+      UNION SELECT owner_id FROM project_admin_organizations WHERE owner_id = ANY(${organizations}::text[]) AND user_id = ${userId}`).map(row => String(row.id)));
+    if (organizations.some(id => !known.has(id))) fail(400, 'organization_not_found');
+  }
   return { repositories, organizations };
 }
-function saveGrants(store: Store, userId: string, { repositories, organizations }: Grants, grantor: string): void {
-  // Only rows that change are written: removing one raises the authorization revision (identity trigger), keeping or
-  // adding one does not, so saving an unchanged list leaves background content in place (#521).
+async function saveGrants(sql: TransactionSql, userId: string, { repositories, organizations }: Grants, grantor: string): Promise<void> {
+  // Only rows that change are written: removing one raises the authorization revision, keeping or adding one does not,
+  // so saving an unchanged list leaves background content in place (#521).
+  const removed: Parameters<typeof removeDelegations>[1] = {};
   if (repositories) {
-    store.run('DELETE FROM project_admin_assignments WHERE user_id=? AND repository_id NOT IN (SELECT value FROM json_each(?))', userId, JSON.stringify(repositories));
-    for (const id of repositories) store.run('INSERT OR IGNORE INTO project_admin_assignments VALUES(?,?)', userId, id);
+    removed.repositories = (await sql`SELECT repository_id FROM project_admin_assignments WHERE user_id = ${userId}
+      AND NOT (repository_id = ANY(${repositories}::text[]))`).map(row => [userId, String(row.repository_id)]);
+    await sql`INSERT INTO project_admin_assignments (user_id, repository_id) SELECT ${userId}, unnest(${repositories}::text[]) ON CONFLICT DO NOTHING`;
   }
   if (organizations) {
-    store.run('DELETE FROM project_admin_organizations WHERE user_id=? AND owner_id NOT IN (SELECT value FROM json_each(?))', userId, JSON.stringify(organizations));
-    for (const id of organizations) store.run('INSERT OR IGNORE INTO project_admin_organizations VALUES(?,?)', userId, id);
+    removed.organizations = (await sql`SELECT owner_id FROM project_admin_organizations WHERE user_id = ${userId}
+      AND NOT (owner_id = ANY(${organizations}::text[]))`).map(row => [userId, String(row.owner_id)]);
+    await sql`INSERT INTO project_admin_organizations (user_id, owner_id) SELECT ${userId}, unnest(${organizations}::text[]) ON CONFLICT DO NOTHING`;
   }
-  identityProjection(store);
-  store.run("UPDATE scoped_grants SET grantor_id=?,verified_at=?,evidence='console manual authorization' WHERE principal_id=? AND policy='legacy'", grantor, Date.now(), userId);
+  await removeDelegations(sql, removed);
+  await grantDelegations(sql);
+  await sql`UPDATE scoped_grants SET grantor_id = ${grantor}, verified_at = now(), evidence = 'console manual authorization'
+    WHERE principal_id = ${userId} AND policy = 'legacy'`;
 }
 // What grants can be chosen from: installed repositories, one group per owner_id named by the newest login GitHub reported.
-function installedOrganizations(store: Store): Json[] {
+async function installedOrganizations(store: Store): Promise<Json[]> {
   const groups = new Map<string, { owner_id: string; owner_login: string; repositories: Json[] }>();
-  const registered = new Set(store.all('SELECT id FROM repositories').map(row => String(row.id)));
-  for (const row of store.all('SELECT repository_id,full_name,owner_id,owner_login FROM installed_repositories WHERE installed=1 ORDER BY synced_at DESC')) {
+  const directory = store.directory;
+  for (const row of await store.pg.sql`SELECT repository_id,full_name,owner_id,owner_login FROM installed_repositories WHERE installed ORDER BY synced_at DESC`) {
     const owner = String(row.owner_id), group = groups.get(owner) ?? { owner_id: owner, owner_login: '', repositories: [] };
     groups.set(owner, group); group.owner_login ||= row.owner_login;
     // The same repository may be listed by more than one account.
-    if (!group.repositories.some(repo => repo.id === row.repository_id)) group.repositories.push({ id: row.repository_id, full_name: row.full_name, registered: registered.has(row.repository_id) });
+    if (!group.repositories.some(repo => repo.id === row.repository_id)) group.repositories.push({ id: row.repository_id, full_name: row.full_name, registered: !!directory.project(String(row.repository_id)) });
   }
   const name = (value: Json) => String(value.full_name);
   return [...groups.values()].map(group => ({ ...group, owner_login: group.owner_login || name(group.repositories[0]!).split('/')[0]!,
     repositories: group.repositories.sort((a, b) => name(a).localeCompare(name(b))) })).sort((a, b) => a.owner_login.localeCompare(b.owner_login));
 }
-// What the account detail page needs about one installation, from the last listing GitHub returned: the repositories it
-// still covers and what the grant is short of. An unread grant stays null, and an installation GitHub removed is kept as
-// history (`installed: false`) instead of disappearing from the account.
-export function accountInstallations(store: Store, row: Row, now: number): Json[] {
+/** The listing rows of each account's installations (accountInstallations reads them), for the given accounts in one read. */
+export async function installationListings(store: Store, accountIds: readonly string[]): Promise<Map<string, Row[]>> {
+  const listings = new Map<string, Row[]>();
+  if (!accountIds.length) return listings;
+  for (const seen of oldShape(await store.pg.sql`SELECT account_id,installation_id,owner_login,installed,permissions,events,permissions_at
+    FROM installed_repositories WHERE account_id = ANY(${accountIds}::text[]) AND installation_id IS NOT NULL
+    ORDER BY installation_id COLLATE "C", account_id COLLATE "C", repository_id COLLATE "C"`)) {
+    const list = listings.get(String(seen.account_id)) ?? [];
+    list.push(seen as Row); listings.set(String(seen.account_id), list);
+  }
+  return listings;
+}
+// What the account detail page needs about one installation, from the last listing GitHub returned (`listing`, from
+// installationListings): the repositories it still covers and what the grant is short of. An unread grant stays null, and
+// an installation GitHub removed is kept as history (`installed: false`) instead of disappearing from the account.
+export function accountInstallations(row: Row, listing: readonly Row[], now: number): Json[] {
   const groups = new Map<string, { installation_id: string; owner_login: string; installed: boolean; repositories: number;
     permissions: string | null; events: string | null; permissions_at: string | null }>();
-  for (const seen of store.all(`SELECT installation_id,owner_login,installed,permissions,events,permissions_at
-    FROM installed_repositories WHERE account_id=? AND installation_id IS NOT NULL ORDER BY installation_id`, row.id)) {
+  for (const seen of listing) {
     const id = String(seen.installation_id), group = groups.get(id) ?? { installation_id: id, owner_login: '', installed: false,
       repositories: 0, permissions: null, events: null, permissions_at: null };
     groups.set(id, group);
@@ -134,23 +166,42 @@ export function accountInstallations(store: Store, row: Row, now: number): Json[
       permissions_stale: !installation.permissions_at || events === null || now - Date.parse(installation.permissions_at) > PERMISSIONS_FRESH_MS };
   });
 }
-export function accountView(store: Store, row: Row): Json {
-  const secret = store.secrets.open(row.credentials, `account:${row.id}`);
-  const actor = accountActorSummary(store, String(row.id), String(row.type || ''));
-  return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
-    actor_login: actor.actor_login, app_slug: actor.app_slug,
-    app_permissions_url: accountAppPermissionsUrl(store, row) || null,
-    used_for_github_login: isAccountUsedForGithubLogin(store, String(row.id)),
-    ...accountScopeSummary(store, row),
-    credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
-    endpoints: store.all('SELECT id,secret FROM endpoints WHERE account_id=?', row.id).map(e => ({
-      id: e.id, webhook_path: `/hooks/github/${row.id}/${e.id}`,
-      secret_configured: !!store.secrets.open(e.secret, `endpoint:${e.id}`).value })),
-    // The account's own installations, always a list so an empty one is stated rather than left out.
-    installations: accountInstallations(store, row, Date.now()),
-    // Projects (the console's registered repositories) that were started on this account.
-    project_count: Number(store.get('SELECT count(*) AS n FROM repositories WHERE account_id=?', row.id)!.n) };
+/**
+ * The console's view of each account: its entries, installations, owner name and project count. Four reads for any
+ * number of accounts (entries, listings, owner names and actors, pipelined); the project counts come from the identity directory.
+ */
+export async function accountViews(store: Store, rows: readonly Row[]): Promise<Json[]> {
+  if (!rows.length) return [];
+  const ids = rows.map(row => String(row.id)), now = Date.now();
+  const [endpoints, listings, names, actors] = await Promise.all([
+    store.pg.sql`SELECT id, account_id, secret FROM endpoints WHERE account_id = ANY(${ids}::text[]) ORDER BY created_at, id`,
+    installationListings(store, ids),
+    ownerNames(store, rows.map(row => row.scope_owner_id)),
+    accountActorSummaries(store, rows),
+  ]);
+  const projects = new Map<string, number>();
+  for (const project of store.directory.projects()) projects.set(project.account_id, (projects.get(project.account_id) ?? 0) + 1);
+  // The settings page links reuse the actors read above; each account's cached App settings are in the settings snapshot.
+  const permissionUrls = await Promise.all(rows.map(row => accountAppPermissionsUrl(store, row, actors.get(String(row.id)))));
+  return rows.map((row, index) => {
+    const secret = store.secrets.open(row.credentials, `account:${row.id}`);
+    const actor = actors.get(String(row.id))!;
+    return { id: row.id, name: row.name, type: row.type, app_id: row.app_id,
+      actor_login: actor.actor_login, app_slug: actor.app_slug,
+      app_permissions_url: permissionUrls[index] || null,
+      used_for_github_login: isAccountUsedForGithubLogin(store, String(row.id)),
+      ...accountScopeSummary(store, row, names),
+      credentials_configured: !!(secret.private_key || secret.token), created_at: row.created_at,
+      endpoints: endpoints.filter(e => e.account_id === row.id).map(e => ({
+        id: e.id, webhook_path: `/hooks/github/${row.id}/${e.id}`,
+        secret_configured: !!store.secrets.open(e.secret, `endpoint:${e.id}`).value })),
+      // The account's own installations, always a list so an empty one is stated rather than left out.
+      installations: accountInstallations(row, listings.get(String(row.id)) ?? [], now),
+      // Projects (the console's registered repositories) that were started on this account.
+      project_count: projects.get(String(row.id)) ?? 0 };
+  });
 }
+export const accountView = async (store: Store, row: Row): Promise<Json> => (await accountViews(store, [row]))[0]!;
 export function credential(type: string, value: unknown): string {
   const result = text(value, 32768).replaceAll('\\n', '\n');
   if (type === 'github_app') {
@@ -167,7 +218,7 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'GET') {
       // Ordered by what the table shows (#547): the placeholder username of a GitHub-only account sorts under "g" and
       // would put @zoe before every local name starting later in the alphabet.
-      const users = store.all('SELECT id,username,role,active,password_hash FROM users').map(row => userAccessView(store, row));
+      const users = (await store.pg.sql`SELECT id, username, role, active, password_hash FROM users`).map(row => userAccessView(store, row));
       users.sort((left, right) => String(left.display_name).localeCompare(String(right.display_name), 'zh-CN')
         || String(left.username).localeCompare(String(right.username)));
       return { users };
@@ -178,15 +229,16 @@ export async function management(store: Store, user: Actor, method: string, url:
       const role = body.role ?? 'project_admin';
       if (!['super_admin', 'project_admin'].includes(String(role))) fail(400, 'invalid_role');
       const id = randomId();
-      return store.transaction(() => {
-        // A super administrator sees every project, so grants sent with one are ignored.
-        const granted = role === 'project_admin' ? grants(store, { repository_ids: body.repository_ids ?? [], organization_ids: body.organization_ids ?? [] }) : {};
-        if (store.get('SELECT id FROM users WHERE username=?', username)) fail(409, 'username_exists');
-        store.run('INSERT INTO users(id,username,password_hash,role) VALUES(?,?,?,?)', id, username, encoded, String(role));
-        saveGrants(store, id, granted, user.id);
-        store.audit(user.id, 'user.created', id);
-        return { user: publicUser(store.get('SELECT * FROM users WHERE id=?', id)!) };
+      // A super administrator sees every project, so grants sent with one are ignored.
+      const granted = role === 'project_admin' ? await grants(store, { repository_ids: body.repository_ids ?? [], organization_ids: body.organization_ids ?? [] }) : {};
+      store.checkAuthorization();
+      await store.pg.transaction(async sql => {
+        await createUser(sql, { id, username, passwordHash: encoded, role: String(role) });
+        await saveGrants(sql, id, granted, user.id);
+        await usersChanged(store); await identityChanged(store);
       });
+      store.audit(user.id, 'user.created', id);
+      return { user: publicUser({ ...store.directory.user(id)! }) };
     }
   }
   if (path.startsWith('/api/users/')) {
@@ -195,35 +247,36 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (method === 'PATCH' && path === `/api/users/${id}`) {
       fields(body, ['active']);
       if (typeof body.active !== 'boolean') fail(400, 'invalid_active');
-      const result = store.transaction(() => {
-        const row = store.get('SELECT * FROM users WHERE id=?', id);
-        if (!row) return fail(404, 'user_not_found');
-        if (!body.active && row.role === 'super_admin' && store.get("SELECT count(*) AS n FROM users WHERE role='super_admin' AND active=1")!.n <= 1) fail(409, 'last_super_admin');
-        store.run('UPDATE users SET active=? WHERE id=?', Number(body.active), id);
-        if (!body.active) store.run('DELETE FROM sessions WHERE user_id=?', id);
-        store.audit(user.id, 'user.updated', id);
-        return { user: publicUser(store.get('SELECT * FROM users WHERE id=?', id)!) };
+      store.checkAuthorization();
+      await store.pg.transaction(async sql => {
+        if (!body.active) await assertNotLastSuperAdmin(sql, id);
+        await setUserActive(sql, id, body.active as boolean);
+        await usersChanged(store);
       });
+      store.auditCommitted(user.id, 'user.updated', id);
       if (!body.active) { sshAccess.reconcile(); secretAccess.reconcile(); }
-      return result;
+      return { user: publicUser({ ...store.directory.user(id)! }) };
     }
     // Deleting a user ends its sessions, drops its repository and organization grants and personal board, and frees the login name.
     // The audit keeps its records; deleting yourself needs another active super administrator, as disabling does.
     if (method === 'DELETE' && path === `/api/users/${id}`) {
       fields(body, ['confirm']); if (body.confirm !== true) fail(400, 'confirmation_required');
-      const result = store.transaction(() => {
-        const row = store.get('SELECT * FROM users WHERE id=?', id);
+      store.checkAuthorization();
+      await store.pg.transaction(async sql => {
+        const [row] = await sql`SELECT * FROM users WHERE id = ${id} FOR UPDATE`;
         if (!row) return fail(404, 'user_not_found');
-        if (row.role === 'super_admin' && row.active && store.get("SELECT count(*) AS n FROM users WHERE role='super_admin' AND active=1")!.n <= 1) fail(409, 'last_super_admin');
-        const boardFields = 'SELECT id FROM board_fields WHERE user_id=?';
-        for (const [sql, count] of [['DELETE FROM sessions WHERE user_id=?', 1], ['DELETE FROM project_admin_assignments WHERE user_id=?', 1],
-          ['DELETE FROM project_admin_organizations WHERE user_id=?', 1],
-          [`DELETE FROM board_values WHERE user_id=? OR field_id IN (${boardFields})`, 2], [`DELETE FROM board_options WHERE field_id IN (${boardFields})`, 1],
-          ['DELETE FROM board_fields WHERE user_id=?', 1], ['DELETE FROM board_views WHERE user_id=?', 1], ['DELETE FROM users WHERE id=?', 1]] as const) store.run(sql, ...Array<string>(count).fill(id));
-        if (store.hasTable('app_manifest_states')) store.run('DELETE FROM app_manifest_states WHERE user_id=?', id);
-        store.audit(user.id, 'user.deleted', id);
-        return { deleted: true, id, self: id === user.id };
+        await assertNotLastSuperAdmin(sql, id);
+        await deleteUser(sql, id);
+        await sql`DELETE FROM app_manifest_states WHERE user_id = ${id}`;
+        await usersChanged(store); await identityChanged(store); await store.changes.changed('external_identities');
+        // The retired Kanban's fields (their options and values cascade), values and views of the user.
+        await sql`DELETE FROM board_values WHERE user_id = ${id}`;
+        await sql`DELETE FROM board_fields WHERE user_id = ${id}`;
+        await sql`DELETE FROM board_views WHERE user_id = ${id}`;
       });
+      // The user's personal agent tokens went with it (their foreign key cascades).
+      store.auditCommitted(user.id, 'user.deleted', id);
+      const result = { deleted: true, id, self: id === user.id };
       sshAccess.reconcile();
       secretAccess.reconcile();
       return result;
@@ -231,18 +284,18 @@ export async function management(store: Store, user: Actor, method: string, url:
   }
   if (path === '/api/project-admin-assignments') {
     superAdmin(user);
-    if (method === 'GET') return { assignments: store.all('SELECT * FROM project_admin_assignments ORDER BY user_id,repository_id'),
-      organization_assignments: store.all('SELECT * FROM project_admin_organizations ORDER BY user_id,owner_id'), organizations: installedOrganizations(store) };
+    if (method === 'GET') return { assignments: [...await store.pg.sql`SELECT user_id, repository_id FROM project_admin_assignments ORDER BY user_id, repository_id`],
+      organization_assignments: [...await store.pg.sql`SELECT user_id, owner_id FROM project_admin_organizations ORDER BY user_id, owner_id`], organizations: await installedOrganizations(store) };
     if (method === 'PUT') {
       fields(body, ['user_id', 'repository_ids', 'organization_ids']);
       const id = text(body.user_id);
       if (body.repository_ids === undefined && body.organization_ids === undefined) fail(400, 'invalid_repository_ids');
-      if (!store.get("SELECT id FROM users WHERE id=? AND role='project_admin'", id)) fail(400, 'project_admin_not_found');
-      const result = store.transaction(() => {
-        saveGrants(store, id, grants(store, body, id), user.id);
-        store.audit(user.id, 'assignments.updated', id);
-        return { ok: true };
-      });
+      if (store.directory.user(id)?.role !== 'project_admin') fail(400, 'project_admin_not_found');
+      const granted = await grants(store, body, id);
+      store.checkAuthorization();
+      await store.pg.transaction(async sql => { await saveGrants(sql, id, granted, user.id); await identityChanged(store); });
+      store.audit(user.id, 'assignments.updated', id);
+      const result = { ok: true };
       sshAccess.reconcile();
       secretAccess.reconcile();
       return result;
@@ -250,7 +303,7 @@ export async function management(store: Store, user: Actor, method: string, url:
   }
   if (path === '/api/accounts' || path.startsWith('/api/accounts/')) {
     superAdmin(user);
-    if (path === '/api/accounts' && method === 'GET') return { accounts: store.all('SELECT * FROM accounts ORDER BY created_at').map(r => accountView(store, r)) };
+    if (path === '/api/accounts' && method === 'GET') return { accounts: await accountViews(store, await accountRows(store)) };
     if (path === '/api/accounts' && method === 'POST') {
       fields(body, ['name', 'type', 'app_id', 'private_key', 'token', 'webhook_secret']);
       const type = text(body.type), name = text(body.name);
@@ -260,34 +313,31 @@ export async function management(store: Store, user: Actor, method: string, url:
       if (type === 'github_app' && body.token !== undefined || type === 'bot_account' && (body.private_key !== undefined || body.app_id !== undefined)) fail(400, 'conflicting_credentials');
       const key = type === 'github_app' ? 'private_key' : 'token';
       const value = credential(type, body[key]), webhookSecret = text(body.webhook_secret, 32768), id = randomId(), endpoint = randomId();
-      return store.transaction(() => {
-        store.run(
-          'INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id,created_by) VALUES(?,?,?,?,?,?,NULL,?)',
-          id, name, type, appId, store.secrets.seal({ [key]: value }, `account:${id}`), new Date().toISOString(), user.id,
-        );
-        store.run('INSERT INTO endpoints VALUES(?,?,?)', endpoint, id, store.secrets.seal({ value: webhookSecret }, `endpoint:${endpoint}`));
-        store.audit(user.id, 'account.created', id);
-        return { account: accountView(store, store.get('SELECT * FROM accounts WHERE id=?', id)!) };
-      });
+      await createAccount(store, { id, name, type: type as AccountType, app_id: appId, credentials: store.secrets.seal({ [key]: value }, `account:${id}`),
+        created_by: user.id },
+        [{ id: endpoint, secret: store.secrets.seal({ value: webhookSecret }, `endpoint:${endpoint}`) }]);
+      store.audit(user.id, 'account.created', id);
+      return { account: await accountView(store, (await accountRow(store, id))!) };
     }
-    const id = path.split('/')[3] || '', row = store.get('SELECT * FROM accounts WHERE id=?', id);
+    const id = path.split('/')[3] || '', row = await accountRow(store, id);
     if (!row) return fail(404, 'account_not_found');
     if (path === `/api/accounts/${id}` && method === 'GET') return {
-      account: accountView(store, row),
-      projects: accountRegisteredProjects(store, id),
-      migration_targets: accountMigrationTargets(store, id),
+      account: await accountView(store, row),
+      projects: await accountRegisteredProjects(store, id),
+      migration_targets: await accountMigrationTargets(store, id),
     };
     if (path === `/api/accounts/${id}` && method === 'PATCH') {
       fields(body, ['name', 'private_key', 'token']);
       const key = row.type === 'github_app' ? 'private_key' : 'token', wrong = key === 'token' ? 'private_key' : 'token';
       if (body[wrong] !== undefined) fail(400, 'conflicting_credentials');
-      const secrets = store.secrets.open(row.credentials, `account:${id}`);
-      if (body[key] !== undefined && !(typeof body[key] === 'string' && !body[key].trim())) secrets[key] = credential(row.type, body[key]);
-      return store.transaction(() => {
-        store.run('UPDATE accounts SET name=?,credentials=? WHERE id=?', body.name === undefined ? row.name : text(body.name), store.secrets.seal(secrets, `account:${id}`), id);
-        store.audit(user.id, 'account.updated', id);
-        return { account: accountView(store, store.get('SELECT * FROM accounts WHERE id=?', id)!) };
-      });
+      const name = body.name === undefined ? undefined : text(body.name);
+      const replaced = body[key] !== undefined && !(typeof body[key] === 'string' && !body[key].trim()) ? credential(row.type, body[key]) : undefined;
+      // The other sealed fields (an OAuth client the wizard added) are merged from the value as it is when the row is locked.
+      const updated = await updateAccount(store, id, current => ({ name,
+        credentials: replaced === undefined ? undefined : store.secrets.seal({ ...store.secrets.open(current.credentials, `account:${id}`), [key]: replaced }, `account:${id}`) }));
+      if (!updated) return fail(404, 'account_not_found');
+      store.audit(user.id, 'account.updated', id);
+      return { account: await accountView(store, (await accountRow(store, id))!) };
     }
     // Removes the account from this system only: GitHub keeps the App installed and every repository as it is.
     // Projects on the account must be deleted first; its webhook endpoints, installation listing and sealed credentials go with it.
@@ -299,9 +349,10 @@ export async function management(store: Store, user: Actor, method: string, url:
     // needs the rest. No credential value, installation listing or webhook path rides along with the revocation.
     if (path === `/api/accounts/${id}/credentials/revoke` && method === 'POST') {
       fields(body, []);
-      return store.transaction(() => {
-        store.run('UPDATE accounts SET credentials=? WHERE id=?', store.secrets.seal({}, `account:${id}`), id);
-        revokeGithubLoginForAccount(store, user.id, id);
+      // The revoked credentials and a GitHub login that used this App end together.
+      return store.pg.transaction(async () => {
+        if (!await updateAccount(store, id, () => ({ credentials: store.secrets.seal({}, `account:${id}`) }))) return fail(404, 'account_not_found');
+        await revokeGithubLoginForAccount(store, user.id, id);
         store.audit(user.id, 'account.credentials_revoked', id);
         return { revoked: true };
       });
@@ -309,31 +360,32 @@ export async function management(store: Store, user: Actor, method: string, url:
     if (path === `/api/accounts/${id}/endpoints` && method === 'POST') {
       fields(body, ['webhook_secret']);
       const endpoint = randomId(), secret = text(body.webhook_secret, 32768);
-      return store.transaction(() => {
-        store.run('INSERT INTO endpoints VALUES(?,?,?)', endpoint, id, store.secrets.seal({ value: secret }, `endpoint:${endpoint}`));
-        store.audit(user.id, 'endpoint.created', endpoint);
-        return { id: endpoint, webhook_path: `/hooks/github/${id}/${endpoint}` };
-      });
+      await createEndpoint(store, id, { id: endpoint, secret: store.secrets.seal({ value: secret }, `endpoint:${endpoint}`) });
+      store.audit(user.id, 'endpoint.created', endpoint);
+      return { id: endpoint, webhook_path: `/hooks/github/${id}/${endpoint}` };
     }
     const endpoint = path.split('/')[5];
     if (endpoint && path === `/api/accounts/${id}/endpoints/${endpoint}` && method === 'PATCH') {
       fields(body, ['webhook_secret', 'revoke']);
-      if (!store.get('SELECT id FROM endpoints WHERE id=? AND account_id=?', endpoint, id)) fail(404, 'endpoint_not_found');
+      if (!(await store.pg.sql`SELECT 1 FROM endpoints WHERE id = ${endpoint} AND account_id = ${id}`).length) fail(404, 'endpoint_not_found');
       if (body.revoke !== undefined && body.revoke !== true) fail(400, 'invalid_revoke');
       if (body.revoke === true && body.webhook_secret) fail(400, 'conflicting_credentials');
       const value = body.revoke === true ? '' : typeof body.webhook_secret === 'string' && !body.webhook_secret.trim() ? null : text(body.webhook_secret, 32768);
-      return store.transaction(() => {
-        if (value !== null) store.run('UPDATE endpoints SET secret=? WHERE id=?', store.secrets.seal({ value }, `endpoint:${endpoint}`), endpoint);
-        store.audit(user.id, 'endpoint.updated', endpoint);
-        return { ok: true };
-      });
+      if (value !== null && !await updateEndpointSecret(store, id, endpoint, store.secrets.seal({ value }, `endpoint:${endpoint}`))) fail(404, 'endpoint_not_found');
+      store.audit(user.id, 'endpoint.updated', endpoint);
+      return { ok: true };
     }
   }
   if (path === '/api/repositories') {
     if (method === 'GET') {
-      const filter = scope(user, 'r.id');
-      return { repositories: projectListPage(store.all(`SELECT r.*,p.model_id,p.review_enabled,p.development_enabled,p.capability_ceiling,p.enabled,${projectActivityColumns} FROM repositories r
-        JOIN policies p ON p.repository_id=r.id ${projectActivityJoin} WHERE ${filter.sql} ORDER BY r.full_name`, ...filter.args), url) };
+      // The projects with their policy and their running and queued task counts: two reads, pipelined.
+      const sql = store.pg.sql, everyone = user.role === 'super_admin' && !user.context?.tenant_id;
+      const [rows, activity] = await Promise.all([
+        sql`SELECT r.id,r.full_name,r.owner_id,r.account_id,p.model_id,p.review_enabled,p.development_enabled,p.capability_ceiling,p.enabled
+          FROM repositories r JOIN policies p ON p.repository_id=r.id WHERE ${pgScope(sql, user, 'r.id')} ORDER BY lower(r.full_name COLLATE "C"), r.id`.then(oldRows),
+        projectActivity(sql, everyone ? undefined : user.repositories),
+      ]);
+      return { repositories: projectListPage(rows.map(row => ({ ...row, ...activityOf(activity, String(row.id)) })), url) };
     }
   }
   const roleBoardMatch = /^\/api\/repositories\/([^/]+)\/role-board$/.exec(path);
@@ -343,7 +395,7 @@ export async function management(store: Store, user: Actor, method: string, url:
     repository(store, user, repoId);
     if (method !== 'GET') return fail(405, 'method_not_allowed');
     const canWriteTasks = (() => { try { if (user.context) authorize(user.context, 'tasks.write', { project_id: repoId }); return true; } catch { return false; } })();
-    return { ...(roleBoard(store, repoId, url) as Record<string, Json>), can_write_tasks: canWriteTasks };
+    return { ...((await roleBoard(store, repoId, url)) as Record<string, Json>), can_write_tasks: canWriteTasks };
   }
   const repoMatch = /^\/api\/repositories\/([^/]+)(\/policy)?$/.exec(path);
   if (repoMatch) {
@@ -353,13 +405,13 @@ export async function management(store: Store, user: Actor, method: string, url:
     const concurrency = () => ({ task_concurrency_default: defaultConcurrency(store) });
     const canConfigure = () => { try { if (user.context) authorize(user.context, 'config.write', { project_id: id }); return true; } catch { return false; } };
     if (method === 'GET') {
-      const repoRow = store.get('SELECT * FROM repositories WHERE id=?', id)!;
+      const { tenant_id: _, ...repoRow } = store.directory.project(id)!;
       const configurable = canConfigure();
-      return { repository: repoRow, can_configure: configurable, policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!,
-        actions_failures: store.get('SELECT enabled_at,next_scan,error FROM actions_failure_scans WHERE repository_id=?', id) || null,
+      return { repository: repoRow, can_configure: configurable, policy: (await policyView(store, await readPolicy(store, id), id))!,
+        actions_failures: await actionsScanView(store, id),
         ...(user.role === 'super_admin' || configurable ? {
-          account: projectAccountSummary(store, String(repoRow.account_id)),
-          available_accounts: repositoryAccountCandidates(store, id, String(repoRow.account_id), String(repoRow.owner_id)),
+          account: await projectAccountSummary(store, String(repoRow.account_id)),
+          available_accounts: await repositoryAccountCandidates(store, id, String(repoRow.account_id), String(repoRow.owner_id)),
         } : {}),
         // Role limits have no default on purpose: an empty map means "no per-role limit", not a number we picked.
         role_concurrency_default: null, ...concurrency() };
@@ -372,23 +424,28 @@ export async function management(store: Store, user: Actor, method: string, url:
 }
 
 /** Shared policy mutation used by console and management commands. */
-export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
+export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):Promise<Json> {
   repository(store,user,id);
       fields(body, ['model_id', 'capability_ceiling', 'review_enabled', 'development_enabled', 'actions_failures_enabled', 'enabled', 'base_branch',
         'review_issues','review_pull_requests','review_pr_updates','review_issue_updates','review_pr_discussion','review_language','task_concurrency','role_concurrency','command_timeout_seconds','delivery_gates',
         'review_label','development_label','developing_label','needs_human_label','auto_merge_policy','direct_branch_writes']);
-      for (const key of ['review_label', 'development_label', 'developing_label', 'needs_human_label'] as const) if (body[key] !== undefined) validLabel(body[key], key);
+      const labels = Object.fromEntries(['review_label', 'development_label', 'developing_label', 'needs_human_label']
+        .filter(key => body[key] !== undefined).map(key => [key, body[key]])) as Partial<Labels>;
       if (body.auto_merge_policy !== undefined && !isAutoMergePolicy(body.auto_merge_policy)) fail(400, 'invalid_auto_merge_policy', 'auto_merge_policy');
       if (body.direct_branch_writes !== undefined && typeof body.direct_branch_writes !== 'boolean') fail(400, 'invalid_direct_branch_writes', 'direct_branch_writes');
       const taskConcurrency = body.task_concurrency === undefined || body.task_concurrency === null ? body.task_concurrency : concurrencyValue(body.task_concurrency);
       const commandTimeout = body.command_timeout_seconds === undefined || body.command_timeout_seconds === null ? body.command_timeout_seconds
         : (Number.isSafeInteger(body.command_timeout_seconds) && (body.command_timeout_seconds as number) >= 10 && (body.command_timeout_seconds as number) <= 7200 ? body.command_timeout_seconds as number : fail(400, 'invalid_command_timeout', 'command_timeout_seconds'));
-      // Per-role limits are an inner limit inside the project concurrency, never a replacement for it; null unsets one role.
-      const roleConcurrencyLimits = body.role_concurrency === undefined ? undefined : roleConcurrencyValue(store, id, body.role_concurrency);
       for (const key of ['review_issues', 'review_pull_requests', 'review_pr_updates', 'review_issue_updates', 'review_pr_discussion']) if (body[key] !== undefined && typeof body[key] !== 'boolean') fail(400, 'invalid_policy');
       if (body.review_language !== undefined && (typeof body.review_language !== 'string' || !['auto', 'zh', 'en'].includes(body.review_language))) fail(400, 'invalid_review_language');
       for (const key of ['review_enabled', 'development_enabled', 'actions_failures_enabled', 'enabled']) if (body[key] !== undefined && typeof body[key] !== 'boolean') fail(400, 'invalid_policy');
-      const previous = store.get('SELECT * FROM policies WHERE repository_id=?', id)!;
+      const policy = await store.pg.transaction(async sql => {
+      await lockProjectConfiguration(sql, id);
+      const previous = await readPolicy(store, id);
+      if (!previous) return fail(404, 'repository_not_found');
+      if (Object.keys(labels).length) await checkedLabels(store, id, labels);
+      const roleConfig = body.role_concurrency === undefined ? undefined : await liveRoleConfiguration(store, id);
+      const roleConcurrencyLimits = roleConfig ? roleConcurrencyValue(store, id, body.role_concurrency, roleConfig) : undefined;
       // The capability ceiling (#850) is the one setting of what the bot may write; the former review and development switches
       // are still accepted and move it (see legacySwitchCeiling), never both in one request.
       if (body.capability_ceiling !== undefined && (!isCeiling(body.capability_ceiling) || body.review_enabled !== undefined || body.development_enabled !== undefined)) fail(400, 'invalid_capability_ceiling', 'capability_ceiling');
@@ -396,45 +453,45 @@ export function updatePolicy(store:Store,user:Actor,id:string,body:Json):Json {
       if(body.base_branch!==undefined&&(typeof body.base_branch!=='string'||body.base_branch.length>256||body.base_branch.includes('\0')))fail(400,'invalid_base_branch');
       const model = body.model_id === undefined ? previous.model_id : body.model_id === null ? null : text(body.model_id);
       // A super administrator choosing a deployment-shared model also makes it available to this repository.
-      const grant = !!model && user.role === 'super_admin' && !!store.get('SELECT id FROM models WHERE id=? AND repository_id IS NULL', model);
-      if (model && !grant && !store.get(`SELECT id FROM models WHERE id=? AND (repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
-        (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=?))))`, model, id, id)) fail(400, 'model_not_available');
-      return store.transaction(() => {
-        if (body.actions_failures_enabled !== undefined) {
-          store.run('UPDATE policies SET actions_failures_enabled=? WHERE repository_id=?', Number(body.actions_failures_enabled), id);
-          if (body.actions_failures_enabled && !previous.actions_failures_enabled) activateActions(store, id);
-        }
-        store.run('UPDATE policies SET model_id=?,enabled=? WHERE repository_id=?', model, body.enabled === undefined ? previous.enabled : Number(body.enabled), id);
-        if (body.enabled === true && !previous.enabled) requestScheduleGuardScan(store, id, Date.now(), true);
-        setCeiling(store, id, ceiling, user.id);
-        // Delivery gates are project policy (#814): independent QA before a PR is on unless the project turns it off.
-        if (body.delivery_gates !== undefined) setDeliveryGates(store, id, body.delivery_gates, user.id);
-        if (grant) store.run('INSERT INTO model_projects VALUES(?,?) ON CONFLICT DO NOTHING', model, id);
-        const keep = (key: string, value: unknown) => body[key] === undefined ? previous[key] : value;
-        store.run('UPDATE policies SET review_issues=?,review_pull_requests=?,review_pr_updates=?,review_issue_updates=?,review_pr_discussion=?,review_language=? WHERE repository_id=?',
-          keep('review_issues', Number(body.review_issues)), keep('review_pull_requests', Number(body.review_pull_requests)), keep('review_pr_updates', Number(body.review_pr_updates)),
-          keep('review_issue_updates', Number(body.review_issue_updates)), keep('review_pr_discussion', Number(body.review_pr_discussion)),
-          keep('review_language', body.review_language), id);
-        // An explicit update switch of the Manager follows the review switch changed here.
-        syncEventFilters(store, id, body);
-        store.audit(user.id, 'policy.updated', id, id);
-        store.run('UPDATE policies SET base_branch=? WHERE repository_id=?',body.base_branch===undefined?previous.base_branch:String(body.base_branch),id);
-        // Whether agents may merge on their own (#1170); only a change is audited on its own, with both levels.
-        if (body.auto_merge_policy !== undefined && body.auto_merge_policy !== autoMergePolicy(store, id, previous)) {
-          store.run('UPDATE policies SET auto_merge_policy=? WHERE repository_id=?', body.auto_merge_policy as string, id);
-          store.audit(user.id, 'policy.auto_merge', `${autoMergePolicy(store, id, previous)} -> ${body.auto_merge_policy}`, id);
-        }
-        // Beside it (#1540): whether project roles may write files, Git objects and refs directly; audited with both values.
-        if (body.direct_branch_writes !== undefined && body.direct_branch_writes !== directBranchWrites(store, id, previous)) {
-          store.run('UPDATE policies SET direct_branch_writes=? WHERE repository_id=?', Number(body.direct_branch_writes), id);
-          store.audit(user.id, 'policy.direct_branch_writes', `${directBranchWrites(store, id, previous)} -> ${body.direct_branch_writes}`, id);
-        }
-        if (taskConcurrency !== undefined) store.run('UPDATE policies SET task_concurrency=? WHERE repository_id=?', taskConcurrency as number | null, id);
-        if (commandTimeout !== undefined) store.run('UPDATE policies SET command_timeout_seconds=? WHERE repository_id=?', commandTimeout as number | null, id);
-        if (body.review_label !== undefined || body.development_label !== undefined || body.developing_label !== undefined || body.needs_human_label !== undefined)
-          saveLabels(store, id, { review_label: body.review_label as string | undefined, development_label: body.development_label as string | undefined, developing_label: body.developing_label as string | undefined, needs_human_label: body.needs_human_label as string | undefined });
-        // A PATCH changes the limits it names and leaves every other role alone: the body is a delta, not the whole map.
-        if (roleConcurrencyLimits !== undefined) store.run('UPDATE policies SET role_concurrency=? WHERE repository_id=?', JSON.stringify({ ...roleConcurrency(store, id), ...roleConcurrencyLimits }), id);
-        return { policy: policyView(store, store.get('SELECT * FROM policies WHERE repository_id=?', id), id)!, execution_available: true, role_concurrency_default: null, task_concurrency_default: defaultConcurrency(store) };
+      // The model is held until this commits: a deletion either came first (no model) or clears the saved reference after.
+      const held = model ? await holdModel(sql, model) : undefined;
+      const grant = !!held && user.role === 'super_admin' && held.repository_id === null;
+      if (model && !grant && !(held && (held.repository_id === id || held.repository_id === null && (!Number(held.restricted)
+        || (await sql`SELECT 1 FROM model_projects WHERE model_id=${model} AND repository_id=${id}`).length)))) fail(400, 'model_not_available');
+        const keep = (key: string, value: string | number) => body[key] === undefined ? previous[key] : value;
+        await writePolicy(store, sql, id, {
+          ...(body.actions_failures_enabled === undefined ? {} : { actions_failures_enabled: Number(body.actions_failures_enabled) }),
+          model_id: model, enabled: keep('enabled', Number(body.enabled)),
+          review_issues: keep('review_issues', Number(body.review_issues)),
+          review_pull_requests: keep('review_pull_requests', Number(body.review_pull_requests)),
+          review_pr_updates: keep('review_pr_updates', Number(body.review_pr_updates)),
+          review_issue_updates: keep('review_issue_updates', Number(body.review_issue_updates)),
+          review_pr_discussion: keep('review_pr_discussion', Number(body.review_pr_discussion)),
+          review_language: keep('review_language', String(body.review_language)),
+          base_branch: keep('base_branch', String(body.base_branch)),
+          ...(body.auto_merge_policy !== undefined ? { auto_merge_policy: String(body.auto_merge_policy) } : {}),
+          ...(body.direct_branch_writes !== undefined ? { direct_branch_writes: Number(body.direct_branch_writes) } : {}),
+          ...(taskConcurrency === undefined ? {} : { task_concurrency: taskConcurrency as number | null }),
+          ...(commandTimeout === undefined ? {} : { command_timeout_seconds: commandTimeout }),
+          ...(roleConcurrencyLimits === undefined ? {} : { role_concurrency: JSON.stringify({ ...roleConcurrency(store, id, previous, roleConfig!), ...roleConcurrencyLimits }) }),
+        });
+        if (body.actions_failures_enabled && !previous.actions_failures_enabled) await activateActions(store, id);
+        // Enabling a project rescans its scheduled workflows from now on; the guard's state commits with the policy.
+        if (body.enabled === true && !previous.enabled) await requestScheduleGuardScan(store, id, Date.now(), true);
+        await setCeiling(store, id, ceiling, user.id);
+        if (body.delivery_gates !== undefined) await setDeliveryGates(store, id, body.delivery_gates, user.id);
+        await syncEventFilters(store, id, body);
+        if (grant) await grantPolicyModel(store, id, String(model));
+        // The labels live in PostgreSQL (project_labels) and commit with the policy.
+        if (Object.keys(labels).length) await saveLabels(store, id, labels);
+        await store.pg.afterCommit(() => {
+          if (body.auto_merge_policy !== undefined && body.auto_merge_policy !== autoMergePolicy(store, id, previous))
+            store.audit(user.id, 'policy.auto_merge', `${autoMergePolicy(store, id, previous)} -> ${body.auto_merge_policy}`, id);
+          if (body.direct_branch_writes !== undefined && body.direct_branch_writes !== directBranchWrites(store, id, previous))
+            store.audit(user.id, 'policy.direct_branch_writes', `${directBranchWrites(store, id, previous)} -> ${body.direct_branch_writes}`, id);
+          store.audit(user.id, 'policy.updated', id, id);
+        });
+        return await readPolicy(store, id);
       });
+      return { policy: (await policyView(store, policy, id))!, execution_available: true, role_concurrency_default: null, task_concurrency_default: defaultConcurrency(store) };
 }

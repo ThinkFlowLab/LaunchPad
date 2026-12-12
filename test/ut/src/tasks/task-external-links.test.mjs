@@ -1,55 +1,56 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
-import { attachExternalLinks, parseTaskTargetMeta, taskTargetSelectSQL } from '../../../../dist/tasks/external-links.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { attachExternalLinks as attachWith, externalLinkFacts, parseTaskTargetMeta, taskTargetSelectPg } from '../../../../dist/tasks/external-links.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
-function createFixture(t) {
-  const store = new Store(':memory:', randomBytes(32));
+// As the readers call it: the facts only PostgreSQL has, read for the same tasks.
+const attachExternalLinks = async (store, tasks) => attachWith(store, tasks, await externalLinkFacts(store, tasks.map(task => String(task.id))));
+
+async function createFixture(t) {
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => { try { store.close(); } catch {} });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','bot_account',NULL,'{}','2026-11-24T00:00:00Z')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/project-101','owner-1','acc-1')");
-  store.run("INSERT INTO repositories VALUES('202','fixture/project-202','owner-1','acc-1')");
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','fixture','bot_account',NULL,'{}','2026-11-24T00:00:00Z')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/project-101','owner-1','acc-1')");
+  await seed(store, "INSERT INTO repositories VALUES('202','fixture/project-202','owner-1','acc-1')");
   return store;
 }
 
-function taskRow(store, id) {
-  const row = store.get(
+async function taskRow(store, id) {
+  const row = copyGet(store,
     `SELECT *, (SELECT full_name FROM repositories WHERE id=tasks.repository_id) AS full_name,
-      (SELECT json_extract(data,'$.remote_sha') FROM development_candidates WHERE task_id=tasks.id) AS pushed_sha,
-      ${taskTargetSelectSQL()} AS target_meta
+      (SELECT json_extract(data,'$.remote_sha') FROM development_candidates WHERE task_id=tasks.id) AS pushed_sha
      FROM tasks WHERE id=?`,
     id,
   );
+  // The target as the task readers select it, from PostgreSQL's input.
+  const sql = store.pg.sql, [{ target_meta }] = await sql`SELECT ${taskTargetSelectPg(sql)} AS target_meta FROM tasks t WHERE t.id=${id}`;
   return {
     ...row,
-    target: parseTaskTargetMeta(row.target_meta),
+    target_meta,
+    target: parseTaskTargetMeta(target_meta),
     result: row.result ? JSON.parse(row.result) : null,
   };
 }
 
-test('taskTargetSelectSQL + parseTaskTargetMeta normalize valid targets and isolate malformed input JSON', t => {
-  const store = createFixture(t);
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-pr','101','task.request','queued','Revise PR',?)",
+test('taskTargetSelectPg + parseTaskTargetMeta normalize valid targets and isolate malformed input JSON', async t => {
+  const store = await createFixture(t);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-pr','101','task.request','queued','Revise PR',?)",
     JSON.stringify({ target: { type: 'pull_request', number: 1325, ref: 'a'.repeat(40) }, context_files: { 'huge.txt': 'x'.repeat(2048) } }),
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-issue','101','task.request','queued','Implement Issue',?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-issue','101','task.request','queued','Implement Issue',?)",
     JSON.stringify({ target: { type: 'issue', number: 1237, ref: 'release/v2' } }),
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-branch','101','task.request','queued','Audit branch',?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-branch','101','task.request','queued','Audit branch',?)",
     JSON.stringify({ target: { type: 'branch', ref: 'main' } }),
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-bad','101','task.request','queued','Corrupt input','{not-valid-json')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-bad','101','task.request','queued','Corrupt input','{not-valid-json')",
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-empty','101','task.request','queued','No target','{}')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-empty','101','task.request','queued','No target','{}')",
   );
 
-  const rows = store.all(`SELECT id, ${taskTargetSelectSQL()} AS target_meta FROM tasks ORDER BY id`);
+  const sql = store.pg.sql, rows = await sql`SELECT t.id, ${taskTargetSelectPg(sql)} AS target_meta FROM tasks t ORDER BY t.id`;
   const byId = Object.fromEntries(rows.map(r => [r.id, parseTaskTargetMeta(r.target_meta)]));
   assert.deepEqual(byId['t-pr'], { type: 'pr', number: 1325, ref: 'a'.repeat(40) });
   assert.deepEqual(byId['t-issue'], { type: 'issue', number: 1237, ref: 'release/v2' });
@@ -58,8 +59,8 @@ test('taskTargetSelectSQL + parseTaskTargetMeta normalize valid targets and isol
   assert.equal(byId['t-empty'], null);
 });
 
-test('attachExternalLinks resolves task.request PR targets before push and reverse-looks up bot PR root Issues', t => {
-  const store = createFixture(t);
+test('attachExternalLinks resolves task.request PR targets before push and reverse-looks up bot PR root Issues', async t => {
+  const store = await createFixture(t);
   const sha1 = '1'.repeat(40);
   const sha2 = '2'.repeat(40);
   const sha3 = '3'.repeat(40);
@@ -67,62 +68,46 @@ test('attachExternalLinks resolves task.request PR targets before push and rever
   const sha5 = '5'.repeat(40);
 
   // Board objects for issues & PRs
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1237,'Support incremental sync','open',0,'2026-11-24T08:00:00Z')");
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1100,'Legacy issue title','open',0,'2026-11-24T08:00:00Z')");
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1325,'fix(#1237): incremental sync','open',0,'2026-11-24T08:10:00Z')");
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1105,'fix(#1100): legacy fix','open',1,'2026-11-24T08:10:00Z')");
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1400,'chore: bump deps','open',0,'2026-11-24T08:10:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1237,'Support incremental sync','open',0,'2026-11-24T08:00:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1100,'Legacy issue title','open',0,'2026-11-24T08:00:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1325,'fix(#1237): incremental sync','open',0,'2026-11-24T08:10:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1105,'fix(#1100): legacy fix','open',1,'2026-11-24T08:10:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1400,'chore: bump deps','open',0,'2026-11-24T08:10:00Z')");
 
   // Commit checks for sha1 (PR #1325)
-  store.run(
-    "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101',?,'check:unit','unit','completed','success','https://github.com/fixture/project-101/runs/1','2026-11-24T08:15:00Z')",
+  await seed(store, "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101',?,'check:unit','unit','completed','success','https://github.com/fixture/project-101/runs/1','2026-11-24T08:15:00Z')",
     sha1,
   );
 
   // Source tasks that created bot PRs:
   // 1) Modern `task.request` targeting Issue #1237 -> bot PR #1325
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-src-req','101','task.request','pr_opened','Implement #1237',1237,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-src-req','101','task.request','pr_opened','Implement #1237',1237,?)",
     JSON.stringify({ target: { type: 'issue', number: 1237 } }),
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1325,'pr-1325','99','101','bot/issue-1237',?,'t-src-req',0)",
-    sha1,
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1325,'pr-1325','99','101','bot/issue-1237',?,'t-src-req',0)", sha1);
 
   // 2) Legacy `development.issue` targeting Issue #1100 -> bot PR #1105
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-src-legacy','101','development.issue','pr_opened','Legacy dev #1100',1100,'{}')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-src-legacy','101','development.issue','pr_opened','Legacy dev #1100',1100,'{}')",
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1105,'pr-1105','99','101','bot/issue-1100',?,'t-src-legacy',0)",
-    sha2,
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1105,'pr-1105','99','101','bot/issue-1100',?,'t-src-legacy',0)", sha2);
 
   // 3) Standalone `task.request` (branch target, no Issue) -> bot PR #1399
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-src-branch','101','task.request','pr_opened','Refactor scripts',?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-src-branch','101','task.request','pr_opened','Refactor scripts',?)",
     JSON.stringify({ target: { type: 'branch', ref: 'main' } }),
   );
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1399,'pr-1399','99','101','bot/refactor-scripts',?,'t-src-branch',0)",
-    sha3,
-  );
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1399,'pr-1399','99','101','bot/refactor-scripts',?,'t-src-branch',0)", sha3);
 
   // Subject tasks:
   // A. Queued task.request revising bot PR #1325 (no result, no development_candidates, no input.bot_pr yet)
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-queued-bot-pr','101','task.request','queued','Address review feedback',1325,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-queued-bot-pr','101','task.request','queued','Address review feedback',1325,?,?)",
     sha1,
     JSON.stringify({ target: { type: 'pr', number: 1325, ref: sha1 } }),
   );
 
   // B. Running task.request revising bot PR #1105 with input.bot_pr already fetched (newer sha/branch) and non-issue source_task_id
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-rev-review','101','review.pr','succeeded','Prior PR review',1105,'{}')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-rev-review','101','review.pr','succeeded','Prior PR review',1105,'{}')",
   );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,source_task_id,input) VALUES('t-running-legacy-bot-pr','101','task.request','running','Fix review comments',1105,'t-rev-review',?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,source_task_id,input) VALUES('t-running-legacy-bot-pr','101','task.request','running','Fix review comments',1105,'t-rev-review',?)",
     JSON.stringify({
       target: { type: 'pr', number: 1105 },
       bot_pr: { number: 1105, head: { ref: 'bot/issue-1100-rebased', sha: sha4 }, state: 'open', draft: true },
@@ -130,14 +115,12 @@ test('attachExternalLinks resolves task.request PR targets before push and rever
   );
 
   // C. Running task.request revising standalone bot PR #1399 (must NOT fabricate a root Issue)
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-standalone-bot-pr','101','task.request','running','Update scripts PR',1399,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input) VALUES('t-standalone-bot-pr','101','task.request','running','Update scripts PR',1399,?)",
     JSON.stringify({ target: { type: 'pr', number: 1399 } }),
   );
 
   // D. Running task.request reviewing external non-bot PR #1400 (no bot_pull_requests row, only target + input.object)
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-ext-pr','101','task.request','running','Inspect dependency update',1400,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-ext-pr','101','task.request','running','Inspect dependency update',1400,?,?)",
     sha5,
     JSON.stringify({
       target: { type: 'pr', number: 1400, ref: sha5 },
@@ -146,17 +129,16 @@ test('attachExternalLinks resolves task.request PR targets before push and rever
   );
 
   // E. Corrupted JSON input in the same batch must not break sibling tasks
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-corrupt','101','task.request','queued','Corrupt row','{bad-json')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t-corrupt','101','task.request','queued','Corrupt row','{bad-json')",
   );
 
-  const attached = attachExternalLinks(store, [
+  const attached = await attachExternalLinks(store, await Promise.all([
     taskRow(store, 't-queued-bot-pr'),
     taskRow(store, 't-running-legacy-bot-pr'),
     taskRow(store, 't-standalone-bot-pr'),
     taskRow(store, 't-ext-pr'),
     taskRow(store, 't-corrupt'),
-  ]);
+  ]));
   const byId = Object.fromEntries(attached.map(item => [item.id, item.external]));
 
   // A: Queued bot PR task resolves PR #1325 + branch + root Issue #1237 + Actions checks immediately before push
@@ -222,29 +204,24 @@ test('attachExternalLinks resolves task.request PR targets before push and rever
   assert.equal(byId['t-corrupt'].pull_request, null);
 });
 
-test('attachExternalLinks handles task.request Issue targets (before and with bot_pr), post-push overrides, and legacy PR kinds', t => {
-  const store = createFixture(t);
+test('attachExternalLinks handles task.request Issue targets (before and with bot_pr), post-push overrides, and legacy PR kinds', async t => {
+  const store = await createFixture(t);
   const baseSha = 'a'.repeat(40);
   const botSha = 'b'.repeat(40);
   const pushedSha = 'c'.repeat(40);
 
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1500,'Add export command','open',0,'2026-11-24T08:00:00Z')");
-  store.run("INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1505,'feat(#1500): add export','open',0,'2026-11-24T08:10:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1500,'Add export command','open',0,'2026-11-24T08:00:00Z')");
+  await seed(store, "INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1505,'feat(#1500): add export','open',0,'2026-11-24T08:10:00Z')");
 
   // 1. Fresh task.request on Issue #1500 (no PR yet): head_sha is base branch and MUST NOT leak into actions.head_sha
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-fresh','101','task.request','running','Implement #1500',1500,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-fresh','101','task.request','running','Implement #1500',1500,?,?)",
     baseSha,
     JSON.stringify({ target: { type: 'issue', number: 1500 } }),
   );
 
   // 2. task.request on Issue #1500 that already attached existing open bot_pr #1505 before pushing a new commit
-  store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1505,'pr-1505','99','101','bot/issue-1500',?,'t-issue-fresh',1)",
-    botSha,
-  );
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-with-bot-pr','101','task.request','running','Continue #1500',1500,?,?)",
+  await seed(store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1505,'pr-1505','99','101','bot/issue-1500',?,'t-issue-fresh',1)", botSha);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-with-bot-pr','101','task.request','running','Continue #1500',1500,?,?)",
     baseSha,
     JSON.stringify({
       target: { type: 'issue', number: 1500 },
@@ -253,8 +230,7 @@ test('attachExternalLinks handles task.request Issue targets (before and with bo
   );
 
   // 3. Post-push task.request on PR #1505: pushed_sha + result override pre-push bot_pr head
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input,result) VALUES('t-pr-pushed','101','task.request','completed','Done #1505',1505,?,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input,result) VALUES('t-pr-pushed','101','task.request','completed','Done #1505',1505,?,?,?)",
     botSha,
     JSON.stringify({
       target: { type: 'pr', number: 1505 },
@@ -264,28 +240,26 @@ test('attachExternalLinks handles task.request Issue targets (before and with bo
   );
 
   // 4. Legacy development.pr with source_task_id pointing to a task.request Issue task
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,source_task_id,head_sha,input) VALUES('t-legacy-dev-pr','101','development.pr','running','Revise #1505',1505,'t-issue-fresh',?,'{}')",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,source_task_id,head_sha,input) VALUES('t-legacy-dev-pr','101','development.pr','running','Revise #1505',1505,'t-issue-fresh',?,'{}')",
     botSha,
   );
 
-  const attached = attachExternalLinks(store, [
+  const attached = await attachExternalLinks(store, await Promise.all([
     taskRow(store, 't-issue-fresh'),
     taskRow(store, 't-issue-with-bot-pr'),
     taskRow(store, 't-pr-pushed'),
     taskRow(store, 't-legacy-dev-pr'),
-  ]);
+  ]));
   const byId = Object.fromEntries(attached.map(item => [item.id, item.external]));
 
   // Fresh Issue task has issue #1500, no PR (Wait: t-issue-fresh IS source_task_id of bot_pull_requests 1505 above, so let's test an unlinked Issue separately below!)
   assert.equal(byId['t-issue-fresh'].issue.number, 1500);
   // Check an Issue task with no bot_pull_requests row at all:
-  store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-unlinked','101','task.request','running','Implement #1501',1501,?,?)",
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,input) VALUES('t-issue-unlinked','101','task.request','running','Implement #1501',1501,?,?)",
     baseSha,
     JSON.stringify({ target: { type: 'issue', number: 1501 } }),
   );
-  const unlinked = attachExternalLinks(store, [taskRow(store, 't-issue-unlinked')])[0].external;
+  const unlinked = (await attachExternalLinks(store, [await taskRow(store, 't-issue-unlinked')]))[0].external;
   assert.equal(unlinked.issue.number, 1501);
   assert.equal(unlinked.pull_request, null);
   assert.equal(unlinked.actions.head_sha, null);

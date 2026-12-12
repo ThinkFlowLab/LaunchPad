@@ -14,6 +14,9 @@ import type { ProjectToolMountSpec } from '../projects/tools.js';
 import type { SshGrantPayload } from '../projects/ssh-access.js';
 import type { SecretGrantPayload } from '../projects/secret-access.js';
 import { deleteAssistantSyncData } from '../sync/storage.js';
+import { clusterSql, lockClusterKey } from '../cluster/repo.js';
+import { channelAll, channelGet } from '../channels/repo.js';
+import { serviceRoleDirectory } from './view.js';
 
 /**
  * Assistant computers (#457): group assistants and the management assistant get a computer of their conversation owner, a
@@ -151,24 +154,19 @@ function locate(value: unknown, defaultCwd = '/workspace'): Location {
 export class AssistantHomes {
   private readonly locks = new Map<string, Promise<unknown>>();
   private alerted = 0;
-  constructor(readonly store: Store, readonly root: string) {
-    store.db.exec(`CREATE TABLE IF NOT EXISTS assistant_homes(owner TEXT PRIMARY KEY,kind TEXT NOT NULL,subject TEXT NOT NULL,tenant TEXT NOT NULL,
-        generation INTEGER NOT NULL,binding_id TEXT,service_role_id TEXT,repositories TEXT NOT NULL,bytes INTEGER,files INTEGER,measured_at INTEGER,
-        over_limit INTEGER NOT NULL DEFAULT 0,active_at INTEGER NOT NULL,created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS assistant_home_sealed(owner TEXT NOT NULL,generation INTEGER NOT NULL,sealed_at INTEGER NOT NULL,reason TEXT NOT NULL,bytes INTEGER,
-        PRIMARY KEY(owner,generation));`);
-  }
+  constructor(readonly store: Store, readonly root: string) {}
   settings(): typeof homeDefaults {
-    const saved = this.store.get("SELECT value FROM settings WHERE key='assistant_computers.homes'")?.value;
-    return { ...homeDefaults, ...(saved ? JSON.parse(saved) : {}) };
+    const saved = this.store.settings.get('assistant_computers.homes');
+    return { ...homeDefaults, ...(saved && typeof saved === 'object' && !Array.isArray(saved) ? saved as Partial<typeof homeDefaults> : {}) };
   }
-  saveSettings(input: Json): void {
+  /** Saves the given HOME settings; the others keep what another save left (merged in PostgreSQL). */
+  async saveSettings(input: Json): Promise<void> {
     for (const [key, value] of Object.entries(input)) { const [min, max] = homeBounds[key]!;
       if (!Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) fail(400, 'invalid_assistant_settings', key); }
-    this.store.run("INSERT INTO settings VALUES('assistant_computers.homes',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify({ ...this.settings(), ...input }));
+    await this.store.settings.merge('assistant_computers.homes', input as { [key: string]: number });
   }
   view(): Json { return { settings: this.settings(), defaults: homeDefaults, bounds: homeBounds }; }
-  row(owner: string): Row | undefined { return this.store.get('SELECT * FROM assistant_homes WHERE owner=?', owner); }
+  row(owner: string): Promise<Row | undefined> { return clusterSql.get(this.store, 'SELECT * FROM assistant_homes WHERE owner=?', owner); }
   directory(owner: string, generation: number): string { return `${this.root}/${owner}/home-${generation}`; }
   /** Serializes clearing and removal of an owner's data with the turns that prepare it. */
   exclusive<T>(owner: string, fn: () => Promise<T>): Promise<T> {
@@ -181,27 +179,32 @@ export class AssistantHomes {
     const id = ownerId(owner);
     return this.exclusive(id, async () => {
       const repositories = [...new Set(facts.repositories)].sort(), now = Date.now();
-      this.store.transaction(() => {
-        const row = this.row(id);
+      const row = await this.store.pg.transaction(async () => {
+        // Control planes preparing the same owner take turns: the first seals and moves on, the next sees the moved row.
+        await lockClusterKey(this.store, 'home:' + id);
+        const current = () => clusterSql.get(this.store, 'SELECT * FROM assistant_homes WHERE owner=?', id);
+        const row = await current();
         if (!row) {
-          this.store.run('INSERT INTO assistant_homes(owner,kind,subject,tenant,generation,binding_id,service_role_id,repositories,active_at,created_at) VALUES(?,?,?,?,1,?,?,?,?,?)',
+          await clusterSql.run(this.store, 'INSERT INTO assistant_homes(owner,kind,subject,tenant,generation,binding_id,service_role_id,repositories,active_at,created_at) VALUES(?,?,?,?,1,?,?,?,?,?)',
             id, owner.kind, owner.subject, owner.tenant, facts.binding ?? null, facts.role ?? null, JSON.stringify(repositories), now, now);
-          return;
+          return (await current())!;
         }
         const previous = JSON.parse(row.repositories) as string[];
         const reason = (facts.binding ?? null) !== row.binding_id ? 'binding_changed' : (facts.role ?? null) !== row.service_role_id ? 'service_role_changed'
           : previous.some(r => !repositories.includes(r)) ? 'scope_narrowed' : null;
         if (reason) {
           // Data the HOME may hold from a scope or role it no longer has is sealed, never mounted again, and removed after retention.
-          this.store.run('INSERT OR REPLACE INTO assistant_home_sealed VALUES(?,?,?,?,?)', id, row.generation, now, reason, row.bytes);
-          this.store.run(`UPDATE assistant_homes SET generation=generation+1,binding_id=?,service_role_id=?,repositories=?,bytes=NULL,files=NULL,measured_at=NULL,over_limit=0${options.touch ? ',active_at=?' : ''}
+          await clusterSql.run(this.store, `INSERT INTO assistant_home_sealed(owner,generation,sealed_at,reason,bytes) VALUES(?,?,?,?,?)
+            ON CONFLICT(owner,generation) DO UPDATE SET sealed_at=excluded.sealed_at,reason=excluded.reason,bytes=excluded.bytes`, id, row.generation, now, reason, row.bytes);
+          await clusterSql.run(this.store, `UPDATE assistant_homes SET generation=generation+1,binding_id=?,service_role_id=?,repositories=?,bytes=NULL,files=NULL,measured_at=NULL,over_limit=0${options.touch ? ',active_at=?' : ''}
             WHERE owner=?`, ...(options.touch ? [facts.binding ?? null, facts.role ?? null, JSON.stringify(repositories), now, id] : [facts.binding ?? null, facts.role ?? null, JSON.stringify(repositories), id]));
         } else if (repositories.length !== previous.length || options.touch) {
-          this.store.run(`UPDATE assistant_homes SET repositories=?${options.touch ? ',active_at=?' : ''} WHERE owner=?`,
+          await clusterSql.run(this.store, `UPDATE assistant_homes SET repositories=?${options.touch ? ',active_at=?' : ''} WHERE owner=?`,
             ...(options.touch ? [JSON.stringify(repositories), now, id] : [JSON.stringify(repositories), id]));
         }
+        return (await current())!;
       });
-      const row = this.row(id)!, directory = this.directory(id, row.generation);
+      const directory = this.directory(id, row.generation);
       // Owner directories are readable by the manager's group (it checks the generation exists before mounting it).
       for (const [path, mode] of [[`${this.root}/${id}`, 0o750], [directory, 0o700]] as const) {
         // A HOME volume that is missing or not writable leaves the assistants without a computer, never on another one.
@@ -213,7 +216,7 @@ export class AssistantHomes {
       return { id, generation: row.generation, mode: row.over_limit ? 'ro' as const : 'rw' as const, directory };
     });
   }
-  touch(owner: string): void { this.store.run('UPDATE assistant_homes SET active_at=? WHERE owner=?', Date.now(), owner); }
+  async touch(owner: string): Promise<void> { await clusterSql.run(this.store, 'UPDATE assistant_homes SET active_at=? WHERE owner=?', Date.now(), owner); }
   // Opens a HOME file and proves, from the open descriptor, that it is a regular file inside the generation directory: a
   // symlink placed by a command anywhere on the path cannot lead the control plane into another owner's data.
   private async inside(base: string, handle: Awaited<ReturnType<typeof open>>): Promise<void> {
@@ -439,51 +442,54 @@ export class AssistantHomes {
   }
   /** After a turn: the HOME's size decides whether the next turn mounts it read-only (the soft limit). */
   async measure(owner: string): Promise<void> {
-    const row = this.row(owner); if (!row) return;
+    const row = await this.row(owner); if (!row) return;
     const used = await this.usage(this.directory(owner, row.generation)), limit = this.settings().home_limit_gb * gib;
-    this.store.run('UPDATE assistant_homes SET bytes=?,files=?,measured_at=?,over_limit=? WHERE owner=? AND generation=?',
+    await clusterSql.run(this.store, 'UPDATE assistant_homes SET bytes=?,files=?,measured_at=?,over_limit=? WHERE owner=? AND generation=?',
       used.bytes, used.files, Date.now(), used.bytes > limit ? 1 : 0, owner, row.generation);
-    this.alert();
+    await this.alert();
   }
-  totals(): { bytes: number; alert_bytes: number; alert: boolean } {
-    const bytes = Number(this.store.get('SELECT coalesce(sum(bytes),0) n FROM assistant_homes')!.n) + Number(this.store.get('SELECT coalesce(sum(bytes),0) n FROM assistant_home_sealed')!.n);
+  async totals(): Promise<{ bytes: number; alert_bytes: number; alert: boolean }> {
+    const bytes = Number((await clusterSql.get(this.store,
+      'SELECT ((SELECT coalesce(sum(bytes),0) FROM assistant_homes)+(SELECT coalesce(sum(bytes),0) FROM assistant_home_sealed))::bigint n'))!.n);
     const limit = this.settings().total_alert_gb * gib;
     return { bytes, alert_bytes: limit, alert: bytes > limit };
   }
   // All HOMEs together have no hard limit; past the threshold the console shows an alert and the log says so hourly.
-  private alert(): void {
-    const totals = this.totals();
+  private async alert(): Promise<void> {
+    const totals = await this.totals();
     if (totals.alert && Date.now() - this.alerted > 3600_000) { this.alerted = Date.now(); console.warn(`[assistant-computers] HOME total ${(totals.bytes / gib).toFixed(1)} GB exceeds the alert threshold ${(totals.alert_bytes / gib).toFixed(0)} GB`); }
   }
   /** Removes an owner's data: every generation, or (keep) all but an empty current one. */
   async clear(owner: string, keep: boolean): Promise<void> {
-    const row = this.row(owner);
-    this.store.trajectories.results.removeOwner(assistantResultOwner(owner));
+    const row = await this.row(owner);
+    await this.store.trajectories.results.removeOwner(assistantResultOwner(owner));
     await rm(`${this.root}/${owner}`, { recursive: true, force: true });
-    this.store.run('DELETE FROM assistant_home_sealed WHERE owner=?', owner);
-    if (keep && row) {
-      this.store.run('UPDATE assistant_homes SET bytes=0,files=0,measured_at=?,over_limit=0 WHERE owner=?', Date.now(), owner);
-    } else this.store.run('DELETE FROM assistant_homes WHERE owner=?', owner);
-    deleteAssistantSyncData(this.store, owner, { files: true });
+    await this.store.pg.transaction(async () => {
+      await clusterSql.run(this.store, 'DELETE FROM assistant_home_sealed WHERE owner=?', owner);
+      if (keep && row) {
+        await clusterSql.run(this.store, 'UPDATE assistant_homes SET bytes=0,files=0,measured_at=?,over_limit=0 WHERE owner=?', Date.now(), owner);
+      } else await clusterSql.run(this.store, 'DELETE FROM assistant_homes WHERE owner=?', owner);
+    });
+    await deleteAssistantSyncData(this.store, owner, { files: true });
   }
   async sweepSealed(now: number): Promise<number> {
-    const before = now - this.settings().retention_days * 86400_000, rows = this.store.all('SELECT * FROM assistant_home_sealed WHERE sealed_at<?', before);
+    const before = now - this.settings().retention_days * 86400_000, rows = await clusterSql.all(this.store, 'SELECT * FROM assistant_home_sealed WHERE sealed_at<?', before);
     for (const row of rows) {
       // A sealed generation is never mounted, so nothing can change it while it is removed.
       await rm(this.directory(row.owner, row.generation), { recursive: true, force: true });
-      this.store.run('DELETE FROM assistant_home_sealed WHERE owner=? AND generation=?', row.owner, row.generation);
-      deleteAssistantSyncData(this.store, String(row.owner), { generation: Number(row.generation), files: true });
+      await clusterSql.run(this.store, 'DELETE FROM assistant_home_sealed WHERE owner=? AND generation=?', row.owner, row.generation);
+      await deleteAssistantSyncData(this.store, String(row.owner), { generation: Number(row.generation), files: true });
     }
     return rows.length;
   }
-  inactive(now: number): Row[] { return this.store.all('SELECT * FROM assistant_homes WHERE active_at<?', now - this.settings().retention_days * 86400_000); }
+  inactive(now: number): Promise<Row[]> { return clusterSql.all(this.store, 'SELECT * FROM assistant_homes WHERE active_at<?', now - this.settings().retention_days * 86400_000); }
 }
 
-type FenceResolver = (row: Row) => string | null;
+type FenceResolver = (row: Row) => string | null | Promise<string | null>;
 /** The assistants that run on a harness, and so need a computer for every turn: the enabled management assistant and group bindings. */
-export function harnessAssistants(store: Store): string[] {
-  const management = store.hasTable('service_roles') ? store.get("SELECT harness FROM service_roles WHERE id='management-assistant' AND enabled=1") : undefined;
-  const groups = store.hasTable('channel_service_bindings') ? Number(store.get('SELECT count(*) n FROM channel_service_bindings WHERE enabled=1')!.n) : 0;
+export async function harnessAssistants(store: Store): Promise<string[]> {
+  const role = serviceRoleDirectory(store).role('management-assistant'), management = role?.enabled === 1 ? role : undefined;
+  const groups = Number((await channelGet(store, 'SELECT count(*) n FROM channel_service_bindings WHERE enabled=1'))!.n);
   return [...(management ? [`the management assistant (${management.harness})`] : []), ...(groups ? [`${groups} group assistant binding${groups > 1 ? 's' : ''}`] : [])];
 }
 /** The control plane's side of assistant computers: the manager calls, the background sweeps and the console view. */
@@ -518,7 +524,7 @@ export class AssistantComputerService {
    * turn, so a deployment without one says so when it starts, not when the first turn fails.
    */
   async warnIfRequired(log: (line: string) => void = line => console.warn(line)): Promise<string | null> {
-    const users = harnessAssistants(this.store); if (!users.length) return null;
+    const users = await harnessAssistants(this.store); if (!users.length) return null;
     const status = await this.status(); if (status.available) return null;
     const line = `[assistant-computers] ${users.join(' and ')} run on a harness that needs an assistant computer for every turn, but assistant computers are unavailable (${status.reason}): those turns fail until the manager and the assistant-homes volume are available.`;
     log(line); return line;
@@ -535,18 +541,18 @@ export class AssistantComputerService {
       if (!this.reconciled) { await this.manager!.call('POST', '/v1/assistant-computers/reconcile', { turns: [...this.active.keys()] }); this.reconciled = true; }
       const { computers } = await this.manager!.call('GET', '/v1/assistant-computers') as { computers: Json[] };
       for (const computer of computers) {
-        const row = this.homes!.row(String(computer.owner)), fence = row ? this.current(row) : null;
+        const row = await this.homes!.row(String(computer.owner)), fence = row ? await this.current(row) : null;
         if (fence !== computer.fence) await this.remove(String(computer.owner)).catch(() => {});
       }
     } catch { /* The manager is unavailable: the next sweep tries again. */ } finally { this.sweeping = false; }
   }
-  current(row: Row): string | null { try { return this.fences.get(row.kind)?.(row) ?? null; } catch { return null; } }
+  async current(row: Row): Promise<string | null> { try { return await this.fences.get(row.kind)?.(row) ?? null; } catch { return null; } }
   /** Retention: sealed generations and owners without a turn for the retention period are removed. */
   async retain(now = Date.now()): Promise<void> {
     if (!this.homes) return;
     await this.homes.sweepSealed(now);
-    for (const row of this.homes.inactive(now)) await this.homes.exclusive(row.owner, async () => {
-      if (this.homes!.row(row.owner)?.active_at !== row.active_at) return;
+    for (const row of await this.homes.inactive(now)) await this.homes.exclusive(row.owner, async () => {
+      if ((await this.homes!.row(row.owner))?.active_at !== row.active_at) return;
       await this.remove(row.owner); await this.homes!.clear(row.owner, false);
     }).catch(error => console.error('[assistant-computers] retention failed:', error instanceof Error ? error.message : 'unknown'));
   }
@@ -564,7 +570,7 @@ export class AssistantComputerService {
   }
   async close(): Promise<void> {
     this.stopped=true;clearTimeout(this.startup);for(const timer of this.timers)clearInterval(timer);this.timers=[];
-    // Retention reads SQLite again after filesystem/manager awaits; finish it before the caller closes storage.
+    // Retention reads PostgreSQL again after filesystem/manager awaits; finish it before the caller closes storage.
     await Promise.allSettled([...this.maintenance]);
   }
   async settingsView(): Promise<Json | null> {
@@ -580,22 +586,32 @@ export class AssistantComputerService {
     for (const [key, value] of Object.entries(homes)) { const [min, max] = homeBounds[key]!;
       if (!Number.isSafeInteger(value) || (value as number) < min || (value as number) > max) fail(400, 'invalid_assistant_settings', key); }
     if (Object.keys(computer).length) await this.manager!.call('PUT', '/v1/assistant-computers/settings', computer);
-    if (Object.keys(homes).length) this.homes!.saveSettings(homes);
+    if (Object.keys(homes).length) await this.homes!.saveSettings(homes);
   }
   /** Every group and person with a HOME: size, files, last activity, state and whether a computer runs now. */
   async overview(): Promise<Json> {
     if (!this.available()) fail(503, 'assistant_computers_unavailable');
     const computers = await this.manager!.call('GET', '/v1/assistant-computers').then(r => r.computers as Json[]).catch(() => null);
     const running = new Map((computers ?? []).map(c => [String(c.owner), c]));
+    const rows = await clusterSql.all(this.store, 'SELECT * FROM assistant_homes ORDER BY coalesce(bytes,0) DESC,active_at DESC');
+    // Every owner's sealed generations, in one read.
+    const sealed = new Map<string, Row[]>();
+    for (const row of await clusterSql.all(this.store, 'SELECT owner,generation,sealed_at,reason,bytes FROM assistant_home_sealed ORDER BY owner,generation')) {
+      const owner = String(row.owner); sealed.set(owner, [...sealed.get(owner) ?? [], { generation: row.generation, sealed_at: row.sealed_at, reason: row.reason, bytes: row.bytes }]);
+    }
+    // The groups' names, in one read.
+    const groups = [...new Set(rows.filter(row => row.kind === 'group').map(row => String(row.subject)))];
+    const chats = new Map(groups.length ? (await channelAll(this.store, 'SELECT id,display_name FROM channel_chats WHERE id=ANY(?::text[])', groups))
+      .map(chat => [String(chat.id), String(chat.display_name || '')]) : []);
     const name = (row: Row) => row.kind === 'group'
-      ? String(this.store.get('SELECT display_name FROM channel_chats WHERE id=?', row.subject)?.display_name || '') || null
-      : this.store.get('SELECT u.username FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=?', row.subject)?.username ?? null;
-    const homes = this.store.all('SELECT * FROM assistant_homes ORDER BY coalesce(bytes,0) DESC,active_at DESC').map(row => ({ owner: row.owner, kind: row.kind, subject: row.subject,
+      ? chats.get(String(row.subject)) || null
+      : this.store.directory.userOfPrincipal(String(row.subject))?.username ?? null;
+    const homes = rows.map(row => ({ owner: row.owner, kind: row.kind, subject: row.subject,
       name: name(row), tenant: row.tenant || null, generation: row.generation, bytes: row.bytes, files: row.files, measured_at: row.measured_at, active_at: row.active_at,
       read_only: !!row.over_limit, computer: running.get(row.owner)?.state ?? null, node_id: running.get(row.owner)?.node_id ?? null,
-      sealed: this.store.all('SELECT generation,sealed_at,reason,bytes FROM assistant_home_sealed WHERE owner=? ORDER BY generation', row.owner) }));
+      sealed: sealed.get(String(row.owner)) ?? [] }));
     const disk = await statfs(this.homes!.root).then(s => ({ free_bytes: s.bavail * s.bsize, total_bytes: s.blocks * s.bsize })).catch(() => null);
-    return { homes, totals: this.homes!.totals(), disk, computers: computers === null ? null : { running: computers.length, busy: computers.filter(c => c.state === 'busy').length }, settings: this.homes!.settings() };
+    return { homes, totals: await this.homes!.totals(), disk, computers: computers === null ? null : { running: computers.length, busy: computers.filter(c => c.state === 'busy').length }, settings: this.homes!.settings() };
   }
   /** Returns true when this owner currently has an active container mounting HOME read-write, or when manager status cannot be verified (fail-closed). */
   async hasActiveRwContainer(owner: string): Promise<boolean> {
@@ -611,8 +627,8 @@ export class AssistantComputerService {
     }
     const other = Array.isArray(res?.computers) ? res.computers.find(c => c.owner === owner) : undefined;
     if (other?.state === 'busy' && (other.home as Json)?.mode === 'rw') return true;
-    if (!other && this.store.hasTable('assistant_placements')) {
-      const placement = this.store.get(
+    if (!other) {
+      const placement = await clusterSql.get(this.store,
         `SELECT state FROM assistant_placements
          WHERE owner=? AND state IN ('busy','acquiring','migrating','releasing') AND lease_expires_at>?`,
         owner,
@@ -625,7 +641,7 @@ export class AssistantComputerService {
   /** Console: removes the owner's computer and every byte of its HOME (all generations). */
   async clear(owner: string): Promise<Json> {
     if (!this.available()) fail(503, 'assistant_computers_unavailable');
-    if (!/^[a-f0-9]{32}$/.test(owner) || !this.homes!.row(owner)) fail(404, 'assistant_home_not_found');
+    if (!/^[a-f0-9]{32}$/.test(owner) || !(await this.homes!.row(owner))) fail(404, 'assistant_home_not_found');
     await this.homes!.exclusive(owner, async () => { await this.remove(owner); await this.homes!.clear(owner, true); });
     return { owner, cleared: true };
   }
@@ -640,7 +656,7 @@ export interface TurnOptions {
   /** When true (e.g. memory consolidation), acquires the owner's container exclusively so interactive turns do not overlap. */
   exclusive?: boolean;
   /** The owner's fence now; the computer is bound to it. */
-  fence: () => string;
+  fence: () => string | Promise<string>;
   facts: () => HomeFacts;
   /** Rechecks the turn (stopped, changed source); throws to end it. */
   check: () => Promise<void> | void;
@@ -649,7 +665,7 @@ export interface TurnOptions {
   /** Throws when this owner may not use a computer at all. */
   eligible: () => void;
   /** Authorized projects' active read-only tool volume revisions to mount under /opt/project-tools/<owner>__<repo>. */
-  projectTools?: () => ProjectToolMountSpec[];
+  projectTools?: () => Promise<ProjectToolMountSpec[]>;
   /** Controlled SSH grant for direct run_command calls on this turn's assistant computer (#1436). */
   ssh?: () => SshGrantPayload | null;
   /** Controlled project secrets grant for direct run_command calls on a project admin's management assistant computer (#1464). */
@@ -707,9 +723,9 @@ export class AssistantComputer {
     for (;;) {
       if (this.closed) fail(409, 'assistant_computer_released');
       await this.options.check();
-      const projectTools = this.options.projectTools?.() ?? [];
+      const projectTools = await this.options.projectTools?.() ?? [];
       const result = await this.service.manager!.call('PUT', '/v1/assistant-computers/' + home.id,
-        { turn: this.options.turn, workspace_id: this.workspaceId, fence: this.options.fence(), home_generation: home.generation, home_mode: home.mode, ...(runtime ? { harness: true } : {}), ...(this.options.exclusive ? { exclusive: true } : {}), ...(projectTools.length ? { project_tools: projectTools } : {}) }, 120_000).catch(error => {
+        { turn: this.options.turn, workspace_id: this.workspaceId, fence: await this.options.fence(), home_generation: home.generation, home_mode: home.mode, ...(runtime ? { harness: true } : {}), ...(this.options.exclusive ? { exclusive: true } : {}), ...(projectTools.length ? { project_tools: projectTools } : {}) }, 120_000).catch(error => {
         if (error instanceof HttpError && error.code === 'disk_full') throw new Refusal({ error: 'assistant_computer_disk_full', detail: '宿主机数据盘剩余空间低于安全预留，已拒绝创建助手电脑以保护控制面与持久化数据。' });
         // No fallback to a project computer or the host: the turn learns that the computer is unavailable.
         if (error instanceof HttpError && ['manager_unavailable', 'docker_operation_failed', 'assistant_computer_create_failed', 'runner_not_ready', 'assistant_homes_unavailable', 'assistant_home_missing', 'not_found', 'no_eligible_compute_node', 'node_unavailable', 'node_offline', 'node_revoked'].includes(error.code)) fail(503, 'assistant_computer_unavailable');
@@ -1060,7 +1076,7 @@ export class AssistantComputer {
   /** The turn ended: its processes end and the idle timer starts, or with remove (a changed fence) the computer goes. */
   async close(remove = false): Promise<void> {
     const id = ownerId(this.options.owner), held = this.held;
-    this.closed = true; this.drop(); this.service.homes?.touch(id);
+    this.closed = true; this.drop(); await this.service.homes?.touch(id);
     if (held) await this.service.manager!.call('POST', `/v1/assistant-computers/${id}/release`, { turn: this.options.turn, remove }).catch(() => {});
     if (this.home) void this.service.homes!.measure(id).catch(() => {});
   }

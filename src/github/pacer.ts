@@ -438,14 +438,15 @@ export class GithubPacer {
     s: BucketState,
     spec: GithubRequestSpec,
     cfg: GithubPacingConfig,
-    options: { guard?: () => Promise<void>; checkBlocked?: () => number | null },
+    options: { guard?: () => Promise<void>; checkBlocked?: BlockedCheck },
   ): Promise<void> {
     const nowFn = cfg.now ?? Date.now;
     const sleepFn = cfg.sleep ?? defaultSleep;
     for (;;) {
       if (options.guard) await options.guard();
+      const pending = blockedNow(options.checkBlocked);
+      const blocked = pending instanceof Promise ? await pending : pending;
       const now = nowFn();
-      const blocked = options.checkBlocked?.() ?? null;
       if (blocked && blocked > now) {
         this.prune(s, now);
         this.bumpMinute(s, now, { blocked: 1 });
@@ -475,13 +476,14 @@ export class GithubPacer {
     bucket: Bucket | undefined,
     spec: GithubRequestSpec,
     fn: () => Promise<T>,
-    options: { guard?: () => Promise<void>; checkBlocked?: () => number | null; config?: GithubPacingConfig } = {},
+    options: { guard?: () => Promise<void>; checkBlocked?: BlockedCheck; config?: GithubPacingConfig } = {},
   ): Promise<T> {
     if (!bucket) return fn();
     const cfg = options.config ?? globalConfig;
     const nowFn = cfg.now ?? Date.now;
     const s = this.state(bucket.key, bucket);
-    const preBlocked = options.checkBlocked?.() ?? null;
+    const prePending = blockedNow(options.checkBlocked);
+    const preBlocked = prePending instanceof Promise ? await prePending : prePending;
     const preNow = nowFn();
     if (preBlocked && preBlocked > preNow) {
       this.prune(s, preNow);
@@ -659,6 +661,14 @@ export class GithubPacer {
     }
     return { limits, totals, timeline, buckets };
   }
+}
+
+/** When the bucket's window may be used again, or null; the rate-limit rows live in PostgreSQL, so it may be a query. */
+export type BlockedCheck = () => number | null | Promise<number | null>;
+// A synchronous check is not awaited, so callers without a query keep their order into the queue.
+function blockedNow(check?: BlockedCheck): number | null | Promise<number | null> {
+  const value = check?.() ?? null;
+  return value instanceof Promise ? value.then(until => until ?? null) : value;
 }
 
 const storePacers = new WeakMap<Store, GithubPacer>();

@@ -23,15 +23,17 @@ function incompleteKinds(error, roots) {
   return kinds;
 }
 
-export async function storageFootprint(database, locations) {
+// database: an SQLite file measured with its WAL and shared memory, or null when the database is not a local file (the
+// manager's lives in PostgreSQL); data: the directory whose other entries count as "other".
+export async function storageFootprint(database, locations, data = database ? dirname(database) : null) {
   const devices = new Map(), roots = new Map(), missing = new Set(), entries = [];
   const operands = [
-    ...['', '-wal', '-shm'].map(suffix => ['database', database + suffix, false]),
+    ...(database ? ['', '-wal', '-shm'].map(suffix => ['database', database + suffix, false]) : []),
     ...locations,
   ];
   // /data is the installation's dedicated volume. An arbitrary database directory in a source
   // installation may also hold unrelated files, so measure only named locations there.
-  if (dirname(database) === '/data') {
+  if (data && resolve(data) === '/data') {
     const named = new Set(operands.map(([, path]) => resolve(path)));
     try {
       for (const name of await readdir('/data')) {
@@ -84,7 +86,8 @@ export async function storageFootprint(database, locations) {
   return { measured_at: new Date().toISOString(), entries, missing: [...missing] };
 }
 
-export function managerLocations(database) {
-  const data = dirname(resolve(database));
+/** The manager's measured locations under its data directory. */
+export function managerLocations(data) {
+  data = resolve(data);
   return [['trajectories', join(data, 'trajectories'), true], ['knowledge', join(data, 'project-notes'), true]];
 }

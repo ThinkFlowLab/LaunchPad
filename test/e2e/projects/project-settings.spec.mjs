@@ -3,6 +3,8 @@ import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 import { testPassword, harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { consoleSave } from '../helpers/console-save.mjs';
 import { TaskEngine } from '../../../dist/agent/engine.js';
+import { seed, seed as seedTable } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 
 async function login(page, f, path, username = 'administrator', password = f.password) {
   await page.goto(f.h.admin + path);
@@ -14,12 +16,16 @@ async function login(page, f, path, username = 'administrator', password = f.pas
 test('settings preserve a draft across refresh and save errors, with separate confirmed lifecycle actions', async ({ page }) => {
   const f = await identityFixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
-    f.h.store.run("UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
+    await seed(f.h.store, "UPDATE installed_repositories SET private=1 WHERE repository_id='101'");
     await login(page, f, '/#/projects/101/basic');
     const branch = page.getByLabel('基准分支', { exact: true });
     await branch.fill('release/next');
     await expect(page.locator('.project-settings-layout')).toContainText('有未保存的更改');
+    // The refresh redraws the forms once its reads are back, and a save clicked before that shows its error in the form
+    // the redraw replaces. The redrawn page's event intake card reads /manager, so its response marks the redraw.
+    const redrawn = page.waitForResponse(response => new URL(response.url()).pathname === '/api/repositories/101/manager');
     await page.getByRole('button', { name: '刷新项目设置', exact: true }).click();
+    await redrawn;
     await expect(branch).toHaveValue('release/next');
     const group = branch.locator('xpath=ancestor::form');
     await page.route('**/api/repositories/101/policy', route => route.fulfill({ status: 503, json: { error: 'save_unavailable' } }));
@@ -28,7 +34,7 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await page.unroute('**/api/repositories/101/policy');
     await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toHaveText('已保存');
-    expect(f.h.store.get("SELECT base_branch FROM policies WHERE repository_id='101'").base_branch).toBe('release/next');
+    expect(copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='101'").base_branch).toBe('release/next');
     for (const width of [320, 390, 768, 1024, 1440, 1920]) {
       await page.setViewportSize({ width, height: 900 });
       await page.evaluate(() => scrollTo(0, 0));
@@ -40,7 +46,7 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await danger.getByRole('button', { name: '停用项目', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('正在执行的任务会中止'); await expect(dialog).toContainText('公开看板');
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
-    expect(f.h.store.get("SELECT enabled FROM policies WHERE repository_id='101'").enabled).toBe(1);
+    expect(copyGet(f.h.store, "SELECT enabled FROM policies WHERE repository_id='101'").enabled).toBe(1);
     await page.route('**/api/installations/101/disable', route => route.fulfill({ status: 503, json: { error: 'disable_unavailable' } }));
     await danger.getByRole('button', { name: '停用项目', exact: true }).click();
     await dialog.getByRole('button', { name: '停用', exact: true }).click();
@@ -54,17 +60,14 @@ test('settings preserve a draft across refresh and save errors, with separate co
     const publish = visibility.getByRole('button', { name: '开启公开看板', exact: true });
     // Without an independent public-board origin, enabling the board stays disabled.
     await expect(publish).toBeDisabled();
-    f.h.store.run(
-      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-      JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
-    );
+    await f.h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
     await page.getByRole('button', { name: '刷新项目设置', exact: true }).click();
     await expect(publish).toBeEnabled();
     await publish.click(); await expect(dialog).toContainText('私有仓');
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); await expect(publish).toBeVisible();
     await publish.click(); await dialog.getByRole('button', { name: '开启公开看板', exact: true }).click();
     await expect(visibility.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
-    expect(f.h.store.get("SELECT enabled FROM public_board_settings WHERE repository_id='101'").enabled).toBe(1);
+    expect(copyGet(f.h.store, "SELECT enabled FROM public_board_settings WHERE repository_id='101'").enabled).toBe(1);
     expect(errors).toEqual([]);
   } finally { await f.close(); }
 });
@@ -72,7 +75,7 @@ test('settings preserve a draft across refresh and save errors, with separate co
 test('a delayed settings receipt cannot replace the next project or its unsaved draft', async ({ page }) => {
   const f = await identityFixture(); let release = () => {};
   try {
-    const otherBranch = f.h.store.get("SELECT base_branch FROM policies WHERE repository_id='201'").base_branch;
+    const otherBranch = copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='201'").base_branch;
     await login(page, f, '/#/projects/101/basic');
     await page.getByLabel('基准分支', { exact: true }).fill('old-project-branch');
     const gate = new Promise(resolve => { release = resolve; });
@@ -86,8 +89,8 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     release(); await page.unrouteAll({ behavior: 'wait' });
     await expect(page).toHaveURL(/#\/projects\/201\/basic$/);
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue('new-project-draft');
-    await expect.poll(() => f.h.store.get("SELECT base_branch FROM policies WHERE repository_id='101'").base_branch).toBe('old-project-branch');
-    expect(f.h.store.get("SELECT base_branch FROM policies WHERE repository_id='201'").base_branch).toBe(otherBranch);
+    await expect.poll(() => copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='101'").base_branch).toBe('old-project-branch');
+    expect(copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='201'").base_branch).toBe(otherBranch);
   } finally { release(); await f.close(); }
 });
 
@@ -111,8 +114,8 @@ test('project members show inherited and explicit sources, and removing a local 
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('来自组织和 GitHub 的权限');
     await dialog.getByRole('button', { name: '移除分配', exact: true }).click();
     await expect(assignment.getByRole('button', { name: '移除', exact: true })).toHaveCount(0);
-    expect(f.h.store.get('SELECT 1 FROM project_admin_assignments WHERE user_id=? AND repository_id=?', user.id, '101')).toBeUndefined();
-    expect(f.h.store.get('SELECT 1 FROM project_admin_organizations WHERE user_id=?', user.id)).toBeTruthy();
+    expect(copyGet(f.h.store, 'SELECT 1 FROM project_admin_assignments WHERE user_id=? AND repository_id=?', user.id, '101')).toBeUndefined();
+    expect(copyGet(f.h.store, 'SELECT 1 FROM project_admin_organizations WHERE user_id=?', user.id)).toBeTruthy();
     await expect(page.locator('.project-member-list')).toContainText('来自组织授权（继承）');
     expect(errors).toEqual([]);
   } finally { await f.close(); }
@@ -238,16 +241,15 @@ test.describe('basic-layering', () => {
 test.describe('project-danger-tasks', () => {
   // #226 项目设置 · 危险区: before disabling a project an administrator can see how much work is in flight
   // right now, and a failed count never degrades into "nothing is running".
-  const seed = (f, rows) => rows.forEach(([id, status]) => f.h.store.run(
-    `INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,result,created_at,updated_at)
+  const seed = async (f, rows) => { for (const [id, status] of rows) await seedTable(f.h.store, `INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,result,created_at,updated_at)
      VALUES(?,'101',1,'review.issue',?,?,'{}',NULL,'2026-11-11T12:00:00.000Z','2026-11-11T12:00:00.000Z')`,
-    id, status, id));
+    id, status, id); };
 
   test('the danger zone states how many tasks a disable would stop, and never reports an unreadable count as zero', async ({ page }) => {
     const f = await identityFixture(), errors = [];
     page.on('pageerror', err => errors.push(err.message));
     try {
-      seed(f, [['danger-run-a', 'running'], ['danger-run-b', 'implementing'], ['danger-run-c', 'succeeded']]);
+      await seed(f, [['danger-run-a', 'running'], ['danger-run-b', 'implementing'], ['danger-run-c', 'succeeded']]);
       // The legacy single-project settings address redirects to the one project editor (#480); there the refresh action is
       // named 刷新项目设置, and the danger zone it re-reads is unchanged.
       await page.goto(f.h.admin + '/#/settings/projects/101');
@@ -268,7 +270,7 @@ test.describe('project-danger-tasks', () => {
       await page.unroute('**/api/tasks?**');
 
       // No work in flight is stated as such instead of leaving the previous count behind.
-      f.h.store.run("DELETE FROM tasks WHERE id LIKE 'danger-%'");
+      await seedTable(f.h.store, "DELETE FROM tasks WHERE id LIKE 'danger-%'");
       await page.getByRole('button', { name: '刷新项目设置', exact: true }).click();
       await expect(impact).toContainText('当前没有推进中的任务');
       await expect(impact).not.toContainText('项任务在推进中');
@@ -317,7 +319,7 @@ test.describe('eval-task-bank-ui', () => {
     const f = await identityFixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
     try {
       // A finished task in the project history becomes an importable benchmark candidate.
-      f.h.store.run(
+      await seed(f.h.store,
         `INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,result,created_at,updated_at)
          VALUES('import-src-1','101',1,'review.issue','succeeded','修复登录超时','{}',NULL,'2026-11-11T12:00:00.000Z','2026-11-11T12:00:00.000Z')`);
       await login(page, f, '/#/projects/101/roles?tab=library');
@@ -325,7 +327,8 @@ test.describe('eval-task-bank-ui', () => {
       await page.getByTestId('admin-eval-bank-flag').getByRole('button', { name: '开启评测题库界面', exact: true }).click();
       // The toggle persists and the roles page re-renders with the experimental tab.
       await expect(page.getByTestId('roles-tab-eval')).toBeVisible();
-      expect(f.h.store.get("SELECT value FROM settings WHERE key='eval.task_bank_ui'").value).toBe('1');
+      // A platform setting in PostgreSQL, saved as a boolean.
+      expect((await f.h.store.pg.sql`SELECT value FROM settings WHERE key='eval.task_bank_ui'`)[0]?.value).toBe(true);
       await page.getByTestId('roles-tab-eval').click();
       await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=eval$/);
       await expect(page.getByTestId('admin-eval-bank')).toContainText('实验性 · 未正式发布');
@@ -362,7 +365,7 @@ test.describe('eval-task-bank-ui', () => {
       await expectedEditor.fill('{"verdict":"complete","checks":[{"id":"session","kind":"regex","value":"token 刷新"}]}');
       await page.getByRole('button', { name: '保存修改', exact: true }).click();
       await expect(page.getByTestId('admin-eval-tasks')).toContainText('题目已保存。');
-      const stored = f.h.store.get("SELECT expected FROM eval_tasks WHERE source='manual'");
+      const stored = copyGet(f.h.store, "SELECT expected FROM eval_tasks WHERE source='manual'");
       expect(JSON.parse(stored.expected).verdict).toBe('complete');
 
       // Back on the list the answer stays server-side only; retiring needs a confirmation.
@@ -374,7 +377,7 @@ test.describe('eval-task-bank-ui', () => {
       await dialog.getByRole('button', { name: '退役', exact: true }).click();
       await expect(page.getByTestId('admin-eval-tasks')).toContainText('题目已退役。');
       await expect(page.getByTestId('admin-eval-tasks')).toContainText('已退役');
-      expect(f.h.store.get("SELECT COUNT(*) AS n FROM eval_tasks WHERE status='retired'").n).toBe(1);
+      expect(copyGet(f.h.store, "SELECT COUNT(*) AS n FROM eval_tasks WHERE status='retired'").n).toBe(1);
       expect(errors).toEqual([]);
     } finally { await f.close(); }
   });

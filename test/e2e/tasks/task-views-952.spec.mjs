@@ -8,6 +8,8 @@ import { TaskRecords } from '../../../dist/tasks/service.js';
 import { insertTaskLog } from '../../../dist/storage/payloads.js';
 import { withRunTraceScope } from '../../../dist/tasks/trace.js';
 
+import { seed } from '../../fixtures/store.mjs';
+import { copyGet } from '../../fixtures/identity-copies.mjs';
 async function build952Fixture() {
   const sha = 'b'.repeat(40);
   const ghState = { failSync: true };
@@ -46,12 +48,11 @@ async function build952Fixture() {
   const records = new TaskRecords(h.store);
 
   // 1. Active multi-role task `t-952`: Manager -> Dev(v1) -> [Reviewer(1 finding) + Tester(pass)] -> Dev(v2 running)
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,result,created_at,updated_at) VALUES('t-952','101','task.request','running','P1','重构项目角色视图与任务流转详情页',952,'model',?,?,'2026-11-16T08:00:00Z','2026-11-16T08:12:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,result,created_at,updated_at) VALUES('t-952','101','task.request','running','P1','重构项目角色视图与任务流转详情页',952,'model',?,?,'2026-11-16T08:00:00Z','2026-11-16T08:12:00Z')",
     JSON.stringify({ target: { type: 'issue', number: 952 }, intent: 'development' }),
     JSON.stringify({ pr_number: 958, branch: 'feat/task-view-952', sha }),
   );
-  records.contract('t-952', {
+  await records.contract('t-952', {
     goal: '将项目总览重构为角色视图与任务视图，并将任务详情收敛为两层可独立折叠页面。',
     scope: ['static/', 'src/roles/'],
     criteria: ['已完成角色默认折叠，运行中角色默认展开', '轮询刷新不重置手动展开状态'],
@@ -59,51 +60,52 @@ async function build952Fixture() {
     source: { type: 'issue', number: 952 },
   });
 
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',952,'项目角色队列视图与极简任务详情页','open',0,'2026-11-16T08:00:00Z')");
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',958,'feat(console): role queue view and two-level task detail','open',0,'2026-11-16T08:11:00Z')");
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',952,'项目角色队列视图与极简任务详情页','open',0,'2026-11-16T08:00:00Z')");
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',958,'feat(console): role queue view and two-level task detail','open',0,'2026-11-16T08:11:00Z')");
   await h.hook(a.path, a.secret, 'e2e-chk-10', { repository: { id: 101 }, check_run: { id: 10, name: 'unit', head_sha: sha, status: 'completed', conclusion: 'success', html_url: 'https://github.com/fixture/project-101/runs/10' } }, { 'X-GitHub-Event': 'check_run' });
   await h.hook(a.path, a.secret, 'e2e-chk-11', { repository: { id: 101 }, check_run: { id: 11, name: 'e2e', head_sha: sha, status: 'in_progress', conclusion: null, html_url: 'https://github.com/fixture/project-101/runs/11' } }, { 'X-GitHub-Event': 'check_run' });
   await h.hook(a.path, a.secret, 'e2e-chk-12', { repository: { id: 101 }, check_run: { id: 12, name: 'build', head_sha: sha, status: 'completed', conclusion: 'success', html_url: 'https://github.com/fixture/project-101/runs/12' } }, { 'X-GitHub-Event': 'check_run' });
 
-  const insRun = h.store.db.prepare("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,assignment_id,harness) VALUES(?,?,?,1,1,?,?,?,'{}','{}',?,?,?)");
-  insRun.run('run-mgr', 't-952', 'execution', '2026-11-16T08:00:05Z', null, 'running', 'manager', null, 'native');
-  insRun.run('run-dev-1', 't-952', 'execution', '2026-11-16T08:00:30Z', '2026-11-16T08:04:10Z', 'succeeded', 'dev', 'asg-dev-1', 'pi');
-  insRun.run('run-rev-1', 't-952', 'execution', '2026-11-16T08:04:15Z', '2026-11-16T08:06:00Z', 'succeeded', 'reviewer', 'asg-rev-1', 'codex');
-  insRun.run('run-tst-1', 't-952', 'execution', '2026-11-16T08:04:16Z', '2026-11-16T08:06:20Z', 'succeeded', 'test', 'asg-tst-1', 'pi');
-  insRun.run('run-dev-2', 't-952', 'execution', '2026-11-16T08:06:35Z', null, 'running', 'dev', 'asg-dev-2', 'pi');
+  const insRun = { run: (...values) => seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,assignment_id,harness) VALUES(?,?,?,1,1,?,?,?,'{}','{}',?,?,?)", ...values) };
+  await insRun.run('run-mgr', 't-952', 'execution', '2026-11-16T08:00:05Z', null, 'running', 'manager', null, 'native');
+  await insRun.run('run-dev-1', 't-952', 'execution', '2026-11-16T08:00:30Z', '2026-11-16T08:04:10Z', 'succeeded', 'dev', 'asg-dev-1', 'pi');
+  await insRun.run('run-rev-1', 't-952', 'execution', '2026-11-16T08:04:15Z', '2026-11-16T08:06:00Z', 'succeeded', 'reviewer', 'asg-rev-1', 'codex');
+  await insRun.run('run-tst-1', 't-952', 'execution', '2026-11-16T08:04:16Z', '2026-11-16T08:06:20Z', 'succeeded', 'test', 'asg-tst-1', 'pi');
+  await insRun.run('run-dev-2', 't-952', 'execution', '2026-11-16T08:06:35Z', null, 'running', 'dev', 'asg-dev-2', 'pi');
 
-  const insHist = h.store.db.prepare('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES(?,?,?,?,?,?)');
-  insHist.run('t-952', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev-1', role: 'dev', purpose: '完成角色视图与流转框图初版' }), '2026-11-16T08:00:25Z', 'run-mgr', 'role:manager');
-  insHist.run('t-952', 'tool_started', JSON.stringify({ call_id: 'm1', name: 'delegate_role', arguments: { role: 'dev', purpose: '完成角色视图与流转框图初版' } }), '2026-11-16T08:00:25Z', 'run-mgr', 'agent');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'asg-dev-1', result: { summary: '已完成三层视图初版代码与基础单测' } }), '2026-11-16T08:04:10Z', 'run-dev-1', 'role:dev');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'reviewer', assignment_id: 'asg-rev-1', result: { summary: '退回 1 项问题：轮询刷新需保留内层展开态', findings: [{ description: '轮询刷新不应重置步骤折叠状态', evidence: ['static/views/timeline.js'] }], inspected_scope: ['static/'], unknowns: [] } }), '2026-11-16T08:06:00Z', 'run-rev-1', 'role:reviewer');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'test', assignment_id: 'asg-tst-1', result: { summary: 'API 与单测集全部通过', findings: [], inspected_scope: ['test/'], unknowns: [] } }), '2026-11-16T08:06:20Z', 'run-tst-1', 'role:test');
-  insHist.run('t-952', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev-2', role: 'dev', purpose: '修复轮询时内层步骤折叠态保持逻辑' }), '2026-11-16T08:06:30Z', 'run-mgr', 'role:manager');
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await insHist.run('t-952', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev-1', role: 'dev', purpose: '完成角色视图与流转框图初版' }), '2026-11-16T08:00:25Z', 'run-mgr', 'role:manager');
+  await insHist.run('t-952', 'tool_started', JSON.stringify({ call_id: 'm1', name: 'delegate_role', arguments: { role: 'dev', purpose: '完成角色视图与流转框图初版' } }), '2026-11-16T08:00:25Z', 'run-mgr', 'agent');
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'asg-dev-1', result: { summary: '已完成三层视图初版代码与基础单测' } }), '2026-11-16T08:04:10Z', 'run-dev-1', 'role:dev');
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'reviewer', assignment_id: 'asg-rev-1', result: { summary: '退回 1 项问题：轮询刷新需保留内层展开态', findings: [{ description: '轮询刷新不应重置步骤折叠状态', evidence: ['static/views/timeline.js'] }], inspected_scope: ['static/'], unknowns: [] } }), '2026-11-16T08:06:00Z', 'run-rev-1', 'role:reviewer');
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'test', assignment_id: 'asg-tst-1', result: { summary: 'API 与单测集全部通过', findings: [], inspected_scope: ['test/'], unknowns: [] } }), '2026-11-16T08:06:20Z', 'run-tst-1', 'role:test');
+  await insHist.run('t-952', 'role_handoff', JSON.stringify({ assignment_id: 'asg-dev-2', role: 'dev', purpose: '修复轮询时内层步骤折叠态保持逻辑' }), '2026-11-16T08:06:30Z', 'run-mgr', 'role:manager');
 
-  const taskRow = h.store.get("SELECT * FROM tasks WHERE id='t-952'");
-  withRunTraceScope('t-952', 'run-dev-1', 'dev', () => {
-    insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'write_file', arguments: { path: 'static/workspace.js', bytes: 2048 } }), '2026-11-16T08:02:00Z');
+  const taskRow = copyGet(h.store, "SELECT * FROM tasks WHERE id='t-952'");
+  withRunTraceScope('t-952', 'run-dev-1', 'dev', async () => {
+    await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'write_file', arguments: { path: 'static/workspace.js', bytes: 2048 } }), '2026-11-16T08:02:00Z');
   });
-  withRunTraceScope('t-952', 'run-dev-2', 'dev', () => {
-    insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'static/views/timeline.js' }, result: { content: 'function renderRoleRunTimeline() {}', bytes: 35 } }), '2026-11-16T08:07:00Z');
-    insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm run check', exit_code: 0, output: 'Runtime JavaScript syntax checks passed' }), '2026-11-16T08:08:00Z');
+  withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
+    await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'static/views/timeline.js' }, result: { content: 'function renderRoleRunTimeline() {}', bytes: 35 } }), '2026-11-16T08:07:00Z');
+    await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm run check', exit_code: 0, output: 'Runtime JavaScript syntax checks passed' }), '2026-11-16T08:08:00Z');
   });
 
   // 2. #283 `role_capacity` waiting task for Dev
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,error_code,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-cap','101','task.request','retry_wait','role_capacity','P1','收敛模型探活超时提示',944,'model',?,'2026-11-16T08:05:00Z','2026-11-16T08:09:00Z')", JSON.stringify({ target: { type: 'issue', number: 944 }, intent: 'development' }));
-  h.store.run("INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-cap','role_run_admission',?,'2026-11-16T08:09:00Z')", JSON.stringify({ role: 'dev', kind: 'writer' }));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,error_code,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-cap','101','task.request','retry_wait','role_capacity','P1','收敛模型探活超时提示',944,'model',?,'2026-11-16T08:05:00Z','2026-11-16T08:09:00Z')", JSON.stringify({ target: { type: 'issue', number: 944 }, intent: 'development' }));
+  await seed(h.store, "INSERT INTO task_history(task_id,type,data,created_at) VALUES('t-cap','role_run_admission',?,'2026-11-16T08:09:00Z')", JSON.stringify({ role: 'dev', kind: 'writer' }));
 
   // 3. Default Manager queued task
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-queue','101','task.request','queued','P2','补充飞书绑定向导说明',940,'queued',?,'2026-11-16T08:10:00Z','2026-11-16T08:10:00Z')", JSON.stringify({ target: { type: 'issue', number: 940 }, intent: 'development' }));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,input,created_at,updated_at) VALUES('t-queue','101','task.request','queued','P2','补充飞书绑定向导说明',940,'queued',?,'2026-11-16T08:10:00Z','2026-11-16T08:10:00Z')", JSON.stringify({ target: { type: 'issue', number: 940 }, intent: 'development' }));
 
   // 4. Completed task with merged PR
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-merged','101','development.issue','completed','P2','修复暗色徽标对比度',912,'done',?,'2026-11-15T08:00:00Z','2026-11-15T09:00:00Z')", JSON.stringify({ pr_number: 915, merged: true }));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-merged','101','development.issue','completed','P2','修复暗色徽标对比度',912,'done',?,'2026-11-15T08:00:00Z','2026-11-15T09:00:00Z')", JSON.stringify({ pr_number: 915, merged: true }));
 
   // 5. Read-only viewer (`tasks.read` only) for permission-boundary UI verification
   const viewerPassword = testPassword();
   const viewerUser = (await admin('/api/users', 'POST', { username: 'ro-viewer', password: viewerPassword, repository_ids: ['101'] })).value.user;
-  const viewerPrincipal = h.store.get('SELECT id FROM principals WHERE user_id=?', viewerUser.id);
-  h.store.run("UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
+  const viewerPrincipal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', viewerUser.id);
+  await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), viewerPrincipal.id);
 
   return { h, admin, password, viewerPassword, taskRow, ghState, close: async () => { await h.stop(); await new Promise(r => ghServer.close(r)); rmSync(h.directory, { recursive: true, force: true }); } };
 }
@@ -237,8 +239,8 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     expect(await dev2Steps.nth(1).evaluate(el => el.open)).toBe(true);
     await expect(dev2Steps.nth(1)).toContainText('Runtime JavaScript syntax checks passed');
 
-    withRunTraceScope('t-952', 'run-dev-2', 'dev', () => {
-      insertTaskLog(f.h.store, f.taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'All tests green' }), '2026-11-16T08:09:00Z');
+    withRunTraceScope('t-952', 'run-dev-2', 'dev', async () => {
+      await insertTaskLog(f.h.store, f.taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'All tests green' }), '2026-11-16T08:09:00Z');
     });
     await detail.getByRole('button', { name: '刷新任务', exact: true }).click();
     await expect(outerFolds.nth(4).locator('details.step-fold')).toHaveCount(3);
@@ -257,18 +259,18 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await detail.getByRole('button', { name: '追加指令', exact: true }).click();
     await page.getByLabel('补充指令内容', { exact: true }).fill('请同时补充 390px 窄屏下的无横向溢出断言');
     await page.getByRole('button', { name: '发送指令', exact: true }).click();
-    await expect.poll(() => f.h.store.get("SELECT COUNT(*) AS n FROM task_history WHERE task_id='t-952' AND type='supplemental_instruction'").n).toBe(1);
+    await expect.poll(() => copyGet(f.h.store, "SELECT COUNT(*) AS n FROM task_history WHERE task_id='t-952' AND type='supplemental_instruction'").n).toBe(1);
 
     // Continuing a paused task is a queue position, not a badge: the task leaves `paused` and keeps the
     // `queue_seq` it held before the pause (#1318). The badge is transient here — the engine may claim the
     // resumed task, and this fixture's legacy `development.issue` row ends in `waiting_permission`, before the
     // page ever renders `待执行` — so the durable state is asserted on the store instead.
-    const queueSeq = f.h.store.get("SELECT queue_seq FROM tasks WHERE id='t-952'").queue_seq;
+    const queueSeq = copyGet(f.h.store, "SELECT queue_seq FROM tasks WHERE id='t-952'").queue_seq;
     await detail.getByRole('button', { name: '暂停', exact: true }).click();
     await expect(detail.locator('#task-badges')).toContainText('已暂停');
     await detail.getByRole('button', { name: '重试', exact: true }).click();
-    await expect.poll(() => f.h.store.get("SELECT status FROM tasks WHERE id='t-952'").status).not.toBe('paused');
-    const resumed = f.h.store.get("SELECT status,queue_seq FROM tasks WHERE id='t-952'");
+    await expect.poll(() => copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-952'").status).not.toBe('paused');
+    const resumed = copyGet(f.h.store, "SELECT status,queue_seq FROM tasks WHERE id='t-952'");
     expect(['queued', 'running', 'waiting_permission']).toContain(resumed.status);
     expect(resumed.queue_seq).toBe(queueSeq);
 

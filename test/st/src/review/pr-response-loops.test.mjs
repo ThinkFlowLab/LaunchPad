@@ -19,6 +19,8 @@ import { accessGaps, allEvents } from '../../../../dist/app/access.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { scriptedRoles } from '../../../fixtures/scripted-roles.mjs';
 import { botPrGraphql } from '../../../fixtures/bot-pr-graphql.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const shaOf = (...parts) => createHash('sha1').update(parts.join(':')).digest('hex');
 
@@ -226,16 +228,15 @@ async function createPrResponseFixture(t) {
   await admin(`/api/models/${mod.id}/projects`, 'PUT', { repository_ids: ['101'] });
   const polRes = await admin('/api/repositories/101/policy', 'PATCH', { model_id: mod.id, enabled: true, capability_ceiling: 'develop' });
   assert.equal(polRes.status, 200, JSON.stringify(polRes.value));
-  scriptedRoles(h.store, '101');
+  await scriptedRoles(h.store, '101');
 
   const now = '2026-11-26T08:00:00.000Z';
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement Issue #42',?,42,?,?,?)",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,object_number,head_sha,created_at,updated_at) VALUES('src-issue-42','101','task.request','pr_opened','Implement Issue #42',?,42,?,?,?)",
     JSON.stringify({ generic: true, target: { type: 'issue', number: 42 } }), pr88Head, now, now,
   );
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'src-issue-42',0)", pr88Head);
-  h.store.run("INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/standalone-89',?,'src-standalone-89',0)", pr89Head);
-  h.store.run('INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, '999', 'dept-bot[bot]', now);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',88,'5088','999','101','bot/issue-42',?,'src-issue-42',0)", pr88Head);
+  await seed(h.store, "INSERT INTO bot_pull_requests VALUES('101',89,'5089','999','101','bot/standalone-89',?,'src-standalone-89',0)", pr89Head);
+  await seed(h.store, 'INSERT OR REPLACE INTO github_actors VALUES(?,?,?,?)', acc.id, '999', 'dept-bot[bot]', now);
 
   return { h, admin, acc, engine, onboarding, state, modelCalls, setModelHandler: fn => { modelHandler = fn; }, setSubscribedEvents: ev => { subscribedEvents = [...ev]; } };
 }
@@ -278,7 +279,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     workflow_run: mqRun1,
   }, { 'X-GitHub-Event': 'workflow_run' });
 
-  const pr88Events = h.store.all("SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'");
+  const pr88Events = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'");
   assert.equal(pr88Events.length, 1);
   assert.equal(pr88Events[0].thread_key, '101:issue:42', 'Issue-linked bot PR routes to root Issue thread');
   const f88 = JSON.parse(pr88Events[0].facts);
@@ -313,7 +314,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     pull_request: state.pulls.get(88),
     sender: state.botActor,
   }, { 'X-GitHub-Event': 'pull_request' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1);
 
   // 2b. A second DISTINCT merge_group run (#7103, new synthetic merge_group_sha) on the SAME unchanged PR head within
   //     10 minutes (e.g. PR re-enqueued without pushing) MUST still wake (never suppressed by head-only dedup).
@@ -342,7 +343,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     workflow_run: mqRun1b,
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(
-    h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
     2,
     'second distinct merge_group run on the same unchanged PR head wakes Manager',
   );
@@ -357,8 +358,8 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
       sender: state.botActor,
     }, { 'X-GitHub-Event': 'pull_request' });
   }
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 0);
 
   //    `MERGE_CONFLICT` routes to `pull_request.conflicted` (never `pull_request.checks_failed`).
   state.pulls.get(88).mergeable = false;
@@ -370,8 +371,8 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     pull_request: state.pulls.get(88),
     sender: state.botActor,
   }, { 'X-GitHub-Event': 'pull_request' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1);
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.conflicted'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 2);
   state.pulls.get(88).mergeable = true;
   state.pulls.get(88).mergeable_state = 'clean';
 
@@ -414,7 +415,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     workflow_run: mqRun2,
   }, { 'X-GitHub-Event': 'workflow_run' });
 
-  const pr89Events1 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'");
+  const pr89Events1 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'");
   assert.equal(pr89Events1.length, 1, 'dequeued-first + workflow_run-second collapsed into 1 event');
   assert.equal(pr89Events1[0].thread_key, '101:pr:89');
   const f89 = JSON.parse(pr89Events1[0].facts);
@@ -428,7 +429,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   const pr88Head2 = shaOf('pr', 88, 2);
   state.pulls.get(88).head.sha = pr88Head2;
   state.commitDates.set(pr88Head2, '2026-11-26T10:00:00Z');
-  h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", pr88Head2);
+  await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", pr88Head2);
   state.mergeGroupRuns = [];
   await h.hook(acc.path, acc.secret, 'mq-deq-88-timeout-fallback', {
     action: 'dequeued',
@@ -437,7 +438,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     pull_request: state.pulls.get(88),
     sender: state.botActor,
   }, { 'X-GitHub-Event': 'pull_request' });
-  const pr88Fallback = h.store.get("SELECT facts FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed' ORDER BY rowid DESC LIMIT 1");
+  const pr88Fallback = copyGet(h.store, "SELECT facts FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed' ORDER BY rowid DESC LIMIT 1");
   const fFallback = JSON.parse(pr88Fallback.facts);
   assert.equal(fFallback.dequeued_reason, 'TIMEOUT');
   assert.equal(fFallback.merge_group, true);
@@ -464,7 +465,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   };
   state.runs.set(7199, mqRunFallbackLate);
   state.mergeGroupRuns = [mqRunFallbackLate];
-  const pr88CountAfterFallback = h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n;
+  const pr88CountAfterFallback = copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n;
   await h.hook(acc.path, acc.secret, 'mq-wf-88-after-fallback', {
     action: 'completed',
     repository: { id: 101 },
@@ -475,10 +476,10 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     repository: { id: 101 },
     check_suite: { id: 5199, status: 'completed', conclusion: 'timed_out', head_sha: mqShaFallbackLate, head_branch: mqBranchFallbackLate, created_at: '2026-11-26T10:02:00Z', updated_at: '2026-11-26T10:05:00Z', pull_requests: [] },
   }, { 'X-GitHub-Event': 'check_suite' });
-  h.store.run("UPDATE bot_pr_states SET reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=88");
+  await seed(h.store, "UPDATE bot_pr_states SET reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=88");
   await engine.botPrWake.tick();
   assert.equal(
-    h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
     pr88CountAfterFallback,
     'fallback -> delayed workflow_run/check_suite/reconcile produces 0 duplicate events',
   );
@@ -490,7 +491,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   state.pulls.get(88).head.sha = pr88Head3;
   state.pulls.get(88).updated_at = '2026-11-26T11:30:00Z';
   state.commitDates.set(pr88Head3, '2026-11-26T11:30:00Z');
-  h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", pr88Head3);
+  await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=88", pr88Head3);
   state.mergeGroupRuns = [];
   await h.hook(acc.path, acc.secret, 'mq-deq-88-stale-head-fallback', {
     action: 'dequeued',
@@ -500,12 +501,12 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     sender: state.botActor,
   }, { 'X-GitHub-Event': 'pull_request' });
   assert.equal(
-    h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n,
     pr88CountAfterFallback,
     'delayed runless dequeue carrying old head_sha is ignored after a push',
   );
   assert.equal(
-    h.store.get("SELECT head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88").head_sha,
+    copyGet(h.store, "SELECT head_sha FROM bot_pr_states WHERE repository_id='101' AND number=88").head_sha,
     pr88Head3,
     'stale pull_request.dequeued payload does not overwrite fresher live preflight head_sha in bot_pr_states',
   );
@@ -516,11 +517,8 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   state.pulls.get(89).head.sha = pr89Head2;
   state.pulls.get(89).updated_at = '2026-11-26T12:00:00Z';
   state.commitDates.set(pr89Head2, '2026-11-26T12:00:00Z');
-  h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Head2);
-  h.store.run(
-    "UPDATE bot_pr_states SET head_sha=?, head_updated_at='2026-11-26T12:00:00Z', reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=89",
-    pr89Head2,
-  );
+  await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Head2);
+  await seed(h.store, "UPDATE bot_pr_states SET head_sha=?, head_updated_at='2026-11-26T12:00:00Z', reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=89", pr89Head2);
   const mqShaStale = shaOf('merge_group', 89, 'stale');
   const mqShaFresh = shaOf('merge_group', 89, 'fresh');
   state.mergeGroupRuns = [
@@ -542,7 +540,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   ]);
 
   await engine.botPrWake.tick();
-  const pr89AfterTick = h.store.all("SELECT facts FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY rowid ASC");
+  const pr89AfterTick = copyAll(h.store, "SELECT facts FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY rowid ASC");
   assert.equal(pr89AfterTick.length, 2, 'reconcile woke only the fresh run #7202 and ignored stale run #7201');
   const fFresh = JSON.parse(pr89AfterTick[1].facts);
   assert.equal(fFresh.check.workflow_run_id, 7202);
@@ -551,9 +549,9 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   assert.equal(fFresh.check.failed_jobs[0].name, 'mq-lint');
 
   // Re-running tick is idempotent.
-  h.store.run("UPDATE bot_pr_states SET reconcile_at=0, reconcile_due_at=0 WHERE repository_id='101' AND number=89");
+  await seed(h.store, "UPDATE bot_pr_states SET reconcile_at=0, reconcile_due_at=0 WHERE repository_id='101' AND number=89");
   await engine.botPrWake.tick();
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed'").n, 2);
 
   // 6b. Late-observed `head_updated_at` (e.g. missed `synchronize` webhook discovered on a later comment) does not drop
   //     a genuine `merge_group` failure whose timestamp is >= authoritative `headCommitDate`.
@@ -561,11 +559,8 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
   state.pulls.get(89).head.sha = pr89Head3;
   state.pulls.get(89).updated_at = '2026-11-26T13:30:00Z';
   state.commitDates.set(pr89Head3, '2026-11-26T13:00:00Z');
-  h.store.run("UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Head3);
-  h.store.run(
-    "UPDATE bot_pr_states SET head_sha=?, head_updated_at='2026-11-26T13:30:00Z', reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=89",
-    pr89Head3,
-  );
+  await seed(h.store, "UPDATE bot_pull_requests SET sha=? WHERE repository_id='101' AND number=89", pr89Head3);
+  await seed(h.store, "UPDATE bot_pr_states SET head_sha=?, head_updated_at='2026-11-26T13:30:00Z', reconcile_at=0, reconcile_due_at=0, reconcile_fingerprint=NULL WHERE repository_id='101' AND number=89", pr89Head3);
   const mqShaHead3Stale = shaOf('merge_group', 89, 'head3-stale');
   const mqShaHead3Genuine = shaOf('merge_group', 89, 'head3-genuine');
   state.mergeGroupRuns = [
@@ -583,7 +578,7 @@ test('Merge Queue Actions failure loop: merge_group webhook + slashed base ref +
     },
   ];
   await engine.botPrWake.tick();
-  const pr89LateObserved = h.store.all("SELECT facts FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY rowid ASC");
+  const pr89LateObserved = copyAll(h.store, "SELECT facts FROM dispatch_events WHERE object_number=89 AND type='pull_request.checks_failed' ORDER BY rowid ASC");
   assert.equal(pr89LateObserved.length, 3, 'genuine run #7203 wakes even when head_updated_at was observed later than headCommitDate');
   assert.equal(JSON.parse(pr89LateObserved[2].facts).check.workflow_run_id, 7203);
 });
@@ -607,7 +602,7 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
     repository: { id: 101 },
     check_run: { id: 9301, name: 'lint', status: 'completed', conclusion: 'failure', head_sha: state.pr90Head, details_url: 'https://github.com/fixture/project-101/actions/runs/7301/job/9301', check_suite: { id: 5301, run_attempt: 1 }, pull_requests: [{ number: 90 }] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 0, 'deferred while sibling job runs');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 0, 'deferred while sibling job runs');
 
   state.runs.set(7301, { ...state.runs.get(7301), status: 'completed', conclusion: 'failure' });
   state.runJobs.set(7301, [
@@ -620,7 +615,7 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
     check_run: { id: 9302, name: 'unit', status: 'completed', conclusion: 'failure', head_sha: state.pr90Head, details_url: 'https://github.com/fixture/project-101/actions/runs/7301/job/9302', check_suite: { id: 5301, run_attempt: 1 }, pull_requests: [{ number: 90 }] },
   }, { 'X-GitHub-Event': 'check_run' });
 
-  const ev90 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
+  const ev90 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
   assert.equal(ev90.length, 1);
   assert.equal(ev90[0].thread_key, '101:pr:90');
   assert.deepEqual(JSON.parse(ev90[0].options).map(o => o.id), ['reply'], 'no development.pr option for non-bot PR');
@@ -659,12 +654,12 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
   while (Date.now() < until) {
     dispatcher.tick();
     await dispatcher.idle();
-    const row = h.store.get('SELECT state FROM dispatch_events WHERE id=?', ev90[0].id);
+    const row = copyGet(h.store, 'SELECT state FROM dispatch_events WHERE id=?', ev90[0].id);
     if (row?.state === 'decided') break;
     await new Promise(r => setTimeout(r, 20));
   }
   assert.match(observedRefusal, /non_bot_pr_write_forbidden/, 'control plane refused pull_request write on non-bot PR');
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE object_number=90").n, 0, 'zero write tasks created for non-bot PR');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE object_number=90").n, 0, 'zero write tasks created for non-bot PR');
   assert.ok((state.comments.get(90) || []).some(c => /CI failed on `lint` and `unit`/.test(c.body)), 'Manager posted concise CI analysis reply on PR #90');
 
   // 3. Fork PR #91 (`pull_requests: []`, `event: 'pull_request'`, `head_repository.id: 55555`) discovered via `/commits/:sha/pulls`.
@@ -677,7 +672,7 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
       run_attempt: 1, head_sha: state.pr91Head, head_branch: 'bob/fork-fix', head_repository: { id: 55555 }, pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'workflow_run' });
-  const ev91 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'");
+  const ev91 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'");
   assert.equal(ev91.length, 1, 'fork PR with empty pull_requests[] resolved via /commits/:sha/pulls');
   assert.equal(JSON.parse(ev91[0].facts).bot_pull_request, false);
   assert.deepEqual(JSON.parse(ev91[0].options).map(o => o.id), ['reply']);
@@ -693,7 +688,7 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
       created_at: '2026-11-26T09:00:00Z', updated_at: '2026-11-26T09:01:00Z', pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'workflow_run' });
-  const ev90Mq = h.store.get("SELECT facts,options FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed' ORDER BY rowid DESC LIMIT 1");
+  const ev90Mq = copyGet(h.store, "SELECT facts,options FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed' ORDER BY rowid DESC LIMIT 1");
   const f90Mq = JSON.parse(ev90Mq.facts);
   assert.equal(f90Mq.bot_pull_request, false);
   assert.equal(f90Mq.merge_group, true);
@@ -713,13 +708,13 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
     },
   }, { 'X-GitHub-Event': 'workflow_run' });
   assert.equal(
-    h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n,
+    copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n,
     3,
     'second distinct merge_group run on non-bot PR #90 wakes even while prior merge_group event is pending',
   );
 
   // 5. Strict filtering & security matrix for non-bot PRs:
-  const count90 = () => h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n;
+  const count90 = () => copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n;
   const beforeGuards = count90();
 
   // 5a. Spoofed fork head_repository.id != pr.head.repo.id (101)
@@ -776,7 +771,7 @@ test('other authors PR CI/Check Run/Merge Queue failure wakes Manager read-only 
     action: 'completed', repository: { id: 101 },
     workflow_run: { id: 7408, name: 'CI', status: 'completed', conclusion: 'failure', run_attempt: 1, head_sha: state.pr88Head, pull_requests: [{ number: 88 }] },
   }, { 'X-GitHub-Event': 'workflow_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1, 'bot PR still wakes even when non-bot filter is disabled');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=88 AND type='pull_request.checks_failed'").n, 1, 'bot PR still wakes even when non-bot filter is disabled');
 
   // 5g. policy.enabled = 0 suppresses both bot and non-bot PRs.
   await saveManager(admin, '101', { events: { 'pull_request.checks_failed': true } });
@@ -793,7 +788,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
   const { h, admin, acc, onboarding, state, setSubscribedEvents } = fx;
 
   // 1. Derive the installation's subscribed event set directly from `/api/onboarding/manifest`.
-  onboarding.save('public', { origin: 'https://hooks.invalid' });
+  await onboarding.save('public', { origin: 'https://hooks.invalid' });
   const prepared = await admin('/api/onboarding/manifest', 'POST', { organization: 'fixture', name: 'Fixture Bot' });
   assert.equal(prepared.status, 201);
   const manifestEvents = prepared.value.manifest.default_events;
@@ -818,7 +813,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
       'pull_request.checks_failed': true,
     },
   });
-  assert.equal(h.store.get("SELECT count(*) n FROM tasks WHERE object_number IN (90,91,92)").n, 0);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM tasks WHERE object_number IN (90,91,92)").n, 0);
 
   const pr92Head = shaOf('pr', 92, 1);
   state.pulls.set(92, {
@@ -841,7 +836,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
       check_suite: { id: 5401, head_branch: 'alice/feat', run_attempt: 1 }, pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'check_run' });
-  const ev90 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
+  const ev90 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'");
   assert.equal(ev90.length, 1, 'same-repo check_run with pull_requests: [] attributed with review off');
   assert.equal(JSON.parse(ev90[0].facts).bot_pull_request, false);
 
@@ -854,7 +849,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
       head_branch: 'carol/ci-fix', app: { name: 'GitHub Actions' }, pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'check_suite' });
-  const ev92 = h.store.all("SELECT * FROM dispatch_events WHERE object_number=92 AND type='pull_request.checks_failed'");
+  const ev92 = copyAll(h.store, "SELECT * FROM dispatch_events WHERE object_number=92 AND type='pull_request.checks_failed'");
   assert.equal(ev92.length, 1, 'same-repo check_suite startup_failure with pull_requests: [] attributed on default onboarding events');
   assert.equal(JSON.parse(ev92[0].facts).check.conclusion, 'startup_failure');
 
@@ -867,7 +862,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
       check_suite: { id: 5403, head_branch: 'bob/fork-fix', run_attempt: 1 }, pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 1);
 
   const pr91Head2 = shaOf('pr', 91, 2);
   state.pulls.get(91).head.sha = pr91Head2;
@@ -880,7 +875,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
       head_branch: 'bob/fork-fix', app: { name: 'GitHub Actions' }, pull_requests: [],
     },
   }, { 'X-GitHub-Event': 'check_suite' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 2);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=91 AND type='pull_request.checks_failed'").n, 2);
 
   // 6. Direct push to `main` (commit has no open PR in `/commits/:sha/pulls`) produces 0 wakeups.
   const mainDirectSha = shaOf('main', 'direct', 1);
@@ -890,7 +885,7 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
     repository: { id: 101 },
     check_run: { id: 9405, name: 'ci', status: 'completed', conclusion: 'failure', head_sha: mainDirectSha, check_suite: { id: 5405, head_branch: 'main' }, pull_requests: [] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 4);
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE type='pull_request.checks_failed'").n, 4);
 
   // 7. Non-bot PR throttling (F2): a DIFFERENT suite (#5499) on the same head wakes even while #5401 is `pending`,
   //    whereas repeated Re-runs (`attempt: 2, 3`) of the SAME suite (#5401) on the unchanged head are throttled both
@@ -900,22 +895,22 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
     repository: { id: 101 },
     check_suite: { id: 5499, status: 'completed', conclusion: 'failure', head_sha: state.pr90Head, pull_requests: [{ number: 90 }] },
   }, { 'X-GitHub-Event': 'check_suite' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'distinct workflow/suite on same head wakes even while another suite is pending');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'distinct workflow/suite on same head wakes even while another suite is pending');
 
   await h.hook(acc.path, acc.secret, 'throttle-rerun-while-pending-90', {
     action: 'completed',
     repository: { id: 101 },
     check_run: { id: 9410, name: 'unit', status: 'completed', conclusion: 'failure', head_sha: state.pr90Head, check_suite: { id: 5401, run_attempt: 2 }, pull_requests: [{ number: 90 }] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'same-suite Re-run while pending is throttled');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'same-suite Re-run while pending is throttled');
 
-  h.store.run("UPDATE dispatch_events SET state='decided' WHERE object_number=90 AND type='pull_request.checks_failed'");
+  await seed(h.store, "UPDATE dispatch_events SET state='decided' WHERE object_number=90 AND type='pull_request.checks_failed'");
   await h.hook(acc.path, acc.secret, 'throttle-rerun-attempt3-90', {
     action: 'completed',
     repository: { id: 101 },
     check_run: { id: 9411, name: 'unit', status: 'completed', conclusion: 'failure', head_sha: state.pr90Head, check_suite: { id: 5401, run_attempt: 3 }, pull_requests: [{ number: 90 }] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'same-suite Re-run attempt 3 on unchanged head is throttled within cooldown');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 2, 'same-suite Re-run attempt 3 on unchanged head is throttled within cooldown');
 
   const pr90Head2 = shaOf('pr', 90, 2);
   state.pulls.get(90).head.sha = pr90Head2;
@@ -925,5 +920,5 @@ test('onboarding manifest default_events covers check_run/check_suite/workflow_r
     repository: { id: 101 },
     check_run: { id: 9412, name: 'unit', status: 'completed', conclusion: 'failure', head_sha: pr90Head2, check_suite: { id: 5406, run_attempt: 1 }, pull_requests: [] },
   }, { 'X-GitHub-Event': 'check_run' });
-  assert.equal(h.store.get("SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 3, 'new commit push wakes immediately');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM dispatch_events WHERE object_number=90 AND type='pull_request.checks_failed'").n, 3, 'new commit push wakes immediately');
 });

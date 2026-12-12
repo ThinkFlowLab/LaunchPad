@@ -16,6 +16,8 @@ import {
   type BoardTaskDataAllowedExtension,
 } from './data.js';
 import { independentBoardOrigin, publishedRepositories, resolveBoardNow } from './state.js';
+import { oldSql } from '../db/old-sql.js';
+import { lockProjectConfiguration } from '../projects/repo/configuration.js';
 
 export {
   BOARD_TASK_DATA_ALLOWED_EXTENSIONS,
@@ -107,49 +109,6 @@ export const writeBoardDataTool = {
     },
   },
 };
-
-export function boardTaskDataStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS public_board_task_data_rules(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      path_prefix TEXT NOT NULL,
-      allow_overwrite INTEGER NOT NULL DEFAULT 1,
-      allowed_extensions_json TEXT NOT NULL DEFAULT '[".json",".md"]',
-      max_file_bytes INTEGER NOT NULL DEFAULT 2097152,
-      trigger_extensions_json TEXT NOT NULL DEFAULT '[]',
-      last_used_at INTEGER,
-      created_by TEXT NOT NULL,
-      updated_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_public_board_task_data_rules_repo
-      ON public_board_task_data_rules(repository_id, enabled, created_at);
-
-    CREATE TABLE IF NOT EXISTS public_board_task_data_writes(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      rule_id TEXT NOT NULL,
-      rule_name TEXT NOT NULL,
-      task_id TEXT NOT NULL,
-      path TEXT NOT NULL,
-      bytes INTEGER NOT NULL DEFAULT 0,
-      sha256 TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL CHECK(status IN ('written','rejected')),
-      error_code TEXT,
-      triggered_extensions_json TEXT NOT NULL DEFAULT '[]',
-      created_at_ms INTEGER NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_public_board_task_data_writes_repo
-      ON public_board_task_data_writes(repository_id, created_at_ms DESC);
-    CREATE INDEX IF NOT EXISTS idx_public_board_task_data_writes_task
-      ON public_board_task_data_writes(task_id, status);
-  `);
-}
 
 function validateRuleName(raw: unknown, field = 'name'): string {
   if (typeof raw !== 'string') return fail(400, 'invalid_board_task_data_name', field);
@@ -290,19 +249,17 @@ function projectTaskDataWriteRow(row: Row): BoardTaskDataWriteRecord {
   };
 }
 
-export function listBoardTaskDataRules(store: Store, repositoryId: string): BoardTaskDataRuleView[] {
-  if (!store.hasTable('public_board_task_data_rules')) return [];
-  return store.all(
+export async function listBoardTaskDataRules(store: Store, repositoryId: string): Promise<BoardTaskDataRuleView[]> {
+  return (await oldSql(store.pg).all(
     `SELECT * FROM public_board_task_data_rules
       WHERE repository_id=?
       ORDER BY created_at ASC, id ASC`,
     repositoryId,
-  ).map(projectTaskDataRuleRow);
+  )).map(projectTaskDataRuleRow);
 }
 
-export function getBoardTaskDataRule(store: Store, repositoryId: string, ruleId: string): BoardTaskDataRuleView | null {
-  if (!store.hasTable('public_board_task_data_rules')) return null;
-  const row = store.get(
+export async function getBoardTaskDataRule(store: Store, repositoryId: string, ruleId: string): Promise<BoardTaskDataRuleView | null> {
+  const row = await oldSql(store.pg).get(
     'SELECT * FROM public_board_task_data_rules WHERE repository_id=? AND id=?',
     repositoryId,
     ruleId,
@@ -310,12 +267,12 @@ export function getBoardTaskDataRule(store: Store, repositoryId: string, ruleId:
   return row ? projectTaskDataRuleRow(row) : null;
 }
 
-export function createBoardTaskDataRule(
+export async function createBoardTaskDataRule(
   store: Store,
   repositoryId: string,
   rawInput: unknown,
   actorId: string,
-): BoardTaskDataRuleView {
+): Promise<BoardTaskDataRuleView> {
   const input = object(rawInput);
   fields(input, [
     'name',
@@ -334,16 +291,19 @@ export function createBoardTaskDataRule(
   const maxFileBytes = validateMaxFileBytes(input.max_file_bytes);
   const triggerExtensions = validateTriggerExtensions(input.trigger_extensions);
 
-  return store.transaction(() => {
+  // The project's configuration lock serializes rule writes, so two creations cannot both pass the per-project limit.
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const db = oldSql(store.pg);
     const existingCount = Number(
-      store.get('SELECT COUNT(*) AS count FROM public_board_task_data_rules WHERE repository_id=?', repositoryId)?.count ?? 0,
+      (await db.get('SELECT COUNT(*) AS count FROM public_board_task_data_rules WHERE repository_id=?', repositoryId))?.count ?? 0,
     );
     if (existingCount >= BOARD_TASK_DATA_LIMITS.max_rules_per_repo) {
       fail(400, 'board_task_data_rule_limit_reached', undefined, { max: BOARD_TASK_DATA_LIMITS.max_rules_per_repo });
     }
     const id = `btr_${randomId().slice(0, 16)}`;
     const now = new Date().toISOString();
-    store.run(
+    await db.run(
       `INSERT INTO public_board_task_data_rules
         (id, repository_id, name, enabled, path_prefix, allow_overwrite, allowed_extensions_json,
          max_file_bytes, trigger_extensions_json, last_used_at, created_by, updated_by, created_at, updated_at)
@@ -363,17 +323,17 @@ export function createBoardTaskDataRule(
       now,
     );
     store.audit(actorId, 'repository.board.task_data_rule_created', `${repositoryId}:${id}:${pathPrefix}`, repositoryId);
-    return getBoardTaskDataRule(store, repositoryId, id)!;
+    return (await getBoardTaskDataRule(store, repositoryId, id))!;
   });
 }
 
-export function updateBoardTaskDataRule(
+export async function updateBoardTaskDataRule(
   store: Store,
   repositoryId: string,
   ruleId: string,
   rawInput: unknown,
   actorId: string,
-): BoardTaskDataRuleView {
+): Promise<BoardTaskDataRuleView> {
   const input = object(rawInput);
   fields(input, [
     'name',
@@ -384,8 +344,9 @@ export function updateBoardTaskDataRule(
     'max_file_bytes',
     'trigger_extensions',
   ]);
-  return store.transaction(() => {
-    const existing = getBoardTaskDataRule(store, repositoryId, ruleId);
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const existing = await getBoardTaskDataRule(store, repositoryId, ruleId);
     if (!existing) return fail(404, 'board_task_data_rule_not_found');
     const name = input.name !== undefined ? validateRuleName(input.name) : existing.name;
     const enabled = input.enabled !== undefined ? Boolean(input.enabled) : existing.enabled;
@@ -402,7 +363,7 @@ export function updateBoardTaskDataRule(
       : existing.trigger_extensions;
 
     const now = new Date().toISOString();
-    store.run(
+    await oldSql(store.pg).run(
       `UPDATE public_board_task_data_rules
           SET name=?,
               enabled=?,
@@ -427,41 +388,39 @@ export function updateBoardTaskDataRule(
       ruleId,
     );
     store.audit(actorId, 'repository.board.task_data_rule_updated', `${repositoryId}:${ruleId}:${pathPrefix}`, repositoryId);
-    return getBoardTaskDataRule(store, repositoryId, ruleId)!;
+    return (await getBoardTaskDataRule(store, repositoryId, ruleId))!;
   });
 }
 
-export function deleteBoardTaskDataRule(
+export async function deleteBoardTaskDataRule(
   store: Store,
   repositoryId: string,
   ruleId: string,
   actorId: string,
-): { deleted: true; id: string } {
-  return store.transaction(() => {
-    const existing = getBoardTaskDataRule(store, repositoryId, ruleId);
+): Promise<{ deleted: true; id: string }> {
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    const [existing] = await sql`DELETE FROM public_board_task_data_rules WHERE repository_id=${repositoryId} AND id=${ruleId} RETURNING path_prefix`;
     if (!existing) return fail(404, 'board_task_data_rule_not_found');
-    store.run('DELETE FROM public_board_task_data_rules WHERE repository_id=? AND id=?', repositoryId, ruleId);
-    store.audit(actorId, 'repository.board.task_data_rule_deleted', `${repositoryId}:${ruleId}:${existing.path_prefix}`, repositoryId);
+    store.audit(actorId, 'repository.board.task_data_rule_deleted', `${repositoryId}:${ruleId}:${String(existing.path_prefix)}`, repositoryId);
     return { deleted: true, id: ruleId };
   });
 }
 
-export function listBoardTaskDataWrites(
+export async function listBoardTaskDataWrites(
   store: Store,
   repositoryId: string,
   options: { offset?: number; limit?: number; taskId?: string } = {},
-): { writes: BoardTaskDataWriteRecord[]; total: number; next_offset: number | null } {
-  if (!store.hasTable('public_board_task_data_writes')) {
-    return { writes: [], total: 0, next_offset: null };
-  }
+): Promise<{ writes: BoardTaskDataWriteRecord[]; total: number; next_offset: number | null }> {
   const offset = typeof options.offset === 'number' && Number.isSafeInteger(options.offset) && options.offset >= 0 ? options.offset : 0;
   const limit = typeof options.limit === 'number' && Number.isSafeInteger(options.limit) && options.limit >= 1
     ? Math.min(options.limit, 100)
     : 20;
   const where = options.taskId ? 'WHERE repository_id=? AND task_id=?' : 'WHERE repository_id=?';
   const params = options.taskId ? [repositoryId, options.taskId] : [repositoryId];
-  const total = Number(store.get(`SELECT COUNT(*) AS count FROM public_board_task_data_writes ${where}`, ...params)?.count ?? 0);
-  const rows = store.all(
+  const db = oldSql(store.pg);
+  const total = Number((await db.get(`SELECT COUNT(*) AS count FROM public_board_task_data_writes ${where}`, ...params))?.count ?? 0);
+  const rows = await db.all(
     `SELECT * FROM public_board_task_data_writes
       ${where}
       ORDER BY created_at_ms DESC, id DESC
@@ -475,9 +434,9 @@ export function listBoardTaskDataWrites(
   return { writes, total, next_offset: nextOffset };
 }
 
-export function buildBoardTaskDataConfigView(store: Store, repositoryId: string): Json {
+export async function buildBoardTaskDataConfigView(store: Store, repositoryId: string): Promise<Json> {
   return {
-    rules: listBoardTaskDataRules(store, repositoryId) as unknown as Json,
+    rules: await listBoardTaskDataRules(store, repositoryId) as unknown as Json,
     allowed_extensions: [...BOARD_TASK_DATA_ALLOWED_EXTENSIONS],
     default_extensions: [...BOARD_TASK_DATA_DEFAULT_EXTENSIONS],
     limits: BOARD_TASK_DATA_LIMITS as unknown as Json,
@@ -489,7 +448,7 @@ function pathMatchesPrefix(cleanPath: string, prefix: string): boolean {
   return cleanPath === prefix || cleanPath.startsWith(`${prefix}/`);
 }
 
-function enqueueTaskBoardTriggeredExtensions(
+async function enqueueTaskBoardTriggeredExtensions(
   store: Store,
   repositoryId: string,
   slugs: readonly string[],
@@ -501,15 +460,14 @@ function enqueueTaskBoardTriggeredExtensions(
     sha256: string;
   },
   nowMs: number,
-): string[] {
-  if (!slugs.length || !store.hasTable('public_board_extensions') || !independentBoardOrigin(store)) {
-    return [];
-  }
-  const isPublished = publishedRepositories(store).some(row => String(row.repository_id) === repositoryId);
+): Promise<string[]> {
+  if (!slugs.length || !independentBoardOrigin(store)) return [];
+  const isPublished = (await publishedRepositories(store, repositoryId)).some(row => String(row.repository_id) === repositoryId);
   if (!isPublished) return [];
 
-  const bySlug = new Map(listBoardExtensions(store, repositoryId).map(ext => [ext.slug, ext]));
+  const bySlug = new Map((await listBoardExtensions(store, repositoryId)).map(ext => [ext.slug, ext]));
   const triggered: string[] = [];
+  const pending: { id: string; payload: string; eligibleAt: number }[] = [];
   for (const slug of slugs) {
     const ext = bySlug.get(slug);
     if (!ext || !ext.enabled) continue;
@@ -530,26 +488,25 @@ function enqueueTaskBoardTriggeredExtensions(
         sha256: context.sha256,
       },
     });
-    store.run(
-      `UPDATE public_board_extensions
-          SET pending_trigger_json=?,
-              pending_trigger_at=CASE
-                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ? THEN pending_trigger_at
-                ELSE ?
-              END
-        WHERE id=? AND enabled=1`,
-      pendingPayload,
-      eligibleAt,
-      eligibleAt,
-      ext.id,
-    );
+    pending.push({ id: ext.id, payload: pendingPayload, eligibleAt });
     triggered.push(ext.slug);
   }
+  // Same coalescing as a webhook trigger (extension-triggers.ts), in the caller's transaction (the write's receipt records
+  // what was queued).
+  if (pending.length) await store.pg.transaction(async sql => {
+    for (const item of pending) await sql`UPDATE public_board_extensions
+          SET pending_trigger_json=${item.payload},
+              pending_trigger_at=CASE
+                WHEN pending_trigger_at IS NOT NULL AND pending_trigger_at < ${item.eligibleAt} THEN pending_trigger_at
+                ELSE ${item.eligibleAt}::bigint
+              END
+        WHERE id=${item.id} AND enabled=1`;
+  });
   return triggered;
 }
 
-function pruneTaskDataWrites(store: Store, repositoryId: string): void {
-  store.run(
+async function pruneTaskDataWrites(store: Store, repositoryId: string): Promise<void> {
+  await oldSql(store.pg).run(
     `DELETE FROM public_board_task_data_writes
       WHERE repository_id=?
         AND id NOT IN (
@@ -570,7 +527,7 @@ export interface ExecuteTaskBoardDataWriteOptions {
   boardDirectory: string | null | undefined;
   args: unknown;
   pokeExtensions?: () => void;
-  onUploaded?: (notice: TaskBoardDataUploadNotice) => void;
+  onUploaded?: (notice: TaskBoardDataUploadNotice) => Promise<void> | void;
   now?: () => number;
 }
 
@@ -585,8 +542,8 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
   const repoId = String(task.repository_id);
   const taskId = String(task.id);
 
-  if (!effectiveWrites(store, task).includes('board_data')) {
-    const why = heldWriteRefusal(store, task, 'board_data');
+  if (!(await effectiveWrites(store, task)).includes('board_data')) {
+    const why = await heldWriteRefusal(store, task, 'board_data');
     return {
       error: 'delivery_not_granted',
       cause: why?.cause ?? 'not_granted',
@@ -627,7 +584,7 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
     ? parsedTaskInput.board_data_rule_ids.filter((id: unknown): id is string => typeof id === 'string' && !!id.trim())
     : null;
 
-  const allEnabledRules = listBoardTaskDataRules(store, repoId).filter(r => r.enabled);
+  const allEnabledRules = (await listBoardTaskDataRules(store, repoId)).filter(r => r.enabled);
   let candidateRules = pinnedRuleIds
     ? allEnabledRules.filter(r => pinnedRuleIds.includes(r.id))
     : allEnabledRules;
@@ -667,11 +624,14 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
 
   const nowMs = opts.now ? opts.now() : resolveBoardNow(store);
   const windowStart = nowMs - 3600_000;
+  // Counted before the file is written, outside any transaction: writes that run at the same time may each pass a limit
+  // the last one fills.
+  const db = oldSql(store.pg);
   const taskWriteCount = Number(
-    store.get(
+    (await db.get(
       "SELECT COUNT(*) AS count FROM public_board_task_data_writes WHERE task_id=? AND status='written'",
       taskId,
-    )?.count ?? 0,
+    ))?.count ?? 0,
   );
   if (taskWriteCount >= BOARD_TASK_DATA_LIMITS.max_writes_per_task) {
     return {
@@ -680,11 +640,11 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
     };
   }
   const repoHourlyCount = Number(
-    store.get(
+    (await db.get(
       "SELECT COUNT(*) AS count FROM public_board_task_data_writes WHERE repository_id=? AND status='written' AND created_at_ms>=?",
       repoId,
       windowStart,
-    )?.count ?? 0,
+    ))?.count ?? 0,
   );
   if (repoHourlyCount >= BOARD_TASK_DATA_LIMITS.max_writes_per_repo_hour) {
     return {
@@ -720,8 +680,8 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
           ? `File "${cleanPath}" already exists and rule "${matchedRule.name}" forbids overwriting.`
           : `Board data write failed (${code}).`
       : 'Board data write failed.';
-    store.transaction(() => {
-      store.run(
+    await store.pg.transaction(async () => {
+      await db.run(
         `INSERT INTO public_board_task_data_writes
           (id, repository_id, rule_id, rule_name, task_id, path, bytes, sha256, status, error_code,
            triggered_extensions_json, created_at_ms, created_at)
@@ -738,7 +698,7 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
         nowMs,
         createdIso,
       );
-      pruneTaskDataWrites(store, repoId);
+      await pruneTaskDataWrites(store, repoId);
       store.audit(`task:${taskId}`, 'repository.board.task_data_rejected', `${repoId}/${cleanPath} (${code})`, repoId);
     });
     return { error: code, detail, rule: { id: matchedRule.id, name: matchedRule.name }, path: cleanPath };
@@ -746,9 +706,11 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
 
   const writtenFile = saved.files[0]!;
   const shouldTrigger = input.trigger !== false;
-  const triggered = store.transaction(() => {
+  // The receipt and the tabs it queues for a rebuild commit together; the file is written before it. The board_data.uploaded
+  // triggers are evaluated once it committed (onUploaded).
+  const triggered = await store.pg.transaction(async () => {
     const queued = shouldTrigger
-      ? enqueueTaskBoardTriggeredExtensions(
+      ? await enqueueTaskBoardTriggeredExtensions(
           store,
           repoId,
           matchedRule.trigger_extensions,
@@ -756,12 +718,8 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
           nowMs,
         )
       : [];
-    store.run(
-      'UPDATE public_board_task_data_rules SET last_used_at=? WHERE id=?',
-      nowMs,
-      matchedRule.id,
-    );
-    store.run(
+    await db.run('UPDATE public_board_task_data_rules SET last_used_at=? WHERE id=?', nowMs, matchedRule.id);
+    await db.run(
       `INSERT INTO public_board_task_data_writes
         (id, repository_id, rule_id, rule_name, task_id, path, bytes, sha256, status, error_code,
          triggered_extensions_json, created_at_ms, created_at)
@@ -778,7 +736,7 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
       nowMs,
       createdIso,
     );
-    pruneTaskDataWrites(store, repoId);
+    await pruneTaskDataWrites(store, repoId);
     store.audit(`task:${taskId}`, 'repository.board.task_data_written', `${repoId}/${writtenFile.path}`, repoId);
     return queued;
   });
@@ -786,7 +744,8 @@ export async function executeTaskBoardDataWrite(opts: ExecuteTaskBoardDataWriteO
   if (triggered.length) {
     opts.pokeExtensions?.();
   }
-  opts.onUploaded?.({
+  // The tool answers only after the board_data.uploaded triggers were evaluated.
+  await opts.onUploaded?.({
     repository_id: repoId,
     upload_id: writeId,
     source: 'task',

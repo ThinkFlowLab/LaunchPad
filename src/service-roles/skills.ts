@@ -5,7 +5,7 @@ import { readBuiltinSkillDirectory } from '../roles/builtin-skills.js';
 import {
   builtinSkillId,
   classifySkillBlob,
-  getSkillVersion,
+  builtinSkillEntry,
   validateSkillFiles,
 } from '../roles/skill-library.js';
 import {
@@ -147,11 +147,10 @@ function loadServiceSkillFiles(
   slug: string,
 ): { skill_id: string; version: number; files: SkillStoreFile[] } {
   const id = builtinSkillId(slug);
-  if (store && store.hasTable('skills')) {
-    const row = store.get("SELECT latest_version FROM skills WHERE id=? AND scope_kind='builtin'", id);
-    if (row) {
-      const latest = Number(row.latest_version);
-      const resolved = getSkillVersion(store, '__builtin__', id, latest);
+  if (store) {
+    const resolved = builtinSkillEntry(store, id);
+    if (resolved) {
+      const latest = resolved.version.version;
       const files: SkillStoreFile[] = resolved.version.files
         .filter(f => f.path !== 'LICENSE')
         .map(f => ({

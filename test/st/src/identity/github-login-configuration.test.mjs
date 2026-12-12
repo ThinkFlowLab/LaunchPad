@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { GitHubLogin } from '../../../../dist/identity/github-login.js';
 import { Onboarding } from '../../../../dist/onboarding/service.js';
 import { generateKeyPairSync } from 'node:crypto';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { authorize, listEffectiveScopes, resolveActor } from '../../../../dist/identity/authorization.js';
+import { copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 
 const path = '/api/onboarding/github-login';
 // A wizard configuration saved before the single entry, as an upgraded deployment still has it.
-const legacyConfiguration = (h, origin, extra = {}) => h.store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', 'identity.github_login',
+const legacyConfiguration = (h, origin, extra = {}) => h.store.settings.set('identity.github_login',
   h.store.secrets.seal({ enabled: false, client_id: '', client_secret: '', admin_origin: origin, account_id: null, ...extra }, 'identity.github_login'));
 // fetch cannot set Host, and the Origin rules depend on it; these requests go through node:http with the client's session.
 const hostRequest = (client, method, target, headers, data) => new Promise((resolve, reject) => {
@@ -21,7 +22,7 @@ const hostRequest = (client, method, target, headers, data) => new Promise((reso
   });
   req.on('error', reject); req.end(data === undefined ? undefined : JSON.stringify(data));
 });
-const verify = (h, origin) => h.store.run("INSERT INTO settings VALUES('onboarding.public',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", JSON.stringify({ origin, checked_at: new Date().toISOString() }));
+const verify = (h, origin) => h.store.settings.set('onboarding.public', { origin, checked_at: new Date().toISOString() });
 
 test('writes stay possible from the deployment origin, the verified entry, a pre-migration console address and this machine', async t => {
   for (const publicOrigin of [undefined, 'https://deployment.invalid']) {
@@ -32,9 +33,9 @@ test('writes stay possible from the deployment origin, the verified entry, a pre
     assert.equal(login.status, 200); assert.ok(!login.headers.get('set-cookie').includes('; Secure'));
     assert.equal((await settings(recovery, 2, { Origin: h.admin })).status, 200);
     if (publicOrigin) assert.equal((await settings(recovery, 2, { Origin: publicOrigin })).status, 200);
-    legacyConfiguration(h, 'https://console.invalid');
+    await legacyConfiguration(h, 'https://console.invalid');
     assert.equal((await settings(recovery, 3, { Origin: 'https://console.invalid' })).status, 200);
-    verify(h, 'https://bot.invalid');
+    await verify(h, 'https://bot.invalid');
     const entry = await h.client()('/api/auth/login', 'POST', { username: 'administrator', password }, { Origin: 'https://bot.invalid' });
     assert.equal(entry.status, 200); assert.match(entry.headers.get('set-cookie'), /; Secure/);
     assert.equal((await settings(recovery, 4, { Origin: 'https://bot.invalid' })).status, 200);
@@ -54,14 +55,14 @@ test('the login callback follows the single entry and points out a callback save
   assert.equal(saved.callback_url, callback(h.admin)); assert.equal(saved.origin_source, 'local'); assert.equal(saved.previous_callback_url, undefined);
   assert.equal(await redirect(), callback(h.admin));
   // Verifying the public address moves the live callback at once; the page names the old one until the configuration is saved again.
-  verify(h, 'https://bot.invalid');
+  await verify(h, 'https://bot.invalid');
   let view = (await admin('/api/onboarding')).value.github_login;
   assert.equal(view.callback_url, callback('https://bot.invalid')); assert.equal(view.origin_source, 'public_address');
   assert.equal(view.previous_callback_url, callback(h.admin)); assert.equal(await redirect(), callback('https://bot.invalid'));
   view = (await admin(path, 'PUT', { enabled: true })).value.github_login;
   assert.equal(view.previous_callback_url, undefined); assert.equal(view.callback_url, callback('https://bot.invalid'));
   // An upgraded configuration that named a separate console domain keeps its credentials and is told to update the App.
-  legacyConfiguration(h, 'https://console.invalid', { enabled: true, client_id: 'Ov23.fixture', client_secret: testPassword() });
+  await legacyConfiguration(h, 'https://console.invalid', { enabled: true, client_id: 'Ov23.fixture', client_secret: testPassword() });
   view = (await admin('/api/onboarding')).value.github_login;
   assert.equal(view.enabled, true); assert.equal(view.callback_url, callback('https://bot.invalid')); assert.equal(view.previous_callback_url, callback('https://console.invalid'));
   assert.equal(await redirect(), callback('https://bot.invalid'));
@@ -72,7 +73,7 @@ test('a deployment BOT_PUBLIC_ORIGIN is the callback until the wizard verifies a
   const h = await harness(t, undefined, { publicOrigin: 'https://deployment.invalid' }), { admin } = await setup(h);
   let view = (await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.fixture', client_secret: testPassword() })).value.github_login;
   assert.equal(view.callback_url, 'https://deployment.invalid/auth/github/callback'); assert.equal(view.origin_source, 'deployment');
-  verify(h, 'https://bot.invalid'); view = (await admin('/api/onboarding')).value.github_login;
+  await verify(h, 'https://bot.invalid'); view = (await admin('/api/onboarding')).value.github_login;
   assert.equal(view.callback_url, 'https://bot.invalid/auth/github/callback'); assert.equal(view.previous_callback_url, 'https://deployment.invalid/auth/github/callback');
 });
 
@@ -86,13 +87,14 @@ test('super administrators configure login at runtime, preserve a write-only sec
   const authorize = new URL(first.headers.get('location'));
   assert.equal(authorize.searchParams.get('client_id'), 'Ov23.fixture'); assert.equal(authorize.searchParams.get('redirect_uri'), origin + '/auth/github/callback');
   assert.ok(!JSON.stringify(saved.value).includes(secret)); assert.ok(!JSON.stringify((await admin('/api/onboarding')).value).includes(secret));
-  assert.ok(!h.store.get("SELECT value FROM settings WHERE key='identity.github_login'").value.includes(secret));
-  assert.ok(!readFileSync(h.database).includes(Buffer.from(secret)));
+  const [stored] = await h.store.pg.sql`SELECT value FROM settings WHERE key='identity.github_login'`;
+  assert.equal(stored.value, h.store.settings.get('identity.github_login'));
+  assert.ok(!stored.value.includes(secret));
   assert.equal((await admin(path, 'PUT', { enabled: true, client_secret: '' })).value.github_login.secret_configured, true);
   assert.equal((await admin(path, 'PUT', { enabled: true, client_id: 'different-client' })).value.error, 'github_login_secret_required');
   assert.equal((await admin('/api/onboarding')).value.github_login.client_id, 'Ov23.fixture');
-  assert.equal(h.store.secrets.open(h.store.get("SELECT value FROM settings WHERE key='identity.github_login'").value, 'identity.github_login').client_secret, secret);
-  assert.ok(h.store.get("SELECT 1 FROM audit WHERE action='github_login.configured'"));
+  assert.equal(h.store.secrets.open(h.store.settings.get('identity.github_login'), 'identity.github_login').client_secret, secret);
+  assert.ok((await auditGet(h.store, "SELECT 1 FROM audit WHERE action='github_login.configured'")));
   await h.stop(); await h.start();
   assert.equal((await admin('/api/auth/github/status')).value.enabled, true);
   assert.equal((await admin('/api/onboarding')).value.github_login.callback_url, origin + '/auth/github/callback');
@@ -119,7 +121,7 @@ test('onboarding and OAuth secrets are restricted to platform super administrato
   assert.equal((await admin(path, 'PUT', { ...config, enabled: 'true' })).status, 400);
   assert.equal((await admin(path, 'PUT', { enabled: true, client_id: 'fixture' })).value.error, 'github_login_secret_required');
   assert.equal((await admin(path, 'PUT', { ...config, secret_file: '/private' })).status, 400);
-  assert.equal(h.store.get("SELECT 1 FROM settings WHERE key='identity.github_login'"), undefined);
+  assert.equal(h.store.settings.get('identity.github_login'), undefined);
 });
 
 test('deployment configuration remains usable and explicit disable does not reactivate it on restart', async t => {
@@ -136,7 +138,7 @@ test('reconfiguration invalidates outstanding and in-flight OAuth callbacks with
   const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
   const config = { enabled: true, client_id: 'fixture-client', client_secret: 'fixture-secret' };
   assert.equal((await admin(path, 'PUT', config)).status, 200);
-  const identity = f.githubLogin.identity, begun = new URL(identity.begin('browser', 'login').url);
+  const identity = f.githubLogin.identity, begun = new URL((await identity.begin('browser', 'login')).url);
   const authorized = await fetch(begun, { redirect: 'manual' }), callback = new URL(authorized.headers.get('location'));
   let entered, release; const waiting = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
   f.state.exchangeGate = async () => { entered(); await gate; };
@@ -144,7 +146,7 @@ test('reconfiguration invalidates outstanding and in-flight OAuth callbacks with
   await waiting;
   assert.equal((await admin(path, 'PUT', { ...config, client_secret: 'rotated-fixture' })).status, 200);
   release(); await assert.rejects(completing, /github_login_configuration_changed/);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_identities').n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities').n, 0);
   await assert.rejects(identity.callback('browser', callback.searchParams.get('state'), callback.searchParams.get('code')), /invalid_oauth_state/);
 });
 
@@ -154,7 +156,7 @@ test('repository App credentials never populate login; switching or clearing OAu
   const h = await harness(t, undefined, store => ({ onboarding: onboarding = new Onboarding(store, { fetcher: async () => new Response(JSON.stringify({
     id: 123, slug: 'new-app', pem, webhook_secret: testPassword(), client_id: 'Iv1.new-app', client_secret: appSecret,
   })) }) }));
-  const { admin } = await setup(h); onboarding.save('public', { origin: 'https://hooks.invalid' });
+  const { admin } = await setup(h); await onboarding.save('public', { origin: 'https://hooks.invalid' });
   const manifest = await admin('/api/onboarding/manifest', 'POST', { organization: 'fixture', name: 'new-app' });
   await onboarding.callback('manifest-code', new URL(manifest.value.create_url).searchParams.get('state'));
   const before = (await admin('/api/onboarding')).value.github_login;
@@ -166,11 +168,11 @@ test('repository App credentials never populate login; switching or clearing OAu
   const active = async () => new URL((await fetch(h.admin + '/auth/github/start', { redirect: 'manual' })).headers.get('location'));
   assert.equal((await active()).searchParams.get('client_id'), 'Ov23.login');
   assert.equal((await active()).searchParams.get('scope'), '');
-  onboarding.save('app', { account_id: 'another-app', app_id: '456', slug: 'another-app' });
+  await onboarding.save('app', { account_id: 'another-app', app_id: '456', slug: 'another-app' });
   assert.equal((await admin('/api/onboarding')).value.github_login.client_id, 'Ov23.login');
   assert.equal((await admin('/api/onboarding')).value.github_login.enabled, true);
   await admin(path, 'PUT', { enabled: false, revoke_secret: true });
-  const row = h.store.get("SELECT id,credentials FROM accounts WHERE app_id='123'");
+  const row = copyGet(h.store, "SELECT id,credentials FROM accounts WHERE app_id='123'");
   const credentials = h.store.secrets.open(row.credentials, 'account:' + row.id);
   assert.equal(credentials.oauth_client_secret, appSecret); assert.equal(credentials.private_key, pem);
   assert.equal((await admin('/api/onboarding')).value.github_login.secret_configured, false);
@@ -179,7 +181,7 @@ test('repository App credentials never populate login; switching or clearing OAu
 
 test('legacy App login stays active until an administrator replaces it; saved login is independent of App selection', async t => {
   const h = await harness(t), { admin } = await setup(h);
-  legacyConfiguration(h, h.admin, { enabled: true, client_id: 'Iv1.legacy', client_secret: testPassword(), account_id: 'legacy-app' });
+  await legacyConfiguration(h, h.admin, { enabled: true, client_id: 'Iv1.legacy', client_secret: testPassword(), account_id: 'legacy-app' });
   const view = (await admin('/api/onboarding')).value.github_login;
   assert.equal(view.migration_required, true); assert.equal(view.application_type, 'github_app');
   const started = await fetch(h.admin + '/auth/github/start', { redirect: 'manual' });
@@ -195,7 +197,7 @@ test('legacy App login stays active until an administrator replaces it; saved lo
 test('disabling login while the sign-in permission check runs leaves no session or derived authority behind', async t => {
   const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
   await admin(path, 'PUT', { enabled: true, client_id: 'fixture-client', client_secret: 'fixture-secret' });
-  const identity = f.githubLogin.identity, begun = new URL(identity.begin('browser', 'login').url);
+  const identity = f.githubLogin.identity, begun = new URL((await identity.begin('browser', 'login')).url);
   const response = await fetch(begun, { redirect: 'manual' }), callback = new URL(response.headers.get('location'));
   let entered, release; const waiting = new Promise(r => { entered = r; }), gate = new Promise(r => { release = r; });
   f.state.apiGate = async path => { if (path === '/app/installations/77') { entered(); await gate; } };
@@ -204,19 +206,19 @@ test('disabling login while the sign-in permission check runs leaves no session 
   await waiting;
   assert.equal((await admin(path, 'PUT', { enabled: false })).status, 200);
   release(); await completing.verification;
-  const identityRow = h.store.get('SELECT * FROM external_identities');
+  const identityRow = copyGet(h.store, 'SELECT * FROM external_identities');
   assert.equal(identityRow.credentials, null);
-  assert.equal(h.store.get('SELECT count(*) n FROM sessions WHERE identity_id=?', identityRow.id).n, 0);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM sessions WHERE identity_id=?', identityRow.id).n, 0);
   assert.equal(listEffectiveScopes(h.store, identityRow.principal_id).some(g => g.state === 'active'), false);
 });
 
 test('disabling login ends GitHub sessions and derived authority while retaining local sessions and explicit delegation', async t => {
   const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
   await admin(path, 'PUT', { enabled: true, client_id: 'fixture-client', client_secret: 'fixture-secret' });
-  const identity = f.githubLogin.identity, begun = new URL(identity.begin('browser', 'login').url);
+  const identity = f.githubLogin.identity, begun = new URL((await identity.begin('browser', 'login')).url);
   const response = await fetch(begun, { redirect: 'manual' }), callback = new URL(response.headers.get('location'));
   const result = await identity.callback('browser', callback.searchParams.get('state'), callback.searchParams.get('code')); await result.verification;
-  const externalSession = session(h.store, result.principal_id, result.identity_id), localSession = session(h.store, result.principal_id);
+  const externalSession = await createSession(h.store, result.principal_id, result.identity_id), localSession = await createSession(h.store, result.principal_id);
   assert.equal((await admin('/api/project-admin-assignments', 'PUT', { user_id: result.principal_id, repository_ids: ['101'] })).status, 200);
   const before = resolveActor(h.store, externalSession.token);
   authorize(before, 'config.write', { project_id: '101' });
@@ -224,7 +226,7 @@ test('disabling login ends GitHub sessions and derived authority while retaining
   // The GitHub session itself ended; a console actor is judged by its session and current grants, not a revision (#521).
   assert.throws(() => authorize(before, 'config.write', { project_id: '101' }), /login_required/);
   assert.throws(() => resolveActor(h.store, externalSession.token), /login_required/);
-  assert.equal(h.store.get('SELECT credentials FROM external_identities WHERE id=?', result.identity_id).credentials, null);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM external_identities WHERE id=?', result.identity_id).credentials, null);
   const scopes = listEffectiveScopes(h.store, result.principal_id).filter(g => g.state === 'active');
   assert.equal(scopes.some(g => g.source === 'github_derived'), false);
   assert.equal(scopes.some(g => g.source === 'explicit_delegation'), true);
@@ -235,21 +237,21 @@ test('disabling login ends GitHub sessions and derived authority while retaining
 
 test('migrating legacy App login clears old tokens and GitHub sessions but preserves identity ownership on the next OAuth login', async t => {
   const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
-  legacyConfiguration(h, h.admin, { enabled: true, client_id: 'Iv1.legacy', client_secret: 'legacy-secret', account_id: f.a.id });
+  await legacyConfiguration(h, h.admin, { enabled: true, client_id: 'Iv1.legacy', client_secret: 'legacy-secret', account_id: f.a.id });
   const complete = async () => {
-    const identity = f.githubLogin.identity, begun = new URL(identity.begin('migration-browser', 'login').url);
+    const identity = f.githubLogin.identity, begun = new URL((await identity.begin('migration-browser', 'login')).url);
     const response = await fetch(begun, { redirect: 'manual' }), callback = new URL(response.headers.get('location'));
     const result = await identity.callback('migration-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
     await result.verification; return result;
   };
-  const first = await complete(), external = session(h.store, first.principal_id, first.identity_id), local = session(h.store, first.principal_id);
+  const first = await complete(), external = await createSession(h.store, first.principal_id, first.identity_id), local = await createSession(h.store, first.principal_id);
   authorize(resolveActor(h.store, external.token), 'config.write', { project_id: '101' });
   assert.equal((await admin(path, 'PUT', { enabled: true, client_id: 'Ov23.login', client_secret: 'new-secret' })).status, 200);
-  assert.equal(h.store.get('SELECT credentials FROM external_identities WHERE id=?', first.identity_id).credentials, null);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM external_identities WHERE id=?', first.identity_id).credentials, null);
   assert.throws(() => resolveActor(h.store, external.token), /login_required/);
   assert.equal(resolveActor(h.store, local.token).principal_id, first.principal_id);
   const second = await complete(); assert.equal(second.principal_id, first.principal_id); assert.equal(second.identity_id, first.identity_id);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_identities').n, 1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities').n, 1);
 });
 
 test('working GitHub App login reuses manifest OAuth credentials, enforces platform-shared scope, and leaves account credentials untouched', async t => {
@@ -272,7 +274,7 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
     }),
   }));
   const { admin } = await setup(h);
-  onboarding.save('public', { origin: 'https://bot.invalid' });
+  await onboarding.save('public', { origin: 'https://bot.invalid' });
   const manifest = await admin('/api/onboarding/manifest', 'POST', { organization: 'fixture-org', name: 'Shared App' });
   const callbackRes = await onboarding.callback('manifest-code', new URL(manifest.value.create_url).searchParams.get('state'));
   const sharedAccountId = callbackRes.account_id;
@@ -281,7 +283,7 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
   const manualApp = await account(admin, { name: 'Manual App', type: 'github_app', app_id: '456', token: undefined, private_key: pem });
   const patAccount = await account(admin, { name: 'PAT Bot', type: 'bot_account' });
   const orgAppId = 'org-scoped-app';
-  h.store.run(
+  await seed(h.store,
     "INSERT INTO accounts(id,name,type,app_id,credentials,created_at,scope_owner_id) VALUES(?,?,'github_app','789',?,?,'10')",
     orgAppId, 'Org Only App', h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.org-only', oauth_client_secret: testPassword() }, `account:${orgAppId}`), new Date().toISOString(),
   );
@@ -305,7 +307,7 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId, client_id: 'Iv1.wrong' })).value.error, 'github_login_client_id_mismatch');
 
   // Enable login with manifest-created platform-shared GitHub App without supplying client_id or client_secret.
-  const credentialsBefore = h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials;
+  const credentialsBefore = copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials;
   const enabledRes = await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId });
   assert.equal(enabledRes.status, 200);
   const login = enabledRes.value.github_login;
@@ -318,7 +320,7 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
   assert.equal(login.migration_required, false);
   assert.equal(login.legacy_unlinked, false);
   assert.ok(!JSON.stringify(enabledRes.value).includes(appSecret));
-  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
 
   const started = await fetch(h.admin + '/auth/github/start', { redirect: 'manual' });
   assert.equal(started.status, 303);
@@ -336,11 +338,11 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
   const revokedRes = await admin(path, 'PUT', { enabled: false, application_type: 'github_app', account_id: sharedAccountId, revoke_secret: true });
   assert.equal(revokedRes.status, 200);
   assert.equal(revokedRes.value.github_login.secret_configured, false);
-  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', sharedAccountId).credentials, credentialsBefore);
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: sharedAccountId })).value.error, 'github_login_secret_required');
 
   // Manual GitHub App requires admin-supplied Client ID & secret, rejects Ov... or another App's Client ID, and never touches private_key.
-  const manualCredBefore = h.store.get('SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials;
+  const manualCredBefore = copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials;
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id })).value.error, 'github_client_id_required');
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id, client_id: 'Ov23.wrong', client_secret: testPassword() })).value.error, 'github_login_github_app_client_id_invalid');
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: manualApp.id, client_id: 'Iv1.shared-app', client_secret: testPassword() })).value.error, 'github_login_client_id_mismatch');
@@ -349,23 +351,23 @@ test('working GitHub App login reuses manifest OAuth credentials, enforces platf
   assert.equal(manualRes.status, 200);
   assert.equal(manualRes.value.github_login.account_id, manualApp.id);
   assert.equal(manualRes.value.github_login.client_id, 'Iv1.manual-app');
-  assert.equal(h.store.get('SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials, manualCredBefore);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', manualApp.id).credentials, manualCredBefore);
 });
 
 test('switching between OAuth App and working GitHub Apps invalidates GitHub sessions, preserves identity ownership, and supports GitHub App token refresh', async t => {
   const f = await identityFixture(t, { wizardOnly: true }), { h, admin } = f;
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   // Seed OAuth credentials on f.a (App A) and create a second platform-shared App B.
-  const appASecrets = h.store.secrets.open(h.store.get('SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
-  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+  const appASecrets = h.store.secrets.open(copyGet(h.store, 'SELECT credentials FROM accounts WHERE id=?', f.a.id).credentials, `account:${f.a.id}`);
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
     h.store.secrets.seal({ ...appASecrets, oauth_client_id: 'Iv1.app-a', oauth_client_secret: 'secret-a' }, `account:${f.a.id}`), f.a.id);
   const appB = await account(admin, { name: 'App B', type: 'github_app', app_id: '999', token: undefined, private_key: pem });
-  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
     h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.app-b', oauth_client_secret: 'secret-b' }, `account:${appB.id}`), appB.id);
 
   const complete = async () => {
     const identity = f.githubLogin.identity;
-    const begun = new URL(identity.begin('switch-browser', 'login').url);
+    const begun = new URL((await identity.begin('switch-browser', 'login')).url);
     const response = await fetch(begun, { redirect: 'manual' });
     const callback = new URL(response.headers.get('location'));
     const result = await identity.callback('switch-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
@@ -376,13 +378,13 @@ test('switching between OAuth App and working GitHub Apps invalidates GitHub ses
   // 1. Start in independent OAuth App mode.
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.login', client_secret: 'oauth-secret' })).status, 200);
   const first = await complete();
-  const s1 = session(h.store, first.principal_id, first.identity_id);
-  const local = session(h.store, first.principal_id);
+  const s1 = await createSession(h.store, first.principal_id, first.identity_id);
+  const local = await createSession(h.store, first.principal_id);
   authorize(resolveActor(h.store, s1.token), 'config.write', { project_id: '101' });
 
   // 2. Switch to working GitHub App A -> old GitHub session & tokens cleared, local session preserved.
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: f.a.id })).status, 200);
-  assert.equal(h.store.get('SELECT credentials FROM external_identities WHERE id=?', first.identity_id).credentials, null);
+  assert.equal(copyGet(h.store, 'SELECT credentials FROM external_identities WHERE id=?', first.identity_id).credentials, null);
   assert.throws(() => resolveActor(h.store, s1.token), /login_required/);
   assert.equal(resolveActor(h.store, local.token).principal_id, first.principal_id);
 
@@ -392,15 +394,15 @@ test('switching between OAuth App and working GitHub Apps invalidates GitHub ses
   assert.equal(second.principal_id, first.principal_id);
   assert.equal(second.identity_id, first.identity_id);
   // Expire access token to test GitHub App user access token refresh flow.
-  h.store.run('UPDATE external_identities SET expires_at=? WHERE id=?', Date.now() - 1000, second.identity_id);
+  await seed(h.store, 'UPDATE external_identities SET expires_at=? WHERE id=?', Date.now() - 1000, second.identity_id);
   const refreshedBefore = f.state.refreshed;
   await f.githubLogin.identity.reverify(second.principal_id);
   assert.equal(f.state.refreshed, refreshedBefore + 1);
-  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', second.identity_id).status, 'active');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', second.identity_id).status, 'active');
 
   // 3. Switch to working GitHub App B -> sessions invalidated again, next login preserves numeric identity.
   // Also verify non-expiring GitHub App user access tokens (no scope field, expires_in: null) do not expire immediately.
-  const s2 = session(h.store, second.principal_id, second.identity_id);
+  const s2 = await createSession(h.store, second.principal_id, second.identity_id);
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appB.id })).status, 200);
   assert.throws(() => resolveActor(h.store, s2.token), /login_required/);
   f.state.tokenResponse = id => ({ access_token: 'fixture-user-' + id, expires_in: null });
@@ -408,9 +410,9 @@ test('switching between OAuth App and working GitHub Apps invalidates GitHub ses
   f.state.tokenResponse = null;
   assert.equal(third.principal_id, first.principal_id);
   assert.equal(third.identity_id, first.identity_id);
-  assert.equal(h.store.get('SELECT expires_at FROM external_identities WHERE id=?', third.identity_id).expires_at, null);
+  assert.equal(copyGet(h.store, 'SELECT expires_at FROM external_identities WHERE id=?', third.identity_id).expires_at, null);
   await f.githubLogin.identity.reverify(third.principal_id);
-  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', third.identity_id).status, 'active');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', third.identity_id).status, 'active');
 
   // 4. Switch back to independent OAuth App -> refuses reusing App B's secret, accepts new OAuth secret, preserves identity.
   f.state.scope = '';
@@ -419,7 +421,7 @@ test('switching between OAuth App and working GitHub Apps invalidates GitHub ses
   const fourth = await complete();
   assert.equal(fourth.principal_id, first.principal_id);
   assert.equal(fourth.identity_id, first.identity_id);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_identities').n, 1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_identities').n, 1);
 });
 
 test('active login GitHub App blocks deletion, fails closed on credential revocation, and isolates github_app_authorization.revoked webhooks', async t => {
@@ -427,14 +429,14 @@ test('active login GitHub App blocks deletion, fails closed on credential revoca
   const pem = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' });
   const appA = await account(admin, { name: 'Login App A', type: 'github_app', app_id: '301', token: undefined, private_key: pem });
   const appB = await account(admin, { name: 'Other App B', type: 'github_app', app_id: '302', token: undefined, private_key: pem });
-  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
     h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.login-a', oauth_client_secret: 'sec-a' }, `account:${appA.id}`), appA.id);
-  h.store.run('UPDATE accounts SET credentials=? WHERE id=?',
+  await seed(h.store, 'UPDATE accounts SET credentials=? WHERE id=?',
     h.store.secrets.seal({ private_key: pem, oauth_client_id: 'Iv1.other-b', oauth_client_secret: 'sec-b' }, `account:${appB.id}`), appB.id);
 
   const complete = async () => {
     const identity = f.githubLogin.identity;
-    const begun = new URL(identity.begin('guard-browser', 'login').url);
+    const begun = new URL((await identity.begin('guard-browser', 'login')).url);
     const response = await fetch(begun, { redirect: 'manual' });
     const callback = new URL(response.headers.get('location'));
     const result = await identity.callback('guard-browser', callback.searchParams.get('state'), callback.searchParams.get('code'));
@@ -452,27 +454,27 @@ test('active login GitHub App blocks deletion, fails closed on credential revoca
 
   // Sign in under App A; webhook from unrelated App B must NOT revoke the user's session.
   const signedIn = await complete();
-  const extSession = session(h.store, signedIn.principal_id, signedIn.identity_id);
+  const extSession = await createSession(h.store, signedIn.principal_id, signedIn.identity_id);
   assert.equal((await h.hook(appB.path, appB.secret, 'revoke-from-b', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
   assert.equal(resolveActor(h.store, extSession.token).principal_id, signedIn.principal_id);
-  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'active');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'active');
 
   // Webhook from the active login App A DOES revoke the user's identity & session immediately.
   assert.equal((await h.hook(appA.path, appA.secret, 'revoke-from-a', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
   assert.throws(() => resolveActor(h.store, extSession.token), /login_required/);
-  assert.equal(h.store.get('SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'revoked');
+  assert.equal(copyGet(h.store, 'SELECT status FROM external_identities WHERE id=?', signedIn.identity_id).status, 'revoked');
 
   // In independent OAuth App mode, a GitHub App's github_app_authorization.revoked webhook does NOT revoke OAuth App sessions.
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'oauth_app', client_id: 'Ov23.isolated', client_secret: 'sec-oauth' })).status, 200);
   const oauthSignIn = await complete();
-  const oauthSession = session(h.store, oauthSignIn.principal_id, oauthSignIn.identity_id);
+  const oauthSession = await createSession(h.store, oauthSignIn.principal_id, oauthSignIn.identity_id);
   assert.equal((await h.hook(appA.path, appA.secret, 'revoke-while-oauth', { action: 'revoked', sender: { id: 42 } }, { 'X-GitHub-Event': 'github_app_authorization' })).status, 200);
   assert.equal(resolveActor(h.store, oauthSession.token).principal_id, oauthSignIn.principal_id);
 
   // Switch back to App A, sign in, then revoke App A's account credentials -> fail-closed disables login & terminates GitHub session.
   assert.equal((await admin(path, 'PUT', { enabled: true, application_type: 'github_app', account_id: appA.id })).status, 200);
   const beforeRevoke = await complete();
-  const activeSession = session(h.store, beforeRevoke.principal_id, beforeRevoke.identity_id);
+  const activeSession = await createSession(h.store, beforeRevoke.principal_id, beforeRevoke.identity_id);
   assert.equal((await admin(`/api/accounts/${appA.id}/credentials/revoke`, 'POST', {})).status, 201);
   assert.equal((await admin('/api/auth/github/status')).value.enabled, false);
   const afterRevokeView = (await admin('/api/onboarding')).value.github_login;

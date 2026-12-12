@@ -41,10 +41,11 @@ export const FEISHU_SCOPES: readonly { scope: string; purpose: string; enterpris
 export const feishuScopes = (applicationType: string) => FEISHU_SCOPES.filter(s => !s.enterprise_only || applicationType === 'enterprise').map(s => s.scope);
 export type ScopeCheck = { required: string[]; missing: string[]; pending: string[] };
 const equal = (a: string, b: string) => !!a && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-/** Only this adapter reads credential values; persisted configuration and callers hold a reference. */
+/** Only this adapter reads credential values; persisted configuration and callers hold a reference. `guard` rechecks that the
+ * caller may still act (it may read PostgreSQL) before and after each request. */
 export class FeishuAdapter implements ChannelAdapter {
   readonly capabilities = { messages: true, cards: true, update: true, group_history: true };
-  constructor(readonly connector: Row, private readonly secret: Json, private readonly request: ChannelFetch = fetch, private readonly guard: () => void = () => {},
+  constructor(readonly connector: Row, private readonly secret: Json, private readonly request: ChannelFetch = fetch, private readonly guard: () => void | Promise<void> = () => {},
     private readonly publicationRedactor: () => Redactor = () => new Redactor()) {}
   verify(headers: IncomingHttpHeaders, body: Buffer): Json {
     const timestamp = String(headers['x-lark-request-timestamp'] ?? ''), nonce = String(headers['x-lark-request-nonce'] ?? '');
@@ -134,7 +135,7 @@ export class FeishuAdapter implements ChannelAdapter {
       token = data.tenant_access_token;
     }
     try {
-      this.guard();
+      await this.guard();
       if (message) {
         const redactor = this.publicationRedactor();
         for (const key of ['app_secret', 'verification_token', 'encrypt_key', 'app_ticket']) redactor.add(this.secret[key]);
@@ -221,10 +222,10 @@ export class FeishuAdapter implements ChannelAdapter {
     try {
       if (Number(response.headers.get('content-length')) > maxBytes) fail(413, 'channel_resource_too_large');
       for (;;) {
-        this.guard(); const part = await reader.read(); if (part.done) break;
+        await this.guard(); const part = await reader.read(); if (part.done) break;
         size += part.value.length; if (size > maxBytes) fail(413, 'channel_resource_too_large'); chunks.push(part.value);
       }
-      this.guard(); if (!size) fail(400, 'channel_resource_empty');
+      await this.guard(); if (!size) fail(400, 'channel_resource_empty');
       const data=Buffer.concat(chunks),mime=String(response.headers.get('content-type') ?? 'application/octet-stream').split(';')[0]!.toLowerCase();
       if(mime==='application/json'&&!response.headers.has('content-disposition')&&data.length<64000){
         let error:any;try{error=JSON.parse(data.toString('utf8'));}catch{}
@@ -318,7 +319,7 @@ export class FeishuAdapter implements ChannelAdapter {
       if (!(error instanceof HttpError) || !['channel_application_permission_required', 'channel_application_unavailable', 'channel_delivery_failed', 'channel_auth_failed', 'channel_rate_limited'].includes(error.code)) throw error;
       appError = error.code;
     }
-    this.guard();
+    await this.guard();
     return { bot_open_id: text(bot.open_id), name, name_source: appError ? 'bot' : 'application', ...(appError ? { app_error: appError } : {}) };
   }
   /**
@@ -337,7 +338,7 @@ export class FeishuAdapter implements ChannelAdapter {
       const index = missing.indexOf('admin:app.info:readonly');
       if (index >= 0) missing.splice(index, 1);
     }
-    this.guard();
+    await this.guard();
     return { required, missing, pending: missing.filter(s => requested.has(s)) };
   }
   /** is_in_chat checks this token's bot, while members lists human members only. Names are display data and may be absent. */
@@ -359,20 +360,20 @@ export class FeishuAdapter implements ChannelAdapter {
       if (typeof data.page_token !== 'string' || !data.page_token || seen.has(data.page_token)) fail(502, 'channel_audience_cursor_stalled');
       seen.add(data.page_token); token = data.page_token;
     }
-    this.guard(); return [...members.values()];
+    await this.guard(); return [...members.values()];
   }
   async installationInfo(): Promise<{ tenant_key: string; tenant_name: string }> {
     const data = await this.api('/tenant/v2/tenant/query', { method: 'GET' });
     const tenant = data.data?.tenant;
     if (typeof tenant?.tenant_key !== 'string' || !tenant.tenant_key) fail(502, 'channel_tenant_unavailable');
-    this.guard();
+    await this.guard();
     return { tenant_key: text(tenant.tenant_key), tenant_name: typeof tenant.name === 'string' ? tenant.name.trim().slice(0, 200) : '' };
   }
   async chatName(chatId: string): Promise<string> {
     const data = await this.api('/im/v1/chats/' + encodeURIComponent(chatId) + '?user_id_type=open_id', { method: 'GET' });
     const name = data.data?.name;
     if (typeof name !== 'string' || !name.trim()) fail(502, 'channel_chat_name_unavailable');
-    this.guard();
+    await this.guard();
     // Do not retain the description, owner, member list or other group details.
     return name.trim().slice(0, 200);
   }
@@ -381,7 +382,7 @@ export class FeishuAdapter implements ChannelAdapter {
     const user = data.data?.user;
     const name = [user?.name, user?.nickname, user?.en_name].find(value => typeof value === 'string' && value.trim());
     if (user?.open_id !== openId || !name) fail(502, 'channel_user_name_unavailable');
-    this.guard();
+    await this.guard();
     // The directory response may contain contact details; only retain the verified subject's display name.
     return name.trim().slice(0, 200);
   }

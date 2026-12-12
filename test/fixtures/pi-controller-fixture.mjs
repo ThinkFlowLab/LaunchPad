@@ -11,12 +11,14 @@ import { Redactor, stop } from '../../dist/agent/common.js';
 import { Workspace } from '../../dist/agent/workspace.js';
 import { LocalManager } from '../../dist/projects/local-manager.js';
 import { fixtureStore } from './database-fixture.mjs';
+import { seed as seedTable } from './store.mjs';
 import { authorizeKnowledgeTask } from './knowledge-fixture.mjs';
 import { replyChatCompletion } from './openai-sse.mjs';
 import './scripted-driver.mjs';
+import { copyGet } from './identity-copies.mjs';
 
-export function createPiTestStore(root) {
-  return fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
+export async function createPiTestStore(root) {
+  return await fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 });
 }
 
 // The real Pi SDK (runner/node_modules) in a real runner workspace, driven by the control plane through the task mailbox.
@@ -28,31 +30,31 @@ export const results = messages => messages.filter(m => m.role === 'tool').map(m
 export const call = (name, args) => ({ role: 'assistant', content: null, tool_calls: [{ id: 'call_' + randomBytes(6).toString('hex'), type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
 
 export async function entryFixture(t, kind, respond, controlled = false) {
-  const root = mkdtempSync(join(tmpdir(), 'bot-pi-entry-')), store = fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 }), manager = new LocalManager('101', root), bodies = [], logs = [];
+  const root = mkdtempSync(join(tmpdir(), 'bot-pi-entry-')), store = await fixtureStore(join(root, 'control.sqlite'), randomBytes(32), { readWorkers: 0 }), manager = new LocalManager('101', root), bodies = [], logs = [];
   const model = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk; const body = JSON.parse(raw); bodies.push(body);
     replyChatCompletion(res, respond(body), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
   t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); store.run("INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
-  store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'entry-fixture-key' }, 'model:m'), 'now');
-  store.run("INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
+  await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
+  await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'entry-fixture-key' }, 'model:m'), 'now');
+  await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");
   const environment = await manager.call('PUT', '/v1/projects/101');
-  store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', kind, 'Validate entry submission', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
-  new TaskRecords(store).contract('t', { goal: 'Inspect supplied facts', scope: ['report'], criteria: ['Valid factual report'], endpoint: 'report' });
+  await seedTable(store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt,generation,workspace_id) VALUES(?,?,?,?,?,?,?,?,?)', 't', '101', kind, 'running', 'Validate entry submission', '{}', 1, environment.generation, randomBytes(24).toString('hex'));
+  await new TaskRecords(store).contract('t', { goal: 'Inspect supplied facts', scope: ['report'], criteria: ['Valid factual report'], endpoint: 'report' });
   if (controlled) {
-    authorizeKnowledgeTask(store);
-    roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+    await authorizeKnowledgeTask(store);
+    await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
       { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'scripted' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
   } else {
-    authorizeKnowledgeTask(store);
-    roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
+    await authorizeKnowledgeTask(store);
+    await roleApi(store, { id: 'admin', role: 'project_admin', repositories: ['101'] }, 'PUT', new URL('http://local/api/repositories/101/roles'),
       { expected_revision: 0, enabled: true, roles: [{ role_id: 'manager', harness_ref: { id: 'pi' } }, { role_id: 'dev', harness_ref: { id: 'pi' } }] });
   }
   // Recording a new contract invalidates the old workspace; the engine allocates its replacement afterwards.
-  store.run("UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
-  const task = store.get("SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
+  await seedTable(store, "UPDATE tasks SET workspace_id=?,generation=? WHERE id='t'", randomBytes(24).toString('hex'), environment.generation);
+  const task = copyGet(store, "SELECT * FROM tasks WHERE id='t'"), redactor = new Redactor(), guard = async () => {}, workspace = new Workspace(store, manager, task, redactor, guard, value => logs.push(value));
   const initialized = await workspace.call('init', { type: 'workspace_init' });
   assert.equal(initialized.initialized, true);
   return { store, task, workspace, redactor, guard, bodies, logs, root };

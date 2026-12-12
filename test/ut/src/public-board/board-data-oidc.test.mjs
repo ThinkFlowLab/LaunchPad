@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair } from 'jose';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   BOARD_DATA_LIMITS,
   boardDataRevision,
@@ -32,17 +31,19 @@ import {
   verifyGithubBoardOidcToken,
 } from '../../../../dist/public-board/oidc.js';
 
-function memStore(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 7));
+async function memStore(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
   t.after(() => store.close());
   return store;
 }
 
-function seedRepo(store, id = '101', fullName = 'acme/widgets') {
-  store.run(
-    "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','App','github_app','{}','2026-01-01T00:00:00Z')",
+async function seedRepo(store, id = '101', fullName = 'acme/widgets') {
+  await seed(
+    store,
+    "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc1','App','github_app','1','{}','2026-01-01T00:00:00Z')",
   );
-  store.run(
+  await seed(
+    store,
     'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)',
     id,
     fullName,
@@ -52,8 +53,8 @@ function seedRepo(store, id = '101', fullName = 'acme/widgets') {
 }
 
 test('board data storage enforces path safety, case/directory collisions, overwrite mode, and fail-closed secret + gzip scans', async t => {
-  const store = memStore(t);
-  seedRepo(store);
+  const store = await memStore(t);
+  await seedRepo(store);
   const boardDir = mkdtempSync(join(tmpdir(), 'board-data-ut-'));
   t.after(() => rmSync(boardDir, { recursive: true, force: true }));
 
@@ -191,8 +192,8 @@ test('board data storage enforces path safety, case/directory collisions, overwr
 });
 
 test('OIDC rule validation, ref matching, audience resolution, and JWT verification enforce strict GitHub Actions policies', async t => {
-  const store = memStore(t);
-  seedRepo(store, '202', 'openJiuwen-ai/DigitalMate');
+  const store = await memStore(t);
+  await seedRepo(store, '202', 'openJiuwen-ai/DigitalMate');
 
   // Workflow normalization
   assert.equal(normalizeWorkflowPath('bench-gaia.yml'), '.github/workflows/bench-gaia.yml');
@@ -213,7 +214,7 @@ test('OIDC rule validation, ref matching, audience resolution, and JWT verificat
   assert.equal(matchesOidcRefPattern('refs/tags/v1.4.0', 'refs/tags/v*'), true);
 
   // Rule CRUD rejects pull_request / pull_request_target events
-  assert.throws(
+  await assert.rejects(
     () => createBoardOidcRule(store, '202', {
       name: 'Unsafe PR',
       workflow: 'ci.yml',
@@ -222,7 +223,7 @@ test('OIDC rule validation, ref matching, audience resolution, and JWT verificat
     }, 'u1'),
     err => err?.code === 'invalid_board_oidc_events',
   );
-  assert.throws(
+  await assert.rejects(
     () => createBoardOidcRule(store, '202', {
       name: 'Unsafe PRT',
       workflow: 'ci.yml',
@@ -232,7 +233,7 @@ test('OIDC rule validation, ref matching, audience resolution, and JWT verificat
     err => err?.code === 'invalid_board_oidc_events',
   );
 
-  const created = createBoardOidcRule(store, '202', {
+  const created = await createBoardOidcRule(store, '202', {
     name: 'GAIA Bench',
     workflow: 'bench-gaia.yml',
     refs: ['refs/heads/main', 'refs/heads/release/*'],
@@ -245,17 +246,17 @@ test('OIDC rule validation, ref matching, audience resolution, and JWT verificat
   assert.equal(created.path_prefix, 'bench/gaia');
   assert.equal(created.allow_overwrite, false);
   assert.deepEqual(created.trigger_extensions, ['bench']);
-  assert.equal(listBoardOidcRules(store, '202').length, 1);
+  assert.equal((await listBoardOidcRules(store, '202')).length, 1);
 
-  const updated = updateBoardOidcRule(store, '202', created.id, { enabled: false, environment: 'board-prod' }, 'u1');
+  const updated = await updateBoardOidcRule(store, '202', created.id, { enabled: false, environment: 'board-prod' }, 'u1');
   assert.equal(updated.enabled, false);
   assert.equal(updated.environment, 'board-prod');
-  assert.equal(deleteBoardOidcRule(store, '202', created.id, 'u1').deleted, true);
+  assert.equal((await deleteBoardOidcRule(store, '202', created.id, 'u1')).deleted, true);
 
   // Audience resolution: undefined when unconfigured, uses fallback or saved onboarding.public
   assert.equal(boardIngestAudience(store), undefined);
   assert.equal(boardIngestAudience(store, 'https://bot.example.com'), 'https://bot.example.com/api/board-ingest/v1');
-  store.run("INSERT OR REPLACE INTO settings(key,value) VALUES('onboarding.public', ?)", JSON.stringify({ origin: 'https://verified.example.com' }));
+  await store.settings.set('onboarding.public', { origin: 'https://verified.example.com' });
   assert.equal(boardIngestAudience(store, 'https://bot.example.com'), 'https://verified.example.com/api/board-ingest/v1');
 
   // Cryptographic JWT verification with local RSA keypair
@@ -327,72 +328,22 @@ test('OIDC rule validation, ref matching, audience resolution, and JWT verificat
   await assert.rejects(() => verifyGithubBoardOidcToken(`Bearer ${pullRefTok}`, audience, jwks), err => err?.code === 'board_oidc_forbidden');
 });
 
-test('Store migration upgrades existing public_board_extension_runs table to accept oidc_ingest trigger_kind', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'board-oidc-mig-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbPath = join(dir, 'bot.sqlite');
-
-  // Create a pre-existing DB with the old CHECK constraint (without oidc_ingest)
-  const raw = new DatabaseSync(dbPath);
-  raw.exec(`
-    CREATE TABLE public_board_extensions(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL,
-      slug TEXT NOT NULL,
-      title TEXT NOT NULL,
-      sort_order INTEGER NOT NULL DEFAULT 100,
-      enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
-      command TEXT NOT NULL DEFAULT '',
-      output_dir TEXT,
-      routing_mode TEXT NOT NULL DEFAULT 'static' CHECK(routing_mode IN ('static','spa')),
-      revision INTEGER NOT NULL DEFAULT 1,
-      triggers_json TEXT NOT NULL DEFAULT '{}',
-      runtime_json TEXT NOT NULL DEFAULT '{}',
-      next_scheduled_at INTEGER,
-      pending_trigger_json TEXT,
-      pending_trigger_at INTEGER,
-      last_collected_at INTEGER,
-      last_status TEXT,
-      last_error TEXT,
-      created_by TEXT NOT NULL,
-      updated_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(repository_id, slug)
-    );
-    CREATE TABLE public_board_extension_runs(
-      id TEXT PRIMARY KEY,
-      extension_id TEXT NOT NULL REFERENCES public_board_extensions(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL,
-      mode TEXT NOT NULL CHECK(mode IN ('publish','dry_run')),
-      trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('webhook','schedule','manual','assistant')),
-      trigger_ref TEXT,
-      status TEXT NOT NULL CHECK(status IN ('queued','running','succeeded','failed','rejected')),
-      started_at INTEGER,
-      finished_at INTEGER,
-      duration_ms INTEGER,
-      output_bytes INTEGER NOT NULL DEFAULT 0,
-      output_files INTEGER NOT NULL DEFAULT 0,
-      log_excerpt TEXT,
-      preview_json TEXT,
-      error_code TEXT,
-      error_message TEXT,
-      created_at TEXT NOT NULL
-    );
-    INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at)
-      VALUES('ext1','101','bench','Bench','echo ok','u1','u1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-    INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at)
-      VALUES('run0','ext1','101','publish','manual','succeeded','2026-01-01T00:00:00Z');
-  `);
-  raw.close();
-
-  // Opening via Store migrates the CHECK constraint cleanly while preserving existing run rows
-  const store = new Store(dbPath, Buffer.alloc(32, 9));
-  t.after(() => store.close());
-  assert.equal(store.get('SELECT id FROM public_board_extension_runs WHERE id=?', 'run0')?.id, 'run0');
-  store.run(
-    `INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at)
-     VALUES('run1','ext1','101','publish','oidc_ingest','succeeded','2026-01-02T00:00:00Z')`,
+test('PostgreSQL records OIDC and task-data runs and rejects unknown trigger kinds', async t => {
+  const store = await memStore(t);
+  await seed(store, `INSERT INTO public_board_extensions(id,repository_id,slug,title,command,created_by,updated_by,created_at,updated_at)
+    VALUES('ext1','101','bench','Bench','echo ok','u1','u1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`);
+  const sql = store.pg.sql;
+  for (const kind of ['oidc_ingest', 'task_board_data']) {
+    await sql`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at)
+      VALUES(${`run-${kind}`},'ext1','101','publish',${kind},'succeeded','2026-01-02T00:00:00Z')`;
+  }
+  assert.deepEqual(
+    (await sql`SELECT trigger_kind FROM public_board_extension_runs WHERE extension_id='ext1' ORDER BY trigger_kind`).map(row => row.trigger_kind),
+    ['oidc_ingest', 'task_board_data'],
   );
-  assert.equal(store.get('SELECT trigger_kind FROM public_board_extension_runs WHERE id=?', 'run1')?.trigger_kind, 'oidc_ingest');
+  await assert.rejects(
+    sql`INSERT INTO public_board_extension_runs(id,extension_id,repository_id,mode,trigger_kind,status,created_at)
+      VALUES('run-bad','ext1','101','publish','unknown','succeeded','2026-01-02T00:00:00Z')`,
+    /public_board_extension_runs_trigger_kind_check/,
+  );
 });

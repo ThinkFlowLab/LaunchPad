@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { oldSql } from '../db/old-sql.js';
+import { readPolicy } from '../projects/repo/configuration.js';
 import { readFileSync } from 'node:fs';
 import { release as osRelease } from 'node:os';
 import { resolve } from 'node:path';
@@ -8,6 +10,7 @@ import { projectCeiling } from '../projects/ceiling.js';
 import type { RolePermissions } from '../roles/permissions.js';
 import type { FeedbackSourceKind } from './storage.js';
 import { historyData } from '../storage/payloads.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 const LAUNCHPAD_VERSION = (() => {
   try {
@@ -113,16 +116,16 @@ export interface FeedbackSnapshotInput {
   };
 }
 
-/** Collects authoritative project metadata & policy summary directly from SQLite (never trusts model self-reports). */
-export function collectProjectSummary(store: Store, repositoryId: string | null | undefined): Json | null {
+/** Collects authoritative project metadata & policy summary from the database (never trusts model self-reports). */
+export async function collectProjectSummary(store: Store, repositoryId: string | null | undefined): Promise<Json | null> {
   if (!repositoryId) return null;
-  const repo = store.get('SELECT id, full_name, owner_id, account_id FROM repositories WHERE id=?', repositoryId);
+  const repo = await oldSql(store.pg).get('SELECT id, full_name, owner_id, account_id FROM repositories WHERE id=?', repositoryId);
   if (!repo) {
     return { repository_id: repositoryId, full_name: null, exists: false };
   }
-  const policy = store.get('SELECT * FROM policies WHERE repository_id=?', repositoryId);
+  const policy = await readPolicy(store, repositoryId);
   const ceiling = (() => {
-    try { return projectCeiling(store, repositoryId); } catch { return null; }
+    try { return projectCeiling(store, repositoryId, policy); } catch { return null; }
   })();
   return {
     repository_id: String(repo.id),
@@ -140,13 +143,10 @@ export function collectProjectSummary(store: Store, repositoryId: string | null 
 }
 
 /** Queries recently read skill paths from task_history for a project role run/task. */
-export function collectTaskSkillsRead(store: Store, taskId: string, runId?: string | null, role?: string | null): string[] {
-  if (!store.hasTable('task_history')) return [];
-  const rows = runId
-    ? store.all("SELECT data FROM task_history WHERE task_id=? AND run_id=? AND type='skill_read' ORDER BY id ASC LIMIT 100", taskId, runId)
-    : role
-      ? store.all("SELECT data FROM task_history WHERE task_id=? AND type='skill_read' AND json_extract(data,'$.role')=? ORDER BY id ASC LIMIT 100", taskId, role)
-      : store.all("SELECT data FROM task_history WHERE task_id=? AND type='skill_read' ORDER BY id ASC LIMIT 100", taskId);
+export async function collectTaskSkillsRead(store: Store, taskId: string, runId?: string | null, role?: string | null): Promise<string[]> {
+  const sql = store.pg.sql;
+  const rows = await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='skill_read'
+    ${runId ? sql`AND run_id=${runId}` : role ? sql`AND task_history_field(data,'role')=${role}` : sql``} ORDER BY id ASC LIMIT 100`;
   const paths = new Set<string>();
   for (const row of rows) {
     try {
@@ -158,23 +158,20 @@ export function collectTaskSkillsRead(store: Store, taskId: string, runId?: stri
 }
 
 /** Queries recent tool summaries (names & outcomes only, zero raw payloads) from role_run_events / task_history. */
-export function collectRunRecentTools(store: Store, taskId: string, runId?: string | null, limit = 20): RecentToolSummary[] {
-  if (!runId || !store.hasTable('role_run_events')) return [];
-  const rows = store.all(
-    `SELECT e.type, e.category, e.created_at, h.data
+export async function collectRunRecentTools(store: Store, taskId: string, runId?: string | null, limit = 20): Promise<RecentToolSummary[]> {
+  if (!runId) return [];
+  // history_ref is 'task_history:<id>'.
+  const rows = oldRows(await store.pg.sql`SELECT e.type, e.category, e.created_at, h.data
      FROM role_run_events e
-     JOIN task_history h ON h.task_id=e.task_id AND h.id=CAST(substr(e.history_ref,14) AS INTEGER)
-     WHERE e.run_id=? AND e.type IN ('tool_result','tool_call')
-     ORDER BY e.seq DESC LIMIT ?`,
-    runId,
-    limit * 2,
-  );
+     JOIN task_history h ON h.task_id=e.task_id AND h.id=CASE WHEN e.history_ref ~ '^task_history:[0-9]+$' THEN substr(e.history_ref,14)::bigint END
+     WHERE e.run_id=${runId} AND e.type IN ('tool_result','tool_call')
+     ORDER BY e.seq DESC LIMIT ${limit * 2}`);
   const out: RecentToolSummary[] = [];
   for (const row of rows) {
     if (out.length >= limit) break;
     if (String(row.type) !== 'tool_result') continue;
     try {
-      const outer = JSON.parse(historyData(store, row)) as { data?: Record<string, unknown> };
+      const outer = JSON.parse(await historyData(store, row)) as { data?: Record<string, unknown> };
       const data = outer.data ?? {};
       const name = typeof data.name === 'string' ? data.name : null;
       if (!name) continue;
@@ -190,9 +187,9 @@ export function collectRunRecentTools(store: Store, taskId: string, runId?: stri
 }
 
 /** Looks up the authoritative CLI version and start time recorded on a task_runs row. */
-export function collectTaskRunMeta(store: Store, runId?: string | null): { cli_version: string | null; started_at: string | null } {
-  if (!runId || !store.hasTable('task_runs')) return { cli_version: null, started_at: null };
-  const row = store.get('SELECT cli_version, started_at FROM task_runs WHERE id=?', runId);
+export async function collectTaskRunMeta(store: Store, runId?: string | null): Promise<{ cli_version: string | null; started_at: string | null }> {
+  if (!runId) return { cli_version: null, started_at: null };
+  const row = await oldSql(store.pg).get('SELECT cli_version, started_at FROM task_runs WHERE id=?', runId);
   return {
     cli_version: row?.cli_version ? String(row.cli_version) : null,
     started_at: row?.started_at ? String(row.started_at) : null,
@@ -216,8 +213,8 @@ export class RecentToolTracker {
  * Assembles the complete, server-authoritative environment & role configuration snapshot.
  * Never accepts model-supplied environment claims; never includes API keys, tokens, or secrets.
  */
-export function buildEnvironmentSnapshot(store: Store, input: FeedbackSnapshotInput, nowMs = Date.now()): Json {
-  const project = collectProjectSummary(store, input.repository_id);
+export async function buildEnvironmentSnapshot(store: Store, input: FeedbackSnapshotInput, nowMs = Date.now()): Promise<Json> {
+  const project = await collectProjectSummary(store, input.repository_id);
   const systemPrompt = String(input.role.system_prompt ?? '');
   const personaPrompt = input.role.persona_prompt != null ? String(input.role.persona_prompt) : null;
   const adminPrompt = input.role.administrator_prompt != null ? String(input.role.administrator_prompt) : null;
@@ -228,8 +225,8 @@ export function buildEnvironmentSnapshot(store: Store, input: FeedbackSnapshotIn
       ? Math.max(0, nowMs - Date.parse(startedAt))
       : null;
 
-  const modelRow: Row | undefined = input.model?.id && store.hasTable('models')
-    ? store.get('SELECT id, model_name, api_url, version FROM models WHERE id=?', input.model.id)
+  const modelRow = input.model?.id
+    ? await oldSql(store.pg).get('SELECT id, model_name, api_url, version FROM models WHERE id=?', String(input.model.id)) as Row | undefined
     : undefined;
 
   return {

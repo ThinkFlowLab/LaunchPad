@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { RuleService } from '../../../../dist/rules/service.js';
 import { TaskCommands } from '../../../../dist/tasks/commands.js';
 import { ManagementService } from '../../../../dist/management/service.js';
@@ -18,21 +18,19 @@ import {
 import { serviceTools } from '../../../../dist/channels/service-session.js';
 import { assistantFile } from '../../../../runner/assistant-files.mjs';
 import { resolvePrincipalActor } from '../../../../dist/identity/authorization.js';
-import { identityProjection } from '../../../../dist/identity/storage.js';
 
-function createFixtureStore(t) {
-  const store = new Store(':memory:', Buffer.alloc(32, 9));
+async function createFixtureStore(t) {
+  const store = await openStore(':memory:', Buffer.alloc(32, 9));
   t.after(() => store.close());
   const now = new Date().toISOString();
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", now);
-  store.run("INSERT INTO repositories VALUES('101','acme/alpha','10','acc-1')");
-  store.run("INSERT INTO repositories VALUES('202','acme/beta','10','acc-1')");
-  store.run("INSERT INTO policies(repository_id,review_enabled,development_enabled,enabled) VALUES('101',1,1,1)");
-  store.run("INSERT INTO policies(repository_id,review_enabled,development_enabled,enabled) VALUES('202',1,1,1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','admin','x','super_admin',1)");
-  store.run("INSERT INTO users(id,username,password_hash,role,active) VALUES('u-padmin','padmin','x','project_admin',1)");
-  store.run("INSERT INTO project_admin_assignments VALUES('u-padmin','101')");
-  identityProjection(store);
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('acc-1','acct','bot_account',NULL,'{}',?)", now);
+  await seed(store, "INSERT INTO repositories VALUES('101','acme/alpha','10','acc-1')");
+  await seed(store, "INSERT INTO repositories VALUES('202','acme/beta','10','acc-1')");
+  await seed(store, "INSERT INTO policies(repository_id,review_enabled,development_enabled,enabled) VALUES('101',1,1,1)");
+  await seed(store, "INSERT INTO policies(repository_id,review_enabled,development_enabled,enabled) VALUES('202',1,1,1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-super','admin','x','super_admin',1)");
+  await seed(store, "INSERT INTO users(id,username,password_hash,role,active) VALUES('u-padmin','padmin','x','project_admin',1)");
+  await seed(store, "INSERT INTO project_admin_assignments VALUES('u-padmin','101')");
   return store;
 }
 
@@ -96,7 +94,7 @@ test('management assistant publishes from /workspace dir and Feishu message_reso
     assert.equal(serviceTools.some(tool => tool.function.name === name), false, `group assistant must not expose ${name}`);
   }
 
-  const store = createFixtureStore(t);
+  const store = await createFixtureStore(t);
   const dir = await mkdtemp(join(tmpdir(), 'pt-asst-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ptRoot = join(dir, 'project-tools');

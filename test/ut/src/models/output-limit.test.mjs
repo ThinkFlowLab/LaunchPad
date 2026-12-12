@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
 import { requestModel } from '../../../../dist/agent/gateway.js';
 import { openModel } from '../../../../dist/agent/model.js';
@@ -20,6 +20,7 @@ import {
   recordDiscoveredOutputTokenCap,
 } from '../../../../dist/models/output-limit.js';
 import { createModelGatewayHub } from '../../../../dist/harness/model-gateway.js';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('parseOutputTokenLimitError parses explicit provider ceilings and falls back along step-down ladder without swallowing context overflow', () => {
   // Explicit bracket range (DeepSeek / OpenAI-compatible relays)
@@ -125,16 +126,16 @@ test('requestModel transparently downgrades on 400 output-limit errors, caches t
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'm1', '101', `http://127.0.0.1:${server.address().port}/v1`, 'small-legacy-model', store.secrets.seal({ value: 'secret-key' }, 'model:m1'), 1, 'now',
   );
   const task = { id: null, repository_id: '101', kind: 'review.pr' };
-  const model = openModel(store, store.get("SELECT * FROM models WHERE id='m1'"));
+  const model = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m1'"));
   assert.equal(model.capabilities.max_output_tokens, 32768);
 
   // First call: tries 32768 -> gets 400 [1, 8192] -> downgrades to 8192 -> succeeds!
@@ -178,18 +179,18 @@ test('passthrough model gateway steps down unknown 400 output caps, caches per c
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'm-gw', '101', `http://127.0.0.1:${server.address().port}/v1`, 'legacy-ladder-model', store.secrets.seal({ value: 'gw-secret' }, 'model:m-gw'), 1, 'now',
   );
   const hub = createModelGatewayHub();
   t.after(() => hub.closeAll());
   const token = 'rrt_' + randomBytes(16).toString('hex');
-  const primaryModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-gw'"));
+  const primaryModel = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m-gw'"));
   const handle = await hub.registerSession({
     store,
     task: { id: null, repository_id: '101', kind: 'task.request' },
@@ -223,7 +224,7 @@ test('passthrough model gateway steps down unknown 400 output caps, caches per c
   assert.deepEqual(seen.map(s => s.limit), [32768, 16384, 8192, 8192]);
 
   // Admin explicitly sets max_output_tokens=4096 -> bypasses old 32768 cache key and honors 4096.
-  saveModelMetadata(store, 'm-gw', { capabilities: { max_output_tokens: 4096 } });
+  await saveModelMetadata(store, 'm-gw', { capabilities: { max_output_tokens: 4096 } });
   const r3 = await fetch(handle.gatewayUrl + '/v1/chat/completions', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
@@ -267,18 +268,18 @@ test('passthrough gateway reaches <=2048 ladder rungs on vague 400 errors and do
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
 
-  const store = new Store(':memory:', randomBytes(32));
+  const store = await openStore(':memory:', randomBytes(32));
   t.after(() => store.close());
-  store.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
-  store.run("INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
-  store.run(
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
+  await seed(store, "INSERT INTO repositories VALUES('101','fixture/repo','o','a')");
+  await seed(store,
     'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'm-2048', '101', `http://127.0.0.1:${server.address().port}/v1`, 'tiny-cap-model', store.secrets.seal({ value: 'tiny-secret' }, 'model:m-2048'), 1, 'now',
   );
   const hub = createModelGatewayHub();
   t.after(() => hub.closeAll());
   const token = 'rrt_' + randomBytes(16).toString('hex');
-  const primaryModel = openModel(store, store.get("SELECT * FROM models WHERE id='m-2048'"));
+  const primaryModel = openModel(store, copyGet(store, "SELECT * FROM models WHERE id='m-2048'"));
   const handle = await hub.registerSession({
     store,
     task: { id: null, repository_id: '101', kind: 'task.request' },

@@ -1,6 +1,7 @@
 import type { Store, Row } from '../storage/database.js';
 import { authorize, holdsInTenant, listEffectiveScopes, type ActorContext } from '../identity/authorization.js';
 import { HttpError } from '../core/security.js';
+import { channelAll } from './repo.js';
 
 // Who may add, see and manage a Feishu app (#424). An app (one channel_connectors row) is platform-wide (owner_tenant '')
 // or belongs to one GitHub organization (tenant), recorded with its creator (created_by).
@@ -20,7 +21,7 @@ export const organizationAdmin = (actor: ActorContext, tenant: string): boolean 
 export const canAddApplication = (actor: ActorContext, tenant: string): boolean => allowed(() => holdsInTenant(actor, 'config.write', tenant));
 /** The organizations the actor may add an app for. */
 export function applicationOrganizations(store: Store, actor: ActorContext): { id: string; name: string }[] {
-  return store.all('SELECT id FROM tenants ORDER BY display_name,id').filter(t => canAddApplication(actor, t.id)).map(t => ({ id: t.id as string, name: tenantName(store, t.id) }));
+  return store.directory.tenants().filter(t => canAddApplication(actor, t.id)).map(t => ({ id: t.id, name: tenantName(store, t.id) }));
 }
 export function canManageApplication(actor: ActorContext, c: Row): boolean {
   if (platformManager(actor)) return true;
@@ -33,12 +34,11 @@ export function applicationVisible(store: Store, principal: string, c: Row): boo
   return listEffectiveScopes(store, principal).some(g => g.state === 'active' && (g.scope === 'platform' || g.tenant_id === c.owner_tenant));
 }
 /** Opens the app console for anyone who can add an app somewhere or manage an existing one. */
-export function applicationConsole(store: Store, actor: ActorContext): boolean {
-  return platformManager(actor) || applicationOrganizations(store, actor).length > 0 || store.all('SELECT * FROM channel_connectors').some(c => canManageApplication(actor, c));
+export async function applicationConsole(store: Store, actor: ActorContext): Promise<boolean> {
+  return platformManager(actor) || applicationOrganizations(store, actor).length > 0 || (await channelAll(store, 'SELECT * FROM channel_connectors')).some(c => canManageApplication(actor, c));
 }
 /** The organization's login, as the console shows it in repository full names; a tenant's display name may be a full name. */
 export function tenantName(store: Store, tenant: string): string {
-  const name = store.get('SELECT r.full_name FROM repositories r JOIN identity_projects p ON p.project_id=r.id WHERE p.tenant_id=? ORDER BY r.full_name LIMIT 1', tenant)?.full_name
-    ?? store.get('SELECT display_name FROM tenants WHERE id=?', tenant)?.display_name ?? tenant;
+  const name = store.directory.projects().find(p => p.tenant_id === tenant)?.full_name ?? store.directory.tenant(tenant)?.display_name ?? tenant;
   return String(name).split('/')[0]!;
 }

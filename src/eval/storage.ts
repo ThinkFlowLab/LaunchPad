@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { Row, Store } from '../storage/database.js';
 import { fail, type Json } from '../core/security.js';
-import { evalRunStorage } from './run-storage.js';
+import { oldSql } from '../db/old-sql.js';
 
 /**
- * Evaluation task bank: the fixed task set RSI candidates are judged against.
+ * Evaluation task bank: the fixed task set RSI candidates are judged against. Its tables live in PostgreSQL
+ * (db/migrations/control/0020_project_operations.sql).
  *
  * `eval_sets` groups tasks for one repository. `eval_tasks` holds the public prompt/context plus a
  * benchmark-private `expected` payload that is never returned by list endpoints. `task_key` makes a
@@ -60,86 +61,10 @@ export interface EvalTaskDetail extends EvalTaskSummary {
   expected: Json;
 }
 
-export function evalStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS eval_sets(
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL,
-      created_by TEXT
-    );
-    CREATE INDEX IF NOT EXISTS eval_sets_repository ON eval_sets(repository_id);
-    CREATE TABLE IF NOT EXISTS eval_tasks(
-      id TEXT PRIMARY KEY,
-      set_id TEXT NOT NULL REFERENCES eval_sets(id) ON DELETE CASCADE,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      split TEXT NOT NULL CHECK(split IN ('train','validation','test')),
-      task_key TEXT NOT NULL,
-      title TEXT NOT NULL,
-      prompt TEXT NOT NULL,
-      context TEXT NOT NULL DEFAULT '{}',
-      expected TEXT NOT NULL DEFAULT '{}',
-      source TEXT NOT NULL CHECK(source IN ('task_history','failure','manual','outcome','outcome_escape')),
-      source_ref TEXT,
-      tags TEXT NOT NULL DEFAULT '[]',
-      status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','retired')),
-      created_at TEXT NOT NULL,
-      created_by TEXT,
-      UNIQUE(set_id, task_key)
-    );
-    CREATE INDEX IF NOT EXISTS eval_tasks_set_split ON eval_tasks(set_id, split, status);
-    CREATE INDEX IF NOT EXISTS eval_tasks_repository ON eval_tasks(repository_id, status);
-  `);
-  // Safe SQLite table-rebuild migration for existing databases whose eval_tasks CHECK predates outcome / outcome_escape.
-  const tableDef = store.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='eval_tasks'");
-  if (typeof tableDef?.sql === 'string' && !tableDef.sql.includes("'outcome_escape'")) {
-    store.db.exec('PRAGMA foreign_keys = OFF;');
-    try {
-      store.transaction(() => {
-        store.db.exec(`
-          CREATE TABLE eval_tasks_migrated(
-            id TEXT PRIMARY KEY,
-            set_id TEXT NOT NULL REFERENCES eval_sets(id) ON DELETE CASCADE,
-            repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-            split TEXT NOT NULL CHECK(split IN ('train','validation','test')),
-            task_key TEXT NOT NULL,
-            title TEXT NOT NULL,
-            prompt TEXT NOT NULL,
-            context TEXT NOT NULL DEFAULT '{}',
-            expected TEXT NOT NULL DEFAULT '{}',
-            source TEXT NOT NULL CHECK(source IN ('task_history','failure','manual','outcome','outcome_escape')),
-            source_ref TEXT,
-            tags TEXT NOT NULL DEFAULT '[]',
-            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','retired')),
-            created_at TEXT NOT NULL,
-            created_by TEXT,
-            UNIQUE(set_id, task_key)
-          );
-          INSERT INTO eval_tasks_migrated(
-            id, set_id, repository_id, split, task_key, title, prompt, context, expected,
-            source, source_ref, tags, status, created_at, created_by
-          )
-          SELECT
-            id, set_id, repository_id, split, task_key, title, prompt, context, expected,
-            source, source_ref, tags, status, created_at, created_by
-          FROM eval_tasks;
-          DROP TABLE eval_tasks;
-          ALTER TABLE eval_tasks_migrated RENAME TO eval_tasks;
-          CREATE INDEX IF NOT EXISTS eval_tasks_set_split ON eval_tasks(set_id, split, status);
-          CREATE INDEX IF NOT EXISTS eval_tasks_repository ON eval_tasks(repository_id, status);
-        `);
-      });
-    } finally {
-      store.db.exec('PRAGMA foreign_keys = ON;');
-    }
-  }
-  // Runs ride the same init: run tables plus the crash-recovery sweep for orphaned `running` rows
-  // (src/eval/run-storage.ts). No run activity keeps both steps no-ops.
-  evalRunStorage(store);
-}
-
+/**
+ * The SQLite part of evaluation: the bank lives in PostgreSQL, the run tables (src/eval/run-storage.ts) and the
+ * crash-recovery sweep of orphaned `running` rows stay in the SQLite file for now.
+ */
 export function parseEvalSplit(value: unknown): EvalSplit {
   if (typeof value !== 'string' || !(EVAL_SPLITS as readonly string[]).includes(value)) fail(400, 'eval_invalid_split', 'split');
   return value as EvalSplit;
@@ -231,9 +156,9 @@ export function toEvalTaskDetail(row: Row): EvalTaskDetail {
   return { ...toEvalTaskSummary(row), expected: parseJsonColumn(row.expected) };
 }
 
-export function toEvalSetSummary(store: Store, row: Row): EvalSetSummary {
+export async function toEvalSetSummary(store: Store, row: Row): Promise<EvalSetSummary> {
   const counts: Record<EvalSplit, number> = { train: 0, validation: 0, test: 0 };
-  for (const item of store.all('SELECT split, count(*) n FROM eval_tasks WHERE set_id=? AND status=\'active\' GROUP BY split', row.id)) {
+  for (const item of await oldSql(store.pg).all('SELECT split, count(*) n FROM eval_tasks WHERE set_id=? AND status=\'active\' GROUP BY split', row.id)) {
     if ((EVAL_SPLITS as readonly string[]).includes(String(item.split))) counts[String(item.split) as EvalSplit] = Number(item.n);
   }
   return {

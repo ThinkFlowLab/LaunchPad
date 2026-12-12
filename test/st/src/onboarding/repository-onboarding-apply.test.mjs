@@ -9,21 +9,22 @@ import { settled } from '../../../fixtures/management-fixture.mjs';
 import { installed, repositoryRoutes, provider, call, person, say, assistantModel } from '../../../fixtures/onboarding-fixture.mjs';
 import { testPassword } from '../../../fixtures/helpers.mjs';
 import { dispatchPrompt } from '../../../../dist/dispatch/manager.js';
-import { managerPrompt } from '../../../../dist/dispatch/settings.js';
-import { roleConfiguration } from '../../../../dist/roles/definition.js';
-import { projectCeiling } from '../../../../dist/projects/ceiling.js';
+import { roleConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
+import { currentCeiling } from '../../../../dist/projects/ceiling.js';
 import { defaultLimits } from '../../../../dist/schedules/types.js';
+import { copyGet, auditGet } from '../../../fixtures/identity-copies.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 
 const roleKeys = ['role_id', 'enabled', 'name', 'responsibility', 'persona_prompt', 'model_profile_ref', 'skill_bundle_ref', 'harness_ref', 'permissions', 'environment_profile_ref', 'budget_policy_ref', 'output_schema_ref'];
 const toolResults = body => body.messages.filter(m => m.role === 'tool').map(m => ({ id: m.tool_call_id, value: JSON.parse(m.content) }));
 
 test('a trusted organization administrator starts an unstarted repository and applies policy, conventions, labels and schedules in one conversation (#932, #1133)', async t => {
   const f = await identityFixture(t, { github: true }), { h, admin, state } = f;
-  installed(f, '103');
+  await installed(f, '103');
   state.accessible = ['103'];
   const github = repositoryRoutes(f, [{ name: 'bug', color: 'd73a4a' }]);
 
-  const model = await provider(t, (_context, body) => {
+  const model = await provider(t, async (_context, body) => {
     const steps = body.messages.filter(m => m.role === 'assistant').length;
     const obs = toolResults(body).map(o => o.value);
     if (steps === 0) return [call(0, ['start_repository', { action: 'start', repository: 'fixture/project-103', capability_ceiling: 'develop', summary: 'Node.js CLI tool' }])];
@@ -46,7 +47,7 @@ test('a trusted organization administrator starts an unstarted repository and ap
     if (steps === 4) {
       const afterManager = obs.at(-1).after_revision;
       const cfg = obs[1];
-      const working = roleConfiguration(h.store, '103').roles.filter(r => r.enabled);
+      const working = (await liveRoleConfiguration(h.store, '103')).roles.filter(r => r.enabled);
       return [call(4,
         ['management_command', { operation: 'roles.update', target: { project_id: '103' }, expected_revision: afterManager,
           arguments: { expected_revision: cfg.roles.configuration.revision,
@@ -79,23 +80,23 @@ test('a trusted organization administrator starts an unstarted repository and ap
   const startResult = turn.history.events.find(e => e.type === 'tool_result' && e.data.name === 'start_repository').data.result;
   assert.deepEqual([startResult.state, startResult.by, startResult.capability_ceiling], ['started', 'trusted_organization', 'develop']);
 
-  const policy = h.store.get("SELECT * FROM policies WHERE repository_id='103'");
-  assert.deepEqual([projectCeiling(h.store, '103'), policy.review_language, !!policy.actions_failures_enabled], ['develop', 'zh', true]);
-  assert.match(dispatchPrompt(h.store, '103'), /## 本仓库约定[\s\S]*kind\/ 前缀表示问题类型/);
-  const roles = roleConfiguration(h.store, '103').roles.filter(r => r.enabled);
+  const policy = copyGet(h.store, "SELECT * FROM policies WHERE repository_id='103'");
+  assert.deepEqual([await currentCeiling(h.store, '103'), policy.review_language, !!policy.actions_failures_enabled], ['develop', 'zh', true]);
+  assert.match(await dispatchPrompt(h.store, '103'), /## 本仓库约定[\s\S]*kind\/ 前缀表示问题类型/);
+  const roles = (await liveRoleConfiguration(h.store, '103')).roles.filter(r => r.enabled);
   assert.ok(roles.length > 1 && roles.every(r => r.persona_prompt.includes('## 本仓库约定')));
 
   assert.deepEqual(github.created.map(c => c.body.name), ['kind/bug', 'bot-developing', 'bot-developed']);
 
-  const check = h.store.get("SELECT * FROM schedules WHERE project_id='103'"), spec = JSON.parse(check.spec);
+  const check = copyGet(h.store, "SELECT * FROM schedules WHERE project_id='103'"), spec = JSON.parse(check.spec);
   assert.deepEqual([check.kind, check.owner_id, check.maintainer_id, spec.workflow, spec.cron], ['project', repoAdmin.principal, repoAdmin.principal, 'manager.check', '0 9 * * 1-5']);
-  assert.equal(h.store.get('SELECT kind FROM principals WHERE id=?', check.actor_id).kind, 'service');
-  assert.equal(h.store.get('SELECT source FROM scoped_grants WHERE principal_id=?', check.actor_id).source, 'explicit_delegation');
+  assert.equal(copyGet(h.store, 'SELECT kind FROM principals WHERE id=?', check.actor_id).kind, 'service');
+  assert.equal(copyGet(h.store, 'SELECT source FROM scoped_grants WHERE principal_id=?', check.actor_id).source, 'explicit_delegation');
 });
 
 test('a super administrator starts an untrusted-organization repository immediately; non-super-admins cannot pass super-admin flags (#1133)', async t => {
   const f = await identityFixture(t, { github: true }), { h, admin, state } = f;
-  installed(f, '104'); state.accessible = ['104']; repositoryRoutes(f);
+  await installed(f, '104'); state.accessible = ['104']; repositoryRoutes(f);
   const shared = await assistantModel(f, await provider(t, context => {
     const text = String(context.request?.content ?? context.request ?? '');
     if (text.includes('越权参数')) {
@@ -113,24 +114,24 @@ test('a super administrator starts an untrusted-organization repository immediat
   const denied = await say(repoAdmin, userConv, '用越权参数启动');
   const deniedResult = denied.history.events.find(e => e.message_id === denied.id && e.type === 'tool_result' && e.data.name === 'start_repository').data.result;
   assert.deepEqual(deniedResult, { state: 'failed', error: 'super_admin_required' });
-  assert.equal(h.store.get("SELECT 1 FROM repositories WHERE id='104'"), undefined);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM repositories WHERE id='104'"), undefined);
 
   const requested = await say(repoAdmin, userConv, '申请启动 104');
   assert.equal(requested.history.events.find(e => e.message_id === requested.id && e.type === 'tool_result' && e.data.name === 'start_repository').data.result.state, 'start_requested');
-  assert.equal(h.store.get("SELECT state FROM onboarding_requests WHERE repository_id='104'").state, 'pending');
+  assert.equal(copyGet(h.store, "SELECT state FROM onboarding_requests WHERE repository_id='104'").state, 'pending');
 
   const adminConv = (await admin('/api/management/conversations', 'POST', { scope: 'platform' })).value.conversation.id;
   const started = await say(admin, adminConv, '启动 104');
   const startedResult = started.history.events.find(e => e.message_id === started.id && e.type === 'tool_result' && e.data.name === 'start_repository').data.result;
   assert.deepEqual([startedResult.state, startedResult.by, startedResult.capability_ceiling, startedResult.model_id], ['started', 'super_admin', 'comment', shared.id]);
-  assert.ok(h.store.get("SELECT 1 FROM trusted_organizations WHERE owner_id='10'"));
-  assert.deepEqual({ ...h.store.get("SELECT state,reason FROM onboarding_requests WHERE repository_id='104'") }, { state: 'lapsed', reason: 'project_started' });
+  assert.ok(copyGet(h.store, "SELECT 1 FROM trusted_organizations WHERE owner_id='10'"));
+  assert.deepEqual({ ...copyGet(h.store, "SELECT state,reason FROM onboarding_requests WHERE repository_id='104'") }, { state: 'lapsed', reason: 'project_started' });
 });
 
 test('CI workflow task.create executes directly without console confirmation card, while still enforcing capability ceiling (#1133, #1269)', async t => {
   const f = await identityFixture(t, { github: true }), { h, admin, state } = f;
   state.accessible = ['101']; repositoryRoutes(f);
-  h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
 
   const ciContract = { goal: 'Add npm test PR workflow', scope: ['.github/workflows/ci.yml'], criteria: ['Runs npm test on pull_request'], endpoint: 'reviewable_pull_request' };
   const model = await provider(t, (_context, body) => {
@@ -148,8 +149,8 @@ test('CI workflow task.create executes directly without console confirmation car
   // Project member with tasks.write (no config.write) can directly create a CI development task when project ceiling is develop.
   const memberPassword = testPassword();
   const user = (await admin('/api/users', 'POST', { username: 'task-member', password: memberPassword, repository_ids: [] })).value.user;
-  const memberPrincipal = h.store.get('SELECT id FROM principals WHERE user_id=?', user.id).id;
-  const tenant = h.store.get("SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
+  const memberPrincipal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', user.id).id;
+  const tenant = copyGet(h.store, "SELECT tenant_id FROM identity_projects WHERE project_id='101'").tenant_id;
   assert.equal((await admin('/api/identity/grants', 'POST', { principal_id: memberPrincipal, tenant_id: tenant, project_id: '101', capabilities: ['tasks.read', 'tasks.write'] })).status, 201);
   const member = h.client();
   await member('/api/auth/login', 'POST', { username: 'task-member', password: memberPassword });
@@ -158,29 +159,29 @@ test('CI workflow task.create executes directly without console confirmation car
   const memberStep = memberTurn.history.events.find(e => e.message_id === memberTurn.id && e.type === 'tool_result' && e.data.name === 'management_command').data.result;
   assert.equal(memberStep.state, 'succeeded', JSON.stringify(memberStep));
   assert.equal(memberStep.confirmation_required, undefined);
-  assert.equal(h.store.get("SELECT count(*) AS n FROM tasks WHERE repository_id='101'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) AS n FROM tasks WHERE repository_id='101'").n, 1);
 
   // Lowering project ceiling below develop still refuses PR task creation.
   const repoAdmin = await person(f, 42, 'admin');
   const adminConv = (await repoAdmin('/api/management/conversations', 'POST', { scope: 'project:101' })).value.conversation.id;
-  h.store.run("UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='comment' WHERE repository_id='101'");
   const ceilingTurn = await say(repoAdmin, adminConv, '尝试在 comment 上限下提交 CI 任务');
   const ceilingStep = ceilingTurn.history.events.find(e => e.message_id === ceilingTurn.id && e.type === 'tool_result' && e.data.name === 'management_command').data.result;
   assert.equal(ceilingStep.state, 'failed');
   assert.equal(ceilingStep.result?.error, 'capability_ceiling');
-  assert.equal(h.store.get("SELECT count(*) AS n FROM tasks WHERE repository_id='101'").n, 1);
+  assert.equal(copyGet(h.store, "SELECT count(*) AS n FROM tasks WHERE repository_id='101'").n, 1);
 
   // Restore develop ceiling: model call creates the task immediately without staging a confirmation card.
-  h.store.run("UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
+  await seed(h.store, "UPDATE policies SET capability_ceiling='develop' WHERE repository_id='101'");
   const createdTurn = await say(repoAdmin, adminConv, '请创建 CI workflow 变更 PR 任务');
   const receipt = createdTurn.history.events.find(e => e.message_id === createdTurn.id && e.type === 'tool_result' && e.data.name === 'management_command').data.result;
   assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
   assert.equal(receipt.confirmation_required, undefined);
 
-  const task = h.store.get('SELECT * FROM tasks WHERE id=?', receipt.result.id);
+  const task = copyGet(h.store, 'SELECT * FROM tasks WHERE id=?', receipt.result.id);
   const input = JSON.parse(task.input);
   assert.equal(input.workflow_changes, undefined);
   assert.deepEqual(input.contract.scope, ['.github/workflows/ci.yml']);
-  assert.deepEqual(JSON.parse(h.store.get('SELECT writes FROM task_write_grants WHERE task_id=?', task.id).writes), ['pull_request']);
-  assert.equal(h.store.get("SELECT count(*) AS n FROM audit WHERE action='task.workflow_changes' AND resource_id=?", task.id).n, 0);
+  assert.deepEqual(JSON.parse(copyGet(h.store, 'SELECT writes FROM task_write_grants WHERE task_id=?', task.id).writes), ['pull_request']);
+  assert.equal((await auditGet(h.store, "SELECT count(*) AS n FROM audit WHERE action='task.workflow_changes' AND resource_id=?", task.id)).n, 0);
 });

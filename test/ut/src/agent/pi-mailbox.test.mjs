@@ -5,26 +5,26 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { piAdapter } from '../../../../dist/agent/pi.js';
 import { Workspace } from '../../../../dist/agent/workspace.js';
 import { HttpError } from '../../../../dist/core/security.js';
-import { serviceRoleStorage } from '../../../../dist/service-roles/roles.js';
 import { agentPollWaitLimit } from '../../../../runner/agent.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 // The control plane's side of a Pi session's mailbox (src/agent/pi.ts): how it starts the session and how often it polls,
 // against a runner that holds polls (#1277) and against one that answers at once (an older image, a test double).
 const T = 'a'.repeat(48), M = 'b'.repeat(48);
-function open() {
+async function open() {
   const directory = mkdtempSync(join(tmpdir(), 'pi-mailbox-'));
-  const value = new Store(join(directory, 'control.sqlite'), Buffer.alloc(32, 7));
-  value.run("INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
-  value.run("INSERT INTO repositories VALUES('101','fixture/project','10','a')");
-  value.run("INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
+  const value = await openStore(join(directory, 'control.sqlite'), Buffer.alloc(32, 7));
+  await seed(value, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','Fixture','bot_account',NULL,'{}','2026-01-01')");
+  await seed(value, "INSERT INTO repositories VALUES('101','fixture/project','10','a')");
+  await seed(value, "INSERT INTO tasks(id,repository_id,kind,status,summary,input) VALUES('t','101','task.request','running','Fixture','{}')");
   return { value, close: () => { value.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
-function store(t) { const opened = open(); t.after(opened.close); return opened.value; }
+async function store(t) { const opened = await open(); t.after(opened.close); return opened.value; }
 // A runner mailbox; polls(request, n) answers the n-th poll (from 1), runtimes(n) the n-th runtime query. answer() is
 // what the runner says, before any transport; logs holds what the session logged.
 function computer({ legacy = false, version = '1.4.0', polls, runtimes = () => ({ agent: 'pi', version }) }) {
@@ -43,8 +43,9 @@ function computer({ legacy = false, version = '1.4.0', polls, runtimes = () => (
   };
   return { calls, logs, answer, workspace: { call: (_key, request) => answer(request), deliver: answer, log: value => logs.push(value) } };
 }
-function run(t, mailbox, { store: given, ...extra } = {}) {
-  const adapter = piAdapter({ store: given ?? store(t), taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
+async function run(t, mailbox, { store: given, ...extra } = {}) {
+  const db = given ?? await store(t);
+  const adapter = piAdapter({ store: db, taskId: 't', task: copyGet(db, "SELECT * FROM tasks WHERE id='t'"), workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
     config: { prompt: 'hello', tools: [], control_tools: ['probe'] }, runtime: { version: '1.4.0', report: () => {} }, offered: () => true,
     control: async () => ({ result: { ok: true } }), complete: state => state.result, ...extra });
   return adapter({ request: async () => ({ value: { choices: [{ message: { role: 'assistant', content: 'ok' } }] }, status: 200, model: { model: 'm' } }), model: { id: 'm', model: 'm', url: 'http://127.0.0.1:9/v1', key: 'k' } });
@@ -105,7 +106,7 @@ test('a held poll ends at once when the session is cancelled or background work 
     t.after(() => clearTimeout(timer));
   });
   const controller = new AbortController(), cancelled = new Error('cancelled by the user');
-  const waiting = computer({ polls: held }), first = store(t);
+  const waiting = computer({ polls: held }), first = await store(t);
   setTimeout(() => controller.abort(cancelled), 100);
   const start = Date.now();
   await assert.rejects(run(t, waiting, { store: first, signal: controller.signal }), error => error === cancelled);
@@ -115,7 +116,7 @@ test('a held poll ends at once when the session is cancelled or background work 
   const failing = computer({ polls: (request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0, tool_requests: [{ id: T, kind: 'repository', name: 'github_read', arguments: {} }] } : held(request) });
   const deliver = failing.workspace.deliver;
   failing.workspace.deliver = async request => request.type === 'workspace_agent_tool' ? { error: 'runner_operation_failed' } : deliver(request);
-  const second = store(t), began = Date.now();
+  const second = await store(t), began = Date.now();
   await assert.rejects(run(t, failing, { store: second }), error => error.code === 'execution_interrupted');
   assert.ok(Date.now() - began < agentPollWaitLimit, `${Date.now() - began} ms`);
 });
@@ -132,7 +133,7 @@ const shapes = {
 const retries = mailbox => mailbox.logs.filter(entry => entry.type === 'manager_retry');
 // One store for the tests below: a new schema takes seconds on a busy machine, and their sessions only read task 't'.
 let kept = null; after(() => kept?.close());
-const shared = () => (kept ??= open()).value;
+const shared = async () => (kept ??= await open()).value;
 const pollRequests = mailbox => mailbox.calls.filter(call => call.type === 'workspace_agent_poll').map(call => call.request);
 
 for (const [name, shape] of Object.entries(shapes)) {
@@ -145,7 +146,7 @@ for (const [name, shape] of Object.entries(shapes)) {
       { state: 'completed', long_poll: true, events: [], offset: 2, result: { summary: 'done' } },
     ][n - 1] });
     const extra = shape();
-    assert.deepEqual(await run(t, mailbox, { ...extra, store: shared(), managerReadRetry: quick }), { summary: 'done' });
+    assert.deepEqual(await run(t, mailbox, { ...extra, store: await shared(), managerReadRetry: quick }), { summary: 'done' });
     const polls = pollRequests(mailbox);
     assert.equal(polls.length, 5);
     assert.deepEqual(polls.slice(1, 4).map(request => [request.offset, request.known_tool_ids]), [[1, [T]], [1, [T]], [1, [T]]]);
@@ -158,7 +159,7 @@ for (const [name, shape] of Object.entries(shapes)) {
   test(`${name}: polls the manager keeps leaving unanswered end the session as before once the window is over`, async t => {
     const mailbox = computer({ polls: (_request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0 } : unanswered });
     const began = Date.now();
-    await assert.rejects(run(t, mailbox, { ...shape(), store: shared(), managerReadRetry: { windowMs: 150, delaysMs: [10, 20] } }),
+    await assert.rejects(run(t, mailbox, { ...shape(), store: await shared(), managerReadRetry: { windowMs: 150, delaysMs: [10, 20] } }),
       error => error.code === 'execution_interrupted' && error.state === 'waiting_environment' && /manager 连续 \d+ 次没有回答.*offset=0/.test(error.detail));
     assert.ok(Date.now() - began >= 150, `${Date.now() - began} ms`);
     // The first answered poll, a poll per retry, and the unanswered poll after the window that ends the session. The last
@@ -171,7 +172,7 @@ for (const [name, shape] of Object.entries(shapes)) {
   test(`${name}: what the runner answers stops the session at once, an error included`, async t => {
     for (const answer of [{ state: 'interrupted', events: [], offset: 0 }, { state: 'missing', events: [], offset: 0 }, { error: 'runner_operation_failed', detail: 'workspace_agent_poll: EIO' }]) {
       const mailbox = computer({ polls: () => answer });
-      await assert.rejects(run(t, mailbox, { ...shape(), store: shared(), managerReadRetry: quick }), error => error.code === 'execution_interrupted');
+      await assert.rejects(run(t, mailbox, { ...shape(), store: await shared(), managerReadRetry: quick }), error => error.code === 'execution_interrupted');
       assert.deepEqual([pollRequests(mailbox).length, retries(mailbox).length], [1, 0], JSON.stringify(answer));
     }
   });
@@ -179,11 +180,11 @@ for (const [name, shape] of Object.entries(shapes)) {
 
 test('the runtime query is asked again too, and ends the session as an interruption when the window is over', async t => {
   const mailbox = computer({ legacy: true, runtimes: n => n === 1 ? unanswered : { agent: 'pi', version: '1.4.0' }, polls: () => ({ state: 'completed', events: [], offset: 0, result: { summary: 'done' } }) });
-  assert.deepEqual(await run(t, mailbox, { store: shared(), managerReadRetry: quick }), { summary: 'done' });
+  assert.deepEqual(await run(t, mailbox, { store: await shared(), managerReadRetry: quick }), { summary: 'done' });
   assert.deepEqual(retries(mailbox).map(entry => [entry.operation, entry.attempt]), [['workspace_agent_runtime', 1]]);
 
   const silent = computer({ legacy: true, runtimes: () => unanswered, polls: () => assert.fail('no poll') });
-  await assert.rejects(run(t, silent, { store: shared(), managerReadRetry: { windowMs: 50, delaysMs: [10] } }), error => error.code === 'execution_interrupted' && /运行时/.test(error.detail));
+  await assert.rejects(run(t, silent, { store: await shared(), managerReadRetry: { windowMs: 50, delaysMs: [10] } }), error => error.code === 'execution_interrupted' && /运行时/.test(error.detail));
   assert.ok(!types(silent).includes('workspace_agent_start'), types(silent).join());
 });
 
@@ -199,11 +200,10 @@ function manager(mailbox, lost) {
 }
 
 test('through Workspace, only a call the manager did not answer is retried, for a task and for a service turn', async t => {
-  const value = shared(); serviceRoleStorage(value);
-  // Each session records its configuration under its own attempt, so the recorded operations of one never answer another.
+  const value = await shared();   // Each session records its configuration under its own attempt, so the recorded operations of one never answer another.
   let attempt = 0;
   for (const kind of ['task', 'service turn']) {
-    const row = { ...value.get("SELECT * FROM tasks WHERE id='t'"), workspace_id: 'd'.repeat(48), generation: 1, ...(kind === 'service turn' ? { conversation_id: 'c' } : {}) };
+    const row = { ...copyGet(value, "SELECT * FROM tasks WHERE id='t'"), workspace_id: 'd'.repeat(48), generation: 1, ...(kind === 'service turn' ? { conversation_id: 'c' } : {}) };
     const session = (mailbox, lost) => ({ ...mailbox, workspace: new Workspace(value, manager(mailbox, lost), { ...row, attempt: ++attempt }, new Redactor(), async () => {},
       entry => mailbox.logs.push(entry), kind === 'service turn' ? 'service_role_operations' : undefined) });
     const polls = (_request, n) => n === 1 ? { state: 'running', long_poll: true, events: [], offset: 0 } : { state: 'completed', long_poll: true, events: [], offset: 0, result: { summary: kind } };
@@ -238,9 +238,9 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
   const host = '127.0.0.1:' + upstream.address().port;
   const apiKey = 'sk-fixture-secret-value-422-test';
 
-  const setupStore = () => {
-    const db = store(t);
-    db.run(
+  const setupStore = async () => {
+    const db = await store(t);
+    await seed(db,
       'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
       'm422', '101', `http://${host}/v1`, 'deepseek-flash', db.secrets.seal({ value: apiKey }, 'model:m422'), 1, '2026-12-08',
     );
@@ -248,7 +248,7 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
   };
   const runWithGateway = (db, mailbox) => {
     const adapter = piAdapter({
-      store: db, taskId: 't', workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
+      store: db, taskId: 't', task: copyGet(db, "SELECT * FROM tasks WHERE id='t'"), workspace: mailbox.workspace, redactor: new Redactor(), guard: async () => {},
       config: { prompt: 'hello', tools: [], control_tools: [], accept_turn_result: true },
       runtime: { version: '1.4.0', report: () => {} }, offered: () => false, complete: state => state.result,
     });
@@ -281,7 +281,7 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
     return origDeliver1(request);
   };
   await assert.rejects(
-    runWithGateway(setupStore(), mailbox422),
+    runWithGateway(await setupStore(), mailbox422),
     err => err.code === 'model_http_422'
       && err.state === 'failed'
       && /模型 deepseek-flash（.*）返回 HTTP 422：model not found: deepseek-flash \(key=\[REDACTED\]\)/.test(err.detail)
@@ -321,7 +321,7 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
     if (request.type === 'workspace_agent_gateway') gw2 = JSON.parse(Buffer.from(request.base64, 'base64').toString('utf8'));
     return origDeliver2(request);
   };
-  assert.deepEqual(await runWithGateway(setupStore(), mailboxSub), { harness_turn: true, text: 'main ok' });
+  assert.deepEqual(await runWithGateway(await setupStore(), mailboxSub), { harness_turn: true, text: 'main ok' });
 
   // Case 3: main request hits HTTP 422 then succeeds on retry -> onResponseComplete clears gatewayFailure.
   let retryAttempt = 0;
@@ -356,5 +356,5 @@ test('piAdapter propagates upstream HTTP 422 gatewayFailure even if the runner r
     if (request.type === 'workspace_agent_gateway') gw3 = JSON.parse(Buffer.from(request.base64, 'base64').toString('utf8'));
     return origDeliver3(request);
   };
-  assert.deepEqual(await runWithGateway(setupStore(), mailboxRecover), { harness_turn: true, text: 'recovered' });
+  assert.deepEqual(await runWithGateway(await setupStore(), mailboxRecover), { harness_turn: true, text: 'recovered' });
 });

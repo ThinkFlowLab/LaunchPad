@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { managementFixture } from '../../fixtures/management-fixture.mjs';
 import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 import { rmSync } from 'node:fs';
+import { copyAll } from '../../fixtures/identity-copies.mjs';
 
 // #616: with no started project to manage, the assistant cannot open a conversation. The failure has to be stated
 // once, its recovery links have to be on the first screen at phone heights, and nothing may look able to send.
@@ -97,7 +98,7 @@ test.describe('management-redaction', () => {
       expect(shown).toContain('[REDACTED]');
       expect(shown).not.toContain(secret);
       // Stored events (what a later re-read renders) must not keep the plaintext either.
-      const events = JSON.stringify(f.h.store.all('SELECT * FROM management_events'));
+      const events = JSON.stringify(copyAll(f.h.store, 'SELECT * FROM management_events'));
       expect(events).toContain('[REDACTED]');
       expect(events).not.toContain(secret);
       // Nor the rendered page, however the browser serializes it.

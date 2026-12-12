@@ -5,9 +5,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { repository } from '../../../fixtures/helpers.mjs';
-import { session } from '../../../../dist/app/auth.js';
+import { createSession } from '../../../../dist/identity/users.js';
 import { authorize, listEffectiveScopes, resolveActor } from '../../../../dist/identity/authorization.js';
 import { GitHubRefresh } from '../../../../dist/identity/github-refresh.js';
+import { GitHubPermissions } from '../../../../dist/identity/github-permissions.js';
+import { markInstallationMemberCacheDirty } from '../../../../dist/identity/storage.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 const activeGrants = (store, principal) => listEffectiveScopes(store, principal).filter(g => g.state === 'active');
 const waitUntil = async (fn, ms = 5_000) => {
@@ -21,7 +25,7 @@ test('public repository non-collaborators receive zero access while real owners 
   const f = await identityFixture(t), { h, state } = f;
   // Mark repository 101 public in both installation projection and the fake GitHub API.
   state.publicRepos = ['101'];
-  h.store.run("UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
   state.owners = [{ id: 40, login: 'org-owner' }];
   state.collaborators = [
     { id: 41, login: 'repo-admin', role_name: 'admin' },
@@ -62,7 +66,7 @@ test('public repository non-collaborators receive zero access while real owners 
 
   // Outsider on a Public repository gets NO grants, sees NO projects, and is rejected by verifyInstallation.
   assert.deepEqual(activeGrants(h.store, outsider.principal_id), []);
-  const outsiderSession = session(h.store, outsider.principal_id, outsider.identity_id);
+  const outsiderSession = await createSession(h.store, outsider.principal_id, outsider.identity_id);
   const outsiderRepos = await (await fetch(h.admin + '/api/repositories', { headers: { Cookie: 'bot_session=' + outsiderSession.token } })).json();
   assert.deepEqual(outsiderRepos.repositories, []);
   const outsiderIdentity = await (await fetch(h.admin + '/api/identity', { headers: { Cookie: 'bot_session=' + outsiderSession.token } })).json();
@@ -82,7 +86,7 @@ test('public repository non-collaborators receive zero access while real owners 
   assert.deepEqual(activeGrants(h.store, triageUser.principal_id).map(g => g.role), ['project_reader']);
   assert.deepEqual(activeGrants(h.store, readUser.principal_id).map(g => g.role), ['project_reader']);
 
-  const readSession = session(h.store, readUser.principal_id, readUser.identity_id);
+  const readSession = await createSession(h.store, readUser.principal_id, readUser.identity_id);
   assert.deepEqual((await f.identity.verifyInstallation(readSession.token, { github_host: 'github.com', app_id: '123', installation_id: '77' })).repository_ids, ['101']);
 });
 
@@ -93,38 +97,38 @@ test('first member-cache sync automatically revokes pre-upgrade public-repositor
   state.collaborators = [{ id: 41, login: 'real-reader', role_name: 'read' }];
 
   // Simulate an upgraded database where outsider (id 99) previously received a github_derived project_reader grant on public repo 101.
-  h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('legacy-outsider','github:99:legacy','!external-only','project_admin')");
-  h.store.run(`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,credentials,status,verified_at)
+  await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('legacy-outsider','github:99:legacy','!external-only','project_admin')");
+  await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,credentials,status,verified_at)
     VALUES('id-outsider','legacy-outsider','github','github.com','','','99','stranger',?,'active',?)`,
     h.store.secrets.seal({ access_token: 'fixture-user-99' }, 'identity:id-outsider'), Date.now());
-  h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,expires_at,installation_ref,installation_revision)
+  await seed(h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,expires_at,installation_ref,installation_revision)
     VALUES('github:legacy-outsider:github.com/123/77:101','legacy-outsider','github.com:10','101','project','project_reader','["tasks.read"]','github_derived','current_github','repository_read',?,?, 'github.com/123/77',1)`,
     Date.now(), Date.now() + 30 * 60_000);
 
   assert.equal(activeGrants(h.store, 'legacy-outsider').length, 1);
-  const revBefore = h.store.get("SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r;
+  const revBefore = copyGet(h.store, "SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r;
 
   const refresh = new GitHubRefresh(h.store, () => f.identity, { stagger: 0 });
   await refresh.run();
 
-  const revokedGrant = h.store.get("SELECT revoked_at FROM scoped_grants WHERE id='github:legacy-outsider:github.com/123/77:101'");
+  const revokedGrant = copyGet(h.store, "SELECT revoked_at FROM scoped_grants WHERE id='github:legacy-outsider:github.com/123/77:101'");
   assert.ok(revokedGrant.revoked_at > 0, 'legacy public-repo outsider grant is automatically revoked');
   assert.deepEqual(activeGrants(h.store, 'legacy-outsider'), []);
-  const revAfter = h.store.get("SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r;
+  const revAfter = copyGet(h.store, "SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r;
   assert.equal(revAfter, revBefore + 1, 'losing active authority raises authorization_revision once');
 
   // Subsequent rounds do not bump authorization_revision again.
   await refresh.run();
-  assert.equal(h.store.get("SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r, revAfter);
+  assert.equal(copyGet(h.store, "SELECT authorization_revision r FROM principals WHERE id='legacy-outsider'").r, revAfter);
 });
 
 test('tiered sync uses ?permission=admin for unstarted repos, reuses one installation token, sends ETag If-None-Match (304), and upgrades on activate (#1158)', async t => {
   const f = await identityFixture(t), { h, state, admin } = f;
   // 101 is started; 102 is installed in installation 77 but not yet started.
   const nowIso = new Date().toISOString();
-  h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES(?, '102', '77', 'fixture/project-102', '10', 'fixture', 1, 1, ?)`, f.a.id, nowIso);
-  h.store.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','fixture/project-102','10','fixture',1,1,?)", nowIso);
+  await seed(h.store, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','fixture/project-102','10','fixture',1,1,?)", nowIso);
   state.accessible = ['101', '102'];
   state.owners = [];
   state.collaborators = {
@@ -149,18 +153,18 @@ test('tiered sync uses ?permission=admin for unstarted repos, reuses one install
   assert.ok(req101 && !req101.query.includes('permission=admin'), `101 query=${req101?.query}`);
   assert.ok(req102 && req102.query.includes('permission=admin'), `102 query=${req102?.query}`);
 
-  assert.equal(h.store.get("SELECT tier FROM github_repository_member_cache WHERE repository_id='101'").tier, 'full');
-  assert.equal(h.store.get("SELECT tier FROM github_repository_member_cache WHERE repository_id='102'").tier, 'admin');
+  assert.equal(copyGet(h.store, "SELECT tier FROM github_repository_member_cache WHERE repository_id='101'").tier, 'full');
+  assert.equal(copyGet(h.store, "SELECT tier FROM github_repository_member_cache WHERE repository_id='102'").tier, 'admin');
 
   // Sign in both users: warm cache, zero installation calls.
   state.id = 50; state.login = 'writer-50'; const w = (await f.login()).result;
   state.id = 51; state.login = 'admin-51'; const a51 = (await f.login()).result;
 
   // Admin 51 sees unstarted 102 in pending_repositories; Writer 50 does not, and already has project_member on started 101.
-  const adminSession = session(h.store, a51.principal_id, a51.identity_id);
+  const adminSession = await createSession(h.store, a51.principal_id, a51.identity_id);
   const adminIdentity = await (await fetch(h.admin + '/api/identity', { headers: { Cookie: 'bot_session=' + adminSession.token } })).json();
   assert.deepEqual(adminIdentity.github_connection.pending_repositories.map(r => r.id), ['102']);
-  const writerSession = session(h.store, w.principal_id, w.identity_id);
+  const writerSession = await createSession(h.store, w.principal_id, w.identity_id);
   const writerIdentity = await (await fetch(h.admin + '/api/identity', { headers: { Cookie: 'bot_session=' + writerSession.token } })).json();
   assert.deepEqual(writerIdentity.github_connection.pending_repositories, []);
   assert.deepEqual(writerIdentity.github_connection.repositories.map(r => r.id), ['101']);
@@ -176,10 +180,47 @@ test('tiered sync uses ?permission=admin for unstarted repos, reuses one install
   // Super admin activates 102 -> background single-flight upgrades 102's cache tier from 'admin' to 'full', granting writer-50 access automatically!
   state.requests.length = 0;
   assert.equal((await admin('/api/installations/102/activate', 'POST', {})).status, 201);
-  await waitUntil(() => h.store.get("SELECT tier FROM github_repository_member_cache WHERE repository_id='102'")?.tier === 'full');
-  assert.ok(activeGrants(h.store, w.principal_id).some(g => g.project_id === '102' && g.role === 'project_member'));
+  await waitUntil(() => copyGet(h.store, "SELECT tier FROM github_repository_member_cache WHERE repository_id='102'")?.tier === 'full');
+  // The grants follow the cache in their own PostgreSQL transaction.
+  await waitUntil(() => activeGrants(h.store, w.principal_id).some(g => g.project_id === '102' && g.role === 'project_member'));
   // Unchanged repo 101 was NOT re-fetched during 102's targeted activation upgrade.
   assert.equal(state.requests.some(r => r.path === '/repos/fixture/project-101/collaborators'), false);
+});
+
+test('two member syncs of one installation at once commit one after the other, and a change heard of meanwhile is checked again', async t => {
+  // The sign-in instance and the fallback refresh (or two processes) may sync one installation together. Without the
+  // per-installation lock the second commit would insert collaborator rows the first just committed.
+  const f = await identityFixture(t), { h, state } = f, ref = 'github.com/123/77';
+  state.owners = [{ id: 40, login: 'org-owner' }];
+  state.collaborators = [{ id: 43, login: 'repo-write', role_name: 'write' }];
+  await f.login();
+  const snapshot = copyGet(h.store, 'SELECT * FROM github_installations WHERE ref=?', ref);
+  state.collaborators = [{ id: 43, login: 'repo-write', role_name: 'write' }, { id: 44, login: 'repo-triage', role_name: 'triage' }];
+  let arrived = 0, release, reached;
+  const held = new Promise(resolve => { release = resolve; }), both = new Promise(resolve => { reached = resolve; });
+  state.apiGate = async path => { if (path === '/installation/repositories') { if (++arrived === 2) reached(); await held; } };
+  const syncs = [1, 2].map(() => new GitHubPermissions(h.store, f.base).syncInstallation(snapshot, { checkAll: true, bypassBackoff: true }));
+  await both;
+  // A webhook hears of a change after both syncs began: neither may clear it.
+  await markInstallationMemberCacheDirty(h.store, ref, true);
+  // Another transaction holds repository 101's cache row, so both commits are under way before either can finish.
+  let unblock, locked;
+  const blocking = new Promise(resolve => { unblock = resolve; }), lockedRow = new Promise(resolve => { locked = resolve; });
+  const blocker = h.store.pg.transaction(async sql => {
+    await sql`SELECT 1 FROM github_repository_member_cache WHERE installation_ref = ${ref} AND repository_id = '101' FOR UPDATE`;
+    locked(); await blocking;
+  });
+  await lockedRow;
+  release();
+  await waitUntil(async () => (await h.store.pg.sql`SELECT count(*)::int AS n FROM pg_stat_activity
+    WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0].n === 2);
+  unblock(); await blocker;
+  await Promise.all(syncs);
+  state.apiGate = undefined;
+  assert.deepEqual(copyAll(h.store, "SELECT github_user_id FROM github_repository_collaborators WHERE installation_ref=? AND repository_id='101' ORDER BY github_user_id", ref)
+    .map(row => row.github_user_id), ['43', '44']);
+  assert.ok(copyGet(h.store, 'SELECT dirty FROM github_installation_member_cache WHERE installation_ref=?', ref).dirty > 0);
+  assert.ok(copyGet(h.store, "SELECT dirty FROM github_repository_member_cache WHERE installation_ref=? AND repository_id='101'", ref).dirty > 0);
 });
 
 test('member, team, membership and organization webhooks incrementally refresh caches and obey #521 authorization_revision rules (#1158)', async t => {
@@ -190,7 +231,7 @@ test('member, team, membership and organization webhooks incrementally refresh c
   const alice = (await f.login()).result;
   assert.deepEqual(activeGrants(h.store, alice.principal_id), []);
 
-  const rev = () => h.store.get('SELECT authorization_revision r FROM principals WHERE id=?', alice.principal_id).r;
+  const rev = () => copyGet(h.store, 'SELECT authorization_revision r FROM principals WHERE id=?', alice.principal_id).r;
   const hook = (event, delivery, payload) => h.hook(f.a.path, f.a.secret, delivery, payload, { 'X-GitHub-Event': event });
   const r0 = rev();
 
@@ -214,6 +255,8 @@ test('member, team, membership and organization webhooks incrementally refresh c
     repository: { id: 101, full_name: 'fixture/project-101' },
   })).status, 200);
   await waitUntil(() => activeGrants(h.store, alice.principal_id).some(g => g.role === 'project_reader'));
+  // The revision rises after the narrowed grants are committed and copied.
+  await waitUntil(() => rev() > r0);
   assert.equal(rev(), r0 + 1, 'narrowing write -> read raises revision once');
 
   // 3) `organization` member_added promoting Alice to org owner -> wider authority does NOT raise revision.
@@ -237,6 +280,8 @@ test('member, team, membership and organization webhooks incrementally refresh c
     member: { id: 60, login: 'alice' },
   })).status, 200);
   await waitUntil(() => activeGrants(h.store, alice.principal_id).length === 0);
+  // The revision rises once the revoked grants are committed and copied.
+  await waitUntil(() => rev() === r0 + 2);
   assert.equal(rev(), r0 + 2);
 });
 
@@ -245,12 +290,12 @@ test('repository-only Organization installations (no Members: read) resolve conc
   // 101 is a started Public repo; 102 is a started Private repo; 103 is an unstarted Private repo.
   const nowIso = new Date().toISOString();
   await repository(admin, f.a.id, '102');
-  h.store.run("UPDATE repositories SET owner_id='10',full_name='fixture/project-102' WHERE id='102'");
-  h.store.run("UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
-  h.store.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','fixture/project-102','10','fixture',1,1,?)", nowIso);
-  h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
+  await seed(h.store, "UPDATE repositories SET owner_id='10',full_name='fixture/project-102' WHERE id='102'");
+  await seed(h.store, "UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
+  await seed(h.store, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','102','fixture/project-102','10','fixture',1,1,?)", nowIso);
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,installation_id,full_name,owner_id,owner_login,private,installed,synced_at)
     VALUES(?, '103', '77', 'fixture/project-103', '10', 'fixture', 1, 1, ?)`, f.a.id, nowIso);
-  h.store.run("INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',1,1,?)", nowIso);
+  await seed(h.store, "INSERT OR REPLACE INTO installation_repositories VALUES('github.com/123/77','103','fixture/project-103','10','fixture',1,1,?)", nowIso);
 
   state.membersPermission = false;
   state.issuesPermission = 'write';
@@ -290,14 +335,14 @@ test('repository-only Organization installations (no Members: read) resolve conc
   assert.deepEqual(state.requests.find(r => r.path.endsWith('/access_tokens')).body.permissions, { metadata: 'read', issues: 'read' });
 
   // Owner gets project_admin on started 101 & 102, sees unstarted 103 in pending_repositories, and identity status is active (never stuck on pending_verification!).
-  const ownerSession = session(h.store, owner.principal_id, owner.identity_id);
+  const ownerSession = await createSession(h.store, owner.principal_id, owner.identity_id);
   const ownerView = await (await fetch(h.admin + '/api/identity', { headers: { Cookie: 'bot_session=' + ownerSession.token } })).json();
   assert.equal(ownerView.github_connection.state, 'connected');
   assert.deepEqual(ownerView.github_connection.repositories.map(r => r.id).sort(), ['101', '102']);
   assert.deepEqual(ownerView.github_connection.pending_repositories.map(r => r.id), ['103']);
-  assert.equal(h.store.get("SELECT owners_uncertain FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'").owners_uncertain, null);
-  assert.equal(h.store.get('SELECT status,verification_issues FROM external_identities WHERE id=?', owner.identity_id).status, 'active');
-  assert.equal(h.store.get('SELECT verification_issues FROM external_identities WHERE id=?', owner.identity_id).verification_issues, null);
+  assert.equal(copyGet(h.store, "SELECT owners_uncertain FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'").owners_uncertain, null);
+  assert.equal(copyGet(h.store, 'SELECT status,verification_issues FROM external_identities WHERE id=?', owner.identity_id).status, 'active');
+  assert.equal(copyGet(h.store, 'SELECT verification_issues FROM external_identities WHERE id=?', owner.identity_id).verification_issues, null);
 
   // Manual reverify (`POST /api/identity/refresh`) returns `{ ok: true, status: 'active' }` and sends conditional If-None-Match on both `/assignees` and `/permission`.
   state.requests.length = 0;
@@ -337,18 +382,18 @@ test('repository-only Organization installations (no Members: read) resolve conc
   // Public outsider signing in gets 0 grants, `status = 'active'` (`no_repositories`), and verifyInstallation denies access on public 101.
   const outsider = await signInAs(99, 'public-stranger');
   assert.deepEqual(activeGrants(h.store, outsider.principal_id), []);
-  const outsiderRow = h.store.get('SELECT status,verification_issues FROM external_identities WHERE id=?', outsider.identity_id);
+  const outsiderRow = copyGet(h.store, 'SELECT status,verification_issues FROM external_identities WHERE id=?', outsider.identity_id);
   assert.equal(outsiderRow.status, 'active');
   assert.equal(outsiderRow.verification_issues, null);
-  const outsiderSession = session(h.store, outsider.principal_id, outsider.identity_id);
+  const outsiderSession = await createSession(h.store, outsider.principal_id, outsider.identity_id);
   const outsiderView = await (await fetch(h.admin + '/api/identity', { headers: { Cookie: 'bot_session=' + outsiderSession.token } })).json();
   assert.equal(outsiderView.github_connection.state, 'no_repositories');
   assert.equal(await f.identity.verifyInstallation(outsiderSession.token, { github_host: 'github.com', app_id: '123', installation_id: '77' }), null);
   assert.deepEqual((await f.identity.verifyInstallation(ownerSession.token, { github_host: 'github.com', app_id: '123', installation_id: '77' })).repository_ids.sort(), ['101', '102', '103']);
 
   // (c) verifyInstallation recognizes genuine outside Read collaborators on public repo 101 via `/collaborators` (even though absent from `/assignees`).
-  const outsidePublicSession = session(h.store, outsidePublicReader.principal_id, outsidePublicReader.identity_id);
-  const newlyInvitedSession = session(h.store, newlyInvitedPublicReader.principal_id, newlyInvitedPublicReader.identity_id);
+  const outsidePublicSession = await createSession(h.store, outsidePublicReader.principal_id, outsidePublicReader.identity_id);
+  const newlyInvitedSession = await createSession(h.store, newlyInvitedPublicReader.principal_id, newlyInvitedPublicReader.identity_id);
   const verifiedOutside = await f.identity.verifyInstallation(outsidePublicSession.token, { github_host: 'github.com', app_id: '123', installation_id: '77' });
   const verifiedNewlyInvited = await f.identity.verifyInstallation(newlyInvitedSession.token, { github_host: 'github.com', app_id: '123', installation_id: '77' });
   assert.deepEqual([verifiedOutside.github_user_id, verifiedOutside.target_id, verifiedOutside.repository_ids, verifiedOutside.can_manage], ['74', '10', ['101'], false]);
@@ -381,7 +426,7 @@ test('degraded metadata-only Organization installations preserve existing public
   const f = await identityFixture(t), { h, state } = f;
   state.membersPermission = false;
   state.publicRepos = ['101'];
-  h.store.run("UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
+  await seed(h.store, "UPDATE installation_repositories SET private=0 WHERE repository_id='101'");
   state.collaborators = [{ id: 42, login: 'repo-admin', role_name: 'admin' }];
   state.requests.length = 0;
 
@@ -389,18 +434,18 @@ test('degraded metadata-only Organization installations preserve existing public
   assert.equal(state.requests.some(r => r.path.startsWith('/orgs/')), false, 'no org members call without Members: read');
   assert.deepEqual(state.requests.find(r => r.path.endsWith('/access_tokens')).body.permissions, { metadata: 'read' });
   assert.deepEqual(activeGrants(h.store, p).map(g => [g.project_id, g.role]), [['101', 'project_admin']]);
-  const cache = h.store.get("SELECT owners_uncertain FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'");
+  const cache = copyGet(h.store, "SELECT owners_uncertain FROM github_installation_member_cache WHERE installation_ref='github.com/123/77'");
   assert.equal(cache.owners_uncertain, 'membership_unreadable');
 
   // Seed an existing confirmed `repository_read` grant for user 80 on public 101; when `/collaborators` is empty under degraded
   // metadata-only permissions, ambiguous public `read` holds 80's grant pending (`revoked_at IS NULL`) instead of revoking it,
   // while stranger 81 receives no grant at all.
   state.collaborators = [];
-  h.store.run("INSERT INTO users(id,username,password_hash,role) VALUES('existing-reader','github:80:reader','!external-only','project_admin')");
-  h.store.run(`INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,credentials,status,verified_at)
+  await seed(h.store, "INSERT INTO users(id,username,password_hash,role) VALUES('existing-reader','github:80:reader','!external-only','project_admin')");
+  await seed(h.store, `INSERT INTO external_identities(id,principal_id,provider,host,connector,external_tenant,external_actor,display_name,credentials,status,verified_at)
     VALUES('id-80','existing-reader','github','github.com','','','80','concealed-reader-80',?,'active',?)`,
     h.store.secrets.seal({ access_token: 'fixture-user-80' }, 'identity:id-80'), Date.now());
-  h.store.run(`INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,expires_at,installation_ref,installation_revision)
+  await seed(h.store, `INSERT INTO scoped_grants(id,principal_id,tenant_id,project_id,scope,role,capabilities,source,policy,evidence,verified_at,expires_at,installation_ref,installation_revision)
     VALUES('github:existing-reader:github.com/123/77:101','existing-reader','github.com:10','101','project','project_reader','["tasks.read"]','github_derived','current_github','repository_read',?,NULL,'github.com/123/77',1)`,
     Date.now());
 
@@ -408,10 +453,10 @@ test('degraded metadata-only Organization installations preserve existing public
   const stranger = (await f.login()).result;
   await f.identity.syncMemberCache({ checkAll: true, bypassBackoff: true });
 
-  const held = h.store.get("SELECT revoked_at,expires_at FROM scoped_grants WHERE id='github:existing-reader:github.com/123/77:101'");
+  const held = copyGet(h.store, "SELECT revoked_at,expires_at FROM scoped_grants WHERE id='github:existing-reader:github.com/123/77:101'");
   assert.equal(held.revoked_at, null, 'existing reader grant is held pending rather than revoked under degraded visibility');
   assert.ok(held.expires_at !== null && held.expires_at <= Date.now());
-  assert.equal(h.store.get("SELECT count(*) n FROM scoped_grants WHERE principal_id=?", stranger.principal_id).n, 0, 'stranger receives zero grants');
+  assert.equal(copyGet(h.store, "SELECT count(*) n FROM scoped_grants WHERE principal_id=?", stranger.principal_id).n, 0, 'stranger receives zero grants');
 });
 
 test('collaborator pagination beyond 100 entries, >30-minute warm writes without GitHub calls, and rename/transfer repository ID verification (#1158)', async t => {
@@ -430,8 +475,8 @@ test('collaborator pagination beyond 100 entries, >30-minute warm writes without
   assert.ok(pageQueries.some(q => q.includes('page=1')) && pageQueries.some(q => q.includes('page=2')), `expected multi-page queries, got ${JSON.stringify(pageQueries)}`);
 
   // Even 2 hours after OAuth sign-in (> 30 minutes), console writes use the warm cache directly with zero GitHub requests.
-  h.store.run("UPDATE external_identities SET verified_at=? WHERE id=?", Date.now() - 2 * 3600_000, pageTwoAdmin.identity_id);
-  const creds = session(h.store, pageTwoAdmin.principal_id, pageTwoAdmin.identity_id);
+  await seed(h.store, "UPDATE external_identities SET verified_at=? WHERE id=?", Date.now() - 2 * 3600_000, pageTwoAdmin.identity_id);
+  const creds = await createSession(h.store, pageTwoAdmin.principal_id, pageTwoAdmin.identity_id);
   const beforeWrite = state.requests.length;
   const writeRes = await fetch(h.admin + '/api/repositories/101/policy', {
     method: 'PATCH',
@@ -447,6 +492,6 @@ test('collaborator pagination beyond 100 entries, >30-minute warm writes without
   state.collaborators = [{ id: 1999, login: 'foreign-admin', role_name: 'admin' }];
   await f.identity.reverify(pageTwoAdmin.principal_id);
   assert.deepEqual(activeGrants(h.store, pageTwoAdmin.principal_id), [], 'mismatched repository ID makes the grant pending rather than active');
-  assert.equal(h.store.get("SELECT 1 FROM github_repository_collaborators WHERE repository_id='101' AND github_user_id='1999'"), undefined);
+  assert.equal(copyGet(h.store, "SELECT 1 FROM github_repository_collaborators WHERE repository_id='101' AND github_user_id='1999'"), undefined);
 });
 

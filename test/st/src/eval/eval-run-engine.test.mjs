@@ -8,8 +8,12 @@
 // is failed closed at store init instead of being resurrected). Background: docs/design/evaluation-and-rsi.md.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 import { evalRunFixture, holdFirstCompletion, httpError, waitForStatus } from '../../../fixtures/eval-run-fixture.mjs';
+
+// The production ledger lives in PostgreSQL; the run-private usage ledger stays in the SQLite file.
+const productionRequests = async fx => Number((await fx.store.pg.sql`SELECT count(*)::integer AS n FROM model_requests`)[0].n);
 
 const SECRET = 'ghp_secret_token';
 const T1_PROMPT = 'Route the incident to the on-call owner';
@@ -71,8 +75,8 @@ test('a run executes the whole bank: layered results, aggregates and the run-pri
   assert.equal(created.complete, null, 'a pending run measures nothing');
 
   // Dormancy between create and start: filing a run spends nothing, not even a metered call.
-  assert.equal(fx.store.get('SELECT count(*) AS n FROM eval_run_usage').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) AS n FROM model_requests').n, 0);
+  assert.equal(copyGet(fx.store, 'SELECT count(*) AS n FROM eval_run_usage').n, 0);
+  assert.equal(await productionRequests(fx), 0);
 
   const finished = await fx.callApi('POST', `/api/eval/runs/${created.id}/start`);
   assert.equal(finished.status, 'completed');
@@ -150,9 +154,11 @@ test('a run executes the whole bank: layered results, aggregates and the run-pri
     assert.ok(row.task_id, 'each metered call is attributed to its task');
     assert.ok(row.duration_ms >= 0);
   }
-  assert.equal(fx.store.get('SELECT count(*) AS n FROM model_requests').n, 0, 'the production model_requests ledger must stay empty: eval usage is fully independent');
+  assert.equal(await productionRequests(fx), 0, 'the production model_requests ledger must stay empty: eval usage is fully independent');
 
-  const audit = fx.store.all("SELECT action FROM audit WHERE resource_id=? AND action LIKE 'eval.run%'", created.id).map(row => row.action).sort();
+  // The run tables are SQLite: their audit rows reach PostgreSQL once the SQLite write committed.
+  await fx.store.auditWritten();
+  const audit = (await fx.store.pg.sql`SELECT action FROM audit WHERE resource_id=${created.id} AND action LIKE 'eval.run%'`).map(row => row.action).sort();
   assert.deepEqual(audit, ['eval.run_created', 'eval.run_started']);
 });
 
@@ -187,9 +193,9 @@ test('creation validates the set, the roster and the model strictly', async t =>
   assert.equal(unknownModel.code, 'model_not_found');
 
   // A model the repository cannot see is refused even when its row exists.
-  fx.store.run("INSERT INTO accounts(id,name,type,credentials,created_at) VALUES(?,?,?,'{}',?)", 'acct-2', 'acct-2', 'github_app', new Date().toISOString());
-  fx.store.run('INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', 'other-repo', 'other/other-repo', 'owner-1', 'acct-2');
-  fx.store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(fx.store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'2','{}',?)", 'acct-2', 'acct-2', 'github_app', new Date().toISOString());
+  await seed(fx.store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', 'other-repo', 'other/other-repo', 'owner-1', 'acct-2');
+  await seed(fx.store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'foreign-model', 'other-repo', fx.upstream.url, 'foreign', fx.store.secrets.seal({ value: 'k' }, 'model:foreign-model'), 1, new Date().toISOString());
   const foreign = await httpError(fx, 'POST', '/api/eval/runs', { set_id: set.id, model_id: 'foreign-model' });
   assert.equal(foreign.status, 404);
@@ -256,7 +262,7 @@ test('cancelling a running run aborts the in-flight completion and keeps the met
   assert.equal(report.usage_rows[0].state, 'cancelled');
   assert.equal(report.usage_rows[0].input_tokens, null);
   assert.equal(report.usage_rows[0].cost, null, 'a call the provider never answered has no cost');
-  assert.equal(fx.store.get('SELECT count(*) AS n FROM model_requests').n, 0);
+  assert.equal(await productionRequests(fx), 0);
 });
 
 test('failed upstream answers become failed tasks, and the run still completes its roster', async t => {
@@ -291,7 +297,7 @@ test('failed upstream answers become failed tasks, and the run still completes i
 test('an unreachable model endpoint fails its tasks without failing the run state machine', async t => {
   const fx = await evalRunFixture(t);
   const { set } = await seedBank(fx);
-  fx.store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(fx.store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'dead-model', fx.repositoryId, 'http://127.0.0.1:9', 'dead', fx.store.secrets.seal({ value: 'k' }, 'model:dead-model'), 1, new Date().toISOString());
   const run = await fx.callApi('POST', '/api/eval/runs', { set_id: set.id, model_id: 'dead-model' });
   const finished = await fx.callApi('POST', `/api/eval/runs/${run.id}/start`);
@@ -309,11 +315,11 @@ test('an unreachable model endpoint fails its tasks without failing the run stat
 test('the runner speaks all three interface protocols and meters their usage shapes', async t => {
   const fx = await evalRunFixture(t);
   const { set } = await seedBank(fx);
-  fx.store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(fx.store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'responses-model', fx.repositoryId, fx.upstream.url + '/responses', 'fixture-responses', fx.store.secrets.seal({ value: 'sk-responses' }, 'model:responses-model'), 1, new Date().toISOString());
-  fx.store.run('INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
+  await seed(fx.store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,?,?,?,?,?,?)',
     'messages-model', fx.repositoryId, fx.upstream.url + '/messages', 'fixture-messages', fx.store.secrets.seal({ value: 'sk-messages' }, 'model:messages-model'), 1, new Date().toISOString());
-  fx.store.run('INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
+  await seed(fx.store, 'INSERT INTO model_pricing(model_id,currency,input_per_million,output_per_million,cache_per_million) VALUES(?,?,?,?,?)',
     'messages-model', 'CNY', 4, 16, 2);
 
   const responsesRun = await fx.callApi('POST', '/api/eval/runs', { set_id: set.id, model_id: 'responses-model', split: 'validation' });
@@ -347,16 +353,16 @@ test('a crashed run is failed closed at the next store initialization', async t 
   const fx = await evalRunFixture(t);
   const { set } = await seedBank(fx);
   const run = await fx.callApi('POST', '/api/eval/runs', { set_id: set.id, model_id: 'model-1' });
-  fx.store.run("UPDATE eval_runs SET status='running', started_at=? WHERE id=?", new Date().toISOString(), run.id);
+  await seed(fx.store, "UPDATE eval_runs SET status='running', started_at=? WHERE id=?", new Date().toISOString(), run.id);
   fx.store.close();
 
-  const reopened = new Store(fx.databasePath, fx.key);
+  const reopened = await openStore(fx.databasePath, fx.key);
   try {
-    const row = reopened.get('SELECT status, error, finished_at FROM eval_runs WHERE id=?', run.id);
+    const row = copyGet(reopened, 'SELECT status, error, finished_at FROM eval_runs WHERE id=?', run.id);
     assert.equal(row.status, 'failed', 'no run may survive as a zombie `running` row across a restart');
     assert.equal(row.error, 'eval_run_interrupted');
     assert.ok(row.finished_at);
-    assert.equal(reopened.get("SELECT count(*) AS n FROM eval_runs WHERE status='running'").n, 0);
+    assert.equal(copyGet(reopened, "SELECT count(*) AS n FROM eval_runs WHERE status='running'").n, 0);
   } finally {
     reopened.close();
   }

@@ -8,6 +8,8 @@ import {piRuntime} from '../../dist/agent/pi.js';
 import {treeSha} from '../../dist/agent/common.js';
 import {captureTaskConfiguration} from '../../dist/tasks/configuration.js';
 
+import { seed } from './store.mjs';
+import { copyGet } from './identity-copies.mjs';
 export async function emptyRepositoryFixture(t,options={}){
   let branch='empty',generation=1,engine;const comments=[],operations=[],repoLabels=new Map(),commit='a'.repeat(40),tree=options.files?treeSha(options.files):'b'.repeat(40);
   const server=createServer(async(req,res)=>{
@@ -94,19 +96,19 @@ export async function emptyRepositoryFixture(t,options={}){
   const model=(await admin('/api/models','POST',{repository_id:'101',api_url:options.modelUrl??githubUrl+'/v1',api_key:'fixture-key',model_name:'fixture-model'})).value.model;
   await admin('/api/repositories/101/policy','PATCH',{review_enabled:true,model_id:options.modelConfigured===false?null:model.id});
   await h.hook(a.path,a.secret,'first-issue',{repository:{id:101},action:'opened',issue:{number:1,title:'First issue',body:'Please review this project.'}});
-  const taskId=h.store.get('SELECT id FROM tasks').id;
+  const taskId=copyGet(h.store, 'SELECT id FROM tasks').id;
   if(options.taskKind){
     // Set up the requested task family before execution, rather than revising an already fixed review configuration.
-    h.store.run('UPDATE tasks SET kind=? WHERE id=?',options.taskKind,taskId);
-    if(options.taskKind.startsWith('development.')||options.taskKind==='task.development')h.store.run("UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
-    h.store.run('DELETE FROM task_execution_configs WHERE task_id=?',taskId);captureTaskConfiguration(h.store,taskId);
+    await seed(h.store, 'UPDATE tasks SET kind=? WHERE id=?',options.taskKind,taskId);
+    if(options.taskKind.startsWith('development.')||options.taskKind==='task.development')await seed(h.store, "UPDATE policies SET capability_ceiling='develop',development_enabled=1 WHERE repository_id='101'");
+    await seed(h.store, 'DELETE FROM task_execution_configs WHERE task_id=?',taskId);await captureTaskConfiguration(h.store,taskId);
   }
-  pinLegacyTaskConfiguration(h.store, taskId);
+  await pinLegacyTaskConfiguration(h.store, taskId);
   const result={...h,adminBase:h.admin,admin,password,engine,taskId,githubUrl,comments,operations,commit,
     setBranch(value){branch=value;},
     setGeneration(value){generation=value;},
-    async run(){pinLegacyTaskConfiguration(h.store);engine.tick();await Promise.all(engine.active.values());return h.store.get('SELECT * FROM tasks WHERE id=?',taskId);},
-    due(){h.store.run('UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);},
+    async run(){await pinLegacyTaskConfiguration(h.store);await engine.tick();await Promise.all(engine.active.values());return copyGet(h.store, 'SELECT * FROM tasks WHERE id=?',taskId);},
+    async due(){await seed(h.store, 'UPDATE tasks SET next_run_at=0 WHERE id=?',taskId);},
     async close(){await engine.close();await h.stop();await new Promise(resolve=>server.close(resolve));rmSync(h.directory,{recursive:true,force:true});}};
   if(t)t.after(()=>result.close());return result;
 }

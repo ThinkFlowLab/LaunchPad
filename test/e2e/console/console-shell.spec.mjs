@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { harness, setup, account, repository, testPassword } from '../../fixtures/helpers.mjs';
 
+import { seed } from '../../fixtures/store.mjs';
 async function login(page,h,password,username='administrator',hash='#/projects') {
   await page.goto(h.admin+'/'+hash);
   await page.getByLabel('用户名',{exact:true}).fill(username);await page.getByLabel('密码',{exact:true}).fill(password);
@@ -112,7 +113,7 @@ test('attention uses real tasks, does not count queued work, and handles failure
   try {
     const {admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');
     for(const [id,status,text]of [['blocked','waiting_configuration','补齐模型配置'],['queued','queued','自动排队任务']])
-      h.store.run('INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES(?,?,?,?,?,?)',id,'101','review.issue',status,text,'model');
+      await seed(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,phase) VALUES(?,?,?,?,?,?)',id,'101','review.issue',status,text,'model');
     await page.setViewportSize({width:390,height:844});await login(page,h,password,'administrator','#/projects/101/inbox');
     await expect(page.locator('.console-attention-row')).toHaveCount(1);await expect(page.locator('.console-attention-row')).toContainText('补齐模型配置');
     await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
@@ -124,7 +125,7 @@ test('attention uses real tasks, does not count queued work, and handles failure
     await expect(page.locator('.console-state')).toContainText('尚不能判断');
     await page.unroute('**/api/workbench*');
     await page.getByRole('button',{name:'重新加载',exact:true}).click();await expect(page.locator('.console-attention-row')).toHaveCount(1);
-    h.store.run("UPDATE tasks SET status='succeeded' WHERE id='blocked'");
+    await seed(h.store, "UPDATE tasks SET status='succeeded' WHERE id='blocked'");
     await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
     await expect(page.locator('.console-state')).toContainText('不代表服务、CI 或其他任务已经全部成功');
   }finally{await h.stop();}

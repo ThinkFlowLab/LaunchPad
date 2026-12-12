@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {ServerResponse} from 'node:http';
 import {externalFixture,random} from '../../../fixtures/external-helpers.mjs';
 import {testPassword} from '../../../fixtures/helpers.mjs';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 const payload=(repository=101,number=7)=>({repository:{id:repository},action:'opened',issue:{number,title:'Work item'}});
 async function poll(h,token,path='/external/events'){
@@ -29,9 +31,9 @@ test('the same GitHub token polls archived events once per client, independently
   assert.deepEqual((await poll(h,gb.token)).value.events,first.value.events);
   assert.deepEqual((await poll(h,go.token)).value.events.map(e=>e.delivery_id),['foreign-event']);
   const renewed=await grant(h,a);assert.deepEqual((await poll(h,renewed.token)).value,{events:[]});
-  for(let i=0;i<18;i++)h.store.run("INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES(?,?,?,?,'failed')",random(),a.client.id,random(),Date.now());
+  for(let i=0;i<18;i++)await seed(h.store, "INSERT INTO external_grants(id,client_id,request_id,created_at,state) VALUES(?,?,?,?,'failed')",random(),a.client.id,random(),Date.now());
   assert.equal((await h.exchange(a.client.id,a.privateKey)).status,429);
-  assert.equal((await poll(h,ga.token)).status,200);assert.equal(h.store.get('SELECT count(*) n FROM external_grants WHERE client_id=?',a.client.id).n,20);
+  assert.equal((await poll(h,ga.token)).status,200);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_grants WHERE client_id=?',a.client.id).n,20);
   const comment=await fetch(h.github.url+'/repos/fixture/project-101/issues/7/comments',{method:'POST',headers:{Authorization:'Bearer '+ga.token,'Content-Type':'application/json'},body:JSON.stringify({body:'Polled work complete'})});assert.equal(comment.status,201);
   const responseText=JSON.stringify(first.value);for(const secret of [ga.token,h.a.secret,h.github.privateKey])assert.ok(!responseText.includes(secret));
   await h.restart();assert.deepEqual((await poll(h,ga.token)).value,{events:[]});
@@ -42,20 +44,20 @@ test('24-hour expiry and deduplication preserve the full archive and existing we
   const h=await externalFixture(t),a=await h.client(),b=await h.client(),ga=await grant(h,a),gb=await grant(h,b);
   const sub=await h.admin('/api/repositories/101/external/subscriptions','POST',{client_id:a.client.id,name:'Issues',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}});assert.equal(sub.status,201);
   await h.hook(h.a.path,h.a.secret,'expired',payload());
-  const old=new Date(Date.now()-86400001).toISOString();h.store.run('UPDATE external_events SET received_at=?',old);h.store.run('UPDATE deliveries SET received_at=?',old);
+  const old=new Date(Date.now()-86400001).toISOString();await seed(h.store, 'UPDATE external_events SET received_at=?',old);await seed(h.store, 'UPDATE deliveries SET received_at=?',old);
   // GitHub can redeliver the same delivery through another configured endpoint.
-  const endpoint=random();h.store.run('INSERT INTO endpoints VALUES(?,?,?)',endpoint,h.a.id,h.store.secrets.seal({value:h.a.secret},'endpoint:'+endpoint));
+  const endpoint=random();await seed(h.store, 'INSERT INTO endpoints VALUES(?,?,?)',endpoint,h.a.id,h.store.secrets.seal({value:h.a.secret},'endpoint:'+endpoint));
   await h.hook('/hooks/github/'+h.a.id+'/'+endpoint,h.a.secret,'expired',payload());
   await h.hook(h.a.path,h.a.secret,'recent',payload(101,9));
   await h.hook('/hooks/github/'+h.a.id+'/'+endpoint,h.a.secret,'recent',payload(101,9));
   for(const g of [ga,gb])assert.deepEqual((await poll(h,g.token)).value.events.map(e=>e.delivery_id),['recent']);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_events').n,1);
-  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,4);
-  assert.ok(h.store.get("SELECT 1 FROM external_deliveries d JOIN deliveries s ON s.id=d.source_id WHERE s.delivery_id='expired'"));
-  // Migration makes recent pre-upgrade archives available and never resurrects old events.
-  h.store.run('DELETE FROM external_events');h.store.run('DELETE FROM external_event_cursors');await h.restart();
-  assert.deepEqual((await poll(h,ga.token)).value.events.map(e=>e.delivery_id),['recent']);
-  assert.equal(h.store.get('SELECT count(*) n FROM deliveries').n,4);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_events').n,1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,4);
+  assert.ok(copyGet(h.store, "SELECT 1 FROM external_deliveries d JOIN deliveries s ON s.id=d.source_id WHERE s.delivery_id='expired'"));
+  // A restart keeps the feed and the archive as they are.
+  await h.restart();
+  assert.deepEqual((await poll(h,gb.token)).value.events.map(e=>e.delivery_id),[]);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM deliveries').n,4);
 });
 
 test('unknown, expired, revoked and disabled grants cannot poll, and repository selectors are rejected',async t=>{
@@ -64,8 +66,8 @@ test('unknown, expired, revoked and disabled grants cannot poll, and repository 
   assert.equal((await fetch(h.webhook+'/external/events')).status,401);
   assert.equal((await poll(h,g.token,'/external/events?repository_id=202')).status,400);
   assert.equal((await poll(h,a.privateKey.export({type:'pkcs8',format:'pem'}).replaceAll('\n',''))).status,401);
-  h.store.run('UPDATE external_grants SET expires_at=? WHERE id=?',new Date(Date.now()-1).toISOString(),g.grant_id);assert.equal((await poll(h,g.token)).status,401);
-  h.store.run('UPDATE external_grants SET expires_at=? WHERE id=?',new Date(Date.now()+3600000).toISOString(),g.grant_id);
+  await seed(h.store, 'UPDATE external_grants SET expires_at=? WHERE id=?',new Date(Date.now()-1).toISOString(),g.grant_id);assert.equal((await poll(h,g.token)).status,401);
+  await seed(h.store, 'UPDATE external_grants SET expires_at=? WHERE id=?',new Date(Date.now()+3600000).toISOString(),g.grant_id);
   await h.admin('/api/repositories/101/external/clients/'+a.client.id,'PATCH',{enabled:false});assert.equal((await poll(h,g.token)).status,401);
   await h.admin('/api/repositories/101/external/clients/'+a.client.id,'PATCH',{enabled:true});
   await fetch(h.webhook+'/external/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({grant_id:g.grant_id,token:g.token})});
@@ -81,10 +83,10 @@ test('concurrent polls serialize per client; an HTTP response that fails before 
     return original.call(this,data,...args);
   };
   try{await assert.rejects(poll(h,g.token));}finally{ServerResponse.prototype.end=original;}
-  assert.equal(failed,true);assert.equal(h.store.get('SELECT count(*) n FROM external_event_cursors').n,0);
+  assert.equal(failed,true);assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_event_cursors').n,0);
   const responses=await Promise.all([poll(h,g.token),poll(h,g.token)]);
   assert.deepEqual(responses.map(r=>r.value.events.length).sort(),[0,1]);
-  assert.equal(h.store.get('SELECT count(*) n FROM external_event_cursors').n,1);
+  assert.equal(copyGet(h.store, 'SELECT count(*) n FROM external_event_cursors').n,1);
 });
 
 test('polling drains batches of 100 without skipping the next batch',async t=>{
@@ -98,7 +100,7 @@ test('polling drains batches of 100 without skipping the next batch',async t=>{
 test('project routes reject foreign resources for super admins and hide all foreign data from project admins',async t=>{
   const h=await externalFixture(t),a=await h.client(),b=await h.client('202');
   const sub=await h.admin('/api/repositories/202/external/subscriptions','POST',{client_id:b.client.id,name:'Foreign subscription',url:'https://receiver.invalid/hook',filters:{events:['issues'],actions:[],exclude_drafts:false}});
-  await grant(h,b);await h.hook(h.a.path,h.a.secret,'foreign',payload(202));const delivery=h.store.get('SELECT id FROM external_deliveries');h.store.run("UPDATE external_deliveries SET state='failed'");
+  await grant(h,b);await h.hook(h.a.path,h.a.secret,'foreign',payload(202));const delivery=copyGet(h.store, 'SELECT id FROM external_deliveries');await seed(h.store, "UPDATE external_deliveries SET state='failed'");
   const base='/api/repositories/101/external';
   assert.equal((await h.admin(base+'/clients','POST',{repository_id:'202',name:'Mismatch',auth_type:'private_key_jwt',public_key:a.publicKey})).status,400);
   assert.equal((await h.admin(base+'/clients/'+b.client.id,'PATCH',{enabled:false})).status,404);

@@ -8,26 +8,28 @@ import { insertTaskLog } from '../../../../dist/storage/payloads.js';
 import { withRunTraceScope } from '../../../../dist/tasks/trace.js';
 import { pruneCommitChecks } from '../../../../dist/tasks/external-links.js';
 import { RetentionCleanup } from '../../../../dist/storage/retention.js';
-import { deleteProjectRecords } from '../../../../dist/projects/removal.js';
+import { removeProjectRecords } from '../../../../dist/projects/removal.js';
 import { appEvents } from '../../../../dist/github/client.js';
 import { TaskEngine } from '../../../../dist/agent/engine.js';
 import { resumeParentTasks } from '../../../../dist/tasks/children.js';
+import { seed } from '../../../fixtures/store.mjs';
+import { copyGet } from '../../../fixtures/identity-copies.mjs';
 
 test('parallel role runs stamp exact run_id and role on task_logs without cross-contamination', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
-  h.store.run("INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-par','101','development.issue','running','Parallel test','model','2026-11-16T08:00:00Z','2026-11-16T08:00:00Z')");
-  const taskRow = h.store.get("SELECT * FROM tasks WHERE id='t-par'");
-  h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-rev','t-par','execution',1,1,'2026-11-16T08:01:00Z','running','{}','{}','reviewer')");
-  h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-tst','t-par','execution',1,1,'2026-11-16T08:01:00Z','running','{}','{}','test')");
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,created_at,updated_at) VALUES('t-par','101','development.issue','running','Parallel test','model','2026-11-16T08:00:00Z','2026-11-16T08:00:00Z')");
+  const taskRow = copyGet(h.store, "SELECT * FROM tasks WHERE id='t-par'");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-rev','t-par','execution',1,1,'2026-11-16T08:01:00Z','running','{}','{}','reviewer')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-tst','t-par','execution',1,1,'2026-11-16T08:01:00Z','running','{}','{}','test')");
 
   await Promise.all([
     withRunTraceScope('t-par', 'run-rev', 'reviewer', async () => {
       await new Promise(r => setTimeout(r, 5));
-      insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/a.ts' }, result: { bytes: 120 } }));
+      await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'tool', name: 'read_file', arguments: { path: 'src/a.ts' }, result: { bytes: 120 } }));
     }),
     withRunTraceScope('t-par', 'run-tst', 'test', async () => {
-      insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'ok' }));
+      await insertTaskLog(h.store, taskRow, JSON.stringify({ type: 'command', command: 'npm test', exit_code: 0, output: 'ok' }));
     }),
   ]);
 
@@ -48,16 +50,14 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   assert.equal(configured.status, 200);
 
   const sha = 'a'.repeat(40);
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-952','101','development.issue','running','P1','重构任务流转详情页',952,'model',?,'2026-11-16T08:00:00Z','2026-11-16T08:10:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,result,created_at,updated_at) VALUES('t-952','101','development.issue','running','P1','重构任务流转详情页',952,'model',?,'2026-11-16T08:00:00Z','2026-11-16T08:10:00Z')",
     JSON.stringify({ pr_number: 958, branch: 'feat/task-view-952', sha }),
   );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,created_at,updated_at) VALUES('t-done','101','development.issue','pr_opened','P2','历史已完成任务',910,'done','2026-11-15T08:00:00Z','2026-11-15T09:00:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,phase,created_at,updated_at) VALUES('t-done','101','development.issue','pr_opened','P2','历史已完成任务',910,'done','2026-11-15T08:00:00Z','2026-11-15T09:00:00Z')",
   );
 
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',952,'任务详情两层折叠','open',0,'2026-11-16T08:00:00Z')");
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',958,'feat: task detail view','open',0,'2026-11-16T08:09:00Z')");
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',952,'任务详情两层折叠','open',0,'2026-11-16T08:00:00Z')");
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',958,'feat: task detail view','open',0,'2026-11-16T08:09:00Z')");
 
   // Post real signed check_run & status webhooks through `/hooks/github/<account>/<endpoint>`
   const hook1 = await h.hook(
@@ -86,18 +86,19 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   assert.equal(hook3.status, 200);
 
   // Multi-role runs: 1. Manager -> 2. Dev (v1) -> 3a. Reviewer (1 finding) + 3b. Tester (0 findings) -> 4. Dev (v2 running)
-  const insRun = h.store.db.prepare('INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,assignment_id,harness) VALUES(?,?,?,1,1,?,?,?,\'{}\',\'{}\',?,?,?)');
-  insRun.run('r1', 't-952', 'execution', '2026-11-16T08:00:05Z', null, 'running', 'manager', null, 'native');
-  insRun.run('r2', 't-952', 'execution', '2026-11-16T08:01:00Z', '2026-11-16T08:03:00Z', 'succeeded', 'dev', 'a-dev-1', 'pi');
-  insRun.run('r3a', 't-952', 'execution', '2026-11-16T08:03:05Z', '2026-11-16T08:04:30Z', 'succeeded', 'reviewer', 'a-rev-1', 'codex');
-  insRun.run('r3b', 't-952', 'execution', '2026-11-16T08:03:06Z', '2026-11-16T08:04:45Z', 'succeeded', 'test', 'a-tst-1', 'pi');
-  insRun.run('r4', 't-952', 'execution', '2026-11-16T08:05:00Z', null, 'running', 'dev', 'a-dev-2', 'pi');
+  const insRun = { run: (...values) => seed(h.store, 'INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,ended_at,status,context_snapshot,config_snapshot,role,assignment_id,harness) VALUES(?,?,?,1,1,?,?,?,\'{}\',\'{}\',?,?,?)', ...values) };
+  await insRun.run('r1', 't-952', 'execution', '2026-11-16T08:00:05Z', null, 'running', 'manager', null, 'native');
+  await insRun.run('r2', 't-952', 'execution', '2026-11-16T08:01:00Z', '2026-11-16T08:03:00Z', 'succeeded', 'dev', 'a-dev-1', 'pi');
+  await insRun.run('r3a', 't-952', 'execution', '2026-11-16T08:03:05Z', '2026-11-16T08:04:30Z', 'succeeded', 'reviewer', 'a-rev-1', 'codex');
+  await insRun.run('r3b', 't-952', 'execution', '2026-11-16T08:03:06Z', '2026-11-16T08:04:45Z', 'succeeded', 'test', 'a-tst-1', 'pi');
+  await insRun.run('r4', 't-952', 'execution', '2026-11-16T08:05:00Z', null, 'running', 'dev', 'a-dev-2', 'pi');
 
-  const insHist = h.store.db.prepare('INSERT INTO task_history(task_id,type,data,created_at,run_id,actor) VALUES(?,?,?,?,?,?)');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'a-dev-1', result: { summary: '初版完成' } }), '2026-11-16T08:03:00Z', 'r2', 'role:dev');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'reviewer', assignment_id: 'a-rev-1', result: { summary: '发现折叠状态重置问题', findings: [{ description: '轮询未保留内层展开态', evidence: ['static/views/timeline.js:120'] }], inspected_scope: ['static/'], unknowns: [] } }), '2026-11-16T08:04:30Z', 'r3a', 'role:reviewer');
-  insHist.run('t-952', 'role_result', JSON.stringify({ role: 'test', assignment_id: 'a-tst-1', result: { summary: '单测通过', findings: [], inspected_scope: ['test/'], unknowns: [] } }), '2026-11-16T08:04:45Z', 'r3b', 'role:test');
-  insHist.run('t-952', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'delegate_role', arguments: { role: 'dev', purpose: '修复折叠态' } }), '2026-11-16T08:04:55Z', 'r1', 'agent');
+  const insHist = { run: async (task_id, type, data, created_at, run_id, actor) => ({ lastInsertRowid: Number((await h.store.pg.sql`INSERT INTO task_history (task_id, type, data, created_at, run_id, actor)
+    VALUES (${task_id}, ${type}, ${data}, ${created_at}, ${run_id}, ${actor}) RETURNING id`)[0].id) }) };
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'dev', assignment_id: 'a-dev-1', result: { summary: '初版完成' } }), '2026-11-16T08:03:00Z', 'r2', 'role:dev');
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'reviewer', assignment_id: 'a-rev-1', result: { summary: '发现折叠状态重置问题', findings: [{ description: '轮询未保留内层展开态', evidence: ['static/views/timeline.js:120'] }], inspected_scope: ['static/'], unknowns: [] } }), '2026-11-16T08:04:30Z', 'r3a', 'role:reviewer');
+  await insHist.run('t-952', 'role_result', JSON.stringify({ role: 'test', assignment_id: 'a-tst-1', result: { summary: '单测通过', findings: [], inspected_scope: ['test/'], unknowns: [] } }), '2026-11-16T08:04:45Z', 'r3b', 'role:test');
+  await insHist.run('t-952', 'tool_started', JSON.stringify({ call_id: 'c1', name: 'delegate_role', arguments: { role: 'dev', purpose: '修复折叠态' } }), '2026-11-16T08:04:55Z', 'r1', 'agent');
 
   const detail = await admin('/api/tasks/t-952');
   assert.equal(detail.status, 200);
@@ -154,8 +155,8 @@ test('role_flow groups parallel observers, ingests check_run/status via signed w
   // Read-only member without tasks.write / knowledge.write gets can_write_tasks=false, can_manage=false, and body_omitted=true
   const pw = testPassword();
   const userCreated = await admin('/api/users', 'POST', { username: 'ro-viewer', password: pw, repository_ids: ['101'] });
-  const principal = h.store.get('SELECT id FROM principals WHERE user_id=?', userCreated.value.user.id);
-  h.store.run("UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), principal.id);
+  const principal = copyGet(h.store, 'SELECT id FROM principals WHERE user_id=?', userCreated.value.user.id);
+  await seed(h.store, "UPDATE scoped_grants SET role='viewer',policy='explicit',capabilities=? WHERE principal_id=?", JSON.stringify(['tasks.read']), principal.id);
   const viewer = h.client();
   await viewer('/api/auth/login', 'POST', { username: 'ro-viewer', password: pw });
   const roBoard = await viewer('/api/repositories/101/role-board');
@@ -231,14 +232,12 @@ test('live task check sync reports full/partial failures without cooldown, omits
   await repository(admin, app.id, '202');
 
   // Mark installation 101 as lacking check_run/status subscriptions initially
-  h.store.run("UPDATE installed_repositories SET events=? WHERE repository_id='101'", JSON.stringify([...appEvents]));
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,phase,created_at,updated_at) VALUES('t-pr','101','review.pr','running','检视 PR #77',77,?,'model','2026-11-16T08:00:00Z','2026-11-16T08:05:00Z')",
+  await seed(h.store, "UPDATE installed_repositories SET events=? WHERE repository_id='101'", JSON.stringify([...appEvents]));
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,head_sha,phase,created_at,updated_at) VALUES('t-pr','101','review.pr','running','检视 PR #77',77,?,'model','2026-11-16T08:00:00Z','2026-11-16T08:05:00Z')",
     sha,
   );
   // A task with no commit SHA does not falsely blame App event subscriptions
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,created_at,updated_at) VALUES('t-issue','101','review.issue','running','检视 Issue #78',78,'model','2026-11-16T08:00:00Z','2026-11-16T08:05:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,created_at,updated_at) VALUES('t-issue','101','review.issue','running','检视 Issue #78',78,'model','2026-11-16T08:00:00Z','2026-11-16T08:05:00Z')",
   );
 
   const issueBefore = (await admin('/api/tasks/t-issue')).value.task;
@@ -284,40 +283,37 @@ test('live task check sync reports full/partial failures without cooldown, omits
   assert.equal(revokedTokens, 3);
 
   // Age/retention prune removes expired rows while keeping fresh rows and records count on RetentionCleanup
-  h.store.run(
-    "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('202',?,'check:old','old-job','completed','success',NULL,'2026-09-01T00:00:00.000Z')",
+  await seed(h.store, "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('202',?,'check:old','old-job','completed','success',NULL,'2026-09-01T00:00:00.000Z')",
     'd'.repeat(40),
   );
-  h.store.run(
-    "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('202',?,'check:fresh','fresh-job','completed','success',NULL,?)",
+  await seed(h.store, "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('202',?,'check:fresh','fresh-job','completed','success',NULL,?)",
     'e'.repeat(40),
     new Date().toISOString(),
   );
-  const cleanupResult = await new RetentionCleanup(h.store, undefined, { pauseMs: 0, now: () => Date.parse('2026-11-16T12:00:00Z') }).run();
+  const cleanupResult = await new RetentionCleanup(h.store, undefined, { now: () => Date.parse('2026-11-16T12:00:00Z') }).run();
   assert.deepEqual(cleanupResult.commit_checks, { count: 1, failed: 0 });
-  assert.equal(pruneCommitChecks(h.store, 30 * 24 * 3600_000, Date.parse('2026-11-16T12:00:00Z')), 0);
-  assert.equal(h.store.get("SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='202'").n, 1);
+  assert.equal(await pruneCommitChecks(h.store, 30 * 24 * 3600_000, Date.parse('2026-11-16T12:00:00Z')), 0);
+  assert.equal(copyGet(h.store, "SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='202'").n, 1);
 
-  h.store.transaction(() => deleteProjectRecords(h.store, '101'));
-  assert.equal(h.store.get("SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='101'").n, 0);
-  assert.equal(h.store.get("SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='202'").n, 1);
+  await removeProjectRecords(h.store, '101');
+  assert.equal(copyGet(h.store, "SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='101'").n, 0);
+  assert.equal(copyGet(h.store, "SELECT COUNT(*) AS n FROM commit_checks WHERE repository_id='202'").n, 1);
 });
 
 test('#1285: parent detail aggregates blocked children and derives recovery from each child failure cause', async t => {
   const h = await harness(t), { admin } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   const at = '2026-11-16T08:00:00Z';
-  const insert = (id, status, error, summary) => h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,error_code,created_at,updated_at) VALUES(?, '101','task.request',?,?, 'model',?,?,?)",
+  const insert = async (id, status, error, summary) => await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,phase,error_code,created_at,updated_at) VALUES(?, '101','task.request',?,?, 'model',?,?,?)",
     id, status, summary, error, at, at);
-  const parent = (parentId, children) => {
-    insert(parentId, 'waiting_coordination', 'task_children_pending', 'Parent blocked by children');
+  const parent = async (parentId, children) => {
+    await insert(parentId, 'waiting_coordination', 'task_children_pending', 'Parent blocked by children');
     for (const [id, status, error] of children) {
-      insert(id, status, error, 'Child ' + id);
-      h.store.run('INSERT INTO task_children VALUES(?,?,?)', parentId, id, at);
+      await insert(id, status, error, 'Child ' + id);
+      await seed(h.store, 'INSERT INTO task_children VALUES(?,?,?)', parentId, id, at);
     }
   };
-  parent('p-blocked', [['c-env', 'waiting_environment', 'fixture_tool_scope_denied'], ['c-config', 'waiting_configuration', 'model_not_configured']]);
+  await parent('p-blocked', [['c-env', 'waiting_environment', 'fixture_tool_scope_denied'], ['c-config', 'waiting_configuration', 'model_not_configured']]);
 
   const detail = await admin('/api/tasks/p-blocked');
   assert.equal(detail.status, 200);
@@ -342,10 +338,10 @@ test('#1285: parent detail aggregates blocked children and derives recovery from
   assert.match(byId['c-config'].recovery, /模型配置/);
 
   // Agreeing configuration causes point at their own settings page; model and repository keep their real causes.
-  parent('p-roles', [['c-role', 'waiting_configuration', 'role_configuration_changed'], ['c-harness', 'waiting_configuration', 'unknown_role_harness']]);
-  parent('p-model', [['c-model', 'waiting_configuration', 'model_not_configured']]);
-  parent('p-repo', [['c-repo', 'waiting_configuration', 'repository_has_no_commit']]);
-  parent('p-bot', [['c-bot', 'waiting_environment', 'repository_tree_invalid']]);
+  await parent('p-roles', [['c-role', 'waiting_configuration', 'role_configuration_changed'], ['c-harness', 'waiting_configuration', 'unknown_role_harness']]);
+  await parent('p-model', [['c-model', 'waiting_configuration', 'model_not_configured']]);
+  await parent('p-repo', [['c-repo', 'waiting_configuration', 'repository_has_no_commit']]);
+  await parent('p-bot', [['c-bot', 'waiting_environment', 'repository_tree_invalid']]);
   const roles = (await admin('/api/tasks/p-roles')).value.task;
   assert.deepEqual([roles.structured.children.blocked.cause, roles.structured.children.blocked.destination, roles.error_cause.label, roles.error_cause.action],
     ['role_configuration', { section: 'roles', caption: '打开角色配置' }, '子任务等待配置', '']);
@@ -363,17 +359,17 @@ test('#1285: parent detail aggregates blocked children and derives recovery from
   assert.doesNotMatch(botWait.structured.children.blocked.children[0].recovery, /环境或外部条件恢复/);
 
   // Another polling round keeps the same aggregate and sends no child-return notification.
-  const returns = () => h.store.get("SELECT COUNT(*) AS n FROM task_child_events WHERE parent_id='p-blocked'").n;
+  const returns = () => copyGet(h.store, "SELECT COUNT(*) AS n FROM task_child_events WHERE parent_id='p-blocked'").n;
   const before = returns();
-  h.store.run("UPDATE tasks SET phase='waiting',updated_at=? WHERE id IN ('c-env','c-config')", '2026-11-16T08:05:00Z');
+  await seed(h.store, "UPDATE tasks SET phase='waiting',updated_at=? WHERE id IN ('c-env','c-config')", '2026-11-16T08:05:00Z');
   const again = (await admin('/api/tasks/p-blocked')).value.task;
   assert.deepEqual(again.structured.children.blocked, block);
   assert.equal(returns(), before);
-  resumeParentTasks(h.store, () => false);
-  assert.equal(h.store.get("SELECT status FROM tasks WHERE id='p-blocked'").status, 'waiting_coordination');
+  await resumeParentTasks(h.store, () => false);
+  assert.equal(copyGet(h.store, "SELECT status FROM tasks WHERE id='p-blocked'").status, 'waiting_coordination');
 
   // A sibling that can still return restores the ordinary wait-first contract and its generic explanation.
-  h.store.run("UPDATE tasks SET status='running',error_code=NULL WHERE id='c-env'");
+  await seed(h.store, "UPDATE tasks SET status='running',error_code=NULL WHERE id='c-env'");
   const mixed = (await admin('/api/tasks/p-blocked')).value.task;
   assert.equal(mixed.structured.children.blocked, null);
   assert.equal(mixed.structured.progress.blocked_children, null);
@@ -412,20 +408,15 @@ test('#1326: task.request PR APIs expose lightweight target without raw input, r
   await repository(admin, a.id, '101');
 
   // Root Issue task (task.request targeting Issue #1237) + registered bot PR #1325
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,phase,created_at,updated_at) VALUES('t-orig-1237','101','task.request','pr_opened','Implement #1237',1237,?,'done','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,input,phase,created_at,updated_at) VALUES('t-orig-1237','101','task.request','pr_opened','Implement #1237',1237,?,'done','2026-11-24T08:00:00Z','2026-11-24T08:10:00Z')",
     JSON.stringify({ target: { type: 'issue', number: 1237 } }),
   );
-  h.store.run(
-    "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1325,'pr-1325','99','101','bot/issue-1237',?,'t-orig-1237',1)",
-    sha,
-  );
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1237,'Root issue title','open',0,'2026-11-24T08:00:00Z')");
-  h.store.run("INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1325,'fix(#1237): bot pr','open',0,'2026-11-24T08:10:00Z')");
+  await seed(h.store, "INSERT INTO bot_pull_requests(repository_id,number,pr_id,author_id,head_repository_id,branch,sha,source_task_id,revisions) VALUES('101',1325,'pr-1325','99','101','bot/issue-1237',?,'t-orig-1237',1)", sha);
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','issue',1237,'Root issue title','open',0,'2026-11-24T08:00:00Z')");
+  await seed(h.store, "INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen) VALUES('101','pr',1325,'fix(#1237): bot pr','open',0,'2026-11-24T08:10:00Z')");
 
   // Running task.request targeting bot PR #1325 with large input (no result, no development_candidates yet)
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,head_sha,input,phase,created_at,updated_at) VALUES('t-revise-1325','101','task.request','running','P1','Address comments',1325,?,?,'model','2026-11-24T09:00:00Z','2026-11-24T09:05:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,head_sha,input,phase,created_at,updated_at) VALUES('t-revise-1325','101','task.request','running','P1','Address comments',1325,?,?,'model','2026-11-24T09:00:00Z','2026-11-24T09:05:00Z')",
     sha,
     JSON.stringify({
       target: { type: 'pr', number: 1325, ref: sha },
@@ -433,15 +424,13 @@ test('#1326: task.request PR APIs expose lightweight target without raw input, r
       context_files: { 'large.txt': 'secret-free-padding'.repeat(200) },
     }),
   );
-  h.store.run("INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-dev-1325','t-revise-1325','execution',1,1,'2026-11-24T09:01:00Z','running','{}','{}','dev')");
+  await seed(h.store, "INSERT INTO task_runs(id,task_id,kind,attempt,revision,started_at,status,context_snapshot,config_snapshot,role) VALUES('run-dev-1325','t-revise-1325','execution',1,1,'2026-11-24T09:01:00Z','running','{}','{}','dev')");
 
   // Queued task.request targeting non-bot PR #1400 + a malformed-input sibling row
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,input,phase,created_at,updated_at) VALUES('t-queued-1400','101','task.request','queued','P2','Check PR',1400,?,'queued','2026-11-24T09:02:00Z','2026-11-24T09:02:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,object_number,input,phase,created_at,updated_at) VALUES('t-queued-1400','101','task.request','queued','P2','Check PR',1400,?,'queued','2026-11-24T09:02:00Z','2026-11-24T09:02:00Z')",
     JSON.stringify({ target: { type: 'pr', number: 1400 } }),
   );
-  h.store.run(
-    "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,input,phase,created_at,updated_at) VALUES('t-bad-input','101','task.request','queued','P2','Broken json','{malformed','queued','2026-11-24T09:03:00Z','2026-11-24T09:03:00Z')",
+  await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,priority,summary,input,phase,created_at,updated_at) VALUES('t-bad-input','101','task.request','queued','P2','Broken json','{malformed','queued','2026-11-24T09:03:00Z','2026-11-24T09:03:00Z')",
   );
 
   // 1. Task detail API returns lightweight `target` (never raw `input`) + pre-push `external.pull_request` + root `external.issue`
