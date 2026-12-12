@@ -59,6 +59,8 @@ export const SKILL_PROMOTION_MAX_COST_RATIO = 2;
 export interface SkillPromotionArmEvidence {
   scored: number;
   failed: number;
+  /** Validation rows with no usable contract (`skipped`, unscored): the gate refuses them. */
+  skipped: number;
   /** Mean weight-normalized score over the arm's scored validation tasks; null when nothing scored. */
   valid: number | null;
   /** Summed known cost of the arm's validation-split calls; null when any call's cost is unknown. */
@@ -99,8 +101,9 @@ export type SkillPromotionGateVerdict =
  * environment value can reach the verdict. The rules, in order:
  *
  *  1. `gate_not_grounded` — the pairing is not `completed`, or either arm failed a validation task,
- *     or either arm scored nothing: the evidence is incomplete, so no promotion can be grounded in
- *     it (the validation split is the gate's split by doctrine);
+ *     left one unscored (`skipped`: no usable contract) or scored nothing: the evidence is
+ *     incomplete, so no promotion can be grounded in it (the validation split is the gate's split
+ *     by doctrine);
  *  2. `gate_no_improvement` — the candidate's `valid` is not strictly greater than the baseline's;
  *     equality is a rejection, a tie never promotes;
  *  3. `gate_cost_unknown` — either arm has validation calls whose cost could not be metered;
@@ -113,7 +116,8 @@ export function skillPromotionGate(input: SkillPromotionGateInput): SkillPromoti
   const valids = { baseline_valid: input.baseline.valid, candidate_valid: input.candidate.valid };
   const grounded = input.pairing_status === 'completed'
     && input.baseline.valid !== null && input.candidate.valid !== null
-    && input.baseline.failed === 0 && input.candidate.failed === 0;
+    && input.baseline.failed === 0 && input.candidate.failed === 0
+    && input.baseline.skipped === 0 && input.candidate.skipped === 0;
   if (!grounded) return { verdict: 'reject', reason: 'gate_not_grounded', ...valids, ...costs };
   if (input.candidate.valid! <= input.baseline.valid!) {
     return { verdict: 'reject', reason: 'gate_no_improvement', ...valids, ...costs };
@@ -140,14 +144,16 @@ function promotionArmEvidence(store: Store, evalId: string, arm: 'baseline' | 'c
   const counters = store.get(
     `SELECT sum(CASE WHEN status='scored' THEN 1 ELSE 0 END) AS scored,
       sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
+      sum(CASE WHEN status='skipped' THEN 1 ELSE 0 END) AS skipped,
       coalesce(sum(CASE WHEN status='scored' THEN score ELSE 0 END),0) AS score_sum
      FROM skill_candidate_eval_results WHERE eval_id=? AND arm=? AND split='validation'`,
     evalId, arm,
   )!;
   const scored = Number(counters.scored ?? 0);
   const failed = Number(counters.failed ?? 0);
+  const skipped = Number(counters.skipped ?? 0);
   const scoreSum = Number(counters.score_sum ?? 0);
-  const { valid } = evalRunAggregates({ total: scored + failed, scored, skipped: 0, failed, scoreSum });
+  const { valid } = evalRunAggregates({ total: scored + failed + skipped, scored, skipped, failed, scoreSum });
   const usage = store.get(
     `SELECT count(*) AS calls, sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) AS unknown_cost, sum(cost) AS cost
      FROM skill_candidate_eval_usage
@@ -157,7 +163,7 @@ function promotionArmEvidence(store: Store, evalId: string, arm: 'baseline' | 'c
   )!;
   const calls = Number(usage.calls ?? 0);
   const unknown = Number(usage.unknown_cost ?? 0);
-  return { scored, failed, valid, cost: calls > 0 && unknown === 0 ? Number(usage.cost) : null };
+  return { scored, failed, skipped, valid, cost: calls > 0 && unknown === 0 ? Number(usage.cost) : null };
 }
 
 function readPromotionEvidence(store: Store, evalId: string): SkillPromotionGateInput {

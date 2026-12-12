@@ -117,8 +117,8 @@ function seedGatePassingEvidence(store, candidateId, skillId, { evalId = 'eval-1
 
 const grounded = (baselinePatch = {}, candidatePatch = {}, pairingStatus = 'completed') => ({
   pairing_status: pairingStatus,
-  baseline: { scored: 2, failed: 0, valid: 0.625, cost: 0.00105, ...baselinePatch },
-  candidate: { scored: 2, failed: 0, valid: 1.0, cost: 0.00129, ...candidatePatch },
+  baseline: { scored: 2, failed: 0, skipped: 0, valid: 0.625, cost: 0.00105, ...baselinePatch },
+  candidate: { scored: 2, failed: 0, skipped: 0, valid: 1.0, cost: 0.00129, ...candidatePatch },
 });
 
 const near = (value, expected, epsilon = 1e-12) => Math.abs(value - expected) < epsilon;
@@ -145,7 +145,7 @@ test('a tie never promotes and a regression never promotes: only strictly greate
   assert.equal(regression.reason, 'gate_no_improvement');
 });
 
-test('ungrounded evidence fails closed: incomplete pairing, failed task or empty arm', () => {
+test('ungrounded evidence fails closed: incomplete pairing, failed, skipped or empty arm', () => {
   for (const status of ['pending', 'running', 'failed', 'cancelled']) {
     const verdict = skillPromotionGate(grounded({}, {}, status));
     assert.equal(verdict.verdict, 'reject', `${status} pairing must never promote`);
@@ -155,6 +155,13 @@ test('ungrounded evidence fails closed: incomplete pairing, failed task or empty
   assert.equal(baselineFailed.reason, 'gate_not_grounded');
   const candidateFailed = skillPromotionGate(grounded({}, { failed: 1 }));
   assert.equal(candidateFailed.reason, 'gate_not_grounded');
+  // A skipped validation row (no usable contract) is an unscored task: the evidence is incomplete
+  // and the gate refuses to ground a promotion over it.
+  const baselineSkipped = skillPromotionGate(grounded({ skipped: 1 }));
+  assert.equal(baselineSkipped.verdict, 'reject');
+  assert.equal(baselineSkipped.reason, 'gate_not_grounded');
+  const candidateSkipped = skillPromotionGate(grounded({}, { skipped: 1 }));
+  assert.equal(candidateSkipped.reason, 'gate_not_grounded');
   const emptyArm = skillPromotionGate(grounded({ valid: null, scored: 0 }));
   assert.equal(emptyArm.reason, 'gate_not_grounded');
 });
@@ -205,6 +212,35 @@ test('the verdict is recomputed from the stored per-task rows, never the summary
   );
   assert.equal(tampered.store.get("SELECT status FROM skill_candidates WHERE id=?", tampered.candidate.id).status, 'evaluating');
   assert.equal(tampered.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', tampered.skillId).n, 1);
+});
+
+test('a skipped validation row leaves the evidence incomplete: no promotion grounds over unscored tasks', async t => {
+  const { store, skillId, candidate } = await evaluatingCandidate(t);
+  seedGatePassingEvidence(store, candidate.id, skillId);
+  // One contract-less validation task: both arms store a skipped row (and no usage) while the
+  // pairing still completes and its summary columns claim a clean improving outcome.
+  insertResult(store, 'eval-1', 'v3', 'baseline', { status: 'skipped' });
+  insertResult(store, 'eval-1', 'v3', 'candidate', { status: 'skipped' });
+  store.run("UPDATE skill_candidate_evals SET tasks_total=3, baseline_valid=0.625, candidate_valid=1.0 WHERE id='eval-1'");
+  assert.throws(
+    () => promoteSkillCandidate(store, '101', skillId, candidate.id, { eval_id: 'eval-1' }, 'admin'),
+    error => error instanceof HttpError && error.code === 'skill_promotion_gate_failed'
+      && error.detail?.reason === 'gate_not_grounded',
+  );
+  assert.equal(store.get('SELECT status FROM skill_candidates WHERE id=?', candidate.id).status, 'evaluating');
+  assert.equal(store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', skillId).n, 1);
+
+  // The same pairing with every validation task scored promotes unchanged: only unscored rows
+  // close the gate, never the roster's shape itself.
+  const scored = await evaluatingCandidate(t);
+  seedGatePassingEvidence(scored.store, scored.candidate.id, scored.skillId);
+  insertResult(scored.store, 'eval-1', 'v3', 'baseline', { score: 0.5 });
+  insertResult(scored.store, 'eval-1', 'v3', 'candidate', { score: 1.0 });
+  insertUsage(scored.store, 'eval-1', 'v3', 'baseline', 525e-6);
+  insertUsage(scored.store, 'eval-1', 'v3', 'candidate', 645e-6);
+  const promoted = promoteSkillCandidate(scored.store, '101', scored.skillId, scored.candidate.id, { eval_id: 'eval-1' }, 'admin');
+  assert.equal(promoted.candidate.status, 'promoted');
+  assert.equal(promoted.promotion.gate.verdict, 'promote');
 });
 
 test('promotion materializes the proposal as the next immutable version with a complete trail', async t => {

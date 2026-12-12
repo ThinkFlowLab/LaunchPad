@@ -321,6 +321,38 @@ test('the gate rejects train-only evidence, ties and unmetered costs; summary co
   assert.equal(expensive.store.get("SELECT status FROM skill_candidates WHERE id=?", expensiveCandidate.id).status, 'evaluating');
 });
 
+test('a contract-less validation task leaves the pairing ungrounded: skipped rows fail the gate closed', async t => {
+  const fx = await promotionFixture(t);
+  const set = await seedPromotionBank(fx);
+  // One more validation task with no usable contract (no checks): the pairing executes it as a
+  // skipped row on each arm without spending an upstream call, and still completes.
+  await fx.callEvalApi('POST', `/api/eval/sets/${set.id}/tasks`, {
+    split: 'validation', title: 'No contract here either', prompt: 'Write the handover note', expected: { verdict: 'complete' },
+  });
+  routePromotion(fx);
+  const { candidate, pairing } = await evaluatedCandidate(fx, { set });
+  assert.equal(pairing.status, 'completed');
+  assert.equal(
+    fx.store.get("SELECT count(*) n FROM skill_candidate_eval_results WHERE eval_id=? AND split='validation' AND status='skipped'", pairing.id).n,
+    2, 'both arms stored exactly one skipped row for the contract-less validation task',
+  );
+  assert.equal(fx.upstream.requests.filter(request => request.body?.messages?.[0]?.content?.includes('Write the handover note')).length, 0,
+    'a contract-less task must never reach the upstream');
+
+  const error = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'promote'), { eval_id: pairing.id });
+  assert.equal(error.status, 409);
+  assert.equal(error.code, 'skill_promotion_gate_failed');
+  assert.equal(error.detail.reason, 'gate_not_grounded');
+  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'evaluating');
+  assert.equal(fx.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId).n, 1);
+
+  // The verdict stays recomputed from the rows: lying summary columns cannot ground it either.
+  fx.store.run('UPDATE skill_candidate_evals SET baseline_valid=0.0, candidate_valid=1.0 WHERE id=?', pairing.id);
+  const tampered = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'promote'), { eval_id: pairing.id });
+  assert.equal(tampered.code, 'skill_promotion_gate_failed');
+  assert.equal(tampered.detail.reason, 'gate_not_grounded');
+});
+
 test('rejection resolves an evaluating candidate without consulting the gate', async t => {
   const fx = await promotionFixture(t);
   const set = await seedPromotionBank(fx);
