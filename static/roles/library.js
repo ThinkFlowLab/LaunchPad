@@ -100,6 +100,12 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
     try {
       const res = await api(`/api/repositories/${repoId}/skills/${encodeURIComponent(skillId)}${qs}`);
       if (!access.live() || ui.detailKey !== key) return;
+      if (!res || !res.skill || !res.version) {
+        ui.detailLoading = false;
+        ui.detailError = '返回数据不完整，无法显示 Skill 详情。';
+        redraw();
+        return;
+      }
       ui.detail = res;
       ui.selectedVersion = res.version.version;
       const paths = (res.version.files || []).map(f => f.path);
@@ -398,7 +404,7 @@ function roleSkillLibraryWorkspace(state, redraw, access) {
       panel.append(note('选择左侧任意 Skill 查看其版本与文件，或点击上方按钮新建／导入 Skill。'));
     } else {
       const targetKey = `${summary.id}@${ui.selectedVersion ?? 'latest'}`;
-      if ((!ui.detail || ui.detail.skill.id !== summary.id || (ui.selectedVersion && ui.detail.version.version !== ui.selectedVersion)) && !ui.detailLoading && !ui.detailError) {
+      if ((!ui.detail || ui.detail.skill?.id !== summary.id || (ui.selectedVersion && ui.detail.version?.version !== ui.selectedVersion)) && !ui.detailLoading && !ui.detailError) {
         void loadDetail(summary.id, ui.selectedVersion);
       }
 

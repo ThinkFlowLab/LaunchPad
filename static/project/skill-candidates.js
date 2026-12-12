@@ -13,7 +13,7 @@ function skillCandidatesUiEnabled() {
 // Readable Chinese copy for the error codes the candidate API actually answers with
 // (src/roles/skill-candidates.ts). Unknown codes fall through to the shared technical text.
 const skillCandidateErrorMessages = {
-  skill_candidates_disabled: '技能候选功能当前处于关闭状态：请先在本页「管控与状态」中开启',
+  skill_candidates_disabled: '技能候选功能当前处于关闭状态：请先在「角色与工作流 → 技能」底部「高级 · 实验性功能」中开启',
   skill_candidate_invalid_scope: '提案路径越界：文件必须全部落在该技能自己的 .agents/skills/<slug>/ 目录内（平台源码、其他技能、评测资产与 .github/ 一律拒绝）',
   invalid_skill_files: '提案文件不合法：至少需要一个文件',
   invalid_skill_file: '提案文件不合法：请核对路径与内容',
@@ -109,7 +109,7 @@ function adminSkillCandidatesFlagCard() {
     }
   }, enabled ? 'quiet destructive' : 'btn-primary');
   actions.append(toggleBtn);
-  if (enabled) actions.append(consoleLink(`#/projects/${id}/admin?tab=skill-candidates`, '打开技能候选页签', '同一设置页中的技能候选页签'));
+  if (enabled) actions.append(consoleLink(`#/projects/${id}/roles?tab=skill-candidates`, '打开技能候选页签', '角色与工作流中的技能候选页签'));
   host.append(actions, feedback, errLine);
   return host;
 }
@@ -141,7 +141,7 @@ function adminSkillCandidatesTab(repositoryId) {
 // the skill a candidate targets: one candidate always targets exactly one skill.
 function skillCandidatePickerCard(repositoryId, hooks) {
   const target = current, token = renderToken;
-  const live = () => current === target && renderToken === token && current.section === 'admin';
+  const live = () => current === target && renderToken === token && current.section === 'roles';
   const host = card('选择目标技能');
   host.dataset.testid = 'admin-skill-candidate-picker';
   const body = element('div', '');
@@ -178,7 +178,7 @@ function skillCandidatePickerCard(repositoryId, hooks) {
 
 function skillCandidatesCard(repositoryId, skillId) {
   const target = current, token = renderToken;
-  const live = () => current === target && renderToken === token && current.section === 'admin';
+  const live = () => current === target && renderToken === token && current.section === 'roles';
   const host = card('技能候选');
   host.dataset.testid = 'admin-skill-candidates-list';
   const body = element('div', '');

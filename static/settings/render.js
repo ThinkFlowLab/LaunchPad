@@ -1,24 +1,48 @@
 async function renderSettings(request) {
-  // #1555 Slice 4: Global Settings is strictly super-admin-only. Never render or issue global reads for other roles.
-  if (typeof me === 'object' && me && me.role !== 'super_admin') {
-    $('settings-panel')?.replaceChildren();
-    return;
-  }
-  // Named apart from the page's own route(): the error card's 重新加载 asks the page to redraw this address.
   const address = settingsRoute(), section = address.section, activeNav = section === 'onboarding' ? 'access' : section;
   const nav = element('nav', '', 'project-nav'), content = element('div', '', 'project-content'), body = element('div', '', 'project-body settings-body');
-  nav.setAttribute('aria-label', '全局设置类别');
+  nav.setAttribute('aria-label', t('nav.settings_categories'));
+  nav.dataset.testid = 'settings-nav';
   const groups = visibleSettingsGroups();
   for (const [groupTitle, items] of groups) {
     if (groups.length > 1) nav.append(element('p', groupTitle, 'console-nav-label'));
     for (const [key, caption] of items) {
       const item = element('a', caption); item.href = '#/settings/' + key;
+      item.dataset.testid = `settings-nav-${key}`;
       if (key === activeNav) item.setAttribute('aria-current', 'page');
       nav.append(item);
     }
   }
-  const isProjectsList = section === 'projects' && (!address.id || /^(list|hidden)\.\d+$/.test(address.id));
-  const showSubtabs = Object.hasOwn(settingsSubTabDefs, section) && (!address.id || isProjectsList);
+
+  const forbiddenDetail = !isSuperAdminUser() && (
+    (section === 'github' && ['accounts', 'installations'].includes(address.subtab))
+    || (section === 'organizations' && address.subtab === 'users')
+  );
+  // While background GitHub permission verification is in progress, allow org/repo app pages to ask their own server endpoints.
+  const verifyingOrgApps = Boolean(me?.github_verification) && (section === 'feishu' || (section === 'github' && address.subtab === 'org-apps'));
+  if ((!canAccessSettingsSection(section) && !verifyingOrgApps) || forbiddenDetail) {
+    $('count').textContent = '';
+    const box = consoleState('无权访问此系统设置', '当前账号没有管理该系统设置项的权限。你可以切换到左侧可用的系统设置分类，或返回项目列表。', { tone: 'error' });
+    box.dataset.testid = 'settings-forbidden';
+    const actions = element('div', '', 'actions console-state-actions');
+    const firstAllowed = visibleSettingsSections()[0]?.[0];
+    if (firstAllowed) {
+      const goAllowed = element('a', '前往可用系统设置', 'button-link btn-primary');
+      goAllowed.href = '#/settings/' + firstAllowed;
+      actions.append(goAllowed);
+    }
+    const backProjects = element('a', '返回项目列表', 'button-link btn-secondary');
+    backProjects.href = '#/projects';
+    actions.append(backProjects);
+    box.append(actions);
+    content.append(box);
+    body.append(nav, content);
+    $('settings-panel').replaceChildren(body);
+    if (typeof syncConsoleShell === 'function') syncConsoleShell();
+    return;
+  }
+
+  const showSubtabs = Object.hasOwn(settingsSubTabDefs, section) && !address.id;
   const subtabs = showSubtabs ? settingsSubTabs(section, address.subtab) : null;
   // The categories are drawn at once; the chosen category's cards follow when their data arrives.
   $('count').textContent = '';
@@ -26,7 +50,7 @@ async function renderSettings(request) {
   body.append(nav, content);
   $('settings-panel').replaceChildren(body);
   if (typeof syncConsoleShell === 'function') syncConsoleShell();
-  if (typeof refreshFeedbackNavBadge === 'function' && !(section === 'operations' && address.subtab === 'feedback')) {
+  if (isSuperAdminUser() && typeof refreshFeedbackNavBadge === 'function' && section !== 'feedback') {
     void refreshFeedbackNavBadge(request);
   }
   // The hash may only choose among declared sections: never reach the prototype chain.
@@ -46,8 +70,7 @@ async function renderSettings(request) {
   content.replaceChildren(...(subtabs ? [subtabs] : []), ...cards);
 }
 
-// #1555 Slice 4: Personal Settings -> Storage (#/storage) for every role. Renders project-level storage into
-// #storage-panel without mounting #settings-panel, Global Settings navigation, or platform-operations-only cards.
+// Compatibility fallback when invoked directly (normal navigation redirects #/storage -> #/settings/storage).
 async function renderPersonalStorage(request) {
   const panel = $('storage-panel');
   if (!panel) return;

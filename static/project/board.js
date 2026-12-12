@@ -1,4 +1,4 @@
-// Project Settings → 成员与集成 → 公开看板 (#/projects/:id/members?tab=board).
+// Project Settings → 接入与对外 → 公开看板 (#/projects/:id/integrations?tab=board).
 // Manages public board visibility (project_admin with config.write / super_admin), independent-origin status,
 // manual collection trigger, and project-level board configuration (title label, thresholds, branch lines,
 // internal contributors, built-in tabs).
@@ -29,7 +29,7 @@ const projectBoardErrorHints = {
   at_least_one_tab_required: '至少需要保留 1 个显示的内置页签。',
   invalid_builtin_tabs: '内置页签配置无效，请刷新页面后重试。',
   board_not_enabled: '公开看板尚未开启，请先开启公开看板后再触发采集。',
-  board_origin_required: '需先由超级管理员在「全局设置 → 公网与外部接入」配置公开看板独立域名后才能使用公开看板。',
+  board_origin_required: '需先由超级管理员在「系统设置 → 公网与外部接入」配置公开看板独立域名后才能使用公开看板。',
   invalid_board_enabled: '公开状态参数无效，请刷新页面后重试。',
   repository_not_installed: '该仓库当前不在安装范围内，无法修改公开状态。',
   capability_forbidden: '只有超级管理员或本项目管理员可以修改看板配置。',
@@ -80,7 +80,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
   const id = String(target.id);
   const token = renderToken;
   const host = element('div', '', 'project-board-page');
-  const live = () => current === target && renderToken === token && ['board', 'members'].includes(current.section) && host.isConnected !== false;
+  const live = () => current === target && renderToken === token && ['board', 'integrations'].includes(current.section) && host.isConnected !== false;
   let loadSeq = 0;
 
   const load = async (flashText = '') => {
@@ -123,6 +123,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
 
     // Card 1: Public visibility, independent origin status, direct URL & manual collect.
     const statusCard = card('公开状态与访问入口', 'h2');
+    statusCard.dataset.testid = 'project-board-visibility';
     const stateText = !board.enabled
       ? '未公开'
       : board.state === 'origin_required'
@@ -158,7 +159,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
           : '未配置独立看板域名（需先由超级管理员配置独立公开看板域名后才能开启或使用公开看板）。',
       );
       if (superAdmin) {
-        const accessLink = element('a', '前往「全局设置 → 公网与外部接入」配置');
+        const accessLink = element('a', '前往「系统设置 → 公网与外部接入」配置');
         accessLink.href = '#/settings/access';
         wrap.append(' ', accessLink);
       }
@@ -212,7 +213,7 @@ function projectBoardSection({ showVisibilityToggle = false } = {}) {
       if (board.installed !== true) toggleBtn.title = '仓库当前不在 GitHub App 安装范围内';
       else if (!board.enabled && !origin.origin) {
         toggleBtn.title = isSuperAdminUser()
-          ? '需先在「全局设置 → 公网与外部接入」配置公开看板独立域名'
+          ? '需先在「系统设置 → 公网与外部接入」配置公开看板独立域名'
           : '需先由超级管理员配置公开看板独立域名后才能开启';
       }
       statusActions.append(toggleBtn);

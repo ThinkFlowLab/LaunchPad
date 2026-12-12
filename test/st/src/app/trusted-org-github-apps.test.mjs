@@ -374,7 +374,7 @@ test('trusted organization self-service Manifest & manual GitHub App creation ve
   mockState.manifestOwnerId = 10;
   const cbOk = await fetch(`${h.admin}/onboarding/github/callback?code=code-good-owner&state=${stateSuccess}`, { redirect: 'manual' });
   assert.equal(cbOk.status, 303);
-  assert.equal(cbOk.headers.get('location'), `/#/identity/github-apps/${prepUser.value.account_id}?created=1`);
+  assert.equal(cbOk.headers.get('location'), `/#/settings/github/org-apps/${prepUser.value.account_id}?created=1`);
   const createdRow = h.store.get('SELECT * FROM accounts WHERE id=?', prepUser.value.account_id);
   assert.equal(String(createdRow.scope_owner_id), '10');
   assert.equal(String(createdRow.created_by), loginAdmin.result.principal_id);

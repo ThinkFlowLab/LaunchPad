@@ -56,7 +56,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_PORT` | `8791` | 业务端口的宿主机映射端口 |
 | `BOT_BIND_ADDRESS` | `127.0.0.1` | 宿主机绑定地址；反向代理在另一台机器时才改为 `0.0.0.0` 并配防火墙 |
 | `BOT_PUBLIC_ORIGIN` | 空 | 统一公网 HTTPS 入口（如 `https://bot.example.com`，不含路径）；同时作为合法写 Origin |
-| `BOT_PUBLIC_BOARD_ORIGIN` | 空 | 独立公开看板 HTTPS 入口（如 `https://boards.example.com`，主机名须与 `BOT_PUBLIC_ORIGIN` 严格不同；本地测试允许 `http://localhost` / `http://127.0.0.1`），实现公开看板与控制台跨 Origin 隔离；公开看板**必须**配置独立域名才能启用（不再回退控制台域名）；控制台「全局设置 → 公网与外部接入」保存的已验证地址优先于该环境变量 |
+| `BOT_PUBLIC_BOARD_ORIGIN` | 空 | 独立公开看板 HTTPS 入口（如 `https://boards.example.com`，主机名须与 `BOT_PUBLIC_ORIGIN` 严格不同；本地测试允许 `http://localhost` / `http://127.0.0.1`），实现公开看板与控制台跨 Origin 隔离；公开看板**必须**配置独立域名才能启用（不再回退控制台域名）；控制台「系统设置 → 公网与外部接入」保存的已验证地址优先于该环境变量 |
 | `BOT_COOKIE_SECURE` | `false` | 设为 `true` 强制 Secure Cookie（经 HTTPS 访问也会自动启用） |
 | `BOT_PROJECT_EGRESS` | `true` | 设为 `false` 关闭项目电脑默认外网出口 |
 | `BOT_COMMAND_TIMEOUT_MAX_SECONDS` | `600` | 模型命令显式超时的统一上限（秒，1–2147363） |
@@ -81,7 +81,7 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_AGENT_TOOLS_AUTO_INSTALL` | `1` | 设为 `0` 关闭控制面启动时后台自动安装工具卷默认版本（仅由 `src/main.ts` 触发；设为 `0` 后仍可在控制台按 Agent 手动安装） |
 | `BOT_HOST_STORAGE_DIR` | 空 | 可选宿主机整机磁盘采样目录（配合 `scripts/host-storage.py` 定时写入） |
 | `BOT_SQLITE_SYNCHRONOUS` | `NORMAL` | SQLite WAL 同步级别（默认 `NORMAL` 兼顾崩溃一致性与云盘 IOPS；设为 `FULL` 强制每次提交 `fdatasync`） |
-| `BOT_STORAGE_SCAN_TIME` / `BOT_STORAGE_SCAN_TIMEZONE` | `04:00` / `Asia/Shanghai` | 后台磁盘扫描（控制面与 manager 目录 `du`、项目工作卷 `du`、Docker `/system/df`）每日一次的默认触发时间（24 小时制 `HH:MM`）与 IANA 时区；亦可在控制台「全局设置 → 系统运维 → 磁盘扫描计划」动态修改并持久化（控制台配置优先于环境变量） |
+| `BOT_STORAGE_SCAN_TIME` / `BOT_STORAGE_SCAN_TIMEZONE` | `04:00` / `Asia/Shanghai` | 后台磁盘扫描（控制面与 manager 目录 `du`、项目工作卷 `du`、Docker `/system/df`）每日一次的默认触发时间（24 小时制 `HH:MM`）与 IANA 时区；亦可在控制台「系统设置 → 存储与清理」动态修改并持久化（控制台配置优先于环境变量） |
 | `BOT_GITHUB_API_URL` | `https://api.github.com` | GitHub API 地址 |
 | `BOT_GITHUB_WRITE_INTERVAL_MS` / `BOT_GITHUB_WRITES_PER_MINUTE` / `BOT_GITHUB_WRITES_PER_HOUR` | `1500` / `30` / `250` | 平台级 GitHub 写请求串行最小间隔（毫秒）及每分钟/每小时写入软上限（遵循 GitHub Secondary Rate Limit 建议；设为 `0` 关闭对应限制） |
 | `BOT_GITHUB_POINTS_PER_MINUTE` / `BOT_GITHUB_READ_CONCURRENCY` / `BOT_GITHUB_PACER_MAX_WAIT_MS` | `450` / `4` / `20000` | 平台级 GitHub 每分钟积分软上限（写 5 分 / 读 1 分）、单桶读请求最大并发与排队内等待上限（超时转任务 `retry_wait` 释放槽位） |
@@ -179,7 +179,7 @@ docker compose up -d
 
 单机部署默认自动启用内置 `local` 节点，零额外配置即可开箱即用。需要横向扩展多台 Linux Docker 算力主机时，可在控制面保持单点的前提下接入多个远端 `node-agent` 节点（无需 Kubernetes，也绝不暴露任何 Docker TCP 端口）：
 
-1. **签发一次性配对令牌**：超级管理员在控制台「全局设置 → 计算节点」（`#/settings/compute-nodes`）填写节点名称、可选调度标签与令牌有效期，获取一次性 `bnode_...` 配对令牌与启动命令。
+1. **签发一次性配对令牌**：超级管理员在控制台「系统设置 → 计算节点与 SSH」（`#/settings/nodes`，旧 `#/settings/compute-nodes` 兼容跳转）填写节点名称、可选调度标签与令牌有效期，获取一次性 `bnode_...` 配对令牌与启动命令。
 2. **启动远端节点**：在目标 Linux Docker 主机使用 [`docker/compose.node.yaml`](../../docker/compose.node.yaml) 启动（直接复用已发布的 `bot-computer-manager:${BOT_IMAGE_TAG}` 与 `bot-project-computer:${BOT_IMAGE_TAG}` 镜像）：
 
 ```sh
@@ -207,7 +207,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 目标主机位于私网、NAT 后或为非 Linux / 无 Docker 设备（如 macOS、Windows、ARM 开发板）时，可使用随 `bot-control-plane` 镜像多阶段编译内置的零依赖纯 Go 单二进制 `bot-ssh-relay` 建立反向 SSH 中转通道：
 
 - **免登录静态分发**：控制面直接提供 5 个平台的静态二进制下载（`GET /relay/download/<platform>`，白名单覆盖 `linux-amd64`、`linux-arm64`、`darwin-amd64`、`darwin-arm64`、`windows-amd64`）与 `GET /relay/checksums.txt`；下载不含任何凭据，认证完全由一次性配对令牌（`bnode_...`）与本机持久化 Ed25519 私钥（默认 `~/.bot-ssh-relay/state.json`，不保存明文配对令牌；Linux/macOS 以 `0600` 权限落盘，Windows 自动配置仅当前用户与 `SYSTEM` 可访问的受保护文件 DACL，不依赖 POSIX 权限位或 DPAPI）完成。
-- **一键后台启动、日志与生命周期管理**：在「全局设置 → SSH 远程主机」填写中转名称、要连接的机器（本机或局域网其他机器）、运行方式（后台持续运行 / 前台调试）与日志路径后点击「生成完整运行命令」（或在「计算节点」重签令牌），控制台自动生成对应平台的完整下载校验与运行命令。命令默认将二进制原子安装至 `~/.bot-ssh-relay/bot-ssh-relay`（Windows 按节点隔离为 `$HOME\.bot-ssh-relay\nodes\<node-id>\bot-ssh-relay.exe`，避免同机多中转并存时可执行文件占用冲突）、核对 SHA-256 摘要（优先校验控制面固定哈希，未内置时拉取 `/relay/checksums.txt`）、通过 `BOT_NODE_PAIRING_TOKEN` 环境变量传入一次性令牌（读取后立即清出进程环境，不进入 `argv` 或落盘），并调用 `bot-ssh-relay start` 在后台脱离终端持续守护运行。客户端原生支持子命令：`start`（后台守护，先同步完成首次配对并将 `allow_targets`/`allow_cidrs`/`no_default_loopback`/`log_file` 持久化到按节点隔离的 `state.json`，再拉起脱离终端的子进程写入自动 10 MiB 轮转的私密日志文件）、`stop`（优雅停止后台进程并清理 PID 文件）、`restart`（停止并按持久化配置原地重启，无需重复传递白名单参数；同控制面重签配对令牌或离线重连省略白名单/日志参数时同样保留 `state.json` 中已持久化的转发策略与自定义日志路径，且有状态重连时 `state.json` 优先于继承的 `BOT_CENTER_URL`/`BOT_RELAY_*` 环境变量；如需变更或恢复默认策略，可通过 `--add-allow-target`、`--clear-allow-targets`、`--clear-allow-cidrs`、`--no-default-loopback=false`、`--default-log-file` 显式应用或重置）、`status`（输出运行态、PID、节点与日志路径）、`logs`（默认按 `state.json` 持久化日志路径输出最近日志）与 `run`（前台调试运行，兼容旧版直接传参调用；其策略参数仅作用于当前前台会话、不写入 `state.json`，如需持久化变更请使用 `start` / `restart`）。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
+- **一键后台启动、日志与生命周期管理**：在「系统设置 → 计算节点与 SSH → SSH 远程主机」填写中转名称、要连接的机器（本机或局域网其他机器）、运行方式（后台持续运行 / 前台调试）与日志路径后点击「生成完整运行命令」（或在「计算节点」重签令牌），控制台自动生成对应平台的完整下载校验与运行命令。命令默认将二进制原子安装至 `~/.bot-ssh-relay/bot-ssh-relay`（Windows 按节点隔离为 `$HOME\.bot-ssh-relay\nodes\<node-id>\bot-ssh-relay.exe`，避免同机多中转并存时可执行文件占用冲突）、核对 SHA-256 摘要（优先校验控制面固定哈希，未内置时拉取 `/relay/checksums.txt`）、通过 `BOT_NODE_PAIRING_TOKEN` 环境变量传入一次性令牌（读取后立即清出进程环境，不进入 `argv` 或落盘），并调用 `bot-ssh-relay start` 在后台脱离终端持续守护运行。客户端原生支持子命令：`start`（后台守护，先同步完成首次配对并将 `allow_targets`/`allow_cidrs`/`no_default_loopback`/`log_file` 持久化到按节点隔离的 `state.json`，再拉起脱离终端的子进程写入自动 10 MiB 轮转的私密日志文件）、`stop`（优雅停止后台进程并清理 PID 文件）、`restart`（停止并按持久化配置原地重启，无需重复传递白名单参数；同控制面重签配对令牌或离线重连省略白名单/日志参数时同样保留 `state.json` 中已持久化的转发策略与自定义日志路径，且有状态重连时 `state.json` 优先于继承的 `BOT_CENTER_URL`/`BOT_RELAY_*` 环境变量；如需变更或恢复默认策略，可通过 `--add-allow-target`、`--clear-allow-targets`、`--clear-allow-cidrs`、`--no-default-loopback=false`、`--default-log-file` 显式应用或重置）、`status`（输出运行态、PID、节点与日志路径）、`logs`（默认按 `state.json` 持久化日志路径输出最近日志）与 `run`（前台调试运行，兼容旧版直接传参调用；其策略参数仅作用于当前前台会话、不写入 `state.json`，如需持久化变更请使用 `start` / `restart`）。客户端主动向控制面发起出站 WebSocket（`/cluster/nodes/ws`，`webhook` 入口网关按严格路径白名单透传 `Upgrade: websocket`），自动遵循标准 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` 环境变量。
 - **最小权限边界**：中转节点以 `driver = 'relay'` 注册，不参与项目电脑或助手电脑调度，且服务端与客户端双向拒绝所有容器 RPC、文件同步、模型代理与操作派发请求；客户端默认白名单仅允许拨号本机回环 SSH（`127.0.0.1:22`、`[::1]:22`、`localhost:22`），如需转发到同局域网其他设备，显式附加 `--allow-target <host:port>` 或 `--allow-cidr <cidr>:<port>`（可用 `--no-default-loopback` 关闭默认回环规则）。节点被撤销后立即断开并退出（退出码 `3`），不无限重试。
 
 ### 标签发版与自动化部署（`release.yml`）
@@ -248,16 +248,16 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 
 - **停写一致备份**：备份前先停止 `bot` 和 `manager`，保持 `control.sqlite`、`trajectories/`、`webhook-bodies/`、`feedback/`、`caretaking/`、`channel-resources/`、`bot-keys`、`internal-keys`、`manager-data`、`assistant-homes` 与 `project-tools` 来自同一次停写（`sync-blobs/` 仅为可重建的同步暂存/CAS 缓存，无需单独依赖其恢复权威业务数据）。`webhook-bodies/` 与 `caretaking/` 均须与 `control.sqlite` 一起恢复：投递记录与仓库概览评估快照/目标定义在数据库内只保留轻量索引与路径哈希，只恢复数据库会导致快照校验失败。
 - **知识卷恢复（`note_move_uncertain`）**：若项目知识文件因异常移动进入 `note_move_uncertain` 只读保护，切勿手工删除 `.write-history` 里的 pending journal、改 file ID 或直接降级镜像。标准恢复步骤：① 停止该项目的任务派发、项目电脑与访问该卷的 manager 操作；② 对当前整个笔记卷（含 `.write-history`、历史索引与 blob）做只读备份；③ 选取移动前停写状态下生成的整卷备份，在同版 manager/runner 隔离环境中验证目录、正文与历史可读；④ 在停写状态下用验证过的完整备份替换原卷（备份后的新增改动对照第 ② 步通过正常保存接口补录）；⑤ 恢复同版服务并验证读正常后再开放写入。
-- **全局存储与按天数清理（「全局设置 → 存储」）**：超级管理员可查看整机/Launchpad/项目空间占比（含 `feedback/` 角色意见箱目录、`caretaking/` 仓库概览与看护目录、`sync-blobs/` 文件同步对象缓存目录与 `webhook-bodies/` Webhook 正文目录），配置轨迹文件、manager 重复正文（默认 2 天）、已完成/失败任务工作区（默认 1 天 / 7 天）、Webhook 正文、角色意见箱保留天数（`feedback_days`，默认永久保留，支持 1–3650 天，每日清理同步回收超过 1 小时的孤儿 `.json.gz`/`.tmp` 文件；`caretaking/` 同步随轨迹清理保留最新 60 次及受目标引用的快照并回收孤儿临时文件）以及 **项目知识 `.write-history` 保留策略**（默认每文件至少保留 50 个版本且保留最近 30 天，满足两者的并集并始终保留最新版本后安全清理孤立 blob）的保留参数，每日清理与「立即回收」亦会同步清理超龄的 `memory_consolidation_runs` 记录，以及 `sync_conflicts`（30 天 / 单范围 1000 条上限）、超龄暂存/缓存 `sync_blob_refs`、已过期/吊销 7 天以上的 `sync_tokens` 与 `sync-blobs/` 中无引用对象及残留 `.tmp-*` 文件（删除项目或清空助手 HOME 时亦自动级联清理对应同步记录与无引用缓存对象）；项目电脑区域同步列出各未结束任务当前持有的工作区目录数（区分在用与待清理目录），便于定位长时间循环的任务；飞书群聊与私聊记录的保留天数及手工清理在「飞书会话」页（`#/conversations`）按会话配置（仅超管），存储页做汇总展示。存储页同时为超级管理员提供「运行阻塞与慢查询」诊断卡片，展示只读 SQLite Worker 工作池实时状态、最近受界统计信息优化（`PRAGMA optimize`）时间、近 24 小时按整点滚动的事件循环阻塞（次数、累计阻塞秒数、最大/P95 阻塞、慢请求数）与主线程/Worker 慢 SQL 汇总及 Top 10 脱敏 SQL 指纹（不含任何参数值）。
-- **全平台夜间自动记忆整理（「全局设置 → 夜间记忆整理」）**：默认全平台开启（默认窗口 `02:00`–`05:00`、`Asia/Shanghai`，支持跨零点窗口，最大并发默认 `2`，范围 `1–8`），纯控制面内部后台运行且固定使用 Pi 后端，覆盖全部已启用项目 `../notes/`、已绑定群聊助手 `~/memory/` 与有权限个人管理助手 `~/memory/`，状态与运行记录保存在 `control.sqlite` 的 `memory_consolidation_state` / `memory_consolidation_runs` 表中；用量统一计入 `model_requests`，不进入用户定时任务，也不产生飞书消息或 GitHub 写入。
-- **Agent CLI 工具卷（「全局设置 → Agent CLI 工具卷」）**：仅超管可用，统一管理除内置 Pi 外的所有第三方容器 Agent（`Claude Code`、`Codex`、`iCode`、`WorkSwarm`）：
+- **全局存储与按天数清理（「系统设置 → 存储与清理」）**：超级管理员可查看整机/Launchpad/项目空间占比（含 `feedback/` 角色意见箱目录、`caretaking/` 仓库概览与看护目录、`sync-blobs/` 文件同步对象缓存目录与 `webhook-bodies/` Webhook 正文目录），配置轨迹文件、manager 重复正文（默认 2 天）、已完成/失败任务工作区（默认 1 天 / 7 天）、Webhook 正文、角色意见箱保留天数（`feedback_days`，默认永久保留，支持 1–3650 天，每日清理同步回收超过 1 小时的孤儿 `.json.gz`/`.tmp` 文件；`caretaking/` 同步随轨迹清理保留最新 60 次及受目标引用的快照并回收孤儿临时文件）以及 **项目知识 `.write-history` 保留策略**（默认每文件至少保留 50 个版本且保留最近 30 天，满足两者的并集并始终保留最新版本后安全清理孤立 blob）的保留参数，每日清理与「立即回收」亦会同步清理超龄的 `memory_consolidation_runs` 记录，以及 `sync_conflicts`（30 天 / 单范围 1000 条上限）、超龄暂存/缓存 `sync_blob_refs`、已过期/吊销 7 天以上的 `sync_tokens` 与 `sync-blobs/` 中无引用对象及残留 `.tmp-*` 文件（删除项目或清空助手 HOME 时亦自动级联清理对应同步记录与无引用缓存对象）；项目电脑区域同步列出各未结束任务当前持有的工作区目录数（区分在用与待清理目录），便于定位长时间循环的任务；飞书群聊与私聊记录的保留天数及手工清理在「飞书会话」页（`#/conversations`）按会话配置（仅超管），存储页做汇总展示。存储页同时为超级管理员提供「运行阻塞与慢查询」诊断卡片，展示只读 SQLite Worker 工作池实时状态、最近受界统计信息优化（`PRAGMA optimize`）时间、近 24 小时按整点滚动的事件循环阻塞（次数、累计阻塞秒数、最大/P95 阻塞、慢请求数）与主线程/Worker 慢 SQL 汇总及 Top 10 脱敏 SQL 指纹（不含任何参数值）。
+- **全平台夜间自动记忆整理（「系统设置 → 平台助手与记忆 → 夜间记忆整理」）**：默认全平台开启（默认窗口 `02:00`–`05:00`、`Asia/Shanghai`，支持跨零点窗口，最大并发默认 `2`，范围 `1–8`），纯控制面内部后台运行且固定使用 Pi 后端，覆盖全部已启用项目 `../notes/`、已绑定群聊助手 `~/memory/` 与有权限个人管理助手 `~/memory/`，状态与运行记录保存在 `control.sqlite` 的 `memory_consolidation_state` / `memory_consolidation_runs` 表中；用量统一计入 `model_requests`，不进入用户定时任务，也不产生飞书消息或 GitHub 写入。
+- **Agent CLI 工具卷（「系统设置 → 工作电脑与工具 → Agent CLI 工具卷」）**：仅超管可用，统一管理除内置 Pi 外的所有第三方容器 Agent（`Claude Code`、`Codex`、`iCode`、`WorkSwarm`）：
   - **启动自动安装**：控制面启动时（`src/main.ts`）会在后台无阻塞检查工具卷，对尚未安装兼容版本且未被手动删除的 Agent 自动下载并校验 SHA-256 安装默认版本；失败原因与指数退避重试时间持久化保存在工具卷 `.state.json`，设置 `BOT_AGENT_TOOLS_AUTO_INSTALL=0` 可关闭自动安装。
   - **按 Agent 安装 / 升级 / 删除**：页面按 Agent 分别提供「安装」「升级」「删除」按钮及按版本删除入口。运行中任务或角色会话正在使用的版本（含 Node/`uv` 运行时）受保护，修改或删除会返回 `409 agent_tool_version_in_use`；整项删除或删除最后一个版本会写入「已手动删除」标记，重启后不再自动重装，手动点击「安装」可恢复启用。
   - **WorkSwarm 隔离构建**：控制面下载并校验 `pyproject.toml`、`uv.lock` 与官方 wheel 摘要后，委托 `manager` 启动一次性隔离容器（仅挂载 `agent-tools` 卷，不接触主密钥、数据库或 `control` 网络）使用工具卷中的 `uv` 构建 Python 3.13.18 虚拟环境。
 
 ### iCode 与 WorkSwarm 说明与离线安装兜底
 
-常规部署可直接通过启动自动安装或在「全局设置 → Agent CLI 工具卷」一键安装/升级/删除 iCode 与 WorkSwarm；离线或无外网环境仍可使用 `scripts/install-acp-product.mjs` 作为兜底脚本。这个脚本只接受 `icode` 和 `workswarm`。
+常规部署可直接通过启动自动安装或在「系统设置 → 工作电脑与工具 → Agent CLI 工具卷」一键安装/升级/删除 iCode 与 WorkSwarm；离线或无外网环境仍可使用 `scripts/install-acp-product.mjs` 作为兜底脚本。这个脚本只接受 `icode` 和 `workswarm`。
 
 #### iCode
 
@@ -275,7 +275,7 @@ node scripts/install-acp-product.mjs install --product icode --version 0.36.0 --
 node scripts/install-acp-product.mjs select --product icode --version 0.36.0
 ```
 
-升级时在控制台点击「升级」或安装平台已核验并记录哈希的新版本；不再需要时点击「删除」即可移除。安装状态可在「全局设置 → Agent CLI 工具卷」与项目「角色配置」的后端可用性中查看，角色后端选用「iCode」。
+升级时在控制台点击「升级」或安装平台已核验并记录哈希的新版本；不再需要时点击「删除」即可移除。安装状态可在「系统设置 → 工作电脑与工具 → Agent CLI 工具卷」与项目「角色配置」的后端可用性中查看，角色后端选用「iCode」。
 
 如果项目电脑内的 iCode 不满足 ACP 握手要求，任务会暂停并等待处理。核对工具卷中选用的版本，重新安装受支持的离线包，然后重试任务。
 
@@ -301,7 +301,7 @@ node scripts/install-acp-product.mjs select --product workswarm --version 0.2.9
 ## 5. 故障排查速查
 
 - **任务失败或等待**：优先查看控制台任务详情页的「原因分类」与时间线（明确区分外部波动、GitHub 权限、模型配置、项目电脑、仓库内容与 Bot 自身故障）。
-- **GitHub 限流与平台排队状态**：在「全局设置 → GitHub 连接」可同时查看「平台排队限流状态」（实时读写队列深度、近 1 分钟/1 小时请求与积分数值、近 60 分钟请求节奏与退让/截停趋势图、各凭据桶软上限水位进度图，点「刷新状态」纯读控制面不耗 GitHub 额度）与「GitHub 请求额度」（每个安装与 Token 账号的官方每小时剩余配额与重置时间，限流等待不消耗重试次数）。剩余配额不是每个响应都落库：额度用完、窗口重置或配额变化时立即记录，其余时候最多滞后 30 秒或配额的 1%。REST 请求记在 `core` 窗口，GraphQL 查询记在独立的 `graphql` 窗口，各自用完只挡住各自的请求；bot PR 兜底对账的定期读取主要消耗 `graphql` 窗口。
+- **GitHub 限流与平台排队状态**：在「系统设置 → GitHub 接入」可同时查看「平台排队限流状态」（实时读写队列深度、近 1 分钟/1 小时请求与积分数值、近 60 分钟请求节奏与退让/截停趋势图、各凭据桶软上限水位进度图，点「刷新状态」纯读控制面不耗 GitHub 额度）与「GitHub 请求额度」（每个安装与 Token 账号的官方每小时剩余配额与重置时间，限流等待不消耗重试次数）。剩余配额不是每个响应都落库：额度用完、窗口重置或配额变化时立即记录，其余时候最多滞后 30 秒或配额的 1%。REST 请求记在 `core` 窗口，GraphQL 查询记在独立的 `graphql` 窗口，各自用完只挡住各自的请求；bot PR 兜底对账的定期读取主要消耗 `graphql` 窗口。
 - **数据库索引、候选大载荷外置与通道保护**：
   - 升级启动后控制面自动补齐 `task_runs` 的 `operation_id`、`(lease_scope, status)` 与 `role_instance_id` 索引，避免任务量增长后出现高频 `[slow-sql]` 全表扫描；
   - `development_candidates` 中超过 2 KiB 的文件列表（`files`、`snapshot_files`、`skipped_files`）自动去重外置到 `bot-data` 的共享 `blobs/` 目录，后台迁移会自动瘦身存量旧行，且 PR 发布确认后自动剥离内联 base64 正文（不影响其他任务共享的内容寻址 blob）；

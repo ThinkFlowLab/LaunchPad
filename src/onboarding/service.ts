@@ -320,7 +320,7 @@ export class Onboarding {
       fail(400, 'invalid_organization');
     }
     const state = randomId(), account = randomId(), endpoint = randomId();
-    const returnPath = `/#/identity/github-apps/${encodeURIComponent(account)}?created=1`;
+    const returnPath = `/#/settings/github/org-apps/${encodeURIComponent(account)}?created=1`;
     this.store.run(
       "INSERT INTO app_manifest_states(state,user_id,account_id,endpoint_id,expires_at,status,scope_owner_id,mode,return_path) VALUES(?,?,?,?,?,'pending',?,'org_app',?)",
       state, user.id, account, endpoint, Date.now() + 15 * 60000, ownerId, returnPath,
@@ -430,7 +430,7 @@ export class Onboarding {
     const redirect = typeof pending.return_path === 'string' && pending.return_path.startsWith('/#/')
       ? pending.return_path
       : isOrgApp
-        ? `/#/identity/github-apps/${encodeURIComponent(String(pending!.account_id))}?created=1`
+        ? `/#/settings/github/org-apps/${encodeURIComponent(String(pending!.account_id))}?created=1`
         : '/#/settings/onboarding/2';
     return { redirect, account_id: String(pending!.account_id), scope_owner_id: isOrgApp ? scopeOwnerId : null };
   }

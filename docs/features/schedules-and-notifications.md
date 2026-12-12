@@ -55,7 +55,7 @@ launchpad 区分 **项目定时任务**、**飞书会话定时任务** 与 **事
 - **防自递归、幂等去重与预算护栏**：每条规则按 `(trigger_id, dedup_key)` 持久化去重；默认开启 `exclude_bot_dispatched: true`，自动跳过由本仓 AI 任务发起的 `dispatch_workflow` / `github_write` 复测运行（不影响人类手动触发的 `workflow_dispatch`，也**不拦截**内置「定时 Actions 延迟兜底触发」替延迟 `schedule` 发起的周期运行）；同时提供冷却窗口 `cooldown_ms`、每日上限 `max_runs_per_day` 与并发重叠策略（`skip` / `queue`），所有跳过与触发回执均可在页面「最近触发记录」中追踪。对于过滤 `trigger_events: ["schedule"]` 的 `workflow_run` 规则，定时兜底补触发的运行也会等效命中并在任务触发上下文附带 `schedule_guard_fallback: true`，确保与下游 AI 分析及看板回写无缝协作。
 - **最小权限窄授权与多轮受控重跑**：事件触发任务以项目服务身份运行，禁止自动授予代码写权限（`pull_request`），按需显式绑定两项窄写入权限：
   - `workflow_dispatch`（需 `issue` 级能力上限，无需 `develop`）：通过 `dispatch_workflow` 工具仅允许触发规则白名单中的非通配符 workflow 与允许分支，并受不可变单任务次数预算（`max_dispatches`，1–20，默认 3）和幂等 `key` 约束；配合 `subscribe_event`（支持 `job_name`、`trigger_event`、`created_after` 过滤）释放执行槽位等待重跑完成，支持多轮诊断—重跑—收敛闭环。
-  - `board_data`（需人类项目管理员预先在「成员与集成 → 公开看板」配置 AI 任务看板数据写入规则）：通过 `write_board_data` 工具向限定 `path_prefix` 与非可执行数据扩展名写入分析产物，经 fail-closed 密钥/私钥/预签名 URL 扫描后落盘并立即触发关联自定义静态标签重建。
+  - `board_data`（需人类项目管理员预先在「接入与对外 → 公开看板」配置 AI 任务看板数据写入规则）：通过 `write_board_data` 工具向限定 `path_prefix` 与非可执行数据扩展名写入分析产物，经 fail-closed 密钥/私钥/预签名 URL 扫描后落盘并立即触发关联自定义静态标签重建。
 
 
 ## 6. 定时 Actions 延迟自动兜底触发（零 AI 成本）

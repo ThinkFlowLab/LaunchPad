@@ -35,7 +35,7 @@ function grantField(user) {
   const owners = new Set(grants.organizations.map(org => org.owner_id)), keptOwners = [...organizations].filter(id => !owners.has(id));
   if (keptOwners.length) group('不在安装列表的组织', keptOwners.map(id => [`组织 ID ${id}（不在安装列表）`, 'organization:' + id, true]));
   select.size = Math.min(12, select.options.length + select.querySelectorAll('optgroup').length);
-  label.append(select, element('span', select.options.length ? '这里只修改手工分配；按住 Ctrl（macOS 为 ⌘）可选多项。不选表示不增加手工授权，已验证的 GitHub 继承权限仍然有效。' : '还没有已安装的仓库，先在「项目」页同步安装列表。', 'muted'));
+  label.append(select, element('span', select.options.length ? '这里只修改手工分配；按住 Ctrl（macOS 为 ⌘）可选多项。不选表示不增加手工授权，已验证的 GitHub 继承权限仍然有效。' : '还没有已安装的仓库，先在「系统设置 → GitHub 接入」同步安装列表。', 'muted'));
   return label;
 }
 function chosenGrants(form) {

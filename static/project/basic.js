@@ -42,28 +42,93 @@ function basicSection() {
   const editable = target.canConfigure !== false;
   const info = card('项目概况');
   info.classList.add('project-overview-strip');
-  // Issue #1: 项目概况 is the first-screen status row, so its 停用/启用 action is visible without opening the danger area.
-  const statusCell = element('span', '', 'project-status-facts');
-  statusCell.append(element('span', policy.enabled ? '已启用' : '已停用'));
-  const statusLifecycle = typeof projectLifecycleControl === 'function'
-    ? projectLifecycleControl({ id, full_name: repository.full_name, enabled: !!policy.enabled }, () => reloadProject(), { caption: policy.enabled ? '停用' : '启用' })
-    : null;
-  if (statusLifecycle) statusCell.append(statusLifecycle);
+  const statusBadge = badge(policy.enabled ? '已启用' : '已停用', policy.enabled ? 'info' : 'warning');
   info.append(facts([
     ['仓库', link(`https://github.com/${repository.full_name}`, repository.full_name)],
     ['可见性', installed ? installed.private ? '私有' : '公开' : null],
-    ['项目状态', statusCell],
+    ['项目状态', statusBadge],
   ]));
   if (target.rules?.retired_files?.length) info.append(retiredRulesNotice(target.rules));
 
   const permissionsForm = projectPermissionsPolicyForm(save, editable);
   const branchLabelsForm = projectBranchLabelsForm(save, editable);
-  const eventsSection = projectEventsContainer();
+  const techInfoFold = projectTechInfoFold();
+  const dangerCard = projectDangerCard();
 
   const layout = element('div', '', 'project-settings-layout');
-  layout.append(info, permissionsForm, branchLabelsForm, eventsSection);
-  if (editable) attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
+  let unifiedBar = null;
+  const eventsSection = projectEventsContainer(eventsForm => {
+    if (editable && unifiedBar) unifiedBar.register(eventsForm);
+  });
+
+  if (!editable) {
+    layout.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，以下设置为只读；如需调整自动化策略请联系项目管理员或超级管理员。'));
+  }
+  layout.append(info, permissionsForm, branchLabelsForm, eventsSection, techInfoFold, dangerCard);
+  if (editable) unifiedBar = attachUnifiedSettingsBar(layout, [permissionsForm, branchLabelsForm]);
   return [layout];
+}
+
+function projectTechInfoFold() {
+  const { repository, account, installed, environment } = current;
+  const advanced = element('details', '', 'fold basic-advanced');
+  advanced.dataset.testid = 'project-tech-info';
+  advanced.append(element('summary', '技术信息与安装详情'));
+  const tech = card('技术信息');
+  tech.append(facts([
+    ['仓库 ID', repository.id],
+    ['所有者', installed?.owner_login ? `${installed.owner_login}（${repository.owner_id}）` : repository.owner_id],
+    ['处理账号', account?.name || installed?.account_name || repository.account_id],
+    ['安装状态', !installed ? null : installed.installed === null ? '不在安装列表' : `${installed.installation_id ? '安装 ' + installed.installation_id : '机器人账号可见'}${installed.installed === false ? '（已移出）' : ''}`],
+    ['虚拟电脑', projectEnvironmentState()],
+    ['机器规格', environment?.environment?.computer ? `${environment.environment.computer.cpus} CPU · ${environment.environment.computer.memory_mb} MB` : null],
+  ]));
+  advanced.append(tech);
+  return advanced;
+}
+
+function projectDangerCard() {
+  const target = current, { repository, policy } = target, id = String(target.id);
+  const superAdmin = isSuperAdminUser();
+  const danger = card('危险操作：停用或删除项目');
+  danger.classList.add('project-danger');
+  danger.dataset.testid = 'project-danger-card';
+  danger.append(note('停用会停止接收新任务、中止正在执行的任务并停止虚拟电脑，保留已有记录；删除会彻底清除本系统中的项目数据与配置，且不会删除 GitHub 仓库本身。'));
+  const impact = element('p', '', 'muted');
+  impact.dataset.projectDangerTasks = '';
+  impact.setAttribute('role', 'status');
+  impact.textContent = '正在读取推进中的任务…';
+  danger.append(impact, consoleLink(`#/projects/${id}/overview/active`, '查看推进中的任务', '打开总览里同一范围的任务记录'));
+  api(`/api/tasks?${new URLSearchParams({ repository_id: id, summary: '1', group: 'active', limit: '1' })}`).then(data => {
+    if (current !== target) return;
+    const active = data.summary?.active;
+    if (!Number.isSafeInteger(active)) throw new Error('任务计数格式无法识别');
+    impact.textContent = active
+      ? `当前 ${active} 项任务在推进中；停用会中止其中正在执行的任务，已有数据保留。`
+      : '当前没有推进中的任务；停用后不再处理新的 Issue 或 PR。';
+  }).catch(() => {
+    if (current !== target) return;
+    impact.classList.add('view-error');
+    impact.textContent = '暂时无法读取推进中的任务数；停用会中止正在执行的任务，此处不按零处理。可用页面右上角「刷新项目设置」重试。';
+  });
+  if (!superAdmin) {
+    danger.append(consoleReadOnlyBanner('停用、启用与删除项目仅由超级管理员执行；如需操作请联系超级管理员。', { testId: 'project-danger-readonly' }));
+    return danger;
+  }
+  const feedback = element('p', '', 'view-error');
+  feedback.setAttribute('role', 'alert');
+  const actions = element('div', '', 'actions');
+  const change = typeof projectLifecycleControl === 'function'
+    ? projectLifecycleControl({ id, full_name: repository.full_name, registered: true, enabled: !!policy.enabled }, () => reloadProject(),
+      { caption: policy.enabled ? '停用项目' : '启用项目', className: policy.enabled ? 'destructive' : '', feedback })
+    : null;
+  if (change) actions.append(change);
+  const remove = button('删除项目', () => deleteProject({ id, full_name: repository.full_name, registered: true }, async () => {
+    if (current === target) { current = null; location.hash = '#/projects'; }
+  }), 'quiet destructive');
+  actions.append(remove);
+  danger.append(actions, feedback);
+  return danger;
 }
 
 function projectBranchLabelsForm(save, editable) {

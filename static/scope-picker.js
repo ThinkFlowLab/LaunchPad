@@ -97,7 +97,6 @@ function drawScopePicker() {
   scopePickerActive = Math.max(0, options.findIndex(item => item.getAttribute('aria-selected') === 'true'));
   activateScopeOption(scopePickerActive, false);
   const footer = $('console-scope-footer'); footer.replaceChildren(consoleLink('#/projects', t('scope.manage')));
-  if (me.role === 'super_admin') footer.append(consoleLink('#/settings/projects', t('scope.start')));
 }
 function activateScopeOption(index, scroll = true) {
   const options = [...$('console-scope-list').querySelectorAll('[role=option]')];

@@ -159,8 +159,8 @@ test('global settings ssh-targets page omits private key inputs, decouples save 
 
   const panel = page.$('settings-panel');
   const navLinks = panel.querySelectorAll('.project-nav a').map(a => [a.textContent, a.href]);
-  assert.ok(navLinks.some(([label, href]) => label === '计算节点与 SSH 主机' && href === '#/settings/nodes'));
-  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '计算节点与 SSH 主机');
+  assert.ok(navLinks.some(([label, href]) => label === '计算节点与 SSH' && href === '#/settings/nodes'));
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '计算节点与 SSH');
   assert.deepEqual(panel.querySelectorAll('.project-subtabs a').map(a => [a.textContent, a.href]), [
     ['计算节点', '#/settings/nodes'],
     ['SSH 远程主机', '#/settings/nodes?tab=ssh'],

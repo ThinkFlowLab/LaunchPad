@@ -17,12 +17,10 @@ async function render(quiet = false) {
   const request=++renderVersion, taskTab = !!taskKinds[tab], isIdentity = tab === 'identity' || tab === 'preferences';
   const identityTitle = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash) ? t('nav.agent_tokens')
     : /^#\/identity\/memory(?:$|\?|\/)/.test(location.hash) ? t('nav.personal_memory')
-    : /^#\/identity\/github-apps(?:\/|$|\?)/.test(location.hash) ? t('nav.org_github_apps')
-    : /^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash) ? t('nav.feishu_apps')
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash) ? t('nav.feishu') : t('identity.title');
   const settingsTitle = tab === 'settings' && typeof settingsPageTitle === 'function' ? settingsPageTitle() : null;
   $('page-title').textContent = isIdentity ? identityTitle : tab === 'storage' ? t('nav.storage') : settingsTitle || (tab === 'projects' ? t('nav.projects') : titles[tab]);
-  const activeNavTab = ['preferences', 'identity', 'external', 'conversations', 'storage'].includes(tab) ? 'preferences' : tab;
+  const activeNavTab = ['preferences', 'identity'].includes(tab) ? 'preferences' : tab;
   document.querySelectorAll('[data-tab]').forEach(el => el.setAttribute('aria-current', el.dataset.tab === activeNavTab ? 'page' : 'false'));
   $('filters').hidden = !listTabs.includes(tab);
   const filtersFold = document.querySelector('[data-testid=project-filters-fold]');
@@ -45,7 +43,7 @@ async function render(quiet = false) {
   if(tab==='external'){params.delete('account_id');params.delete('owner_id');try{await renderExternal(params,request);}finally{if(request===renderVersion)$('rows').removeAttribute('aria-busy');}return;}
   if (taskTab) params.set('kind', taskKinds[tab]);
   // Super administrators see every installed repository; project administrators see their registered ones.
-  const installedView = tab === 'projects' && me.role === 'super_admin'; $('sync').hidden = true;
+  const installedView = tab === 'projects' && me.role === 'super_admin'; $('sync').hidden = !installedView;
   $('hidden-filter-label').hidden = true;
   // The 已隐藏 filter swaps the list for the rows an administrator removed from it; each one can be restored.
   const hiddenView = installedView && $('hidden-filter').checked;
@@ -155,7 +153,10 @@ async function render(quiet = false) {
           const lifecycle = typeof projectLifecycleControl === 'function' ? projectLifecycleControl(row, () => start()) : null;
           if (lifecycle) actions.append(lifecycle);
         }
-        else if (row.installed) actions.append(button(t('projects.list.start'), () => openActivation(row, () => start()).catch(error), 'quiet'));
+        else if (row.installed) actions.append(
+          button(t('projects.list.start'), () => openActivation(row, () => start()).catch(error), 'quiet'),
+          button(t('projects.list.hide'), () => hideInstalled(row, () => start()).catch(error), 'quiet'),
+        );
       } else actions.append(button(t('projects.list.settings'), () => openProject(row.id), 'quiet'));
       line.append(content, ...cells, actions);
       lines.push(line); return;

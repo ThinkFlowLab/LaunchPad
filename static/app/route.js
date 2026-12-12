@@ -96,19 +96,39 @@ async function route() {
   }
   // Accounts and users were tabs of their own; their old addresses open the matching settings section.
   const moved = /^#\/(accounts|users)$/.exec(location.hash); if (moved) history.replaceState(null, '', '#/settings/' + moved[1]);
-  // #1555 Slice 4: decouple non-super-admin storage from Global Settings (#/settings/* is strictly super-admin-only).
-  // Super-admins keep direct access to Personal Settings -> 存储 (#/storage) without forced redirection.
-  if (me.role !== 'super_admin' && /^#\/settings\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
-    history.replaceState(null, '', '#/storage');
+  // Legacy top-level personal/system dual-track addresses redirect cleanly to unified System Settings.
+  if (/^#\/storage(?:\/.*|\?.*)?$/.test(location.hash)) {
+    history.replaceState(null, '', '#/settings/storage');
   }
-  if (me.role === 'super_admin' && typeof normalizeSettingsHash === 'function') {
+  if (location.hash === '#external' || /^#\/external(?:\/.*|\?.*)?$/.test(location.hash)) {
+    history.replaceState(null, '', '#/settings/access?tab=external');
+  }
+  const legacyOrgGithub = /^#\/identity\/github-apps(?:\/([^/?#]+))?(?:\?(.*))?$/.exec(location.hash);
+  if (legacyOrgGithub) {
+    const [, appId, qs] = legacyOrgGithub;
+    if (appId) {
+      history.replaceState(null, '', `#/settings/github/org-apps/${appId}${qs ? '?' + qs : ''}`);
+    } else {
+      const targetBase = me.role === 'super_admin' ? '#/settings/github?tab=org-apps' : '#/settings/github';
+      history.replaceState(null, '', qs ? `${targetBase}${targetBase.includes('?') ? '&' : '?'}${qs}` : targetBase);
+    }
+  }
+  const legacyOrgFeishu = /^#\/identity\/feishu-apps(\/.*)?(?:\?(.*))?$/.exec(location.hash);
+  if (legacyOrgFeishu) {
+    const [, rest = '', qs = ''] = legacyOrgFeishu;
+    history.replaceState(null, '', `#/settings/feishu${rest}${qs ? '?' + qs : ''}`);
+  }
+  // #480: a single project's editor lives only in the project workspace.
+  const legacyProjectSettings = /^#\/settings\/projects\/([1-9]\d*)$/.exec(location.hash);
+  if (legacyProjectSettings) history.replaceState({ projectListOrigin: true }, '', `#/projects/${legacyProjectSettings[1]}/basic`);
+  const legacyHiddenProjects = /^#\/settings\/projects\/hidden\.\d+(?:\?.*)?$/.exec(location.hash);
+  if (legacyHiddenProjects) history.replaceState(null, '', '#/settings/organizations?hidden=1');
+  const legacyListProjects = /^#\/settings\/projects\/list\.\d+(?:\?.*)?$/.exec(location.hash);
+  if (legacyListProjects) history.replaceState(null, '', '#/settings/organizations');
+  if (typeof normalizeSettingsHash === 'function') {
     const normalizedSettings = normalizeSettingsHash(location.hash);
     if (normalizedSettings) history.replaceState(history.state, '', normalizedSettings);
   }
-  // #480: a single project's editor lives only in the project workspace. The legacy global address keeps working as a
-  // redirect, and carries that it came from the list so deleting the project still returns to the batch list.
-  const legacyProjectSettings = /^#\/settings\/projects\/([1-9]\d*)$/.exec(location.hash);
-  if (legacyProjectSettings) history.replaceState({ projectListOrigin: true }, '', `#/projects/${legacyProjectSettings[1]}/basic`);
   if (typeof normalizeProjectHash === 'function') {
     const normalized = normalizeProjectHash(location.hash);
     if (normalized) {
@@ -151,7 +171,7 @@ async function route() {
   // #553: a list read that this navigation abandoned must not leave its loading state behind the hidden list.
   if (list.hidden) $('rows').querySelector(':scope > .console-state-loading')?.remove();
   if (typeof syncConsoleShell === 'function') syncConsoleShell(target);
-  const activeNavTab = ['preferences', 'identity', 'external', 'conversations', 'storage'].includes(tab) ? 'preferences' : tab;
+  const activeNavTab = ['preferences', 'identity'].includes(tab) ? 'preferences' : tab;
   document.querySelectorAll('[data-tab]').forEach(el => el.setAttribute('aria-current', (!target || projectConsoleRoute(target)) && el.dataset.tab === activeNavTab ? 'page' : 'false'));
   // A second address can arrive while the first one is still loading (a hash change during a list read): the newer
   // route owns the page, so this one stops before it can redraw it from the address it no longer represents.

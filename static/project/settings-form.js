@@ -3,7 +3,7 @@
 const projectSettingDrafts = new Map();
 function settingsForm(title, nodes, save, { editable = true, caption = '保存', after = null, draftKey = null, hideActions = false, onDraftChange = null } = {}) {
   const target = current, address = location.hash;
-  const live = () => current === target && location.hash === address && form.isConnected;
+  const live = () => current === target && location.hash === address && form.isConnected !== false;
   const section = card(title), form = document.createElement('form'), message = element('p', '', 'view-error'), submit = element('button', caption);
   form.className = 'project-form'; form.noValidate = true; submit.type = 'submit'; message.setAttribute('role', 'alert');
   const set = element('fieldset', ''); set.disabled = !editable; set.append(...nodes); form.append(set, message);
@@ -14,7 +14,10 @@ function settingsForm(title, nodes, save, { editable = true, caption = '保存',
   if (key && editable) {
     // A radio group drafts the value of its checked option.
     const valueOf = control => control.type === 'checkbox' ? control.checked : control.type === 'radio' ? form.elements[control.name].value : control.value;
-    const baseline = Object.fromEntries([...form.elements].filter(c => c.name).map(c => [c.name, valueOf(c)]));
+    const controls = form.elements && typeof form.elements[Symbol.iterator] === 'function'
+      ? [...form.elements]
+      : form.querySelectorAll('input,select,textarea');
+    const baseline = Object.fromEntries(controls.filter(c => c.name).map(c => [c.name, valueOf(c)]));
     const draft = { ...projectSettingDrafts.get(key) };
     for (const [name, value] of Object.entries(draft)) {
       const control = form.elements[name]; if (!control) continue;
@@ -73,29 +76,46 @@ function settingsForm(title, nodes, save, { editable = true, caption = '保存',
 }
 
 
-/** One sticky「保存」bar for a page that hosts several settingsForm sections (#567). */
+/** Unified read-only notice banner shared across project, system, and personal settings pages. */
+function consoleReadOnlyBanner(text, { testId = 'readonly-notice' } = {}) {
+  const box = element('div', '', 'settings-readonly-banner');
+  box.setAttribute('role', 'note');
+  box.dataset.testid = testId;
+  box.append(badge('只读', ''), element('span', text));
+  return box;
+}
+
+/** One sticky「保存」bar for a page that hosts several settingsForm sections (#567); supports late-mounted sections via register(). */
 function attachUnifiedSettingsBar(host, sections, { dirty: dirtyFn = null, advanced = null, afterDiscard = null } = {}) {
-  const isDirty = dirtyFn || (() => sections.some(section => section.settingDirty?.()));
-  // With several draft groups on one page, each group can be discarded directly from the save bar.
-  const groups = sections.filter(section => section.settingDiscard);
-  const groupDiscards = groups.length > 1 ? groups.map(section => {
-    const title = section.settingTitle || '本组';
-    const control = button(`放弃「${title}」的更改`, async () => {
-      if (!section.settingDirty?.()) return;
-      if (!await askConfirm({ title: `放弃「${title}」的更改？`, body: ['仅清除这一组的草稿，并重新读取已保存的设置；其他组的未保存更改保留。'], action: '放弃本组更改' })) return;
-      await section.settingDiscard();
-    }, 'quiet');
-    control.dataset.testid = 'console-save-group-discard';
-    control.disabled = !section.settingDirty?.();
-    return { section, control };
-  }) : [];
+  const list = [...sections];
+  const isDirty = dirtyFn ? () => dirtyFn() || list.some(section => section.settingDirty?.()) : () => list.some(section => section.settingDirty?.());
   const extra = advanced == null ? [] : Array.isArray(advanced) ? advanced : [advanced];
-  const advancedNodes = [...groupDiscards.map(group => group.control), ...extra];
+  const groupHost = element('div', '', 'console-save-group-discards');
+  let groupDiscards = [];
+
+  const rebuildGroupDiscards = () => {
+    const groups = list.filter(section => section.settingDiscard);
+    groupDiscards = groups.length > 1 ? groups.map(section => {
+      const title = section.settingTitle || '本组';
+      const control = button(`放弃「${title}」的更改`, async () => {
+        if (!section.settingDirty?.()) return;
+        if (!await askConfirm({ title: `放弃「${title}」的更改？`, body: ['仅清除这一组的草稿，并重新读取已保存的设置；其他组的未保存更改保留。'], action: '放弃本组更改' })) return;
+        await section.settingDiscard();
+      }, 'quiet');
+      control.dataset.testid = 'console-save-group-discard';
+      control.disabled = !section.settingDirty?.();
+      return { section, control };
+    }) : [];
+    groupHost.replaceChildren(...groupDiscards.map(group => group.control));
+    groupHost.hidden = !groupDiscards.length;
+    bar.classList.toggle('console-save-bar-inline-status', groupDiscards.length + extra.length > 1);
+  };
+
   const bar = consoleSaveBar({
     status: isDirty() ? '有未保存的更改' : '已保存',
     dirty: isDirty(),
     onSave: async () => {
-      const targets = sections.filter(section => section.settingDirty?.());
+      const targets = list.filter(section => section.settingDirty?.());
       if (!targets.length) return;
       const texts = [];
       try {
@@ -104,27 +124,40 @@ function attachUnifiedSettingsBar(host, sections, { dirty: dirtyFn = null, advan
           try { texts.push((await section.settingCommit()).text); }
           finally { if (section.settingForm) section.settingForm.skipReload = false; }
         }
-      } catch (err) { bar.messageEl.textContent = readErrorText(err) || String(err); return; }
+      } catch (err) {
+        bar.messageEl.textContent = '';
+        bar.refresh({ dirty: isDirty(), status: '保存失败，请查看下方错误提示' });
+        return;
+      }
       current.flash = texts.filter(Boolean).pop() || '已保存';
       await reloadProject();
     },
     onDiscard: async () => {
       if (!isDirty()) return;
       if (!await askConfirm({ title: '放弃未保存的更改？', body: ['将丢弃本页未保存的修改，并重新读取已保存的设置。'], action: '放弃更改' })) return;
-      for (const section of sections) section.settingClearDraft?.();
+      for (const section of list) section.settingClearDraft?.();
       if (afterDiscard) await afterDiscard();
       else await reloadProject();
     },
-    advanced: advancedNodes.length ? advancedNodes : null,
+    advanced: [groupHost, ...extra],
   });
   const sync = () => {
     bar.refresh({ dirty: isDirty(), status: isDirty() ? '有未保存的更改' : '已保存' });
     for (const group of groupDiscards) group.control.disabled = !group.section.settingDirty?.();
   };
-  for (const section of sections) {
+  const bind = section => {
     section.settingForm?.addEventListener('input', sync);
     section.settingForm?.addEventListener('change', sync);
-  }
+  };
+  for (const section of list) bind(section);
+  rebuildGroupDiscards();
+  const register = section => {
+    if (!section || list.includes(section)) return;
+    list.push(section);
+    bind(section);
+    rebuildGroupDiscards();
+    sync();
+  };
   host.prepend(bar);
-  return { bar, sync };
+  return { bar, sync, register };
 }

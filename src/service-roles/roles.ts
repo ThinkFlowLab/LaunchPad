@@ -104,7 +104,7 @@ export function modelGaps(store: Store, modelId: string, projects: string[]): { 
  * When it is not configured or not authorized, the turn stops naming the projects; it never switches to another model. */
 export function groupBindingModel(store: Store, binding: Row, projects: string[]) {
   const row = binding.model_id ? store.get('SELECT * FROM models WHERE id=?', binding.model_id) : undefined;
-  if (!row?.api_key) return stop('channel_service_model_not_configured', 'waiting_configuration', '本群聊助手尚未配置可用的模型，请维护人在控制台「个人设置 → 飞书绑定」为本群选择模型；不会改用其他模型。');
+  if (!row?.api_key) return stop('channel_service_model_not_configured', 'waiting_configuration', '本群聊助手尚未配置可用的模型，请维护人在控制台「个人设置 → 我的飞书」为本群选择模型；不会改用其他模型。');
   const gaps = modelGaps(store, row.id, projects);
   if (gaps.length) return stop('channel_service_model_unavailable', 'waiting_configuration', `模型「${row.model_name}」没有授权给 ${gaps.map(p => p.full_name).join('、')}；不会改用其他模型。`);
   return openModel(store, row);
@@ -114,7 +114,7 @@ export function serviceRoleModel(store: Store, id: string) {
   const role = serviceRole(store, id);
   if (!role?.enabled) return stop('service_role_unavailable', 'waiting_configuration', `管理助手 ${id} 不存在或已停用。`);
   const row = role.model_id ? store.get('SELECT * FROM models WHERE id=? AND repository_id IS NULL', role.model_id) : undefined;
-  if (!row?.api_key) return stop('service_role_model_not_configured', 'waiting_configuration', `管理助手「${role.name}」尚未配置可用的共享模型，请超级管理员在「全局设置 → 管理助手」中选择；不会改用其他模型。`);
+  if (!row?.api_key) return stop('service_role_model_not_configured', 'waiting_configuration', `管理助手「${role.name}」尚未配置可用的共享模型，请超级管理员在「系统设置 → 平台助手与记忆」中选择；不会改用其他模型。`);
   return openModel(store, row);
 }
 export function serviceRoleUsage(store: Store, id: string): Json {

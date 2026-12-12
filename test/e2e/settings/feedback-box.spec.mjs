@@ -253,7 +253,7 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
     // Two-step inline delete removes entry and returns to list
     await page.getByTestId('feedback-delete-start').click();
     await page.getByTestId('feedback-delete-confirm').click();
-    await expect(page).toHaveURL(/#\/settings\/operations\?tab=feedback$/);
+    await expect(page).toHaveURL(/#\/settings\/feedback$/);
     await expect(page.getByTestId('feedback-entries-list')).not.toContainText('PR review skill missing monorepo guidance');
 
     // Confirm existing costs page remains readable under OS dark preference (no global dark regression)
@@ -272,13 +272,12 @@ test('super-admin feedback box full lifecycle, XSS sanitization, snapshot, triag
       await memberPage.getByLabel('用户名', { exact: true }).fill('projmember');
       await memberPage.getByLabel('密码', { exact: true }).fill(memberPassword);
       await memberPage.getByRole('button', { name: '登录', exact: true }).click();
-      await expect(memberPage.locator('#tabs [aria-current=page]')).toHaveText('项目');
-      await expect(memberPage.locator('#settings-panel')).toBeHidden();
+      await expect(memberPage.getByTestId('settings-forbidden')).toBeVisible();
       await memberPage.goto(h.admin + '/#/settings/feedback/' + fbDeletedRepo.feedback_id);
-      await expect(memberPage.locator('#tabs [aria-current=page]')).toHaveText('项目');
+      await expect(memberPage.getByTestId('settings-forbidden')).toBeVisible();
       await expect(memberPage.getByTestId('feedback-detail-card')).toHaveCount(0);
       await memberPage.goto(h.admin + '/#/settings/storage');
-      await expect(memberPage).toHaveURL(/#\/storage$/);
+      await expect(memberPage).toHaveURL(/#\/settings\/storage$/);
       await expect(memberPage.locator('.project-nav a[href="#/settings/operations"], .project-nav a[href="#/settings/feedback"]')).toHaveCount(0);
     } finally {
       await memberCtx.close();

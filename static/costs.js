@@ -109,7 +109,7 @@ async function loadCosts(version) {
     item.append(element('span',label,'muted'),element('strong',value));tokens.append(item);}
   const notes = [
     element('p','输入用量包含缓存命中。— 表示没有可靠记录；用量不完整时仅汇总已记录的部分。','cost-note'),
-    element('p','费用和用量按请求发生时你所在时区的日期汇总。费用按当时保存的模型单价估算；不同币种分别展示，不作汇率换算。币种筛选只影响费用和用量，不影响任务统计。项目专属模型的单价在项目「模型」页配置；共用模型的单价在「全局设置 → 模型」配置。','cost-note'),
+    element('p','费用和用量按请求发生时你所在时区的日期汇总。费用按当时保存的模型单价估算；不同币种分别展示，不作汇率换算。币种筛选只影响费用和用量，不影响任务统计。项目专属模型的单价在项目「模型」页配置；共享模型的单价在「系统设置 → 共享模型」配置。','cost-note'),
   ];
   if(data.summary.unpriced_requests) notes.push(element('p',`有 ${data.summary.unpriced_requests} 次请求缺少单价或完整用量，`+(tokenMode?'当前按已记录的用量绘图。':'未计入柱状图金额。占比仅针对已计价费用。'),'cost-incomplete'));
   notes.push(element('p','统计开始于 '+timestamp(data.collection_started_at)+'；此前未记录的用量与费用无法补算。','cost-note'));

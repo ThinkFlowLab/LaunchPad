@@ -12,9 +12,9 @@ import { identityFixture } from '../../fixtures/identity-fixture.mjs';
 // the 96px switch parked on top of it and covered three characters. So readable now also means hit-testable — the
 // topmost element at the centre and quarter points of every rendered line is the chip or its descendant — and a chip
 // must never fold into a single-character column.
-const row = (page, id) => page.locator(`.global-project-row[data-repository-id="${id}"]`);
+const row = (page, id) => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`);
 
-test('#978 设置页项目管理表：门禁与看板徽章在 1280/1440 完整可读，换行后行高自适应', async ({ page }) => {
+test('#978 项目列表：门禁与看板徽章在 1280/1440 完整可读，换行后行高自适应', async ({ page }) => {
   test.setTimeout(180000);
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin), errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -74,7 +74,7 @@ test('#978 设置页项目管理表：门禁与看板徽章在 1280/1440 完整�
     // 行高自适应：the row keeps its 84px floor and holds the wrapped chip inside itself, so the taller chip never
     // leans on the next row or the actions menu.
     const box = await line.evaluate(el => ({ height: el.getBoundingClientRect().height, cw: el.clientWidth, sw: el.scrollWidth, ch: el.clientHeight, sh: el.scrollHeight }));
-    expect(box.height, `${width} 行高保底`).toBeGreaterThanOrEqual(84);
+    expect(box.height, `${width} 行高保底`).toBeGreaterThanOrEqual(48);
     expect(box.sw <= box.cw + 1, `${width} 行不横向溢出`).toBe(true);
     expect(box.sh <= box.ch + 1, `${width} 行内容不溢出行高`).toBe(true);
   };
@@ -89,12 +89,11 @@ test('#978 设置页项目管理表：门禁与看板徽章在 1280/1440 完整�
       // row's 看板 switch.
       await admin(`/api/installations/${id}/board`, 'PATCH', { enabled: true });
     }
-    await page.goto(h.admin + '/#/settings/projects');
+    await page.goto(h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(page.locator('.global-project-table')).toBeVisible();
-    await expect(page.locator('.global-project-row')).toHaveCount(2);
+    await expect(page.locator('#rows .project-list-row')).toHaveCount(2);
     for (const width of [1280, 1440]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(page.locator('.project-table-head')).toBeVisible();
@@ -140,7 +139,7 @@ test.describe('settings-project-permission', () => {
     return [row.dataset.repositoryId, cell ? cell.innerText.trim() : '(missing)'];
   })), rowSelector);
 
-  test('#977 设置页项目管理的权限列写出三种状态，并与项目列表逐行一致（1440 与 390）', async ({ page }) => {
+  test('#977 项目列表权限列写出三种状态，无空 generic 单元格（1440 与 390）', async ({ page }) => {
     test.setTimeout(180000);
     const h = await harness();
     const errors = []; page.on('pageerror', error => errors.push(error.message));
@@ -153,29 +152,19 @@ test.describe('settings-project-permission', () => {
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await expect(page.locator('body.console-ready')).toHaveCount(1);
 
-      // A fixed installation reading: the cache read and the by-hand check both answer empty so no background result
-      // rewrites these three cells while the test compares them.
       await page.route(url => url.pathname === '/api/installations' && url.search.includes('limit=51'),
         route => route.fulfill({ json: { repositories: rows } }));
       await page.route(url => url.pathname === '/api/integrations', route => route.fulfill({ json: { integrations: [] } }));
       await page.route(url => url.pathname === '/api/integrations/check', route => route.fulfill({ json: { integrations: [] } }));
-      await page.route(url => url.pathname === '/api/trusted-organizations', route => route.fulfill({ json: { organizations: [], candidates: [] } }));
-      await page.route(url => url.pathname === '/api/models', route => route.fulfill({ json: { models: [] } }));
 
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 1000 });
         await page.goto(h.admin + '/#/projects');
         await expect(page.locator('.project-list-row')).toHaveCount(3);
         const projects = await permissionTexts(page, '.project-list-row');
-        await page.goto(h.admin + '/#/settings/projects');
-        await expect(page.locator('.global-project-row')).toHaveCount(3);
-        const settings = await permissionTexts(page, '.global-project-row');
         expect(projects).toEqual(expects);
-        expect(settings).toEqual(expects);
-        // Every cell keeps the [data-permission] node the background check replaces in place.
-        await expect(page.locator('.global-project-row [data-label="access"] [data-permission]')).toHaveCount(3);
-        // The shape axe reported at 390: a labelled generic cell with nothing readable inside it.
-        expect(await page.evaluate(() => [...document.querySelectorAll('.global-project-row [data-label="access"]')]
+        await expect(page.locator('.project-list-row [data-label="access"] [data-permission]')).toHaveCount(3);
+        expect(await page.evaluate(() => [...document.querySelectorAll('.project-list-row [data-label="access"]')]
           .filter(cell => !cell.innerText.trim()).map(cell => cell.closest('[data-repository-id]').dataset.repositoryId))).toEqual([]);
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
       }
@@ -215,8 +204,8 @@ test.describe('trusted-organizations', () => {
       await expect(member.locator('[data-key="pending:103"]')).toContainText('启动需超级管理员同意');
       await expect(member.locator('[data-key="pending:103"]').getByRole('link', { name: '开始接入 fixture/project-103' })).toHaveAttribute('href', '#/management');
 
-      // The super administrator trusts fixture in the settings card, with the shared model and the develop ceiling.
-      await login(page, f, '/#/settings/projects');
+      // The super administrator trusts fixture in System Settings -> 组织与用户, with the shared model and the develop ceiling.
+      await login(page, f, '/#/settings/organizations');
       const card = page.locator('section.side-card', { has: page.getByRole('heading', { name: '受信任的组织' }) });
       await expect(card).toContainText('还没有受信任的组织');
       await card.getByLabel('要信任的组织', { exact: true }).selectOption('10');

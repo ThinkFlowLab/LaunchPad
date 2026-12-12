@@ -55,7 +55,7 @@ function userTable(users, intro) {
 }
 // One user's access projection plus the enable/disable switch the API already offered but the console did not show.
 function userDetail(id, users) {
-  const section = settingsCard('用户详情'), content = element('div', ''), back = settingsLink('#/settings/projects?tab=users', '返回用户列表'),
+  const section = settingsCard('用户详情'), content = element('div', ''), back = settingsLink('#/settings/organizations?tab=users', '返回用户列表'),
     message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
   section.append(back, content);
@@ -72,7 +72,7 @@ function userDetail(id, users) {
         ['本地账号', user.local_login ? (user.local_account || '未知') : '无本地登录'],
         ['GitHub 账号', userGithubName(user)], ['绑定关系', userBindingLabel(user)]]));
     if (user.role === 'project_admin') content.append(...userAccessLines(user));
-    else content.append(note('管理员可管理全部项目和全局设置，不需要逐个仓库授权。'));
+    else content.append(note('超级管理员可管理全部项目和系统设置，不需要逐个仓库授权。'));
     const toggle = button(user.active ? '停用' : '启用', async () => {
       toggle.disabled = true; message.className = 'view-error'; message.textContent = '';
       try {

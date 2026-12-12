@@ -134,7 +134,7 @@ test.describe('settings-details', () => {
       const panel = page.locator('#settings-panel');
       // The address reaches the installation itself, with a way back to the unified GitHub connections view.
       await expect(panel).toContainText('fixture · 安装 77');
-      await expect(page.getByRole('link', { name: '返回 GitHub 连接' })).toBeVisible();
+      await expect(page.getByRole('link', { name: '返回 GitHub 接入' })).toBeVisible();
       // Missing history does not become "no requester".
       await expect(panel).toContainText('历史证据缺失');
       await expect(panel).toContainText('不能判断申请者');

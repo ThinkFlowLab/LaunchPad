@@ -424,7 +424,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
 
     await page.getByRole('region', { name: '公开看板', exact: true })
       .getByRole('link', { name: '查看看板设置', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: /^(开启|关闭)公开看板$/ })).toHaveCount(0);

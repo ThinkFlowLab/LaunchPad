@@ -534,7 +534,7 @@ test('a disabled binding stops answering and history import; a binding without a
   const failed = await done(f, noModel);
   assert.deepEqual([failed.state, failed.error], ['failed', 'channel_service_model_not_configured']);
   await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('暂时遇到服务异常未能回复')));
-  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
+  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
   const disabled = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 });
   assert.equal(disabled.value.state, 'disabled');
   const binding = h.store.get('SELECT * FROM channel_service_bindings');
@@ -542,7 +542,7 @@ test('a disabled binding stops answering and history import; a binding without a
   assert.throws(() => f.service.syncGuard(h.store.get('SELECT * FROM channel_chats WHERE id=?', chat.id)), { code: 'channel_service_binding_disabled' });
   const before = f.requests.length, unbound = await post(h, f.id, groupMessage('你好'));
   assert.equal((await done(f, unbound)).state, 'completed'); assert.equal(f.requests.length, before);
-  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('本群尚未绑定群聊助手') && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
+  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('本群尚未绑定群聊助手') && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
 });
 
 const contract = { goal: '群聊卡片的“登录后台查看”链接可以点击', scope: ['static/channels.js'], criteria: ['链接在桌面和手机上都能打开'], endpoint: '合入修复 PR' };

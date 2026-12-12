@@ -89,37 +89,38 @@ test('a quiet refresh notices the row that made a new page possible', async () =
   assert.equal(drawn(page).length, 50);
 });
 
-test('the global project batch list pages by the probe row too', async () => {
+test('the hidden-repositories fold in System Settings -> 组织与用户 pages by the probe row too', async () => {
   const build = total => {
     const rows = Array.from({ length: total }, (_, index) => repository(2000 + index));
     const page = loadConsole(['static/app.js', 'static/views.js', 'static/project.js', 'static/settings.js'], (method, path) => {
       const url = new URL('http://console' + path);
-      if (method === 'GET' && url.pathname === '/api/installations') {
+      if (method === 'GET' && url.pathname === '/api/installations/hidden') {
         const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 50));
         const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
         return [200, { syncs: [], repositories: rows.slice(offset, offset + limit) }];
       }
-      if (method === 'GET' && url.pathname === '/api/integrations') return [200, { integrations: [] }];
       return [404, { error: 'not_found' }];
     });
-    page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; request = 1;");
+    page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; renderVersion = 1;");
     return page;
   };
-  const section = async (page, id) => (await page.run(`globalProjectSettings(1, ${JSON.stringify(id)})`))[0];
-  const batch = card => card.querySelectorAll('.global-project-row');
-  const links = card => card.querySelectorAll('a').map(link => link.href)
-    .filter(href => String(href).startsWith('#/settings/projects/list.'));
+  const openFold = async page => {
+    const fold = page.run('(() => { const f = hiddenRepositoriesFold(1, true); f.isConnected = true; return f; })()');
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return fold;
+  };
+  const itemsOf = fold => fold.querySelectorAll('.row');
+  const pagerButtons = fold => fold.querySelectorAll('nav button').map(b => b.textContent);
 
-  const fifty = build(50);
-  const fiftyPage = await section(fifty, 'list.0');
-  assert.equal(batch(fiftyPage).length, 50, 'the probe row is not listed');
-  assert.deepEqual(links(fiftyPage), [], '总数正好 50 时不应出现下一页链接');
+  const fifty = await openFold(build(50));
+  assert.equal(itemsOf(fifty).length, 50, 'the probe row is not listed');
+  assert.deepEqual(pagerButtons(fifty), [], '总数正好 50 时不应出现下一页按钮');
 
-  const fiftyOne = build(51);
-  const firstPage = await section(fiftyOne, 'list.0');
-  assert.equal(batch(firstPage).length, 50);
-  assert.deepEqual(links(firstPage), ['#/settings/projects/list.50']);
-  const secondPage = await section(fiftyOne, 'list.50');
-  assert.equal(batch(secondPage).length, 1, 'the last page holds only the row that exists');
-  assert.deepEqual(links(secondPage), ['#/settings/projects/list.0']);
+  const fiftyOneFold = await openFold(build(51));
+  assert.equal(itemsOf(fiftyOneFold).length, 50);
+  assert.deepEqual(pagerButtons(fiftyOneFold), ['下一页']);
+  fiftyOneFold.querySelectorAll('nav button')[0].click();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(itemsOf(fiftyOneFold).length, 1, 'the last page holds only the row that exists');
+  assert.deepEqual(pagerButtons(fiftyOneFold), ['上一页']);
 });

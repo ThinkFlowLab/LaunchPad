@@ -124,12 +124,12 @@ test.describe('model-defaults', () => {
       await expect(page.getByRole('table', { name: '工作类型模型', exact: true })).toHaveCount(0);
       await expect(page.getByText('按任务类型覆写')).toHaveCount(0);
       await expect(page.getByRole('link', { name: /按角色配置模型/ })).toHaveAttribute('href', '#/projects/101/roles');
-      await expect(page.getByRole('heading', { name: '本项目专属模型', exact: true })).toBeHidden();
+      // Project own models and shared models are now flat top-level cards (no collapsed model-catalog trap).
+      await expect(page.getByTestId('model-catalog')).toHaveCount(0);
+      await expect(page.getByRole('heading', { name: '本项目专属模型', exact: true })).toBeVisible();
+      await expect(page.getByRole('heading', { name: '平台共享模型', exact: true })).toBeVisible();
 
       await openModelCatalog(page);
-      await expect(page.getByRole('heading', { name: '本项目专属模型', exact: true })).toBeVisible();
-
-      await page.getByTestId('model-catalog').evaluate(el => { el.open = false; });
       await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(() => window.scrollTo(0, 0));
       await expect(page.getByRole('heading', { name: '项目默认模型', exact: true })).toBeVisible();
@@ -172,7 +172,7 @@ test.describe('models-by-provider', () => {
     await dialog.getByRole('button',{name:'保存',exact:true}).click();await expect(dialog).toHaveCount(0);await expect(ownCard.locator('.provider-group').filter({hasText:origin+'/v1'}).locator('.model-address')).toHaveText(['beta','gamma','custom-x']);
     expect(requests.at(-1).key).toBe('Bearer '+ownKey);expect((await admin('/api/repositories/101')).value.policy.model_id).toBe(own[0].id);
     // The same editor is used in global settings, with no per-model connection/list actions.
-    await page.goto(h.admin+'/#/settings/models');const shared=page.locator('.side-card').filter({has:page.getByRole('heading',{name:'部署共享模型',exact:true})});await expect(shared.locator('.provider-group')).toHaveCount(1);
+    await page.goto(h.admin+'/#/settings/models');const shared=page.locator('.side-card').filter({has:page.getByRole('heading',{name:'平台共享模型',exact:true})});await expect(shared.locator('.provider-group')).toHaveCount(1);
     await shared.getByRole('button',{name:'新增供应商',exact:true}).click();await expect(dialog.getByRole('heading',{name:'新增供应商',exact:true})).toBeVisible();await expect(dialog.getByRole('button',{name:'获取模型列表',exact:true})).toHaveCount(1);
     // The same address as the provider "shared" is allowed under another name, with its own interface (#1332). The name
     // follows the host until typed, and Responses changes the addresses the form shows and probes.
@@ -201,7 +201,7 @@ test.describe('models-by-provider', () => {
     const before=(await admin('/api/models')).value.models.length;await shared.getByRole('button',{name:'新增供应商',exact:true}).click();await dialog.getByLabel('接口 URL',{exact:true}).fill(origin+'/cancel/v1');await dialog.getByRole('button',{name:'取消',exact:true}).click();expect((await admin('/api/models')).value.models.length).toBe(before);
     const raw=JSON.stringify((await admin('/api/models')).value);expect(raw).not.toContain(sharedKey);expect(raw).not.toContain(rotated);expect(raw).not.toContain(ownKey);
     const memberPassword=testPassword();await admin('/api/users','POST',{username:'member',password:memberPassword,repository_ids:['101']});const context=await browser.newContext({viewport:{width:390,height:844}}),member=await context.newPage();
-    await member.goto(h.admin+'/#/projects/101/model');await member.getByLabel('用户名',{exact:true}).fill('member');await member.getByLabel('密码',{exact:true}).fill(memberPassword);await member.getByRole('button',{name:'登录',exact:true}).click();await openModelCatalog(member);await expect(member.getByRole('button',{name:'编辑供应商',exact:true})).toHaveCount(2);await expect(member.getByRole('heading',{name:'部署共享模型',exact:true})).toHaveCount(1);await context.close();expect(errors).toEqual([]);
+    await member.goto(h.admin+'/#/projects/101/model');await member.getByLabel('用户名',{exact:true}).fill('member');await member.getByLabel('密码',{exact:true}).fill(memberPassword);await member.getByRole('button',{name:'登录',exact:true}).click();await openModelCatalog(member);await expect(member.getByRole('button',{name:'编辑供应商',exact:true})).toHaveCount(2);await expect(member.getByRole('heading',{name:'平台共享模型',exact:true})).toHaveCount(1);await context.close();expect(errors).toEqual([]);
    }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});await new Promise(resolve=>upstream.close(resolve));}
   });
 });

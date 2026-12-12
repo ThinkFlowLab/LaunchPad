@@ -264,7 +264,7 @@ async function computeNodesSettingsPage(request) {
     overviewActions.append(refreshBtn);
 
     overviewHost.replaceChildren(
-      note('单机部署默认内置 local 节点，开箱即用；接入多个 Linux Docker 节点后，可在各项目「超管设置 → 资源与节点」切换项目绑定的计算节点，助手电脑将由控制面按租约自动调度且保证单写者。'),
+      note('单机部署默认内置 local 节点，开箱即用；接入多个 Linux Docker 节点后，可在各项目「项目设置 → 运行环境」切换项目绑定的计算节点，助手电脑将由控制面按租约自动调度且保证单写者。'),
       facts([
         ['已注册节点', `${nodes.length} 台`],
         ['在线 / 排水中 / 离线或待配对', `${onlineCount} / ${drainingCount} / ${offlineCount}`],
@@ -434,7 +434,7 @@ async function computeNodesSettingsPage(request) {
                 ]
               : [
                   '撤销后会立即断开节点连接、作废其会话与文件同步令牌，并尝试停止清理该节点上的容器。此操作不可逆。',
-                  ...(boundCount > 0 ? [`注意：当前仍有 ${boundCount} 个项目绑定在该节点上；建议先在各项目「超管设置 → 资源与节点」中改绑后再撤销，或继续执行强制撤销。`] : []),
+                  ...(boundCount > 0 ? [`注意：当前仍有 ${boundCount} 个项目绑定在该节点上；建议先在各项目「项目设置 → 运行环境」中改绑后再撤销，或继续执行强制撤销。`] : []),
                 ],
             action: boundCount > 0 ? '强制撤销节点' : '撤销节点',
             danger: true,

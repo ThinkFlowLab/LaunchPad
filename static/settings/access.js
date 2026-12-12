@@ -13,7 +13,7 @@ function accessOriginError(err) {
 function addressBody(view, redraw) {
   const saved = view.onboarding.public_address, origin = input('origin', saved?.origin || '', { type: 'url', placeholder: 'https://你的域名，不带路径' });
   return [saved ? facts([['已验证地址', saved.origin], ['检查时间', timestamp(saved.checked_at)]]) : note('还没有验证过的公网地址。'),
-    note('Bot 唯一公网入口（业务端口 8791），用于 GitHub Webhook 与控制台登录。改地址后需在「GitHub 连接」重新检查 App webhook，并在 GitHub App 同步更新回调地址。'),
+    note('Bot 唯一公网入口（业务端口 8791），用于 GitHub Webhook 与控制台登录。改地址后需在「GitHub 接入」重新检查 App webhook，并在 GitHub App 同步更新回调地址。'),
     actionForm([field('公网 HTTPS 地址', origin)], '检查并保存', async () => {
       if (!origin.value.trim()) throw new Error('先填写公网 HTTPS 地址');
       try {
@@ -130,7 +130,7 @@ function loginAccessCard(login) {
   if (legacyUnlinked) {
     section.append(note('当前登录仍使用历史遗留的 GitHub App 凭据（未关联到控制台已登记的工作 GitHub App 账号）；请到系统初始化第 3 步重新关联现有工作 GitHub App，或切换为独立 OAuth App。'));
   }
-  section.append(note('切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 会话将失效，需重新登录；不影响「GitHub 连接」中的仓库 App 与安装。'));
+  section.append(note('切换认证方式、更换 GitHub App 或更换 Client ID 后，现有 GitHub 会话将失效，需重新登录；不影响「GitHub 接入」中的仓库 App 与安装。'));
   // Read-only on purpose: the wizard owns the editor, this page only states what is in force and what changing it means.
   const onlyRead = element('p', '这里只显示当前生效的登录配置，不在这里修改；切换认证方式或改凭据请到 ', 'muted');
   onlyRead.append(settingsLink('#/settings/onboarding/2', '系统初始化第 3 步（GitHub 登录）'), '。');

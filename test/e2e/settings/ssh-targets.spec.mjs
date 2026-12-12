@@ -143,10 +143,10 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
 
-    await consoleNavigate(page, '全局设置');
+    await consoleNavigate(page, '系统设置');
     await expect(page).toHaveURL(/#\/settings\/access$/);
     const settingsNav = page.locator('#console-secondary-nav .project-nav');
-    await settingsNav.getByRole('link', { name: '计算节点与 SSH 主机', exact: true }).click();
+    await settingsNav.getByRole('link', { name: '计算节点与 SSH', exact: true }).click();
     await page.getByTestId('settings-tab-nodes-ssh').click();
     await expect(page).toHaveURL(/#\/settings\/nodes\?tab=ssh$/);
 
@@ -210,8 +210,9 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await expect(globalRow).toContainText('允许不可信 PR');
     await expect(globalRow).toContainText('已验证启用');
 
-    // 3. Navigate to project super-admin SSH tab (#/projects/101/admin?tab=ssh), bind global host, and create project-exclusive host WITH jump host!
+    // 3. Navigate to project SSH tab (#/projects/101/machine?tab=ssh; legacy admin?tab=ssh redirects), bind global host, and create project-exclusive host WITH jump host!
     await page.goto(h.admin + '/#/projects/101/admin?tab=ssh');
+    await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=ssh$/);
     const sshCard = page.getByTestId('machine-ssh-targets');
     await expect(sshCard).toBeVisible();
     const bindSection = sshCard.getByTestId('project-ssh-global-bindings');
@@ -296,13 +297,12 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
 
     await page.goto(h.admin + '/#/settings/ssh-targets');
-    await expect(page.locator('#settings-panel')).toBeHidden();
+    await expect(page.getByTestId('settings-forbidden')).toBeVisible();
 
+    // Legacy #/projects/101/admin?tab=ssh redirects cleanly to #/projects/101/machine?tab=ssh, showing in-place read-only verified aliases without sensitive info or edit buttons!
     await page.goto(h.admin + '/#/projects/101/admin?tab=ssh');
-    await expect(page.locator('[data-page-not-found="project"]')).toBeVisible();
-
-    await page.goto(h.admin + '/#/projects/101/machine');
-    const roSummary = page.getByTestId('machine-ssh-readonly-summary');
+    await expect(page).toHaveURL(/#\/projects\/101\/machine\?tab=ssh$/);
+    const roSummary = page.getByTestId('machine-ssh-targets');
     await expect(roSummary).toBeVisible();
     await expect(roSummary).toContainText('lab-gw');
     await expect(roSummary).toContainText('proj-dut');
@@ -318,12 +318,11 @@ test('SSH host pool auto-generates keys, decouples save from test, guides public
     expect(paText).not.toContain('bastion');
     expect(paText).not.toContain('ssh-ed25519');
 
-    // Unverified-only project 202 hides the read-only summary card completely (no dead-end "测试连接" guidance).
+    // Unverified-only project 202 omits unverified hosts completely on the read-only SSH tab.
     const targets202Loaded = page.waitForResponse(res => res.url().includes('/api/repositories/202/ssh-targets') && res.status() === 200);
-    await page.goto(h.admin + '/#/projects/202/machine');
+    await page.goto(h.admin + '/#/projects/202/machine?tab=ssh');
     await targets202Loaded;
-    await expect(page.locator('.machine-config-card')).toBeVisible();
-    await expect(page.getByTestId('machine-ssh-readonly-summary')).toBeHidden();
+    await expect(page.getByTestId('machine-ssh-targets')).toBeVisible();
     await expect(page.locator('#project-page')).not.toContainText('pending-202');
     await expect(page.locator('#project-page')).not.toContainText('测试连接');
 
@@ -371,9 +370,9 @@ test('reverse relay onboarding collects target/runtime info first, generates com
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
 
-    await consoleNavigate(page, '全局设置');
+    await consoleNavigate(page, '系统设置');
     const settingsNav = page.locator('#console-secondary-nav .project-nav');
-    await settingsNav.getByRole('link', { name: '计算节点与 SSH 主机', exact: true }).click();
+    await settingsNav.getByRole('link', { name: '计算节点与 SSH', exact: true }).click();
     await page.getByTestId('settings-tab-nodes-ssh').click();
     await expect(page).toHaveURL(/#\/settings\/nodes\?tab=ssh$/);
 

@@ -96,7 +96,7 @@ function adminEvalBankFlagCard() {
   host.append(
     element('p', '实验性 · 未正式发布', 'muted'),
     facts([['当前状态', enabled ? '已开启' : '已关闭（默认关闭）']]),
-    note('评测题库用于维护平台自评测的固定题目（题集、题目、期望答案与退役），仅超级管理员可用，且默认关闭。开启后本页出现「评测题库」页签；关闭时控制台保持与开启前完全一致。'),
+    note('评测题库用于维护平台自评测的固定题目（题集、题目、期望答案与退役），仅超级管理员可用，且默认关闭。开启后在「角色与工作流」顶部出现「评测题库」页签；关闭时控制台保持与开启前完全一致。'),
   );
   const feedback = element('p', '', 'muted');
   feedback.setAttribute('role', 'status');
@@ -120,7 +120,7 @@ function adminEvalBankFlagCard() {
     }
   }, enabled ? 'quiet destructive' : 'btn-primary');
   actions.append(toggleBtn);
-  if (enabled) actions.append(consoleLink(`#/projects/${id}/admin?tab=eval`, '打开评测题库页签', '同一设置页中的题库管理页签'));
+  if (enabled) actions.append(consoleLink(`#/projects/${id}/roles?tab=eval`, '打开评测题库页签', '角色与工作流中的题库管理页签'));
   host.append(actions, feedback, errLine);
   return host;
 }
@@ -149,7 +149,7 @@ function adminEvalBankTab(repositoryId) {
 
 function evalBankSetsCard(repositoryId, hooks) {
   const target = current, token = renderToken;
-  const live = () => current === target && renderToken === token && current.section === 'admin';
+  const live = () => current === target && renderToken === token && current.section === 'roles';
   const host = card('评测题集');
   host.dataset.testid = 'admin-eval-sets';
   const body = element('div', '');
@@ -269,7 +269,7 @@ function evalBankSetsCard(repositoryId, hooks) {
 
 function evalBankTasksCard(set) {
   const target = current, token = renderToken;
-  const live = () => current === target && renderToken === token && current.section === 'admin';
+  const live = () => current === target && renderToken === token && current.section === 'roles';
   const host = card(`评测题目 — ${set.name}`);
   host.dataset.testid = 'admin-eval-tasks';
   const body = element('div', '');
@@ -529,7 +529,7 @@ function evalBankTasksCard(set) {
 
 function evalBankImportCard(repositoryId, set) {
   const target = current, token = renderToken;
-  const live = () => current === target && renderToken === token && current.section === 'admin';
+  const live = () => current === target && renderToken === token && current.section === 'roles';
   const host = card('从任务历史导入');
   host.dataset.testid = 'admin-eval-import';
   host.append(note('把一个已完成任务的任务 ID 复制成一道题目（来源记为任务历史）。平台只记录「发生了什么」，期望答案仍需人工在题目详情中补充；同一题面在本题集已存在时，服务端会按去重规则拒绝（409）。'));

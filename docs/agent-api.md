@@ -243,7 +243,7 @@ curl -fsS -X POST "$LAUNCHPAD_URL/api/agent/v1/projects/owner%2Frepo/board/exten
 
 除人工或外部 Agent 通过 `bpat_...` 操作看板外，GitHub Actions 工作流还可通过 **OIDC 短期身份令牌**直接向项目看板数据目录（`$BOARD_DATA_DIR`）写入测试/基准数据，无需在 GitHub Secrets 中存放长期令牌：
 
-1. 管理员先在控制台「项目设置 → 成员与集成 → 公开看板」或调用 `board_oidc_rule_save` 新增规则（精确限定 `.github/workflows/<file>.yml`、受信任分支/标签 `refs`、非 PR 事件、目录前缀 `path_prefix` 及可选自动触发重建的 `trigger_extensions`）。
+1. 管理员先在控制台「项目设置 → 接入与对外 → 公开看板」或调用 `board_oidc_rule_save` 新增规则（精确限定 `.github/workflows/<file>.yml`、受信任分支/标签 `refs`、非 PR 事件、目录前缀 `path_prefix` 及可选自动触发重建的 `trigger_extensions`）。
 2. 通过 `GET /api/board-ingest/v1` 或 `board_oidc_rules_list` 获取当前部署的固定 `audience`（默认 `${LAUNCHPAD_URL}/api/board-ingest/v1`）。
 3. 在 GitHub Actions 中开启 `permissions: { contents: read, id-token: write }`，以 `Authorization: Bearer <oidc_jwt>` 调用：
    - **单文件原始上传**：`PUT /api/board-ingest/v1/files/<path>`（或显式指定仓库 `PUT /api/board-ingest/v1/repos/<owner>/<repo>/files/<path>`；可选 `?rule=<id>&trigger=true|false`）

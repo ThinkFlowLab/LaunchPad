@@ -115,7 +115,7 @@ function externalPublicKeyGuide(clients=[],audience=externalAudience,{expanded=f
       const text=externalAgentInstructions(available.find(c=>c.id===select.value),audience);
       try{await navigator.clipboard.writeText(text);status.textContent='已复制接入指令';}catch{fallback.value=text;fallback.hidden=false;fallback.focus();fallback.select();status.textContent='剪贴板不可用，请手动复制下方完整指令。';}
     }));body.append(head,selection,status,fallback);
-  }else body.append(head,element('p',expanded?'在本项目新增个人电脑客户端后，即可在这里选择并复制接入指令。':'先在项目设置 → 成员与集成（外部执行）中新增个人电脑客户端，再回到这里选择客户端并复制接入指令。'));
+  }else body.append(head,element('p',expanded?'在本项目新增个人电脑客户端后，即可在这里选择并复制接入指令。':'先在「项目设置 → 接入与对外 → 外部执行端」中新增个人电脑客户端，再回到这里选择客户端并复制接入指令。'));
   const eventsUrl=audience?new URL('/external/events',audience).href:'/external/events（与兑换地址同源）';
   const revokeUrl=audience?new URL('/external/revoke',audience).href:'/external/revoke（与兑换地址同源）';
   const steps=element('ol','','external-happy-path');
@@ -239,7 +239,7 @@ async function deleteExternalClient(client){
   if(!deleted||location.hash!==address||me?.id!==actor)return;
   const target=projectRoute();
   const detailClient=target?.item||(typeof projectQueryParams==='function'?projectQueryParams().get('client'):null);
-  if(target?.id===client.repository_id&&['external','members'].includes(target.section)&&detailClient===client.id)location.hash=`#/projects/${client.repository_id}/members?tab=external`;
+  if(target?.id===client.repository_id&&['external','members','integrations'].includes(target.section)&&detailClient===client.id)location.hash=`#/projects/${client.repository_id}/integrations?tab=external`;
   else await route();
 }
 async function loadExternalProject(repositoryId){
@@ -247,26 +247,31 @@ async function loadExternalProject(repositoryId){
     ...['clients','subscriptions','deliveries','grants'].map(type=>externalProjectApi(repositoryId,'/'+type)),api('/api/external/settings')]);
   return {clients,subscriptions,deliveries,grants,settings};
 }
-async function renderExternal(params,request){
-  const [{clients},{settings}]=await Promise.all([api('/api/external/clients?'+params),api('/api/external/settings')]);
+async function renderExternalOverview(panel,params='',request=renderVersion,{embedded=false}={}){
+  const query=params?'?'+params:'';
+  const [{clients},{settings}]=await Promise.all([api('/api/external/clients'+query),api('/api/external/settings')]);
   if(request!==renderVersion)return;externalAudience=settings.token_audience||'';externalAudienceSource=settings.token_audience_source||null;
-  $('count').textContent=clients.length+' 个客户端';const panel=$('external-panel');panel.replaceChildren();
-  const endpoint=externalGroup('签名证明的兑换地址',me.role==='super_admin'?consoleLink('#/settings/access','在全局设置中配置兑换地址'):null);
+  if(!embedded&&$('count'))$('count').textContent=clients.length+' 个客户端';
+  panel.replaceChildren();
+  const endpoint=externalGroup('签名证明的兑换地址',me.role==='super_admin'?consoleLink('#/settings/access','在公网与域名中配置兑换地址'):null);
   endpoint.append(element('p',audienceCaption(),'muted'),externalPublicKeyGuide(clients));panel.append(endpoint);
   const projects=externalGroup('已配置外部客户端的项目');
   for(const id of [...new Set(clients.map(c=>c.repository_id))]){
-    const repo=repositories.find(r=>r.id===id),open=element('a','配置项目外部执行','button-link');open.href='#/projects/'+id+'/members?tab=external';
+    const repo=repositories.find(r=>r.id===id),open=element('a','配置项目外部执行','button-link');open.href='#/projects/'+id+'/integrations?tab=external';
     projects.append(externalRow(repo?.full_name||'仓库 '+id,'客户端、公钥、Webhook 订阅和状态在项目内配置',clients.filter(c=>c.repository_id===id).length+' 个客户端',[open]));
   }
-  if(!clients.length)projects.append(element('p','尚未配置外部客户端，请到项目设置 → 成员与集成（外部执行）添加。','muted'));panel.append(projects);
+  if(!clients.length)projects.append(element('p','尚未配置外部客户端，请前往对应项目的「项目设置 → 接入与对外 → 外部执行端」添加。','muted'));panel.append(projects);
   if(clients.length){
     const list=externalGroup('外部客户端');
     for(const c of clients){const row=externalRow(c.name,`${repositories.find(r=>r.id===c.repository_id)?.full_name||'仓库 '+c.repository_id} · ${c.auth_type==='private_key_jwt'?'公钥签名':'GitHub Actions OIDC'} · ID ${c.id}`,c.enabled?'已启用':'已停用',[externalClientLink(c)]);externalClientNotes(row,c);list.append(row);}
     panel.append(list);
   }
 }
+async function renderExternal(params,request){
+  return renderExternalOverview($('external-panel'),params,request,{embedded:false});
+}
 function externalClientLink(client){
-  const link=consoleLink(`#/projects/${client.repository_id}/members?tab=external&client=${encodeURIComponent(client.id)}`,'查看详情');
+  const link=consoleLink(`#/projects/${client.repository_id}/integrations?tab=external&client=${encodeURIComponent(client.id)}`,'查看详情');
   link.setAttribute('aria-label',`查看客户端 ${client.name} 的认证与活动详情`);return link;
 }
 function externalClientToggle(client){
@@ -324,7 +329,7 @@ function externalSection(){
   intro.append(element('p','客户端只授权当前仓库，令牌权限按客户端分别配置（新客户端默认 '+externalTokenPermissions()+'）。Webhook 推送和事件轮询可同时使用。','muted'),element('p','兑换地址：'+audienceCaption(settings.token_audience||'',settings.token_audience_source),'muted'),externalPublicKeyGuide(current.item?clients.filter(row=>row.id===current.item):clients,settings.token_audience||'',{expanded:!current.item}));
   if(!editable)intro.append(note('当前身份仅可查看本项目的外部执行记录；配置客户端、公钥和转发订阅或重试转发，需要联系具有项目配置权限的管理员。'));
   if(current.item){
-    const client=clients.find(row=>row.id===current.item),back=consoleLink(`#/projects/${repositoryId}/members?tab=external`,'返回客户端列表');
+    const client=clients.find(row=>row.id===current.item),back=consoleLink(`#/projects/${repositoryId}/integrations?tab=external`,'返回客户端列表');
     return [intro,back,client?externalClientDetail(client,current.external):consoleState('找不到此外部客户端','客户端可能已删除，或不属于当前项目。请返回列表重新读取。',{tone:'error'})];
   }
   const group=externalGroup('客户端',...(editable?[button('新增客户端',()=>addClient(repositoryId))]:[]));

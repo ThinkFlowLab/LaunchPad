@@ -154,11 +154,11 @@ test('repository list switches replace legacy board execution and control public
     f.state.private = true; f.h.store.run('UPDATE installed_repositories SET private=1');
     f.h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
       VALUES(?,'202','octo/public-project','10','octo',0,1,?)`, f.owner.id, new Date().toISOString());
-    await page.goto(f.h.admin + '/#/settings/projects');
+    await page.goto(f.h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    const row = id => page.locator(`.global-project-row[data-repository-id="${id}"]`);
+    const row = id => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`);
     const privateSwitch = row('101').getByRole('switch', { name: 'octo/hello 看板', exact: true });
     const publicSwitch = row('202').getByRole('switch', { name: 'octo/public-project 看板', exact: true });
     await expect(privateSwitch).toHaveAttribute('aria-checked', 'false');
@@ -218,7 +218,7 @@ test('a public-board choice cannot write after leaving the page that opened it',
   const cleanup = [], f = await publicBoardFixture({ after: fn => cleanup.push(fn) });
   try {
     f.state.private = true; f.h.store.run('UPDATE installed_repositories SET private=1');
-    await page.goto(f.h.admin + '/#/settings/projects');
+    await page.goto(f.h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(f.password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     let writes = 0; page.on('request', request => { if (request.method() === 'PATCH' && request.url().endsWith('/api/installations/101/board')) writes++; });
@@ -320,9 +320,9 @@ test('project board settings customize title, branch lines, thresholds and tab v
       JSON.stringify({ origin: localBoardOrigin, checked_at: new Date().toISOString() }),
     );
 
-    // 2. Super admin customizes project board settings on #/projects/101/members?tab=board (legacy #/projects/101/board redirects).
+    // 2. Super admin customizes project board settings on #/projects/101/integrations?tab=board (legacy #/projects/101/board redirects).
     await page.goto(f.h.admin + '/#/projects/101/board');
-    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
     await expect(page.getByRole('heading', { name: '公开状态与访问入口', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
@@ -357,9 +357,8 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(page.getByLabel('标识符 #1', { exact: true })).toHaveValue('release-1-2');
     await f.boards.drain();
 
-    // Super admin controls public visibility inside #/projects/101/admin.
-    await page.goto(f.h.admin + '/#/projects/101/admin');
-    await expect(page.getByTestId('admin-board-visibility').getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
+    // Super admin controls public visibility directly on #/projects/101/integrations?tab=board (no duplicate admin card).
+    await expect(page.getByTestId('project-board-visibility').getByRole('button', { name: '关闭公开看板', exact: true })).toBeVisible();
 
     // 3. Single-repo public board & /boards/ index render max-length title_label without horizontal overflow at 390px and 1440px,
     // plus customized tab order/visibility, branch lines, and legacy 404 manifest fallback.
@@ -411,7 +410,7 @@ test('project board settings customize title, branch lines, thresholds and tab v
     await expect(publicPage).toHaveURL(boardUrl);
     await publicPage.close();
     await overviewBoard.getByRole('link', { name: '看板设置', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     const closeBoardBtn = page.getByRole('button', { name: '关闭公开看板', exact: true });
     await expect(closeBoardBtn).toBeVisible();

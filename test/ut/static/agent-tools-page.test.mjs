@@ -54,9 +54,9 @@ test('the tool volume category shows the volume, each CLI, every manifest and a 
   page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/agent-tools';");
   await page.run('renderSettings(renderVersion)');
   const panel = page.$('settings-panel');
-  // Agent CLI 工具卷 lives inside the 「虚拟电脑与工具」 composite section as its third subtab.
-  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '虚拟电脑与工具');
-  assert.deepEqual(panel.querySelectorAll('.project-subtabs a').map(a => a.textContent), ['工作电脑', '助手电脑', 'Agent CLI 工具卷']);
+  // Agent CLI 工具卷 lives inside「工作电脑与工具」as its second subtab.
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '工作电脑与工具');
+  assert.deepEqual(panel.querySelectorAll('.project-subtabs a').map(a => a.textContent), ['默认规格与并发', 'Agent CLI 工具卷']);
   assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, 'Agent CLI 工具卷');
   // The volume card names both roots, the architecture and the saved retain count with its allowed range.
   const volume = section(panel, '工具卷');
@@ -216,13 +216,13 @@ test('pruning reports what was removed, what is protected, and the saved retain 
   assert.match(text(section(page.$('settings-panel'), '工具卷')), /保留版本数 2（允许 1–10）/);
 });
 
-test('a project administrator sees zero global settings entries and cannot render the tool volume page', async () => {
+test('a project administrator sees only permitted system settings categories and cannot render the tool volume page', async () => {
   const page = loadConsole(scripts, (method, path) => { throw new Error(`Unexpected request: ${method} ${path}`); });
   page.run("me = { role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/agent-tools';");
   assert.deepEqual(JSON.parse(JSON.stringify(page.run('settingsRoute()'))), { section: 'computers', subtab: 'tools', id: null }, 'a super administrator opens the tools subtab by legacy address');
   page.run("me = { role: 'project_admin', csrf_token: 'csrf', projects: [{ id: '101', name: 'fixture-project' }] }; location.hash = '#/settings/agent-tools';");
-  assert.deepEqual(JSON.parse(JSON.stringify(page.run('visibleSettingsSections()'))), [], 'no global settings categories are offered to a project administrator');
+  assert.deepEqual(JSON.parse(JSON.stringify(page.run('visibleSettingsSections()'))), [['access', '公网与外部接入'], ['storage', '存储与清理']], 'only non-super-admin categories are offered');
   await page.run('renderSettings(renderVersion)');
   assert.equal(page.requests.length, 0);
-  assert.equal(page.$('settings-panel').children.length, 0);
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'), 'renders forbidden state card without issuing API calls');
 });

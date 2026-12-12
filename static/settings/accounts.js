@@ -23,7 +23,7 @@ function accountProfileLine(account) {
 // One account: what it is, which projects use it, where GitHub posts, and the three changes the API already offered
 // (rename, rotate the credential, remove the account). Every request of this page happens here and nowhere in the list.
 async function accountDetail(request, id) {
-  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/github', '返回 GitHub 连接');
+  const section = settingsCard('账号详情'), content = element('div', ''), back = settingsLink('#/settings/github', '返回 GitHub 接入');
   section.append(back, content);
   const draw = async (notice, tone = 'view-success') => {
     content.replaceChildren(element('p', '正在加载…', 'muted'));
@@ -48,7 +48,7 @@ function accountBatchMigrateSection(account, projects, migrationTargets, redraw)
     note('将此账号下的已登记项目原子迁移到另一个已安装的 GitHub App 或机器人账号，无损保留全部历史任务、策略、角色、密钥、项目笔记、公开看板与虚拟电脑；迁移清零后即可安全删除旧账号。'),
   );
   if (!migrationTargets.length) {
-    section.append(element('p', '当前没有其他可迁移的目标账号。请先在「机器人账号」中添加并安装新的 GitHub App，同步安装列表后再执行批量迁移。', 'muted'));
+    section.append(element('p', '当前没有其他可迁移的目标账号。请先在「系统设置 → GitHub 接入」中添加并安装新的 GitHub App，同步安装列表后再执行批量迁移。', 'muted'));
     return section;
   }
   const id = encodeURIComponent(account.id);

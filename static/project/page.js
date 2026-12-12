@@ -73,7 +73,7 @@ async function renderProject(route) {
   // Opening a rule file from the overview, or saving one, brings its card into view.
   if (current.focusRule) { page.querySelector(`[data-rule-path="${CSS.escape(current.focusRule)}"]`)?.scrollIntoView({ block: 'start' }); current.focusRule = null; }
   const activeTab = projectQueryParams().get('tab') || '';
-  if ((section === 'machine' && activeTab !== 'secrets') || section === 'activity') refreshProjectStatus(token);
+  if ((section === 'machine' && !['secrets', 'ssh'].includes(activeTab)) || section === 'activity') refreshProjectStatus(token);
   if (section === 'basic' && current.policy.actions_failures_enabled) projectTimer = setTimeout(() => refreshActionsFailureStatus(token), 5000);
 }
 // The address of an installed repository nobody has started yet (a bookmark, or a link from elsewhere): it has no project
@@ -87,7 +87,7 @@ async function unstartedProject(id, err) {
   const box = consoleState(`${row.full_name} 还没有启动`, row.installed ? '这个仓库已经安装了 GitHub App，但还没有在控制台启动；启动后才有项目页。'
     : '这个仓库已不在 GitHub App 的安装范围内，不能启动。'), actions = element('div', '', 'actions');
   if (row.installed) actions.append(onboardingEntry(row), button('启动', () => openActivation(row, () => route()).catch(error)));
-  actions.append(consoleLink('#/settings/projects', '全局设置 · 项目', '启动、隐藏和公开看板'));
+  actions.append(consoleLink('#/projects', '前往项目列表', '查看所有仓库并启动项目'));
   box.append(actions); return box;
 }
 // #614: a project address this account cannot open. A project administrator gets 403 repository_forbidden whether or not
@@ -133,7 +133,7 @@ async function loadProject(id,section=current.section) {
   const overview = section === 'overview' || projectConsolePages.includes(section) || !knownSection, target = current;
   const [repo, environment, installed, rules, models] = await Promise.all([api('/api/repositories/' + id), overview ? null : api('/api/environments/' + id).catch(() => null), superUser ? api('/api/installations').catch(() => null) : null, overview ? null : api('/api/repositories/'+id+'/rules').catch(()=>null), overview ? null : api(superUser ? '/api/models' : '/api/models?repository_id='+id).catch(()=>null)]);
   const activeTab = projectQueryParams().get('tab') || '';
-  const external = section === 'members' && activeTab === 'external' ? await loadExternalProject(id) : null;
+  const external = section === 'integrations' && activeTab === 'external' ? await loadExternalProject(id) : null;
   const installedRow = installed?.repositories.find(r => r.id === id) || null;
   const availableAccounts = Array.isArray(repo.available_accounts)
     ? repo.available_accounts
@@ -195,7 +195,7 @@ function projectHeader(section = current.section) {
     const actions = element('div', '', 'actions'), github = link(`https://github.com/${fullName}`, 'GitHub', 'button-link btn-secondary');
     github.setAttribute('aria-label', '在 GitHub 打开'); actions.append(github);
     head.append(actions);
-  } else if (section === 'basic' || (section === 'admin' && !['compute', 'ssh'].includes(projectQueryParams().get('tab') || ''))) {
+  } else if (isProjectSettingsSection(section)) {
     const actions = element('div', '', 'actions');
     actions.append(button('刷新项目设置', () => reloadProject().catch(error), 'btn-secondary'));
     head.append(actions);
@@ -207,18 +207,9 @@ function projectSettingsNav(section) {
   nav.setAttribute('aria-label', '项目设置类别');
   for (const [key, caption] of projectSettingsSections) {
     const item = element('a', caption); item.href = `#/projects/${current.id}/${key}`;
+    item.dataset.testid = `project-nav-${key}`;
     if (key === section) item.setAttribute('aria-current', 'page');
     nav.append(item);
-  }
-  if (isSuperAdminUser()) {
-    const label = element('span', t('nav.project_super_settings_group'), 'console-nav-label project-super-nav-label');
-    nav.append(label);
-    for (const [key, caption] of projectSuperSettingsSections) {
-      const item = element('a', caption); item.href = `#/projects/${current.id}/${key}`;
-      item.dataset.testid = `project-nav-${key}`;
-      if (key === section) item.setAttribute('aria-current', 'page');
-      nav.append(item);
-    }
   }
   return nav;
 }
@@ -243,7 +234,7 @@ function projectBody(section) {
   const nav = projectNav(section); if (nav) body.append(nav);
   if (current.flash) { const flash = element('p', current.flash, 'view-success flash'); flash.setAttribute('role', 'status'); content.append(flash); current.flash = null; }
   if (!section) content.append(pageNotFoundState(current.id));
-  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, admin: projectAdminSection, activity: activitySection }[section])());
+  else content.append(...({ overview: workspaceOverview, basic: basicSection, machine: machineSection, model: modelsSection, release: releaseSection, schedules: schedulesSection, knowledge: knowledgeSection, roles: rolesSection, members: membersSection, integrations: integrationsSection, activity: activitySection }[section])());
   body.append(content); return body;
 }
 const patchPolicy = changes => Object.keys(changes).length ? api(`/api/repositories/${current.id}/policy`, 'PATCH', changes) : Promise.resolve();

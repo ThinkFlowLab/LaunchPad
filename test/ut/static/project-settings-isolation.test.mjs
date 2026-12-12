@@ -4,35 +4,23 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 
 const scripts = ['static/i18n.js', 'static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js'];
 
-test('project settings catalog exposes 6 ordinary sections and isolates admin strictly to super_admin', () => {
+test('project settings catalog exposes 7 role-uniform business sections with no separate super-admin page', () => {
   const page = loadConsole(scripts, () => [200, {}]);
+  const expectedKeys = ['basic', 'roles', 'model', 'machine', 'schedules', 'members', 'integrations'];
 
-  page.run("me = { id: 'u-member', role: 'project_admin' }");
-  assert.deepEqual(
-    Array.from(page.run('visibleProjectSettingsSections().map(([k]) => k)')),
-    ['basic', 'roles', 'model', 'machine', 'schedules', 'members'],
-  );
-  assert.equal(page.run("isProjectSettingsSection('admin')"), false);
-  assert.equal(page.run("projectSectionCaption('admin')"), null);
-  assert.deepEqual(
-    Array.from(page.run('projectNavigationGroups().map(([title]) => title)')),
-    ['项目工作', '设置'],
-  );
-
-  page.run("me = { id: 'u-super', role: 'super_admin' }");
-  assert.deepEqual(
-    Array.from(page.run('visibleProjectSettingsSections().map(([k]) => k)')),
-    ['basic', 'roles', 'model', 'machine', 'schedules', 'members', 'admin'],
-  );
-  assert.equal(page.run("isProjectSettingsSection('admin')"), true);
-  assert.equal(page.run("projectSectionCaption('admin')"), '超管设置');
-  assert.deepEqual(
-    Array.from(page.run('projectNavigationGroups().map(([title]) => title)')),
-    ['项目工作', '设置', '超管管控'],
-  );
+  for (const role of ['project_admin', 'super_admin']) {
+    page.run(`me = { id: 'u-${role}', role: '${role}' }`);
+    assert.deepEqual(Array.from(page.run('visibleProjectSettingsSections().map(([k]) => k)')), expectedKeys, role);
+    assert.equal(page.run("isProjectSettingsSection('admin')"), false, role);
+    assert.equal(page.run("projectSectionCaption('admin')"), null, role);
+    assert.equal(page.run("projectSectionCaption('basic')"), '基本与自动化', role);
+    assert.equal(page.run("projectSectionCaption('members')"), '成员与权限', role);
+    assert.equal(page.run("projectSectionCaption('integrations')"), '接入与对外', role);
+    assert.deepEqual(Array.from(page.run('projectNavigationGroups().map(([title]) => title)')), ['项目工作', '设置'], role);
+  }
 });
 
-test('normalizeProjectHash redirects all retired project settings routes cleanly', () => {
+test('normalizeProjectHash redirects all retired project settings routes (including admin & members tabs) cleanly', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   const norm = hash => {
     const val = page.run(`normalizeProjectHash(${JSON.stringify(hash)})`);
@@ -42,9 +30,18 @@ test('normalizeProjectHash redirects all retired project settings routes cleanly
   assert.deepEqual(norm('#/projects/101/notes'), { hash: '#/projects/101/knowledge' });
   assert.deepEqual(norm('#/projects/101/triggers'), { hash: '#/projects/101/basic', focus: 'project-events' });
   assert.deepEqual(norm('#/projects/101/secrets'), { hash: '#/projects/101/machine?tab=secrets' });
-  assert.deepEqual(norm('#/projects/101/board'), { hash: '#/projects/101/members?tab=board' });
-  assert.deepEqual(norm('#/projects/101/external'), { hash: '#/projects/101/members?tab=external' });
-  assert.deepEqual(norm('#/projects/101/external/client-9'), { hash: '#/projects/101/members?tab=external&client=client-9' });
+  assert.deepEqual(norm('#/projects/101/board'), { hash: '#/projects/101/integrations?tab=board' });
+  assert.deepEqual(norm('#/projects/101/external'), { hash: '#/projects/101/integrations?tab=external' });
+  assert.deepEqual(norm('#/projects/101/external/client-9'), { hash: '#/projects/101/integrations?tab=external&client=client-9' });
+  assert.deepEqual(norm('#/projects/101/admin'), { hash: '#/projects/101/basic' });
+  assert.deepEqual(norm('#/projects/101/admin?tab=controls'), { hash: '#/projects/101/basic' });
+  assert.deepEqual(norm('#/projects/101/admin?tab=compute'), { hash: '#/projects/101/machine' });
+  assert.deepEqual(norm('#/projects/101/admin?tab=ssh'), { hash: '#/projects/101/machine?tab=ssh' });
+  assert.deepEqual(norm('#/projects/101/admin?tab=eval'), { hash: '#/projects/101/roles?tab=eval' });
+  assert.deepEqual(norm('#/projects/101/admin?tab=skill-candidates'), { hash: '#/projects/101/roles?tab=skill-candidates' });
+  assert.deepEqual(norm('#/projects/101/members?tab=account'), { hash: '#/projects/101/integrations' });
+  assert.deepEqual(norm('#/projects/101/members?tab=board'), { hash: '#/projects/101/integrations?tab=board' });
+  assert.deepEqual(norm('#/projects/101/members?tab=external&client=c-1'), { hash: '#/projects/101/integrations?tab=external&client=c-1' });
   assert.deepEqual(norm('#/projects/101/workflows/review.pr'), { hash: '#/projects/101/roles?tab=manager', focus: 'manager-prompt' });
   assert.deepEqual(norm('#/projects/101/rules'), { hash: '#/projects/101/roles?tab=manager', focus: 'rule-sources' });
   assert.deepEqual(norm('#/projects/101/tasks'), { hash: '#/projects/101/roles' });
@@ -55,7 +52,7 @@ test('normalizeProjectHash redirects all retired project settings routes cleanly
     { hash: '#/projects/101/activity?dispatch=evt-1&dispatch_decision=create' },
   );
   assert.equal(norm('#/projects/101/basic'), null);
-  assert.equal(norm('#/projects/101/admin'), null);
+  assert.equal(norm('#/projects/101/integrations'), null);
 });
 
 test('cleanStandingRule normalizes structured rule payloads and strips create-only fields on continue/ignore actions', () => {
@@ -145,26 +142,22 @@ test('standingRulesCard rejects non-object JSON entries without corrupting rules
   const initialToggle = card.querySelector('.standing-rule-toggle input');
   assert.ok(editor && form && message && applyBtn && initialToggle);
 
-  // Toggling enabled updates row class & summary in place without recreating the checkbox (preserves focus).
   initialToggle.checked = false;
   for (const fn of initialToggle.listeners.change || []) fn({ target: initialToggle });
   assert.equal(card.querySelector('.standing-rule-toggle input'), initialToggle);
   assert.equal(card.querySelector('.standing-rule-item').classList.contains('is-disabled'), true);
   assert.equal(card.querySelector('.standing-rule-summary').textContent.startsWith('（停用）'), true);
 
-  // Applying [null] via JSON mode reports a validation alert and leaves rulesDraft intact.
   editor.value = '[null]';
   for (const fn of editor.listeners.input || []) fn({ target: editor });
   applyBtn.click();
   assert.equal(message.textContent, '常设规则数组中的每一项都必须是对象。');
   assert.equal(card.querySelectorAll('.standing-rule-item').length, 1);
 
-  // Submitting directly while JSON is still "[null]" also fails cleanly with no API call and no throw.
   await Promise.all((form.listeners.submit || []).map(fn => fn({ preventDefault() {} })));
   assert.equal(message.textContent, '常设规则数组中的每一项都必须是对象。');
   assert.equal(saves.length, 0);
 
-  // A subsequent list action resyncs JSON with an explicit notice, and saving succeeds cleanly with the preserved draft.
   initialToggle.checked = true;
   for (const fn of initialToggle.listeners.change || []) fn({ target: initialToggle });
   assert.match(message.textContent, /此前未应用的手动 JSON 草稿已替换/);
@@ -176,41 +169,41 @@ test('standingRulesCard rejects non-object JSON entries without corrupting rules
   assert.equal(page.run('globalThis.__standingRefreshed'), 1);
 });
 
-test('projectSshAliasesSummaryCard only displays verified aliases and hides itself for unverified or legacy-password-only projects', async () => {
+test('machineSection renders 4 cohesive subtabs with in-place read-only resource overrides for non-super-admins and removes duplicate SSH summary card', () => {
+  const page = loadConsole(scripts, () => [200, {}]);
+  assert.equal(page.run('typeof projectSshAliasesSummaryCard'), 'undefined');
   const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
-  const unverifiedPage = loadConsole(scripts, (_m, path) => {
-    if (path === '/api/repositories/101/ssh-targets') {
-      return [200, { targets: [
-        { id: 't1', alias: 'pending-box', verified: false, legacy_password: false, owner_project: '101' },
-        { id: 't2', alias: 'legacy-box', verified: false, legacy_password: true, owner_project: '101' },
-      ] }];
-    }
-    return [200, {}];
-  });
-  unverifiedPage.run("current = { id: '101', section: 'machine' }; renderToken = 1;");
-  const hiddenCard = unverifiedPage.run("projectSshAliasesSummaryCard('101')");
-  await new Promise(r => setTimeout(r, 25));
-  assert.equal(hiddenCard.hidden, true);
-  assert.equal(textOf(hiddenCard).includes('测试连接'), false);
-  assert.equal(textOf(hiddenCard).includes('pending-box'), false);
-
-  const mixedPage = loadConsole(scripts, (_m, path) => {
-    if (path === '/api/repositories/101/ssh-targets') {
-      return [200, { targets: [
-        { id: 't1', alias: 'pending-box', verified: false, legacy_password: false, owner_project: '101' },
-        { id: 't2', alias: 'legacy-box', verified: false, legacy_password: true, owner_project: '101' },
-        { id: 't3', alias: 'ready-box', verified: true, legacy_password: false, owner_project: null, host_key_sha256: 'SHA256:abc12345678901234567890' },
-      ] }];
-    }
-    return [200, {}];
-  });
-  mixedPage.run("current = { id: '101', section: 'machine' }; renderToken = 1;");
-  const visibleCard = mixedPage.run("projectSshAliasesSummaryCard('101')");
-  await new Promise(r => setTimeout(r, 25));
-  const rendered = textOf(visibleCard);
-  assert.equal(visibleCard.hidden, false);
-  assert.equal(rendered.includes('ready-box'), true);
-  assert.equal(rendered.includes('pending-box'), false);
-  assert.equal(rendered.includes('legacy-box'), false);
-  assert.equal(rendered.includes('测试连接'), false);
+  const envPayload = {
+    can_configure: true,
+    observation: { status: 'available', state: 'running', checked_at: '2026-12-12T00:00:00Z' },
+    environment: {
+      state: 'running',
+      generation: 1,
+      computer: {
+        cpus: 2, memory_mb: 2048, pids: 256, tmp_mb: 512,
+        network_policy: 'internet egress',
+        inherited: ['cpus', 'memory_mb', 'pids', 'tmp_mb'],
+        defaults: { cpus: 2, memory_mb: 2048, pids: 256, tmp_mb: 512 },
+        bounds: { cpus: [0.5, 16], memory_mb: [256, 32768], pids: [32, 4096], tmp_mb: [64, 8192] },
+      },
+    },
+    running_tasks: [],
+    queued_tasks: [],
+  };
+  page.run(`
+    me = { id: 'u-member', role: 'project_admin', csrf_token: 'csrf' };
+    location.hash = '#/projects/101/machine';
+    current = { id: '101', section: 'machine', canConfigure: true, concurrencyDefault: 2, policy: { task_concurrency: null }, rules: { computer: {} }, environment: ${JSON.stringify(envPayload)} };
+  `);
+  const nodes = page.run('machineSection()');
+  const tabs = nodes[0].querySelectorAll('a').map(a => [a.textContent, a.href]);
+  assert.deepEqual(tabs, [
+    ['电脑与资源', '#/projects/101/machine'],
+    ['构建与软件', '#/projects/101/machine?tab=build'],
+    ['环境与密钥', '#/projects/101/machine?tab=secrets'],
+    ['SSH 主机', '#/projects/101/machine?tab=ssh'],
+  ]);
+  const rendered = nodes.map(textOf).join(' ');
+  assert.match(rendered, /容器资源与外网访问/);
+  assert.match(rendered, /由超级管理员统一维护/);
 });

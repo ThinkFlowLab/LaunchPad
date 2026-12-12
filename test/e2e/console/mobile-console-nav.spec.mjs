@@ -157,7 +157,7 @@ test('进行中与未读状态在离开助手页后镜像到底栏「助手」',
   } finally { release(); await f.close(); }
 });
 
-test('#1369 手机底栏两种角色相同，账号菜单只有超管多一个全局设置', async ({ page }) => {
+test('#1369 手机底栏与账号菜单两种角色结构一致（含系统设置入口）', async ({ page }) => {
   const { h, admin, password } = await fixture();
   try {
     await page.setViewportSize({ width: 390, height: 844 });
@@ -178,8 +178,8 @@ test('#1369 手机底栏两种角色相同，账号菜单只有超管多一个�
     expect(seen.administrator.bar).toEqual([['projects', '项目', '#/projects/101/overview'], ['inbox', '待处理', '#/projects/101/inbox'],
       ['assistant', '助手', '#/management'], ['costs', '用量与成本', '#/projects/101/costs']]);
     expect(seen['mobile-member'].bar).toEqual(seen.administrator.bar);
-    expect(seen.administrator.menu).toEqual(['Agent API 与 Skill', '个人设置', '全局设置']);
-    expect(seen['mobile-member'].menu).toEqual(['Agent API 与 Skill', '个人设置']);
+    expect(seen.administrator.menu).toEqual(['Agent API 与 Skill', '个人设置', '系统设置']);
+    expect(seen['mobile-member'].menu).toEqual(['Agent API 与 Skill', '个人设置', '系统设置']);
   } finally { await h.stop(); }
 });
 
@@ -190,7 +190,7 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     await login(page, h, password, '#/projects/101/overview');
     await expect(page.locator('#project-page')).toBeVisible();
     const labels = await page.locator('#console-section optgroup').evaluateAll(groups => groups.map(group => group.label));
-    expect(labels).toEqual(['项目工作', '设置', '超管管控']);
+    expect(labels).toEqual(['项目工作', '设置']);
     // Every option keeps its address, so a deep link opens the page it names.
     const options = await page.locator('#console-section option').evaluateAll(rows => rows.map(row => [row.textContent.trim(), row.value]));
     expect(options).toContainEqual(['项目总览', '#/projects/101/overview']);
@@ -205,7 +205,7 @@ test('移动「当前页面」选择器保留分组，深链仍然打开对应�
     await page.locator('#console-section').selectOption('#/projects/101/overview');
     await expect(page).toHaveURL(/#\/projects\/101\/overview$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();
-    await expect(page.locator('#console-section optgroup')).toHaveCount(3);
+    await expect(page.locator('#console-section optgroup')).toHaveCount(2);
     // The picker opens settings while the desktop category row is hidden on a phone.
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     await page.locator('#console-section').selectOption('#/projects/101/basic');
@@ -239,9 +239,9 @@ test('移动头部把身份、角色与退出登录收进账号菜单，键盘�
     await expect(trigger).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(menu).toBeVisible();
-    // #1369: the settings entries the sidebar pins live here on the phone; 全局设置 only for a super administrator.
+    // The settings entries pinned in the desktop sidebar live here on the phone for every role.
     await expect(menu.getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('href', '#/identity');
-    await expect(menu.getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('href', '#/settings/access');
+    await expect(menu.getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('href', '#/settings/access');
     await expect(menu.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
     // A real sign-out still works from the menu.
     await menu.getByRole('button', { name: '退出登录', exact: true }).click();

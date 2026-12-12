@@ -69,7 +69,7 @@
 
 ## 控制台题库界面（实验性 · 默认关闭）
 
-`static/project/eval-admin.js` 是 `/api/eval` 的纯前端消费者，挂靠在超管设置页（`static/project/admin.js`）新增的「评测题库」页签下，由一个默认关闭的平台开关控制：
+`static/project/eval-admin.js` 是 `/api/eval` 的纯前端消费者，挂靠在「角色与工作流」（`static/roles/console.js`）的「评测题库」页签下（开关卡片位于「技能」页签底部仅超管可见的折叠区），由一个默认关闭的平台开关控制：
 
 - 开关存于全局设置键 `eval.task_bank_ui`（`src/app/settings.ts`，`GET /api/settings` 视图暴露为 `eval_task_bank_ui`，`PATCH /api/settings` 仅超管可写并审计）。`/api/auth/me` 只对 `super_admin` 会话附带该标志，因此前端读取它**零额外请求**。
 - 关闭时零影响：`projectAdminSection()` 不渲染页签、不发任何 `/api/eval` 请求；陈旧的 `?tab=eval` 地址回落到「管控与状态」。唯一始终渲染的是「管控与状态」页签末尾的开关卡片——它是关闭后重新进入该功能的唯一入口。

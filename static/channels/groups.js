@@ -392,7 +392,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     if (!sshToggle.checked) return;
     if (!visible.length) {
       sshCounter.textContent = scopeProjects.length
-        ? '当前所选仓库范围内暂无已验证的 SSH 主机（请先在「全局设置 → SSH 远程主机」或对应项目的「SSH 远程主机」页完成验证并绑定）。'
+        ? '当前所选仓库范围内暂无已验证的 SSH 主机（请先在「系统设置 → 计算节点与 SSH」或对应项目的「运行环境 → SSH 主机」页签完成验证并绑定）。'
         : '请先在上方选择至少一个仓库或组织，再勾选该范围内可用的 SSH 主机。';
       sshEmptyHint.hidden = true;
       return;

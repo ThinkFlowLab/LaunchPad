@@ -28,11 +28,17 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   const scopeLabel = element('strong', scopeName(scope), 'management-scope-name'); scopeLabel.dataset.scope = scope;
   const scopeBox = element('div', '', 'management-scope'); scopeBox.append(element('span', '当前范围', 'muted'), scopeLabel);
   const conversations = document.createElement('ul'); conversations.className = 'management-conversation-list'; conversations.setAttribute('aria-label', '持久会话');
-  sidebar.append(sidebarHead, fresh, scopeBox, conversations);
+  const feishuConversationsLink = element('a', '查看飞书会话 →', 'button-link quiet management-feishu-link');
+  feishuConversationsLink.href = '#/conversations';
+  feishuConversationsLink.dataset.testid = 'management-feishu-conversations-link';
+  sidebar.append(sidebarHead, fresh, scopeBox, conversations, feishuConversationsLink);
   const main = element('div', '', 'management-main');
   const sessionToolbar = element('div', '', 'management-conversation-toolbar');
   const sessionToggle = button('会话记录', () => setSessionsOpen(!layout.classList.contains('sessions-open')), 'quiet management-session-toggle');
-  sessionToggle.setAttribute('aria-expanded', 'false'); sessionToggle.setAttribute('aria-controls', sidebar.id); sessionToolbar.append(sessionToggle);
+  sessionToggle.setAttribute('aria-expanded', 'false'); sessionToggle.setAttribute('aria-controls', sidebar.id);
+  const toolbarFeishuLink = element('a', '飞书会话', 'button-link quiet management-toolbar-feishu');
+  toolbarFeishuLink.href = '#/conversations';
+  sessionToolbar.append(sessionToggle, toolbarFeishuLink);
   function setSessionsOpen(open) {
     layout.classList.toggle('sessions-open', open); sessionToggle.setAttribute('aria-expanded', String(open));
     if (!open && consoleMedia.matches && sidebar.contains(document.activeElement)) sessionToggle.focus();

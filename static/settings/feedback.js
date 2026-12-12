@@ -51,7 +51,7 @@ function feedbackErrorText(err) {
 
 function updateFeedbackNavBadge(openCount) {
   const n = Number(openCount) || 0;
-  for (const link of document.querySelectorAll('.project-nav a[href="#/settings/operations"]')) {
+  for (const link of document.querySelectorAll('.project-nav a[href="#/settings/feedback"]')) {
     const existing = link.querySelector('[data-testid="feedback-open-badge"]');
     if (n <= 0) {
       if (existing) {
@@ -268,7 +268,7 @@ async function renderFeedbackList(request) {
   settingsFold.dataset.testid = 'feedback-settings-fold';
   const currentSettings = settingsView.settings || { enabled: true, max_per_run: 3 };
   const [minRun, maxRun] = settingsView.bounds?.max_per_run || [1, 20];
-  const settingsSummary = element('summary', `意见箱全局设置（当前：${currentSettings.enabled ? '已开启' : '已关闭'} · 单次运行上限 ${currentSettings.max_per_run} 条）`);
+  const settingsSummary = element('summary', `意见箱设置（当前：${currentSettings.enabled ? '已开启' : '已关闭'} · 单次运行上限 ${currentSettings.max_per_run} 条）`);
   const settingsForm = element('form', '', 'fb-settings-form');
 
   const enabledCheck = document.createElement('input');
@@ -305,7 +305,7 @@ async function renderFeedbackList(request) {
       });
       if (request !== renderVersion) return;
       const next = saved.settings;
-      settingsSummary.textContent = `意见箱全局设置（当前：${next.enabled ? '已开启' : '已关闭'} · 单次运行上限 ${next.max_per_run} 条）`;
+      settingsSummary.textContent = `意见箱设置（当前：${next.enabled ? '已开启' : '已关闭'} · 单次运行上限 ${next.max_per_run} 条）`;
       announceSave(settingsStatus, '意见箱设置已保存。', false);
     } catch (err) {
       if (request === renderVersion) announceSave(settingsStatus, feedbackErrorText(err), true);
@@ -685,7 +685,7 @@ async function renderFeedbackDetail(request, id) {
     detail = await api('/api/feedback/' + encodeURIComponent(id));
   } catch (err) {
     if (request !== renderVersion) return [];
-    const back = settingsLink('#/settings/operations?tab=feedback', '← 返回意见箱列表');
+    const back = settingsLink('#/settings/feedback', '← 返回意见箱列表');
     if (err && err.code === 'feedback_payload_corrupt') {
       const card = settingsCard('意见正文损坏或丢失', 'h2');
       card.classList.add('fb-card');
@@ -701,7 +701,7 @@ async function renderFeedbackDetail(request, id) {
         try {
           await api('/api/feedback/' + encodeURIComponent(id), 'DELETE', {});
           await refreshFeedbackNavBadge(request);
-          location.hash = '#/settings/operations?tab=feedback';
+          location.hash = '#/settings/feedback';
         } catch (delErr) {
           delBtn.disabled = false;
           announceSave(status, feedbackErrorText(delErr), true);
@@ -728,7 +728,7 @@ async function renderFeedbackDetail(request, id) {
   headCard.dataset.testid = 'feedback-detail-card';
 
   const backBar = element('div', '', 'fb-back-bar');
-  const backLink = settingsLink('#/settings/operations?tab=feedback', '← 返回意见箱列表');
+  const backLink = settingsLink('#/settings/feedback', '← 返回意见箱列表');
   backLink.className = 'button-link btn-secondary';
 
   const actionGroup = element('div', '', 'actions');
@@ -914,7 +914,7 @@ async function renderFeedbackDetail(request, id) {
       await api('/api/feedback/' + encodeURIComponent(entry.id), 'DELETE', {});
       if (request !== renderVersion) return;
       void refreshFeedbackNavBadge(request);
-      location.hash = '#/settings/operations?tab=feedback';
+      location.hash = '#/settings/feedback';
     } catch (err) {
       deleteConfirmBtn.disabled = false;
       deleteCancelBtn.disabled = false;

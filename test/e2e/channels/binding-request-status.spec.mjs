@@ -62,7 +62,7 @@ for (const width of [1440, 390]) {
       await expect(app(page, f.id).locator('.channel-binding-console code')).toHaveCount(0);
       await page.goto(f.h.admin + '/#/projects'); await page.goto(f.h.admin + '/#/identity/feishu');
       await expect(binding).toContainText('已绑定');
-      await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('飞书绑定');
+      await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('我的飞书');
       await page.getByRole('link', { name: '创建群绑定', exact: true }).click();
       await expect(page).toHaveURL(/#\/identity\/feishu\/groups\/new$/);
       await expect(page.getByRole('heading', { name: '尚无可绑定的群', exact: true })).toBeVisible();

@@ -74,7 +74,7 @@ async function memoryConsolidationSettingsPage(request) {
 
   const status = note('');
   status.setAttribute('role', 'status');
-  const save = element('button', '保存全局设置');
+  const save = element('button', '保存夜间整理设置');
   save.type = 'submit';
   form.append(enabledLabel, grid, tzList, status, save);
   form.addEventListener('submit', async event => {
@@ -89,7 +89,7 @@ async function memoryConsolidationSettingsPage(request) {
         max_concurrency: Number(concInput.value),
         model_id: modelSelect.value || null,
       });
-      if (request === renderVersion) announceSave(status, '夜间记忆整理全局设置已保存。', false);
+      if (request === renderVersion) announceSave(status, '夜间记忆整理设置已保存。', false);
     } catch (err) {
       if (request === renderVersion) announceSave(status, consolidationErrorText(err), true);
     } finally {

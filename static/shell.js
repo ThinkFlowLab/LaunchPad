@@ -124,22 +124,23 @@ function taskOriginCaption(origin) {
   const handoff = !to ? '由 Manager 团队处理' : from && origin.source_role === origin.executor_role ? `${to}自己执行` : `${from}交给${to}`;
   return '来源：' + source + ' · ' + handoff;
 }
-// Personal pages: the ones 个人设置 lists (consistent across roles, including 存储 #/storage).
-const personalTabs = ['identity', 'preferences', 'external', 'conversations', 'storage'];
+// Personal pages: pure personal settings categories consistent across every role (Identity, My Feishu, Memory, Agent API).
+const personalTabs = ['identity', 'preferences'];
 const personalPage = () => personalTabs.includes(tab);
 // Real links expose their scope before activation. Reconcile in place so async page reads do not discard keyboard focus.
-// #1369: every role sees the same entries; the only difference is the pinned 全局设置 of a super administrator.
+// Every role sees the same left-rail architecture: Agent API shortcut + System Settings (filtered inside by capability).
 function syncConsoleNavigation(repo) {
-  const project = projectRoute(), id = repo ? String(repo.id) : null, isSuper = me.role === 'super_admin';
+  const project = projectRoute(), id = repo ? String(repo.id) : null;
   const entries = id ? projectWorkSections() : [['projects', t('nav.projects')], ['inbox', t('nav.inbox')], ['management', t('nav.management')], ['costs', t('nav.costs')]];
   const isAgentTokensPage = !project && tab === 'identity' && /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash);
-  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section, isSuper) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
+  const active = tab === 'task' ? null : project ? (isProjectSettingsSection(project.section) ? 'basic' : project.section) : isAgentTokensPage ? 'agent-tokens' : personalPage() ? 'preferences' : tab;
   const primary = document.querySelector('.console-primary-nav'), settings = document.querySelector('.console-settings-nav');
   const rows = [...entries.map(([key, caption]) => ({ key, caption, href: consolePageAddress(key, id) })),
     ...(id ? [{ key: 'basic', caption: t('nav.project_settings'), href: `#/projects/${id}/basic`, group: t('nav.project_settings_group') }] : [])];
+  const showSystemSettings = typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me;
   const pinned = [
     { key: 'agent-tokens', caption: t('nav.agent_tokens'), href: '#/identity/agent-tokens' },
-    ...(isSuper ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
+    ...(showSystemSettings ? [{ key: 'settings', caption: t('nav.settings'), href: '#/settings/access' }] : []),
   ];
   const reconcile = (container, items) => {
     const signature = JSON.stringify(items);
@@ -260,8 +261,8 @@ function syncConsoleShell() {
   // The menu names the same person the sidebar shows beside the sign-out button.
   $('console-account-login').textContent = userDisplayName(me);
   $('console-account-role').textContent = currentRoleText();
-  // #1369: the phone has no sidebar, so a super administrator's one extra entry, 全局设置, sits here beside 个人设置.
-  $('console-account-settings').hidden = me.role !== 'super_admin';
+  // Mobile account menu shows Agent API, Personal Settings, and System Settings whenever the user has any accessible category.
+  $('console-account-settings').hidden = !(typeof hasAccessibleSystemSettings === 'function' ? hasAccessibleSystemSettings() : !!me);
   const project = projectRoute();
   syncConsoleScope();
   const consoleProject = consoleScope(), repo = repositories.find(r => String(r.id) === consoleProject);
@@ -605,9 +606,10 @@ function consoleIconName(href) {
   if (/\/model(\/|$)/.test(path) || /\/models(\/|$)/.test(path) || /\/nodes(\/|$)/.test(path)) return 'cpu';
   if (/machine|computers/.test(path)) return 'monitor';
   if (/schedules/.test(path)) return 'calendar';
-  if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path)) return 'users';
-  if (/\/admin(\/|$)/.test(path)) return 'gear';
-  if (/\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
+  if (/\/members(\/|$)/.test(path) || /\/users(\/|$)/.test(path) || /\/organizations(\/|$)/.test(path)) return 'users';
+  if (/\/integrations(\/|$)/.test(path)) return 'plug';
+  if (/\/assistant(\/|$)/.test(path) || /\/basic(\/|$)/.test(path) || /management-assistant|service-roles/.test(path)) return 'sliders';
+  if (/\/feedback(\/|$)/.test(path)) return 'messages';
   if (/onboarding/.test(path)) return 'map';
   if (/\/accounts(\/|$)/.test(path) || /\/github(\/|$)/.test(path)) return 'bot';
   if (/installations/.test(path)) return 'download';
@@ -704,7 +706,7 @@ function initConsoleShell() {
   const accountMenu = element('div', '', 'console-account-menu'); accountMenu.id = 'console-account-menu'; accountMenu.hidden = true;
   const accountLogin = element('p', '', 'console-account-login'), accountRole = element('p', '', 'console-account-role');
   accountLogin.id = 'console-account-login'; accountRole.id = 'console-account-role';
-  // The same two settings entries the sidebar pins; 全局设置 is shown to a super administrator by syncConsoleShell.
+  // Mobile account menu carries Agent API, Personal Settings, and System Settings (shown whenever accessible).
   const accountLink = (href, key) => {
     const link = consoleLink(href, t(key)), label = link.querySelector('span'); if (label) label.setAttribute('data-i18n', key);
     return link;

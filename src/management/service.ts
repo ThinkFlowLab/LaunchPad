@@ -713,11 +713,7 @@ export class ManagementService {
       if(result?.computer)syncConsoleComputer(this.store,repoId,result.computer);
       this.store.audit(user.id,'environment.configure',opId,repoId);
       const safeResult=result?.computer?{...result,computer:sanitizeComputerForActor(user,result.computer)}:result;
-      const hasResourceOrEgress=['cpus','memory_mb','pids','tmp_mb','egress'].some(key=>Object.prototype.hasOwnProperty.call(args,key));
-      const envConfigUrl=user.role==='super_admin'&&hasResourceOrEgress
-        ? `#/projects/${repoId}/admin?tab=compute`
-        : `#/projects/${repoId}/machine`;
-      return {environment:safeResult,configuration_url:envConfigUrl};
+      return {environment:safeResult,configuration_url:`#/projects/${repoId}/machine`};
     }
     if(operation==='environment.lifecycle'){
       const action=String(args.action);

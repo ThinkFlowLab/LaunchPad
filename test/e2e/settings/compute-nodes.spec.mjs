@@ -81,12 +81,12 @@ test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and
     await page.getByRole('dialog').getByRole('button', { name: '撤销节点', exact: true }).click();
     await expect(nodeCard).toHaveCount(0);
 
-    // 2. Register a second online node and verify project「超管设置 → 资源与节点」node binding UI for super_admin
+    // 2. Register a second online node and verify project「运行环境 → 电脑与资源」node binding UI for super_admin
     const second = await admin('/api/nodes', 'POST', { id: 'worker-online', name: '在线远端节点' });
     expect(second.status).toBe(201);
     h.store.run("UPDATE compute_nodes SET status='online', last_heartbeat_at=? WHERE id='worker-online'", new Date().toISOString());
 
-    await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
+    await page.goto(h.admin + '/#/projects/101/machine');
     const bindingCard = page.getByTestId('machine-node-binding');
     await expect(bindingCard).toBeVisible();
     await expect(bindingCard.getByTestId('machine-compute-nodes-link')).toHaveAttribute('href', '#/settings/nodes');
@@ -96,19 +96,20 @@ test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and
     await page.getByRole('dialog').getByRole('button', { name: '确认切换节点', exact: true }).click();
     await expect(bindingCard).toContainText('在线远端节点');
 
-    // Direct jump link from project admin compute page reaches #/settings/nodes
+    // Direct jump link from project machine page reaches #/settings/nodes
     await bindingCard.getByTestId('machine-compute-nodes-link').click();
     await expect(page).toHaveURL(/#\/settings\/nodes$/);
     await expect(page.getByTestId('compute-nodes-overview')).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
+    await expect(page).toHaveURL(/#\/projects\/101\/machine$/);
     await expect(bindingCard).toBeVisible();
 
-    // Mobile 390px overflow check on project admin compute page
+    // Mobile 390px overflow check on project machine page
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(bindingCard).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 
-    // 3. Verify project-admin never sees super-admin compute node binding on #/projects/101/machine and cannot open #/projects/101/admin
+    // 3. Verify project-admin sees read-only compute node binding in place on #/projects/101/machine (no edit button), and legacy #/projects/101/admin?tab=compute redirects
     await page.setViewportSize({ width: 1440, height: 960 });
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByLabel('用户名', { exact: true }).fill('proj-admin');
@@ -116,12 +117,13 @@ test('compute nodes settings manages pairing, labels, drain/undrain, revoke, and
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/machine');
-    await expect(page.getByTestId('machine-node-binding')).toHaveCount(0);
+    await expect(page.getByTestId('machine-node-binding')).toBeVisible();
+    await expect(page.getByTestId('machine-node-binding')).toContainText('在线远端节点');
     await expect(page.getByRole('button', { name: '切换绑定节点' })).toHaveCount(0);
-    await expect(page.getByText('由超级管理员统一维护')).toHaveCount(0);
 
     await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
-    await expect(page.locator('[data-page-not-found="project"]')).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/machine$/);
+    await expect(page.getByRole('button', { name: '切换绑定节点' })).toHaveCount(0);
     expect(errors).toEqual([]);
   } finally {
     await h.stop();

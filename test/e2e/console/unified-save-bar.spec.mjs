@@ -64,9 +64,10 @@ test('角色、基本设置和模型共用一条「保存」栏，放弃可恢�
     await expect(consoleSaveStatus(page)).toHaveText('已保存');
     await expect(page.getByTestId('console-save-advanced')).toHaveCount(0);
     const groupDiscards = page.getByTestId('console-save-group-discard');
-    await expect(groupDiscards).toHaveCount(2);
+    await expect(groupDiscards).toHaveCount(3);
     await expect(groupDiscards.first()).toBeVisible();
     await expect(groupDiscards.nth(1)).toBeVisible();
+    await expect(groupDiscards.nth(2)).toBeVisible();
     const statusBox = await consoleSaveStatus(page).boundingBox();
     const discardBox = await groupDiscards.first().boundingBox();
     expect(Math.abs(statusBox.y + statusBox.height / 2 - discardBox.y - discardBox.height / 2)).toBeLessThanOrEqual(2);
@@ -107,8 +108,8 @@ test('超管资源覆写把「重新读取」直接放进保存栏，有草稿�
     expect(saved.status).toBe(201);
     new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/projects/101/admin?tab=compute', password);
-    await expect(page.getByTestId('admin-resource-overrides')).toBeVisible();
+    await login(page, h.admin + '/#/projects/101/machine', password);
+    await expect(page.getByTestId('machine-resource-overrides')).toBeVisible();
     await expect(consoleSave(page)).toBeHidden();
     const reread = page.getByRole('button', { name: '重新读取电脑配置', exact: true });
     await expect(reread).toBeVisible();
@@ -211,7 +212,7 @@ test('读不到电脑记录时，「同时运行的任务」仍有保存栏可�
   } finally { await h.stop(); }
 });
 
-test('自动化与权限放弃「分支与标签」草稿时保留「能力与交付权限」的策略草稿', async ({ page }) => {
+test('基本与自动化放弃「分支与标签」草稿时保留「能力与交付权限」的策略草稿', async ({ page }) => {
   test.setTimeout(90000);
   const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
   try {

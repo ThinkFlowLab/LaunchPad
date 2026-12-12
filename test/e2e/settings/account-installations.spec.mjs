@@ -130,7 +130,7 @@ test.describe('account-detail', () => {
       // The address reaches one account, not the list, with a way back.
       await expect(page).toHaveURL(new RegExp('#/settings/accounts/' + encodeURIComponent(f.a.id) + '$'));
       await expect(panel).toContainText('账号详情');
-      await expect(page.getByRole('link', { name: '返回 GitHub 连接' })).toBeVisible();
+      await expect(page.getByRole('link', { name: '返回 GitHub 接入' })).toBeVisible();
       await expect(panel).toContainText('Test account');
       await expect(panel).toContainText('GitHub App · App ID 123');
       await expect(panel).toContainText('凭据已配置');

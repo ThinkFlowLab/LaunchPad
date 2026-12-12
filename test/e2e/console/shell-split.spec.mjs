@@ -64,7 +64,7 @@ test('desktop removes the top bar and places brand, scope, permission, language,
     await desktopFrame(page);
 
     await page.goto(h.admin + '/#/projects/101/basic');
-    await expect(page.locator('#project-page > .project-head h1')).toHaveText('自动化与权限');
+    await expect(page.locator('#project-page > .project-head h1')).toHaveText('基本与自动化');
     await expect(page.locator('#project-page > .project-head .project-head-scope')).toHaveText('fixture / project-101');
     await expect(page.locator('#console-sidebar #console-permission [data-permission]')).toBeVisible();
     await expect(page.getByRole('navigation', { name: '项目设置类别' })).toBeVisible();
@@ -111,7 +111,7 @@ test('mobile keeps a compact single-row sticky header and attaches permission ba
       await mobileHeader(page);
 
       await page.goto(h.admin + '/#/projects/101/basic');
-      await expect(page.locator('#project-page > .project-head h1')).toHaveText('自动化与权限');
+      await expect(page.locator('#project-page > .project-head h1')).toHaveText('基本与自动化');
       await expect(page.locator('#console-section-region')).toBeVisible();
       await expect(page.getByLabel('当前页面', { exact: true })).toBeVisible();
       await mobileHeader(page);
@@ -145,11 +145,11 @@ test('all console route families keep clean page tops without a desktop top bar'
     await login(page, h, password);
     const routes = [
       '#/projects', '#/board', '#/inbox', '#/costs', '#/identity', '#/design', '#/management',
-      '#/settings/work-computers', '#/settings/models', '#/settings/projects', '#/settings/users',
+      '#/settings/computers', '#/settings/models', '#/settings/organizations', '#/settings/organizations?tab=users',
       '#/projects/101/overview', '#/projects/101/board', '#/projects/101/inbox', '#/projects/101/new-task',
       '#/projects/101/release', '#/projects/101/knowledge', '#/projects/101/activity', '#/projects/101/costs',
       '#/projects/101/basic', '#/projects/101/triggers', '#/projects/101/machine', '#/projects/101/model',
-      '#/projects/101/roles', '#/projects/101/external', '#/projects/101/members', '#/projects/101/admin'
+      '#/projects/101/roles', '#/projects/101/integrations', '#/projects/101/members', '#/projects/101/admin'
     ];
     for (const route of routes) {
       await page.goto(h.admin + '/' + route);

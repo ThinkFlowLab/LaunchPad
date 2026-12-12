@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { loadConsole } from '../../fixtures/console-page.mjs';
 
-const scripts = ['static/app.js', 'static/views.js', 'static/project.js'];
+const scripts = ['static/app.js', 'static/views.js', 'static/project.js', 'static/manager.js', 'static/roles.js'];
 const settle = () => new Promise(resolve => setTimeout(resolve, 25));
 const textOf = node => [node.textContent, ...(node.children || []).flatMap(textOf)].join(' ');
 const walk = (node, visit) => { visit(node); for (const child of node.children || []) walk(child, visit); };
@@ -37,21 +37,24 @@ const sampleTasks = [
 ];
 const taskDetail = sampleTasks[0];
 
-function adminConsole({ flagOn = false, hash = '#/projects/101/admin', onApi = null } = {}) {
+function rolesEvalConsole({ flagOn = false, hash = '#/projects/101/roles?tab=library', onApi = null } = {}) {
   const calls = [];
   const page = loadConsole(scripts, (method, path, body) => {
     calls.push({ method, path, body });
     const custom = onApi?.(method, path, body);
     if (custom) return custom;
-    if (method === 'GET' && path === '/api/repositories/101/board') return [200, { board: { enabled: false, installed: true }, board_origin: {} }];
-    if (method === 'GET' && path === '/api/users') return [200, { users: [] }];
-    if (method === 'GET' && path === '/api/project-admin-assignments') return [200, { assignments: [], organization_assignments: [], organizations: [] }];
-    if (method === 'GET' && path.startsWith('/api/tasks?')) return [200, { summary: { active: 0 } }];
+    if (method === 'GET' && path === '/api/repositories/101/roles') {
+      return [200, { configured: true, configuration: { revision: 1, controller: { role: 'manager' }, roles: [] }, models: [] }];
+    }
+    if (method === 'GET' && path === '/api/repositories/101/skills?limit=100') {
+      return [200, { skills: [], total: 0, next_offset: null }];
+    }
     return [200, {}];
   });
   page.run(`
+    globalThis.structuredClone = v => JSON.parse(JSON.stringify(v));
     me = { id: 'u-1', role: 'super_admin', csrf_token: 'csrf'${flagOn ? ', eval_task_bank_ui: true' : ''} };
-    current = { id: '101', section: 'admin', repository: { id: '101', full_name: 'acme/alpha', owner_id: 'owner-1' },
+    current = { id: '101', section: 'roles', repository: { id: '101', full_name: 'acme/alpha', owner_id: 'owner-1' },
       policy: { enabled: 1 }, account: null, installed: null, environment: null, rules: null };
     renderToken = 1;
     location.hash = ${JSON.stringify(hash)};
@@ -59,50 +62,46 @@ function adminConsole({ flagOn = false, hash = '#/projects/101/admin', onApi = n
   return { page, calls };
 }
 
-const drawAdmin = page => page.run(`(() => { const out = projectAdminSection(); $('project-page').replaceChildren(...out); return out; })()`);
+const drawRoles = async page => {
+  page.run(`(() => { const out = rolesConsole(); $('project-page').replaceChildren(...out); return out; })()`);
+  await settle();
+  return page.run("$('project-page')");
+};
 
-test('flag off: the super-admin page keeps its baseline tabs and never asks the eval API', async () => {
-  const { page, calls } = adminConsole({ flagOn: false });
+test('flag off: roles page keeps its baseline tabs, folds toggle card under skills, and never asks the eval API', async () => {
+  const { page, calls } = rolesEvalConsole({ flagOn: false, hash: '#/projects/101/roles?tab=library' });
   assert.equal(page.run('evalBankUiEnabled()'), false);
-  const nodes = drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   assert.deepEqual(
-    nodes[0].querySelectorAll('[data-testid]').map(node => node.getAttribute('data-testid')),
-    ['admin-tab-controls', 'admin-tab-compute', 'admin-tab-ssh'],
+    root.querySelector('.project-subtabs').querySelectorAll('[data-testid]').map(node => node.getAttribute('data-testid')),
+    ['roles-tab-team', 'roles-tab-manager', 'roles-tab-library'],
   );
-  // The toggle card is the only addition (it is the way back into the feature); the management tab
-  // itself renders nothing anywhere.
+  // The toggle card lives inside the collapsed experimental fold at the bottom of the Skills tab.
+  assert.ok(findByTestId(root, 'roles-experimental-flags'));
   assert.ok(findByTestId(root, 'admin-eval-bank-flag'), 'the toggle card stays reachable while off');
   assert.match(textOf(findByTestId(root, 'admin-eval-bank-flag')), /已关闭（默认关闭）/);
   assert.equal(findByTestId(root, 'admin-eval-bank'), null);
-  assert.equal(findByTestId(root, 'admin-board-visibility') !== null, true);
-  assert.equal(findByTestId(root, 'admin-project-danger') !== null, true);
-  assert.equal(findByTestId(root, 'admin-legacy-members') !== null, true);
-  assert.equal(findByTestId(root, 'admin-tech-info') !== null, true);
-  await settle();
   assert.deepEqual(calls.filter(call => call.path.includes('/api/eval')).map(call => call.path), []);
 });
 
-test('flag off: a stale ?tab=eval address falls back to the controls tab without eval content', () => {
-  const { page } = adminConsole({ flagOn: false, hash: '#/projects/101/admin?tab=eval' });
-  const nodes = drawAdmin(page);
-  const root = page.run("$('project-page')");
-  assert.equal(nodes[0].querySelector('[aria-current=page]')?.getAttribute('data-testid'), 'admin-tab-controls');
+test('flag off: a stale ?tab=eval address falls back to the team tab without eval content', async () => {
+  const { page } = rolesEvalConsole({ flagOn: false, hash: '#/projects/101/roles?tab=eval' });
+  const root = await drawRoles(page);
+  assert.equal(root.querySelector('.project-subtabs [aria-current=page]')?.getAttribute('data-testid'), 'roles-tab-team');
   assert.equal(findByTestId(root, 'admin-eval-bank'), null);
 });
 
 test('flag on: the eval tab renders with the experimental banner and the set list', async () => {
-  const { page, calls } = adminConsole({
+  const { page, calls } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: sampleSets, total: 2, next_offset: null }];
       return null;
     },
   });
-  const nodes = drawAdmin(page);
-  assert.equal(nodes[0].querySelector('[aria-current=page]')?.getAttribute('data-testid'), 'admin-tab-eval');
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
+  assert.equal(root.querySelector('.project-subtabs [aria-current=page]')?.getAttribute('data-testid'), 'roles-tab-eval');
   const tab = findByTestId(root, 'admin-eval-bank');
   assert.ok(tab);
   assert.match(textOf(tab), /实验性 · 未正式发布/);
@@ -119,17 +118,16 @@ test('flag on: the eval tab renders with the experimental banner and the set lis
 });
 
 test('flag on: selecting a set draws its task list, never leaking expected into list rows', async () => {
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: [sampleSets[0]], total: 1, next_offset: null }];
       if (method === 'GET' && path.startsWith('/api/eval/sets/set-1/tasks')) return [200, { tasks: sampleTasks, total: 2, next_offset: null }];
       return null;
     },
   });
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   await settle();
   buttonByLabel(findByTestId(root, 'admin-eval-sets'), '管理题目').click();
   await settle();
@@ -137,22 +135,18 @@ test('flag on: selecting a set draws its task list, never leaking expected into 
   assert.ok(tasksCard);
   const listing = textOf(tasksCard);
   for (const fragment of ['修复登录超时', '已退役的旧题', '活跃', '已退役', '手工录入', '任务历史', '登录']) assert.ok(listing.includes(fragment), fragment);
-  // The red line: the benchmark-private answer never shows up in a list render, even when the
-  // mocked payload carries it. (The card's explanatory copy may name the field; its value may not
-  // appear, and no expected editor exists outside the detail view.)
   assert.doesNotMatch(listing, /EXPECTED-SENTINEL-LEAK/);
   assert.equal(findByTestId(tasksCard, 'admin-eval-task-expected'), null);
   assert.equal(fieldByName(tasksCard, 'eval-task-expected'), null);
   assert.equal(findByTestId(root, 'admin-eval-import') !== null, true);
-  // Only the active row offers retirement.
   assert.ok(buttonByLabel(tasksCard, '退役'));
 });
 
 test('flag on: the task detail view is the only surface that shows and edits expected', async () => {
   const patchCalls = [];
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path, body) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: [sampleSets[0]], total: 1, next_offset: null }];
       if (method === 'GET' && path.startsWith('/api/eval/sets/set-1/tasks')) return [200, { tasks: sampleTasks, total: 2, next_offset: null }];
@@ -161,8 +155,7 @@ test('flag on: the task detail view is the only surface that shows and edits exp
       return null;
     },
   });
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   await settle();
   buttonByLabel(findByTestId(root, 'admin-eval-sets'), '管理题目').click();
   await settle();
@@ -171,20 +164,18 @@ test('flag on: the task detail view is the only surface that shows and edits exp
   const detail = findByTestId(root, 'admin-eval-task-detail');
   assert.ok(detail);
   assert.equal(findByTestId(detail, 'admin-eval-task-expected').value, JSON.stringify(taskDetail.expected, null, 2));
-  // Change the answer, save, and the PATCH carries the edited payload (the split stays untouched).
   findByTestId(detail, 'admin-eval-task-expected').value = '{"verdict":"complete","checks":[]}';
   buttonByLabel(detail, '保存修改').click();
   await settle();
   assert.deepEqual(patchCalls, [{ title: taskDetail.title, prompt: taskDetail.prompt, context: taskDetail.context, expected: { verdict: 'complete', checks: [] }, tags: ['登录'] }]);
-  // Back on the refreshed list, the flash tells the editor the save landed.
   assert.match(textOf(findByTestId(root, 'admin-eval-tasks')), /题目已保存。/);
 });
 
 test('flag on: creating a task validates locally and posts without expected', async () => {
   const postCalls = [];
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path, body) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: [sampleSets[0]], total: 1, next_offset: null }];
       if (method === 'GET' && path.startsWith('/api/eval/sets/set-1/tasks')) return [200, { tasks: [], total: 0, next_offset: null }];
@@ -192,8 +183,7 @@ test('flag on: creating a task validates locally and posts without expected', as
       return null;
     },
   });
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   await settle();
   buttonByLabel(findByTestId(root, 'admin-eval-sets'), '管理题目').click();
   await settle();
@@ -201,10 +191,8 @@ test('flag on: creating a task validates locally and posts without expected', as
   buttonByLabel(tasksCard, '新建题目').click();
   const form = findByTestId(tasksCard, 'admin-eval-task-create');
   assert.ok(form);
-  // The create flow deliberately has no expected editor: the answer is completed in the detail view.
   assert.equal(findByTestId(form, 'admin-eval-task-expected'), null);
   assert.equal(Array.from(form.querySelectorAll('textarea,input')).some(node => node.name === 'eval-task-expected'), false);
-  // Empty required fields stop the submit locally, without a request.
   const before = postCalls.length;
   buttonByLabel(form, '保存题目').click();
   assert.match(textOf(form), /标题不能为空/);
@@ -225,9 +213,9 @@ test('flag on: creating a task validates locally and posts without expected', as
 
 test('flag on: retiring a task asks for confirmation and re-renders as retired', async () => {
   let retired = false;
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: [sampleSets[0]], total: 1, next_offset: null }];
       if (method === 'GET' && path.startsWith('/api/eval/sets/set-1/tasks')) {
@@ -237,29 +225,26 @@ test('flag on: retiring a task asks for confirmation and re-renders as retired',
       return null;
     },
   });
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   await settle();
   buttonByLabel(findByTestId(root, 'admin-eval-sets'), '管理题目').click();
   await settle();
   const tasksCard = findByTestId(root, 'admin-eval-tasks');
   buttonByLabel(tasksCard, '退役').click();
-  // The confirm dialog names the task and its consequences before anything is sent.
   const confirmText = textOf(page.run('confirmView'));
   assert.match(confirmText, /退役这道题目？/);
   assert.match(confirmText, /不能恢复为活跃/);
   page.run("confirmView.querySelector('form').listeners.submit[0]({ preventDefault() {} })");
   await settle();
   assert.match(textOf(findByTestId(root, 'admin-eval-tasks')), /题目已退役。/);
-  // The retired row no longer offers 退役; the POST was sent exactly once.
   assert.equal(buttons(findByTestId(root, 'admin-eval-tasks')).filter(button => button.textContent === '退役').length, 0);
 });
 
 test('flag on: importing from task history posts the selected set and reports the answer reminder', async () => {
   const postCalls = [];
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: true,
-    hash: '#/projects/101/admin?tab=eval',
+    hash: '#/projects/101/roles?tab=eval',
     onApi: (method, path, body) => {
       if (method === 'GET' && path.startsWith('/api/eval/sets?')) return [200, { sets: [sampleSets[0]], total: 1, next_offset: null }];
       if (method === 'GET' && path.startsWith('/api/eval/sets/set-1/tasks')) return [200, { tasks: sampleTasks, total: 2, next_offset: null }];
@@ -267,8 +252,7 @@ test('flag on: importing from task history posts the selected set and reports th
       return null;
     },
   });
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   await settle();
   buttonByLabel(findByTestId(root, 'admin-eval-sets'), '管理题目').click();
   await settle();
@@ -287,7 +271,7 @@ test('flag on: importing from task history posts the selected set and reports th
 });
 
 test('eval bank error copy maps the API codes to readable Chinese and falls back for unknown ones', () => {
-  const { page } = adminConsole({ flagOn: true });
+  const { page } = rolesEvalConsole({ flagOn: true });
   assert.match(page.run(`evalBankErrorText({ code: 'eval_task_exists', status: 409 })`), /按内容去重/);
   assert.match(page.run(`evalBankErrorText({ code: 'eval_task_retired', status: 409 })`), /已退役，不能再编辑/);
   assert.match(page.run(`evalBankErrorText({ code: 'eval_invalid_split', field: 'split' })`), /字段：split/);
@@ -311,8 +295,9 @@ test('eval bank error copy maps the API codes to readable Chinese and falls back
 test('the flag card toggles the setting, updates the session copy, and re-renders through reloadProject', async () => {
   const patchCalls = [];
   let flag = false;
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: false,
+    hash: '#/projects/101/roles?tab=library',
     onApi: (method, path, body) => {
       if (method === 'PATCH' && path === '/api/settings') {
         patchCalls.push(body);
@@ -323,8 +308,7 @@ test('the flag card toggles the setting, updates the session copy, and re-render
     },
   });
   page.run('var evalReloads = 0; reloadProject = async () => { evalReloads += 1; };');
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   const flagCard = findByTestId(root, 'admin-eval-bank-flag');
   assert.match(textOf(flagCard), /实验性 · 未正式发布/);
   assert.match(textOf(flagCard), /已关闭（默认关闭）/);
@@ -333,35 +317,33 @@ test('the flag card toggles the setting, updates the session copy, and re-render
   assert.deepEqual(patchCalls, [{ eval_task_bank_ui: true }]);
   assert.equal(page.run('me.eval_task_bank_ui'), true);
   assert.equal(page.run('evalReloads'), 1);
-  // The tab only exists on the next render: the card re-rendered the page through the reload.
-  page.run('location.hash = "#/projects/101/admin?tab=eval"');
-  const nodes = drawAdmin(page);
-  assert.equal(nodes[0].querySelector('[aria-current=page]')?.getAttribute('data-testid'), 'admin-tab-eval');
-  // Off again from the card on the controls tab.
-  page.run('location.hash = "#/projects/101/admin"');
-  drawAdmin(page);
-  const card = findByTestId(page.run("$('project-page')"), 'admin-eval-bank-flag');
+  page.run('location.hash = "#/projects/101/roles?tab=eval"');
+  const evalRoot = await drawRoles(page);
+  assert.equal(evalRoot.querySelector('.project-subtabs [aria-current=page]')?.getAttribute('data-testid'), 'roles-tab-eval');
+  page.run('location.hash = "#/projects/101/roles?tab=library"');
+  const libRoot = await drawRoles(page);
+  const card = findByTestId(libRoot, 'admin-eval-bank-flag');
   assert.match(textOf(card), /已开启/);
   buttonByLabel(card, '关闭评测题库界面').click();
   await settle();
   assert.deepEqual(patchCalls[1], { eval_task_bank_ui: false });
   assert.equal(page.run('me.eval_task_bank_ui'), false);
-  page.run('location.hash = "#/projects/101/admin?tab=eval"');
-  const fallbackNodes = drawAdmin(page);
-  assert.equal(fallbackNodes[0].querySelector('[aria-current=page]')?.getAttribute('data-testid'), 'admin-tab-controls');
+  page.run('location.hash = "#/projects/101/roles?tab=eval"');
+  const fallbackRoot = await drawRoles(page);
+  assert.equal(fallbackRoot.querySelector('.project-subtabs [aria-current=page]')?.getAttribute('data-testid'), 'roles-tab-team');
 });
 
 test('a failed flag save stays on the card with readable copy instead of re-rendering', async () => {
-  const { page } = adminConsole({
+  const { page } = rolesEvalConsole({
     flagOn: false,
+    hash: '#/projects/101/roles?tab=library',
     onApi: (method, path) => {
       if (method === 'PATCH' && path === '/api/settings') return [403, { error: 'forbidden' }];
       return null;
     },
   });
   page.run('var evalReloads = 0; reloadProject = async () => { evalReloads += 1; };');
-  drawAdmin(page);
-  const root = page.run("$('project-page')");
+  const root = await drawRoles(page);
   const flagCard = findByTestId(root, 'admin-eval-bank-flag');
   buttonByLabel(flagCard, '开启评测题库界面').click();
   await settle();
@@ -371,10 +353,14 @@ test('a failed flag save stays on the card with readable copy instead of re-rend
 });
 
 test('non-super admins never see the flag card, the eval tab, or any eval request', async () => {
-  const { page, calls } = adminConsole({ flagOn: true, hash: '#/projects/101/admin?tab=eval' });
+  const { page, calls } = rolesEvalConsole({ flagOn: true, hash: '#/projects/101/roles?tab=library' });
   page.run('me = { id: "u-2", role: "project_admin", csrf_token: "csrf", eval_task_bank_ui: true }');
-  const nodes = page.run(`(() => { const out = projectAdminSection(); $('project-page').replaceChildren(...out); return out; })()`);
-  assert.match(textOf(nodes[0]), /找不到这个页面/);
-  await settle();
+  const root = await drawRoles(page);
+  assert.equal(findByTestId(root, 'roles-experimental-flags'), null);
+  assert.equal(findByTestId(root, 'admin-eval-bank-flag'), null);
+  assert.equal(findByTestId(root, 'admin-eval-bank'), null);
+  page.run('location.hash = "#/projects/101/roles?tab=eval"');
+  const evalAttempt = await drawRoles(page);
+  assert.equal(evalAttempt.querySelector('.project-subtabs [aria-current=page]')?.getAttribute('data-testid'), 'roles-tab-team');
   assert.deepEqual(calls.filter(call => call.path.includes('/api/eval')).map(call => call.path), []);
 });

@@ -30,7 +30,7 @@ async function retentionCard(size, count, time, refresh) {
     perProject[project.id] = control;
     const row = document.createElement('tr'), cell = document.createElement('td'); cell.append(perProject[project.id]); row.append(element('td', project.name), cell); overrides.body.append(row);
   }
-  if (view.projects.length) form.append(element('p', '项目轨迹正文保留天数（留空沿用全局设置）', 'muted'), overrides.wrap);
+  if (view.projects.length) form.append(element('p', '项目轨迹正文保留天数（留空沿用系统默认）', 'muted'), overrides.wrap);
   const save = element('button', '保存清理设置'); save.type = 'submit';
   form.append(status, save);
   form.addEventListener('submit', async event => {

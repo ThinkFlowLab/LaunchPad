@@ -75,6 +75,7 @@ import { ConfigurationPR } from './management/configuration-pr.js';
 import { ChannelService, type ChannelOptions } from './channels/service.js';
 import { ChannelApi } from './channels/api.js';
 import { ChannelConnections } from './channels/connections.js';
+import { applicationConsole } from './channels/applications.js';
 import { ScheduleService } from './schedules/service.js';
 import { Scheduler } from './schedules/worker.js';
 import { registerScheduledChecks } from './dispatch/schedule.js';
@@ -574,6 +575,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, 200, {
         ...publicActor(user),
         can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
+        can_manage_feishu_apps: user.context ? applicationConsole(store, user.context) : false,
         // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
         // exists, so every other session's identity payload stays byte-identical with the flag off.
         ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store) } : {}),

@@ -30,7 +30,7 @@ function managerCards(manager, roles, refresh, notice) {
   const behavior = card('Manager 分派说明');
   const links = element('div', '', 'actions');
   links.append(
-    consoleLink(`#/projects/${current.id}/basic`, '自动化与权限设置', '配置能力上限、自动合并与监听事件来源'),
+    consoleLink(`#/projects/${current.id}/basic`, '基本与自动化设置', '配置能力上限、自动合并与监听事件来源'),
     consoleLink(`#/projects/${current.id}/activity`, '查看最近分派（运行状态）', '按事件筛选分派记录、查看理由或重试失败分派'),
     consoleLink(`#/projects/${current.id}/roles/manager`, 'Manager 角色模型与权限', '调整 Manager 的模型、Agent 后端、技能与预算'),
   );
@@ -570,7 +570,7 @@ function repositorySkillsCard() {
   const draw = flash => {
     const skills = (current.rules?.files || []).filter(file => file.path.startsWith('.agents/skills/')), message = element('p', flash || '', flash ? 'view-success flash' : '');
     if (flash) message.setAttribute('role', 'status');
-    const nodes = [note('检视、开发等职责规则在各角色的提示词里维护，分派规则在上方 Manager 提示词维护；检视与开发标签在「项目设置 → 自动化与权限」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
+    const nodes = [note('检视、开发等职责规则在各角色的提示词里维护，分派规则在上方 Manager 提示词维护；检视与开发标签在「项目设置 → 基本与自动化」修改。每个任务读取默认分支 .agents/skills/ 下的 skill（仅指导本仓库工作，不放宽权限）。'), ruleSync(), ...(flash ? [message] : [])];
     if (current.rules?.retired_files?.length) nodes.push(retiredRulesNotice());
     if (!skills.length) nodes.push(note(!current.rules ? '暂时读不到仓库 skill。' : !current.rules.sha ? '尚未读取默认分支，还不知道有哪些 skill。' : '默认分支没有 .agents/skills/ 下的 skill。'));
     else {

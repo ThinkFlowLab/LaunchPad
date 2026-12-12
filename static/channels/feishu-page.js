@@ -48,7 +48,7 @@ async function renderFeishuBindingsPage(panel, current) {
   let openPersonalCreator = () => {};
   const createPersonalBtn = button('创建个人绑定', () => openPersonalCreator(), activePersonal.length ? 'quiet' : '');
   personalActions.append(createPersonalBtn);
-  if (data.can_manage_applications) personalActions.append(channelLink('#/identity/feishu-apps', '连接或管理本组织的飞书应用', 'button-link quiet'));
+  if (data.can_manage_applications) personalActions.append(channelLink('#/settings/feishu', '管理飞书应用接入', 'button-link quiet'));
   personalHead.append(element('h2', '飞书身份绑定'), personalActions);
   personalSection.append(personalHead,
     note('将本人的飞书账号关联到当前平台账户（本地账户和 GitHub 登录均可使用）。私聊使用管理助手并按当前账户实际获准的项目权限执行，绑定本身不会增加仓库权限。'));
@@ -419,7 +419,7 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_employee_project_inactive: '项目已停用。', channel_employee_disabled: '旧群员工授权已停用。',
   channel_employee_sync_paused: '群授权或受众待核验，历史同步已暂停。', channel_bot_not_in_chat: '机器人当前不在这个群中。',
   channel_audience_unverified: '平台未提供完整成员范围，暂时无法核验。', channel_history_forbidden: '需要该群助手的负责人，或在其全部项目范围内有配置权限。',
-  channel_audience_permission_required: '飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「全局设置 → 飞书连接」查看缺少的权限，为应用开通 im:chat.members:read 并发布新版本后再保存。',
+  channel_audience_permission_required: '飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「系统设置 → 飞书接入」查看缺少的权限，为应用开通 im:chat.members:read 并发布新版本后再保存。',
   channel_revision_conflict: '这个群的配置已被其他人修改，请刷新本页后重新保存。', service_role_unavailable: '本群的历史配置已失效，请重新保存群配置。', service_role_not_bindable: '管理助手不能绑定到群聊。',
   channel_service_scope_paused: '配置人在全部所选仓库的权限都已变化，助手暂停。', channel_service_binding_disabled: '群聊助手已停用。',
   schedule_destination_binding_required: '这个群没有启用的群聊助手绑定。',
@@ -436,5 +436,5 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_ssh_target_unverified: '仅支持勾选已通过连接验证的密钥认证 SSH 主机，请先在 SSH 远程主机页完成验证。',
   shared_model_required: '绑定整个组织时只能选择部署共享模型。',
   model_not_found: '所选模型已不存在，请刷新本页重新选择。',
-  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「全局设置 → 管理助手」中选择。' };
+  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「系统设置 → 平台助手与记忆」中选择。' };
 const employeeError = value => Object.entries(employeeErrors).find(([key]) => String(value).includes(key))?.[1] || String(value);

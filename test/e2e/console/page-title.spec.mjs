@@ -32,7 +32,7 @@ test('#737 标题随路由更新：列表、控制台页、全局设置、项目
     await expect(page.locator('#rows')).toContainText('fixture/project-101');
     await expect(page).toHaveTitle('项目' + zh);
     // A console page and a list page name themselves, not the page the reader came from.
-    for (const [hash, title] of [['#/inbox', '待处理'], ['#/costs', '用量与成本'], ['#/settings/models', '全局设置']]) {
+    for (const [hash, title] of [['#/inbox', '待处理'], ['#/costs', '用量与成本'], ['#/settings/models', '系统设置']]) {
       await page.evaluate(address => { location.hash = address; }, hash);
       await expect(page).toHaveTitle(title + zh);
     }

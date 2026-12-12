@@ -224,7 +224,7 @@ function roleBackendRuntimeBox(role, state) {
   // #740 / #1260: all 4 tool-volume agents (Claude Code, Codex, iCode, WorkSwarm) are managed in global settings.
   if (!cliReady) {
     if (typeof me === 'object' && me && me.role === 'super_admin') box.append(consoleLink('#/settings/computers?tab=tools', '打开工具卷设置', '安装、升级或删除第三方 Agent 工具'));
-    else box.append(note('请平台管理员在「全局设置 → Agent CLI 工具卷」中安装兼容版本。'));
+    else box.append(note('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。'));
   }
   if (overallReady && targetModelId && state.data.can_edit !== false && typeof current === 'object' && current?.id) {
     const repoId = current.id, tokenSnapshot = typeof renderToken === 'number' ? renderToken : 0;

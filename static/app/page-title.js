@@ -23,8 +23,6 @@ function pageTitleFor(missing, target) {
   if (tab === 'identity' || tab === 'preferences') {
     if (/^#\/identity\/agent-tokens(?:$|\?|\/)/.test(location.hash)) return t('nav.agent_tokens');
     if (/^#\/identity\/memory(?:$|\?|\/)/.test(location.hash)) return t('nav.personal_memory');
-    if (/^#\/identity\/github-apps(?:\/|$|\?)/.test(location.hash)) return t('nav.org_github_apps');
-    if (/^#\/identity\/feishu-apps(?:\/|$)/.test(location.hash)) return t('nav.feishu_apps');
     if (/^#\/identity\/feishu(?:$|\?|\/)/.test(location.hash)) return t('nav.feishu');
     return t('identity.title');
   }

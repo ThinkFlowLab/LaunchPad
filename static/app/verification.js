@@ -87,11 +87,12 @@ document.addEventListener('visibilitychange', resumeGithubVerification);
 // #757: the identity sub-pages carry forms of their own — the Feishu app wizard's credentials, the binding page's
 // confirmation string — and none of it depends on the grants a check proves. Ending a check over one of them must not
 // redraw it, or the reader loses what they typed, silently.
-const identityFormAddress = /^#\/identity\/(?:feishu|feishu-apps|github-apps)(?:[?/]|$)/;
+const identityFormAddress = /^#\/(?:identity\/(?:feishu|feishu-apps|github-apps)|settings\/(?:feishu|github))(?:[?/]|$)/;
 const typedEntry = field => !field.readOnly && !field.disabled && !['checkbox', 'radio', 'hidden', 'submit', 'button', 'reset', 'file', 'image', 'range', 'color'].includes(String(field.type || '').toLowerCase());
 function identityFormBeingEdited() {
   if (!identityFormAddress.test(location.hash)) return false;
-  const panel = $('identity-panel'); if (!panel) return false;
+  const panel = location.hash.startsWith('#/settings/') ? $('settings-panel') : $('identity-panel');
+  if (!panel) return false;
   if ([...panel.querySelectorAll('dialog')].some(dialog => dialog.open)) return true;
   const active = document.activeElement;
   if (active && typeof panel.contains === 'function' && panel.contains(active)) return true;
@@ -123,8 +124,9 @@ async function applyGithubRepositories(next, listed) {
   clearGithubRepositoriesUnread();
   repositories = listed;
   if (typeof scopePickerRepositoriesOwner !== 'undefined') scopePickerRepositoriesOwner = me.id;
-  const editing = tab === 'identity' && identityFormBeingEdited();
-  if (!editing && !projectRoute() && ['projects', 'identity'].includes(tab)) { await route(); return true; }
+  const settingsAppRoute = tab === 'settings' && /^#\/settings\/(?:feishu|github)(?:[?/]|$)/.test(location.hash);
+  const editing = (tab === 'identity' || settingsAppRoute) && identityFormBeingEdited();
+  if (!editing && !projectRoute() && (['projects', 'identity'].includes(tab) || settingsAppRoute)) { await route(); return true; }
   if (typeof syncConsoleShell === 'function') syncConsoleShell(projectRoute());
   return false;
 }
@@ -132,8 +134,9 @@ async function applyGithubRepositories(next, listed) {
 // root is redrawn from its own reads; the project list shows the failed read where the list itself lives and carries no
 // retry of its own, because the notice's button reads the list, the project picker and this page together.
 async function showRepositoriesUnread(next, err) {
-  const editing = tab === 'identity' && identityFormBeingEdited();
-  if (!editing && tab === 'identity') await route().catch(error);
+  const settingsAppRoute = tab === 'settings' && /^#\/settings\/(?:feishu|github)(?:[?/]|$)/.test(location.hash);
+  const editing = (tab === 'identity' || settingsAppRoute) && identityFormBeingEdited();
+  if (!editing && (tab === 'identity' || settingsAppRoute)) await route().catch(error);
   // #945: only the page that reads this very list shows the failed read. A super administrator's list page reads
   // /api/installations, so its rows stay whatever that read answered.
   else if (!projectRoute() && tab === 'projects' && $('rows') && me && me.role !== 'super_admin') {

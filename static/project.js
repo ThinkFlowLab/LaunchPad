@@ -19,11 +19,11 @@
  * project/provider-editor.js
  * project/model-fields.js
  * project/members.js
+ * project/integrations.js
  * project/activity.js
  * project/details.js
  * project/model-section.js
  * project/schedules-section.js
- * project/admin.js
  * project/eval-admin.js
  * project/skill-candidates.js
  */

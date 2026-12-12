@@ -15,7 +15,7 @@ const sshErrorHints = {
   ssh_probe_required: '请先通过连接测试并确认主机公钥指纹（ssh_probe_required）。',
   ssh_probe_invalid: '连接测试确认票据已过期或已使用，请重新点击「测试连接」并确认指纹（ssh_probe_invalid）。',
   ssh_probe_mismatch: '主机配置在测试后发生了变更，请重新点击「测试连接」并确认指纹（ssh_probe_mismatch）。',
-  ssh_target_unverified: '该主机尚未通过连接测试与指纹确认，请先在全局设置点击「测试连接」完成启用（ssh_target_unverified）。',
+  ssh_target_unverified: '该主机尚未通过连接测试与指纹确认，请先在系统设置点击「测试连接」完成启用（ssh_target_unverified）。',
   ssh_target_not_found: '目标 SSH 主机不存在或已删除（ssh_target_not_found）。',
   ssh_host_key_mismatch: '目标主机公钥指纹与已固化指纹不一致，疑似主机密钥变更或中间人攻击（ssh_host_key_mismatch）。',
   ssh_jump_host_key_mismatch: '跳板主机公钥指纹与已固化指纹不一致，疑似跳板机密钥变更或中间人攻击（ssh_jump_host_key_mismatch）。',
@@ -3992,13 +3992,13 @@ function sshTargetsCard(project, canManage) {
     globalSection.append(
       globalHead,
       note(canManage
-        ? '从平台全局 SSH 主机池按需绑定到本项目；全局主机的新增、编辑、公钥配置、测试验证与删除请前往「全局设置 → SSH 远程主机」。'
+        ? '从平台全局 SSH 主机池按需绑定到本项目；全局主机的新增、编辑、公钥配置、测试验证与删除请前往「系统设置 → 计算节点与 SSH」。'
         : '以下为本项目已绑定的全局 SSH 主机（只读，隐藏真实地址与跳板拓扑）。全局主机的维护与绑定由超级管理员统一管理。'),
     );
 
     if (canManage) {
       if (!poolTargets.length) {
-        globalSection.append(note('全局主机池尚未登记主机，可点击右上方链接前往全局设置登记。'));
+        globalSection.append(note('全局主机池尚未登记主机，可点击右上方链接前往系统设置登记。'));
       } else {
         const { table, body } = projectTable(['别名', '地址', '验证状态', '操作'], '绑定全局主机');
         table.classList.add('ssh-target-table', 'ssh-target-table-bind');
@@ -4022,7 +4022,7 @@ function sshTargetsCard(project, canManage) {
           linked ? 'quiet' : 'btn-secondary');
           if (!linked && !row.verified) {
             bind.disabled = true;
-            bind.title = '请先前往全局设置完成公钥配置与连接验证';
+            bind.title = '请先前往系统设置完成公钥配置与连接验证';
           }
           actions.append(bind);
           tableCell(tr, '操作', actions);
@@ -4031,9 +4031,9 @@ function sshTargetsCard(project, canManage) {
         globalSection.append(table);
       }
     } else {
-      const boundGlobals = projectTargets.filter(row => !row.owner_project);
+      const boundGlobals = projectTargets.filter(row => !row.owner_project && row.verified);
       if (!boundGlobals.length) {
-        globalSection.append(note('本项目尚未绑定全局主机。'));
+        globalSection.append(note('本项目尚未绑定已验证启用的全局主机。'));
       } else {
         const { table, body } = projectTable(['别名', '验证状态', '通道'], '已绑定的全局主机');
         table.classList.add('ssh-target-table', 'ssh-target-table-readonly');
@@ -4135,12 +4135,13 @@ function sshTargetsCard(project, canManage) {
       ownEditor,
     );
 
-    if (!ownTargets.length) {
-      ownSection.append(note('尚未登记项目专属主机。'));
+    const visibleOwnTargets = canManage ? ownTargets : ownTargets.filter(row => row.verified);
+    if (!visibleOwnTargets.length) {
+      ownSection.append(note(canManage ? '尚未登记项目专属主机。' : '当前没有已验证启用的项目专属主机。'));
     } else {
       const { table, body } = projectTable(canManage ? ['别名', '地址', '验证状态', '操作'] : ['别名', '验证状态', '通道'], '项目专属主机');
       table.classList.add('ssh-target-table', canManage ? 'ssh-target-table-project' : 'ssh-target-table-readonly');
-      for (const row of ownTargets) {
+      for (const row of visibleOwnTargets) {
         const tr = document.createElement('tr');
         tr.dataset.sshId = row.id;
         tr.dataset.sshAlias = row.alias;

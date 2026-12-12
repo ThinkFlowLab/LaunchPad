@@ -24,7 +24,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         await page.setViewportSize({width,height:1000});
         await expect(page.locator('.console-primary-nav a')).toHaveText(entries.map(([,name])=>name));
         expect(await page.locator('.console-primary-nav a').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('href')))).toEqual(entries.map(([key])=>scope==='all'?'#/'+key:'#/projects/101/'+key));
-        await expect(page.locator('.console-settings-nav a')).toHaveText(role==='super'?['Agent API 与 Skill','全局设置']:['Agent API 与 Skill']);
+        await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','系统设置']);
         await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
         await expect(page.locator('#tabs [aria-current=page]')).toHaveText(scope==='all'?'项目':'项目总览');
         expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
@@ -40,9 +40,8 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
         if(scope==='101') {
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/costs');
           await expect(picker.locator('optgroup[label="项目工作"] option')).toHaveText([...work.map(([,name])=>name),'用量与成本']);
-          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['自动化与权限','角色与工作流','模型','运行环境','定时与通知','成员与集成']);
-          if(role==='super') await expect(picker.locator('optgroup[label="超管管控"] option')).toHaveText(['超管设置']);
-          else await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
+          await expect(picker.locator('optgroup[label="设置"] option')).toHaveText(['基本与自动化','角色与工作流','模型','运行环境','定时与通知','成员与权限','接入与对外']);
+          await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
           await picker.selectOption('#/projects/101/basic');await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
           await hit(picker);await picker.selectOption('#/projects/101/inbox');await expect(page.locator('.console-inbox')).toBeVisible();
           await hit(picker);await expect(picker).toHaveValue('#/projects/101/inbox');
@@ -55,7 +54,7 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.locator('#tabs').getByRole('link',{name:'项目设置',exact:true}).click();await expect(page.getByRole('button',{name:'刷新项目设置',exact:true})).toBeVisible();
     await page.locator('#console-secondary-nav').getByRole('link',{name:'模型',exact:true}).click();await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
     await page.setViewportSize({width:1440,height:600});const primary=page.locator('.console-primary-nav'),pinned=page.locator('.console-settings-nav'),accountPrefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
-    if(role==='super') {expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);await primary.evaluate(n=>n.scrollTop=n.scrollHeight);await hit(pinned.getByRole('link',{name:'全局设置',exact:true}));await expect(accountPrefs).toBeInViewport({ratio:1});await accountPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('.console-primary-nav a')).toHaveText(project.map(([,name])=>name));}
+    if(role==='super') {expect(await primary.evaluate(n=>n.scrollHeight>n.clientHeight)).toBe(true);await primary.evaluate(n=>n.scrollTop=n.scrollHeight);await hit(pinned.getByRole('link',{name:'系统设置',exact:true}));await expect(accountPrefs).toBeInViewport({ratio:1});await accountPrefs.click();await expect(page.getByRole('heading',{name:'身份与权限',exact:true})).toBeVisible();await expect(page.locator('.console-primary-nav a')).toHaveText(project.map(([,name])=>name));}
     for(const width of [1440,390]) {
       await page.setViewportSize({width,height:width===1440?1000:844});
       for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['activity','运行状态']]) {
@@ -68,11 +67,11 @@ for(const role of ['super','member']) test(`${role}: sidebar, phone destinations
     await page.setViewportSize({width:1440,height:1000});
     await selectLocale(page, 'English');
     await expect(page.locator('.console-primary-nav a')).toHaveText(['Project overview','Needs attention','Management assistant','Releases','Project knowledge','Activity','Usage & costs','Project settings']);
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill',...(role==='super'?['Global settings']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('Settings and administration');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API & Skill','System settings']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('Personal settings');
     await selectLocale(page, '中文');
     await expect(page.locator('.console-primary-nav a').first()).toHaveText('项目总览');
-    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill',...(role==='super'?['全局设置']:[])]);
+    await expect(page.locator('.console-settings-nav')).toHaveAccessibleName('设置与管理');await expect(page.locator('.console-settings-nav a')).toHaveText(['Agent API 与 Skill','系统设置']);
     await expect(page.locator('#console-sidebar #identity [data-console-nav=preferences]')).toHaveText('个人设置');
     expect(errors).toEqual([]);
   }finally{await h.stop();}
@@ -99,10 +98,10 @@ test.describe('console-addresses', () => {
       // Accounts, users, review and development no longer have top-level tabs.
       for (const gone of ['机器人账号', '用户', '检视', '开发', '接入向导', '消息渠道']) await expect(page.locator('#tabs').getByRole('button', { name: gone, exact: true })).toHaveCount(0);
       const tab = name => ({ click: () => consoleNavigate(page, name) }), current = () => page.locator('#console-sidebar [aria-current=page]');
-      for (const [name, address] of [['用量与成本', '#/costs'], ['外部执行端', '#/external'], ['管理助手', '#/management'], ['项目', '#/projects']]) {
-        await tab(name).click(); await expect(page).toHaveURL(new RegExp(address.replace(/[#/]/g, '\\$&') + '$'));
-        await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '个人设置' : name);
-        if (name === '外部执行端') await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('外部执行端');
+      for (const [name, address] of [['用量与成本', '#/costs'], ['外部执行端', '#/settings/access?tab=external'], ['管理助手', '#/management'], ['项目', '#/projects']]) {
+        await tab(name).click(); await expect(page).toHaveURL(h.admin + '/' + address);
+        await page.reload(); await expect(current()).toHaveText(name === '外部执行端' ? '系统设置' : name);
+        if (name === '外部执行端') await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('公网与外部接入');
       }
       // #1222: legacy board/review/development routes redirect cleanly to projects or project overview tasks.
       for (const address of ['#/board', '#/reviews', '#/developments']) {
@@ -110,12 +109,12 @@ test.describe('console-addresses', () => {
         await expect(page).toHaveURL(/#\/projects$/);
         await expect(current()).toHaveText('项目');
       }
-      // #1541, #1555: legacy #/projects/<id>/board redirects cleanly to 成员与集成 → 公开看板.
+      // Legacy #/projects/<id>/board redirects cleanly to 接入与对外 → 公开看板.
       await page.goto(h.admin + '/#/projects/101/board');
-      await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+      await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
       await expect(current()).toHaveText('项目设置');
-      await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('成员与集成');
-      await expect(page.getByTestId('members-tab-board')).toHaveAttribute('aria-current', 'page');
+      await expect(page.locator('#console-secondary-nav .project-nav [aria-current=page]')).toHaveText('接入与对外');
+      await expect(page.getByTestId('integrations-tab-board')).toHaveAttribute('aria-current', 'page');
       // #966: the old delivery-list address is unknown. It shows the existing not-found page and does not read deliveries.
       const eventsRequests = [];
       const noteEvents = request => { if (request.url().includes('/api/events')) eventsRequests.push(request.url()); };
@@ -128,37 +127,37 @@ test.describe('console-addresses', () => {
       await expect(page.locator('[data-delivery-record]')).toHaveCount(0);
       expect(eventsRequests).toEqual([]);
       page.off('request', noteEvents);
-      // Global settings: 8 consolidated pages across 3 groups, each with its own address + in-page subtabs; a reload keeps it.
-      await tab('全局设置').click(); await expect(page).toHaveURL(/#\/settings\/access$/);
+      // System settings: 10 consolidated pages across 3 groups, each with its own address + in-page subtabs; a reload keeps it.
+      await tab('系统设置').click(); await expect(page).toHaveURL(/#\/settings\/access$/);
       const nav = page.locator('#console-secondary-nav .project-nav'), cards = () => page.locator('#settings-panel .side-card > :is(h2,h3):visible').allInnerTexts();
-      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 连接', '飞书连接', '模型与管理助手', '虚拟电脑与工具', '计算节点与 SSH 主机', '项目与用户', '系统运维']);
+      await expect(nav.getByRole('link')).toHaveText(['公网与外部接入', 'GitHub 接入', '飞书接入', '共享模型', '平台助手与记忆', '工作电脑与工具', '计算节点与 SSH', '组织与用户', '存储与清理', '角色意见箱']);
       for (const [caption, key, tabTestId, expectedHash, shown] of [
         ['公网与外部接入', 'access', null, '#/settings/access', ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']],
-        ['GitHub 连接', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']],
-        ['飞书连接', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
-        ['模型与管理助手', 'models', null, '#/settings/models', ['默认共享模型', '部署共享模型']],
-        ['模型与管理助手', 'models', 'settings-tab-models-memory', '#/settings/models?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],
-        ['虚拟电脑与工具', 'computers', null, '#/settings/computers', ['同时运行的任务', '项目工具卷默认配额', '默认资源', '当前运行版本']],
-        ['计算节点与 SSH 主机', 'nodes', null, '#/settings/nodes', ['计算节点总览', '接入远端 Linux Docker 节点', '已注册计算节点']],
-        ['计算节点与 SSH 主机', 'nodes', 'settings-tab-nodes-ssh', '#/settings/nodes?tab=ssh', ['全局 SSH 远程主机池', '反向中转节点管理']],
-        ['系统运维', 'operations', null, '#/settings/operations', ['整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存', '运行阻塞与慢查询']],
-        ['系统运维', 'operations', 'settings-tab-operations-feedback', '#/settings/operations?tab=feedback', ['角色意见箱']],
-        ['项目与用户', 'projects', 'settings-tab-projects-users', '#/settings/projects?tab=users', ['用户']],
+        ['GitHub 接入', 'github', null, '#/settings/github', ['机器人与组织仓库', '系统初始化使用的 GitHub App', '平台排队限流状态', 'GitHub 请求额度']],
+        ['飞书接入', 'feishu', null, '#/settings/feishu', ['飞书应用连接']],
+        ['共享模型', 'models', null, '#/settings/models', ['默认共享模型', '平台共享模型']],
+        ['平台助手与记忆', 'assistant', 'settings-tab-assistant-memory', '#/settings/assistant?tab=memory', ['夜间自动记忆整理', '全平台最近整理记录']],
+        ['工作电脑与工具', 'computers', null, '#/settings/computers', ['同时运行的任务', '项目工具卷默认配额', '默认资源', '当前运行版本']],
+        ['计算节点与 SSH', 'nodes', null, '#/settings/nodes', ['计算节点总览', '接入远端 Linux Docker 节点', '已注册计算节点']],
+        ['计算节点与 SSH', 'nodes', 'settings-tab-nodes-ssh', '#/settings/nodes?tab=ssh', ['全局 SSH 远程主机池', '反向中转节点管理']],
+        ['存储与清理', 'storage', null, '#/settings/storage', ['整机磁盘', 'Launchpad 用量', '项目空间占比', '空间回收', '磁盘扫描计划', '预编译镜像缓存', '运行阻塞与慢查询']],
+        ['角色意见箱', 'feedback', null, '#/settings/feedback', ['角色意见箱']],
+        ['组织与用户', 'organizations', 'settings-tab-organizations-users', '#/settings/organizations?tab=users', ['用户']],
       ]) {
         await expect(nav.getByRole('link', { name: caption, exact: true })).toHaveAttribute('href', `#/settings/${key}`);
         await nav.getByRole('link', { name: caption, exact: true }).click();
         if (tabTestId) await page.getByTestId(tabTestId).click();
-        await expect(page).toHaveURL(new RegExp(expectedHash.replace(/[?#/]/g, '\\$&') + '$'));
+        await expect(page).toHaveURL(h.admin + '/' + expectedHash);
         await expect(nav.locator('[aria-current=page]')).toHaveText(caption);
         await expect.poll(cards).toEqual(shown);
       }
       // Controls of the projects list stay with it.
       await expect(page.locator('#hidden-filter-label')).toBeHidden(); await expect(page.locator('#sync')).toBeHidden();
-      await page.reload(); await expect(nav.locator('[aria-current=page]')).toHaveText('项目与用户'); await expect(page.getByTestId('settings-tab-projects-users')).toHaveAttribute('aria-current', 'page'); await expect(page.locator('#settings-panel')).toContainText('administrator');
+      await page.reload(); await expect(nav.locator('[aria-current=page]')).toHaveText('组织与用户'); await expect(page.getByTestId('settings-tab-organizations-users')).toHaveAttribute('aria-current', 'page'); await expect(page.locator('#settings-panel')).toContainText('administrator');
       // The old addresses of the removed tabs & legacy settings categories redirect cleanly.
       await page.goto(h.admin + '/#/accounts'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('Test account');
       await page.goto(h.admin + '/#/settings/installations'); await expect(page).toHaveURL(/#\/settings\/github$/); await expect(page.locator('#settings-panel')).toContainText('机器人与组织仓库');
-      await page.goto(h.admin + '/#/settings/external'); await expect(page).toHaveURL(/#\/settings\/access$/); await expect(page.locator('#settings-panel')).toContainText('外部执行兑换地址');
+      await page.goto(h.admin + '/#/settings/external'); await expect(page).toHaveURL(/#\/settings\/access\?tab=external$/); await expect(page.locator('#settings-panel')).toContainText('签名证明的兑换地址');
       await page.goto(h.admin + '/#/settings/work-computers'); await expect(page).toHaveURL(/#\/settings\/computers$/); await expect(page.locator('#settings-panel')).toContainText('同时运行的任务');
       // #736: a malformed percent-encoding is an unknown address like any other, not a URIError shown to the reader.
       await page.goto(h.admin + '/#/settings/computers/%E0%A4%A');
@@ -170,24 +169,21 @@ test.describe('console-addresses', () => {
       await expect(page.locator('#settings-panel')).toContainText('administrator');
       await expect(page.locator('#console-page [data-page-not-found="console"]')).toHaveCount(0);
       await expect(page.locator('#message')).not.toContainText('URI malformed');
-      // A project administrator has zero access to Global Settings; #/settings/* falls back to projects except #/settings/storage -> #/storage.
+      // A project administrator shares unified System Settings filtered by capability; restricted categories show settings-forbidden without restricted API calls.
       const memberPassword = testPassword(); await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
       const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/settings/users');
       await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword); await member.getByRole('button', { name: '登录', exact: true }).click();
-      await expect(member.locator('#tabs [aria-current=page]')).toHaveText('项目'); await expect(member.locator('#settings-panel')).toBeHidden();
-      // #549, #1369, #1555: 存储 for a project administrator is decoupled to #/storage inside #storage-panel (#settings-panel stays hidden).
-      await expect(member.locator('#tabs').getByRole('link', { name: '全局设置', exact: true })).toBeHidden();
-      await expect(member.locator('#tabs').getByRole('button', { name: '存储', exact: true })).toBeHidden();
-      await member.goto(h.admin + '/#/settings/storage');
-      await expect(member).toHaveURL(/#\/storage$/);
-      await expect(member.locator('#storage-panel')).toBeVisible();
-      await expect(member.locator('#settings-panel')).toBeHidden();
-      await expect(member.locator('.project-nav').getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
-      await expect(member.locator('.project-nav')).toHaveAccessibleName('个人设置类别');
+      await expect(member.getByTestId('settings-forbidden')).toBeVisible();
+      await expect(member.locator('.project-nav')).toHaveAccessibleName('系统设置类别');
+      await expect(member.locator('.project-nav').getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '存储与清理']);
+      await member.goto(h.admin + '/#/storage');
+      await expect(member).toHaveURL(/#\/settings\/storage$/);
+      await expect(member.locator('#settings-panel')).toBeVisible();
+      await expect(member.locator('.project-nav').getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
       // A project administrator sees its projects' trajectories and computers, nothing of the host (#671).
-      await expect.poll(() => member.locator('#storage-panel .side-card > :is(h2,h3)').allInnerTexts()).toEqual(['存储', '按项目', '项目电脑']);
-      await expect(member.locator('#storage-panel')).toContainText('fixture/project-101'); await context.close();
-      await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/settings/projects?tab=users'); await expect(page.locator('#settings-panel')).toContainText('administrator');
+      await expect.poll(() => member.locator('#settings-panel .side-card > :is(h2,h3)').allInnerTexts()).toEqual(['存储', '按项目', '项目电脑']);
+      await expect(member.locator('#settings-panel')).toContainText('fixture/project-101'); await context.close();
+      await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/settings/organizations?tab=users'); await expect(page.locator('#settings-panel')).toContainText('administrator');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       expect(errors).toEqual([]);
     } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

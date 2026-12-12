@@ -32,14 +32,14 @@ for (const width of [1440, 390]) test(`name lookup reports the missing directory
     await page.goto(f.h.admin + '/#/identity/feishu');
     const binding = page.getByLabel('我的飞书账号', { exact: true });
     await expect(binding).toContainText('导入完整权限 JSON');
-    await expect(binding).toContainText('个人设置 → 组织飞书应用');
+    await expect(binding).toContainText('系统设置 → 飞书接入');
     await expect(binding).not.toContainText('fixture-only');
     await page.goto(f.h.admin + '/#/identity/feishu/conversations');
     const conversation = page.getByLabel('可查看的飞书会话').locator('article').first();
     await conversation.getByText('会话信息', { exact: true }).click();
     await conversation.getByRole('button', { name: '刷新飞书姓名', exact: true }).click();
     await expect(conversation).toContainText('读取飞书姓名所需的权限尚未生效');
-    await expect(conversation).toContainText('个人设置 → 组织飞书应用');
+    await expect(conversation).toContainText('系统设置 → 飞书接入');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     f.wire.state.profileCode = 0; f.wire.state.profileStatus = 200;
     await conversation.getByRole('button', { name: '刷新飞书姓名', exact: true }).click();
@@ -365,7 +365,7 @@ test('the detail and completion step send group scope to the group assistant bin
     await expect(page.getByRole('button', { name: '批准或更新群范围' })).toHaveCount(0);
     await expect(page.getByLabel('群 chat_id')).toHaveCount(0);
     await page.goto(f.h.admin + '/#/settings/feishu/' + id + '/setup/2');
-    await expect(page.getByText('在「个人设置 → 飞书绑定」点击「创建群绑定」', { exact: false })).toBeVisible();
+    await expect(page.getByText('在「个人设置 → 我的飞书」点击「创建群绑定」', { exact: false })).toBeVisible();
     expect((await f.admin('/api/channels/connectors/' + id + '/groups')).status).toBe(404);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
@@ -411,11 +411,11 @@ test('ordinary users see connected bot names and private-chat links, confirm a p
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.evaluate(() => api('/api/auth/logout', 'POST', {})); await page.reload(); await login(page, f.h, f.password);
     await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
-    const superAppsLink = identity.getByRole('link', { name: '连接或管理本组织的飞书应用' });
+    const superAppsLink = identity.getByRole('link', { name: '管理飞书应用接入' });
     await expect(superAppsLink).toBeVisible();
-    await expect(superAppsLink).toHaveAttribute('href', '#/identity/feishu-apps');
+    await expect(superAppsLink).toHaveAttribute('href', '#/settings/feishu');
     await superAppsLink.click();
-    await expect(page).toHaveURL(/#\/identity\/feishu-apps$/);
+    await expect(page).toHaveURL(/#\/settings\/feishu$/);
     await expect(page.getByRole('heading', { name: '飞书应用连接', exact: true })).toBeVisible();
     expect(errors).toEqual([]);
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
@@ -432,13 +432,13 @@ test('a repository admin connects an app for their organization from the identit
     await page.goto(f.h.admin + '/#/identity/feishu'); await login(page, f.h, maintainer.password, 'org-app-maintainer');
     const identity = page.locator('#feishu-identity');
     await expect(identity.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
-    await identity.getByRole('link', { name: '连接或管理本组织的飞书应用' }).click();
-    await expect(page).toHaveURL(/#\/identity\/feishu-apps$/);
+    await identity.getByRole('link', { name: '管理飞书应用接入' }).click();
+    await expect(page).toHaveURL(/#\/settings\/feishu$/);
     await expect(page.getByRole('heading', { name: '飞书应用连接', exact: true })).toBeVisible();
     await expect(page.getByText('你还没有可管理的飞书应用', { exact: false })).toBeVisible();
     await expect(page.getByRole('group', { name: 'cli_fixture' })).toHaveCount(0);
     await page.getByRole('link', { name: '新增飞书应用连接' }).click();
-    await expect(page).toHaveURL(/#\/identity\/feishu-apps\/new\/0$/);
+    await expect(page).toHaveURL(/#\/settings\/feishu\/new\/0$/);
     // Only an enterprise app on a long connection: HTTP callbacks and store apps stay with super administrators.
     await expect(page.getByLabel('应用类型', { exact: true })).toHaveValue('enterprise');
     await expect(page.getByLabel('事件接收方式', { exact: true })).toHaveValue('websocket');
@@ -448,7 +448,7 @@ test('a repository admin connects an app for their organization from the identit
     await expect(page.getByLabel('应用所属', { exact: true }).locator('option')).toHaveText(['组织 agent-test-zone']);
     await page.getByLabel('App ID', { exact: true }).fill('cli_org_wizard'); await page.getByLabel('App Secret', { exact: true }).fill(credentials.app_secret);
     await page.getByRole('button', { name: '保存连接并继续' }).click();
-    await expect(page).toHaveURL(/#\/identity\/feishu-apps\/[a-f0-9]{48}\/setup\/1$/);
+    await expect(page).toHaveURL(/#\/settings\/feishu\/[a-f0-9]{48}\/setup\/1$/);
     const c = f.h.store.get("SELECT * FROM channel_connectors WHERE app_id='cli_org_wizard'");
     expect([c.owner_tenant, c.created_by, c.transport, c.application_type]).toEqual(['github.com:10', maintainer.id, 'websocket', 'enterprise']);
     await page.getByRole('link', { name: '返回连接列表' }).click();
@@ -460,7 +460,7 @@ test('a repository admin connects an app for their organization from the identit
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.setViewportSize({ width: 1440, height: 1000 });
     await row.getByRole('link', { name: '管理', exact: true }).click();
-    await expect(page).toHaveURL(new RegExp('/#/identity/feishu-apps/' + c.id + '$'));
+    await expect(page).toHaveURL(new RegExp('/#/settings/feishu/' + c.id + '$'));
     await expect(page.getByLabel('App ID', { exact: true })).toHaveAttribute('readonly', '');
     await expect(page.getByLabel('应用所属', { exact: true })).toHaveCount(0);
     await page.goto(f.h.admin + '/#/identity/feishu');
@@ -548,7 +548,7 @@ test('personal Feishu guide completes both ends, shows the current identity and 
     const confirmation = await page.getByLabel('在原私聊发送的确认指令', { exact: true }).inputValue();
     expect(f.h.store.get("SELECT count(*) n FROM external_identities WHERE provider='feishu'").n).toBe(0);
     const grants = f.h.store.get('SELECT count(*) n FROM scoped_grants').n;
-    await expect(page.getByRole('link', { name: '全局设置', exact: true })).toBeHidden();
+    await expect(page.getByRole('link', { name: '系统设置', exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: '管理员：连接或管理飞书应用' })).toHaveCount(0);
     await expect(page.locator('input[name="app_secret"]')).toHaveCount(0);
     await page.setViewportSize({ width: 1440, height: 1100 });
@@ -557,9 +557,11 @@ test('personal Feishu guide completes both ends, shows the current identity and 
     await expect(page.getByLabel('我的飞书账号', { exact: true })).toContainText('已绑定');
     await expect(page.getByLabel('我的飞书账号', { exact: true })).not.toContainText('ou_alice');
     expect(f.h.store.get('SELECT count(*) n FROM scoped_grants').n).toBe(grants);
-    // A repository admin may add apps for their own organization (#424), but never sees the platform-wide app's configuration.
+    // A repository admin may add apps for their own organization (#424) under System Settings -> 飞书接入, never seeing platform-wide connectors.
     const own = await page.evaluate(async () => (await fetch('/api/channels/setup')).json()); expect([own.platform, own.connectors]).toEqual([false, []]);
-    await page.goto(f.h.admin + '/#/settings/feishu'); await expect(page.getByRole('heading', { name: '项目', exact: true })).toBeVisible();
+    await page.goto(f.h.admin + '/#/settings/feishu'); await expect(page.getByRole('heading', { name: '飞书应用连接', exact: true })).toBeVisible();
+    await expect(page.getByText('你还没有可管理的飞书应用', { exact: false })).toBeVisible();
+    await page.goto(f.h.admin + '/#/settings/users'); await expect(page.getByTestId('settings-forbidden')).toBeVisible();
     await page.goto(f.h.admin + '/#/channels'); await expect(page).toHaveURL(/#\/identity\/feishu$/);
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

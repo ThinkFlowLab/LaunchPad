@@ -5,68 +5,92 @@ import { loadConsole } from '../../fixtures/console-page.mjs';
 const scripts = [
   'static/app.js',
   'static/views.js',
+  'static/external.js',
   'static/costs.js',
   'static/project.js',
   'static/settings.js',
   'static/onboarding.js',
   'static/channel-console.js',
   'static/identity.js',
+  'static/org-github-apps.js',
+  'static/feishu-setup.js',
 ];
 
 const textOf = node => [node.textContent, ...node.children.flatMap(textOf)].join(' ');
 const clone = value => JSON.parse(JSON.stringify(value));
 
-test('Global Settings exposes exactly 8 consolidated pages across 3 groups for super_admin and zero for non-super-admins', () => {
+test('System Settings exposes 10 pages across 3 groups for super_admin and filters categories by capability for other roles', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   page.run("me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' };");
   assert.deepEqual(
     clone(page.run('visibleSettingsGroups()')),
     [
-      ['接入与连接', [['access', '公网与外部接入'], ['github', 'GitHub 连接'], ['feishu', '飞书连接']]],
-      ['模型与算力', [['models', '模型与管理助手'], ['computers', '虚拟电脑与工具'], ['nodes', '计算节点与 SSH 主机']]],
-      ['治理与运维', [['projects', '项目与用户'], ['operations', '系统运维']]],
+      ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
+      ['模型、助手与算力', [['models', '共享模型'], ['assistant', '平台助手与记忆'], ['computers', '工作电脑与工具'], ['nodes', '计算节点与 SSH']]],
+      ['治理与运维', [['organizations', '组织与用户'], ['storage', '存储与清理'], ['feedback', '角色意见箱']]],
     ],
   );
-  assert.equal(page.run('visibleSettingsSections().length'), 8);
+  assert.equal(page.run('visibleSettingsSections().length'), 10);
   assert.equal(page.run("visibleSettingsSections().some(([k]) => k === 'onboarding')"), false);
 
-  // Non-super-admins see zero Global Settings entries and renderSettings refuses to fetch any global endpoint.
-  page.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf' }; location.hash = '#/settings/access';");
-  assert.deepEqual(clone(page.run('visibleSettingsGroups()')), []);
-  assert.deepEqual(clone(page.run('visibleSettingsSections()')), []);
+  // Regular project_admin without org app capabilities sees only 公网与外部接入 + 存储与清理 (2 groups, 2 pages).
+  page.run("resetPersonalApps(); me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: false, can_manage_feishu_apps: false };");
+  assert.deepEqual(
+    clone(page.run('visibleSettingsGroups()')),
+    [
+      ['连接与接入', [['access', '公网与外部接入']]],
+      ['治理与运维', [['storage', '存储与清理']]],
+    ],
+  );
+  assert.equal(page.run('hasAccessibleSystemSettings()'), true);
+
+  // Project/org admin with org GitHub & Feishu capabilities sees GitHub 接入 and 飞书接入 in the same System Settings nav.
+  page.run("resetPersonalApps(); me = { id: 'u3', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: true, can_manage_feishu_apps: true };");
+  assert.deepEqual(
+    clone(page.run('visibleSettingsGroups()')),
+    [
+      ['连接与接入', [['access', '公网与外部接入'], ['github', 'GitHub 接入'], ['feishu', '飞书接入']]],
+      ['治理与运维', [['storage', '存储与清理']]],
+    ],
+  );
 });
 
-test('renderSettings never fetches global APIs for project_admin', async () => {
+test('renderSettings renders forbidden state with zero restricted API reads when project_admin opens super-admin section', async () => {
   const page = loadConsole(scripts, (method, path) => {
-    throw new Error(`Unexpected global read: ${method} ${path}`);
+    throw new Error(`Unexpected restricted read: ${method} ${path}`);
   });
-  page.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf' }; location.hash = '#/settings/models';");
+  page.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf', can_manage_org_github_apps: false, can_manage_feishu_apps: false }; location.hash = '#/settings/models';");
   await page.run('renderSettings(renderVersion)');
   assert.equal(page.requests.length, 0);
-  assert.equal(page.$('settings-panel').children.length, 0);
+  assert.ok(page.$('settings-panel').querySelector('[data-testid=settings-forbidden]'));
+  assert.match(textOf(page.$('settings-panel')), /无权访问此系统设置/);
 });
 
-test('normalizeSettingsHash and settingsRoute preserve full backward compatibility for every legacy global address', () => {
+test('normalizeSettingsHash and settingsRoute preserve full backward compatibility for every legacy settings address', () => {
   const page = loadConsole(scripts, () => [200, {}]);
   page.run("me = { id: 'u1', role: 'super_admin', csrf_token: 'csrf' };");
   const expected = [
-    ['#/settings/external', '#/settings/access', { section: 'access', subtab: null, id: null }],
-    ['#/settings/general', '#/settings/access', { section: 'access', subtab: null, id: null }],
-    ['#/settings/accounts', '#/settings/github', { section: 'github', subtab: null, id: null }],
-    ['#/settings/installations', '#/settings/github', { section: 'github', subtab: null, id: null }],
-    ['#/settings/github?tab=accounts', '#/settings/github', { section: 'github', subtab: null, id: null }],
-    ['#/settings/github?tab=installations', '#/settings/github', { section: 'github', subtab: null, id: null }],
-    ['#/settings/management-assistant', '#/settings/models?tab=assistant', { section: 'models', subtab: 'assistant', id: null }],
-    ['#/settings/service-roles', '#/settings/models?tab=assistant', { section: 'models', subtab: 'assistant', id: null }],
-    ['#/settings/memory-consolidation', '#/settings/models?tab=memory', { section: 'models', subtab: 'memory', id: null }],
+    ['#/settings', '#/settings/access', { section: 'access', subtab: 'public', id: null }],
+    ['#/settings/external', '#/settings/access?tab=external', { section: 'access', subtab: 'external', id: null }],
+    ['#/settings/general', '#/settings/access', { section: 'access', subtab: 'public', id: null }],
+    ['#/settings/accounts', '#/settings/github', { section: 'github', subtab: 'connections', id: null }],
+    ['#/settings/installations', '#/settings/github', { section: 'github', subtab: 'connections', id: null }],
+    ['#/settings/management-assistant', '#/settings/assistant', { section: 'assistant', subtab: 'role', id: null }],
+    ['#/settings/service-roles', '#/settings/assistant', { section: 'assistant', subtab: 'role', id: null }],
+    ['#/settings/models?tab=assistant', '#/settings/assistant', { section: 'assistant', subtab: 'role', id: null }],
+    ['#/settings/models?tab=memory', '#/settings/assistant?tab=memory', { section: 'assistant', subtab: 'memory', id: null }],
+    ['#/settings/memory-consolidation', '#/settings/assistant?tab=memory', { section: 'assistant', subtab: 'memory', id: null }],
+    ['#/settings/computers?tab=assistant', '#/settings/assistant?tab=computers', { section: 'assistant', subtab: 'computers', id: null }],
+    ['#/settings/assistant-computers', '#/settings/assistant?tab=computers', { section: 'assistant', subtab: 'computers', id: null }],
     ['#/settings/work-computers', '#/settings/computers', { section: 'computers', subtab: 'work', id: null }],
-    ['#/settings/assistant-computers', '#/settings/computers?tab=assistant', { section: 'computers', subtab: 'assistant', id: null }],
     ['#/settings/agent-tools', '#/settings/computers?tab=tools', { section: 'computers', subtab: 'tools', id: null }],
     ['#/settings/compute-nodes', '#/settings/nodes', { section: 'nodes', subtab: 'compute', id: null }],
     ['#/settings/ssh-targets', '#/settings/nodes?tab=ssh', { section: 'nodes', subtab: 'ssh', id: null }],
-    ['#/settings/users', '#/settings/projects?tab=users', { section: 'projects', subtab: 'users', id: null }],
-    ['#/settings/storage', '#/settings/operations', { section: 'operations', subtab: 'storage', id: null }],
-    ['#/settings/feedback', '#/settings/operations?tab=feedback', { section: 'operations', subtab: 'feedback', id: null }],
+    ['#/settings/projects', '#/settings/organizations', { section: 'organizations', subtab: 'trusted', id: null }],
+    ['#/settings/projects?tab=users', '#/settings/organizations?tab=users', { section: 'organizations', subtab: 'users', id: null }],
+    ['#/settings/users', '#/settings/organizations?tab=users', { section: 'organizations', subtab: 'users', id: null }],
+    ['#/settings/operations', '#/settings/storage', { section: 'storage', subtab: null, id: null }],
+    ['#/settings/operations?tab=feedback', '#/settings/feedback', { section: 'feedback', subtab: null, id: null }],
   ];
   for (const [legacy, canonical, resolved] of expected) {
     assert.equal(page.run(`normalizeSettingsHash(${JSON.stringify(legacy)})`), canonical, legacy);
@@ -77,26 +101,28 @@ test('normalizeSettingsHash and settingsRoute preserve full backward compatibili
   for (const [detail, resolved] of [
     ['#/settings/accounts/acc-1', { section: 'github', subtab: 'accounts', id: 'acc-1' }],
     ['#/settings/installations/github.com/123/77', { section: 'github', subtab: 'installations', id: 'github.com/123/77' }],
-    ['#/settings/users/user-9', { section: 'projects', subtab: 'users', id: 'user-9' }],
-    ['#/settings/feedback/fb-7', { section: 'operations', subtab: 'feedback', id: 'fb-7' }],
-    ['#/settings/projects/hidden.0', { section: 'projects', subtab: 'projects', id: 'hidden.0' }],
+    ['#/settings/github/org-apps/org-app-1', { section: 'github', subtab: 'org-apps', id: 'org-app-1' }],
+    ['#/settings/users/user-9', { section: 'organizations', subtab: 'users', id: 'user-9' }],
+    ['#/settings/feedback/fb-7', { section: 'feedback', subtab: null, id: 'fb-7' }],
     ['#/settings/onboarding/2', { section: 'onboarding', subtab: null, id: null }],
   ]) {
     assert.equal(page.run(`normalizeSettingsHash(${JSON.stringify(detail)})`), null, detail);
     assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(detail)})`)), resolved, detail);
   }
-  // Unknown / prototype keys fall back safely to the first section (access).
   for (const bad of ['#/settings/__proto__', '#/settings/constructor', '#/settings/does-not-exist']) {
-    assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(bad)})`)), { section: 'access', subtab: null, id: null }, bad);
+    assert.deepEqual(clone(page.run(`settingsRoute(${JSON.stringify(bad)})`)), { section: 'access', subtab: 'public', id: null }, bad);
   }
 });
 
-test('route() isolates #/settings/* to super_admin, redirects project_admin #/settings/storage to #/storage, and keeps #/settings/computers/<id> legacy redirect', async () => {
+test('route() redirects legacy dual-track routes (#/storage, #/external, #/identity/github-apps, #/identity/feishu-apps) into unified System Settings', async () => {
   const page = loadConsole(scripts, (method, path) => {
     if (path === '/api/storage') return [200, { refreshed_at: '2026-12-04T00:00:00Z', alerts: [], projects: [] }];
+    if (path.startsWith('/api/external/clients')) return [200, { clients: [] }];
+    if (path === '/api/external/settings') return [200, { settings: { token_audience: '' } }];
+    if (path === '/api/org-github-apps') return [200, { organizations: [], public_origin_configured: false }];
+    if (path === '/api/channels/setup') return [200, { platform: false, organizations: [], connectors: [], scopes: [] }];
     if (path.startsWith('/api/repositories')) return [200, { repositories: [], syncs: [] }];
     if (path === '/api/identity') return [200, { actor: {}, scopes: [], tenants: [], identities: [], github_connection: null }];
-    if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: false }];
     if (path === '/api/auth/github/status') return [200, { enabled: false }];
     return [200, {}];
   });
@@ -108,37 +134,36 @@ test('route() isolates #/settings/* to super_admin, redirects project_admin #/se
     var announcePage = () => {};
   `);
 
-  // Non-super-admin #/settings/storage -> #/storage inside #storage-panel (#settings-panel stays hidden).
-  page.run("me = { id: 'u2', role: 'project_admin', username: 'member', csrf_token: 'csrf' }; location.hash = '#/settings/storage';");
-  await page.run('route()');
-  assert.equal(page.run('location.hash'), '#/storage');
-  assert.equal(page.run('tab'), 'storage');
-  assert.equal(page.$('storage-panel').hidden, false);
-  assert.equal(page.$('settings-panel').hidden, true);
-  assert.match(textOf(page.$('storage-panel')), /这里统计/);
+  page.run("me = { id: 'u2', role: 'project_admin', username: 'member', csrf_token: 'csrf', can_manage_org_github_apps: true, can_manage_feishu_apps: true };");
 
-  // Non-super-admin visiting any other #/settings/* falls back to projects with #settings-panel hidden.
-  for (const blocked of ['#/settings/access', '#/settings/models', '#/settings/onboarding/2', '#/settings/operations']) {
-    page.run(`location.hash = ${JSON.stringify(blocked)};`);
-    await page.run('route()');
-    assert.equal(page.run('tab'), 'projects', blocked);
-    assert.equal(page.$('settings-panel').hidden, true, blocked);
-  }
-
-  // Super-admin visiting #/storage stays on Personal Settings -> 存储 inside #storage-panel (consistent with other roles),
-  // while legacy #/settings/storage still redirects cleanly to Global Settings -> 系统运维 (#/settings/operations).
-  page.run("me = { id: 'u1', role: 'super_admin', username: 'administrator', csrf_token: 'csrf' }; location.hash = '#/storage';");
+  page.run("location.hash = '#/storage';");
   await page.run('route()');
-  assert.equal(page.run('location.hash'), '#/storage');
-  assert.equal(page.run('tab'), 'storage');
-  assert.equal(page.$('storage-panel').hidden, false);
-  assert.equal(page.$('settings-panel').hidden, true);
-  assert.match(textOf(page.$('storage-panel')), /这里统计/);
-
-  page.run("location.hash = '#/settings/storage';");
-  await page.run('route()');
-  assert.equal(page.run('location.hash'), '#/settings/operations');
+  assert.equal(page.run('location.hash'), '#/settings/storage');
   assert.equal(page.run('tab'), 'settings');
+  assert.equal(page.$('settings-panel').hidden, false);
+  assert.match(textOf(page.$('settings-panel')), /这里统计/);
+
+  page.run("location.hash = '#/external';");
+  await page.run('route()');
+  // For non-super-admins, external executors is the default (and only) view of #/settings/access.
+  assert.equal(page.run('location.hash'), '#/settings/access');
+  assert.equal(page.run('tab'), 'settings');
+  assert.match(textOf(page.$('settings-panel')), /外部客户端/);
+
+  page.run("location.hash = '#/identity/github-apps';");
+  await page.run('route()');
+  assert.equal(page.run('location.hash'), '#/settings/github');
+  assert.equal(page.run('tab'), 'settings');
+
+  page.run("location.hash = '#/identity/feishu-apps';");
+  await page.run('route()');
+  assert.equal(page.run('location.hash'), '#/settings/feishu');
+  assert.equal(page.run('tab'), 'settings');
+
+  // Super admin visiting #/identity/github-apps lands on #/settings/github?tab=org-apps.
+  page.run("me = { id: 'u1', role: 'super_admin', username: 'admin', csrf_token: 'csrf', can_manage_org_github_apps: true }; location.hash = '#/identity/github-apps';");
+  await page.run('route()');
+  assert.equal(page.run('location.hash'), '#/settings/github?tab=org-apps');
 
   // Legacy #/settings/computers/<id> still redirects to #/projects/<id>/machine, while malformed id stays unknown.
   assert.equal(page.run("unknownAddress('#/settings/computers/%E0%A4%A')"), true);
@@ -147,58 +172,40 @@ test('route() isolates #/settings/* to super_admin, redirects project_admin #/se
   assert.equal(page.run("unknownAddress('#/identity/memory')"), false);
 });
 
-test('Personal Settings keeps 个人助手记忆 (#/identity/memory) separate and exposes 存储 & 组织飞书应用 consistently for super_admin and project_admin', async () => {
-  let canManageApps = false;
+test('Personal Settings keeps exactly 4 pure personal items for every role and moves org apps / storage / external / conversations out', async () => {
   const page = loadConsole(scripts, (method, path) => {
-    if (path === '/api/identity') return [200, { actor: { authorization_revision: 1 }, scopes: [], tenants: [], identities: [], github_connection: null, can_manage_org_github_apps: false }];
-    if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: canManageApps }];
+    if (path === '/api/identity') return [200, { actor: { authorization_revision: 1 }, scopes: [], tenants: [], identities: [], github_connection: null, can_manage_org_github_apps: true }];
+    if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: true }];
     if (path === '/api/auth/github/status') return [200, { enabled: false }];
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
   page.run(`
     renderAssistantMemoryBrowser = opts => { const d = element('section', opts.title, 'mc-browser'); return d; };
     renderConsolidationSection = opts => { const d = element('section', opts.title, 'mc-consolidation'); return d; };
-    me = { id: 'u2', role: 'project_admin', username: 'member', csrf_token: 'csrf' };
     tab = 'identity';
     location.hash = '#/identity';
   `);
-  const memberNav = page.run('personalSettingsNav()');
-  assert.deepEqual(
-    memberNav.querySelectorAll('a').map(a => [a.textContent, a.href]),
-    [
-      ['身份与权限', '#/identity'],
-      ['Agent API 与 Skill', '#/identity/agent-tokens'],
-      ['个人助手记忆', '#/identity/memory'],
-      ['飞书绑定', '#/identity/feishu'],
-      ['飞书会话', '#/conversations'],
-      ['外部执行端', '#/external'],
-      ['存储', '#/storage'],
-    ],
-  );
 
-  // Super-admin personal nav matches non-super-admins: keeps 存储 and follows can_manage_applications for 组织飞书应用.
-  canManageApps = true;
-  page.run("me = { id: 'u1', role: 'super_admin', username: 'administrator', csrf_token: 'csrf' };");
-  page.run('personalSettingsNav()');
-  await new Promise(resolve => setTimeout(resolve, 0));
-  const superNav = page.run('personalSettingsNav()');
-  assert.deepEqual(
-    superNav.querySelectorAll('a').map(a => [a.textContent, a.href]),
-    [
-      ['身份与权限', '#/identity'],
-      ['Agent API 与 Skill', '#/identity/agent-tokens'],
-      ['个人助手记忆', '#/identity/memory'],
-      ['飞书绑定', '#/identity/feishu'],
-      ['组织飞书应用', '#/identity/feishu-apps'],
-      ['飞书会话', '#/conversations'],
-      ['外部执行端', '#/external'],
-      ['存储', '#/storage'],
-    ],
-  );
+  for (const role of ['project_admin', 'super_admin']) {
+    page.run(`resetPersonalApps(); me = { id: 'u-${role}', role: '${role}', username: '${role}', csrf_token: 'csrf', can_manage_org_github_apps: true, can_manage_feishu_apps: true }; location.hash = '#/identity';`);
+    const nav = page.run('personalSettingsNav()');
+    assert.deepEqual(
+      nav.querySelectorAll('a').map(a => [a.textContent, a.href]),
+      [
+        ['身份与权限', '#/identity'],
+        ['我的飞书', '#/identity/feishu'],
+        ['个人助手记忆', '#/identity/memory'],
+        ['Agent API 与令牌', '#/identity/agent-tokens'],
+      ],
+      role,
+    );
 
-  // #/identity does NOT mount personal memory cards anymore.
-  await page.run('renderIdentity()');
-  assert.equal(page.$('identity-panel').querySelector('.identity-personal-memory'), null);
+    // Identity overview CTA points to unified System Settings -> GitHub 接入.
+    await page.run('renderIdentity()');
+    const cta = page.$('identity-panel').querySelector('[data-testid=identity-org-github-apps-link]');
+    assert.ok(cta, `${role} sees org github apps link on identity page`);
+    assert.equal(cta.href, role === 'super_admin' ? '#/settings/github?tab=org-apps' : '#/settings/github', role);
+  }
 
   // #/identity/memory mounts personal memory cards directly without re-fetching /api/identity.
   const countBefore = page.requests.length;
@@ -207,59 +214,13 @@ test('Personal Settings keeps 个人助手记忆 (#/identity/memory) separate an
   assert.equal(page.requests.length, countBefore, 'personal memory page does not fetch /api/identity');
   assert.ok(page.$('identity-panel').querySelector('.identity-personal-memory'));
   assert.match(textOf(page.$('identity-panel')), /个人管理助手夜间记忆整理/);
-  assert.match(textOf(page.$('identity-panel')), /个人管理助手私有记忆/);
   assert.equal(page.run('personalSettingsNav()').querySelector('a[aria-current=page]').textContent, '个人助手记忆');
   assert.equal(page.run('pageTitleFor(false, null)'), '个人助手记忆');
-});
 
-test('Personal Settings & Identity expose 组织 GitHub App (#/identity/github-apps) consistently for every role holding trusted org management capability', async () => {
-  const page = loadConsole(scripts, (method, path) => {
-    if (path === '/api/channels/bindings') return [200, { bindings: [], can_manage_applications: false }];
-    if (path === '/api/identity') return [200, { actor: { authorization_revision: 1 }, scopes: [], tenants: [], identities: [], github_connection: null, can_manage_org_github_apps: true }];
-    if (path === '/api/auth/github/status') return [200, { enabled: false }];
-    throw new Error(`Unexpected request: ${method} ${path}`);
-  });
-  for (const role of ['project_admin', 'super_admin']) {
-    page.run(`resetPersonalApps(); me = { id: 'u-${role}', role: '${role}', username: '${role}', csrf_token: 'csrf', can_manage_org_github_apps: true }; tab = 'identity'; location.hash = '#/identity/github-apps';`);
-    const nav = page.run('personalSettingsNav()');
-    assert.deepEqual(
-      nav.querySelectorAll('a').map(a => [a.textContent, a.href]),
-      [
-        ['身份与权限', '#/identity'],
-        ['Agent API 与 Skill', '#/identity/agent-tokens'],
-        ['个人助手记忆', '#/identity/memory'],
-        ['组织 GitHub App', '#/identity/github-apps'],
-        ['飞书绑定', '#/identity/feishu'],
-        ['飞书会话', '#/conversations'],
-        ['外部执行端', '#/external'],
-        ['存储', '#/storage'],
-      ],
-      role,
-    );
-    assert.equal(nav.querySelector('a[aria-current=page]').textContent, '组织 GitHub App', role);
-
-    // Identity overview renders the same "管理组织专属 GitHub App" CTA for both roles.
-    page.run("location.hash = '#/identity';");
-    await page.run('renderIdentity()');
-    const cta = page.$('identity-panel').querySelector('[data-testid=identity-org-github-apps-link]');
-    assert.ok(cta, `${role} sees org github apps link on identity page`);
-    assert.equal(cta.href, '#/identity/github-apps', role);
-  }
-  assert.equal(page.run("location.hash = '#/identity/github-apps'; pageTitleFor(false, null)"), '组织 GitHub App');
-  assert.equal(page.run("unknownAddress('#/identity/github-apps')"), false);
-  assert.equal(page.run("unknownAddress('#/identity/github-apps/acc-org-1')"), false);
-
-  // Without can_manage_org_github_apps on another route, the entry stays hidden for both roles.
-  for (const role of ['project_admin', 'super_admin']) {
-    page.run(`resetPersonalApps(); me = { id: 'u-plain-${role}', role: '${role}', username: 'plain', csrf_token: 'csrf', can_manage_org_github_apps: false }; location.hash = '#/identity';`);
-    const plainNav = page.run('personalSettingsNav()');
-    assert.equal(plainNav.querySelectorAll('a').some(a => a.href === '#/identity/github-apps'), false, role);
-  }
-
-  // Project account card shows unified guidance & link for both super_admin and project_admin when no other account covers the repo.
+  // Project account card links to unified System Settings -> GitHub 接入 for users who can manage org apps or super_admin.
   for (const role of ['project_admin', 'super_admin']) {
     page.run(`
-      me = { id: 'u-proj-${role}', role: '${role}', username: '${role}', csrf_token: 'csrf' };
+      me = { id: 'u-proj-${role}', role: '${role}', username: '${role}', csrf_token: 'csrf', can_manage_org_github_apps: true };
       current = {
         id: '101',
         canConfigure: true,
@@ -272,7 +233,7 @@ test('Personal Settings & Identity expose 组织 GitHub App (#/identity/github-a
     const cardNode = page.run('projectAccountCard()');
     const guideLink = cardNode.querySelector('[data-testid=project-account-switch-guide] a');
     assert.ok(guideLink, `${role} sees unified guide link`);
-    assert.equal(guideLink.textContent, '前往组织 GitHub App', role);
-    assert.equal(guideLink.href, '#/identity/github-apps', role);
+    assert.equal(guideLink.textContent, '前往 GitHub 接入', role);
+    assert.equal(guideLink.href, role === 'super_admin' ? '#/settings/github?tab=org-apps' : '#/settings/github', role);
   }
 });

@@ -426,10 +426,10 @@ function acpReleaseStatus(
     reason = `尚未选用 ${name} 版本，请由平台管理员选用已安装的版本。`;
   } else if (reasonCode === 'acp_product_not_installed') {
     reason = info.removed
-      ? `${name} 已由平台管理员移除，请到「全局设置 → Agent CLI 工具卷」重新安装。`
+      ? `${name} 已由平台管理员移除，请到「系统设置 → 工作电脑与工具」重新安装。`
       : info.last_error
-        ? `${name} 自动安装失败（${info.last_error}），请到「全局设置 → Agent CLI 工具卷」查看原因并重试。`
-        : `尚未安装 ${name} ${tested}，请到「全局设置 → Agent CLI 工具卷」安装或等待控制面自动安装完成。`;
+        ? `${name} 自动安装失败（${info.last_error}），请到「系统设置 → 工作电脑与工具」查看原因并重试。`
+        : `尚未安装 ${name} ${tested}，请到「系统设置 → 工作电脑与工具」安装或等待控制面自动安装完成。`;
   } else if (reasonCode === 'acp_product_invalid') {
     reason = `无法读取当前选用的 ${name} 版本。请检查工具卷中的安装并重新安装或选用已验证的版本。`;
   }

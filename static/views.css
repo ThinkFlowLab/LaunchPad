@@ -1584,3 +1584,17 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   .pacing-bucket-card{padding:var(--space-3)}
   .pacing-meters{grid-template-columns:minmax(0,1fr)}
 }
+/* Unified read-only banner, grouped event switches, inline catalog/experimental folds, and hidden-repo restore fold. */
+.settings-readonly-banner{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2) var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-card);background:var(--color-surface-alt);color:var(--color-text-muted);font-size:var(--font-size-1);line-height:1.55}
+.settings-readonly-banner .status{flex:0 0 auto}
+.console-save-group-discards{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)}
+.console-save-group-discards[hidden]{display:none}
+.manager-event-groups{display:grid;gap:var(--space-4);margin:var(--space-2) 0}
+.manager-event-group{padding:var(--space-3) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-3);background:var(--color-surface-alt)}
+.manager-event-group>h4{margin:0 0 var(--space-2);font-size:var(--font-size-label);font-weight:650;color:var(--color-text)}
+.model-catalog-inline,.roles-experimental-flags,.settings-hidden-repos{margin-top:var(--space-4)}
+.roles-experimental-flags>.side-card{margin-top:var(--space-3)}
+.settings-hidden-repos-body{display:grid;gap:var(--space-3);margin-top:var(--space-3)}
+.settings-external-overview{display:grid;gap:var(--space-5);min-width:0}
+.machine-build-status{display:grid;gap:var(--space-4);margin-bottom:var(--space-4);min-width:0}
+.machine-build-status:empty{display:none}

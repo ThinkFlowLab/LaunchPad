@@ -68,7 +68,7 @@ import {
 import type { PublicBoards } from './service.js';
 
 export function boardConsolePath(projectId: string): string {
-  return `#/projects/${projectId}/board`;
+  return `#/projects/${projectId}/integrations?tab=board`;
 }
 
 /**

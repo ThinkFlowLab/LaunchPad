@@ -149,7 +149,7 @@ test.describe('project-header-actions', () => {
         await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
         await expect(page.locator('.project-head').getByRole('link', { name: '在 GitHub 打开', exact: true })).toHaveText(['GitHub']);
-        for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['basic','自动化与权限']]) {
+        for(const [key,caption] of [['release','发版本'],['knowledge','项目知识'],['basic','基本与自动化']]) {
           if(width>=768) await page.locator('#tabs').getByRole('link',{name:key==='basic'?'项目设置':caption,exact:true}).click();
           else await page.getByLabel('当前页面',{exact:true}).selectOption('#/projects/101/'+key);
           await expect(page.locator('#project-page > .project-head h1')).toHaveText(caption);

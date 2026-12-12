@@ -11,8 +11,8 @@ test('全局设置的管理助手页查看和修改管理助手，旧服务角�
     await page.goto(h.admin + '/#/settings/service-roles'); await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     const panel = page.locator('#settings-panel');
-    await expect(page.getByRole('navigation', { name: '全局设置类别' }).getByRole('link', { name: '模型与管理助手', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(page.getByTestId('settings-tab-models-assistant')).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '平台助手与记忆', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('settings-tab-assistant-role')).toHaveAttribute('aria-current', 'page');
     const cardOf = name => panel.locator('section').filter({ has: page.getByRole('heading', { name, exact: true }) });
     const assistant = cardOf('管理助手');
     await expect(assistant).toContainText('全部能力已允许'); await expect(assistant).toContainText('还没有模型请求');

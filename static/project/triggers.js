@@ -1,7 +1,25 @@
-// Project automation permissions (unified PATCH /policy form) and event intake (PUT /manager).
-const projectEventCaptions = [['actions.run_failed', '接收默认分支和版本标签的 Actions 失败事件'], ['issue.opened', 'Issue 打开'], ['issue.updated', 'Issue 修改或可信评论'], ['issue.mention', 'Issue 评论提到 bot'], ['issue.development_label', '有人加上开发标签'],
-  ['pull_request.opened', 'PR 打开或 Ready for review'], ['pull_request.synchronize', 'PR 推送新提交'], ['pull_request.updated', 'PR 修改、讨论或检视'], ['pull_request.mention', 'PR 评论提到 bot'], ['pull_request.checks_failed', '他人 PR 检查失败分析'],
-  ['review.published.issue', 'Issue 检视发布（可能开始开发）'], ['review.published.pr', 'bot PR 检视发布（可能修订 PR）']];
+// Project automation permissions (unified PATCH /policy form) and event intake (PUT /manager), sharing one save bar.
+const projectEventGroups = [
+  ['Issue 事件', [
+    ['issue.opened', 'Issue 打开'],
+    ['issue.updated', 'Issue 修改或可信评论'],
+    ['issue.mention', 'Issue 评论提到 bot'],
+    ['issue.development_label', '有人加上开发标签'],
+    ['review.published.issue', 'Issue 检视发布（可能开始开发）'],
+  ]],
+  ['PR 事件', [
+    ['pull_request.opened', 'PR 打开或 Ready for review'],
+    ['pull_request.synchronize', 'PR 推送新提交'],
+    ['pull_request.updated', 'PR 修改、讨论或检视'],
+    ['pull_request.mention', 'PR 评论提到 bot'],
+    ['pull_request.checks_failed', '他人 PR 检查失败分析'],
+    ['review.published.pr', 'bot PR 检视发布（可能修订 PR）'],
+  ]],
+  ['CI 与 Actions 事件', [
+    ['actions.run_failed', '接收默认分支和版本标签的 Actions 失败事件'],
+  ]],
+];
+const projectEventCaptions = projectEventGroups.flatMap(([, items]) => items);
 
 const projectTriggerError = err => {
   const code = err.code || /· (\w+)$/.exec(err.message)?.[1];
@@ -9,7 +27,7 @@ const projectTriggerError = err => {
     : code === 'invalid_event_filters' ? '事件开关或标签无效：标签最多 50 个字符，最多 30 个。' : readErrorText(err);
 };
 
-// Cohesive single PATCH /policy card combining capability ceiling, QA gate, auto-merge policy, and direct branch writes (#1555).
+// Cohesive single PATCH /policy card combining capability ceiling, QA gate, auto-merge policy, and direct branch writes.
 function projectPermissionsPolicyForm(save, editable) {
   const target = current, policy = target.policy;
   const savedCeiling = projectCeilingOf(policy);
@@ -70,13 +88,12 @@ function projectPermissionsPolicyForm(save, editable) {
   formCard.settingForm.addEventListener('change', event => {
     if (event.target?.name === 'capability_ceiling') syncMergeHint(event.target.value);
   });
-  // Sync hint with restored draft if any.
   syncMergeHint(formCard.settingForm.elements.capability_ceiling.value || savedCeiling);
   return formCard;
 }
 
-// Asynchronous holder for event intake inside「自动化与权限」; keeps policy cards usable even if /manager read fails.
-function projectEventsContainer() {
+// Asynchronous holder for event intake inside「基本与自动化」; mounts into the unified save bar once loaded.
+function projectEventsContainer(onMounted = null) {
   const target = current, id = target.id, token = renderToken, holder = element('div', '', 'project-events-host');
   const message = element('p', '', 'view-error'); message.setAttribute('role', 'alert');
   const live = () => current === target && renderToken === token && current.section === 'basic' && holder.isConnected;
@@ -84,8 +101,10 @@ function projectEventsContainer() {
     try {
       const { manager } = await api(`/api/repositories/${id}/manager`);
       if (!live()) return;
-      holder.replaceChildren(projectEventFiltersCard(manager, target, live), message);
+      const cardNode = projectEventFiltersCard(manager, target);
+      holder.replaceChildren(cardNode, message);
       message.textContent = '';
+      onMounted?.(cardNode);
       target.eventsAnchor?.(); target.eventsAnchor = null;
     } catch (err) {
       if (!live()) return;
@@ -99,33 +118,48 @@ function projectEventsContainer() {
   return holder;
 }
 
-function projectEventFiltersCard(manager, target, live) {
-  const id = target.id, editable = target.canConfigure !== false;
-  const section = card('监听的事件来源'), form = document.createElement('form'), message = element('p', '', 'view-error'), events = manager.events;
-  section.dataset.overviewAnchor = 'project-events'; form.className = 'project-form'; message.setAttribute('role', 'alert');
-  section.append(note(`草稿、已关闭对象、bot 自身内容与仓库外评论不触发自动处理；关闭的来源不产生分派调用。提及名称：${manager.mention_names.map(name => '@' + name).join('、') || '（已关闭）'}。`));
-  section.append(note('Actions 失败事件会随 Webhook 接收并每 10 分钟补扫默认分支与版本标签失败；「他人 PR 检查失败分析」聚合分析他人开放非草稿 PR 的失败检查并仅回复建议。开启来源不会扩大 GitHub 写权限。'));
-  const fields = document.createElement('fieldset'); fields.disabled = !editable;
-  const boxes = element('div', '', 'manager-events');
-  for (const [key, caption] of projectEventCaptions) boxes.append(checkbox('event:' + key, events[key], caption));
-  const labels = (key, caption) => field(caption, input(key, events[key].join(', '), { placeholder: '逗号分隔；留空不监听' }));
-  const submit = element('button', '保存事件开关'), buttons = element('div', '', 'actions form-actions'); submit.type = 'submit';
-  if (editable) buttons.append(submit);
+function projectEventFiltersCard(manager, target) {
+  const id = target.id, editable = target.canConfigure !== false, events = manager.events;
+  const groupsWrap = element('div', '', 'manager-event-groups');
+  for (const [groupTitle, items] of projectEventGroups) {
+    const group = element('section', '', 'manager-event-group');
+    group.append(element('h4', groupTitle));
+    const boxes = element('div', '', 'manager-events');
+    for (const [key, caption] of items) boxes.append(checkbox('event:' + key, events[key], caption));
+    group.append(boxes);
+    groupsWrap.append(group);
+  }
+  const labelGrid = element('div', '', 'field-grid');
+  labelGrid.append(
+    field('有人给 Issue 加上这些标签时', input('issue.labels', events['issue.labels'].join(', '), { placeholder: '逗号分隔；留空不监听' })),
+    field('有人给 PR 加上这些标签时', input('pull_request.labels', events['pull_request.labels'].join(', '), { placeholder: '逗号分隔；留空不监听' })),
+  );
   const status = element('p', '', 'muted'); status.dataset.actionsStatus = '';
   status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite'); status.setAttribute('aria-atomic', 'true');
   const policy = element('p', '', 'muted'); policy.dataset.actionsPolicy = ''; policy.hidden = true;
-  if (target.policy.actions_failures_enabled) showActionsFailureStatus(status, target.actionsFailures, target.actionsFailuresRead, policy); else status.textContent = '未开启。';
-  fields.append(boxes, labels('issue.labels', '有人给 Issue 加上这些标签时'), labels('pull_request.labels', '有人给 PR 加上这些标签时'));
-  form.append(fields, status, policy, message, buttons);
-  form.addEventListener('submit', async event => {
-    event.preventDefault(); if (!editable || !live()) return; submit.disabled = true; message.textContent = '';
+  if (target.policy.actions_failures_enabled) showActionsFailureStatus(status, target.actionsFailures, target.actionsFailuresRead, policy);
+  else status.textContent = 'Actions 失败补扫：未开启。';
+
+  const section = settingsForm('监听的事件来源', [
+    note(`草稿、已关闭对象、bot 自身内容与仓库外评论不触发自动处理；关闭的来源不产生分派调用。当前 @ 提及名称：${manager.mention_names.map(name => '@' + name).join('、') || '（已关闭）'}。`),
+    note('Actions 失败事件会随 Webhook 接收并每 10 分钟补扫默认分支与版本标签失败；「他人 PR 检查失败分析」仅回复建议。开启来源不会扩大 GitHub 写权限。'),
+    groupsWrap,
+    labelGrid,
+    status,
+    policy,
+  ], async form => {
     const list = key => form.elements[key].value.split(',').map(label => label.trim()).filter(Boolean);
     const value = Object.fromEntries(projectEventCaptions.map(([key]) => [key, form.elements['event:' + key].checked]));
     try {
-      await api(`/api/repositories/${id}/manager`, 'PUT', { expected_revision: manager.prompt.revision, events: { ...value, 'issue.labels': list('issue.labels'), 'pull_request.labels': list('pull_request.labels') } });
-      if (live()) await reloadWith('已保存事件开关');
-    } catch (err) { if (live()) message.textContent = projectTriggerError(err); }
-    finally { if (live()) submit.disabled = false; }
-  });
-  section.append(form); return section;
+      await api(`/api/repositories/${id}/manager`, 'PUT', {
+        expected_revision: manager.prompt.revision,
+        events: { ...value, 'issue.labels': list('issue.labels'), 'pull_request.labels': list('pull_request.labels') },
+      });
+      return '已保存事件开关';
+    } catch (err) {
+      throw new Error(projectTriggerError(err));
+    }
+  }, { editable, draftKey: 'event-filters', hideActions: editable });
+  section.dataset.overviewAnchor = 'project-events';
+  return section;
 }

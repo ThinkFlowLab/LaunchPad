@@ -189,7 +189,7 @@ test('系统超级管理员在全局设置向导启用 GitHub 登录，密钥不
     await page.goto(f.h.admin); await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.locator('#tabs').getByRole('button', { name: '系统初始化', exact: true })).toHaveCount(0);
-    await page.getByRole('link', { name: '全局设置', exact: true }).click();
+    await page.getByRole('link', { name: '系统设置', exact: true }).click();
     await page.getByTestId('settings-rerun-onboarding').click();
     await page.getByRole('button', { name: '3. GitHub 登录', exact: true }).click();
     await expect(page).toHaveURL(/#\/settings\/onboarding\/2$/);
@@ -220,16 +220,18 @@ test('系统超级管理员在全局设置向导启用 GitHub 登录，密钥不
     await page.locator('#console-account').click(); await page.locator('#console-account-menu').getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByRole('link', { name: '使用 GitHub 登录', exact: true }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接', exact: true })).toBeVisible();
-    await expect(page.locator('#tabs').getByRole('link', { name: '全局设置', exact: true })).toBeHidden();
+    await expect(page.locator('#tabs').getByRole('link', { name: '全局设置', exact: true })).toHaveCount(0);
     await page.goto(f.h.admin + '/#/settings/onboarding/2');
-    await expect(page.locator('#settings-panel')).toBeHidden();
+    await expect(page.getByTestId('settings-forbidden')).toBeVisible();
+    await expect(page.locator('#onboarding-panel')).toBeHidden();
     expect(await page.evaluate(async () => (await fetch('/api/onboarding')).status)).toBe(403);
     // A separately delegated local project/organization administrator is equally unable to configure OAuth.
     const memberPassword = testPassword(); await f.admin('/api/users', 'POST', { username: 'scoped-admin', password: memberPassword, organization_ids: ['10'] });
     const context = await browser.newContext(), member = await context.newPage();
     await member.goto(f.h.admin + '/#/settings/onboarding/2'); await member.getByLabel('用户名', { exact: true }).fill('scoped-admin');
     await member.getByLabel('密码', { exact: true }).fill(memberPassword); await member.getByRole('button', { name: '登录', exact: true }).click();
-    await expect(member.locator('#settings-panel')).toBeHidden(); await context.close();
+    await expect(member.getByTestId('settings-forbidden')).toBeVisible();
+    await expect(member.locator('#onboarding-panel')).toBeHidden(); await context.close();
     await page.locator('#console-account').click(); await page.locator('#console-account-menu').getByRole('button', { name: '退出登录', exact: true }).click();
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
