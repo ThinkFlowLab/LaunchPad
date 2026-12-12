@@ -44,8 +44,8 @@ function skillCandidateErrorText(err) {
 
 const SKILL_CANDIDATE_STATUS_LABELS = {
   draft: '草稿',
-  evaluating: '评测中（预留）',
-  promoted: '已晋升（预留）',
+  evaluating: '评测中',
+  promoted: '已晋升',
   rejected: '已拒绝',
 };
 const SKILL_CANDIDATE_STATUSES = Object.keys(SKILL_CANDIDATE_STATUS_LABELS);
