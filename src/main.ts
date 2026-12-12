@@ -17,6 +17,7 @@ import { resolveBoardCooldownMs, resolveBoardReconcileMs } from './public-board/
 import { ReleaseService } from './releases/service.js';
 import { ActionsFailures } from './actions/service.js';
 import { ActionsScheduleGuard } from './actions/schedule-guard.js';
+import { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { GitHubLogin } from './identity/github-login.js';
 import { GitHubRefresh } from './identity/github-refresh.js';
 import { deploymentBoardOrigin, deploymentOrigin, loginCallbackPath } from './onboarding/public-url.js';
@@ -155,6 +156,7 @@ const integrations = new IntegrationChecker(store, process.env.BOT_GITHUB_API_UR
 const releases = new ReleaseService(store, process.env.BOT_GITHUB_API_URL); releases.start();
 const actionsFailures = new ActionsFailures(store, process.env.BOT_GITHUB_API_URL); actionsFailures.start();
 const actionsScheduleGuard = new ActionsScheduleGuard(store, { apiUrl: process.env.BOT_GITHUB_API_URL, gitCache }); actionsScheduleGuard.start();
+const prMetricsBackfill = new PrMetricsBackfillWorker(store, { apiUrl: process.env.BOT_GITHUB_API_URL }); prMetricsBackfill.start();
 // Logs a blocked event loop with the requests in flight, and slow requests (see core/stalls.ts).
 const stalls = new StallMonitor(); stalls.start();
 // Cleanup by days (#671): daily, from ten minutes after the start.
@@ -206,7 +208,7 @@ const agentToolsAuto = new AgentToolsAutoInstaller(agentTools, {
   },
 });
 const { server } = createControlPlane({ store, staticDirectory: resolve(import.meta.dirname, '../static'),
-  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards, actionsScheduleGuard,
+  secureCookies: process.env.BOT_COOKIE_SECURE === 'true', publicOrigin, publicBoardOrigin, projects, engine, installations, external, onboarding, integrations, releases, boards, actionsScheduleGuard, prMetricsBackfill,
   imageTag: process.env.BOT_IMAGE_TAG, githubUrl: process.env.BOT_GITHUB_API_URL, githubLogin, stalls, storage, agentTools, projectTools,
   cluster: manager, syncOptions: { tokens: syncTokens },
   // The thresholds are configuration, not magic numbers: who operates the deployment sets what it tolerates (#771).
@@ -283,7 +285,7 @@ function shutdown(forceExit: ReturnType<typeof setTimeout>) {
   forceConnections.unref?.();
   server.close(async () => {
     clearTimeout(forceConnections);
-    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), migration.stop(), vacuum.stop(), retention.stop(), store.trajectories.stopSweep()]);
+    const settled = await Promise.allSettled([modelGatewayServer?.close(), projectTools.stop(), agentToolsAuto.stop(), storage.stop(), githubRefresh.close(), modelCatalog(store).close(), installations.close(), engine.close(), external.forwarder.close(), releases.close(), boards.close(), actionsFailures.close(), actionsScheduleGuard.close(), prMetricsBackfill.close(), migration.stop(), vacuum.stop(), retention.stop(), store.trajectories.stopSweep()]);
     for (const entry of settled) if (entry.status === 'rejected') console.error('[bot] shutdown step failed:', entry.reason);
     try { await store.closeAsync(); } catch (error) { console.error('[bot] store close failed:', error); }
     clearTimeout(forceExit);

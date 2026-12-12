@@ -39,8 +39,10 @@
 | `manual` | 控制台手工录入 | 录入时提供 |
 | `task_history` | 从一条已完成任务导入 | **必须由人补充**：平台记录"发生了什么"，不记录"应该发生什么" |
 | `failure` | 从失败簇生成（后续版本） | 人工校验后补充 |
+| `outcome` | 从默认分支合入满 30 天无异常的安全 PR 挖掘的正样本对照题 | 挖掘器按合入时间与结果自动生成标准确定性 `checks` 契约 |
+| `outcome_escape` | 从已确认的历史故障（回滚、回归修复、事故、定时回归失守）挖掘的负样本题 | 挖掘器基于故障类型与归因自动生成标准确定性 `checks` 契约 |
 
-导入只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。
+导入历史任务只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。历史交付故障挖掘器（`src/eval/outcome-miner.ts`）则由超管经 `POST /api/eval/outcome-mining/import` 显式触发，读取 `pr_lifecycle_metrics` 与 `pr_outcome_attributions` 中确定性或人工确认的故障（严格排除未确认推断与已驳回记录）以及合入满 30 天无故障的安全 PR（支持确定性分层抽样），按 `merged_at` 严格单调划分 `train` / `validation` / `test` 三切分（杜绝未来信息泄漏至训练集），经 `evalChecks` 校验后写入私有 `expected`；旧库通过幂等 SQLite 表重建迁移安全放宽 `eval_tasks.source` 约束（全程保留外键与全部现有数据），响应严格仅返回 `EvalTaskSummary[]`（零 `expected` 泄漏），且生产 `model_requests` 与 `eval_run_usage` 零写入。
 
 ## HTTP API
 
@@ -54,6 +56,7 @@
 | `GET /api/eval/sets/:id/tasks?split=&status=` | 列出题目（不含 `expected`） |
 | `POST /api/eval/sets/:id/tasks` | 新建题目 |
 | `POST /api/eval/tasks/import` | 从 `tasks` 导入一条题目 |
+| `POST /api/eval/outcome-mining/import` | 从 PR 交付质量台账挖掘历史故障负样本（`outcome_escape`）与安全 PR 对照正样本（`outcome`），按合入时间严格单调切分入 `train`/`validation`/`test`（仅返回 `EvalTaskSummary[]`，不含 `expected`） |
 | `PATCH /api/eval/tasks/:id` | 修订题面、标题、上下文、标签与 `expected`；题面变化会重算 `task_key`，切分不可改 |
 | `GET /api/eval/tasks/:id` | 读取题目详情（含 `expected`） |
 | `POST /api/eval/tasks/:id/retire` | 退役题目（保留历史，不再计入活跃题数） |

@@ -272,11 +272,27 @@ function renderWorkbenchDecisionCard(item, { showProject = false, canWriteTasks 
 
 function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3' } = {}) {
   const isCiFailed = item.review_tier === 'ci_failed';
-  const card = element('article', '', `wb-item-card wb-review-card${isCiFailed ? ' is-ci-failed' : ''}${!item.is_bot_pr ? ' is-human-pr' : ''}`);
+  const card = element(
+    'article',
+    '',
+    `wb-item-card wb-review-card${isCiFailed ? ' is-ci-failed' : ''}${!item.is_bot_pr ? ' is-human-pr' : ''}${item.high_risk_stale ? ' is-high-risk-stale' : ''}${item.has_conflict ? ' is-conflicted' : ''}`,
+  );
   card.dataset.reviewPr = `${item.repository_id}:${item.number}`;
   card.dataset.reviewKind = item.is_bot_pr ? 'bot' : 'human';
 
   const meta = element('div', '', 'wb-card-meta');
+  if (item.high_risk_stale) {
+    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    meta.append(hrBadge);
+  } else if (item.is_high_risk) {
+    const hrBadge = badge('高风险敏感', 'warning');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    meta.append(hrBadge);
+  }
+  if (item.has_conflict) {
+    meta.append(badge('有合并冲突', 'danger'));
+  }
   if (item.is_bot_pr) meta.append(badge('Bot PR', 'info'));
   else meta.append(badge('人类 PR · AI 已检视', 'success'));
 
@@ -328,6 +344,9 @@ function renderWorkbenchReviewCard(item, { showProject = false, headingTag = 'h3
   }
   if (subParts.length) {
     card.append(element('p', subParts.join(' · '), 'wb-card-context'));
+  }
+  if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) {
+    card.append(element('p', `高风险范围：${item.high_risk_reasons.slice(0, 2).join('；')}`, 'wb-card-risk-note'));
   }
 
   const summaryText = item.is_bot_pr
@@ -536,6 +555,40 @@ function createCollaborationWorkbenchController({
       makeStripPill('系统异常', String(counts.blockers ?? 0), (counts.blockers ?? 0) > 0 ? 'is-danger' : '', 'workbench-section-blockers', true),
     );
     root.append(strip);
+
+    // Real-time Delivery Guardrails Strip (Main CI Red Duration + High-Risk PR Stale >24h + Open Conflict Ratio)
+    if (data.delivery_guardrails) {
+      const dg = data.delivery_guardrails;
+      const mc = dg.main_ci || {};
+      const hr = dg.high_risk_stale || {};
+      const cf = dg.open_conflicts || {};
+      const guardBar = element('div', '', 'wb-guardrail-strip');
+      guardBar.dataset.testid = 'workbench-delivery-guardrails';
+
+      const makeGuardLink = (href, label, value, toneClass, testId) => {
+        const a = element('a', '', `wb-guard-pill${toneClass ? ' ' + toneClass : ''}`);
+        a.href = href;
+        a.dataset.testid = testId;
+        a.append(element('span', label, 'wb-guard-label'), element('strong', value, 'wb-guard-value'));
+        return a;
+      };
+
+      const ciTone = mc.breached ? 'is-danger' : mc.status === 'broken' ? 'is-warning' : mc.status === 'healthy' ? 'is-success' : '';
+      const ciVal = mc.status === 'broken'
+        ? `红灯 ${mc.red_duration_hours}h${mc.breached ? ` (>${mc.sla_hours}h)` : ''}`
+        : mc.status === 'healthy' ? '绿灯正常' : '暂无记录';
+      const hrTone = hr.breached ? 'is-danger' : '';
+      const hrVal = hr.breached ? `${hr.count} 个滞留告警` : '0 个';
+      const cfTone = cf.breached ? 'is-danger' : (cf.conflicted_count > 0 ? 'is-warning' : '');
+      const cfVal = `${cf.conflict_ratio_pct ?? 0}% (${cf.conflicted_count ?? 0}/${cf.open_non_draft_count ?? 0})`;
+
+      guardBar.append(
+        makeGuardLink(`#/projects/${repositoryId}/overview/health`, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci'),
+        makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=high_risk_stale`, `高风险 PR 滞留 >${hr.sla_hours || 24}h`, hrVal, hrTone, 'wb-guard-high-risk'),
+        makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=conflicted`, '开放 PR 冲突占比', cfVal, cfTone, 'wb-guard-conflicts'),
+      );
+      root.append(guardBar);
+    }
 
     // Top 2-column Action Grid: ① Decision Needed + ② Human Review PRs
     const actionGrid = element('div', '', 'wb-action-grid');

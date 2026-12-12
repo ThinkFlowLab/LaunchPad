@@ -6,6 +6,7 @@ import { stop, TaskError, type Redactor } from '../agent/common.js';
 import { randomId } from '../core/security.js';
 import { defaultManagerPrompt, effectiveManagerPrompt } from '../dispatch/settings.js';
 import { registerEventWork } from '../tasks/event-adapters.js';
+import { getRepositoryDeliverySnapshot } from '../pr-metrics/snapshot.js';
 import {
   CARETAKING_DIMENSIONS,
   CARETAKING_RUN_SCHEMA,
@@ -334,6 +335,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       last_run_id: row.last_run_id,
     }));
 
+    const deliverySnap = getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs });
     const objectiveSignals: CaretakingObjectiveSignals = {
       commits_since_last: commitsSinceLast,
       hotspots_30d: [],
@@ -341,6 +343,32 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       open_issues: openIssuesOnly.length,
       open_prs: openPrsCount,
       stale_issues_30d: staleIssues30d,
+      delivery_health: {
+        health_status: deliverySnap.health_status,
+        breaches: deliverySnap.breaches,
+        quality: deliverySnap.quality,
+        velocity: deliverySnap.velocity,
+        nightly: {
+          breached_count: deliverySnap.nightly.breached_count,
+          workflows: deliverySnap.nightly.workflows.map(w => ({
+            workflow_path: w.workflow_path,
+            workflow_name: w.workflow_name,
+            pass_rate_7d: w.pass_rate_7d,
+            consecutive_failures: w.consecutive_failures,
+            distinct_days_7d: w.distinct_days_7d,
+            hours_since_last_run: w.hours_since_last_run,
+            breached: w.breached,
+          })),
+        },
+        release: deliverySnap.release,
+        guardrails: {
+          high_risk_stale_count: deliverySnap.guardrails.high_risk_stale.count,
+          open_conflict_ratio_pct: deliverySnap.guardrails.open_conflicts.conflict_ratio_pct,
+          main_ci_status: deliverySnap.guardrails.main_ci.status,
+          main_ci_red_hours: deliverySnap.guardrails.main_ci.red_duration_hours,
+        },
+        formal_approval: deliverySnap.formal_approval,
+      },
     };
 
     const previousScores: Partial<Record<CaretakingDimensionKey, number | null>> | null = previousSnapshot

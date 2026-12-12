@@ -55,6 +55,12 @@ import {
   runCaretakingManagementQuery,
 } from '../caretaking/management.js';
 import {
+  PR_METRICS_MANAGEMENT_COMMAND_SET,
+  PR_METRICS_MANAGEMENT_QUERY_SET,
+  executePrMetricsManagementCommand,
+  runPrMetricsManagementQuery,
+} from '../pr-metrics/management.js';
+import {
   EVENT_TRIGGER_MANAGEMENT_COMMAND_SET,
   EVENT_TRIGGER_MANAGEMENT_QUERY_SET,
   executeEventTriggerManagementCommand,
@@ -217,6 +223,8 @@ export class ManagementService {
       board_task_data_rules:this.store.hasTable('public_board_task_data_rules')?this.store.all('SELECT id,updated_at FROM public_board_task_data_rules WHERE repository_id=? ORDER BY id',target.project_id):[],
       board_extensions:this.store.hasTable('public_board_extensions')?this.store.all('SELECT slug,revision FROM public_board_extensions WHERE repository_id=? ORDER BY slug',target.project_id):[],
       caretaking_settings:this.store.hasTable('project_caretaking_settings')?this.store.get('SELECT revision,goals_revision FROM project_caretaking_settings WHERE repository_id=?',target.project_id):null,
+      pr_metrics_settings:this.store.hasTable('repository_delivery_health')?this.store.get('SELECT default_branch,release_cadence_days,next_planned_release_at,merge_p90_target_hours,conflict_ratio_target_pct,high_risk_sla_hours,main_ci_red_sla_hours,high_risk_patterns FROM repository_delivery_health WHERE repository_id=?',target.project_id):null,
+      pr_metrics_nightly:this.store.hasTable('repository_nightly_health')?this.store.all('SELECT workflow_path,workflow_name,is_primary,enabled FROM repository_nightly_health WHERE repository_id=? ORDER BY workflow_path',target.project_id):[],
       sources:this.store.get('SELECT sha,files FROM repository_rule_sources WHERE repository_id=?',target.project_id),
       models:this.store.all(`SELECT id,version,model_name,api_url,api_key FROM models WHERE repository_id=? OR (repository_id IS NULL AND (models.restricted=0 OR EXISTS
         (SELECT 1 FROM model_projects WHERE model_id=models.id AND repository_id=?))) ORDER BY id`,target.project_id,target.project_id)});
@@ -267,6 +275,7 @@ export class ManagementService {
       return;
     }
     if(CARETAKING_METADATA_COMMAND_SET.has(operation))return;
+    if(PR_METRICS_MANAGEMENT_COMMAND_SET.has(operation))return;
     if(operation==='actions_schedule_guard.update')return;
     if(environmentOperations.has(operation)){
       if(!this.computer)fail(503,'manager_not_configured');
@@ -373,6 +382,10 @@ export class ManagementService {
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
       this.scope(actor,target.project_id,'tasks.read');
       return traceClean(runCaretakingManagementQuery(this.store,actor,operation,target.project_id,args,this.revision({project_id:target.project_id})));
+    }
+    if(PR_METRICS_MANAGEMENT_QUERY_SET.has(operation)){
+      const rev = target.project_id && target.project_id !== 'platform' ? this.revision({ project_id: target.project_id }) : undefined;
+      return traceClean(runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
     }
     if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
@@ -546,6 +559,22 @@ export class ManagementService {
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
           const result=executeCaretakingManagementCommand(
+            this.store,
+            actor,
+            command.operation,
+            command.target.project_id,
+            command.arguments,
+          );
+          this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
+        }catch(error){
+          this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
+        }
+      }else if(PR_METRICS_MANAGEMENT_COMMAND_SET.has(command.operation)){
+        this.expectRevision(command.target,command.expected_revision);
+        this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
+        const repoRedactor=configuredRedactor(this.store,command.target.project_id);
+        try{
+          const result=executePrMetricsManagementCommand(
             this.store,
             actor,
             command.operation,

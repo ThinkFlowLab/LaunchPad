@@ -5,6 +5,7 @@ import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import { synthesizeHumanDecision } from './decision.js';
+import { readDeliveryHealthRow, safeJsonArray } from '../pr-metrics/storage.js';
 
 export type PrProgressStatus =
   | 'needs_attention'
@@ -613,6 +614,8 @@ export interface BoardPrsListQuery {
   statusFilter: string;
   includeClosed: boolean;
   botOnly: boolean;
+  highRiskStaleOnly?: boolean;
+  conflictedOnly?: boolean;
   q: string;
   limit: number;
   offset: number;
@@ -638,6 +641,14 @@ function parseBoardPrsList(store: Store, user: Actor, url: URL): BoardPrsListQue
   if (rawBotOnly && !['0', '1', 'true', 'false'].includes(rawBotOnly)) fail(400, 'invalid_bot_only');
   const botOnly = rawBotOnly === '1' || rawBotOnly === 'true';
 
+  const rawHighRiskStale = url.searchParams.get('high_risk_stale')?.trim() || '';
+  if (rawHighRiskStale && !['0', '1', 'true', 'false'].includes(rawHighRiskStale)) fail(400, 'invalid_high_risk_stale');
+  const highRiskStaleOnly = rawHighRiskStale === '1' || rawHighRiskStale === 'true';
+
+  const rawConflicted = url.searchParams.get('conflicted')?.trim() || '';
+  if (rawConflicted && !['0', '1', 'true', 'false'].includes(rawConflicted)) fail(400, 'invalid_conflicted');
+  const conflictedOnly = rawConflicted === '1' || rawConflicted === 'true';
+
   const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
   const limit = Number(url.searchParams.get('limit') || 20);
   const offset = Number(url.searchParams.get('offset') || 0);
@@ -645,7 +656,7 @@ function parseBoardPrsList(store: Store, user: Actor, url: URL): BoardPrsListQue
     fail(400, 'invalid_pagination');
   }
   const access = scope(user, 'o.repository_id');
-  return { accessSql: access.sql, accessArgs: access.args, repoId, statusFilter, includeClosed, botOnly, q, limit, offset };
+  return { accessSql: access.sql, accessArgs: access.args, repoId, statusFilter, includeClosed, botOnly, highRiskStaleOnly, conflictedOnly, q, limit, offset };
 }
 
 export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): Json {
@@ -675,10 +686,57 @@ export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): J
       ...args,
     );
 
+    // Supplement open PRs discovered via backfill in pr_lifecycle_metrics when not yet in board_objects
+    const metricByKey = new Map<string, Row>();
+    const slaByRepo = new Map<string, number>();
+    const nowMs = Date.now();
+    if (store.hasTable('pr_lifecycle_metrics')) {
+      const mAccessSql = input.accessSql.replace(/\bo\.repository_id\b/g, 'm.repository_id');
+      const mClauses: string[] = [mAccessSql];
+      const mArgs: (string | number)[] = [...input.accessArgs];
+      if (input.repoId) { mClauses.push('m.repository_id=?'); mArgs.push(input.repoId); }
+      if (!input.includeClosed) mClauses.push("m.state='open'");
+      if (input.q) {
+        const numMatch = /^#?([1-9]\d*)$/.exec(input.q);
+        const pattern = '%' + input.q.replace(/[\\%_]/g, '\\$&') + '%';
+        if (numMatch && Number.isSafeInteger(Number(numMatch[1]))) {
+          mClauses.push("(m.pr_number=? OR m.title LIKE ? ESCAPE '\\')");
+          mArgs.push(Number(numMatch[1]), pattern);
+        } else {
+          mClauses.push("m.title LIKE ? ESCAPE '\\'");
+          mArgs.push(pattern);
+        }
+      }
+      const metricRows = store.all(
+        `SELECT m.*, r.full_name
+         FROM pr_lifecycle_metrics m
+         JOIN repositories r ON r.id = m.repository_id
+         WHERE ${mClauses.join(' AND ')}`,
+        ...mArgs,
+      );
+      const seenKeys = new Set(objects.map(o => `${o.repository_id}:${o.object_number}`));
+      for (const m of metricRows) {
+        const key = `${m.repository_id}:${m.pr_number}`;
+        metricByKey.set(key, m);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          objects.push({
+            repository_id: m.repository_id,
+            object_number: m.pr_number,
+            title: m.title,
+            github_state: m.state === 'open' ? 'open' : 'closed',
+            draft: m.is_draft,
+            last_seen: m.updated_at || m.created_at,
+            full_name: m.full_name,
+          });
+        }
+      }
+    }
+
     const maps = loadPrContextMaps(store, objects);
-    const allDerived = objects.map(obj => {
+    const allDerived = objects.map((obj): Json => {
       const key = `${obj.repository_id}:${obj.object_number}`;
-      return derivePrRow(
+      const derived = derivePrRow(
         obj,
         maps.latestReview.get(key),
         maps.latestDev.get(key),
@@ -687,6 +745,56 @@ export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): J
         maps.latestReviewDispatch.get(key),
         maps.latestIntakeDispatch.get(key),
       );
+      const metric = metricByKey.get(key);
+      if (metric) {
+        const repoIdStr = String(obj.repository_id);
+        let slaHours = slaByRepo.get(repoIdStr);
+        if (slaHours === undefined) {
+          slaHours = readDeliveryHealthRow(store, repoIdStr).high_risk_sla_hours;
+          slaByRepo.set(repoIdStr, slaHours);
+        }
+        const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
+          ? metric.ready_for_review_at
+          : String(metric.created_at || '');
+        const readyMs = Date.parse(readyIso);
+        const endMs = String(metric.state) === 'open'
+          ? nowMs
+          : Date.parse(String(metric.merged_at || metric.closed_at || metric.updated_at || readyIso));
+        const ageHours = Number.isFinite(readyMs) && Number.isFinite(endMs)
+          ? Number(Math.max(0, (endMs - readyMs) / 3_600_000).toFixed(1))
+          : 0;
+        const isHighRisk = Number(metric.is_high_risk) === 1;
+        const isOpenNonDraft = String(metric.state) === 'open' && Number(metric.is_draft) === 0;
+        const mergeableState = String(metric.mergeable_state || 'unknown');
+        const hasConflict = isOpenNonDraft && mergeableState === 'dirty';
+        const highRiskStale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
+        return {
+          ...derived,
+          is_high_risk: isHighRisk,
+          high_risk_stale: highRiskStale,
+          high_risk_sla_hours: slaHours,
+          high_risk_reasons: safeJsonArray(metric.high_risk_reasons),
+          age_hours: ageHours,
+          mergeable_state: mergeableState,
+          has_conflict: hasConflict,
+          target_is_default_branch: Number(metric.target_is_default_branch) === 1,
+          formal_non_author_approved: Number(metric.formal_non_author_approved) === 1,
+          reverted_by_pr_number: metric.reverted_by_pr_number == null ? null : Number(metric.reverted_by_pr_number),
+        };
+      }
+      return {
+        ...derived,
+        is_high_risk: false,
+        high_risk_stale: false,
+        high_risk_sla_hours: null,
+        high_risk_reasons: [],
+        age_hours: null,
+        mergeable_state: 'unknown',
+        has_conflict: false,
+        target_is_default_branch: true,
+        formal_non_author_approved: false,
+        reverted_by_pr_number: null,
+      };
     });
 
     const botScoped = input.botOnly ? allDerived.filter(item => item.is_bot_pr === true) : allDerived;
@@ -700,6 +808,8 @@ export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): J
       draft: 0,
       pending: 0,
       bot_pr: allDerived.filter(item => item.is_bot_pr === true).length,
+      high_risk_stale: botScoped.filter(item => item.high_risk_stale === true).length,
+      conflicted: botScoped.filter(item => item.has_conflict === true).length,
     };
     for (const item of botScoped) {
       const st = String(item.status) as PrProgressStatus;
@@ -708,7 +818,9 @@ export function queryBoardPrsList(store: ReadStore, input: BoardPrsListQuery): J
     }
 
     botScoped.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
-    const filtered = input.statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === input.statusFilter);
+    let filtered = input.statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === input.statusFilter);
+    if (input.highRiskStaleOnly) filtered = filtered.filter(item => item.high_risk_stale === true);
+    if (input.conflictedOnly) filtered = filtered.filter(item => item.has_conflict === true);
     const page = filtered.slice(input.offset, input.offset + input.limit);
 
     return {

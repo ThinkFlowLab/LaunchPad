@@ -11,6 +11,7 @@ import { eventFilters } from '../dispatch/settings.js';
 import { roleConfiguration } from '../roles/definition.js';
 import { taskPermissions } from '../tasks/configuration.js';
 import { isDequeuedCheckFailureReason, isMergeGroupRunFresh, parseMergeQueueBranch } from './merge-queue.js';
+import { syncOpenPrMergeableState } from '../pr-metrics/collector.js';
 import {
   cleanupDueBotPrBranches,
   computeBotPrBranchCleanupPlan,
@@ -3599,6 +3600,9 @@ interface BotPrSnapshot {
   headSha: string | null;
   baseRef: string | null;
   baseTip: string | null;
+  state: string | null;
+  isDraft: boolean;
+  mergeable: string | null;
   // Completed check suites on the head that did not pass: failed, timed out, never started (startup_failure, which has
   // no check run), or cancelled or awaiting action after some of their check runs failed.
   unpassedSuites: number;
@@ -3652,6 +3656,9 @@ async function readBotPrSnapshots(github: GitHub, numbers: number[]): Promise<{ 
         headSha,
         baseRef,
         baseTip,
+        state: typeof node.state === 'string' ? node.state : null,
+        isDraft: node.isDraft === true,
+        mergeable: typeof node.mergeable === 'string' ? node.mergeable : null,
         unpassedSuites: suites.filter(s => String(s.status) === 'COMPLETED' && !PASSED_SUITE_CONCLUSIONS.has(String(s.conclusion || ''))).length,
       });
     }
@@ -3817,6 +3824,16 @@ async function reconcileOpenBotPullRequestsForRepo(
         // GitHub has no such pull request, or reports nothing new since the last read and the patrol is not due:
         // there is nothing to act on, so nothing is read over REST.
         if (snapshot === null) continue;
+        if (snapshot) {
+          try {
+            syncOpenPrMergeableState(store, repositoryId, prNumber, {
+              mergeable: snapshot.mergeable,
+              isDraft: snapshot.isDraft,
+              state: snapshot.state ?? undefined,
+              headSha: snapshot.headSha,
+            }, nowIso);
+          } catch {}
+        }
         if (snapshot && seen === row.reconcile_fingerprint
           && !patrolDueFor(envChangedFromPatrol || suppressionEnvChanged(snapshot.headSha))) continue;
 
@@ -3826,6 +3843,14 @@ async function reconcileOpenBotPullRequestsForRepo(
         if (!pr || typeof pr !== 'object' || !store.db.open || rateLimited) continue;
         if (!snapshot) seen = `${snapshotDigest(['rest', pr.state, pr.draft === true, pr.mergeable ?? null, pr.head?.ref ?? null, normSha(pr.head?.sha), pr.base?.ref ?? null, normSha(pr.base?.sha), pr.updated_at ?? null])}:unread`;
         syncBotPullRequestState(store, repositoryId, pr, nowIso);
+        try {
+          syncOpenPrMergeableState(store, repositoryId, prNumber, {
+            mergeable: pr.mergeable_state ?? pr.mergeable,
+            isDraft: pr.draft === true,
+            state: pr.merged ? 'merged' : pr.state,
+            headSha: pr.head?.sha ?? null,
+          }, nowIso);
+        } catch {}
         if (pr.state !== 'open' || pr.draft === true) continue;
         const verified = verifiedOwnedOpenBotPr(store, repositoryId, prNumber, pr);
         if (!verified) continue;

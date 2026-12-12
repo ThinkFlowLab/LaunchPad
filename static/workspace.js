@@ -481,6 +481,17 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
   }
   infoCol.append(headLine);
   const sub = element('div', '', 'issue-row-sub');
+  if (item.high_risk_stale) {
+    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  } else if (item.is_high_risk) {
+    const hrBadge = badge('高风险', 'warning');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  }
+  if (item.has_conflict) sub.append(badge('有合并冲突', 'danger'));
+  if (item.reverted_by_pr_number) sub.append(badge(`已被 #${item.reverted_by_pr_number} 回滚`, 'danger'));
   if (item.is_bot_pr) sub.append(badge('Bot PR', 'info'));
   if (item.workflows_touched) sub.append(badge('含 CI 改动', 'warning'));
   if (Number.isSafeInteger(item.diff_files_count)) sub.append(badge(`改 ${item.diff_files_count} 文件`, ''));
@@ -863,8 +874,15 @@ function workspaceOverview() {
     prPills.append(a);
   }
 
+  const initialPrFilter = (() => {
+    const qIdx = String(location.hash || '').indexOf('?');
+    if (qIdx < 0) return '';
+    return new URLSearchParams(String(location.hash).slice(qIdx + 1)).get('filter') || '';
+  })();
   let prSearchQuery = '';
   let prBotOnly = false;
+  let prHighRiskStaleOnly = isPrsView && initialPrFilter === 'high_risk_stale';
+  let prConflictedOnly = isPrsView && initialPrFilter === 'conflicted';
   let prIncludeClosed = false;
   let prSearchTimer = null;
   const prSearchInput = element('input', '', 'workbench-task-search');
@@ -879,6 +897,28 @@ function workspaceOverview() {
       void loadPrs();
     }, 180);
   });
+
+  const prHighRiskCount = element('strong', '0');
+  const prHighRiskBtn = button('', () => {
+    prHighRiskStaleOnly = !prHighRiskStaleOnly;
+    prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
+    prSignature = '';
+    void loadPrs();
+  }, 'quiet workbench-filter-pill');
+  prHighRiskBtn.dataset.prFilter = 'high_risk_stale';
+  prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
+  prHighRiskBtn.append(element('span', '高风险超 24h'), prHighRiskCount);
+
+  const prConflictCount = element('strong', '0');
+  const prConflictBtn = button('', () => {
+    prConflictedOnly = !prConflictedOnly;
+    prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
+    prSignature = '';
+    void loadPrs();
+  }, 'quiet workbench-filter-pill');
+  prConflictBtn.dataset.prFilter = 'conflicted';
+  prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
+  prConflictBtn.append(element('span', '有冲突'), prConflictCount);
 
   const prBotLabel = element('label', '', 'workbench-issue-closed-check');
   const prBotCheck = document.createElement('input');
@@ -903,7 +943,7 @@ function workspaceOverview() {
   prClosedLabel.append(prClosedCheck, document.createTextNode('含已关闭'));
 
   const prControls = element('div', '', 'workbench-issue-controls');
-  prControls.append(prSearchInput, prBotLabel, prClosedLabel);
+  prControls.append(prSearchInput, prHighRiskBtn, prConflictBtn, prBotLabel, prClosedLabel);
 
   const prToolbar = element('div', '', 'workbench-task-toolbar');
   prToolbar.append(prPills, prControls);
@@ -1191,7 +1231,7 @@ function workspaceOverview() {
     const focusedToggle = prRows.contains(document.activeElement) ? document.activeElement.dataset?.prToggle : null;
     if (!latestPrsList.length) {
       prRows.replaceChildren(consoleState(
-        offset ? '本页已没有 PR' : ((prSearchQuery || prBotOnly) ? '没有匹配筛选条件的 PR' : '当前筛选下没有 PR'),
+        offset ? '本页已没有 PR' : ((prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly) ? '没有匹配筛选条件的 PR' : '当前筛选下没有 PR'),
         offset ? 'PR 状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 PR；没有条目不代表仓库没有开放 PR。',
       ));
       return;
@@ -1233,7 +1273,7 @@ function workspaceOverview() {
     const req = ++prReqSeq;
     if (isPrsView) prRows.setAttribute('aria-busy', 'true');
     try {
-      const effectiveOffset = (prSearchQuery || prBotOnly || prIncludeClosed) ? 0 : offset;
+      const effectiveOffset = (prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly || prIncludeClosed) ? 0 : offset;
       const params = new URLSearchParams({
         repository_id: id,
         status: isPrsView ? group : 'all',
@@ -1241,20 +1281,24 @@ function workspaceOverview() {
         offset: isPrsView ? String(effectiveOffset) : '0',
       });
       if (isPrsView && prBotOnly) params.set('bot_only', '1');
+      if (isPrsView && prHighRiskStaleOnly) params.set('high_risk_stale', '1');
+      if (isPrsView && prConflictedOnly) params.set('conflicted', '1');
       if (isPrsView && prIncludeClosed) params.set('include_closed', '1');
       if (isPrsView && prSearchQuery) params.set('q', prSearchQuery);
       const data = await api('/api/board/prs?' + params);
       if (!alive() || req !== prReqSeq) return;
       lastPrs = data.sampled_at;
-      if (!prSearchQuery && !prBotOnly && !prIncludeClosed) prTotalBadge.textContent = String(data.counts?.all ?? '—');
+      if (!prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prTotalBadge.textContent = String(data.counts?.all ?? '—');
       for (const [key, count] of prCounts) count.textContent = String(data.counts?.[key] ?? 0);
+      prHighRiskCount.textContent = String(data.counts?.high_risk_stale ?? 0);
+      prConflictCount.textContent = String(data.counts?.conflicted ?? 0);
       if (!isPrsView) return;
 
       prStatus.classList.remove('view-error');
       prStatus.setAttribute('role', 'status');
       const total = data.total ?? 0;
       const shown = data.prs?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.prs.length} 项 · ` : '';
-      prStatus.textContent = `${total} 个 PR · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0} · 需人工 ${data.counts?.needs_attention ?? 0} · ${shown}更新于 ${timestamp(lastPrs)}`;
+      prStatus.textContent = `${total} 个 PR · 高风险超 24h ${data.counts?.high_risk_stale ?? 0} · 有冲突 ${data.counts?.conflicted ?? 0} · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0} · ${shown}更新于 ${timestamp(lastPrs)}`;
 
       const nextSig = JSON.stringify(data.prs || []);
       if (prSignature !== nextSig || !prRows.childElementCount) {
@@ -1269,7 +1313,7 @@ function workspaceOverview() {
       if (prPaging.dataset.pageKey !== pageKey) {
         prPaging.dataset.pageKey = pageKey; prPaging.replaceChildren();
         if (effectiveOffset) prPaging.append(consoleLink(prAddress(group, Math.max(0, effectiveOffset - prSize)), '上一页'));
-        if (hasNext && !prSearchQuery && !prBotOnly && !prIncludeClosed) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
+        if (hasNext && !prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
       }
     } catch (err) {
       if (!alive() || req !== prReqSeq || revoke(err)) return;

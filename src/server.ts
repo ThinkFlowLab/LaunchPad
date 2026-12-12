@@ -21,6 +21,8 @@ import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
 import { workbenchApi } from './board/workbench.js';
 import { overviewApi } from './caretaking/api.js';
+import { prMetricsApi } from './pr-metrics/api.js';
+import type { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { costsApi } from './metrics/api.js';
 import { acceptWebhook } from './app/webhook.js';
 import { WebhookProcessor, type WebhookProcessorOptions } from './app/webhook-processor.js';
@@ -103,6 +105,7 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   publicBoardOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
   installations?: InstallationSync; external?: ExternalService; onboarding?: Onboarding;
   integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService; actionsScheduleGuard?: ActionsScheduleGuard;
+  prMetricsBackfill?: PrMetricsBackfillWorker;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
   imageTag?: string; boards?: PublicBoards;
   /** Optional JWKS override for GitHub Actions OIDC board data ingest (used in offline tests). */
@@ -758,6 +761,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await boardApi(store, user, method, url, input)
       ?? await workbenchApi(store, user, method, url)
       ?? overviewApi(store, user, method, url, input)
+      ?? prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
       ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))
       ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {
@@ -798,7 +802,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     );
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);

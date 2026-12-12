@@ -182,6 +182,220 @@ function commentStats(records: { comments?: number }[]) {
 }
 
 /**
+ * Cross-repository PR delivery & quality health comparison table for `/dashboard/`.
+ * Consumes strictly sanitized `deliveryHealth` summaries published by the control plane.
+ */
+function DeliveryHealthSnapshotCard({ repos }: { repos: RepoSummary[] }) {
+  const withDelivery = repos.filter((r) => Boolean(r.deliveryHealth))
+  if (withDelivery.length === 0) return null
+
+  const fmtHours = (h: number | null | undefined) => {
+    if (h == null || !Number.isFinite(h)) return '—'
+    return h >= 48 ? `${(h / 24).toFixed(1)}d` : `${h.toFixed(1)}h`
+  }
+
+  return (
+    <Card data-testid='dashboard-delivery-health-snapshot'>
+      <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
+        <div>
+          <CardTitle className='text-base'>跨仓 PR 交付效能与质量健康快照</CardTitle>
+          <p className='mt-1 text-xs text-muted-foreground'>
+            三类核心目标（回滚与回归修复、默认分支合入速度、定时回归与发版）+ 三项实时护栏 + 非作者正式批准占比（仅报数）
+          </p>
+        </div>
+        <Badge variant='outline' className='tabular-nums'>
+          {withDelivery.length} 个仓库
+        </Badge>
+      </CardHeader>
+      <CardContent className='overflow-x-auto'>
+        <table className='w-full min-w-[860px] text-left text-xs'>
+          <thead>
+            <tr className='border-b text-muted-foreground'>
+              <th className='py-2 pr-3 font-medium'>仓库</th>
+              <th className='py-2 pr-3 font-medium'>状态</th>
+              <th className='py-2 pr-3 font-medium'>7d 合入 / P50 / P90</th>
+              <th className='py-2 pr-3 font-medium'>7d / 30d 回滚与修复</th>
+              <th className='py-2 pr-3 font-medium'>高风险 &gt;24h</th>
+              <th className='py-2 pr-3 font-medium'>开放冲突</th>
+              <th className='py-2 pr-3 font-medium'>主干 CI 红灯</th>
+              <th className='py-2 pr-3 font-medium'>定时回归 (7d)</th>
+              <th className='py-2 pr-3 font-medium'>发版健康</th>
+              <th className='py-2 font-medium'>非作者正式批准 (只报数)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {withDelivery.map((repo) => {
+              const dh = repo.deliveryHealth!
+              const statusVariant =
+                dh.health_status === 'breached'
+                  ? 'destructive'
+                  : dh.health_status === 'attention'
+                    ? 'secondary'
+                    : 'outline'
+              const statusLabel =
+                dh.health_status === 'breached'
+                  ? `越线 (${dh.breaches.filter((b) => b.severity === 'breach').length})`
+                  : dh.health_status === 'attention'
+                    ? '关注'
+                    : '健康'
+              const pn = dh.nightly.primary
+              const boardHref = `/boards/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/`
+
+              return (
+                <tr
+                  key={repoKey(repo)}
+                  className='border-b last:border-b-0 hover:bg-muted/40'
+                >
+                  <td className='py-2.5 pr-3 align-top'>
+                    <a
+                      href={boardHref}
+                      className='font-medium text-foreground underline-offset-4 hover:underline'
+                    >
+                      {repo.fullName}
+                    </a>
+                    <div className='text-[11px] text-muted-foreground'>
+                      {dh.default_branch}
+                    </div>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top'>
+                    <Badge variant={statusVariant}>{statusLabel}</Badge>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    <div className='font-medium'>{dh.velocity.merged_7d_count} 合入</div>
+                    <div
+                      className={
+                        dh.velocity.breached
+                          ? 'font-medium text-destructive'
+                          : 'text-[11px] text-muted-foreground'
+                      }
+                    >
+                      P50 {fmtHours(dh.velocity.merge_time_p50_hours)} / P90{' '}
+                      {fmtHours(dh.velocity.merge_time_p90_hours)}
+                    </div>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    <div
+                      className={
+                        dh.quality.breached
+                          ? 'font-medium text-destructive'
+                          : dh.quality.attention
+                            ? 'font-medium text-amber-600 dark:text-amber-400'
+                            : ''
+                      }
+                    >
+                      {dh.quality.reverts_7d_rate_per_1k.toFixed(1)}‰ ({dh.quality.reverts_7d_count}) /{' '}
+                      {dh.quality.reverts_30d_rate_per_1k.toFixed(1)}‰ ({dh.quality.reverts_30d_count})
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      30d 修复 {dh.quality.fix_forward_30d_count} 次
+                    </div>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    <Badge
+                      variant={
+                        dh.guardrails.high_risk_stale.breached
+                          ? 'destructive'
+                          : 'outline'
+                      }
+                    >
+                      {dh.guardrails.high_risk_stale.count}
+                    </Badge>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    <div
+                      className={
+                        dh.guardrails.open_conflicts.breached
+                          ? 'font-medium text-destructive'
+                          : ''
+                      }
+                    >
+                      {dh.guardrails.open_conflicts.conflict_ratio_pct.toFixed(1)}%
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      {dh.guardrails.open_conflicts.conflicted_count}/
+                      {dh.guardrails.open_conflicts.open_non_draft_count}
+                    </div>
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    {dh.guardrails.main_ci.status === 'broken' ? (
+                      <Badge
+                        variant={
+                          dh.guardrails.main_ci.breached
+                            ? 'destructive'
+                            : 'secondary'
+                        }
+                      >
+                        红灯 {fmtHours(dh.guardrails.main_ci.red_duration_hours)}
+                      </Badge>
+                    ) : dh.guardrails.main_ci.status === 'healthy' ? (
+                      <Badge variant='outline'>绿灯</Badge>
+                    ) : (
+                      <span className='text-muted-foreground'>—</span>
+                    )}
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    {pn ? (
+                      <>
+                        <div className={pn.breached ? 'font-medium text-destructive' : ''}>
+                          {pn.pass_rate_7d != null
+                            ? `${pn.pass_rate_7d.toFixed(0)}% (${pn.runs_7d_passed}/${pn.runs_7d_total})`
+                            : '无运行'}
+                        </div>
+                        <div className='text-[11px] text-muted-foreground'>
+                          连红 {pn.consecutive_failures} · {pn.distinct_days_7d}/7 天
+                          {dh.nightly.workflows.length > 1
+                            ? ` · 共 ${dh.nightly.workflows.length} 条`
+                            : ''}
+                        </div>
+                      </>
+                    ) : (
+                      <span className='text-muted-foreground'>未配置</span>
+                    )}
+                  </td>
+                  <td className='py-2.5 pr-3 align-top tabular-nums'>
+                    <div>{dh.release.last_release_tag ?? '—'}</div>
+                    <div
+                      className={
+                        dh.release.breached
+                          ? 'font-medium text-destructive'
+                          : 'text-[11px] text-muted-foreground'
+                      }
+                    >
+                      {dh.release.overdue_days != null
+                        ? dh.release.overdue_days > 0
+                          ? `延期 ${dh.release.overdue_days}d`
+                          : '按期'
+                        : '未设周期'}
+                    </div>
+                  </td>
+                  <td className='py-2.5 align-top tabular-nums'>
+                    <div>
+                      {dh.formal_approval.formal_approved_7d_rate_pct != null
+                        ? `${dh.formal_approval.formal_approved_7d_rate_pct.toFixed(0)}%`
+                        : '—'}
+                    </div>
+                    <div className='text-[11px] text-muted-foreground'>
+                      人{' '}
+                      {dh.formal_approval.human_approved_7d_rate_pct != null
+                        ? `${dh.formal_approval.human_approved_7d_rate_pct.toFixed(0)}%`
+                        : '—'}{' '}
+                      · AI{' '}
+                      {dh.formal_approval.ai_approved_7d_rate_pct != null
+                        ? `${dh.formal_approval.ai_approved_7d_rate_pct.toFixed(0)}%`
+                        : '—'}
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
  * One repository rendered as a self-contained box: status, scale metrics,
  * PR/Issue overview and alerts — the same content the overview used to show,
  * now scoped per repository.
@@ -522,15 +736,18 @@ export function CommunityOverview() {
       {repos.length === 0 ? (
         <ErrorState onRetry={() => reposQuery.refetch()} />
       ) : (
-        ordered.map((repo) => (
-          <RepoOverviewBox
-            key={repoKey(repo)}
-            repo={repo}
-            live={liveByRepo[repoKey(repo)]}
-            activity={scores.get(repoKey(repo)) ?? null}
-            isTop={repoKey(repo) === topKey}
-          />
-        ))
+        <>
+          <DeliveryHealthSnapshotCard repos={ordered} />
+          {ordered.map((repo) => (
+            <RepoOverviewBox
+              key={repoKey(repo)}
+              repo={repo}
+              live={liveByRepo[repoKey(repo)]}
+              activity={scores.get(repoKey(repo)) ?? null}
+              isTop={repoKey(repo) === topKey}
+            />
+          ))}
+        </>
       )}
     </>
   )

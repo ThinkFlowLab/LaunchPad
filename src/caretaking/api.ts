@@ -24,6 +24,7 @@ import {
   type CaretakingRunSnapshot,
 } from './types.js';
 import { isFindingSnoozeActive } from './scoring.js';
+import { getRepositoryDeliverySnapshot, getRepositoryDeliveryTimeseries } from '../pr-metrics/snapshot.js';
 import {
   createCaretakingGoal,
   deleteCaretakingGoal,
@@ -264,6 +265,10 @@ export function buildRepositoryOverview(store: Store, repositoryId: string): Jso
     goal_counts: goalCounts,
     finding_states: findingRows.map(f => ({ ...f, snooze_active: isFindingSnoozeActive(f, nowMs) })),
     live: buildLiveCapacitySummary(store, repositoryId),
+    delivery_health: {
+      ...getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs }),
+      weekly_trend: getRepositoryDeliveryTimeseries(store, repositoryId, { window: '180d', nowMs }),
+    },
   } as unknown as Json;
 }
 

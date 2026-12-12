@@ -133,6 +133,7 @@ function createCaretakingOverviewController({
     submitting: false,
     lastKey: null,
     reqSeq: 0,
+    deliveryCtrl: null,
   };
 
   function statusKeyOf(overviewOrStatus) {
@@ -1346,6 +1347,20 @@ function createCaretakingOverviewController({
 
     const frag = document.createDocumentFragment();
     frag.append(renderHeaderCard(state.data));
+
+    if (typeof createDeliveryHealthDashboard === 'function' && state.data.delivery_health) {
+      if (!state.deliveryCtrl) {
+        state.deliveryCtrl = createDeliveryHealthDashboard({
+          repositoryId,
+          initialData: state.data.delivery_health,
+          canConfigure: Boolean(state.data.permissions?.can_configure),
+          onRefreshed: () => void loadFull({ preserveFeedback: true }),
+        });
+      } else {
+        state.deliveryCtrl.update(state.data.delivery_health);
+      }
+      frag.append(state.deliveryCtrl.section);
+    }
 
     const grid = element('div', '', 'overview-main-grid');
     const leftCol = element('div', '', 'overview-col');

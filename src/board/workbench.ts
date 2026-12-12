@@ -13,6 +13,8 @@ import { taskOriginsForDisplay } from '../tasks/origin-display.js';
 import { deriveIssueRow, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
+import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
+import { readDeliveryHealthRow, safeJsonArray } from '../pr-metrics/storage.js';
 
 const ACTIVE_STATUSES = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'] as const;
 const ACTIVE_SQL = "('running','preparing','implementing','validating','publishing','result_ready')";
@@ -640,16 +642,74 @@ function collectDecisionsAndReviews(
     return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
   });
 
-  // Sort Bot PRs: CI passed (tier 0) -> CI unknown (tier 1) -> CI running (tier 2) -> CI failed (tier 3);
+  // Enrich pending human-review PRs with delivery risk/conflict guardrails so high-risk stale & conflicted PRs surface at the top.
+  if (store.hasTable('pr_lifecycle_metrics') && (botPrReviews.length || humanPrReviews.length)) {
+    const nowMs = Date.now();
+    const slaCache = new Map<string, number>();
+    const enrichReviewCard = (card: any) => {
+      const rid = String(card.repository_id);
+      const metric = store.get(
+        `SELECT state, is_draft, is_high_risk, high_risk_reasons, mergeable_state, created_at, ready_for_review_at
+         FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?`,
+        rid,
+        Number(card.number),
+      );
+      if (!metric) {
+        card.is_high_risk = false;
+        card.high_risk_stale = false;
+        card.high_risk_reasons = [];
+        card.mergeable_state = 'unknown';
+        card.has_conflict = false;
+        card.age_hours = null;
+        return;
+      }
+      let slaHours = slaCache.get(rid);
+      if (slaHours === undefined) {
+        slaHours = readDeliveryHealthRow(store, rid).high_risk_sla_hours;
+        slaCache.set(rid, slaHours);
+      }
+      const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
+        ? metric.ready_for_review_at
+        : String(metric.created_at || '');
+      const readyMs = Date.parse(readyIso);
+      const ageHours = Number.isFinite(readyMs) ? Number(Math.max(0, (nowMs - readyMs) / 3_600_000).toFixed(1)) : 0;
+      const isOpenNonDraft = String(metric.state) === 'open' && Number(metric.is_draft) === 0;
+      const isHighRisk = Number(metric.is_high_risk) === 1;
+      const mergeableState = String(metric.mergeable_state || 'unknown');
+      card.is_high_risk = isHighRisk;
+      card.high_risk_stale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
+      card.high_risk_sla_hours = slaHours;
+      card.high_risk_reasons = safeJsonArray(metric.high_risk_reasons);
+      card.mergeable_state = mergeableState;
+      card.has_conflict = isOpenNonDraft && mergeableState === 'dirty';
+      card.age_hours = ageHours;
+    };
+    for (const c of botPrReviews) enrichReviewCard(c);
+    for (const c of humanPrReviews) enrichReviewCard(c);
+  }
+
+  // Sort Bot PRs: high-risk stale first, then conflicted, then CI passed (tier 0) -> CI unknown -> CI running -> CI failed;
   // within tier 0/1, workflows_touched first, then oldest waiting first.
   botPrReviews.sort((a, b) => {
+    const ha = a.high_risk_stale ? 0 : 1;
+    const hb = b.high_risk_stale ? 0 : 1;
+    if (ha !== hb) return ha - hb;
+    const ca = a.has_conflict ? 0 : 1;
+    const cb = b.has_conflict ? 0 : 1;
+    if (ca !== cb) return ca - cb;
     if (a.tier_rank !== b.tier_rank) return a.tier_rank - b.tier_rank;
     if (a.tier_rank <= 1 && a.workflows_touched !== b.workflows_touched) return a.workflows_touched ? -1 : 1;
     return String(a.waiting_since || '').localeCompare(String(b.waiting_since || ''));
   });
 
-  // Sort Human PRs: actionable findings first, then oldest waiting first.
+  // Sort Human PRs: high-risk stale first, then conflicted, then actionable findings first, then oldest waiting first.
   humanPrReviews.sort((a, b) => {
+    const ha = a.high_risk_stale ? 0 : 1;
+    const hb = b.high_risk_stale ? 0 : 1;
+    if (ha !== hb) return ha - hb;
+    const ca = a.has_conflict ? 0 : 1;
+    const cb = b.has_conflict ? 0 : 1;
+    if (ca !== cb) return ca - cb;
     const aa = a.actionable_findings_count > 0 ? 0 : 1;
     const ab = b.actionable_findings_count > 0 ? 0 : 1;
     if (aa !== ab) return aa - ab;
@@ -943,6 +1003,8 @@ function computeRepoStatusData(store: ReadStore, repoId: string) {
     ? store.all(`SELECT id FROM tasks WHERE repository_id=? AND ${NON_TERMINAL_PREDICATE} AND status IN ${ACTIVE_SQL} ORDER BY id ASC LIMIT 50`, repoId).map(r => String(r.id))
     : [];
   const slots = repositoryConcurrency(store, repoId);
+  const deliveryGuardrails = getRepositoryDeliveryGuardrails(store, repoId);
+  const guardSig = `dg:${deliveryGuardrails.main_ci.status}:${deliveryGuardrails.main_ci.breached ? 1 : 0}:${deliveryGuardrails.main_ci.broken_since ?? ''}:${deliveryGuardrails.high_risk_stale.count}:${deliveryGuardrails.open_conflicts.conflicted_count}/${deliveryGuardrails.open_conflicts.open_non_draft_count}`;
 
   return {
     running,
@@ -951,6 +1013,7 @@ function computeRepoStatusData(store: ReadStore, repoId: string) {
     blockers,
     decision_tasks: decisionTasks,
     running_ids: runningIds,
+    delivery_guardrails: deliveryGuardrails,
     sig_parts: [
       ...sigParts,
       `done:${latestDone}`,
@@ -958,6 +1021,7 @@ function computeRepoStatusData(store: ReadStore, repoId: string) {
       `ign:${latestIgnore}`,
       `chk:${latestCheck}`,
       `slots:${slots}`,
+      guardSig,
     ],
   };
 }
@@ -1148,6 +1212,7 @@ export function queryRepoWorkbench(store: ReadStore, input: RepoWorkbenchQuery):
       recent_activity: recentActivity,
       blockers: blockersData.items,
       blockers_total: blockersData.total,
+      delivery_guardrails: statusData.delivery_guardrails,
     };
   });
 }
@@ -1165,6 +1230,7 @@ export function queryRepoWorkbenchStatus(store: ReadStore, input: RepoWorkbenchS
       slots: data.slots,
       blockers: data.blockers,
       running_ids: data.running_ids,
+      delivery_guardrails: data.delivery_guardrails,
       sig_parts: data.sig_parts,
       sampled_at: new Date().toISOString(),
     };
@@ -1292,6 +1358,7 @@ function finalizeRepoStatus(raw: any): Json {
     queued: raw.queued,
     slots: raw.slots,
     blockers: raw.blockers,
+    delivery_guardrails: raw.delivery_guardrails ?? null,
     sampled_at: raw.sampled_at,
   };
 }

@@ -349,7 +349,7 @@ test('manager/server.mjs accepts >1.5 MiB execute payloads and proxies async /v1
 
 test('Docker.execRunner fallback uses base64url argv for <=95 KiB and AttachStdin --stdin upgrade for 1 MiB+ chunks up to 8 MiB', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'docker-exec-fallback-'));
-  const sockPath = join(dir, 'docker.sock');
+  const sockPath = relative(process.cwd(), join(dir, 'docker.sock'));
   const execs = new Map();
   let seq = 0;
 

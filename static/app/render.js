@@ -33,6 +33,14 @@ async function render(quiet = false) {
   } $('account-filter-label').hidden = me.role !== 'super_admin' || tab==='external'; $('owner-filter').parentElement.hidden=tab==='external'; $('paging').hidden = tab==='external' || !listTabs.includes(tab);
   $('rows').hidden=['external','costs','settings','storage','identity','preferences'].includes(tab);$('external-panel').hidden=tab!=='external';$('costs-panel').hidden=tab!=='costs';$('settings-panel').hidden=tab!=='settings';if($('storage-panel'))$('storage-panel').hidden=tab!=='storage';$('identity-panel').hidden=!isIdentity;$('sync').hidden=true;$('hidden-filter-label').hidden=true;
   $('filters').classList.toggle('project-filters',me.role !== 'super_admin');
+  if (typeof ensureProjectsViewSwitch === 'function') ensureProjectsViewSwitch(tab === 'projects');
+  if (tab === 'projects' && typeof projectListViewMode !== 'undefined' && projectListViewMode === 'delivery' && typeof renderCrossRepoDeliverySnapshot === 'function') {
+    if (filtersFold) filtersFold.hidden = true;
+    $('sync').hidden = true;
+    $('hidden-filter-label').hidden = true;
+    await renderCrossRepoDeliverySnapshot(request);
+    return;
+  }
   const params = listParams();
   // Only lists that render into #rows show its loading state; console pages draw their own and must not keep a stale one.
   $('rows').dataset.view=tab;if(!quiet){$('rows').replaceChildren(...($('rows').hidden||consoleTabs.includes(tab)?[]:[consoleState(t('projects.list.loading_title'),t('projects.list.loading_text'),{tone:'loading'})]));listSignature='';$('count').textContent=t('projects.list.loading');$('rows').setAttribute('aria-busy','true');}

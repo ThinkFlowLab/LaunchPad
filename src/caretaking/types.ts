@@ -98,6 +98,7 @@ export interface CaretakingObjectiveSignals {
   open_issues: number | null;
   open_prs: number | null;
   stale_issues_30d: number | null;
+  delivery_health?: Record<string, unknown> | null;
 }
 
 export interface CaretakingDimensionSubmission {

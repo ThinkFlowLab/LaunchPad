@@ -13,6 +13,7 @@ import { enqueueForwards } from '../external/forward.js';
 import { actionsWebhook } from '../actions/storage.js';
 import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
 import { recordCheckWebhook } from '../tasks/external-links.js';
+import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
 import { covers, projectCeiling } from '../projects/ceiling.js';
 import { matchWebhookSubscriptions, shouldFallbackWebhookToManager } from '../tasks/event-subscriptions.js';
 import { queueSubscriptionFallbackEvent } from '../dispatch/store.js';
@@ -352,6 +353,7 @@ export async function processWebhookDelivery(
       scheduleGuardWake = scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs).wake;
       recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
       recordCheckWebhook(store, ownerId, item.event, payload);
+      collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
       if (['issues', 'pull_request'].includes(item.event)) {
         store.run('DELETE FROM external_events WHERE received_at<=?', new Date(nowMs - 86_400_000).toISOString());
         // Cross-endpoint redeliveries must not restart the first delivery's 24-hour window.

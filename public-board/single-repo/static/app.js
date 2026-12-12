@@ -56,7 +56,7 @@
   const VIEW_KEY = 'gsb.list.view', LINE_KEY = 'gsb.line';
   const loadViews = () => { try { return { issues: 'table', prs: 'table', ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; } catch (e) { return { issues: 'table', prs: 'table' }; } };
   const loadLine = () => { try { return localStorage.getItem(LINE_KEY); } catch (e) { return null; } };
-  const STATE = { snap: null, manifest: null, manifestLoaded: false, status: null, tab: 'overview', hashSection: null, ext: {}, views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
+  const STATE = { snap: null, manifest: null, delivery: null, manifestLoaded: false, status: null, tab: 'overview', hashSection: null, ext: {}, views: loadViews(), line: loadLine(), sort: {}, filters: { issueQ: '', issueLabel: '', issueAssignee: '', runBranch: '' }, ageFilter: { issues: null, prs: null }, pollTimer: null };
 
   // ------------------------------------------------------------ components
   const badge = (text, tone = '', extra = '') => `<span class="badge ${tone}"${extra}>${esc(text)}</span>`;
@@ -270,6 +270,13 @@
     if (prs?.ci_states?.failure) items.push(['warn', `${prs.ci_states.failure} 个开放 PR 的检查失败：${prs.items.filter((p) => p.ci?.state === 'failure').map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
     if (prs?.waiting_review_count) items.push(['warn', `${prs.waiting_review_count} 个 PR 超过 ${prs.review_sla_days} 天无人评审：${prs.items.filter((p) => p.waiting_review).map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
     if (prs?.items?.some((p) => p.mergeable === 'CONFLICTING')) items.push(['warn', `存在冲突的 PR：${prs.items.filter((p) => p.mergeable === 'CONFLICTING').map((p) => link(p.url, `#${p.number}`)).join(' ')}`, '#prs']);
+    const dh = STATE.delivery || snap.delivery_health || null;
+    if (dh?.breaches?.length) {
+      dh.breaches.slice(0, 6).forEach((b) => {
+        const href = b.code.startsWith('nightly_') || b.code === 'main_ci_red_exceeded' ? '#ci' : '#prs';
+        items.push([b.severity === 'breach' ? 'critical' : 'warn', `${esc(b.label)}：${esc(b.detail)}`, href]);
+      });
+    }
     (snap.lines || []).slice(1).forEach((l) => {
       const last = snap.line_sections?.[l.key]?.ci?.data?.latest_main?.run;
       if (last?.conclusion === 'failure') items.push(['warn', `<code>${esc(l.ref)}</code> 分支最近一次运行失败（${date(last.created_at)}）${runLink(last)}`, '#ci']);
@@ -305,6 +312,46 @@
       { label: '开放 Issue', value: n(iss?.open_count), href: '#issues', sub: iss ? `7 天 +${n(iss.counts.opened_7d)} / −${n(iss.counts.closed_7d)} · 陈旧 ${n(iss.stale_count)}` : '—' },
       { label: '最新版本', value: rel ? esc(rel.tag) : '—', href: latestRelease?.url || releaseURL, sub: rel ? `${days(rel.age_days)}前${ops?.releases?.unreleased ? ` · 之后 ${n(ops.releases.unreleased.commits)} 个提交未发布` : ''}` : '尚无 release' },
     ]);
+    if (dh) {
+      const dhVel = dh.velocity || {};
+      const dhQual = dh.quality || {};
+      const dhGr = dh.guardrails || {};
+      const dhRel = dh.release || {};
+      const dhStatusTone = dh.health_status === 'breached' ? 'bad' : dh.health_status === 'attention' ? 'warn' : 'good';
+      const dhStatusLabel = dh.health_status === 'breached' ? '越线' : dh.health_status === 'attention' ? '关注' : '健康';
+      html += sectionHead('交付效能与质量健康', `默认分支 ${esc(dh.default_branch || snap.repository?.default_branch || 'main')} · ${badge(dhStatusLabel, dhStatusTone)}`);
+      html += `<div data-testid="public-board-delivery-overview">${tiles([
+        {
+          label: '7d 默认分支合入与速度',
+          value: n(dhVel.merged_7d_count ?? 0),
+          unit: 'PR',
+          href: '#prs',
+          tone: dhVel.breached ? 'bad' : '',
+          sub: `P50 ${hours(dhVel.merge_time_p50_hours)} · P90 ${hours(dhVel.merge_time_p90_hours)}（目标 ≤ ${n(dhVel.merge_p90_target_hours ?? 72)}h）`,
+        },
+        {
+          label: '合入后回滚率与回归修复',
+          value: `${Number(dhQual.reverts_7d_rate_per_1k ?? 0).toFixed(1)}‰`,
+          href: '#prs',
+          tone: dhQual.breached ? 'bad' : dhQual.attention ? 'warn' : 'good',
+          sub: `7d 回滚 ${n(dhQual.reverts_7d_count ?? 0)} 次 · 30d ${Number(dhQual.reverts_30d_rate_per_1k ?? 0).toFixed(1)}‰（${n(dhQual.reverts_30d_count ?? 0)} 次）· 修复 ${n(dhQual.fix_forward_30d_count ?? 0)} 次`,
+        },
+        {
+          label: '开放 PR 冲突占比 / 高风险滞留',
+          value: pct(dhGr.open_conflicts?.conflict_ratio_pct ?? 0),
+          href: '#prs',
+          tone: dhGr.open_conflicts?.breached || dhGr.high_risk_stale?.breached ? 'bad' : 'good',
+          sub: `冲突 ${n(dhGr.open_conflicts?.conflicted_count ?? 0)}/${n(dhGr.open_conflicts?.open_non_draft_count ?? 0)} · 高风险 >${n(dhGr.high_risk_stale?.sla_hours ?? 24)}h 滞留 ${n(dhGr.high_risk_stale?.count ?? 0)} 个`,
+        },
+        {
+          label: '主干 CI 红灯时长 / 发版节奏',
+          value: dhGr.main_ci?.status === 'broken' ? hours(dhGr.main_ci.red_duration_hours) : dhGr.main_ci?.status === 'healthy' ? '绿灯' : '—',
+          href: '#ci',
+          tone: dhGr.main_ci?.breached || dhRel.breached ? 'bad' : dhGr.main_ci?.status === 'broken' ? 'warn' : 'good',
+          sub: dhRel.cadence_days ? `发版周期 ${n(dhRel.cadence_days)} 天${dhRel.overdue_days > 0 ? ` · 延期 ${dhRel.overdue_days} 天` : ' · 按期'}` : `定时回归异常 ${n(dh.nightly?.breached_count ?? 0)} 条`,
+        },
+      ])}</div>`;
+    }
 
     const releaseRows = releases.slice(0, 3).map((release) => {
       const run = validation(release);
@@ -494,6 +541,41 @@
       { label: '合并时长中位（全部）', value: hours(d.median_time_to_merge_h), sub: `P90 ${hours(d.p90_time_to_merge_h)} · 含 bot 同步 PR` },
       { label: '合并时长中位（人工 PR）', value: hours(d.median_time_to_merge_h_human), sub: d.merged_human_count ? `样本 ${d.merged_human_count} 个非 bot PR` : '暂无非 bot PR 样本' },
     ]);
+    const dhPr = STATE.delivery || STATE.snap?.delivery_health || null;
+    if (dhPr) {
+      const vel = dhPr.velocity || {};
+      const gr = dhPr.guardrails || {};
+      const fa = dhPr.formal_approval || {};
+      const hr = gr.high_risk_stale || {};
+      const cf = gr.open_conflicts || {};
+      html += `<div class="card" data-testid="public-board-delivery-prs"><h3>默认分支 PR 交付效能与运行护栏<span class="sub">仅统计目标分支为 ${esc(dhPr.default_branch || 'main')} 的合入 PR</span></h3>`;
+      html += tiles([
+        {
+          label: '7d 合入耗时 P50 / P90',
+          value: hours(vel.merge_time_p50_hours),
+          tone: vel.breached ? 'bad' : 'good',
+          sub: `P90 ${hours(vel.merge_time_p90_hours)}（阈值 ${n(vel.merge_p90_target_hours ?? 72)}h）· 轮次 P95 ${vel.review_rounds_p95 != null ? vel.review_rounds_p95 : '—'} · 等审批 P50 ${hours(vel.wait_for_approval_p50_hours)}`,
+        },
+        {
+          label: '开放 PR 合并冲突占比',
+          value: pct(cf.conflict_ratio_pct ?? 0),
+          tone: cf.breached ? 'bad' : 'good',
+          sub: `冲突 ${n(cf.conflicted_count ?? 0)} / ${n(cf.open_non_draft_count ?? 0)} 开放非草稿（阈值 > ${n(cf.target_pct ?? 20)}%）${cf.pr_numbers?.length ? ` · ${cf.pr_numbers.slice(0, 5).map((num) => `#${num}`).join(' ')}` : ''}`,
+        },
+        {
+          label: `高风险敏感 PR 滞留 >${n(hr.sla_hours ?? 24)}h`,
+          value: n(hr.count ?? 0),
+          tone: hr.breached ? 'bad' : 'good',
+          sub: hr.pr_numbers?.length ? `滞留 PR：${hr.pr_numbers.slice(0, 5).map((num) => `#${num}`).join(' ')}` : '当前无高风险滞留积压',
+        },
+        {
+          label: '非作者正式批准占比（只报数）',
+          value: pct(fa.formal_approved_7d_rate_pct),
+          sub: `人类 ${pct(fa.human_approved_7d_rate_pct)} · AI ${pct(fa.ai_approved_7d_rate_pct)}（仅计正式 APPROVED，排除 COMMENTED/DISMISSED）`,
+        },
+      ]);
+      html += `</div>`;
+    }
     html += trendSection('prs');
     const DECISION = { APPROVED: ['已批准', 'good'], CHANGES_REQUESTED: ['需修改', 'bad'], REVIEW_REQUIRED: ['待评审', 'warn'], NONE: ['无评审', ''] };
     const MERGEABLE = { MERGEABLE: ['可合并', 'good'], CONFLICTING: ['有冲突', 'bad'], UNKNOWN: ['计算中', ''] };
@@ -984,6 +1066,32 @@
     if (target.classList?.contains('ci-panorama-scroll') && target.clientWidth) panoramaScrollOffset = target.scrollLeft;
   }, true);
 
+  function renderDeliveryCiSummary(dh, line) {
+    if (!dh || (line && !line.default)) return '';
+    const mc = dh.guardrails?.main_ci || {};
+    const nt = dh.nightly || { workflows: [] };
+    const mcTone = mc.breached ? 'bad' : mc.status === 'broken' ? 'warn' : mc.status === 'healthy' ? 'good' : '';
+    const mcVal = mc.status === 'broken'
+      ? `持续红灯 ${hours(mc.red_duration_hours)}${mc.breached ? `（超 ${n(mc.sla_hours ?? 2)}h 告警）` : ''}`
+      : mc.status === 'healthy' ? '绿灯正常' : '尚无记录';
+    const wfItems = (nt.workflows || []).map((w) => {
+      const tags = [];
+      if (w.is_primary) tags.push(badge('主回归', 'info'));
+      if (w.consecutive_failures_breached) tags.push(badge(`连红 ${w.consecutive_failures} 次`, 'bad'));
+      if (w.stale_gap_breached) tags.push(badge('断跑 >36h', 'bad'));
+      if (w.under_run_7d_breached) tags.push(badge(`漏跑 ${w.distinct_days_7d}/7 天`, 'bad'));
+      if (!w.breached) tags.push(badge('健康', 'good'));
+      return `<li><strong>${esc(w.workflow_name)}</strong> ${tags.join(' ')} <span class="muted">7d 通过率 ${pct(w.pass_rate_7d)}（${n(w.runs_7d_passed)}/${n(w.runs_7d_total)}）· 7d 运行 ${n(w.distinct_days_7d)} 天 · 距上次 ${hours(w.hours_since_last_run)}</span></li>`;
+    }).join('');
+    return `<div class="card" data-testid="public-board-delivery-ci"><h3>默认分支 CI 红灯时长与定时回归（Nightly）健康<span class="sub">默认分支 ${esc(dh.default_branch || 'main')}</span></h3>
+      ${tiles([
+        { label: '默认分支 CI 状态', value: esc(mcVal), tone: mcTone, sub: mc.failing_workflows?.length ? `失败工作流：${esc(mc.failing_workflows.join('、'))}` : (mc.last_green_at ? `最近绿灯 ${ago(mc.last_green_at)}` : '—') },
+        { label: '追踪定时回归（Nightly）', value: n((nt.workflows || []).length), unit: '条', tone: nt.breached ? 'bad' : 'good', sub: nt.breached ? `${n(nt.breached_count)} 条越线（连红≥2 / 断跑>36h / 7d<6天）` : '全部定时回归健康' },
+      ])}
+      ${wfItems ? `<ul class="checks" style="margin-top:8px">${wfItems}</ul>` : '<p class="muted" style="margin-top:8px">尚未发现或配置定时回归工作流。</p>'}
+    </div>`;
+  }
+
   function renderCiTab() {
     const snap = STATE.snap;
     const panel = $('#tab-ci');
@@ -992,16 +1100,17 @@
     if (!enabledSet.has('ci')) return;
     const line = currentLine(snap);
     const ciSec = lineSection(snap, 'ci');
+    const deliveryCiHtml = renderDeliveryCiSummary(STATE.delivery || snap.delivery_health || null, line);
     try {
       if (Array.isArray(ciSec?.data?.catalog) && window.GSBCiView) {
-        panel.innerHTML = lineBar(snap) + sectionState(ciSec, 'CI') + window.GSBCiView.render(ciSec, line, snap, {
+        panel.innerHTML = lineBar(snap) + deliveryCiHtml + sectionState(ciSec, 'CI') + window.GSBCiView.render(ciSec, line, snap, {
           hashSection: STATE.tab === 'ci' ? STATE.hashSection : null,
           rerender: renderCiTab,
         });
         restoreCalendarOffset();
         window.GSBCiView.drawCharts();
       } else {
-        panel.innerHTML = lineBar(snap) + renderCI(ciSec, line) + renderScheduled(lineSection(snap, 'scheduled'));
+        panel.innerHTML = lineBar(snap) + deliveryCiHtml + renderCI(ciSec, line) + renderScheduled(lineSection(snap, 'scheduled'));
         restoreCalendarOffset();
         drawScheduled();
       }
@@ -1063,14 +1172,17 @@
   async function load() {
     try {
       const ts = Date.now();
-      const [doc, manifest] = await Promise.all([
+      const [doc, manifest, delivery] = await Promise.all([
         fetchJson('./data/snapshot.json?ts=' + ts),
         // Older snapshots predating manifest.json return 404; fall back cleanly to the default 4 built-in tabs.
         fetchJson('./data/manifest.json?ts=' + ts).catch(() => null),
+        // Optional sanitized delivery health companion file from control plane.
+        fetchJson('./data/delivery-health.json?ts=' + ts).catch(() => null),
       ]);
       if(!doc.sections || !doc.board)throw new Error('快照格式尚未更新，请稍后刷新');
       STATE.snap=doc;
       STATE.manifest=manifest && typeof manifest === 'object' ? manifest : null;
+      STATE.delivery=delivery && typeof delivery === 'object' ? delivery : (doc.delivery_health || null);
       STATE.manifestLoaded=true;
       STATE.tab=activeTab();
       STATE.status={refreshing:false};

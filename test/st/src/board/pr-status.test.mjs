@@ -119,6 +119,8 @@ test('board prs projects all 7 statuses including ready_for_human_review, Bot PR
     draft: 1,
     pending: 1,
     bot_pr: 2,
+    high_risk_stale: 0,
+    conflicted: 0,
   });
 
   const byNum = new Map(list.value.prs.map(p => [p.number, p]));

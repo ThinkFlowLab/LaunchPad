@@ -91,6 +91,8 @@ export class GitHub {
   private jwt = ''; private jwtAt = 0; private installationId = ''; private appWindow?: Bucket; private tokenWindow?: Bucket;
   // Who holds this client, named when GitHub refuses one of its tokens (#711).
   purpose = 'control_plane';
+  // Request priority against the unified GitHub gateway quota bucket ('background' yields low-watermark quota to interactive work).
+  priority: 'interactive' | 'background' = 'interactive';
   // Every installation token this client minted, oldest first: an App client renews its token, and whoever revokes the
   // client's tokens at the end revokes all of them. The permissions the tokens are minted with stay the same.
   readonly minted: { token: string, at: number, expiresAt: string, reason: string, revoked?: boolean }[] = [];
@@ -173,6 +175,7 @@ export class GitHub {
         checkBlocked: !!window,
         observeRateLimit: !!window,
         recordRefusal: !!window,
+        priority: this.priority,
       });
     } catch (error) {
       if (error instanceof GithubPacerBlockedError) {
@@ -313,6 +316,7 @@ export class GitHub {
         checkBlocked: !!window,
         observeRateLimit: !!window,
         recordRefusal: !!window,
+        priority: this.priority,
       });
       response = result.response;
     } catch (error) {

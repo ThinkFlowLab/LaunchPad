@@ -46,7 +46,7 @@ function evalBankErrorText(err) {
 
 const EVAL_BANK_SPLITS = ['train', 'validation', 'test'];
 const EVAL_BANK_SPLIT_LABELS = { train: 'train（定位问题）', validation: 'validation（晋升判定）', test: 'test（最终复核）' };
-const EVAL_BANK_SOURCE_LABELS = { manual: '手工录入', task_history: '任务历史', failure: '失败记录' };
+const EVAL_BANK_SOURCE_LABELS = { manual: '手工录入', task_history: '任务历史', failure: '失败记录', outcome: '历史故障挖掘', outcome_escape: '线上逃逸回流' };
 const EVAL_BANK_STATUS_LABELS = { active: '活跃', retired: '已退役' };
 
 // Frontend hints that mirror the server's own field validation (never the uniqueness check: a 409

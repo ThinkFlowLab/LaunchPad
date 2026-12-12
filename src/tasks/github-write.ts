@@ -12,6 +12,7 @@ import { pullRequestRefusal } from './pull-request.js';
 import { scheduledIssueOperationAllowed } from './schedule-write.js';
 import { Publisher, publicationScope } from '../github/publisher.js';
 import { inlineLocation, reviewConclusions } from '../review/findings.js';
+import { recordAiReviewMetric } from '../pr-metrics/collector.js';
 import { classificationLabels, hasLabelName, needsHumanIssueLabel, repositoryLabels, reviewNeedsHuman } from '../review/labels.js';
 import { behaviorPath, projectLabels } from '../rules/service.js';
 import { reviewLanguage } from '../github/text.js';
@@ -527,6 +528,22 @@ export async function publishReviewDelivery(
     };
 
     const outputs = await publisher.review(reviewPayload, files, { language, target: normalized.target });
+
+    if (normalized.target.type === 'pr') {
+      try {
+        const actionableCount = renderedFindings.filter((f: any) => f?.actionable === true).length;
+        const verdict = actionableCount > 0 ? 'must_fix' : renderedFindings.length > 0 ? 'suggestions_only' : 'clean';
+        const changedPaths = files.map((f: any) => String(f?.filename || '')).filter(Boolean);
+        recordAiReviewMetric(store, {
+          repositoryId: String(task.repository_id),
+          prNumber: normalized.target.number,
+          taskId: String(task.id),
+          headSha: reviewedSha === 'HEAD' ? null : reviewedSha,
+          verdict,
+          files: changedPaths,
+        });
+      } catch {}
+    }
 
     const labelsCfg = projectLabels(store, String(task.repository_id));
     const rLabel = labelsCfg.review_label;

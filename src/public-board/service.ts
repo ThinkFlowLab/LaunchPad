@@ -17,6 +17,11 @@ import {
   type ProjectBoardConfig,
 } from './config.js';
 import {
+  getRepositoryDeliverySnapshot,
+  getRepositoryDeliveryTimeseries,
+  sanitizeDeliverySnapshotForPublicBoard,
+} from '../pr-metrics/snapshot.js';
+import {
   configurePublicBoard,
   independentBoardOrigin,
   parseBoardScopes,
@@ -682,6 +687,23 @@ export class PublicBoards {
           const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory, [], staging!);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
+          if (this.store.hasTable('pr_lifecycle_metrics')) {
+            try {
+              const deliverySnap = getRepositoryDeliverySnapshot(this.store, String(repo.repository_id), { window: '7d', nowMs: this.now() });
+              const deliveryTrend = getRepositoryDeliveryTimeseries(this.store, String(repo.repository_id), { window: '180d', nowMs: this.now() });
+              const sanitizedDelivery = sanitizeDeliverySnapshotForPublicBoard(deliverySnap, deliveryTrend);
+              await mkdir(join(staging!, 'board/data'), { recursive: true });
+              await writeFile(join(staging!, 'board/data/delivery-health.json'), JSON.stringify(sanitizedDelivery));
+              const summaryPath = join(staging!, 'summary.json');
+              try {
+                const rawSummary = JSON.parse(await readFile(summaryPath, 'utf8'));
+                if (rawSummary && typeof rawSummary === 'object' && !Array.isArray(rawSummary)) {
+                  rawSummary.deliveryHealth = sanitizedDelivery;
+                  await writeFile(summaryPath, JSON.stringify(rawSummary));
+                }
+              } catch {}
+            } catch {}
+          }
 
           const fingerprint = configuredRedactorFingerprint(this.store);
           const fullRedaction = !prevDirectory || freshJob?.redaction_fingerprint !== fingerprint;

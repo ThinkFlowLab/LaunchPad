@@ -13,7 +13,7 @@ import { evalRunStorage } from './run-storage.js';
 export const EVAL_SPLITS = ['train', 'validation', 'test'] as const;
 export type EvalSplit = typeof EVAL_SPLITS[number];
 
-export const EVAL_SOURCES = ['task_history', 'failure', 'manual'] as const;
+export const EVAL_SOURCES = ['task_history', 'failure', 'manual', 'outcome', 'outcome_escape'] as const;
 export type EvalSource = typeof EVAL_SOURCES[number];
 
 export const EVAL_TASK_STATUSES = ['active', 'retired'] as const;
@@ -81,7 +81,7 @@ export function evalStorage(store: Store): void {
       prompt TEXT NOT NULL,
       context TEXT NOT NULL DEFAULT '{}',
       expected TEXT NOT NULL DEFAULT '{}',
-      source TEXT NOT NULL CHECK(source IN ('task_history','failure','manual')),
+      source TEXT NOT NULL CHECK(source IN ('task_history','failure','manual','outcome','outcome_escape')),
       source_ref TEXT,
       tags TEXT NOT NULL DEFAULT '[]',
       status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','retired')),
@@ -92,6 +92,49 @@ export function evalStorage(store: Store): void {
     CREATE INDEX IF NOT EXISTS eval_tasks_set_split ON eval_tasks(set_id, split, status);
     CREATE INDEX IF NOT EXISTS eval_tasks_repository ON eval_tasks(repository_id, status);
   `);
+  // Safe SQLite table-rebuild migration for existing databases whose eval_tasks CHECK predates outcome / outcome_escape.
+  const tableDef = store.get("SELECT sql FROM sqlite_master WHERE type='table' AND name='eval_tasks'");
+  if (typeof tableDef?.sql === 'string' && !tableDef.sql.includes("'outcome_escape'")) {
+    store.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      store.transaction(() => {
+        store.db.exec(`
+          CREATE TABLE eval_tasks_migrated(
+            id TEXT PRIMARY KEY,
+            set_id TEXT NOT NULL REFERENCES eval_sets(id) ON DELETE CASCADE,
+            repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+            split TEXT NOT NULL CHECK(split IN ('train','validation','test')),
+            task_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            context TEXT NOT NULL DEFAULT '{}',
+            expected TEXT NOT NULL DEFAULT '{}',
+            source TEXT NOT NULL CHECK(source IN ('task_history','failure','manual','outcome','outcome_escape')),
+            source_ref TEXT,
+            tags TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','retired')),
+            created_at TEXT NOT NULL,
+            created_by TEXT,
+            UNIQUE(set_id, task_key)
+          );
+          INSERT INTO eval_tasks_migrated(
+            id, set_id, repository_id, split, task_key, title, prompt, context, expected,
+            source, source_ref, tags, status, created_at, created_by
+          )
+          SELECT
+            id, set_id, repository_id, split, task_key, title, prompt, context, expected,
+            source, source_ref, tags, status, created_at, created_by
+          FROM eval_tasks;
+          DROP TABLE eval_tasks;
+          ALTER TABLE eval_tasks_migrated RENAME TO eval_tasks;
+          CREATE INDEX IF NOT EXISTS eval_tasks_set_split ON eval_tasks(set_id, split, status);
+          CREATE INDEX IF NOT EXISTS eval_tasks_repository ON eval_tasks(repository_id, status);
+        `);
+      });
+    } finally {
+      store.db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
   // Runs ride the same init: run tables plus the crash-recovery sweep for orphaned `running` rows
   // (src/eval/run-storage.ts). No run activity keeps both steps no-ops.
   evalRunStorage(store);

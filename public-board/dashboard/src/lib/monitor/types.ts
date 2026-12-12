@@ -214,6 +214,113 @@ export type MonitorConfig = {
   longOpenIssueDays: number
 }
 
+/** Sanitized PR delivery & quality health summary published from control plane. */
+export type DeliveryHealthSummary = {
+  schema_version: 1
+  sampled_at: string
+  default_branch: string
+  health_status: 'healthy' | 'attention' | 'breached'
+  breaches: Array<{
+    code: string
+    severity: 'breach' | 'attention'
+    label: string
+    detail: string
+    workflow_path?: string
+  }>
+  quality: {
+    merged_7d_default: number
+    merged_30d_default: number
+    reverts_7d_count: number
+    reverts_7d_rate_per_1k: number
+    reverts_30d_count: number
+    reverts_30d_rate_per_1k: number
+    baseline_revert_rate_per_1k: number
+    fix_forward_30d_count: number
+    incident_30d_count: number
+    attention: boolean
+    breached: boolean
+  }
+  velocity: {
+    merged_7d_count: number
+    merged_30d_count: number
+    merged_window_count: number
+    merge_time_p50_hours: number | null
+    merge_time_p90_hours: number | null
+    review_rounds_p95: number | null
+    wait_for_approval_p50_hours: number | null
+    merge_p90_target_hours: number
+    breached: boolean
+  }
+  nightly: {
+    workflows: Array<{
+      workflow_path: string
+      workflow_name: string
+      is_primary: boolean
+      runs_7d_total: number
+      runs_7d_passed: number
+      pass_rate_7d: number | null
+      distinct_days_7d: number
+      consecutive_failures: number
+      hours_since_last_run: number | null
+      breached: boolean
+    }>
+    primary: {
+      workflow_path: string
+      workflow_name: string
+      runs_7d_total: number
+      runs_7d_passed: number
+      pass_rate_7d: number | null
+      distinct_days_7d: number
+      consecutive_failures: number
+      hours_since_last_run: number | null
+      breached: boolean
+    } | null
+    breached_count: number
+    breached: boolean
+  }
+  release: {
+    cadence_days: number | null
+    next_planned_release_at: string | null
+    last_release_tag: string | null
+    last_release_at: string | null
+    overdue_days: number | null
+    overdue_threshold_days: number
+    breached: boolean
+  }
+  guardrails: {
+    high_risk_stale: {
+      count: number
+      sla_hours: number
+      breached: boolean
+      pr_numbers: number[]
+    }
+    open_conflicts: {
+      open_non_draft_count: number
+      conflicted_count: number
+      conflict_ratio_pct: number
+      target_pct: number
+      breached: boolean
+      pr_numbers: number[]
+    }
+    main_ci: {
+      status: 'healthy' | 'broken' | 'recovering' | 'unknown'
+      broken_since: string | null
+      failing_workflows: string[]
+      last_green_at: string | null
+      red_duration_hours: number
+      sla_hours: number
+      breached: boolean
+    }
+  }
+  formal_approval: {
+    report_only: true
+    merged_7d_count: number
+    formal_approved_7d_rate_pct: number | null
+    human_approved_7d_rate_pct: number | null
+    ai_approved_7d_rate_pct: number | null
+  }
+}
+
 /** One monitored repository as listed in `index.json`. */
 export type RepoSummary = {
   owner: string
@@ -222,6 +329,7 @@ export type RepoSummary = {
   htmlUrl: string
   description: string | null
   defaultBranch: string
+  deliveryHealth?: DeliveryHealthSummary | null
 }
 
 /**
