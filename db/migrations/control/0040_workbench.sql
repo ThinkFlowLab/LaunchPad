@@ -35,16 +35,23 @@ CREATE FUNCTION board_touches_workflows(result jsonb, input jsonb) RETURNS integ
     THEN 1 ELSE 0 END
 $$;
 
--- Source rows restored by the SQLite importer may already have a retained action even when task results were pruned.
+-- Direct imports can carry projections whose task bodies have already been pruned. Task-trigger inserts
+-- and older imports omit workflows_touched; a BEFORE trigger fills it before the NOT NULL check.
+ALTER TABLE board_issue_tasks ALTER COLUMN workflows_touched DROP DEFAULT;
+ALTER TABLE board_pr_tasks ALTER COLUMN workflows_touched DROP DEFAULT;
 CREATE FUNCTION board_workbench_fields() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE payload jsonb; request jsonb; decision jsonb;
 BEGIN
+  IF TG_OP = 'INSERT' AND NEW.workflows_touched IS NOT NULL THEN RETURN NEW; END IF;
   SELECT result, input INTO payload, request FROM tasks WHERE id=NEW.task_id;
   decision := CASE WHEN jsonb_typeof(payload->'human_decision') = 'object' THEN payload->'human_decision'
     WHEN jsonb_typeof(payload#>'{review_delivery,human_decision}') = 'object' THEN payload#>'{review_delivery,human_decision}' END;
   NEW.human_decision_json := substr(decision::text, 1, 8000);
-  NEW.human_action := substr(coalesce(NEW.human_action, nullif(trim(decision->>'question'),''),
-    nullif(trim(board_text(payload->'human_action')),''), nullif(trim(board_text(payload#>'{review_delivery,human_action}')),'')), 1, 500);
+  -- Keep the original human_action (including NULL) when reading back a direct legacy import.
+  IF TG_OP = 'UPDATE' OR pg_trigger_depth() > 1 THEN
+    NEW.human_action := substr(coalesce(NEW.human_action, nullif(trim(decision->>'question'),''),
+      nullif(trim(board_text(payload->'human_action')),''), nullif(trim(board_text(payload#>'{review_delivery,human_action}')),'')), 1, 500);
+  END IF;
   NEW.diff_files_count := board_diff_count(payload);
   NEW.workflows_touched := board_touches_workflows(payload, request);
   NEW.delivered_at := CASE WHEN NEW.status IN ('succeeded','completed','pr_opened') THEN NEW.updated_at END;

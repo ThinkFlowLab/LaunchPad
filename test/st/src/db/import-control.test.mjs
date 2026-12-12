@@ -711,6 +711,34 @@ test('channels import with their sealed bytes and order, release what the stoppe
   assert.deepEqual([event.sequence, result.id], [18, 7]);
 });
 
+test('the workbench retains the imported decision and delivery projection even when task results are gone', async t => {
+  const { source, db } = await setup(t);
+  const sqlite = new DatabaseSync(source);
+  try {
+    for (const name of ['board_issue_tasks', 'board_pr_tasks']) {
+      sqlite.exec(`ALTER TABLE ${name} ADD COLUMN human_decision_json TEXT;
+        ALTER TABLE ${name} ADD COLUMN diff_files_count INTEGER;
+        ALTER TABLE ${name} ADD COLUMN workflows_touched INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE ${name} ADD COLUMN delivered_at TEXT;
+        UPDATE ${name} SET human_decision_json='{"question":"keep this?"}', diff_files_count=0,
+          workflows_touched=1, delivered_at='2026-03-06T09:30:00.000Z'`);
+    }
+    sqlite.exec(`ALTER TABLE board_pr_tasks ADD COLUMN findings_count INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE board_pr_tasks ADD COLUMN actionable_findings_count INTEGER NOT NULL DEFAULT 0;
+      UPDATE board_pr_tasks SET findings_count=4, actionable_findings_count=2;
+      UPDATE tasks SET result=NULL WHERE id IN ('t-run','t-review')`);
+  } finally { sqlite.close(); }
+  await importControl(source, db);
+  for (const name of ['board_issue_tasks', 'board_pr_tasks']) {
+    const [row] = await db.sql`SELECT * FROM ${db.sql(name)}`;
+    assert.equal(row.human_decision_json, '{"question":"keep this?"}');
+    assert.equal(row.diff_files_count, 0);
+    assert.equal(row.workflows_touched, 1);
+    assert.equal(row.delivered_at.toISOString(), '2026-03-06T09:30:00.000Z');
+    if (name === 'board_pr_tasks') assert.deepEqual([row.findings_count, row.actionable_findings_count], [4, 2]);
+  }
+});
+
 test('project configuration, rules, checks and the board import with their times and trusted commit; rows of what did not come over are skipped', async t => {
   const { source, db } = await setup(t);
   const report = await importControl(source, db);

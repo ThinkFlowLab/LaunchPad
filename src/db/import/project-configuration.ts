@@ -45,6 +45,14 @@ export const projectConfigurationImport: ImportStep = {
       }
       return undefined;
     };
+    // An older source can predate the workbench columns. When present, its projections may outlive the task body.
+    const boardTask = (row: SourceRow, columns: string[], pr: boolean) => {
+      const workbench = ['human_decision_json', 'diff_files_count', 'workflows_touched', 'delivered_at',
+        ...(pr ? ['findings_count', 'actionable_findings_count'] : [])];
+      const present = workbench.filter(name => Object.hasOwn(row, name));
+      return task(row) ?? times(row, ['created_at', 'updated_at'], present.includes('delivered_at') ? ['delivered_at'] : [])
+        ?? pick(row, [...columns, ...present]);
+    };
     const trusted = new Map((hasSourceTable(source, 'settings')
       ? source.prepare("SELECT key,value FROM settings WHERE key LIKE 'rules:trusted\\_sha:%' ESCAPE '\\'").all() as SourceRow[] : [])
       .map(row => [String(row.key).slice('rules:trusted_sha:'.length), String(row.value)]));
@@ -95,12 +103,12 @@ export const projectConfigurationImport: ImportStep = {
       ['board_objects', ['repository_id', 'object_type', 'object_number'], 'SELECT * FROM board_objects ORDER BY repository_id, object_type, object_number', row => repository(row)
         ?? times(row, ['last_seen'], ['title_at', 'state_at', 'draft_at'])
         ?? pick(row, ['repository_id', 'object_type', 'object_number', 'title', 'github_state', 'draft', 'title_at', 'state_at', 'draft_at', 'last_seen'])],
-      ['board_issue_tasks', ['task_id'], 'SELECT * FROM board_issue_tasks ORDER BY task_id', row => task(row) ?? times(row, ['created_at', 'updated_at'])
-        ?? pick(row, ['task_id', 'repository_id', 'object_number', 'role_kind', 'status', 'error_code', 'conclusion', 'recommendation', 'human_action', 'pr_number',
-          'pr_url', 'no_changes', 'summary', 'created_at', 'updated_at'])],
-      ['board_pr_tasks', ['task_id'], 'SELECT * FROM board_pr_tasks ORDER BY task_id', row => task(row) ?? times(row, ['created_at', 'updated_at'])
-        ?? pick(row, ['task_id', 'repository_id', 'object_number', 'role_kind', 'status', 'error_code', 'conclusion', 'recommendation', 'human_action', 'head_sha',
-          'no_changes', 'summary', 'created_at', 'updated_at'])],
+      ['board_issue_tasks', ['task_id'], 'SELECT * FROM board_issue_tasks ORDER BY task_id', row => boardTask(row,
+        ['task_id', 'repository_id', 'object_number', 'role_kind', 'status', 'error_code', 'conclusion', 'recommendation', 'human_action', 'pr_number',
+          'pr_url', 'no_changes', 'summary', 'created_at', 'updated_at'], false)],
+      ['board_pr_tasks', ['task_id'], 'SELECT * FROM board_pr_tasks ORDER BY task_id', row => boardTask(row,
+        ['task_id', 'repository_id', 'object_number', 'role_kind', 'status', 'error_code', 'conclusion', 'recommendation', 'human_action', 'head_sha',
+          'no_changes', 'summary', 'created_at', 'updated_at'], true)],
     ];
 
     return tables.flatMap(([table, key, select, convert]): ImportedTable[] => {
