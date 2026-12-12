@@ -37,7 +37,7 @@ import { integrationsApi } from './app/integrations.js';
 import { retiredApi } from './app/retired.js';
 import { RuleService } from './rules/service.js';
 import { managerApi } from './dispatch/api.js';
-import { evalTaskBankUiEnabled, evalSkillCandidatesUiEnabled, evalSkillVariantsPairingEnabled, settingsApi } from './app/settings.js';
+import { evalTaskBankUiEnabled, evalSkillCandidatesUiEnabled, evalSkillVariantsPairingEnabled, evalSkillPromotionEnabled, settingsApi } from './app/settings.js';
 import { agentToolsApi } from './app/agent-tools.js';
 import { AgentToolManager, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { activeCliVersions } from './roles/role-run.js';
@@ -94,6 +94,7 @@ import { evalApi } from './eval/api.js';
 import { skillLibraryApi } from './roles/skill-library-api.js';
 import { skillCandidatesApi } from './roles/skill-candidates.js';
 import { skillCandidateEvalsApi } from './roles/skill-candidate-evals.js';
+import { skillPromotionApi } from './roles/skill-promotion.js';
 import { createDefaultSyncRuntime, syncTokensApi, type CreateDefaultSyncRuntimeOptions, type SyncRuntime } from './sync/index.js';
 import { clusterApi, ClusterManager } from './cluster/index.js';
 import { defaultWaitMs, readPauseStatus, safeShutdown } from './maintenance/safe-shutdown.js';
@@ -581,7 +582,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
         can_manage_feishu_apps: user.context ? applicationConsole(store, user.context) : false,
         // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
         // exists, so every other session's identity payload stays byte-identical with the flag off.
-        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store) } : {}),
+        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store), eval_skill_promotion: evalSkillPromotionEnabled(store) } : {}),
         github_verification: githubIdentity?.verification(user.id) ?? null,
       });
       return;
@@ -778,6 +779,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await managerApi(store, rules, user, method, url, input)
       ?? await rules.api(user, method, url, input)
       ?? await skillCandidateEvalsApi(store, current, method, url, input)
+      ?? skillPromotionApi(store, current, method, url, input)
       ?? skillCandidatesApi(store, current, method, url, input)
       ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
       ?? external.api(user, method, url, input)
