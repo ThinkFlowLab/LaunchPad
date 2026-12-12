@@ -173,7 +173,8 @@ test('pinned native Claude Code binary uses stream-json, native workspace tools,
 
   activeRepo = devRepo;
   await seed(f.s, "UPDATE tasks SET workspace_id=? WHERE id='t'", devWsId);
-  f.spec.task.workspace_id = devWsId;
+  await f.reloadTask();
+  assert.equal(f.spec.task.workspace_id, devWsId);
   // Low-level write_file/run_command passed in spec.tools are automatically filtered out in favor of native CLI tools (#705).
   f.spec.tools.push(tool('write_file'), tool('run_command'));
   await saveConfiguration(f.s, 'r', { expected_revision: 0, enabled: true, roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code' }, persona_prompt: 'DEV_PRIVATE_MARKER_170' }] }, 'fixture');
@@ -221,7 +222,7 @@ test('pinned native Claude Code binary uses stream-json, native workspace tools,
     revWsId,
     JSON.stringify({ checkout_trusted: false, trusted_claude_md: 'TRUSTED_BASE_CLAUDE_MD_1171' }),
   );
-  f.spec.task = copyGet(f.s, "SELECT * FROM tasks WHERE id='t'");
+  await f.reloadTask();
 
   const fixedHash = contentHash(readFileSync(join(revRepo, 'add.mjs'), 'utf8'));
   const candidate = await new TaskRecords(f.s).submit('t', [{ kind: 'file', reference: 'artifact:seeded-arithmetic', version: fixedHash, content: { path: 'add.mjs', content_hash: fixedHash } }], [], { fixture: true });

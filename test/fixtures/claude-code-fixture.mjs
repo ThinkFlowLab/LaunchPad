@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { readTask } from '../../dist/tasks/repo/tasks.js';
 import { TaskRecords } from '../../dist/tasks/service.js';
 import { Redactor, TaskError } from '../../dist/agent/common.js';
 import { claudeCodeRuntime } from '../../dist/harness/claude-code-protocol.js';
@@ -28,6 +29,20 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
   chmodSync(sessionsDir, 0o700);
 
   const s = await fixtureStore(join(root, 'db'), randomBytes(32), { readWorkers: 0 });
+  const old = process.env.BOT_CLAUDE_CODE_CONFIG;
+  let server;
+  t.after(async () => {
+    try {
+      if (server?.listening) await new Promise(done => { server.close(done); server.closeAllConnections(); });
+      // The store still needs its files while the final PostgreSQL writes drain.
+      await s.closeAsync();
+    } finally {
+      if (old === undefined) delete process.env.BOT_CLAUDE_CODE_CONFIG;
+      else process.env.BOT_CLAUDE_CODE_CONFIG = old;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')");
   await seed(s, "INSERT INTO repositories VALUES('r','fixture/OpenToday','o','a')");
   await scriptedRoles(s, 'r');
@@ -38,7 +53,7 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
   await records.contract('t', { goal: 'read a random fact ' + randomBytes(16).toString('hex'), scope: ['fixture'], criteria: ['Read via broker'], endpoint: 'report' });
 
   let modelCalls = 0;
-  const server = createServer(async (req, res) => {
+  server = createServer(async (req, res) => {
     try {
       const token = req.headers['x-api-key'];
       assert.equal(token, 'service-key-fixture-170');
@@ -72,21 +87,11 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
     provider: { baseUrl: 'http://127.0.0.1:' + server.address().port, credentialFile },
   };
   writeFileSync(file, JSON.stringify(config));
-  const old = process.env.BOT_CLAUDE_CODE_CONFIG;
   process.env.BOT_CLAUDE_CODE_CONFIG = file;
-
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise(r => server.close(r));
-    s.close();
-    if (old === undefined) delete process.env.BOT_CLAUDE_CODE_CONFIG;
-    else process.env.BOT_CLAUDE_CODE_CONFIG = old;
-    rmSync(root, { recursive: true, force: true });
-  });
 
   const spec = {
     store: s,
-    task: copyGet(s, "SELECT * FROM tasks WHERE id='t'"),
+    task: await readTask(s, 't'),
     redactor: new Redactor(),
     guard: async () => {},
     system: 'Execute only the assigned protocol probe.',
@@ -109,6 +114,7 @@ export async function claudeFixture(t, { mode = 'normal', native = false, respon
     config,
     file,
     cliHome,
+    async reloadTask() { spec.task = await readTask(s, 't'); },
     get modelCalls() { return modelCalls; },
     state(role = 'dev') {
       const row = copyGet(s, 'SELECT harness_state FROM role_instances WHERE role=?', role);

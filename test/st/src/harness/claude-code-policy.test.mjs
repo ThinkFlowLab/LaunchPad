@@ -65,7 +65,7 @@ test('#1171 Claude Code explicitly strips inherited CLAUDE_CODE_ADDITIONAL_DIREC
   assert.ok(trustedLaunch.env_names.includes('CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD'));
 
   await seed(f.s, "UPDATE tasks SET kind='review.pr', input=? WHERE id='t'", JSON.stringify({ checkout_trusted: false }));
-  f.spec.task = copyGet(f.s, "SELECT * FROM tasks WHERE id='t'");
+  await f.reloadTask();
   await runRole(f.spec, 'reviewer', undefined, 'claude_code');
   const untrustedLaunch = JSON.parse(readFileSync(join(f.cliHome(f.state('reviewer')), 'launch.json'), 'utf8'));
   assert.ok(
