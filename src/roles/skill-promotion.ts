@@ -214,6 +214,25 @@ function libraryValidatedFiles(slug: string, revalidated: ReturnType<typeof vali
 
 const nowIso = () => new Date().toISOString();
 
+/**
+ * The promoted version's identity comes from the candidate's own trail, not from arithmetic on
+ * `base_version`: after a rollback the library allocates the next version above the retained
+ * history, so a later candidate's promoted version is not necessarily `base_version + 1`. A trail
+ * without a well-formed promoted version fails the rollback closed.
+ */
+function promotedVersionFromTrail(store: Store, candidateId: string): number {
+  const row = store.get(
+    "SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='promoted' AND to_status='promoted' ORDER BY created_at DESC, id DESC LIMIT 1",
+    candidateId,
+  );
+  if (!row) fail(409, 'skill_rollback_conflict', 'latest_version');
+  let detail: Json = {};
+  try { const parsed = JSON.parse(String(row!.detail)); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) detail = parsed; } catch { detail = {}; }
+  const version = Number((detail as Record<string, unknown>).version);
+  if (!Number.isSafeInteger(version) || version < 1) fail(409, 'skill_rollback_conflict', 'latest_version');
+  return version;
+}
+
 /** Refuses any still-evaluating sibling: the baseline freeze lifts only when no pairing is in flight. */
 function refuseFrozenBaseline(store: Store, skillId: string, exemptCandidateId?: string): void {
   const frozenBy = store.get(
@@ -352,7 +371,7 @@ export function rollbackPromotedSkillCandidate(
     fail(409, 'skill_promotion_origin_readonly', 'origin', { origin: skill.origin });
   }
   const latest = Number(skill.latest_version);
-  const promotedVersion = candidate.base_version + 1;
+  const promotedVersion = promotedVersionFromTrail(store, candidateId);
   const latestHash = store.get('SELECT content_hash FROM skill_versions WHERE skill_id=? AND version=?', skillId, latest)?.content_hash;
   if (latest !== promotedVersion || typeof latestHash !== 'string' || latestHash !== libraryValidatedFiles(candidate.slug, revalidated).content_hash) {
     fail(409, 'skill_rollback_conflict', 'latest_version', { latest_version: latest, base_version: candidate.base_version });

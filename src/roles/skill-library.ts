@@ -576,7 +576,11 @@ function upsertSkillVersion(
     );
     if (frozenBy) fail(409, 'skill_baseline_frozen', 'id', { candidate_id: String(frozenBy.id) });
 
-    const nextVersion = latestNum + 1;
+    // Version numbers are never reused: the promotion stage's pointer rollback moves
+    // `latest_version` back while the retained history keeps its slots, so the next version is
+    // allocated above every existing row instead of above the pointer. Before any rollback the
+    // two coincide, so ordinary writes are unaffected.
+    const nextVersion = Number(store.get('SELECT coalesce(max(version),0) AS max_version FROM skill_versions WHERE skill_id=?', id)!.max_version) + 1;
     store.run(
       `INSERT INTO skill_versions(skill_id,version,name,description,content_hash,files,file_count,total_bytes,source_meta,created_at,created_by)
        VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
