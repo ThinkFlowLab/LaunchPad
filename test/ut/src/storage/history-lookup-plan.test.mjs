@@ -524,22 +524,92 @@ test("model connectivity seeks the project's latest finished request to that mod
   const request = async (id, repository, model, requestedAt, state, finishedAt = null, status = null) => await seed(store,
     'INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,finished_at,http_status,state) VALUES(?,?,?,?,?,?,?,?,?)',
     id, repository, id, model, model, requestedAt, finishedAt, status, state);
-  await request('before-change', '101', 'm1', '2026-11-02T00:00:00.000Z', 'succeeded', '2026-11-02T00:00:01.000Z', 200);
-  await request('failed', '101', 'm1', '2026-11-10T10:00:00.000Z', 'failed', '2026-11-10T10:00:05.000Z', 502);
-  await request('same-time', '101', 'm1', '2026-11-10T10:00:00.000Z', 'succeeded', '2026-11-10T10:00:09.000Z', 200);
+  await request('before-change', '101', 'm1', '2026-11-02T00:00:00.000Z', 'received', '2026-11-02T00:00:01.000Z', 200);
+  await request('failed', '101', 'm1', '2026-11-10T10:00:00.000Z', 'http_error', '2026-11-10T10:00:05.000Z', 502);
+  await request('same-time', '101', 'm1', '2026-11-10T10:00:00.000Z', 'received', '2026-11-10T10:00:09.000Z', 200);
   await request('pending', '101', 'm1', '2026-11-10T11:00:00.000Z', 'pending');
-  await request('other-model', '101', 'm2', '2026-11-11T00:00:00.000Z', 'failed', '2026-11-11T00:00:01.000Z', 401);
-  await request('other-project', '202', 'm1', '2026-11-12T00:00:00.000Z', 'failed', '2026-11-12T00:00:01.000Z', 401);
-  const { result: status, seen } = await pgStatements(store, () => modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }));
+  await request('other-model', '101', 'm2', '2026-11-11T00:00:00.000Z', 'http_error', '2026-11-11T00:00:01.000Z', 401);
+  await request('other-project', '202', 'm1', '2026-11-12T00:00:00.000Z', 'http_error', '2026-11-12T00:00:01.000Z', 401);
+  await request('m3-err', '101', 'm3', '2026-11-10T12:00:00.000Z', 'transport_error', '2026-11-10T12:00:02.000Z');
+  await request('m4-old-ok', '101', 'm4', '2026-11-04T00:00:00.000Z', 'received', '2026-11-04T00:00:01.000Z', 200);
+  await store.pg.sql`INSERT INTO model_requests(id,repository_id,request_id,model_id,model_name,requested_at,state)
+    SELECT 'p-'||i,'101','p-'||i,'m4','m4','2026-11-05'::date + i * interval '1 minute','pending' FROM generate_series(1,64) i`;
+  const cache = new Map();
+  const { result: status, seen } = await pgStatements(store, () => modelConnectivity(store, '101', { id: 'm1', model_name: 'm1', updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache));
   // The newest finished request of this model in this project; on equal times the greater id.
   assert.deepEqual([status.state, status.source, status.checked_at, status.http_status], ['ok', 'relay', '2026-11-10T10:00:09.000Z', 200]);
-  const [sql] = seen.filter(sql => /FROM model_requests/.test(sql));
+  const lookup = id => modelConnectivity(store, '101', { id, model_name: id, updated_at: '2026-11-03T00:00:00.000Z', version: 1 }, cache);
+  const cached = await pgStatements(store, () => lookup('m1'));
+  assert.deepEqual(cached.result, status);
+  assert.equal(cached.seen.filter(q => /FROM model_requests/.test(q)).length, 0);
+  const http = await lookup('m2'), transport = await lookup('m3');
+  assert.deepEqual([http.state, http.source, http.http_status, http.error], ['failed', 'relay', 401, 'HTTP 401']);
+  assert.deepEqual([transport.state, transport.source, transport.http_status, transport.error], ['failed', 'relay', null, 'transport_error']);
+  assert.equal((await lookup('m4')).state, 'untested', 'read at most 64 pending rows');
+  const requests = seen.filter(sql => /FROM model_requests/.test(sql));
+  assert.equal(requests.length, 2);
+  const [sql] = requests;
   const plan = await pgPlan(store, sql, { bitmap: false });
   // The index gives the requests newest first; only requests of one same time are sorted by id (an incremental sort
   // presorted by requested_at), never all of them.
   assert.match(plan, /Index Scan Backward using model_request_repo_model on model_requests[^\n]*\n\s+Index Cond: \(\(repository_id = \$1\) AND \(model_id = \$2\) AND \(requested_at >= \$3\)\)/, plan);
   assert.doesNotMatch(plan, /^\s*(?:->\s+)?Sort\s+\(/m, plan);
   if (/Incremental Sort/.test(plan)) assert.match(plan, /Presorted Key: requested_at\n/, plan);
+});
+
+test('skill_bundle_revisions content_hash lookups use covering index without reading files overflow pages', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 3)); t.after(() => store.close());
+  const files = { '.agents/skills/ops/SKILL.md': '---\nname: ops\ndescription: Ops.\n---\n' + 'x'.repeat(2048) };
+  for (let i = 1; i <= 20; i++) {
+    await seed(store,
+      'INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)',
+      '101', '@role-skills/manager', i, JSON.stringify({ type: 'role_skills', role: 'manager' }),
+      JSON.stringify([{ path: 'repository/ops/SKILL.md', content: 'y'.repeat(4096) }]), `old-hash-${i}`, '2026-11-26T00:00:00.000Z',
+    );
+  }
+  const { seen } = await pgStatements(store, async () => {
+    const pinnedRepo = await pinRepositorySkillEntries(store, '101', 'a'.repeat(40), files, true);
+    const pin = sha => roleSkills(store, '101', { id: 'manager', kind: 'controller' }, [], true, { sha, files });
+    const pinnedRole = await pin('a'.repeat(40)), reusedRole = await pin('b'.repeat(40));
+    assert.ok(pinnedRepo && pinnedRole && reusedRole);
+    assert.equal(reusedRole.revision, pinnedRole.revision);
+  });
+  const hashQueries = seen.filter(sql => /FROM skill_bundle_revisions/.test(sql) && /content_hash=/.test(sql));
+  assert.equal(hashQueries.length, 3);
+  for (const sql of hashQueries) {
+    const plan = await pgPlan(store, sql, { bitmap: false });
+    assert.match(plan, /Index Only Scan using skill_bundle_revision_hash/, plan);
+    assert.doesNotMatch(plan, /Seq Scan|Sort\s+\(/, plan);
+  }
+});
+
+test('collaboration workbench queries read tasks, commit_checks, and ignored dispatch_events via indexes without full table scans', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 11));
+  t.after(() => store.close());
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','A','bot_account',NULL,'{}','2026-01-01')");
+  await seed(store, "INSERT INTO repositories VALUES('101','org/repo','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  const now = new Date().toISOString();
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-run','101','task.request','running','Running task',1,?,?)", now, now);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-blk','101','review.issue','failed','Failed task',2,?,?)", now, now);
+  await seed(store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES('t-done','101','review.issue','succeeded','Done task',3,?,?)", now, now);
+  await seed(store, "INSERT INTO dispatch_events(id,repository_id,event_key,type,source,object_type,object_number,summary,facts,options,state,decision,reason,created_at,decided_at) VALUES('ev-1','101','k1','issues.opened','github','issue',4,'Issue 4','{}','[]','decided','ignore','Duplicate issue',?,?)", now, now);
+  await seed(store, "INSERT INTO commit_checks(repository_id,head_sha,check_key,name,status,conclusion,details_url,updated_at) VALUES('101','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','ci:unit','unit','completed','success','',?)", now);
+
+  const { seen } = await pgStatements(store, async () => {
+    await queryRepoWorkbench(store, { repoId: '101', canWriteTasks: true, activityFilter: 'all', activityLimit: 20, activityOffset: 0, nowMs: Date.now() });
+    await queryRepoWorkbenchStatus(store, { repoId: '101' });
+    await queryGlobalWorkbench(store, { accessSql: '1=1', accessArgs: [], repoId: null, section: 'all', limit: 50, offset: 0, includeStartRequests: false, writableRepoIds: null });
+  });
+  const tasks = seen.filter(sql => /FROM tasks\b/.test(sql));
+  const ignored = seen.filter(sql => /FROM dispatch_events\b/.test(sql) && /decision='ignore'/.test(sql));
+  const checks = seen.filter(sql => /FROM commit_checks\b/.test(sql));
+  assert.ok(tasks.length >= 4 && ignored.length >= 2 && checks.length >= 1);
+  for (const sql of [...tasks, ...ignored, ...checks]) {
+    const plan = await pgPlan(store, sql);
+    assert.doesNotMatch(plan, /Seq Scan on (?:tasks|dispatch_events|commit_checks)\b/, sql + '\n' + plan);
+    if (ignored.includes(sql)) assert.match(plan, /dispatch_events_(?:repo_ignore|repository)/, plan);
+  }
 });
 
 // Production: the webhook's subscription fallback asked whether its delivery had already queued a pending dispatch event
