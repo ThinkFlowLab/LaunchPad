@@ -5,7 +5,7 @@ import { importManager } from './manager.js';
 // node dist/db/import/manager-main.js /data/manager.sqlite
 // With the manager stopped: applies the manager's migrations, imports manager.sqlite into the empty PostgreSQL database
 // that MANAGER_DATABASE_URL names, and prints the report as JSON. Nothing is written unless the whole import succeeds;
-// the next start of the manager renames the imported file.
+// the manager keeps the source in place and checks the committed marker on subsequent starts.
 const [source] = process.argv.slice(2);
 if (!source) { console.error('usage: node dist/db/import/manager-main.js <manager.sqlite>'); process.exit(2); }
 const database = new Database(databaseConfigFromEnv('MANAGER', process.env, 'bot-manager-import'));
