@@ -1,8 +1,16 @@
 -- Keep workbench reads on the small projected rows, including tasks written before the upgrade.
+-- Only the states counted by computeRepoStatusData. A broad NOT IN predicate also matches
+-- active Issue/PR reads and can make them scan a repository instead of using tasks_object.
 CREATE INDEX board_tasks_open_repo_status ON tasks(repository_id,status,updated_at DESC,created_at DESC,id)
-  WHERE status NOT IN ('succeeded','completed','pr_opened','cancelled');
+  WHERE status IN ('running','preparing','implementing','validating','publishing','result_ready',
+    'queued','retry_wait','waiting_coordination','waiting_event','waiting_pr_head',
+    'failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication',
+    'needs_help','needs_replan');
 CREATE INDEX board_tasks_open_status_updated ON tasks(status,updated_at,id,repository_id)
-  WHERE status NOT IN ('succeeded','completed','pr_opened','cancelled');
+  WHERE status IN ('running','preparing','implementing','validating','publishing','result_ready',
+    'queued','retry_wait','waiting_coordination','waiting_event','waiting_pr_head',
+    'failed','paused','waiting_configuration','waiting_environment','waiting_permission','waiting_publication',
+    'needs_help','needs_replan');
 CREATE INDEX board_tasks_done_repo_updated ON tasks(repository_id,updated_at DESC,id DESC)
   WHERE status IN ('succeeded','completed','pr_opened');
 CREATE INDEX commit_checks_repo_updated ON commit_checks(repository_id,updated_at DESC);

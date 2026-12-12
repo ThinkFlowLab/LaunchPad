@@ -21,6 +21,13 @@ import { copyAll, auditGet, copyGet } from '../../../fixtures/identity-copies.mj
 // These tests ask the Manager for real: events wait for its model call instead of the rule decider other tests use.
 configureDispatch(null);
 
+// A finished attempt schedules a poll for the next event-loop turn. Drain it before making a retry due,
+// otherwise tick() may join a scan that started before the update and never observe the retry.
+async function drainScheduledPoll(dispatcher) {
+  await nextPollTurn();
+  await dispatcher.idle();
+}
+
 test('event dispatch reads the editable Manager role and honors permission revocation before applying a decision', async t => {
   const f = await fixture(t), save = async values => saveConfiguration(f.h.store, '101', { expected_revision: (await liveRoleConfiguration(f.h.store, '101')).revision, enabled: true, roles: [{ role_id: 'manager', ...values }] }, 'fixture');
   await save({ persona_prompt: 'My complete event and task coordination instructions.' });
@@ -38,6 +45,7 @@ test('event dispatch reads the editable Manager role and honors permission revoc
   assert.equal(events(f.h)[0].state, 'pending');
   assert.equal(JSON.parse(events(f.h)[0].error).code, 'task_delegation_forbidden');
   assert.equal(tasks(f.h).length, 0);
+  await drainScheduledPoll(f.dispatcher);
   await seed(f.h.store, 'UPDATE dispatch_events SET next_run_at=0');
   await f.run();
   assert.equal(f.requests.length, 2, 'the Manager may still decide an event, but cannot assign another role');
@@ -231,11 +239,13 @@ test('a Manager that cannot be reached is waited out; a decision that stays inva
   let [event] = events(f.h);
   assert.equal(event.state, 'pending'); assert.equal(event.attempts, 1); assert.equal(JSON.parse(event.error).code, 'model_http_503'); assert.ok(event.next_run_at > Date.now());
   // An outage is not counted down: events wait for the model like tasks do.
+  await drainScheduledPoll(f.dispatcher);
   await seed(f.h.store, 'UPDATE dispatch_events SET attempts=20,next_run_at=0');
   await f.run();
   assert.equal(events(f.h)[0].state, 'pending');
   // Invalid decisions remain recoverable after the former eight-attempt cap.
   f.state.status = 200; f.state.decide = () => ({ decision: 'continue', option_ids: ['continue:nothing'], reason: '续接' });
+  await drainScheduledPoll(f.dispatcher);
   await seed(f.h.store, 'UPDATE dispatch_events SET attempts=7,next_run_at=0');
   await f.run();
   [event] = events(f.h);
@@ -266,6 +276,7 @@ test('a failed dispatch reaches the Manager with recovery evidence even if rules
     }
     const asked = f.requests.length;
     f.state.decide = () => ({ decision: 'ignore', option_ids: [], reason: '已回应分派失败' });
+    await drainScheduledPoll(f.dispatcher);
     await seed(f.h.store, 'UPDATE dispatch_events SET next_run_at=0');
     await f.run();
     assert.equal(f.requests.length, asked + 1, 'the Manager gets the answer round');
@@ -336,7 +347,10 @@ test('the Manager comments on and labels the event Issue before dispatching; it 
   assert.equal(github.comments.length, 1); assert.match(github.comments[0].body, /^Thanks @alice: which file loses its last line\?\n\n<!-- dept-bot-write:[a-f0-9]{24} -->$/);
   assert.deepEqual(github.labels, [{ labels: ['needs-info'] }]);
   // Dispatched again: the earlier writes are listed, the same keys answer from the ledger and GitHub sees nothing new.
-  attempt = 1; await seed(f.h.store, 'UPDATE dispatch_events SET next_run_at=0'); const writes = github.requests.filter(r => !r.startsWith('GET')).length;
+  await drainScheduledPoll(dispatcher);
+  attempt = 1;
+  await seed(f.h.store, 'UPDATE dispatch_events SET next_run_at=0');
+  const writes = github.requests.filter(r => !r.startsWith('GET')).length;
   await run();
   const retried = f.requests.slice(first.length), made = JSON.parse(retried[0].messages[1].content).github;
   assert.equal(made.repository, 'fixture/project-101');
@@ -422,10 +436,7 @@ test('dispatch survives more than eight invalid decisions, reports 3/6/9, and gi
  await queueWebhook(f.h.store,'101','issues',{action:'opened',issue,sender:alice},'recovery-input');const event=events(f.h)[0];
  const options=JSON.parse(event.options);options[0].hook='retry-recovery-fixture';await seed(f.h.store, 'UPDATE dispatch_events SET options=? WHERE id=?',JSON.stringify(options),event.id);
  const runRetry = async dispatcher => {
-  // A completed attempt schedules a poll for the next event-loop turn. Let that poll finish while the retry is still
-  // deferred, so the explicit tick below cannot join a scan that began before the test made the retry due.
-  await nextPollTurn();
-  await dispatcher.idle();
+  await drainScheduledPoll(dispatcher);
   await f.h.store.pg.sql`UPDATE dispatch_events SET next_run_at=0 WHERE id=${event.id}`;
   await dispatcher.tick();
   await dispatcher.idle();
