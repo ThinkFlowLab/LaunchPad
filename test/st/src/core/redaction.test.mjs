@@ -64,3 +64,21 @@ test('GitHub comments retain ordinary prose, code and JSON through the write bou
     assert.equal(result.status,201,JSON.stringify(result));assert.ok(posted[index].body.startsWith(body.replace(encoded,'[REDACTED]')+'\n\n<!-- dept-bot-write:'));
   }
 });
+
+test('an in-place app ticket rotation reaches the redactor without a connector change', async t => {
+  const store = await openStore(':memory:', Buffer.alloc(32, 7));
+  t.after(() => store.closeAsync());
+  const seal = app_ticket => store.secrets.seal({ app_ticket }, 'channel-credential:ticket-row');
+  const follow = async ticket => {
+    for (let i = 0; i < 150; i++) {
+      if (registeredRedactor(store).text(ticket) === '[REDACTED]') return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('credential notification did not refresh the redactor');
+  };
+  // Raw SQL bypasses all local writer hooks just like an independent control plane.
+  await store.pg.sql`INSERT INTO channel_credentials VALUES ('ticket-row', ${seal('first-fixture-ticket')})`;
+  await follow('first-fixture-ticket');
+  await store.pg.sql`UPDATE channel_credentials SET sealed=${seal('second-fixture-ticket')} WHERE id='ticket-row'`;
+  await follow('second-fixture-ticket');
+});

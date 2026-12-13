@@ -1,3 +1,4 @@
+import { credentialView } from '../core/credential-view.js';
 import { oldShape, pgText } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 
@@ -31,7 +32,7 @@ export async function channelRun(store: Store, text: string, ...params: unknown[
   const table = writeTarget.exec(text)?.[1];
   if (!table || !known.has(table)) throw new Error(`not a channel table write: ${text.slice(0, 80)}`);
   const result = await store.pg.sql.unsafe(pgText(text), values(params) as never);
-  if (table === 'channel_credentials' && result.count) await store.pg.afterCommit(() => loadChannelCredentials(store));
+  if (table === 'channel_credentials' && result.count) await loadChannelCredentials(store);
   return { changes: result.count, rows: shaped(result) };
 }
 /** Runs several writes; each statement is one `channelRun`. */
@@ -72,11 +73,8 @@ export async function channelSourcesChanged(store: Store): Promise<void> {
   await store.pg.afterCommitGather(listeners, () => null, () => {}, () => Promise.all([...listeners].map(listener => listener())));
 }
 
-// The sealed channel credentials, for the synchronous redactor (src/core/redaction.ts): loaded at start and again after
-// every commit that wrote one, and whenever the channel tick finds the connections changed (src/channels/service.ts): a
-// credential another control plane replaced arrives that way, an app ticket it refreshed in place at the next load.
-const credentials = new WeakMap<Store, Row[]>();
-export function channelCredentialRows(store: Store): readonly Row[] { return credentials.get(store) ?? []; }
+// Follow rotations, including in-place app tickets whose connector row does not change.
+export function channelCredentialRows(store: Store) { return credentialView(store).channels(); }
 export async function loadChannelCredentials(store: Store): Promise<void> {
-  credentials.set(store, shaped(await store.pg.outside(() => store.pg.sql`SELECT id, sealed FROM channel_credentials ORDER BY id`)));
+  await credentialView(store).changedAll('channels');
 }

@@ -479,7 +479,7 @@ export class RetentionCleanup {
     if (days === null) return removed;
     const sql = this.store.pg.sql, before = new Date(this.now() - days * day);
     const columns = sql`id, repository_id, received_at, payload, payload_ref, payload_sha256, payload_bytes`;
-    const pending = async (ids: string[]) => new Set((await sql`SELECT source_id AS id FROM external_deliveries
+    const pending = async (ids: string[], query = sql) => new Set((await query`SELECT source_id AS id FROM external_deliveries
         WHERE source_id = ANY(${ids}::text[]) AND state IN ('pending', 'retry', 'sending')
       UNION SELECT delivery_record_id FROM webhook_inbox WHERE delivery_record_id = ANY(${ids}::text[]) AND state IN ('pending', 'processing')`)
       .map(row => String(row.id)));
@@ -495,24 +495,31 @@ export class RetentionCleanup {
       return refs;
     };
     const clear = async (rows: Row[], refs: Map<string, string | null>, skipped: Set<string>) => {
-      await this.store.pg.transaction(async tx => {
-        const waiting = await pending(rows.map(row => String(row.id)));
+      // A retry must discard the rolled-back attempt's file removals, cursor decisions and counters.
+      const committed = await this.store.pg.transaction(async tx => {
+        const changes = { files: [] as string[], kept: new Set(skipped), count: 0, bytes: 0 };
+        const waiting = await pending(rows.map(row => String(row.id)), tx);
         const now = new Date(this.now());
         for (const row of rows) {
           const id = String(row.id);
-          if (waiting.has(id) || !refs.has(id)) { skipped.add(id); continue; }
+          if (waiting.has(id) || !refs.has(id)) { changes.kept.add(id); continue; }
           const body = row.payload_ref ? null : Buffer.from(row.payload as Uint8Array), bytes = body ? body.length : Number(row.payload_bytes ?? 0);
           const changed = (await tx`UPDATE deliveries SET payload=${Buffer.alloc(0)}, payload_ref=NULL,
               payload_sha256=${body ? createHash('sha256').update(body).digest('hex') : row.payload_sha256}, payload_bytes=${bytes}, payload_removed_at=${now},
               dispatch_payload_sha256=${refs.get(id) ?? null}
-            WHERE id=${id} AND payload_removed_at IS NULL`).count;
-          skipped.delete(id);
-          if (changed) {
-            if (row.payload_ref) files.push(String(row.payload_ref));
-            removed.count++; removed.bytes += bytes;
-          }
+            WHERE id=${id} AND payload_removed_at IS NULL AND payload_ref IS NOT DISTINCT FROM ${row.payload_ref ?? null}`).count;
+          if (!changed) { changes.kept.add(id); continue; }
+          changes.kept.delete(id);
+          if (row.payload_ref) changes.files.push(String(row.payload_ref));
+          changes.count++; changes.bytes += bytes;
         }
+        return changes;
       });
+      files.push(...committed.files);
+      skipped.clear();
+      for (const id of committed.kept) skipped.add(id);
+      removed.count += committed.count;
+      removed.bytes += committed.bytes;
     };
     // Files of bodies whose rows committed without them; one that cannot be removed is recorded and stays behind.
     const unlink = () => {

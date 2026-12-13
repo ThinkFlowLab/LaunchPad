@@ -38,6 +38,7 @@ import { MentionGate } from './mentions.js';
 import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
+import { credentialView } from '../core/credential-view.js';
 import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources } from './repo.js';
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
@@ -520,13 +521,20 @@ export class ChannelService {
     if (!row) return fail(403, 'channel_credentials_revoked');
     return new FeishuAdapter(c, this.store.secrets.open(row.sealed, 'channel-credential:' + c.credential_ref), this.options.fetch, guard, () => registeredRedactor(this.store));
   }
+  // A callback may reach this instance before the corresponding LISTEN notification.
+  private async verifyConnector(c: Row, headers: IncomingHttpHeaders, body: Buffer): Promise<Json> {
+    if (!channelCredentialRows(this.store).some(row => row.id === c.credential_ref)) {
+      await credentialView(this.store).refresh('channels', [c.credential_ref]);
+    }
+    return this.adapter(c).verify(headers, body);
+  }
   async receiveHTTP(id: string, headers: IncomingHttpHeaders, body: Buffer): Promise<Json> {
     await this.sources();
     // One store app has one callback URL. Its verified installation tenant selects an explicitly configured connector.
     const anchor = (await channelGet(this.store, "SELECT * FROM channel_connectors WHERE id=? AND provider='feishu'", id));
     if (!anchor) return fail(403, 'channel_connector_inactive');
     if (anchor.transport !== 'http') fail(403, 'channel_transport_mismatch');
-    const data = this.adapter(anchor).verify(headers, body);
+    const data = await this.verifyConnector(anchor, headers, body);
     if (data.type === 'url_verification') return { challenge: text(data.challenge) };
     if ((data.event as Json)?.type === 'app_ticket') return this.appTicket(anchor, headers, body, data);
     const tenant = (data.header as Json)?.tenant_key ?? (data.event as Json)?.tenant_key;
@@ -534,7 +542,7 @@ export class ChannelService {
       (await channelGet(this.store, "SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND installation_tenant=? AND application_type='saas' AND transport='http'", anchor.app_id, String(tenant))) : anchor;
     if (!c) return fail(403, 'channel_source_mismatch');
     // Each selected installation must independently trust the same signed callback.
-    this.adapter(c).verify(headers, body);
+    if (c !== anchor) await this.verifyConnector(c, headers, body);
     return this.accept(c, data);
   }
   private async appTicket(anchor: Row, headers: IncomingHttpHeaders, body: Buffer, data: Json): Promise<Json> {
@@ -543,12 +551,14 @@ export class ChannelService {
     if (!Number.isFinite(timestamp) || Math.abs(Date.now() - timestamp) > 300_000) fail(400, 'channel_message_stale');
     let receipt: Json = { state: 'ignored' };
     await channelTransaction(this.store, async () => {
-      for (const c of await channelAll(this.store, "SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND application_type='saas' AND enabled=1", anchor.app_id)) {
-        try { this.adapter(c).verify(headers, body); } catch { continue; }
+      for (const c of await channelAll(this.store, "SELECT * FROM channel_connectors WHERE provider='feishu' AND app_id=? AND application_type='saas' AND enabled=1 ORDER BY id FOR UPDATE", anchor.app_id)) {
+        const credential = await channelGet(this.store, 'SELECT sealed FROM channel_credentials WHERE id=? FOR UPDATE', c.credential_ref);
+        if (!credential) continue;
+        const secret = this.store.secrets.open(credential.sealed, 'channel-credential:' + c.credential_ref);
+        try { new FeishuAdapter(c, secret, this.options.fetch, undefined, () => registeredRedactor(this.store)).verify(headers, body); }
+        catch { continue; }
         const previous = await channelGet(this.store, 'SELECT id FROM channel_inbox WHERE connector_id=? AND event_id=?', c.id, eventId);
         if (previous) { receipt = { operation_id: previous.id, state: 'completed', duplicate: true }; continue; }
-        const credential = (await channelGet(this.store, 'SELECT sealed FROM channel_credentials WHERE id=?', c.credential_ref))!;
-        const secret = this.store.secrets.open(credential.sealed, 'channel-credential:' + c.credential_ref);
         if (Number(secret.app_ticket_time ?? 0) < timestamp) await channelRun(this.store, 'UPDATE channel_credentials SET sealed=? WHERE id=?',
           this.store.secrets.seal({ ...secret, app_ticket: ticket, app_ticket_time: timestamp }, 'channel-credential:' + c.credential_ref), c.credential_ref);
         const id = randomId();

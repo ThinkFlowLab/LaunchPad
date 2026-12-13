@@ -1,3 +1,4 @@
+import { RefreshQueue } from '../db/refresh.js';
 import type { Database, Queryable } from '../db/database.js';
 import type { Notifications } from '../db/notify.js';
 
@@ -208,7 +209,8 @@ export class IdentityDirectory implements IdentityView {
   private current = new Snapshot();
   private rehearsal: { view: Snapshot } | undefined;
   private pending = new Set<Part>();
-  private running: Promise<void> | undefined;
+  private readonly refreshes = new RefreshQueue('identity', recovering => this.drain(recovering));
+  private readonly announce = (names: string[][]) => this.notifications.notify(directoryChannel, [...new Set(names.flat())].join(','));
   private loaded = false;
   private unlisten: (() => Promise<void>) | undefined;
   private loads = 0;
@@ -217,12 +219,14 @@ export class IdentityDirectory implements IdentityView {
 
   /** Loads every part and starts following other processes' writes; resolves once loaded. */
   async start(): Promise<void> {
+    this.refreshes.start();
     this.unlisten ??= await this.notifications.listen(directoryChannel,
       payload => void this.refresh(payload.split(',').filter(Boolean)).catch(logRefreshFailure),
       () => void this.refresh().catch(logRefreshFailure));
     await this.refresh();
   }
   async stop(): Promise<void> {
+    this.refreshes.stop();
     const unlisten = this.unlisten; this.unlisten = undefined;
     await unlisten?.();
   }
@@ -235,11 +239,12 @@ export class IdentityDirectory implements IdentityView {
     const names = [...new Set(tables.filter(table => parts[table]))];
     if (!names.length) return;
     if (this.db.inTransaction) {
-      await this.notifications.notify(directoryChannel, names.join(','));
-      await this.db.afterCommit(() => this.refresh(names));
+      this.db.beforeCommit(this.announce, names);
+      await this.db.afterCommitGather(this, () => new Set<string>(), batch => {
+        for (const name of names) batch.add(name);
+      }, batch => this.refresh([...batch]));
     } else {
-      await this.refresh(names);
-      await this.notifications.notify(directoryChannel, names.join(','));
+      await Promise.all([this.refresh(names), this.announce([names])]);
     }
   }
 
@@ -249,11 +254,12 @@ export class IdentityDirectory implements IdentityView {
    */
   refresh(tables?: readonly string[]): Promise<void> {
     for (const part of tables ? tables.map(table => parts[table]).filter((part): part is Part => !!part) : allParts) this.pending.add(part);
-    if (!this.running) this.running = this.drain().finally(() => { this.running = undefined; });
-    return this.running;
+    return this.refreshes.refresh();
   }
-  private async drain(): Promise<void> {
-    while (this.pending.size) {
+  private async drain(recovering: boolean): Promise<void> {
+    // A failed read may have consumed one or more invalidations. Recover the entire authorization snapshot.
+    if (recovering) for (const part of allParts) this.pending.add(part);
+    if (this.pending.size) {
       const wanted = [...this.pending]; this.pending.clear();
       // The parts of one reload come from one snapshot of the database.
       const rows = await this.db.independentSql.begin('isolation level repeatable read read only', sql => read(sql, wanted));
@@ -263,7 +269,7 @@ export class IdentityDirectory implements IdentityView {
     }
   }
   /** Changes with every reload of any part: what was read from the directory's tables under one value may be kept. */
-  get revision(): number { return this.loads; }
+  get revision(): number { this.refreshes.check(); return this.loads; }
 
   /**
    * Runs `fn` (synchronous: a preview inside an SQLite transaction that is rolled back) with the rows `rehearse` adds
@@ -290,6 +296,7 @@ export class IdentityDirectory implements IdentityView {
 
   /** The snapshot authorization reads now. */
   get view(): Snapshot {
+    this.refreshes.check();
     if (!this.loaded) throw new Error('the identity directory was read before it was loaded');
     return this.rehearsal?.view ?? this.current;
   }

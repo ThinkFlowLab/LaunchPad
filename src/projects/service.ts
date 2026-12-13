@@ -636,8 +636,10 @@ export async function startProjectRuntime(
   projects: Pick<ProjectService, 'markStartupPending' | 'reconcile'>,
   engine: { start(): void },
   onError: (error: unknown) => void = error => console.error('[projects] reconciliation failed:', error),
+  options: { background?: boolean } = {},
 ): Promise<void> {
   await projects.markStartupPending();
   engine.start();
-  return projects.reconcile().catch(onError);
+  const firstPass = projects.reconcile().catch(onError);
+  if (!options.background) await firstPass;
 }

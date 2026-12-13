@@ -1,3 +1,4 @@
+import { RefreshQueue } from '../db/refresh.js';
 import type { Row, Store } from '../storage/database.js';
 import { oldRows } from '../tasks/repo/shape.js';
 import { changedModels } from './repo.js';
@@ -134,8 +135,7 @@ export class ModelCatalog {
   private rows = new Map<string,Row>();
   private grants = new Map<string,Set<string>>();
   private loaded = false;
-  private reading?: Promise<void>;
-  private queued?: Promise<void>;
+  private readonly refreshes = new RefreshQueue('model catalog', () => this.read());
   private unlisten?: () => Promise<void>;
   private pending?: Promise<any>;
   private controller?: AbortController;
@@ -144,19 +144,18 @@ export class ModelCatalog {
   /** Loads the view and follows the writes of every process; the store calls it once at start. */
   async follow(): Promise<void> {
     if (this.unlisten) return;
+    this.refreshes.start();
     this.store.changes.observe(async tables => { if (tables.some(table => viewTables.includes(table))) await this.store.pg.afterCommit(() => this.reload()); });
     this.unlisten = await this.store.notifications.listen('model_catalog', () => void this.reload().catch(logReloadFailure), () => void this.reload().catch(logReloadFailure));
     await this.reload();
   }
-  async stopFollowing(): Promise<void> { const unlisten=this.unlisten;this.unlisten=undefined;await unlisten?.(); }
+  async stopFollowing(): Promise<void> { this.refreshes.stop(); const unlisten=this.unlisten;this.unlisten=undefined;await unlisten?.(); }
   /** Reads the view again; a call while a read runs is served by the next one, which starts after it. */
   reload(): Promise<void> {
-    if (this.queued) return this.queued;
-    if (this.reading) return this.queued = this.reading.catch(() => {}).then(() => { this.queued = undefined; return this.read(); });
-    return this.read();
+    return this.refreshes.refresh();
   }
-  private read(): Promise<void> {
-    this.reading = this.store.pg.outside(() => this.store.pg.transaction(async sql => {
+  private async read(): Promise<void> {
+    const { entries, revision, overrides, prices, models, grants, state } = await this.store.pg.outside(() => this.store.pg.transaction(async sql => {
       const [status] = await sql`SELECT revision,fetched_at,last_attempt_at,last_error,rejected,skipped FROM model_catalog_snapshot WHERE id=1`;
       let entries = this.entries, revision = this.revision;
       if (status && Number(status.revision) !== revision) {
@@ -169,27 +168,28 @@ export class ModelCatalog {
       const models = oldRows(await sql`SELECT * FROM models ORDER BY id`) as Row[];
       const grants = await sql`SELECT model_id,repository_id FROM model_projects`;
       const [state] = status ? oldRows([status]) as Row[] : [];
-      this.state = state ? {revision:Number(state.revision),fetched_at:state.fetched_at??null,last_attempt_at:state.last_attempt_at??null,last_error:state.last_error??null,
+      return { entries, revision, overrides, prices, models, grants, state };
+    }, { isolation: 'repeatable read', readOnly: true }));
+    this.state = state ? {revision:Number(state.revision),fetched_at:state.fetched_at??null,last_attempt_at:state.last_attempt_at??null,last_error:state.last_error??null,
         rejected:Number(state.rejected),skipped:Number(state.skipped)} : this.state;
-      this.entries = entries; this.revision = revision;
-      this.overrides = new Map(overrides.map(row => [String(row.model_id), row]));
-      this.prices = new Map(prices.map(row => [String(row.model_id), row]));
-      this.rows = new Map(models.map(row => [String(row.id), row]));
-      this.grants = new Map();
-      for (const row of grants) {
-        const id = String(row.model_id);
-        if (!this.grants.has(id)) this.grants.set(id, new Set());
-        this.grants.get(id)!.add(String(row.repository_id));
-      }
-      this.loaded = true;
-    }, { isolation: 'repeatable read', readOnly: true })).finally(() => { this.reading = undefined; });
-    return this.reading;
+    this.entries = entries; this.revision = revision;
+    this.overrides = new Map(overrides.map(row => [String(row.model_id), row]));
+    this.prices = new Map(prices.map(row => [String(row.model_id), row]));
+    this.rows = new Map(models.map(row => [String(row.id), row]));
+    this.grants = new Map();
+    for (const row of grants) {
+      const id = String(row.model_id);
+      if (!this.grants.has(id)) this.grants.set(id, new Set());
+      this.grants.get(id)!.add(String(row.repository_id));
+    }
+    this.loaded = true;
   }
   /** The loaded view: this one, or (for another instance over the store, such as one with its own fetcher) the store's. */
   private view(): ModelCatalog {
+    this.refreshes.check();
     if (this.loaded) return this;
     const shared = catalogs.get(this.store);
-    if (shared?.loaded) return shared;
+    if (shared?.loaded) { shared.refreshes.check(); return shared; }
     throw new Error('model catalog read before it was loaded');
   }
   status():CatalogStatus {const view=this.view();return {...view.state,source:'https://models.dev/api.json',entries:view.entries.length};}
@@ -208,8 +208,9 @@ export class ModelCatalog {
   grantedProjects(modelId: string): string[] { return [...this.view().grants.get(modelId) ?? []]; }
   /** Whether `model` serves `project`: its own, or a shared one not restricted or granted to it (servesProject in SQL). */
   serves(model: Row, project: string): boolean {
+    const view = this.view();
     if (model.repository_id !== null && model.repository_id !== undefined) return model.repository_id === project;
-    return !Number(model.restricted) || !!this.view().grants.get(String(model.id))?.has(project);
+    return !Number(model.restricted) || !!view.grants.get(String(model.id))?.has(project);
   }
   /** A model `project` may use, or undefined. */
   visible(project: string, modelId: string): Row | undefined { const row=this.model(modelId);return row&&this.serves(row,project)?row:undefined; }
@@ -240,7 +241,7 @@ export class ModelCatalog {
     })().finally(()=>{this.pending=undefined;this.controller=undefined;});
     return this.pending;
   }
-  start() {if(this.timer)return;void this.refresh();this.timer=setInterval(()=>void this.refresh(),6*60*60*1000);this.timer.unref();}
+  start() {if(this.timer)return;void this.refresh().catch(logReloadFailure);this.timer=setInterval(()=>void this.refresh().catch(logReloadFailure),6*60*60*1000);this.timer.unref();}
   async close(){clearInterval(this.timer);this.timer=undefined;this.controller?.abort();await this.pending;}
   match(model:{id?:string;api_url:string;model_name:string}) {
     const saved=model.id?this.override(model.id):undefined;

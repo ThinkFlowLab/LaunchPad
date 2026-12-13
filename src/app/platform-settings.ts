@@ -1,3 +1,4 @@
+import { RefreshQueue } from '../db/refresh.js';
 import type { Database, TransactionSql } from '../db/database.js';
 import type { Notifications } from '../db/notify.js';
 
@@ -46,25 +47,27 @@ const channel = 'settings';
 export class PlatformSettings {
   private values = new Map<string, SettingValue>();
   private loaded = false;
-  private running: Promise<void> | undefined;
-  private queued: Promise<void> | undefined;
+  private readonly refreshes = new RefreshQueue('settings', () => this.read());
   private unlisten: (() => Promise<void>) | undefined;
 
   constructor(private readonly db: Database, private readonly notifications: Notifications) {}
 
   /** Loads the snapshot and starts following changes; resolves once the snapshot is loaded. */
   async start(): Promise<void> {
+    this.refreshes.start();
     this.unlisten ??= await this.notifications.listen(channel, () => void this.refresh().catch(logRefreshFailure), () => void this.refresh().catch(logRefreshFailure));
     await this.refresh();
   }
 
   async stop(): Promise<void> {
+    this.refreshes.stop();
     const unlisten = this.unlisten; this.unlisten = undefined;
     await unlisten?.();
   }
 
   /** The saved value, or undefined when the key was never set. */
   get(key: PlatformSettingKey): SettingValue | undefined {
+    this.refreshes.check();
     if (!this.loaded) throw new Error(`platform setting ${key} read before the settings were loaded`);
     return this.values.get(key);
   }
@@ -130,9 +133,7 @@ export class PlatformSettings {
    * refresh asked for after a commit always ends with a snapshot that includes that commit.
    */
   refresh(): Promise<void> {
-    if (this.running) return this.queued ??= this.running.then(() => { this.queued = undefined; return this.refresh(); });
-    this.running = this.read().finally(() => { this.running = undefined; });
-    return this.running;
+    return this.refreshes.refresh();
   }
 
   private async read(): Promise<void> {

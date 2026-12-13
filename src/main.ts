@@ -126,7 +126,7 @@ engine.botPrWake.start(60_000, { intervalMs: patrolIntervalMs, cooldownMs: patro
 const external=new ExternalService(store,{githubUrl:process.env.BOT_GITHUB_API_URL,privateHosts:(process.env.BOT_FORWARD_PRIVATE_HOSTS||'').split(',').map(v=>v.trim().toLowerCase()).filter(Boolean)});external.forwarder.start();
 // Fail closed on saved project_environments before starting TaskEngine immediately, then reconcile in the background
 // so slow pending operations never delay engine startup and manager_not_ready never clears the startup gate.
-void startProjectRuntime(projects, engine);
+await startProjectRuntime(projects, engine, undefined, { background: true });
 const timer = setInterval(() => { void projects.reconcile().catch(error => console.error('[projects] reconciliation failed:', error)); }, 5000);
 // A deletion that could not delete its notes volume is retried with backoff; what stays behind fails `/readyz` (#771).
 const reclaimer = new NotesReclaimer(store, projects, {
@@ -143,8 +143,9 @@ const installations = new InstallationSync(store, process.env.BOT_GITHUB_API_URL
 installations.onSynced = () => { void githubRefresh.runChanged().catch(error => console.error('[github-refresh] post-sync failed:', error)); };
 installations.start();
 const onboarding = new Onboarding(store, { tunnelFile: process.env.BOT_TUNNEL_TOKEN_FILE, tunnelMetrics: process.env.BOT_TUNNEL_METRICS_URL, githubUrl: process.env.BOT_GITHUB_API_URL });
-setTimeout(() => void installations.syncAll(), 5000).unref();
-const syncTimer = setInterval(() => void installations.syncAll(), 10 * 60_000);
+const syncInstallations = () => void installations.syncAll().catch(error => console.error('[installations] sync failed:', error));
+setTimeout(syncInstallations, 5000).unref();
+const syncTimer = setInterval(syncInstallations, 10 * 60_000);
 const boards = new PublicBoards(store, resolve(dirname(databasePath), 'public-boards'), process.env.BOT_GITHUB_API_URL, undefined, {
   cooldownMs: publicBoardCooldownMs,
   reconcileMs: publicBoardReconcileMs,

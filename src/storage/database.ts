@@ -19,7 +19,6 @@ import { serviceRoleDirectory } from '../service-roles/view.js';
 import { clusterView } from '../cluster/view.js';
 import { sshTargetView } from '../projects/ssh-view.js';
 import { migrateLegacyServiceBindings, migrateModelGrants } from '../channels/service-bindings.js';
-import { loadChannelCredentials } from '../channels/repo.js';
 import { pinGroupBindingsToPi } from '../roles/native-to-pi.js';
 import { skillCandidateEvalsStorage } from '../roles/skill-candidate-evals.js';
 import { failInterruptedEvalRuns } from '../eval/run-storage.js';
@@ -136,7 +135,6 @@ export class Store {
     // Before anything that may write a trace: the redactor reads the credentials from this view, and the models' keys
     // from the model catalog's (which every model request and the role checks read too).
     await credentialView(this).follow(this.notifications);
-    await loadChannelCredentials(this);
     await modelCatalog(this).follow();
     // The defaults read the built-in skills from memory; syncBuiltinSkills below reads them again once registered.
     await loadBuiltinSkillCatalog(this);
@@ -234,19 +232,11 @@ export class Store {
     this.auditWrites.add(write);
   }
   close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    for (const view of [clusterView(this), sshTargetView(this), serviceRoleDirectory(this), credentialView(this)]) view.stop().catch(error => console.error('[store] view listener did not stop:', error));
-    this.stopConfigurationListener?.().catch(error => console.error('[store] project configuration listener did not stop:', error));
-    this.settings.stop().catch(error => console.error('[store] settings listener did not stop:', error));
-    modelCatalog(this).stopFollowing().catch(error => console.error('[store] model catalog listener did not stop:', error));
-    this.directory.stop().catch(error => console.error('[store] identity listener did not stop:', error));
-    // The index writes still in flight need the pool, which whoever opened it closes after closeAsync().
-    this.drained = Promise.all([this.auditWritten(), this.trajectories.drain()]).then(() => {}, error => console.error('[store] trajectory index writes did not finish:', error))
-      .finally(() => { this.trajectories.dispose(); return engineInstance(this).stop(); });
+    void (this.drained ??= this.shutdown()).catch(error => console.error('[store] shutdown failed:', error));
   }
-  async closeAsync(): Promise<void> {
-    if (this.closed) { await this.drained; return; }
+  closeAsync(): Promise<void> { return this.drained ??= this.shutdown(); }
+
+  private async shutdown(): Promise<void> {
     this.closed = true;
     await this.auditWritten();
     await this.trajectories.drain().catch(error => console.error('[store] trajectory index writes did not finish:', error));
@@ -255,6 +245,7 @@ export class Store {
     await this.settings.stop().catch(error => console.error('[store] settings listener did not stop:', error));
     await modelCatalog(this).stopFollowing().catch(error => console.error('[store] model catalog listener did not stop:', error));
     await this.directory.stop().catch(error => console.error('[store] identity listener did not stop:', error));
+    await this.notifications.close();
     await engineInstance(this).stop();
     this.trajectories.dispose();
   }

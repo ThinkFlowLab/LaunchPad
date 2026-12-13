@@ -276,3 +276,23 @@ test('databaseConfigFromEnv reads the prefixed variables and rejects bad numbers
   });
   assert.throws(() => databaseConfigFromEnv('BOT', { BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_POOL_MAX: '-1' }), /BOT_DATABASE_POOL_MAX must be a non-negative integer/);
 });
+
+test('a failed first LISTEN releases all subscribers and cannot signal a replacement', async () => {
+  const calls = [], delivered = [];
+  const notifications = new Notifications({ pool: { async listen(channel, notify, ready) {
+    calls.push({ notify, ready });
+    if (calls.length === 1) throw new Error('disconnected');
+    ready();
+    return { async unlisten() { delivered.push('stopped'); } };
+  } } });
+  const listen = () => notifications.listen('work', payload => delivered.push(payload), () => delivered.push('ready'));
+  await Promise.all([assert.rejects(listen(), /disconnected/), assert.rejects(listen(), /disconnected/)]);
+  assert.equal(calls.length, 1);
+  const stop = await listen();
+  calls[0].ready();
+  calls[0].notify('obsolete');
+  calls[1].notify('current');
+  await notifications.close();
+  await stop();
+  assert.deepEqual(delivered, ['ready', 'current', 'stopped']);
+});

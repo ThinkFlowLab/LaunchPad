@@ -836,9 +836,11 @@ export class SshAccess {
       let input: any;
       try { input = size <= 256 * 1024 ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null; } catch { input = null; }
       const id = typeof input?.target === 'string' ? input.target : '';
-      try { if(grant.kind==='assistant')await grant.verify?.(); }
-      catch { this.revoke(grant); reply(401,{ok:false,error:'ssh_grant_invalid'}); return; }
-      const row = input ? this.target(grant, id) : null;
+      let row;
+      try {
+        if (grant.kind === 'assistant') await grant.verify?.();
+        row = input ? this.target(grant, id) : null;
+      } catch { this.revoke(grant); reply(401,{ok:false,error:'ssh_grant_invalid'}); return; }
       const deny = () => { this.audit(grant, route + '.denied', id); reply(403, { ok: false, error: 'ssh_target_denied' }); };
       if (!row) return deny();
       if (route === 'check') return reply(200, { ok: true });

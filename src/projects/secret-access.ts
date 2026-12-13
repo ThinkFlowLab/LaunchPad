@@ -390,9 +390,10 @@ export class SecretAccess {
         reply(413, { ok: false, error: 'payload_too_large' });
         return;
       }
-      try { if(grant.kind==='assistant')await grant.verify?.(); }
-      catch { this.revoke(grant); reply(401,{ok:false,error:'secret_grant_invalid'}); return; }
-      if (!this.isLive(grant)) {
+      try {
+        if (grant.kind === 'assistant') await grant.verify?.();
+        if (!this.isLive(grant)) throw new Error('secret_grant_invalid');
+      } catch {
         this.revoke(grant);
         reply(401, { ok: false, error: 'secret_grant_invalid' });
         return;

@@ -71,3 +71,23 @@ test('platform settings reject keys that have no runtime owner', async t => {
   await store.settings.set('tasks.concurrency', 4);
   assert.equal(store.settings.get('tasks.concurrency'), 4);
 });
+
+test('a rejected refresh refuses stale settings, releases a queued refresh and retries without another write', async t => {
+  let read = async () => [{ key: 'feedback_box', value: 'old' }];
+  const settings = new PlatformSettings({ independentSql: () => read() }, {});
+  t.after(() => settings.stop());
+  await settings.refresh();
+  const gate = Promise.withResolvers();
+  read = () => gate.promise;
+  const first = settings.refresh(), next = settings.refresh();
+  read = async () => [{ key: 'feedback_box', value: 'new' }];
+  gate.reject(new Error('disconnect'));
+  await assert.rejects(first, /disconnect/);
+  await next;
+  assert.equal(settings.get('feedback_box'), 'new');
+  read = async () => { throw new Error('disconnect'); };
+  await assert.rejects(settings.refresh(), /disconnect/);
+  assert.throws(() => settings.get('feedback_box'), /stale/);
+  read = async () => [{ key: 'feedback_box', value: 'recovered' }];
+  await eventually(() => { try { return settings.get('feedback_box'); } catch { return null; } }, 'recovered');
+});

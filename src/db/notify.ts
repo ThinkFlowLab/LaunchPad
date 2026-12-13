@@ -24,20 +24,34 @@ export class Notifications {
     if (!entries) this.listeners.set(channel, entries = new Set());
     const entry = { onNotify, onListen };
     entries.add(entry);
+    const group = entries;
     let ready = this.ready.get(channel);
     if (!ready) {
-      ready = this.db.pool.listen(channel,
-        payload => { for (const listener of this.listeners.get(channel) ?? []) safely(() => listener.onNotify(payload)); },
+      ready = Promise.resolve().then(() => this.db.pool.listen(channel,
+        payload => {
+          if (this.listeners.get(channel) !== group) return;
+          for (const listener of group) safely(() => listener.onNotify(payload));
+        },
         () => {
+          if (this.listeners.get(channel) !== group) return;
           this.listening.add(channel);
           for (const listener of this.listeners.get(channel) ?? []) if (listener.onListen) safely(listener.onListen);
-        });
+        }));
       this.ready.set(channel, ready);
     } else if (onListen && this.listening.has(channel)) {
       // The connection already listens, so this consumer missed the onlisten call: give it its own.
       safely(onListen);
     }
-    await ready;
+    try { await ready; }
+    catch (error) {
+      entries.delete(entry);
+      if (this.listeners.get(channel) === entries) {
+        this.listeners.delete(channel);
+        this.ready.delete(channel);
+        this.listening.delete(channel);
+      }
+      throw error;
+    }
     return async () => {
       entries.delete(entry);
       if (entries.size || this.listeners.get(channel) !== entries) return;
@@ -46,6 +60,18 @@ export class Notifications {
       this.listening.delete(channel);
       await (await ready).unlisten();
     };
+  }
+
+  /** Release listeners owned by the store, including consumers with the same lifetime as the store. */
+  async close(): Promise<void> {
+    const subscriptions = [...this.ready.values()];
+    this.listeners.clear();
+    this.ready.clear();
+    this.listening.clear();
+    await Promise.all(subscriptions.map(async subscription => {
+      try { await (await subscription).unlisten(); }
+      catch (error) { console.error('[db] unlisten failed:', error); }
+    }));
   }
 
   /** Sends a notification with the caller's transaction, so it is delivered only if that transaction commits. */
