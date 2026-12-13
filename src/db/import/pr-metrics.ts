@@ -41,7 +41,7 @@ const tables = [
     columns: `
       repository_id, default_branch, main_ci_status, main_ci_broken_since, main_ci_broken_sha,
       main_ci_failing_workflows, main_ci_workflow_states, main_ci_last_green_at, main_ci_last_green_sha,
-      release_cadence_days, next_planned_release_at, last_release_tag, last_release_at, merge_p90_target_hours,
+      release_cadence_days, next_planned_release_at, last_release_tag, last_release_at, release_overdue_days, merge_p90_target_hours,
       conflict_ratio_target_pct, high_risk_sla_hours, main_ci_red_sla_hours, high_risk_patterns, updated_at
     `,
     json: ['main_ci_failing_workflows', 'main_ci_workflow_states', 'high_risk_patterns'],
@@ -81,7 +81,7 @@ export const prMetricsImport: ImportStep = {
   name: 'pr-metrics',
   read(source) {
     return tables.filter(({ table }) => hasSourceTable(source, table)).map(({ table, key, columns, json, times }) => {
-      const sourceRows = Number(source.prepare(`SELECT count(*) AS n FROM ${table} ORDER BY rowid`).get()!.n);
+      const sourceRows = Number(source.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n);
       function* batches() {
         for (const row of source.prepare(`SELECT ${columns} FROM ${table} ORDER BY rowid`).iterate()) {
           const converted: Record<string, unknown> = { ...row };

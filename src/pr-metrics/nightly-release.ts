@@ -327,7 +327,7 @@ export async function recomputeNightlyWorkflowHealth(
 }
 
 /**
- * Computes fresh Nightly rolling metrics on read without mutating SQLite (Store-safe).
+ * Computes fresh Nightly rolling metrics on read without updating the stored snapshot.
  * Uses `repository_nightly_runs` when available so aging beyond 7d updates immediately even without new webhooks!
  */
 export async function evaluateNightlyHealthLive(

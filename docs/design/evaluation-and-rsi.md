@@ -12,7 +12,7 @@
 
 ## 数据模型
 
-技能候选与状态变更事件存放在控制面的 PostgreSQL 数据库。创建或撤回候选时，候选记录、状态变更事件和审计随同一个事务提交。并发撤回只有一次能从草稿进入拒绝状态。
+技能候选与状态变更事件存放在控制面的 PostgreSQL 数据库。创建或撤回候选时，候选记录、状态变更事件和审计随同一个事务提交。并发撤回只有一次能从草稿进入拒绝状态。晋升、拒绝与回滚在项目配置锁下锁定技能行，版本指针和事件在同一个事务提交。候选事件按时间和递增序号排序，迁入同一时刻的旧事件时沿用原写入顺序。
 
 | 表 | 作用 | 关键约束 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@
 | `outcome` | 从默认分支合入满 30 天无异常的安全 PR 挖掘的正样本对照题 | 挖掘器按合入时间与结果自动生成标准确定性 `checks` 契约 |
 | `outcome_escape` | 从已确认的历史故障（回滚、回归修复、事故、定时回归失守）挖掘的负样本题 | 挖掘器基于故障类型与归因自动生成标准确定性 `checks` 契约 |
 
-导入历史任务只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。历史交付故障挖掘器（`src/eval/outcome-miner.ts`）则由超管经 `POST /api/eval/outcome-mining/import` 显式触发，读取 `pr_lifecycle_metrics` 与 `pr_outcome_attributions` 中确定性或人工确认的故障（严格排除未确认推断与已驳回记录）以及合入满 30 天无故障的安全 PR（支持确定性分层抽样），按 `merged_at` 严格单调划分 `train` / `validation` / `test` 三切分（杜绝未来信息泄漏至训练集），经 `evalChecks` 校验后写入私有 `expected`；旧库通过幂等 SQLite 表重建迁移安全放宽 `eval_tasks.source` 约束（全程保留外键与全部现有数据），响应严格仅返回 `EvalTaskSummary[]`（零 `expected` 泄漏），且生产 `model_requests` 与 `eval_run_usage` 零写入。
+导入历史任务只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。历史交付故障挖掘器（`src/eval/outcome-miner.ts`）则由超管经 `POST /api/eval/outcome-mining/import` 显式触发，读取 `pr_lifecycle_metrics` 与 `pr_outcome_attributions` 中确定性或人工确认的故障（严格排除未确认推断与已驳回记录）以及合入满 30 天无故障的安全 PR（支持确定性分层抽样），按 `merged_at` 严格单调划分 `train` / `validation` / `test` 三切分（杜绝未来信息泄漏至训练集），经 `evalChecks` 校验后写入私有 `expected`；PostgreSQL 迁移在原表上修改 `eval_tasks.source` 检查约束，保留外键和历史题目，响应严格仅返回 `EvalTaskSummary[]`（零 `expected` 泄漏），且生产 `model_requests` 与 `eval_run_usage` 零写入。
 
 ## HTTP API
 

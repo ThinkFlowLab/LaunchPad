@@ -232,7 +232,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
       `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
        VALUES(?,'101',1,1,?,0,0,?) ON CONFLICT(account_id,repository_id) DO UPDATE SET
        generation=1,collected_generation=1,active_path=excluded.active_path,attempts=0,next_attempt=0,last_collected_at=excluded.last_collected_at`,
-      acc.id, snapDir, hoursAgo(0.1),
+      acc.id, snapDir, Date.parse(hoursAgo(0.1)),
     );
 
     await page.setViewportSize({ width: 1440, height: 900 });

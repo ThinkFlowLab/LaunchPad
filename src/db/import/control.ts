@@ -20,6 +20,7 @@ import { eventIntakeImport } from './event-intake.js';
 import { boardModelsImport } from './board-models.js';
 import { channelsImport } from './channels.js';
 import { projectConfigurationImport } from './project-configuration.js';
+import { prMetricsImport } from './pr-metrics.js';
 import { projectOperationsImport } from './project-operations.js';
 import { schedulesImport } from './schedules.js';
 import { clusterEnvironmentsImport } from './cluster-environments.js';
@@ -61,8 +62,6 @@ const resumeProjections: ImportStep = {
     if (hasSourceTable(source, 'schedule_events')) await sql`ALTER TABLE deliveries ENABLE TRIGGER schedule_ci_event`;
   },
 };
-
-import { prMetricsImport } from './pr-metrics.js';
 
 export const controlImportSteps: ImportStep[] = [projections, settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, prMetricsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport, resumeProjections];
 export function importControl(sourcePath: string, db: Database, options: { steps?: ImportStep[]; migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {

@@ -130,7 +130,7 @@ CREATE TABLE repository_delivery_health (
   next_planned_release_at timestamptz,
   last_release_tag TEXT,
   last_release_at timestamptz,
-  release_overdue_days REAL,
+  release_overdue_days double precision,
   merge_p90_target_hours INTEGER NOT NULL DEFAULT 72,
   conflict_ratio_target_pct INTEGER NOT NULL DEFAULT 20,
   high_risk_sla_hours INTEGER NOT NULL DEFAULT 24,

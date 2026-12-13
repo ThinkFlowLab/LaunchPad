@@ -270,7 +270,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
     `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
      VALUES(?,'101',1,1,?,0,0,?) ON CONFLICT(account_id,repository_id) DO UPDATE SET
        generation=1,collected_generation=1,active_path=excluded.active_path,attempts=0,next_attempt=0,last_collected_at=excluded.last_collected_at`,
-    acc.id, snapDir, new Date().toISOString(),
+    acc.id, snapDir, Date.now(),
   );
 
   // Serve directly via servePublishedBoard on a loopback HTTP server
@@ -316,6 +316,8 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
 
   let graphqlCalls = 0;
   let rateLimitInjected = false;
+  const fetching = Promise.withResolvers();
+  const release = Promise.withResolvers();
 
   const mockGithubFactory = () => ({
     defaultBranch: 'main',
@@ -325,6 +327,10 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
     async revokeTokens() {},
     async graphql(_q, vars) {
       graphqlCalls++;
+      if (graphqlCalls === 1) {
+        fetching.resolve();
+        await release.promise;
+      }
       if (!vars.after) {
         return {
           repository: {
@@ -417,7 +423,18 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
   });
 
   // Pass 1: page 1 succeeds & checkpoints cursor-page-1; page 2 hits rate limit -> job pauses cleanly with next_run_at!
-  const paused = await worker.processJob('101');
+  const first = worker.processJob('101');
+  let paused;
+  try {
+    await Promise.race([fetching.promise, first.then(() => assert.fail('backfill ended before fetching'))]);
+    // A simultaneous manual request must neither reset the cursor nor fetch a duplicate page.
+    assert.equal((await queueRepositoryBackfill(h.store, '101', { force: true, nowMs: clock })).status, 'running');
+    assert.equal(await worker.processJob('101'), null);
+    assert.equal(graphqlCalls, 1);
+  } finally {
+    release.resolve();
+    paused = await first;
+  }
   assert.equal(paused.status, 'paused');
   assert.equal(paused.cursor, 'cursor-page-1');
   assert.equal(paused.scanned_prs, 1);

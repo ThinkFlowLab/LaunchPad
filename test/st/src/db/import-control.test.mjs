@@ -489,6 +489,7 @@ test('streams skill versions , bundles and candidate proposals with their origin
     'other-hash', 'draft', null, created, 'admin', created, 'admin');
   const event = sqlite.prepare('INSERT INTO skill_candidate_events VALUES(?,?,?,?,?,?,?,?)');
   event.run('event', 'draft', 'created', null, 'draft', '{"base_version":1}', 'admin', created);
+  event.run('another', 'draft', 'edited', 'draft', 'draft', '{}', 'admin', created);
   event.run('foreign-event', 'foreign', 'created', null, 'draft', '{}', 'admin', created);
   sqlite.exec(`INSERT INTO skill_candidate_evals(id,candidate_id,repository_id,set_id,created_at) VALUES
     ('other','foreign','101','set-1','2026-12-01'), ('bad-set','draft','101','absent','2026-12-01');
@@ -504,14 +505,15 @@ test('streams skill versions , bundles and candidate proposals with their origin
   ]);
   assert.equal((await db.sql`SELECT model_id FROM policies WHERE repository_id='101'`)[0].model_id, 'model-in-sqlite');
   assert.deepEqual(report.tables.filter(row => row.step === 'skill-candidates').map(row => [row.written, row.skipped.map(skip => skip.row)]),
-    [[1, ['foreign']], [1, ['foreign-event']]]);
+    [[1, ['foreign']], [2, ['foreign-event']]]);
   assert.equal((await db.sql`SELECT value FROM settings WHERE key='eval.skill_candidates_ui'`)[0].value, true);
   assert.equal((await db.sql`SELECT value FROM settings WHERE key='eval.skill_variants_pairing'`)[0].value, true);
   assert.deepEqual([...await db.sql`SELECT e.candidate_id, r.score, u.input_tokens FROM skill_candidate_evals e
     JOIN skill_candidate_eval_results r ON r.eval_id=e.id JOIN skill_candidate_eval_usage u ON u.eval_id=e.id`],
     [{ candidate_id: 'draft', score: 0.8, input_tokens: 3 }]);
-  assert.deepEqual([...await db.sql`SELECT id, candidate_id, from_status, to_status FROM skill_candidate_events`],
-    [{ id: 'event', candidate_id: 'draft', from_status: null, to_status: 'draft' }]);
+  assert.deepEqual([...await db.sql`SELECT id, candidate_id, from_status, to_status FROM skill_candidate_events ORDER BY created_at, seq`],
+    [{ id: 'event', candidate_id: 'draft', from_status: null, to_status: 'draft' },
+     { id: 'another', candidate_id: 'draft', from_status: 'draft', to_status: 'draft' }]);
   for (const table of ['skill_versions', 'skill_bundle_revisions', 'skill_candidates']) {
     const [row] = await db.sql`SELECT files,created_at FROM ${db.sql(table)}`;
     assert.equal(row.files, files);
@@ -991,4 +993,31 @@ test('a pending channel result keeps its outbox identity when jsonb reorders the
   assert.notEqual(current, key(result));
   assert.equal((await db.sql`SELECT id FROM channel_outbox WHERE idempotency_key=${current}`)[0].id, 'out-send');
   assert.equal((await db.sql`SELECT snapshot_key FROM channel_task_results WHERE id=6`)[0].snapshot_key, current);
+});
+
+test('cutover preserves delivery metrics, tied event order and resumable backfill, and rejects corrupt input', async t => {
+  const { source, db } = await setup(t, { clean: true });
+  const sqlite = new DatabaseSync(source);
+  try {
+    sqlite.exec(readFileSync(new URL('../../../fixtures/import/pr-metrics.sql', import.meta.url), 'utf8'));
+    sqlite.exec("UPDATE pr_lifecycle_events SET meta='{' WHERE id='z'");
+    await assert.rejects(importControl(source, db), /invalid JSON in pr_lifecycle_events.meta/);
+    assert.equal((await db.sql`SELECT id FROM repositories`).length, 0);
+    sqlite.exec("UPDATE pr_lifecycle_events SET meta='{}' WHERE id='z'; UPDATE pr_metrics_backfill_jobs SET updated_at='bad'");
+    await assert.rejects(importControl(source, db), /invalid timestamp in pr_metrics_backfill_jobs.updated_at/);
+    assert.equal((await db.sql`SELECT id FROM pr_lifecycle_events`).length, 0);
+    sqlite.exec("UPDATE pr_metrics_backfill_jobs SET updated_at='2026-01-01'");
+  } finally { sqlite.close(); }
+  const report = await importControl(source, db);
+  const tables = report.tables.filter(table => table.step === 'pr-metrics');
+  assert.equal(tables.length, 7);
+  for (const table of tables) assert.equal(table.written, table.table === 'pr_lifecycle_events' ? 2 : 1);
+  assert.equal((await db.sql`SELECT value FROM settings WHERE key='eval.skill_promotion'`)[0].value, true);
+  assert.deepEqual([...await db.sql`SELECT id, meta FROM pr_lifecycle_events ORDER BY occurred_at, seq`],
+    [{ id: 'z', meta: {} }, { id: 'a', meta: { push: 1 } }]);
+  assert.deepEqual((await db.sql`SELECT high_risk_reasons FROM pr_lifecycle_metrics`)[0].high_risk_reasons, ['workflow']);
+  assert.equal((await db.sql`SELECT release_overdue_days FROM repository_delivery_health`)[0].release_overdue_days, 3.14159265);
+  assert.equal((await db.sql`SELECT run_id FROM repository_nightly_runs`)[0].run_id, 12345678901);
+  assert.deepEqual((await db.sql`SELECT status, cursor, next_run_at FROM pr_metrics_backfill_jobs`)[0],
+    { status: 'paused', cursor: 'continue-here', next_run_at: 1797152690926 });
 });

@@ -297,7 +297,7 @@ test('custom static-site tabs support zero-intrusive ResizeObserver auto-height,
     expect(spaCreated.status).toBe(201);
 
     // 2. Seed published static sites under board/apps/<slug>/ in the active snapshot.
-    const activeJob = copyGet(f.h.store, 'SELECT active_path FROM public_board_jobs WHERE repository_id=?', '101');
+    const [activeJob] = await f.h.store.pg.sql`SELECT active_path FROM public_board_jobs WHERE repository_id='101'`;
     const plainDir = join(String(activeJob.active_path), 'board/apps/plain-docs');
     const spaDir = join(String(activeJob.active_path), 'board/apps/prod-metrics');
     await mkdir(join(plainDir, 'guide'), { recursive: true });
