@@ -611,7 +611,7 @@ function inspectAcpProductAvailability(
         for (const name of readdirSync(parent)) {
           if (!acpVersion.test(name)) continue;
           try {
-            const raw = readAcpProduct(rootReal, product, name);
+            const raw = readAcpProduct(rootReal, product, name, arch);
             manifests.push(acpManifestToView(raw, product, arch, containerRoot, join(parent, name)));
           } catch {}
         }
@@ -627,7 +627,7 @@ function inspectAcpProductAvailability(
   let selected: AgentToolManifest | null = null;
   let reason: string | null = null;
   try {
-    const selRaw = readAcpProduct(rootReal, product);
+    const selRaw = readAcpProduct(rootReal, product, undefined, arch);
     selected = manifests.find(m => m.version === selRaw.version) ?? acpManifestToView(selRaw, product, arch, containerRoot, join(parent, selRaw.version));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? (error as Error).message;
@@ -1467,8 +1467,8 @@ export class AgentToolManager {
     }
   }
 
-  private writeAcpSelectedPointer(rootReal: string, product: AgentToolAcpProduct, version: string): void {
-    readAcpProduct(rootReal, product, version);
+  private writeAcpSelectedPointer(rootReal: string, product: AgentToolAcpProduct, version: string, arch: AgentToolArch): void {
+    readAcpProduct(rootReal, product, version, arch);
     const parent = resolve(rootReal, 'acp', product);
     const tmp = resolve(parent, `.selected-${randomBytes(6).toString('hex')}`);
     writeFileSync(tmp, version + '\n', { mode: 0o644 });
@@ -1536,8 +1536,8 @@ export class AgentToolManager {
       mkdirSync(dirname(finalDir), { recursive: true, mode: 0o755 });
       chmodSync(dirname(finalDir), 0o755);
       this.replaceVersionDir(stageDir, finalDir, { cli: icodeProductId, version, rootReal, arch });
-      this.writeAcpSelectedPointer(rootReal, icodeProductId, version);
-      return acpManifestToView(readAcpProduct(rootReal, icodeProductId, version), icodeProductId, arch, this.containerRoot, finalDir);
+      this.writeAcpSelectedPointer(rootReal, icodeProductId, version, arch);
+      return acpManifestToView(readAcpProduct(rootReal, icodeProductId, version, arch), icodeProductId, arch, this.containerRoot, finalDir);
     } finally {
       rmSync(stageDir, { recursive: true, force: true });
     }
@@ -1607,8 +1607,8 @@ export class AgentToolManager {
       });
 
       const finalDir = resolve(rootReal, 'acp', workswarmProductId, version);
-      const verified = readAcpProduct(rootReal, workswarmProductId, version);
-      this.writeAcpSelectedPointer(rootReal, workswarmProductId, version);
+      const verified = readAcpProduct(rootReal, workswarmProductId, version, arch);
+      this.writeAcpSelectedPointer(rootReal, workswarmProductId, version, arch);
       return acpManifestToView(verified, workswarmProductId, arch, this.containerRoot, finalDir);
     } finally {
       rmSync(sourceDir, { recursive: true, force: true });
@@ -1830,7 +1830,7 @@ export class AgentToolManager {
           const remaining = before.compatible_versions.filter(v => v !== targetVersion);
           if (before.selected_version === targetVersion) {
             if (remaining.length > 0) {
-              this.writeAcpSelectedPointer(rootReal, input.cli, remaining[0]!);
+              this.writeAcpSelectedPointer(rootReal, input.cli, remaining[0]!, arch);
             } else if (existsSync(selectedFile)) {
               rmSync(selectedFile, { force: true });
             }

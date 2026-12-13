@@ -42,7 +42,9 @@ export function validateAcpLaunch(launch) {
   return launch;
 }
 
-export function readAcpProduct(root, id, selected) {
+// `arch` must be the arch the product was installed for (the installer resolves checksums by it). Callers that read on
+// the same host that installs (runner, install script) may omit it; the control plane passes its configured arch.
+export function readAcpProduct(root, id, selected, arch = process.arch) {
   if (!acpProductId.test(id)) throw new Error('invalid_acp_product');
   const parent = join(realpathSync(root), 'acp', id);
   const version = selected ?? readFileSync(join(parent, 'selected'), 'utf8').trim();
@@ -53,7 +55,7 @@ export function readAcpProduct(root, id, selected) {
   if (manifest.schema !== 'bot.acp-product/1' || manifest.id !== id || manifest.version !== version ||
       !hash.test(manifest.sourceSha256 ?? '')) throw new Error('invalid_acp_product_manifest');
   if (id === icodeProductId) {
-    const expected = icodeReleases.get(version)?.sha256[process.arch];
+    const expected = icodeReleases.get(version)?.sha256[arch];
     if (!expected || manifest.distribution !== 'linux-offline' || manifest.sourceSha256 !== expected) {
       throw new Error('icode_release_unsupported');
     }
