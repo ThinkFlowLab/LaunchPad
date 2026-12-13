@@ -3,6 +3,7 @@ import { pipeline } from 'node:stream/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { Database, TransactionSql } from '../database.js';
+import { hasSourceTable, jsonNul } from './convert.js';
 import type { Migration } from '../migrate.js';
 
 // The one-time move of a service's SQLite file into PostgreSQL (design/postgresql, W1 §5), shared by the control plane
@@ -32,6 +33,8 @@ export interface ImportedTable {
    * For a table too large to hold at once (the task timeline): its rows read batch by batch while the import writes
    * them, instead of `rows`. `skipped` fills as they are read.
    */
+  /** Keys known before streaming large payloads, for later steps' parent checks. */
+  acceptedKeys?: Set<string>;
   batches?: () => Iterable<Record<string, unknown>[]>;
   skipped: { row: string; reason: string }[];
 }
@@ -45,8 +48,8 @@ export interface ImportStep {
   /** `earlier` holds the tables the steps before this one converted, for rows that reference them. */
   read(source: DatabaseSync, earlier: ImportedTable[]): ImportedTable[];
   /** Run in the import's transaction before and after the step's rows are written (a trigger set aside, sequences moved). */
-  start?(sql: TransactionSql): Promise<void>;
-  finish?(sql: TransactionSql): Promise<void>;
+  start?(sql: TransactionSql, source: DatabaseSync): Promise<void>;
+  finish?(sql: TransactionSql, source: DatabaseSync): Promise<void>;
 }
 export interface TableReport { step: string; table: string; source_rows: number; written: number; skipped: { row: string; reason: string }[]; sampled: number }
 export interface ImportReport { source: string; tables: TableReport[] }
@@ -89,6 +92,9 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
     const read: { step: ImportStep; tables: ImportedTable[] }[] = [];
     for (const step of steps) read.push({ step, tables: step.read(source, read.flatMap(entry => entry.tables)) });
     return await db.transaction(async sql => {
+      // Large COPY streams and synchronous reads of the stopped source may outlive request limits.
+      await sql`SET LOCAL statement_timeout = 0`;
+      await sql`SET LOCAL idle_in_transaction_session_timeout = 0`;
       const [applied] = await sql<{ version: number | null }[]>`SELECT max(version) AS version FROM schema_migrations`;
       const latest = migrations.at(-1)?.version ?? 0;
       if (applied?.version !== latest) throw new Error(`the database is at migration ${applied?.version ?? 0}, not ${latest}: start the new version's migrations first`);
@@ -98,14 +104,18 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
       }
       const tables: TableReport[] = [];
       for (const { step, tables: converted } of read) {
-        await step.start?.(sql);
+        await step.start?.(sql, source);
         for (const table of converted) {
           // Every stride-th written row is read back; a streamed table strides by the rows it read.
           const stride = Math.max(1, Math.ceil((table.batches ? table.sourceRows : table.rows.length) / sample)), picked: Record<string, unknown>[] = [];
           let written = 0;
           function* batches() {
             for (const rows of table.batches ? table.batches() : [table.rows]) {
-              for (const row of rows) if ((written++) % stride === 0 && picked.length < sample) picked.push(row);
+              for (const row of rows) {
+                for (const key of table.json ?? []) if (jsonNul(row[key]))
+                  throw new Error(`invalid JSON in ${table.table}.${key}: decoded NUL character`);
+                if ((written++) % stride === 0 && picked.length < sample) picked.push(row);
+              }
               if (rows.length) yield rows;
             }
           }
@@ -121,17 +131,43 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
           tables.push({ step: step.name, table: table.table, source_rows: table.sourceRows, written, skipped: table.skipped,
             sampled: await compare(sql, table, picked) });
         }
-        await step.finish?.(sql);
+        await step.finish?.(sql, source);
       }
       const report = { source: sourcePath, tables };
       await options.finish?.(sql, report);
       return report;
-    });
+    }, { retries: 0 });
   } finally { source.close(); }
 }
 
+// Pruning or cascading a deletion never lowered an SQLite AUTOINCREMENT high-water mark.
+// Older schemas may lack sqlite_sequence, so also honor durable consumers of a pruned feed.
+const cursors: Record<string, [string, string]> = {
+  external_events: ['external_event_cursors', 'last_sequence'],
+  channel_task_results: ['channel_result_cursor', 'sequence'],
+  schedule_events: ['notification_subscriptions', 'event_cursor'],
+  task_child_events: ['task_child_waits', 'after_event_id'],
+  review_updates: ['tasks', 'review_update_cursor'],
+};
+export async function restoreSequence(sql: TransactionSql, source: DatabaseSync, table: string, column: string): Promise<void> {
+  const high = hasSourceTable(source, 'sqlite_sequence')
+    ? source.prepare('SELECT max(seq) AS n FROM sqlite_sequence WHERE name=?').get(table)?.n : null;
+  const cursor = cursors[table];
+  const consumed = cursor ? sql`(SELECT max(${sql(cursor[1])}) FROM ${sql(cursor[0])})` : sql`0`;
+  await sql`SELECT setval(pg_get_serial_sequence(${table}, ${column}), greatest(watermark, 1), watermark > 0)
+    FROM (SELECT greatest(max(${sql(column)}), ${Number(high ?? 0)}::bigint, ${consumed}, 0) AS watermark FROM ${sql(table)}) AS marks`;
+}
+
 /** Records completion only after every step and its readback have succeeded. The same transaction commits the rows. */
-export async function recordImport(sql: TransactionSql, report: ImportReport): Promise<void> {
+export async function recordImport(sql: TransactionSql, report: ImportReport,
+  mayDiscard: (table: TableReport, skip: TableReport['skipped'][number]) => boolean): Promise<void> {
+  for (const table of report.tables) {
+    const unexpected = table.skipped.find(skip => !mayDiscard(table, skip));
+    if (unexpected || table.written + table.skipped.length !== table.source_rows) {
+      const detail = unexpected ? `row ${unexpected.row} (${unexpected.reason})` : 'row count mismatch';
+      throw new Error(`incomplete ${table.step} import: ${table.table} ${detail}`);
+    }
+  }
   const value = {
     source: report.source,
     imported_at: new Date().toISOString(),

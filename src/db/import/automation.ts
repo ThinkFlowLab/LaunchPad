@@ -22,6 +22,7 @@ export const automationImport: ImportStep = {
   read(source: DatabaseSync, earlier: ImportedTable[]): ImportedTable[] {
     const ids = (table: string, column = 'id') => new Set(earlier.find(entry => entry.table === table)?.rows.map(row => String(row[column])));
     const repositories = ids('repositories'), sets = ids('eval_sets'), users = ids('users'), principals = ids('principals');
+    const candidates = earlier.find(entry => entry.table === 'skill_candidates')?.acceptedKeys;
     const written: Record<string, Set<string>> = {};
     const has = (table: string, key: unknown) => written[table]?.has(String(key)) ?? false;
     const repository = (column: string) => (row: SourceRow) => repositories.has(String(row[column])) ? undefined : `repository ${String(row[column])} was not imported`;
@@ -88,13 +89,15 @@ export const automationImport: ImportStep = {
         + 'tasks_total tasks_skipped baseline_scored baseline_failed baseline_passed baseline_score_sum '
         + 'candidate_scored candidate_failed candidate_passed candidate_score_sum coverage baseline_complete '
         + 'candidate_complete baseline_valid candidate_valid error created_at created_by started_at finished_at',
-        row => times(row, ['created_at'], ['started_at', 'finished_at'])],
+        row => inRepository(row) ?? (sets.has(String(row.set_id)) ? undefined : 'evaluation set was not imported')
+          ?? (candidates?.has(String(row.candidate_id)) ? undefined : 'candidate was not imported')
+          ?? times(row, ['created_at'], ['started_at', 'finished_at'])],
       ['skill_candidate_eval_results', ['id'], 'id eval_id task_id split arm status passed score layers observed error started_at finished_at',
-        row => times(row, ['started_at'], ['finished_at'])],
+        row => (has('skill_candidate_evals', row.eval_id) ? undefined : 'evaluation was not imported') ?? times(row, ['started_at'], ['finished_at'])],
       ['skill_candidate_eval_usage', ['id'], 'id eval_id task_id arm model_id model_name request_id requested_at duration_ms http_status state '
         + 'input_tokens output_tokens cached_input_tokens currency input_per_million output_per_million '
         + 'cache_per_million cost error',
-        row => times(row, ['requested_at'])],
+        row => (has('skill_candidate_evals', row.eval_id) ? undefined : 'evaluation was not imported') ?? times(row, ['requested_at'])],
       ['public_board_oidc_rules', ['id'], 'id repository_id name enabled workflow refs_json events_json environment path_prefix allow_overwrite trigger_extensions_json '
         + 'max_file_bytes last_used_at created_by updated_by created_at updated_at', row => inRepository(row) ?? times(row, ['created_at', 'updated_at'])],
       ['public_board_oidc_uploads', ['id'], 'id repository_id rule_id rule_name paths_json file_count total_bytes sha256 workflow_ref git_ref commit_sha event_name '

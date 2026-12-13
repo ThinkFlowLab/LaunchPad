@@ -18,9 +18,9 @@ export function requirePayloadMigration(source: DatabaseSync, phases: readonly [
 
 /** A time as SQLite kept it (ISO text, UTC when it names no zone, or milliseconds), or undefined for anything else. */
 export function importTime(value: unknown): Date | undefined {
-  if (typeof value === 'number' || typeof value === 'bigint') return Number.isSafeInteger(Number(value)) ? new Date(Number(value)) : undefined;
+  if (typeof value === 'number' || typeof value === 'bigint') return Number.isSafeInteger(Number(value)) && Math.abs(Number(value)) <= 8.64e15 ? new Date(Number(value)) : undefined;
   if (typeof value !== 'string') return undefined;
-  const text = value.trim(), match = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
+  const text = value.trim(), match = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(text);
   if (!match) return undefined;
   const date = new Date(match[1] ? text.replace(' ', 'T') : text.length === 10 ? `${text}T00:00:00Z` : `${text.replace(' ', 'T')}Z`);
   return Number.isNaN(date.getTime()) ? undefined : date;
@@ -41,3 +41,10 @@ export const importOptionalTime = (value: unknown): Converted<Date | null> => {
 };
 export const notTime = (column: string, value: unknown) => `${column} is not a time: ${JSON.stringify(value)}`;
 export const notJson = (column: string) => `${column} is not JSON`;
+
+// Inspect decoded keys and values: a literal backslash followed by "u0000" is valid code, not a NUL.
+export function jsonNul(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('\0');
+  return value !== null && typeof value === 'object' &&
+    Object.entries(value).some(([key, inner]) => key.includes('\0') || jsonNul(inner));
+}

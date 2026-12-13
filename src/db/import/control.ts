@@ -1,6 +1,7 @@
 import type { Database } from '../database.js';
 import { loadMigrations, migrationsDir, type Migration } from '../migrate.js';
 import { importDatabase, recordImport, type ImportReport, type ImportStep } from './engine.js';
+import { hasSourceTable } from './convert.js';
 import { settingsImport } from './settings.js';
 import { accountsImport } from './accounts.js';
 import { installationsImport } from './installations.js';
@@ -30,7 +31,38 @@ import { automationImport } from './automation.js';
 
 export type { ImportedTable, ImportReport, ImportStep, TableReport } from './engine.js';
 
-export const controlImportSteps: ImportStep[] = [settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport];
+// Rebuilding old projections during COPY is both expensive and lossy (expired delivery bodies).
+// The ALTERs roll back with the import. Missing feeds retain their normal projection triggers.
+const projections: ImportStep = {
+  name: 'projection sources',
+  read(source) {
+    const present = ['board_objects', 'board_issue_tasks', 'board_pr_tasks'].filter(name => hasSourceTable(source, name));
+    if (present.length && present.length < 3) throw new Error('incomplete SQLite board projection tables');
+    return [];
+  },
+  async start(sql, source) {
+    if (hasSourceTable(source, 'board_objects')) {
+      await sql`ALTER TABLE tasks DISABLE TRIGGER board_tasks_insert`;
+      await sql`ALTER TABLE task_write_grants DISABLE TRIGGER board_grants_insert`;
+      await sql`ALTER TABLE deliveries DISABLE TRIGGER board_deliveries_insert`;
+    }
+    if (hasSourceTable(source, 'schedule_events')) await sql`ALTER TABLE deliveries DISABLE TRIGGER schedule_ci_event`;
+  },
+};
+const resumeProjections: ImportStep = {
+  name: 'resume projections',
+  read: () => [],
+  async finish(sql, source) {
+    if (hasSourceTable(source, 'board_objects')) {
+      await sql`ALTER TABLE tasks ENABLE TRIGGER board_tasks_insert`;
+      await sql`ALTER TABLE task_write_grants ENABLE TRIGGER board_grants_insert`;
+      await sql`ALTER TABLE deliveries ENABLE TRIGGER board_deliveries_insert`;
+    }
+    if (hasSourceTable(source, 'schedule_events')) await sql`ALTER TABLE deliveries ENABLE TRIGGER schedule_ci_event`;
+  },
+};
+
+export const controlImportSteps: ImportStep[] = [projections, settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport, resumeProjections];
 export function importControl(sourcePath: string, db: Database, options: { steps?: ImportStep[]; migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {
   const steps = options.steps ?? [{
     name: 'assistant memory preflight',
@@ -52,7 +84,12 @@ export function importControl(sourcePath: string, db: Database, options: { steps
         const first = incomplete.skipped[0];
         throw new Error(`incomplete task import: ${incomplete.table} row ${first?.row} (${first?.reason})`);
       }
-      await recordImport(sql, report);
+      await recordImport(sql, report, ({ table }, { reason }) =>
+        (table === 'settings' && reason === 'cleared (null): no row') ||
+        (table === 'sessions' && reason === 'expired') ||
+        (table === 'agent_api_tokens' && reason === 'revoked') ||
+        (table === 'release_preflights' && reason === 'preflight expired at cutover') ||
+        (table === 'role_config_heads' && reason === 'repository no longer exists'));
     },
   });
 }

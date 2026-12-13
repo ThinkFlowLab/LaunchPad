@@ -165,5 +165,6 @@ export const managerImport: ImportStep = {
 };
 
 export function importManager(sourcePath: string, db: Database, options: { migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {
-  return importDatabase(sourcePath, db, { steps: [managerImport], migrations: options.migrations ?? loadMigrations(migrationsDir('manager')), sample: options.sample, finish: recordImport });
+  return importDatabase(sourcePath, db, { steps: [managerImport], migrations: options.migrations ?? loadMigrations(migrationsDir('manager')), sample: options.sample,
+    finish: (sql, report) => recordImport(sql, report, ({ table }, { row }) => table === 'settings' && !managerSettings.includes(row)) });
 }

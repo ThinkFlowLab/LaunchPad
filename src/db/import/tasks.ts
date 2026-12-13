@@ -1,7 +1,8 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { TransactionSql } from '../database.js';
 import type { ImportStep, ImportedTable } from './control.js';
-import { hasSourceTable, importBool, importJson, importOptionalTime, importTime, notJson, notTime, requirePayloadMigration } from './convert.js';
+import { jsonNul, hasSourceTable, importBool, importJson, importOptionalTime, importTime, notJson, notTime, requirePayloadMigration } from './convert.js';
 
 // The task engine's tables (design/postgresql W2 §6). The timeline, logs, ledgers and task inputs are large, so every
 // table is read batch by batch. Diagnostic imports report conversion failures and dependent rows, while a full import
@@ -33,12 +34,6 @@ const payloadPhases: [phase: string, table: string][] = [['task_runs', 'task_run
   ['task_history_copies', 'task_history'], ['task_records_bodies', 'task_records'], ['task_history_candidate_bodies', 'task_history'],
   ['tasks_input_values', 'tasks'], ['task_execution_configs', 'task_execution_configs'], ['task_history_large_bodies', 'task_history']];
 
-// Inspect decoded keys and values: a literal backslash followed by "u0000" is valid code, not a NUL.
-function jsonNul(value: unknown): boolean {
-  if (typeof value === 'string') return value.includes('\0');
-  return value !== null && typeof value === 'object' &&
-    Object.entries(value).some(([key, inner]) => key.includes('\0') || jsonNul(inner));
-}
 /** The first text value PostgreSQL would refuse (it holds a NUL character). */
 const withNul = (row: Record<string, unknown>) => Object.keys(row).find(column => typeof row[column] === 'string' && (row[column] as string).includes('\0'));
 
@@ -131,11 +126,11 @@ export const tasksImport: ImportStep = {
     };
 
     // The tasks the import writes, and each one's project (task_logs carries it).
-    const imported = new Map<string, string>(), taskSkips: Skips = [];
+    const imported = new Map<string, { repository: string; created: Date }>(), taskSkips: Skips = [];
     for (const row of source.prepare('SELECT * FROM tasks').iterate() as Iterable<SourceRow>) {
       const converted = task(row), nul = typeof converted === 'string' ? undefined : withNul(converted);
       if (typeof converted === 'string' || nul) taskSkips.push({ row: String(row.id), reason: typeof converted === 'string' ? converted : `${nul} holds a NUL character` });
-      else imported.set(String(row.id), String(row.repository_id));
+      else imported.set(String(row.id), { repository: String(row.repository_id), created: converted.created_at as Date });
     }
 
     const plain = (columns: string[]): Convert => row => Object.fromEntries(columns.map(column => [column, row[column] ?? null]));
@@ -186,7 +181,7 @@ export const tasksImport: ImportStep = {
         convert: rowOf({ plain: ['id', 'task_id', 'run_id', 'type', 'actor', 'source_ref', 'data', 'schema_version'], jsons: ['caused_by'], times: ['created_at'] }) },
       { table: 'task_logs', key: ['id'], query: 'SELECT * FROM task_logs ORDER BY rowid', tasks: ['task_id'],
         convert: rowOf({ plain: ['id', 'task_id', 'run_id', 'role', 'content', 'content_ref'], times: ['created_at'],
-          keep: row => ({ repository_id: imported.get(String(row.task_id)) }) }) },
+          keep: row => ({ repository_id: imported.get(String(row.task_id))!.repository }) }) },
       { table: 'task_tools', key: ['id'], query: 'SELECT * FROM task_tools ORDER BY rowid', tasks: ['task_id'],
         convert: plain(['id', 'task_id', 'state', 'request', 'request_ref', 'request_sha256', 'result', 'result_ref']) },
       { table: 'github_effects', key: ['id'], query: 'SELECT * FROM github_effects ORDER BY rowid', tasks: ['task_id'],
@@ -227,6 +222,8 @@ export const tasksImport: ImportStep = {
         for (const row of source.prepare(spec.query).iterate() as Iterable<SourceRow>) {
           if (name === 'tasks' && !imported.has(String(row.id))) continue;
           const missing = spec.tasks?.find(column => !imported.has(String(row[column])));
+          // The SQLite upgrade added created_at with DEFAULT '' to historical log rows.
+          if (!missing && name === 'task_logs' && row.created_at === '') row.created_at = imported.get(String(row.task_id))!.created.toISOString();
           const converted = missing ? `task ${JSON.stringify(row[missing])} was not imported` : spec.convert(row);
           const nul = typeof converted === 'string' ? undefined : withNul(converted);
           if (typeof converted === 'string' || nul) { skipped.push({ row: id(row), reason: typeof converted === 'string' ? converted : `${nul} holds a NUL character` }); continue; }
@@ -240,10 +237,10 @@ export const tasksImport: ImportStep = {
   },
   // The trigger would give a ticket of 0 a new one and start a run time that never started.
   async start(sql: TransactionSql) { await sql`ALTER TABLE tasks DISABLE TRIGGER tasks_derive`; },
-  async finish(sql: TransactionSql) {
+  async finish(sql, source) {
     await sql`ALTER TABLE tasks ENABLE TRIGGER tasks_derive`;
     // New tickets and ids follow the imported ones.
     await sql`SELECT setval('task_queue_seq', max(queue_seq)) FROM tasks HAVING max(queue_seq) > 0`;
-    for (const table of ['task_history', 'task_child_events']) await sql`SELECT setval(pg_get_serial_sequence(${table}, 'id'), max(id)) FROM ${sql(table)} HAVING max(id) > 0`;
+    for (const table of ['task_history', 'task_child_events']) await restoreSequence(sql, source, table, 'id');
   },
 };

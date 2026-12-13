@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importTime, notTime } from './convert.js';
@@ -106,10 +107,9 @@ export const managementImport: ImportStep = {
     drop('onboarding_requests', 'application_id', 'onboarding_applications');
     return read_;
   },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const [table, column] of [['management_messages', 'seq'], ['management_events', 'sequence'], ['onboarding_requests', 'seq']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}),
-        greatest(coalesce(max(${sql(column)}),0),1),count(*)>0) FROM ${sql(table)}`;
+      await restoreSequence(sql, source, table, column);
     }
   },
 };

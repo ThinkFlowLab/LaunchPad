@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importJson, importOptionalTime, importTime, notJson, notTime } from './convert.js';
@@ -127,9 +128,9 @@ export const projectOperationsImport: ImportStep = {
       return [{ table, key, sourceRows: read.length, rows, skipped, ...options }];
     });
   },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const table of ['memory_consolidation_runs', 'sync_conflicts', 'sync_tokens']) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table}, 'seq'), greatest((SELECT max(seq) FROM ${sql(table)}), 1))`;
+      await restoreSequence(sql, source, table, 'seq');
     }
   },
 };

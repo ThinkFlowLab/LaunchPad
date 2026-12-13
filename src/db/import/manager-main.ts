@@ -8,7 +8,7 @@ import { importManager } from './manager.js';
 // the manager keeps the source in place and checks the committed marker on subsequent starts.
 const [source] = process.argv.slice(2);
 if (!source) { console.error('usage: node dist/db/import/manager-main.js <manager.sqlite>'); process.exit(2); }
-const database = new Database(databaseConfigFromEnv('MANAGER', process.env, 'bot-manager-import'));
+const database = new Database({ ...databaseConfigFromEnv('MANAGER', process.env, 'bot-manager-import'), statementTimeoutMs: 0, idleInTransactionTimeoutMs: 0 });
 try {
   const migrations = loadMigrations(migrationsDir('manager'));
   await migrate(database.pool, migrations, line => console.error(line));

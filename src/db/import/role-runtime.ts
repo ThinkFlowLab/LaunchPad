@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import { cleanStoredRoleSession } from '../../roles/session-messages.js';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importTime, notTime } from './convert.js';
@@ -63,11 +64,10 @@ export const roleRuntimeImport: ImportStep = {
       return [{ table, key: [...key], sourceRows, rows: [], batches, skipped: [], copy }];
     });
   },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const [table, column] of [['role_assignments', 'seq'], ['role_conversation_events', 'id'],
       ['service_role_own_tasks', 'seq'], ['service_harness_events', 'id']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}),
-        greatest(coalesce(max(${sql(column)}),0),1),count(*)>0) FROM ${sql(table)}`;
+      await restoreSequence(sql, source, table, column);
     }
   },
 };

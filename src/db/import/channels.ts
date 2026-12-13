@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable } from './convert.js';
@@ -62,8 +63,6 @@ const unfit = (row: SourceRow) => {
   const column = Object.keys(row).find(c => typeof row[c] === 'string' && (row[c] as string).includes('\u0000') || row[c] instanceof Uint8Array);
   return column ? `${column} holds ${row[column] instanceof Uint8Array ? 'binary data' : 'a NUL character'}` : undefined;
 };
-
-let resultCursor = 0;
 
 export const channelsImport: ImportStep = {
   name: 'channels',
@@ -153,7 +152,6 @@ export const channelsImport: ImportStep = {
         return row;
       }],
     ];
-    resultCursor = hasSourceTable(source, 'channel_result_cursor') ? Number(source.prepare('SELECT sequence FROM channel_result_cursor WHERE id=1').get()?.sequence ?? 0) : 0;
 
     return tables.flatMap(([table, key, convert, copy]): ImportedTable[] => {
       if (!hasSourceTable(source, table)) return [];
@@ -176,12 +174,12 @@ export const channelsImport: ImportStep = {
       return [{ table, key, sourceRows, rows: [], batches, skipped, copy: copy ?? false }];
     });
   },
-  async finish(sql) {
-    for (const [table, column] of [['channel_service_events', 'sequence'], ['channel_task_results', 'id']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}),
-        greatest(coalesce(max(${sql(column)}),0),1),count(*)>0) FROM ${sql(table)}`;
-    }
-    // The migration seeds the cursor; it continues where SQLite's stood.
+  async finish(sql, source) {
+    const resultCursor = hasSourceTable(source, 'channel_result_cursor')
+      ? Number(source.prepare('SELECT sequence FROM channel_result_cursor WHERE id=1').get()?.sequence ?? 0) : 0;
     await sql`UPDATE channel_result_cursor SET sequence=${resultCursor} WHERE id=1`;
+    for (const [table, column] of [['channel_service_events', 'sequence'], ['channel_task_results', 'id']] as const) {
+      await restoreSequence(sql, source, table, column);
+    }
   },
 };

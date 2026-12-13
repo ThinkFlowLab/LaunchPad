@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importOptionalTime, importTime, notTime } from './convert.js';
@@ -97,10 +98,9 @@ export const eventIntakeImport: ImportStep = {
       return [{ table, key, sourceRows, rows: [], batches, skipped, copy }];
     });
   },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const [table, column] of [['deliveries', 'seq'], ['webhook_inbox', 'seq'], ['event_subscriptions', 'seq'], ['external_events', 'sequence']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}),
-        greatest(coalesce(max(${sql(column)}),0),1),count(*)>0) FROM ${sql(table)}`;
+      await restoreSequence(sql, source, table, column);
     }
   },
 };

@@ -12,11 +12,26 @@ import { openStore, storeDatabase } from '../../../fixtures/store.mjs';
 import { randomBytes } from 'node:crypto';
 
 // The fixed sample (test/fixtures/import/control-sample.sql) imported into a database with every control migration.
-async function setup(t) {
+async function setup(t, { clean = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'import-control-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const source = join(directory, 'control.sqlite'), sqlite = new DatabaseSync(source);
   sqlite.exec(readFileSync(new URL('../../../fixtures/import/control-sample.sql', import.meta.url), 'utf8'));
+  // Diagnostic conversions intentionally exercise bad rows. Cutover tests keep a coherent subset.
+  if (clean) {
+    const keep = new Set(['settings', 'identity_migrations', 'users', 'principals', 'accounts', 'repositories', 'tasks',
+      'task_records', 'task_history', 'task_logs', 'task_runs', 'notification_subscriptions', 'channel_result_cursor',
+      'external_clients', 'external_event_cursors']);
+    sqlite.exec('PRAGMA foreign_keys = OFF');
+    for (const { name } of sqlite.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())
+      if (!keep.has(name)) sqlite.exec(`DELETE FROM "${name}"`);
+    sqlite.exec(`DELETE FROM settings WHERE key IN ('feedback_box','project_tools.quota_gb');
+      DELETE FROM principals WHERE kind <> 'human';
+      DELETE FROM accounts WHERE id NOT IN ('app','bot');
+      DELETE FROM repositories WHERE id='102';
+      DELETE FROM external_clients WHERE id='client-orphan';
+      DELETE FROM external_event_cursors WHERE client_id='client-orphan';`);
+  }
   sqlite.close();
   const { url, drop } = await testDatabase(null);
   const db = new Database({ url, applicationName: 'import-test', log: () => {} });
@@ -26,7 +41,7 @@ async function setup(t) {
 
 test('the sample imports with its conversions, skips what does not validate and reports each table', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const orphan = account => `account "${account}" was not imported`;
   assert.deepEqual(report.tables.filter(table => !['tasks', 'trajectories', 'management', 'event-intake', 'board-models', 'channels', 'project-configuration', 'project-operations', 'schedules', 'cluster-environments', 'automation', 'audit'].includes(table.step)), [{ step: 'settings', table: 'settings', source_rows: 11, written: 8, sampled: 8,
     skipped: [{ row: 'feedback_box', reason: 'not a valid value: "not json"; the default applies' }, { row: 'onboarding.tunnel', reason: 'cleared (null): no row' },
@@ -73,10 +88,7 @@ test('the sample imports with its conversions, skips what does not validate and 
       { key: 'onboarding.app', value: { account_id: 'app', app_id: '1001', slug: 'launchpad' } }, { key: 'onboarding.complete', value: true },
       { key: 'retention_cleanup', value: { at: '2026-12-01T00:00:00Z' } }, { key: 'task_metrics_v1', value: '2026-03-01T00:00:00.000Z' },
       { key: 'tasks.concurrency', value: 4 }]);
-  const [marker] = await db.sql`SELECT value FROM settings WHERE key = 'sqlite_import'`;
-  assert.equal(marker.value.source, source);
-  assert.equal(marker.value.rows, report.tables.reduce((sum, table) => sum + table.written, 0));
-  assert.ok(Number.isFinite(Date.parse(marker.value.imported_at)));
+  assert.equal((await db.sql`SELECT key FROM settings WHERE key='sqlite_import'`).length, 0);
   // Dirty counts stay; a retry wait of 0 becomes none.
   assert.deepEqual([...await db.sql`SELECT installation_ref, synced_at, dirty, failures, next_retry_at FROM github_installation_member_cache ORDER BY installation_ref`], [
     { installation_ref: 'github.com/1001/77', synced_at: new Date(1772697600000), dirty: 2, failures: 0, next_retry_at: null },
@@ -132,7 +144,7 @@ test('the sample imports with its conversions, skips what does not validate and 
 });
 
 test('imports do not silently truncate SQLite text at NUL or leave a completion marker on failure', async t => {
-  const { source, db } = await setup(t);
+  const { source, db } = await setup(t, { clean: true });
   const sqlite = new DatabaseSync(source);
   try {
     sqlite.exec('CREATE TABLE "old""text" ("old""value" TEXT)');
@@ -146,7 +158,7 @@ test('imports do not silently truncate SQLite text at NUL or leave a completion 
 });
 
 test('the import refuses to strand assistant memory before the old version moves it to the assistant homes', async t => {
-  const { source, db } = await setup(t);
+  const { source, db } = await setup(t, { clean: true });
   const sqlite = new DatabaseSync(source);
   try {
     sqlite.exec("CREATE TABLE service_role_memory (owner TEXT); INSERT INTO service_role_memory VALUES ('owner')");
@@ -169,7 +181,7 @@ test('the import preserves archived project memory and its historical versions',
       INSERT INTO project_memory_versions VALUES ('memory-kept',1,'{"body":"original"}','admin','create','2026-01-01'),
         ('memory-orphan',1,'{"body":"orphan"}','admin','create','2026-01-01');`);
   } finally { sqlite.close(); }
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   for (const table of ['project_memories', 'project_memory_versions'])
     assert.equal(report.tables.find(entry => entry.table === table).written, 1);
   assert.deepEqual([...await db.sql`SELECT id, revision FROM project_memories`], [{ id: 'memory-kept', revision: 2 }]);
@@ -179,7 +191,7 @@ test('the import preserves archived project memory and its historical versions',
 
 test('the audit and the project memory ledger stream through COPY with their times; a row whose time does not read is skipped', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'audit'), [
     { step: 'audit', table: 'audit', source_rows: 3, written: 2, sampled: 2, skipped: [{ row: 'audit-0', reason: 'created_at is not a time: ""' }] },
     { step: 'audit', table: 'project_memory_migrations', source_rows: 3, written: 2, sampled: 2,
@@ -194,7 +206,7 @@ test('the audit and the project memory ledger stream through COPY with their tim
 });
 
 test('literal code survives task and child JSON, real NULs and invalid child rows prevent cutover', async t => {
-  const { source, db } = await setup(t);
+  const { source, db } = await setup(t, { clean: true });
   const literal = '\\u0000';
   const input = { nested: [{ [literal]: literal }] };
   const update = (table, column, where, value) => {
@@ -223,7 +235,10 @@ test('literal code survives task and child JSON, real NULs and invalid child row
   assert.deepEqual(row.input, input);
   assert.deepEqual(row.contract, { goal: literal });
   assert.deepEqual(row.caused_by, [literal]);
-  assert.equal((await db.sql`SELECT key FROM settings WHERE key='sqlite_import'`).length, 1);
+  const [marker] = await db.sql`SELECT value FROM settings WHERE key = 'sqlite_import'`;
+  assert.equal(marker.value.source, source);
+  assert.equal(marker.value.rows, report.tables.reduce((sum, table) => sum + table.written, 0));
+  assert.ok(Number.isFinite(Date.parse(marker.value.imported_at)));
 });
 
 test('diagnostic steps still report rejected tasks and child rows without marking cutover complete', async t => {
@@ -287,7 +302,7 @@ INSERT INTO task_history VALUES(13,'t-run','created','{}','yesterday',NULL,'syst
 
 test('the trajectory index imports with its times and counts; an open file comes without an owner, for the first sealer', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'trajectories'), [
     { step: 'trajectories', table: 'trajectory_files', source_rows: 3, written: 2, sampled: 2, skipped: [{ row: 'f-bad', reason: 'counts is not JSON' }] },
     { step: 'trajectories', table: 'trajectory_blobs', source_rows: 2, written: 1, sampled: 1,
@@ -303,7 +318,7 @@ test('the trajectory index imports with its times and counts; an open file comes
 
 test('the import refuses a database that has rows, lacks migrations, or a source without the markers it assumes', async t => {
   const { source, db } = await setup(t);
-  await importControl(source, db);
+  await importControl(source, db, { steps: controlImportSteps });
   await assert.rejects(importControl(source, db), /table settings already has rows/);
   const migrations = loadMigrations(migrationsDir('control'));
   const ahead = [...migrations, { ...migrations.at(-1), version: migrations.at(-1).version + 1 }];
@@ -331,7 +346,7 @@ test('a step that fails leaves nothing written by the steps before it', async t 
 });
 
 test('the control plane requires a completed import and keeps the SQLite source untouched', async t => {
-  const { source } = await setup(t);
+  const { source } = await setup(t, { clean: true });
   const url = await storeDatabase(source);
   const db = new Database({ url, applicationName: 'import-test', log: () => {} });
   t.after(() => db.close());
@@ -365,7 +380,7 @@ test('dispatch imports history in queue order with COPY and preserves review upd
     sqlite.prepare('INSERT INTO review_updates VALUES(?,?,?,?)').run(2001, 't-review', 'old-review', text);
     sqlite.prepare('INSERT INTO review_updates VALUES(?,?,?,?)').run(2002, 't-orphan', 'skipped-review', '{}');
   } finally { sqlite.close(); }
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.equal(report.tables.find(row => row.table === 'dispatch_events').written, 2);
   assert.equal(report.tables.find(row => row.table === 'review_updates').skipped.length, 1);
   assert.deepEqual([...await db.sql`SELECT id,seq,thread_key FROM dispatch_events ORDER BY seq`], [
@@ -398,7 +413,7 @@ test('review projections preserve old keys and copy only durable progress and pu
       INSERT INTO issue_development_progress VALUES('t-review','101',3,'en',1,'2026-03-05T00:00:00Z','2026-03-05T00:00:00Z');
     `);
   } finally { sqlite.close(); }
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const review = report.tables.filter(row => row.step === 'review');
   assert.equal(review.length, 7);
   assert.ok(review.every(row => row.written === 1 && row.sampled === 1 && !row.skipped.length));
@@ -424,7 +439,7 @@ test('delivery COPY preserves write receipt order and bytes, and freezes ambiguo
       row.run(id, 'task:1', key, '101', '{}', 'POST', '/issues', 'digest', state, null, null, id === 'c' ? response : null, null,
         '2026-12-06T00:00:00.000Z', '2026-12-06T00:00:00.000Z', '');
   } finally { sqlite.close(); }
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual([...await db.sql`SELECT id,seq,response FROM github_writes ORDER BY seq`], [
     { id: 'z', seq: 1, response: null }, { id: 'a', seq: 2, response: null },
     { id: 'b', seq: 3, response: null }, { id: 'c', seq: 4, response },
@@ -474,8 +489,14 @@ test('streams skill versions , bundles and candidate proposals with their origin
   const event = sqlite.prepare('INSERT INTO skill_candidate_events VALUES(?,?,?,?,?,?,?,?)');
   event.run('event', 'draft', 'created', null, 'draft', '{"base_version":1}', 'admin', created);
   event.run('foreign-event', 'foreign', 'created', null, 'draft', '{}', 'admin', created);
+  sqlite.exec(`INSERT INTO skill_candidate_evals(id,candidate_id,repository_id,set_id,created_at) VALUES
+    ('other','foreign','101','set-1','2026-12-01'), ('bad-set','draft','101','absent','2026-12-01');
+    INSERT INTO skill_candidate_eval_results(id,eval_id) VALUES ('other-result','other');
+    INSERT INTO skill_candidate_eval_usage(id,eval_id) VALUES ('other-usage','bad-set')`);
   sqlite.close();
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
+  assert.deepEqual(report.tables.filter(row => row.table.startsWith('skill_candidate_eval')).map(row => row.skipped.map(s => s.row)),
+    [['bad-set', 'other'], ['other-result'], ['other-usage']]);
   const rows = report.tables.filter(row => row.step === 'role-configuration');
   assert.deepEqual(rows.map(({ table, written }) => [table, written]), [
     ['policies', 1], ['skills', 1], ['skill_versions', 1], ['skill_bundle_revisions', 1], ['role_config_heads', 1],
@@ -528,7 +549,7 @@ test('role runtime import preserves sealed bytes and event IDs while retiring in
   sqlite.prepare("INSERT INTO service_role_own_tasks(rowid,id,service_role_id,owner_kind,owner_id,principal_id,fence,title,state,history,created_at,updated_at,error) VALUES(70,'own','assistant','channel','chat','principal','f','title','running',?,100,106,NULL)").run(sealed);
   sqlite.close();
 
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const tables = report.tables.filter(table => table.step === 'role-runtime');
   assert.deepEqual(tables.map(table=>[table.table,table.written,table.sampled]), [
     ['role_instances',2,2],['role_conversations',1,1],['role_conversation_turns',2,2],['role_conversation_events',1,1],
@@ -549,7 +570,7 @@ test('role runtime import preserves sealed bytes and event IDs while retiring in
 
 test('management and onboarding import with their order, retire what was waiting or running, and continue their sequences', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'management').map(table => [table.table, table.source_rows, table.written, table.skipped]), [
     ['management_policies', 1, 1, []], ['management_commands', 2, 2, []], ['management_conversations', 1, 1, []],
     ['management_messages', 3, 2, [{ row: 'msg-bad', reason: 'created_at is not a time: "soon"' }]],
@@ -575,7 +596,7 @@ test('management and onboarding import with their order, retire what was waiting
 
 test('event intake imports deliveries with their bytes and order, releases the stopped process\'s claims and keeps terminal rows', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const project = 'repository 102 was not imported', delivery = 'delivery d-orphan was not imported';
   assert.deepEqual(report.tables.filter(table => table.step === 'event-intake').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['deliveries', 5, 3, [{ row: 'd-orphan', reason: project }, { row: 'd-undated', reason: 'received_at is not a time: "later"' }]],
@@ -608,9 +629,9 @@ test('event intake imports deliveries with their bytes and order, releases the s
     payload, body_complete, response) VALUES ('d-next', 'gh-9', 'issues', 'app', 'accepted', 0, now(), 202, '{}', '', 1, '{}') RETURNING seq`;
   assert.equal(next.seq, 14);
   assert.deepEqual([...await db.sql`INSERT INTO webhook_inbox (delivery_record_id, queue_key, account_id, endpoint_id, delivery_id, event, state,
-    created_at, updated_at) VALUES ('d-next', 'repo:101', 'app', 'hook-first', 'gh-9', 'issues', 'pending', 0, 0) RETURNING seq`], [{ seq: 8 }]);
+    created_at, updated_at) VALUES ('d-next', 'repo:101', 'app', 'hook-first', 'gh-9', 'issues', 'pending', 0, 0) RETURNING seq`], [{ seq: 10 }]);
   assert.deepEqual([...await db.sql`INSERT INTO external_events (source_id, repository_id, delivery_id, received_at)
-    VALUES ('d-next', '101', 'gh-9', now()) RETURNING sequence`], [{ sequence: 4 }]);
+    VALUES ('d-next', '101', 'gh-9', now()) RETURNING sequence`], [{ sequence: 5 }]);
 });
 
 test('models, the ledger, the retired Kanban and the public board import with their times; rows of what did not come over are skipped', async t => {
@@ -619,7 +640,7 @@ test('models, the ledger, the retired Kanban and the public board import with th
   sqlite.exec(`INSERT INTO public_board_consents VALUES('app','106');
     UPDATE public_board_settings SET enabled_explicit=1 WHERE repository_id='106'`);
   sqlite.close();
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const project = 'repository 102 was not imported', account = 'account no-app-id was not imported';
   assert.deepEqual(report.tables.filter(table => table.step === 'board-models').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['models', 4, 2, [{ row: 'm-orphan', reason: project }, { row: 'm-undated', reason: 'updated_at is not a time: "someday"' }]],
@@ -675,13 +696,13 @@ test('an adoption of the wizard\'s model an older release left pending is applie
     CREATE TABLE service_model_adoptions(operation_id TEXT PRIMARY KEY, model_id TEXT NOT NULL, user_id TEXT NOT NULL);
     INSERT INTO service_model_adoptions VALUES('op-1','m-shared','admin');`);
   sqlite.close();
-  await importControl(source, db);
+  await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual([...await db.sql`SELECT model_id, revision FROM service_roles WHERE id='management-assistant'`], [{ model_id: 'm-shared', revision: 2 }]);
 });
 
 test('channels import with their sealed bytes and order, release what the stopped process held and continue their sequences', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'channels').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['channel_credentials', 1, 1, []], ['channel_connectors', 1, 1, []], ['channel_inbox', 2, 2, []], ['channel_outbox', 1, 1, []],
     ['channel_chats', 1, 1, []], ['channel_personal_tasks', 2, 1, [{ row: 't-orphan', reason: 'task t-orphan was not imported' }]],
@@ -708,7 +729,7 @@ test('channels import with their sealed bytes and order, release what the stoppe
   assert.deepEqual([...await db.sql`SELECT sequence::int FROM channel_result_cursor`], [{ sequence: 42 }]);
   const [event] = await db.sql`INSERT INTO channel_service_events(turn_id, type, name, created_at) VALUES ('turn-done', 'reply', '', 1) RETURNING sequence::int`;
   const [result] = await db.sql`INSERT INTO channel_task_results(task_id) VALUES ('t-review') RETURNING id::int`;
-  assert.deepEqual([event.sequence, result.id], [18, 7]);
+  assert.deepEqual([event.sequence, result.id], [18, 43]);
 });
 
 test('the workbench retains the imported decision and delivery projection even when task results are gone', async t => {
@@ -728,7 +749,7 @@ test('the workbench retains the imported decision and delivery projection even w
       UPDATE board_pr_tasks SET findings_count=4, actionable_findings_count=2;
       UPDATE tasks SET result=NULL WHERE id IN ('t-run','t-review')`);
   } finally { sqlite.close(); }
-  await importControl(source, db);
+  await importControl(source, db, { steps: controlImportSteps });
   for (const name of ['board_issue_tasks', 'board_pr_tasks']) {
     const [row] = await db.sql`SELECT * FROM ${db.sql(name)}`;
     assert.equal(row.human_decision_json, '{"question":"keep this?"}');
@@ -741,7 +762,7 @@ test('the workbench retains the imported decision and delivery projection even w
 
 test('project configuration, rules, checks and the board import with their times and trusted commit; rows of what did not come over are skipped', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const project = 'repository 102 was not imported';
   assert.deepEqual(report.tables.filter(table => table.step === 'project-configuration').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['worktrees', 2, 1, [{ row: '102/wt-gone', reason: project }]],
@@ -785,7 +806,7 @@ test('project configuration, rules, checks and the board import with their times
 
 test('evaluation, feedback, consolidation, caretaking and sync rows import with their order; rows of what did not come over are skipped', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'project-operations').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['eval_sets', 2, 1, [{ row: 'set-gone', reason: 'repository 102 was not imported' }]],
     ['eval_tasks', 2, 1, [{ row: 'et-gone', reason: 'evaluation set set-gone was not imported' }]],
@@ -814,7 +835,7 @@ test('evaluation, feedback, consolidation, caretaking and sync rows import with 
 
 test('schedules and notifications import unchanged; rows of what did not come over are skipped and the identities continue', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const project = 'repository 102 was not imported';
   assert.deepEqual(report.tables.filter(table => table.step === 'schedules').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['schedules', 2, 1, [{ row: 'sch-gone', reason: project }]],
@@ -842,12 +863,12 @@ test('schedules and notifications import unchanged; rows of what did not come ov
   const [attempt] = await db.sql`INSERT INTO notification_attempts(outbox_id, attempt, worker, state, started_at) VALUES ('msg-1', 2, 'w2', 'sending', 1) RETURNING id`;
   const [audit] = await db.sql`INSERT INTO schedule_audit(project_id, resource_id, initiator, actor_id, authorization_revision, revision, source, action, detail, created_at)
     VALUES ('101', 'sch-1', 'a', 'b', 0, 0, 's', 'a', '{}', 1) RETURNING id`;
-  assert.deepEqual([event.sequence, attempt.id, audit.id], [8, 4, 12]);
+  assert.deepEqual([event.sequence, attempt.id, audit.id], [10, 5, 12]);
 });
 
 test('compute nodes, project computers, SSH targets and assistant homes import as they are; rows of what did not come over are skipped', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   assert.deepEqual(report.tables.filter(table => table.step === 'cluster-environments').map(({ table, source_rows, written, skipped }) => [table, source_rows, written, skipped]), [
     ['compute_nodes', 2, 2, []],
     ['compute_node_sessions', 2, 1, [{ row: 's-gone', reason: 'node n-gone was not imported' }]],
@@ -871,7 +892,7 @@ test('compute nodes, project computers, SSH targets and assistant homes import a
 
 test('the schedule guard, triggers, evaluation runs, board ingest, agent tokens and review pacing import; rows of what did not come over are skipped', async t => {
   const { source, db } = await setup(t);
-  const report = await importControl(source, db);
+  const report = await importControl(source, db, { steps: controlImportSteps });
   const project = 'repository 102 was not imported';
   assert.deepEqual(report.tables.filter(table => table.step === 'automation').map(({ table, source_rows, written, sampled, skipped }) => [table, source_rows, written, sampled, skipped]), [
     ['actions_schedule_guard_settings', 2, 1, 1, [{ row: '102', reason: project }]],
@@ -911,4 +932,43 @@ test('the schedule guard, triggers, evaluation runs, board ingest, agent tokens 
     [{ id: 'tok-1', token_encrypted: 'sealed-1', project_ids: '["101"]', expires_at: 4102444800000, last_used_at: 1764576000000 }]);
   assert.deepEqual([...await db.sql`SELECT object_number, recent_publishes, updated_at FROM review_publish_state`],
     [{ object_number: 5, recent_publishes: '[1764572400000,1764576000000]', updated_at: new Date('2026-12-01T08:00:00.000Z') }]);
+});
+
+test('cutover restores pruned sequence watermarks, empty log times and only live project settings', async t => {
+  const { source, db } = await setup(t, { clean: true });
+  const sqlite = new DatabaseSync(source);
+  sqlite.exec(`INSERT INTO settings VALUES('roles:deleted','obsolete');
+    UPDATE task_logs SET created_at='' WHERE id='log-b';
+    UPDATE tasks SET review_update_cursor=600 WHERE id='t-review';
+    CREATE TABLE task_child_waits(parent_id TEXT PRIMARY KEY, after_event_id INTEGER);
+    INSERT INTO task_child_waits VALUES('t-review',700);
+    UPDATE external_event_cursors SET last_sequence=10000;
+    UPDATE sqlite_sequence SET seq=12000 WHERE name='external_events';
+    UPDATE notification_subscriptions SET event_cursor=800`);
+  sqlite.close();
+  const report = await importControl(source, db);
+  assert.equal(report.tables.find(t => t.table === 'role_config_heads').skipped[0].row, 'deleted');
+  assert.deepEqual([...await db.sql`SELECT repository_id FROM role_config_heads`], [{ repository_id: '101' }]);
+  assert.deepEqual([...await db.sql`SELECT l.created_at=t.created_at AS same FROM task_logs l JOIN tasks t ON t.id=l.task_id WHERE l.id='log-b'`], [{ same: true }]);
+  for (const [table, column, next] of [['external_events', 'sequence', 12001], ['schedule_events', 'sequence', 801],
+    ['channel_task_results', 'id', 43], ['task_child_events', 'id', 701], ['review_updates', 'id', 601], ['worktree_bindings', 'id', 1]]) {
+    const [row] = await db.sql`SELECT nextval(pg_get_serial_sequence(${table}, ${column})) AS n`;
+    assert.equal(row.n, next, table);
+  }
+  assert.equal((await db.sql`SELECT tgname FROM pg_trigger WHERE tgenabled='D' AND tgname IN
+    ('board_tasks_insert','board_deliveries_insert','schedule_ci_event','board_grants_insert')`).length, 0);
+});
+
+test('missing startup markers and unexpected non-task skips cannot certify a control database', async t => {
+  const { source, db } = await setup(t, { clean: true });
+  const sqlite = new DatabaseSync(source);
+  try {
+    sqlite.exec("DELETE FROM settings WHERE key='migration:1555:direct-skill-refs'");
+    await assert.rejects(importControl(source, db), /missing markers: migration:1555/);
+    sqlite.exec("INSERT INTO settings VALUES ('migration:1555:direct-skill-refs','1'); UPDATE settings SET value='' WHERE key='identity.github_login'");
+    await assert.rejects(importControl(source, db), /incomplete settings import: settings row identity.github_login/);
+    sqlite.exec("DELETE FROM settings WHERE key='identity.github_login'; UPDATE users SET role='bad' WHERE id='pat'");
+    await assert.rejects(importControl(source, db), /incomplete identity import: users row pat/);
+    assert.deepEqual([...await db.sql`SELECT key FROM settings`], []);
+  } finally { sqlite.close(); }
 });

@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable } from './convert.js';
 
@@ -47,9 +48,8 @@ export const deliveryImport: ImportStep = {
       return [{ table, key: [...key], sourceRows, rows: [], batches, skipped, copy: table === 'github_writes' }];
     });
   },
-  async finish(sql) {
-    await sql`SELECT setval(pg_get_serial_sequence('github_writes','seq'), greatest(coalesce(max(seq),0),1), count(*)>0)
-      FROM github_writes`;
+  async finish(sql, source) {
+    await restoreSequence(sql, source, 'github_writes', 'seq');
     await sql`INSERT INTO github_write_claims (scope, key, write_id, frozen)
       SELECT scope,key,CASE WHEN count(*)=1 THEN min(id) END,count(*)>1 FROM github_writes
       WHERE state IN ('inflight','unknown','sent') GROUP BY scope,key`;

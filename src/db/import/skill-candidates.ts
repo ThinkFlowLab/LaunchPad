@@ -29,6 +29,11 @@ export const skillCandidatesImport: ImportStep = {
     return tables.flatMap(({ table, columns, skip }): ImportedTable[] => {
       if (!hasSourceTable(source, table)) return [];
       const sourceRows = Number(source.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n);
+      // Later evaluation rows are prepared before COPY consumes the payload stream.
+      if (table === 'skill_candidates') {
+        for (const row of source.prepare('SELECT id,repository_id,skill_id,created_at,updated_at FROM skill_candidates').iterate())
+          if (!skip?.(row) && importTime(row.created_at) && importTime(row.updated_at)) candidates.add(String(row.id));
+      }
       const skipped: ImportedTable['skipped'] = [];
       function* batches() {
         for (const row of source.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY id`).iterate()) {
@@ -40,11 +45,10 @@ export const skillCandidatesImport: ImportStep = {
             else reason = notTime(column, row[column]);
           }
           if (reason) { skipped.push({ row: String(row.id), reason }); continue; }
-          if (table === 'skill_candidates') candidates.add(String(row.id));
           yield [row];
         }
       }
-      return [{ table, key: ['id'], sourceRows, rows: [], skipped, batches, copy: true }];
+      return [{ table, key: ['id'], sourceRows, rows: [], skipped, batches, copy: true, acceptedKeys: table === 'skill_candidates' ? candidates : undefined }];
     });
   },
 };

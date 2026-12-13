@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable, importOptionalTime, importTime, notTime } from './convert.js';
@@ -8,10 +9,8 @@ import { hasSourceTable, importOptionalTime, importTime, notTime } from './conve
 // import reports, project facts, console computer specs, gate/dashboard status, commit checks and the board's projections.
 //
 // A row of a repository, task or parent that did not come over is skipped. Nothing here is claimed or leased: a plan
-// stays planned or bound and a binding held or released, as the stopped process left them. The board's projections are
-// what the SQLite triggers kept; the PostgreSQL triggers filled them again while the tasks, grants and deliveries were
-// written, so `start` empties them and the SQLite rows replace them (a delivery body retention removed since would not
-// tell the triggers what SQLite still knew).
+// stays planned or bound and a binding held or released, as the stopped process left them. Preserve the original
+// projections even where the corresponding delivery bodies have already expired.
 
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => SourceRow | string;
@@ -21,7 +20,7 @@ const nulColumn = (row: SourceRow) => Object.keys(row).find(column => typeof row
 export const projectConfigurationImport: ImportStep = {
   name: 'project-configuration',
   // The console spec's one-time drop of default resources (src/rules/service.ts) ran on the SQLite file.
-  requires: ['computer.own_resources'],
+  requires: ['computer.own_resources', 'board_projection_v1', 'board_issue_tasks_v3', 'board_pr_tasks_v2'],
   read(source: DatabaseSync, earlier: ImportedTable[]): ImportedTable[] {
     const repositories = new Set(earlier.find(table => table.table === 'repositories')?.rows.map(row => String(row.id)));
     const skippedTasks = new Set(earlier.find(table => table.table === 'tasks')?.skipped.map(row => row.row));
@@ -125,12 +124,7 @@ export const projectConfigurationImport: ImportStep = {
       return [{ table, key, sourceRows: read.length, rows, skipped }];
     });
   },
-  async start(sql) {
-    await sql`DELETE FROM board_issue_tasks`;
-    await sql`DELETE FROM board_pr_tasks`;
-    await sql`DELETE FROM board_objects`;
-  },
-  async finish(sql) {
-    await sql`SELECT setval(pg_get_serial_sequence('worktree_bindings', 'id'), greatest((SELECT max(id) FROM worktree_bindings), 1))`;
+  async finish(sql, source) {
+    await restoreSequence(sql, source, 'worktree_bindings', 'id');
   },
 };

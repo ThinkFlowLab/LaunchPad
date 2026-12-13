@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable } from './convert.js';
@@ -10,8 +11,7 @@ import { hasSourceTable } from './convert.js';
 // over (an occurrence) or reported unknown (a notification), as after a restart. A scheduled check's dispatch handoff
 // (`schedule_dispatch_handoffs`) has no table any more; one the stopped process left undelivered is not carried over.
 //
-// The event feed's triggers fired while the deliveries were written; `start` empties the feed, and the SQLite rows,
-// which the subscriptions' cursors count, replace it.
+// Keep imported event ids in sync with the subscription cursors.
 
 type SourceRow = Record<string, unknown>;
 
@@ -57,12 +57,9 @@ export const schedulesImport: ImportStep = {
       return [{ table, key, sourceRows: read.length, rows, skipped }];
     });
   },
-  async start(sql) {
-    await sql`DELETE FROM schedule_events`;
-  },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const [table, column] of [['schedule_events', 'sequence'], ['notification_attempts', 'id'], ['schedule_audit', 'id']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}), greatest(coalesce(max(${sql(column)}),0),1), count(*)>0) FROM ${sql(table)}`;
+      await restoreSequence(sql, source, table, column);
     }
   },
 };

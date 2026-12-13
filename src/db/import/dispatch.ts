@@ -1,3 +1,4 @@
+import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
 import { hasSourceTable } from './convert.js';
@@ -75,9 +76,9 @@ export const dispatchImport: ImportStep = {
       return [{ table: spec.table, key: [...spec.key], sourceRows, rows: [], batches, skipped, copy: 'copy' in spec }];
     });
   },
-  async finish(sql) {
+  async finish(sql, source) {
     for (const [table, column] of [['dispatch_events', 'seq'], ['dispatch_retries', 'seq'], ['review_updates', 'id']] as const) {
-      await sql`SELECT setval(pg_get_serial_sequence(${table},${column}), greatest(coalesce(max(${sql(column)}),0),1), count(*)>0) FROM ${sql(table)}`;
+      await restoreSequence(sql, source, table, column);
     }
   },
 };

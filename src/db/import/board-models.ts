@@ -15,12 +15,6 @@ type Convert = (row: SourceRow) => SourceRow | string;
 const rowsPerBatch = 1000;
 const nulColumn = (row: SourceRow) => Object.keys(row).find(column => typeof row[column] === 'string' && (row[column] as string).includes('\u0000'));
 
-// The catalog snapshot is the row the migration created; the import fills it once the tables are written (`finish`).
-let catalogSnapshot: SourceRow | undefined;
-// Adoptions of the wizard's default model an older release recorded before applying them (`service_model_adoptions`):
-// applied in `finish`, as its start would have, once the service roles, settings and models are written.
-let pendingAdoptions: SourceRow[] = [];
-
 const requestColumns = ['id', 'task_id', 'repository_id', 'service_role_id', 'request_id', 'model_id', 'model_name', 'requested_at', 'finished_at',
   'http_status', 'state', 'input_tokens', 'output_tokens', 'cached_input_tokens', 'currency', 'input_per_million', 'output_per_million',
   'cache_per_million', 'cost', 'run_id', 'request_snapshot', 'response_snapshot', 'request_ref', 'response_ref', 'conversation_id', 'role_id',
@@ -99,11 +93,6 @@ export const boardModelsImport: ImportStep = {
       return [{ table, key, sourceRows: read.length, rows, skipped }];
     });
 
-    pendingAdoptions = hasSourceTable(source, 'service_model_adoptions')
-      ? source.prepare('SELECT model_id FROM service_model_adoptions ORDER BY rowid').all() as SourceRow[] : [];
-    catalogSnapshot = hasSourceTable(source, 'model_catalog_snapshot')
-      ? source.prepare('SELECT * FROM model_catalog_snapshot WHERE id=1').get() as SourceRow | undefined : undefined;
-
     // The ledger is the one large table: read in batches and copied. A request of a task that did not come over keeps its
     // cost without the task, as SQLite's ON DELETE SET NULL left it; one of a repository that did not is skipped.
     if (hasSourceTable(source, 'model_requests')) {
@@ -131,9 +120,12 @@ export const boardModelsImport: ImportStep = {
     }
     return converted;
   },
-  async finish(sql) {
-    const adoptions = pendingAdoptions, row = catalogSnapshot;
-    pendingAdoptions = []; catalogSnapshot = undefined;
+  async finish(sql, source) {
+    const adoptions = hasSourceTable(source, 'service_model_adoptions')
+      ? source.prepare('SELECT model_id FROM service_model_adoptions ORDER BY rowid').all() as SourceRow[] : [];
+    const row = hasSourceTable(source, 'model_catalog_snapshot')
+      ? source.prepare('SELECT * FROM model_catalog_snapshot WHERE id=1').get() as SourceRow | undefined : undefined;
+
     // The management assistant takes the default shared model it was to adopt, if it still has none and the model is
     // still the wizard's default.
     for (const { model_id: model } of adoptions) await sql`UPDATE service_roles SET model_id=${String(model)}, revision=revision+1, updated_at=now()

@@ -16,6 +16,15 @@ INSERT INTO settings VALUES('onboarding.tunnel', 'null');
 -- Not platform settings: project configuration, a one-time marker, a job cursor.
 INSERT INTO settings VALUES('roles:101', '{"enabled":true}');
 INSERT INTO settings VALUES('initialized', '1');
+INSERT INTO settings VALUES('migration:381:builtin-role-permissions', '1');
+INSERT INTO settings VALUES('migration:705:retire-acp-backend', '1');
+INSERT INTO settings VALUES('migration:1068:follow-builtin-defaults', '1');
+INSERT INTO settings VALUES('migration:1072:actions-write', '1');
+INSERT INTO settings VALUES('migration:1359:skill-bundles-v3', '1');
+INSERT INTO settings VALUES('migration:1555:direct-skill-refs', '1');
+INSERT INTO settings VALUES('board_projection_v1', '1');
+INSERT INTO settings VALUES('board_issue_tasks_v3', '1');
+INSERT INTO settings VALUES('board_pr_tasks_v2', '1');
 INSERT INTO settings VALUES('migration:1540:capability-ceiling-ladder', '2026-11-20T00:00:00.000Z');
 INSERT INTO settings VALUES('channel_service_bindings_migrated', '2026-06-01T00:00:00.000Z');
 INSERT INTO settings VALUES('migration:705:retire-acp-task-configs', '2026-06-01T00:00:00.000Z');

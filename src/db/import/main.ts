@@ -7,7 +7,7 @@ import { importControl } from './control.js';
 // that BOT_DATABASE_URL names, and prints the report as JSON. Nothing is written unless the whole import succeeds.
 const [source] = process.argv.slice(2);
 if (!source) { console.error('usage: node dist/db/import/main.js <control.sqlite>'); process.exit(2); }
-const database = new Database(databaseConfigFromEnv('BOT', process.env, 'bot-import'));
+const database = new Database({ ...databaseConfigFromEnv('BOT', process.env, 'bot-import'), statementTimeoutMs: 0, idleInTransactionTimeoutMs: 0 });
 try {
   const migrations = loadMigrations(migrationsDir('control'));
   await migrate(database.pool, migrations, line => console.error(line));

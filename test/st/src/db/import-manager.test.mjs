@@ -63,21 +63,30 @@ test('a finished SQLite manager imports with its conversions, reports what it sk
     insert(sqlite, 'trajectory_usage', ['101', 'files', 1, 18]);
     insert(sqlite, 'precompiled_images', ['key1', 'tag:key1', 'global', null, 'sha256:base', '{"packages":[]}', 'ready', 'done', 5, '2026-12-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z', '2026-11-01T00:10:00.000Z']);
   });
+  await assert.rejects(importManager(source, db), /incomplete manager import: projects row 102/);
+  const sqlite = new DatabaseSync(source);
+  try {
+    sqlite.exec("DELETE FROM projects WHERE id='102'");
+    await assert.rejects(importManager(source, db), /incomplete manager import: trajectory_files row f2/);
+    sqlite.exec("DELETE FROM trajectory_files WHERE id='f2'");
+    await assert.rejects(importManager(source, db), /incomplete manager import: settings row payload_retention/);
+    assert.equal((await db.sql`SELECT count(*) AS n FROM settings`)[0].n, 0);
+    sqlite.exec("DELETE FROM settings WHERE key='payload_retention'");
+  } finally { sqlite.close(); }
   const report = await importManager(source, db);
   const summary = report.tables.map(({ table, source_rows, written, skipped }) => ({ table, source_rows, written, skipped }));
   assert.deepEqual(summary, [
-    { table: 'projects', source_rows: 2, written: 1, skipped: [{ row: '102', reason: 'state "sleeping" is not a project state' }] },
+    { table: 'projects', source_rows: 1, written: 1, skipped: [] },
     { table: 'resources', source_rows: 1, written: 1, skipped: [] },
     { table: 'operations', source_rows: 2, written: 2, skipped: [] },
     { table: 'computer_storage', source_rows: 1, written: 1, skipped: [] },
-    { table: 'trajectory_files', source_rows: 2, written: 1, skipped: [{ row: 'f2', reason: 'created_at is not a time: "yesterday"' }] },
+    { table: 'trajectory_files', source_rows: 1, written: 1, skipped: [] },
     { table: 'trajectory_usage', source_rows: 1, written: 1, skipped: [] },
     { table: 'precompiled_images', source_rows: 1, written: 1, skipped: [] },
-    { table: 'settings', source_rows: 9, written: 2, skipped: [
+    { table: 'settings', source_rows: 8, written: 2, skipped: [
       ...['assistant_idle_default', 'assistant_resource_defaults_20g_16g', 'assistant_unified_computer_defaults'].map(row => ({ row, reason: 'marker of a migration of the last SQLite version' })),
       { row: 'compaction', reason: 'state of the SQLite compaction, which PostgreSQL does not need' },
       { row: 'own_resources', reason: 'marker of a migration of the last SQLite version' },
-      { row: 'payload_retention', reason: 'value is not JSON' },
       { row: 'trajectory_migration', reason: 'state of the ledger migration, finished before the import' }] },
   ]);
   // JSON becomes jsonb, flags booleans and times timestamptz; Docker's StartedAt stays the exact text it compares.
