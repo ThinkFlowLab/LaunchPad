@@ -54,9 +54,9 @@ test('an HTTP error keeps its own message', async () => {
 test('an inbox read that fails on the network uses the same Chinese message and recovers on retry', async () => {
   let offline = true;
   const page = loadConsole(['static/app.js', 'static/views.js'], (method, path) => {
-    if (path.startsWith('/api/tasks')) {
+    if (path.startsWith('/api/workbench')) {
       if (offline) throw network();
-      return [200, { tasks: [] }];
+      return [200, { decisions: [], human_reviews: [], blockers: [], counts: { total: 0 } }];
     }
     return [200, {}];
   });

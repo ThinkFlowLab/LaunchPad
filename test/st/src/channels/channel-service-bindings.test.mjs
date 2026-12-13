@@ -365,6 +365,60 @@ test('group candidates use current Feishu membership without a message and do no
   assert.equal((await f.admin(base + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 })).status, 200);
 });
 
+test('a join-card link resolves only its own pending group and names why it cannot be configured (#21)', async t => {
+  const f = await fixture(t), { h, wire } = f;
+  const member = await f.member('linked-maintainer', { repository_ids: ['101'] });
+  bindFixture(h, f.id, member.id, 'ou_linked');
+  // The maintainer is in the group, as a Feishu member read would report.
+  wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_linked', tenant_key: 'actor-tenant' });
+  // A bot join records the group before any message: the row has an id, not necessarily a name.
+  const join = async (chatId, app = 'cli_fixture', tenant = 'install-tenant', id = f.id) => {
+    const event = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1', app_id: app, tenant_key: tenant } });
+    event.event = { chat_id: chatId };
+    assert.equal((await post(h, id, event)).status, 200);
+    return h.store.get('SELECT id FROM channel_chats WHERE chat_id=?', chatId).id;
+  };
+  const linked = await join('oc_linked'), sibling = await join('oc_sibling');
+  const candidates = '/api/channels/service-bindings/candidates';
+  // The join card links one group: that group is the whole answer, with no page cursor into the others.
+  const one = await member.client(candidates + '?chat=' + linked);
+  assert.equal(one.status, 200, JSON.stringify(one.value));
+  assert.deepEqual(one.value.chats.map(c => c.id), [linked]);
+  assert.equal(one.value.next_after, null);
+  // The same route without a chat still lists every eligible group, so ordinary creation is unchanged.
+  const all = (await member.client(candidates)).value.chats.map(c => c.id);
+  assert.ok(all.includes(linked) && all.includes(sibling) && all.includes(f.chat.id), JSON.stringify(all));
+  // A malformed id is refused before any provider traffic.
+  const refusal = async path => { const r = await member.client(path); return [r.status, r.value]; };
+  assert.deepEqual(await refusal(candidates + '?chat=not-an-id'), [400, { error: 'invalid_chat' }]);
+  assert.deepEqual(await refusal(candidates + '?chat=' + 'a'.repeat(48)), [404, { error: 'channel_chat_not_found' }]);
+  // A saved binding is a conflict, not a silent fall back to the list.
+  await f.bind();
+  assert.deepEqual((await member.client(candidates + '?chat=' + f.chat.id)).value, { error: 'channel_service_binding_exists' });
+  // A group whose bot or reader has left is refused for that group only, with the same code the save would give.
+  wire.state.audience = url => url.pathname.endsWith('/is_in_chat')
+    ? Response.json({ code: 0, data: { is_in_chat: false } })
+    : Response.json({ code: 0, data: { items: [], has_more: false } });
+  assert.deepEqual((await member.client(candidates + '?chat=' + linked)).value, { error: 'channel_bot_not_in_chat' });
+  wire.state.audience = url => url.pathname.endsWith('/is_in_chat')
+    ? Response.json({ code: 0, data: { is_in_chat: true } })
+    : Response.json({ code: 0, data: { items: [], has_more: false } });
+  assert.deepEqual((await member.client(candidates + '?chat=' + linked)).value, { error: 'channel_employee_member_required' });
+  wire.state.audience = null;
+  // No personal Feishu identity on this connector: the page must send the reader to bind first, not to an empty list.
+  const foreign = await connector(f.admin, { app_id: 'cli_other', installation_tenant: 'other-tenant', owner_tenant: 'github.com:20' });
+  const stranger = await join('oc_stranger', 'cli_other', 'other-tenant', foreign);
+  assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'external_binding_required' });
+  // Bound identity but no config.write in that connector's organization: name the missing authority instead.
+  bindFixture(h, foreign, member.id, 'ou_linked', 'actor-tenant', 'cli_other');
+  assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'capability_forbidden' });
+  // The linked group still saves through the normal route once the reader qualifies.
+  const saved = await member.client('/api/channels/chats/' + linked + '/service-binding', 'PUT', {
+    enabled: true, expected_revision: 0, model_id: null, scope: { kind: 'repositories', repositories: ['101'] } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.value));
+  assert.deepEqual((await member.client(candidates + '?chat=' + linked)).value, { error: 'channel_service_binding_exists' });
+});
+
 test('an app without a member-reading scope refuses the binding with an actionable 4xx code; other Feishu rejections stay upstream failures', async t => {
   const f = await fixture(t), { h, chat } = f;
   // Feishu answers HTTP 400 code 99991672 when the app holds none of the scopes that can read a chat's members.
@@ -534,7 +588,7 @@ test('a disabled binding stops answering and history import; a binding without a
   const failed = await done(f, noModel);
   assert.deepEqual([failed.state, failed.error], ['failed', 'channel_service_model_not_configured']);
   await until(() => f.wire.sent.find(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('暂时遇到服务异常未能回复')));
-  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
+  assert.ok(!f.wire.sent.some(s => s.receive_id === 'oc_group' && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
   const disabled = await f.admin('/api/channels/chats/' + chat.id + '/service-binding', 'PUT', { enabled: false, expected_revision: 1 });
   assert.equal(disabled.value.state, 'disabled');
   const binding = h.store.get('SELECT * FROM channel_service_bindings');
@@ -542,7 +596,7 @@ test('a disabled binding stops answering and history import; a binding without a
   assert.throws(() => f.service.syncGuard(h.store.get('SELECT * FROM channel_chats WHERE id=?', chat.id)), { code: 'channel_service_binding_disabled' });
   const before = f.requests.length, unbound = await post(h, f.id, groupMessage('你好'));
   assert.equal((await done(f, unbound)).state, 'completed'); assert.equal(f.requests.length, before);
-  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('本群尚未绑定群聊助手') && JSON.stringify(s.content).includes('个人设置 → 飞书绑定')));
+  await until(() => f.wire.sent.find(s => JSON.stringify(s.content).includes('本群尚未绑定群聊助手') && JSON.stringify(s.content).includes('个人设置 → 我的飞书')));
 });
 
 const contract = { goal: '群聊卡片的“登录后台查看”链接可以点击', scope: ['static/channels.js'], criteria: ['链接在桌面和手机上都能打开'], endpoint: '合入修复 PR' };

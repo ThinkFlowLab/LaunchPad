@@ -135,8 +135,8 @@ test.describe('computer-defaults', () => {
       await expect.poll(() => [host().NanoCpus, host().Memory]).toEqual([4e9, 8192 * mib]);
       expect(projects.describe('101').computer.resources_pending).toBe(false);
 
-      // The project super-admin override form leaves resources that follow the default empty; a value of its own stays when the default changes (#1555).
-      await page.goto(h.admin + '/#/projects/101/admin?tab=compute');
+      // The project resource override form leaves resources that follow the default empty; a value of its own stays when the default changes.
+      await page.goto(h.admin + '/#/projects/101/machine');
       const form = page.locator('.project-form').filter({ has: page.getByLabel('CPU（核）', { exact: true }) }), cores = form.getByLabel('CPU（核）', { exact: true });
       await expect(cores).toHaveValue(''); await expect(cores).toHaveAttribute('placeholder', '留空使用全局默认（4）');
       await cores.fill('3'); await consoleSave(page).click();

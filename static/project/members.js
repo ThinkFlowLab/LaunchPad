@@ -1,150 +1,24 @@
-function projectAccountCard() {
-  const target = current, { repository, account, installed } = target, id = String(target.id);
-  const host = card('处理账号');
-  host.dataset.testid = 'project-account-card';
-  if (!isSuperAdminUser() && !target.canConfigure) {
-    host.append(consoleState('需要项目配置权限', '仅本项目管理员或超级管理员可查看并无损切换处理账号。'));
-    return host;
-  }
-  const candidates = Array.isArray(target.availableAccounts) && target.availableAccounts.length
-    ? target.availableAccounts
-    : (Array.isArray(installed?.available_accounts) ? installed.available_accounts : []);
-  const currentCandidate = candidates.find(c => c.account_id === repository.account_id) || null;
-  const currentName = account?.name || currentCandidate?.account_name || installed?.account_name || repository.account_id;
-  const currentType = account?.type || currentCandidate?.account_type || '';
-  const currentAppId = account?.app_id || currentCandidate?.app_id || null;
-  const currentSlug = account?.app_slug || currentCandidate?.app_slug || null;
-  const currentScopeOwnerId = account?.scope_owner_id ?? currentCandidate?.scope_owner_id ?? null;
-  const currentScopeOwnerLogin = account?.scope_owner_login ?? currentCandidate?.scope_owner_login ?? null;
-  const currentScopeText = currentScopeOwnerId ? `组织专属：${currentScopeOwnerLogin || currentScopeOwnerId}` : '平台共享';
-  const currentLabel = currentType === 'github_app'
-    ? `${currentName}（GitHub App${currentAppId ? ` · App ID ${currentAppId}` : ''} · ${currentScopeText}）`
-    : currentType === 'bot_account'
-      ? `${currentName}（用户 Token · ${currentScopeText}）`
-      : currentName;
-  const installSummary = (() => {
-    if (installed?.installed === false) return '当前账号已移出安装，建议切换到其他已安装就绪的账号';
-    if (currentCandidate && !currentCandidate.ready) return `未就绪（${typeof accountNotReadyReasonText === 'function' ? accountNotReadyReasonText(currentCandidate.not_ready_reason) : currentCandidate.not_ready_reason}）`;
-    if (installed?.installation_id || currentCandidate?.installation_id) return `安装 ${installed?.installation_id || currentCandidate?.installation_id}（已就绪）`;
-    if (installed?.installed === true || currentCandidate?.installed) return '已就绪';
-    return '待同步安装范围';
-  })();
-  const mentionHint = currentSlug
-    ? `@${currentSlug} / @${currentSlug}[bot]（同时保留 @bot）`
-    : account?.actor_login
-      ? `@${account.actor_login}（同时保留 @bot）`
-      : '同步安装列表或首次识别身份后自动启用当前 App 名称（同时保留 @bot）';
-
-  host.append(
-    facts([
-      ['当前处理账号', currentLabel],
-      ['账号归属', currentScopeText],
-      ['安装状态', installSummary],
-      ['自适应 @ 提及', mentionHint],
-    ]),
-    note('切换处理账号会无损保留全部历史任务、策略、角色、技能、密钥、项目笔记、公开看板与虚拟电脑，仅更新项目绑定的 GitHub 账号；仅允许切换到「平台共享」或「本组织专属」的已安装就绪账号，且运行中的任务须先结束或停止。'),
-  );
-
-  const others = candidates.filter(c => c.account_id !== repository.account_id);
-  const readyOthers = others.filter(c => c.ready);
-  const feedback = element('p', '', 'view-error');
-  feedback.setAttribute('role', 'alert');
-
-  if (!others.length) {
-    const guide = element('div', '', 'account-switch-guide');
-    guide.dataset.testid = 'project-account-switch-guide';
-    guide.append(
-      note('当前没有其他覆盖此仓库的已安装账号。若所属组织已受信任，可在「个人设置 → 组织 GitHub App」创建并安装本组织专属 GitHub App、同步安装列表后再来此无损切换。'),
-    );
-    const linkWrap = element('div', '', 'actions');
-    const goAccounts = element('a', '前往组织 GitHub App', 'button-link btn-secondary');
-    goAccounts.href = '#/identity/github-apps';
-    linkWrap.append(goAccounts);
-    guide.append(linkWrap);
-    host.append(guide);
-    return host;
-  }
-
-  const controls = element('div', '', 'account-switch-controls');
-  const select = document.createElement('select');
-  select.name = 'target_account_id';
-  select.setAttribute('aria-label', '目标处理账号');
-  select.dataset.testid = 'project-account-switch-select';
-  for (const candidate of others) {
-    const label = typeof accountCandidateLabel === 'function'
-      ? accountCandidateLabel(candidate)
-      : `${candidate.account_name}${candidate.ready ? '（已就绪）' : '（未就绪）'}`;
-    const opt = new Option(label, candidate.account_id);
-    opt.disabled = !candidate.ready;
-    select.add(opt);
-  }
-  const preferred = readyOthers[0] || others[0];
-  if (preferred) select.value = preferred.account_id;
-
-  const switchBtn = button('切换处理账号', async () => {
-    const chosen = others.find(c => c.account_id === select.value);
-    if (!chosen || !chosen.ready) return;
-    feedback.textContent = '';
-    const confirmed = await askConfirm({
-      title: `将 ${repository.full_name} 切换到 ${chosen.account_name}？`,
-      body: [
-        `切换后由「${chosen.account_name}」接管该项目的 Webhook、评论、检视与开发写入。`,
-        '全部历史任务、策略、角色、密钥、项目笔记、公开看板与虚拟电脑均无损保留；@ 提及触发名会立即自适应为新账号（同时保留 @bot）。',
-        '跨 App 编辑历史评论遇 403 时将自动发布新评论并更新锚点；若有正在运行中的任务，服务端将拒绝本次切换。',
-      ],
-      action: '确认切换',
-      run: async () => {
-        try {
-          await api(`/api/repositories/${encodeURIComponent(id)}/account`, 'PATCH', { account_id: chosen.account_id });
-        } catch (err) {
-          throw new Error(typeof accountSwitchErrorMessage === 'function' ? accountSwitchErrorMessage(err) : readErrorText(err));
-        }
-      },
-    });
-    if (!confirmed || current !== target) return;
-    if (Array.isArray(repositories)) {
-      const entry = repositories.find(r => String(r.id) === id);
-      if (entry) entry.account_id = chosen.account_id;
-    }
-    if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps();
-    await reloadWith(`处理账号已切换为 ${chosen.account_name}。`);
-  }, 'btn-primary');
-  switchBtn.dataset.testid = 'project-account-switch-submit';
-  switchBtn.disabled = !readyOthers.length;
-
-  controls.append(field('切换到目标账号', select));
-  const actions = element('div', '', 'actions');
-  actions.append(switchBtn);
-  if (!readyOthers.length) {
-    const goAccounts = element('a', '查看组织 GitHub App', 'button-link quiet');
-    goAccounts.href = '#/identity/github-apps';
-    actions.append(goAccounts);
-    controls.append(note('覆盖此仓库的其他账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先修复后再切换。'));
-  }
-  host.append(controls, actions, feedback);
-  return host;
-}
+// Project Settings → 成员与权限 (#/projects/:id/members).
+// Shows project member grants (GitHub-derived, org-inherited, delegated) and, for super admins,
+// legacy local project_admin assignments on the same page.
 
 function membersSection() {
   const target = current, id = String(target.id);
-  const rawTab = projectQueryParams().get('tab') || '';
-  const activeTab = ['account', 'board', 'external'].includes(rawTab) ? rawTab : 'members';
-  const tabs = projectSubTabs('成员与集成页签', [
-    { key: 'members', label: '成员', href: `#/projects/${id}/members`, testId: 'members-tab-members' },
-    { key: 'account', label: '处理账号', href: `#/projects/${id}/members?tab=account`, testId: 'members-tab-account' },
-    { key: 'board', label: '公开看板', href: `#/projects/${id}/members?tab=board`, testId: 'members-tab-board' },
-    { key: 'external', label: '外部执行', href: `#/projects/${id}/members?tab=external`, testId: 'members-tab-external' },
-  ], activeTab);
-  if (activeTab === 'account') return [tabs, projectAccountCard()];
-  if (activeTab === 'board') return [tabs, ...projectBoardSection({ showVisibilityToggle: true })];
-  if (activeTab === 'external') return [tabs, ...externalSection()];
-
   const address = location.hash;
   const section = card('项目成员与授权来源');
-  const wrap = element('div', '', 'members-layout members-layout-single');
+  const wrap = element('div', '', isSuperAdminUser() ? 'members-layout' : 'members-layout members-layout-single');
   wrap.append(section);
   const live = () => current === target && location.hash === address && wrap.isConnected;
   let readVersion = 0;
+
+  let legacyCard = null;
+  if (isSuperAdminUser()) {
+    legacyCard = card('本地项目管理员分配');
+    legacyCard.dataset.testid = 'project-legacy-members';
+    legacyCard.append(note('正在读取本地项目管理员分配…'));
+    wrap.append(legacyCard);
+  }
+
   const load = async () => {
     const request = ++readVersion, isCurrent = () => live() && request === readVersion;
     let data;
@@ -167,7 +41,7 @@ function membersSection() {
             : inherited ? '来自组织授权（继承）' : delegated ? `项目管理员 ${grant.grantor_name || ''} 授予` : '本项目手动分配'],
           ['最近核验', grant.verified_at ? timestamp(grant.verified_at) : '未提供核验时间'], ['到期时间', grant.expires_at == null ? '未设置到期时间' : timestamp(grant.expires_at)]]));
       const capabilities = element('details', '', 'fold'); capabilities.append(element('summary', '查看授权能力'), note(grant.capabilities.join('、') || '当前无有效能力')); row.append(capabilities);
-      row.append(note(github ? '由当前 GitHub 身份和安装范围核验；请在 GitHub 修改后重新验证。' : inherited ? '继承自组织授权，移除项目单独授权不会移除继承权限。' : grant.policy === 'legacy' ? '由单独的项目分配维护。'
+      row.append(note(github ? '由当前 GitHub 身份和安装范围核验；请在 GitHub 修改后重新验证。' : inherited ? '继承自组织授权，移除项目单独授权不会移除继承权限。' : grant.policy === 'legacy' ? '由单独的本地项目管理员分配维护。'
         : delegated ? '在授予人保持相应权限期间有效。' : '单独指定的项目授权独立保存。'));
       if (grant.can_revoke) row.append(button('撤销这条授权', async () => {
         if (!await askConfirm({ title: `撤销 ${grant.principal_name} 在本项目的这条授权？`, body: ['只撤销这一条；来自 GitHub 和其他来源的权限不受影响。'], action: '撤销', danger: true })) return;
@@ -204,10 +78,15 @@ function membersSection() {
   };
   section.append(consoleState('正在读取项目授权', '按本项目范围核对有效授权和历史来源。', { tone: 'loading' }));
   void load();
-  return [tabs, wrap];
+  if (legacyCard) {
+    void renderLegacyProjectAdminAssignments(legacyCard, target, live, async () => {
+      await Promise.all([load(), renderLegacyProjectAdminAssignments(legacyCard, target, live)]);
+    });
+  }
+  return [wrap];
 }
 
-// Super-admin-only legacy single-repository assignment card, mounted exclusively on #/projects/:id/admin (#1555).
+// Super-admin-only local project_admin assignment management, rendered in-place inside「成员与权限」.
 async function renderLegacyProjectAdminAssignments(container, target, isCurrent, onChanged = null) {
   const id = String(target.id);
   try {
@@ -218,11 +97,14 @@ async function renderLegacyProjectAdminAssignments(container, target, isCurrent,
     if (!isCurrent()) return;
     const list = element('ul', '', 'history'), add = element('div', '', 'actions member-add'), message = element('p', '', 'view-error');
     message.setAttribute('role', 'alert');
+    const manageUsersLink = element('a', '前往「系统设置 → 组织与用户」管理本地账号 →', 'button-link quiet');
+    manageUsersLink.href = '#/settings/organizations?tab=users';
     container.replaceChildren(
-      element('h3', '项目管理员分配'),
+      element('h3', '本地项目管理员分配'),
       note('管理本地项目管理员账号对本项目的单独分配；来自 GitHub 和整个组织的授权保持各自来源。'),
       list,
       add,
+      manageUsersLink,
       message,
     );
     const assigned = user => assignments.filter(a => a.user_id === user.id).map(a => a.repository_id);
@@ -249,7 +131,7 @@ async function renderLegacyProjectAdminAssignments(container, target, isCurrent,
     for (const user of users.filter(u => u.role === 'project_admin' && (assigned(u).includes(id) || wholeOrganization(u)))) {
       const li = element('li', '');
       li.append(element('span', user.username + (user.active ? '' : '（已停用）')));
-      if (wholeOrganization(user)) li.append(element('span', '整个组织授权，在「用户」页修改', 'muted'));
+      if (wholeOrganization(user)) li.append(element('span', '整个组织授权，请在「系统设置 → 组织与用户」修改', 'muted'));
       if (assigned(user).includes(id)) {
         li.append(button('移除', async () => {
           if (await askConfirm({
@@ -262,17 +144,17 @@ async function renderLegacyProjectAdminAssignments(container, target, isCurrent,
       }
       list.append(li);
     }
-    if (!list.childElementCount) list.append(element('li', '还没有单独分配的项目管理员。', 'muted'));
+    if (!list.childElementCount) list.append(element('li', '还没有单独分配的本地项目管理员。', 'muted'));
     const candidates = users.filter(u => u.role === 'project_admin' && u.active && !assigned(u).includes(id) && !wholeOrganization(u));
     const select = document.createElement('select');
     select.setAttribute('aria-label', '添加项目管理员');
-    select.add(new Option(candidates.length ? '选择项目管理员' : '没有可添加的项目管理员（在“用户”页创建）', ''));
+    select.add(new Option(candidates.length ? '选择本地项目管理员' : '没有可添加的本地项目管理员（在「系统设置 → 组织与用户」创建）', ''));
     candidates.forEach(u => select.add(new Option(u.username, u.id)));
     add.append(select, button('添加', () => { const user = candidates.find(u => u.id === select.value); if (user) return update(user, [...assigned(user), id]); }));
   } catch (err) {
     if (isCurrent()) {
       container.replaceChildren(
-        element('h3', '项目管理员分配'),
+        element('h3', '本地项目管理员分配'),
         consoleState('项目分配读取失败', readErrorText(err), {
           tone: 'error',
           retry: () => renderLegacyProjectAdminAssignments(container, target, isCurrent, onChanged),
@@ -281,4 +163,3 @@ async function renderLegacyProjectAdminAssignments(container, target, isCurrent,
     }
   }
 }
-

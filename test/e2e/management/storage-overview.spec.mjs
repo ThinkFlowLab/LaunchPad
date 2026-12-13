@@ -48,8 +48,8 @@ test('the administrator can inspect shares and reclaim expired files from storag
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await consoleNavigate(page, '全局设置');
-    await page.locator('.project-nav').getByRole('link', { name: '系统运维', exact: true }).click();
+    await consoleNavigate(page, '系统设置');
+    await page.locator('.project-nav').getByRole('link', { name: '存储与清理', exact: true }).click();
     const shares = page.locator('section').filter({ has: page.getByRole('heading', { name: '项目空间占比' }) }).last();
     await expect(shares.getByRole('table')).toContainText('公共或未归属');
     await expect(page.locator('.storage-legend').last()).not.toContainText('尚未测得');
@@ -195,12 +195,12 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
     await page.route(/\/api\/storage(\?|$)/, withComputer);
     await loginStorage(page, shared);
     const panel = page.locator('#settings-panel');
-    await expect(page).toHaveURL(/#\/settings\/operations$/);
+    await expect(page).toHaveURL(/#\/settings\/storage$/);
     await expect(panel).toContainText('这里统计');
-    // A super administrator keeps the platform path under 全局设置 -> 系统运维.
-    await expect(page.locator('#page-title')).toHaveText('全局设置');
-    await expect(page.locator('#console-sidebar').getByRole('link', { name: '全局设置', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(page).toHaveTitle(/^全局设置 · /);
+    // Both roles share unified System Settings -> 存储与清理 (#/settings/storage).
+    await expect(page.locator('#page-title')).toHaveText('系统设置');
+    await expect(page.locator('#console-sidebar').getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page).toHaveTitle(/^系统设置 · /);
     await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
     const headers = panel.locator('.storage-projects thead');
     await expect(headers).toHaveCount(2);
@@ -217,27 +217,25 @@ test.describe('storage layout, Docker breakdown, facts grid and role naming', ()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `admin storage ${width}px`).toBe(true);
     }
 
-    // The project administrator reaches the same address under 个人设置, with that category bar.
+    // The project administrator reaches the exact same unified System Settings -> 存储与清理 address (#/settings/storage), scoped to their projects.
     const context = await browser.newContext(), member = await context.newPage();
     member.on('pageerror', error => errors.push(error.message));
     try {
       await member.route(/\/api\/storage(\?|$)/, withComputer);
       await loginStorage(member, shared, 'member', password);
-      await expect(member).toHaveURL(/#\/storage$/);
-      const memberPanel = member.locator('#storage-panel');
+      await expect(member).toHaveURL(/#\/settings\/storage$/);
+      const memberPanel = member.locator('#settings-panel');
       await expect(memberPanel).toContainText('这里统计');
-      await expect(member.locator('#settings-panel')).toBeHidden();
-      await expect(member.locator('#page-title')).toHaveText('存储');
-      await expect(member.locator('#console-sidebar').getByRole('link', { name: '个人设置', exact: true })).toHaveAttribute('aria-current', 'page');
-      await expect(member).toHaveTitle(/^存储 · /);
-      await expect(member.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
-      await expect(member.getByRole('navigation', { name: '全局设置类别' })).toHaveCount(0);
+      await expect(member.locator('#page-title')).toHaveText('系统设置');
+      await expect(member.locator('#console-sidebar').getByRole('link', { name: '系统设置', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(member).toHaveTitle(/^系统设置 · /);
+      await expect(member.getByRole('navigation', { name: '系统设置类别' }).getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
       for (const row of await memberPanel.locator('.storage-projects thead').all()) await expect(row).not.toContainText('runner journal');
       await expect(memberPanel.locator('th', { hasText: '工作目录缓存' })).toHaveAttribute('title', 'HOME 缓存');
-      // The phone control mirrors the same categories with 存储 chosen, and the address does not overflow.
+      // The phone control mirrors the same categories with 存储与清理 chosen, and the address does not overflow.
       await member.setViewportSize({ width: 390, height: 844 });
       await expect(member.locator('#console-section')).toHaveAccessibleName('当前页面');
-      await expect(member.locator('#console-section')).toHaveValue('#/storage');
+      await expect(member.locator('#console-section')).toHaveValue('#/settings/storage');
       expect(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       for (const width of [1440, 390]) {
         await member.setViewportSize({ width, height: width === 390 ? 844 : 900 });

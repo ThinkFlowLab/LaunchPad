@@ -1584,3 +1584,41 @@ button.danger{background:#a02b31;border-color:#a02b31;color:#fff}
   .pacing-bucket-card{padding:var(--space-3)}
   .pacing-meters{grid-template-columns:minmax(0,1fr)}
 }
+/* Unified read-only banner, grouped event switches, inline catalog/experimental folds, and hidden-repo restore fold. */
+.settings-readonly-banner{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2) var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-card);background:var(--color-surface-alt);color:var(--color-text-muted);font-size:var(--font-size-1);line-height:1.55}
+.settings-readonly-banner .status{flex:0 0 auto}
+.console-save-group-discards{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)}
+.console-save-group-discards[hidden]{display:none}
+.manager-event-groups{display:grid;gap:var(--space-4);margin:var(--space-2) 0}
+.manager-event-group{padding:var(--space-3) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-3);background:var(--color-surface-alt)}
+.manager-event-group>h4{margin:0 0 var(--space-2);font-size:var(--font-size-label);font-weight:650;color:var(--color-text)}
+.model-catalog-inline,.roles-experimental-flags,.settings-hidden-repos{margin-top:var(--space-4)}
+.roles-experimental-flags>.side-card{margin-top:var(--space-3)}
+.settings-hidden-repos-body{display:grid;gap:var(--space-3);margin-top:var(--space-3)}
+.settings-external-overview{display:grid;gap:var(--space-5);min-width:0}
+.machine-build-status{display:grid;gap:var(--space-4);margin-bottom:var(--space-4);min-width:0}
+.machine-build-status:empty{display:none}
+/* Cross-repo Delivery Health Snapshot inside #/projects */
+.projects-view-switch{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--space-1);margin-right:var(--space-2);max-width:100%}
+.projects-view-switch[hidden]{display:none}
+@media(max-width:760px){.projects-view-switch{margin-right:0}}
+.cross-delivery-wrap{display:flex;flex-direction:column;gap:var(--space-4);min-width:0}
+.cross-delivery-topbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-3)}
+.cross-delivery-summary{display:flex;align-items:stretch;flex-wrap:wrap;gap:var(--space-2)}
+.cross-delivery-stat{display:flex;flex-direction:column;gap:2px;padding:var(--space-2) var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface-alt);min-width:96px}
+.cross-delivery-stat.is-danger{border-color:var(--color-danger-weak);background:var(--color-danger-bg);color:var(--color-danger)}
+.cross-delivery-stat.is-warning{border-color:var(--color-warning-border);background:var(--color-warning-bg);color:var(--color-warning)}
+.cross-delivery-stat-label{font-size:var(--font-size-caption);color:var(--color-text-muted)}
+.cross-delivery-stat.is-danger .cross-delivery-stat-label,.cross-delivery-stat.is-warning .cross-delivery-stat-label{color:inherit}
+.cross-delivery-stat-val{font-size:var(--font-size-2);font-weight:700;font-variant-numeric:tabular-nums}
+.cross-delivery-controls{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)}
+.cross-delivery-table-wrap{width:100%;overflow-x:auto;border:1px solid var(--color-border);border-radius:var(--radius-control);background:var(--color-surface)}
+.cross-delivery-table{width:100%;border-collapse:collapse;font-size:var(--font-size-1);min-width:920px}
+.cross-delivery-table th,.cross-delivery-table td{padding:var(--space-2) var(--space-3);text-align:left;vertical-align:top;border-bottom:1px solid var(--color-border)}
+.cross-delivery-table thead th{background:var(--color-surface-alt);color:var(--color-text-muted);font-weight:600;white-space:nowrap}
+.cross-delivery-table tbody tr:last-child td{border-bottom:0}
+.cross-delivery-table tbody tr:hover{background:var(--color-hover)}
+.cross-delivery-table tbody tr.is-breached{background:var(--color-danger-soft)}
+.cross-cell-sub{font-size:var(--font-size-caption);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.cross-cell-danger{font-size:var(--font-size-caption);color:var(--color-danger);font-weight:650;font-variant-numeric:tabular-nums}
+.cross-cell-warn{color:var(--color-warning);font-weight:650}

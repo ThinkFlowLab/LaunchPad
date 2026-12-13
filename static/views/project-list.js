@@ -16,7 +16,7 @@ async function confirmBoardVisibility(repository, enabled) {
   // A choice made on a previous page or by a previous signed-in account cannot authorize this write.
   return confirmed && me === actor && location.hash === address;
 }
-function projectListControls(row, { showStatus = true, showTasks = true } = {}) {
+function projectListControls(row, { showStatus = true, showTasks = true, forceBoardSwitch = false } = {}) {
   const registered = row.registered !== false, group = element('div', '', 'project-controls'), features = element('div', '', 'project-features');
   group.setAttribute('role', 'group'); group.setAttribute('aria-label', t('projects.list.features_aria', { repo: row.full_name }));
   if (showStatus) {
@@ -42,10 +42,11 @@ function projectListControls(row, { showStatus = true, showTasks = true } = {}) 
     control.disabled = pending || !registered;
     control.title = !registered ? t('projects.list.need_start') : !row.enabled ? t('projects.list.project_disabled') : row.installed === false ? t('projects.list.project_removed') : key === 'development_enabled' ? t('projects.list.development_title') : t('projects.list.review_title');
   });
-  const featuresToShow = tab === 'settings' ? [['board_enabled', 'projects.columns.board']] : projectFeatures;
+  const boardMode = forceBoardSwitch || tab === 'settings';
+  const featuresToShow = boardMode ? [['board_enabled', 'projects.columns.board']] : projectFeatures;
   for (const [key, captionKey] of featuresToShow) {
     const caption = t(captionKey);
-    if (tab !== 'settings') { features.append(badge(t(row[key] ? 'projects.list.feature_on' : 'projects.list.feature_off', { caption }))); continue; }
+    if (!boardMode) { features.append(badge(t(row[key] ? 'projects.list.feature_on' : 'projects.list.feature_off', { caption }))); continue; }
     const control = button('', async () => {
       if (pending) return; pending = true; sync(); feedback.className = 'project-control-feedback';
       try {
@@ -285,7 +286,11 @@ function projectRowCells(row, integration, installed) {
     projectStatusCell('development', row, !!row.development_enabled),
     projectCell('access', permissionCell(row)),
     installed ? projectCell('gates', gate) : projectCell('gates', projectNotApplicable('gates')),
-    installed ? projectCell('board', boardChip(row)) : projectCell('board', projectNotApplicable('board')),
+    installed
+      ? projectCell('board', ...(!registered && row.installed === true
+        ? [boardChip(row), projectListControls(row, { showStatus: false, showTasks: false, forceBoardSwitch: true })]
+        : [boardChip(row)]))
+      : projectCell('board', projectNotApplicable('board')),
     taskCell,
   ];
 }
@@ -327,8 +332,8 @@ function installationSyncNotice(result) {
   if (gaps.length) parts.push(gaps.join('；') + '。点仓库行上的提示查看处理方法。');
   const appMissing = result.results.some(row => row.app && (row.app.missing?.length || row.app.missing_events?.length || row.app.feature_gaps?.length)), appUnknown = result.results.some(row => row.app?.error);
   if (appMissing)
-    parts.push('App 定义仍有缺口，请到「全局设置 → 机器人账号」查看。');
-  if (appUnknown) parts.push('App 定义暂时无法核对，请到「全局设置 → 机器人账号」检查。');
+    parts.push('App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看。');
+  if (appUnknown) parts.push('App 定义暂时无法核对，请到「系统设置 → GitHub 接入」检查。');
   return { text: parts.join(''), tone: failed.length || gaps.length || appMissing || appUnknown ? '' : 'view-success' };
 }
 function warningIcon() {
@@ -568,9 +573,9 @@ function projectLifecycleControl(row, after, { caption = null, className = 'quie
     const confirmed = await askConfirm({ title: `${action} ${row.full_name}？`,
       body: enabled
         ? ['新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。',
-          '公开看板的可见性由「项目设置 → 看板」独立控制。']
+          '公开看板的可见性由「项目设置 → 接入与对外」独立控制。']
         : ['恢复按当前自动化与模型配置处理任务。',
-          '公开看板的可见性由「项目设置 → 看板」独立控制。'],
+          '公开看板的可见性由「项目设置 → 接入与对外」独立控制。'],
       action, danger: enabled });
     if (!confirmed || left()) return;
     control.disabled = true;
@@ -639,8 +644,8 @@ async function openActivation(row, after) {
     if (preferred) accountSelect.value = preferred.account_id;
     const anyReady = candidates.some(c => c.ready);
     accountDetail.textContent = anyReady
-      ? '该仓库已被多个已安装账号覆盖，请选择启动后负责接管 Webhook、评论与写入的处理账号；启动后也可在「设置 → 成员与集成 → 处理账号」无损切换。'
-      : '覆盖该仓库的多个账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先在全局设置修复账号后再启动。';
+      ? '该仓库已被多个已安装账号覆盖，请选择启动后负责接管 Webhook、评论与写入的处理账号；启动后也可在「项目设置 → 接入与对外 → GitHub 处理账号」无损切换。'
+      : '覆盖该仓库的多个账号当前均未就绪（缺少凭据或安装已暂停/待同步），请先在「系统设置 → GitHub 接入」修复账号后再启动。';
     submit.disabled = !anyReady;
   } else {
     accountField.hidden = true; accountDetail.hidden = true;
@@ -658,7 +663,7 @@ async function openActivation(row, after) {
   // #848: the organization's first start can also trust it; this start's shared model and capability ceiling become its defaults.
   const owner = row.owner_login || String(row.full_name || '').split('/')[0], trust = $('activation-trust');
   trust.hidden = !!row.organization_trusted;
-  trust.replaceChildren(trust.querySelector('input'), ` 信任 ${owner}：以后由它的仓库管理员自行启动仓库，默认使用这里选的共享模型和能力上限（可在「全局设置 → 项目管理」修改或撤销）`);
+  trust.replaceChildren(trust.querySelector('input'), ` 信任 ${owner}：以后由它的仓库管理员自行启动仓库，默认使用这里选的共享模型和能力上限（可在「系统设置 → 组织与用户」修改或撤销）`);
   activationView.showModal();
 }
 $('activation-cancel').addEventListener('click', () => activationView.close());
@@ -688,7 +693,7 @@ selfStartForm.id = 'self-start-form';
 selfStartForm.method = 'dialog';
 const selfStartTitle = element('h2', '');
 selfStartTitle.id = 'self-start-title';
-const selfStartIntro = element('p', '该仓库所属组织已受信任，启动后将自动应用组织默认共享模型与能力上限；启动后可在项目「设置 → 成员与集成 → 处理账号」随时无损切换账号。', 'muted');
+const selfStartIntro = element('p', '该仓库所属组织已受信任，启动后将自动应用组织默认共享模型与能力上限；启动后可在项目「项目设置 → 接入与对外 → GitHub 处理账号」随时无损切换账号。', 'muted');
 const selfStartSelect = document.createElement('select');
 selfStartSelect.name = 'account_id';
 selfStartSelect.dataset.testid = 'self-start-account-select';

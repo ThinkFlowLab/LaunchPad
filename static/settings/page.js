@@ -1,15 +1,29 @@
 const settingsCards = {
-  async projects(request, id, subtab) {
+  async organizations(request, id, subtab) {
     if (subtab === 'users') return settingsCards.users(request, id);
-    return globalProjectSettings(request, id);
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    return organizationsSettingsPage(request, params.get('hidden') === '1');
+  },
+  async projects(request, id, subtab) {
+    return settingsCards.organizations(request, id, subtab);
   },
   async github(request, id, subtab) {
+    if (subtab === 'org-apps' || !isSuperAdminUser()) {
+      const host = element('div', '', 'org-github-apps-page');
+      if (typeof renderOrgGithubApps === 'function') await renderOrgGithubApps(host, request);
+      else host.append(consoleState('组织 GitHub App 模块不可用', '当前环境未加载组织 GitHub App 管理组件。', { tone: 'error' }));
+      return [host];
+    }
     if (id && subtab === 'installations') return installationDetail(request, id);
     if (id && subtab === 'accounts') return accountDetail(request, id);
     return renderGithubConnectionsPage(request);
   },
+  async assistant(request, _id, subtab) {
+    if (subtab === 'computers') return settingsCards['assistant-computers'](request);
+    if (subtab === 'memory') return settingsCards['memory-consolidation'](request);
+    return settingsCards['management-assistant'](request);
+  },
   async computers(request, _id, subtab) {
-    if (subtab === 'assistant') return settingsCards['assistant-computers'](request);
     if (subtab === 'tools') return settingsCards['agent-tools'](request);
     return settingsCards['work-computers'](request);
   },
@@ -37,8 +51,8 @@ const settingsCards = {
   async external(request, preloaded = null) {
     const { settings } = preloaded ?? await api('/api/external/settings'), section = settingsCard('外部执行兑换地址');
     const address = input('token_audience', settings.token_audience || '', { type: 'url' }), status = note(''); status.setAttribute('role', 'status');
-    const form = element('form', '', 'project-form'), save = element('button', '保存兑换地址'); save.type = 'submit';
-    form.append(field('兑换地址', address), note('执行端访问的 HTTPS /external/token 地址，影响全部项目的签名 audience。'), status, save);
+    const form = element('form', '', 'project-form'), save = element('button', '保存兑换地址'), actions = element('div', '', 'actions form-actions'); save.type = 'submit'; actions.append(save);
+    form.append(field('兑换地址', address), note('执行端访问的 HTTPS /external/token 地址，影响全部项目的签名 audience。'), status, actions);
     form.addEventListener('submit', async event => { event.preventDefault(); save.disabled = true;
       try { await api('/api/external/settings', 'PUT', { token_audience: address.value.trim() }); if (request === renderVersion) announceSave(status, '兑换地址已保存。', false); }
       catch (err) { if (request === renderVersion) announceSave(status, readErrorText(err), true); } finally { save.disabled = false; }
@@ -48,7 +62,7 @@ const settingsCards = {
   // from counters kept when files close and a background snapshot; platform administrators also see the data disk with
   // everything known on it and "other", what can be reclaimed, the databases, the migration, the removal of the manager's
   // copies and an alert for a disk below its reserve.
-  async storage(request, _id, retained, { personal = false } = {}) {
+  async storage(request, _id, retained, { personal = !isSuperAdminUser() } = {}) {
     const raw = await api('/api/storage'), size = storageSize, count = value => Number.isFinite(value) ? value.toLocaleString('zh-CN') : '未知';
     const view = personal ? { refreshed_at: raw.refreshed_at ?? null, manager_read_at: raw.manager_read_at ?? null, manager_error: raw.manager_error ?? null, scan_schedule: raw.scan_schedule ?? null, projects: raw.projects ?? [] } : raw;
     const reasons = { disk_space: '剩余空间不够放下一份实际数据', few_free_pages: '空闲页不多，不需要', incremental: '已压缩，由后台增量回收', database_busy: '数据库正被占用', wal_not_empty: 'WAL 没能并入数据库',
@@ -271,7 +285,7 @@ const settingsCards = {
     const back = element('a', '← 返回公网与外部接入', 'button-link quiet');
     back.href = '#/settings/access';
     back.dataset.testid = 'onboarding-back-access';
-    strip.append(element('p', '完成初始化后，日常可在左侧各全局设置页维护单项配置。', 'muted'), back);
+    strip.append(element('p', '完成初始化后，日常可在左侧各系统设置页维护单项配置。', 'muted'), back);
     const panel = element('div', ''); panel.id = 'onboarding-panel';
     try { await renderOnboarding(request, panel); }
     catch (err) { if (request === renderVersion) panel.replaceChildren(consoleState('接入状态读取失败', readErrorText(err), { tone: 'error', retry: () => render().catch(error) })); }
@@ -333,9 +347,15 @@ const settingsCards = {
     const resources = { computer: settings.computer_defaults };
     return [concurrency, ...toolsQuotaCards, liveCard('默认资源', redraw => resourceDefaultsBody(resources, redraw)).section, about];
   },
-  // Where GitHub's webhooks arrive: a self-hosted HTTPS address, a Cloudflare Tunnel in front of it, read-only login
-  // summary, and the single-field external token audience card, plus the action to rerun the onboarding wizard.
-  async access(request) {
+  // Public access (super_admin: public HTTPS, board origin, Tunnel, GitHub login, external exchange URL) and external executors (all roles).
+  async access(request, _id, subtab) {
+    if (subtab === 'external' || !isSuperAdminUser()) {
+      const overviewHost = element('div', '', 'settings-external-overview');
+      if (typeof renderExternalOverview === 'function') {
+        await renderExternalOverview(overviewHost, '', request, { embedded: true });
+      }
+      return [overviewHost];
+    }
     const [onboarding, externalRes] = await Promise.all([
       api('/api/onboarding'),
       api('/api/external/settings').catch(err => err?.status === 404 ? { settings: { token_audience: '' } } : Promise.reject(err)),
@@ -358,13 +378,11 @@ const settingsCards = {
     if (id) return accountDetail(request, id);
     return renderGithubConnectionsPage(request);
   },
-  async models(request, _id, subtab) {
-    if (subtab === 'assistant') return settingsCards['management-assistant'](request);
-    if (subtab === 'memory') return settingsCards['memory-consolidation'](request);
+  async models(request) {
     const [onboarding, { models }] = await Promise.all([api('/api/onboarding'), api('/api/models')]);
     const view = settingsView = { request, onboarding, accounts: [], models };
     view.defaultModel = liveCard('默认共享模型', redraw => defaultModelBody(view, redraw));
-    view.sharedModels = liveCard('部署共享模型', () => sharedModelsBody(view));
+    view.sharedModels = liveCard('平台共享模型', () => sharedModelsBody(view));
     return [view.defaultModel.section, view.sharedModels.section];
   },
   // Platform singleton management assistant (#1249): group chat assistants are configured directly on each group binding.
@@ -372,13 +390,13 @@ const settingsCards = {
     const [{ service_roles: roles, permission_items: items, skills: serviceSkills = [] }, { models }] = await Promise.all([api('/api/service-roles'), api('/api/models')]);
     const view = { request, roles, items, serviceSkills, models: models.filter(model => model.repository_id === null) };
     const intro = settingsCard('管理助手设置');
-    intro.append(note('平台级管理助手用于控制台对话与飞书私聊，使用部署共享模型并单独计费；飞书群聊助手在「个人设置 → 飞书绑定」按群配置。'));
+    intro.append(note('平台级管理助手用于控制台对话与飞书私聊，使用平台共享模型并单独计费；飞书群聊助手在「个人设置 → 我的飞书」按群配置。'));
     return [intro, ...view.roles.map(role => serviceRoleCard(view, role, 'h2'))];
   },
   async users(request, id) {
     const [{ users }, assigned] = await Promise.all([api('/api/users'), api('/api/project-admin-assignments')]);
     grants = assigned;
     if (id) return [userDetail(id, users)];
-    return [userTable(users, '项目权限由 GitHub 当前权限和 Bot 内手动分配共同决定；下面显示当前可见项目及来源。管理员管理全部项目和全局设置。')];
+    return [userTable(users, '项目权限由 GitHub 当前权限和平台内手动分配共同决定；下面显示当前可见项目及来源。超级管理员可管理全部项目和系统设置。')];
   },
 };

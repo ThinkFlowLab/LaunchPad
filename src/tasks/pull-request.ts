@@ -207,6 +207,18 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
     const commit = await publisher.branch(candidate);
     const pr = await publisher.pullRequest(candidate, commit);
     await validate();
+    const changedWorkflows = changedWorkflowPaths(candidate.files, candidate.snapshot_files);
+    const diffFilesCount = Array.isArray(candidate.files)
+      ? candidate.files.filter((f: CandidateFileEntry) => {
+          const prev = Array.isArray(candidate.snapshot_files)
+            ? candidate.snapshot_files.find((b: CandidateFileEntry) => b.path === f.path)
+            : undefined;
+          return !prev || prev.sha !== f.sha || prev.mode !== f.mode;
+        }).length
+        + (Array.isArray(candidate.snapshot_files)
+          ? candidate.snapshot_files.filter((b: CandidateFileEntry) => !candidate.files.some((f: CandidateFileEntry) => f.path === b.path)).length
+          : 0)
+      : undefined;
     stripPublishedCandidateBodies(store, String(task.id), candidate, String(task.repository_id));
     integratedPublication(store, task, commit);
     return {
@@ -219,6 +231,8 @@ export async function publishRequestPullRequest(store: Store, task: Row, redacto
       tree_sha: candidate.published_tree_sha || candidate.tree_sha,
       local_sha: candidate.local_sha,
       validation: candidate.validation,
+      ...(diffFilesCount !== undefined ? { diff_files_count: diffFilesCount } : {}),
+      ...(changedWorkflows.length ? { workflows_touched: true, workflow_files: changedWorkflows } : {}),
     };
   } finally {
     await github.revokeTokens('pull_request');

@@ -106,16 +106,12 @@ function findGoBinary() {
   return null;
 }
 
-let sharedGoCacheDir = null;
 function getGoTestEnv() {
-  if (process.env.GOCACHE) return { ...process.env, CGO_ENABLED: '0' };
-  if (!sharedGoCacheDir) {
-    sharedGoCacheDir = mkdtempSync(join(tmpdir(), 'go-relay-cache-'));
-    process.once('exit', () => {
-      try { rmSync(sharedGoCacheDir, { recursive: true, force: true }); } catch {}
-    });
-  }
-  return { ...process.env, CGO_ENABLED: '0', GOCACHE: sharedGoCacheDir };
+  // The test runner gives every set an ephemeral HOME. Keep only Go's
+  // content-addressed compiler cache across runs in this worktree. The test
+  // result cache stays disabled (-count=1) and binaries/state are still private.
+  const GOCACHE = process.env.GOCACHE || resolve(repoRoot, '.tmp', 'go-relay-build');
+  return { ...process.env, CGO_ENABLED: '0', GOCACHE };
 }
 
 test('Go relay unit test suite passes when go toolchain is available', { timeout: 120_000 }, t => {

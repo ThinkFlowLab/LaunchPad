@@ -83,10 +83,10 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     expect((await admin('/api/installations/303/activate', 'POST', { account_id: appA.id })).status).toBe(201);
 
     await page.setViewportSize({ width: 1440, height: 900 });
-    await login(page, h.admin + '/#/settings/projects', password);
+    await login(page, h.admin + '/#/projects', password);
 
-    // 1) Multi-App start modal lets super_admin pick Backup Org App explicitly for acme/alpha.
-    const alphaRow = page.locator('.global-project-row', { hasText: 'acme/alpha' });
+    // 1) Multi-App start modal lets super_admin pick Backup Org App explicitly for acme/alpha on #/projects.
+    const alphaRow = page.locator('#rows .project-list-row', { hasText: 'acme/alpha' });
     await expect(alphaRow).toBeVisible();
     await alphaRow.getByRole('button', { name: '启动', exact: true }).click();
     const activationDialog = page.locator('#activation-form');
@@ -126,9 +126,9 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await searchInput.fill('');
     await expect(connectionsCard.locator('tr.gh-account-row')).toHaveCount(2);
 
-    // 3) Project settings -> 成员与集成 -> 处理账号 (#/projects/101/members?tab=account):
-    //    switch acme/alpha from Backup Org App back to Legacy Org App, and verify #/projects/101/admin keeps super-admin controls without account card.
+    // 3) Project settings -> 接入与对外 -> GitHub 处理账号 (#/projects/101/integrations, legacy members?tab=account redirects):
     await page.goto(h.admin + '/#/projects/101/members?tab=account');
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations$/);
     const accountCard = page.getByTestId('project-account-card');
     await expect(accountCard).toBeVisible();
     await expect(accountCard).toContainText('Backup Org App');
@@ -144,33 +144,29 @@ test('multi-GitHub-App start picker, project members account hot switch, scope b
     await expect(accountCard).toContainText('@legacy-org-bot');
     expect(h.store.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(appA.id);
 
-    // Super-admin page (#/projects/101/admin) keeps super-admin controls and no longer renders account card.
+    // Legacy #/projects/101/admin redirects cleanly to #/projects/101/basic (no separate admin page).
     await page.goto(h.admin + '/#/projects/101/admin');
+    await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await expect(page.getByTestId('admin-project-account')).toHaveCount(0);
-    await expect(page.locator('#project-page')).toContainText('管控与状态');
-
-    // Verify adaptive mention_names on project basic triggers card.
-    await page.goto(h.admin + '/#/projects/101/basic');
     await expect(page.locator('#project-page')).toContainText('@legacy-org-bot');
     await expect(page.locator('#project-page')).toContainText('@bot');
 
     // Verify unified guidance copy & link on repo 303 (only covered by Legacy Org App).
-    await page.goto(h.admin + '/#/projects/303/members?tab=account');
+    await page.goto(h.admin + '/#/projects/303/integrations');
     const guide = page.getByTestId('project-account-switch-guide');
     await expect(guide).toContainText('当前没有其他覆盖此仓库的已安装账号');
-    const guideLink = guide.getByRole('link', { name: '前往组织 GitHub App', exact: true });
-    await expect(guideLink).toHaveAttribute('href', '#/identity/github-apps');
+    const guideLink = guide.getByRole('link', { name: '前往 GitHub 接入', exact: true });
+    await expect(guideLink).toHaveAttribute('href', '#/settings/github?tab=org-apps');
 
-    // Super-admin sees the same Personal Settings -> 组织 GitHub App & Identity CTA once an org is trusted.
+    // Super-admin sees the Identity CTA pointing to System Settings -> GitHub 接入 (组织专属 App) once an org is trusted.
     const sharedModel = (await admin('/api/models', 'POST', { model_name: 'Trusted Org Model', api_url: 'http://127.0.0.1:9/v1', api_key: 'k' })).value.model;
     expect((await admin('/api/trusted-organizations/10', 'PUT', { model_id: sharedModel.id, capability_ceiling: 'develop' })).status).toBe(200);
     await page.goto(h.admin + '/#/identity');
     const superIdentityOrgLink = page.getByTestId('identity-org-github-apps-link');
     await expect(superIdentityOrgLink).toBeVisible();
-    await expect(superIdentityOrgLink).toHaveAttribute('href', '#/identity/github-apps');
-    await expect(page.getByRole('navigation', { name: '个人设置类别' }).getByRole('link', { name: '组织 GitHub App', exact: true })).toBeVisible();
+    await expect(superIdentityOrgLink).toHaveAttribute('href', '#/settings/github?tab=org-apps');
     await superIdentityOrgLink.click();
-    await expect(page).toHaveURL(/#\/identity\/github-apps$/);
+    await expect(page).toHaveURL(/#\/settings\/github\?tab=org-apps$/);
     await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
     await expect(page.getByTestId('org-github-apps-console')).toContainText('acme');
     await expect(page.getByTestId('org-github-apps-console')).toContainText('Backup Org App');
@@ -315,11 +311,12 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('button', { name: '退出登录' })).toBeVisible();
 
-    // 2) Navigate to Personal Settings -> 组织 GitHub App (#/identity/github-apps).
+    // 2) Navigate to System Settings -> GitHub 接入 (legacy #/identity/github-apps redirects cleanly).
     await page.goto(appBase + '/#/identity/github-apps');
+    await expect(page).toHaveURL(/#\/settings\/github$/);
     await expect(page.getByTestId('org-github-apps-console')).toBeVisible();
     await expect(page.getByTestId('org-github-apps-console')).toContainText('fixture');
-    await expect(page.locator('.project-nav a[href="#/identity/github-apps"]')).toBeVisible();
+    await expect(page.locator('.project-nav a[href="#/settings/github"]')).toBeVisible();
 
     // Verify Manifest one-click prepare flow produces organization-targeted GitHub App creation form with full permissions & events.
     await page.getByTestId('org-manifest-prepare').click();
@@ -382,7 +379,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
 
     // Sync single org App so repos 101 & 103 become covered by the new org App!
     await page.getByTestId('org-app-sync-btn').click();
-    await expect(page.locator('#identity-panel')).toContainText('安装列表已同步：当前在本组织覆盖 2 个仓库');
+    await expect(page.locator('#settings-panel')).toContainText('安装列表已同步：当前在本组织覆盖 2 个仓库');
     const orgAppRow = store2.get("SELECT id FROM accounts WHERE scope_owner_id='10'");
     expect(orgAppRow).toBeTruthy();
 
@@ -409,27 +406,30 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await expect(page.locator('#project-page .view-success.flash')).toContainText('处理账号已切换');
     expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(f.a.id);
 
-    // Non-super-admin cannot enter #/projects/103/admin or #/settings/github!
+    // Legacy #/projects/103/admin redirects cleanly to #/projects/103/basic (danger actions read-only),
+    // and super-admin-only #/settings/users shows settings-forbidden without restricted API calls.
     await page.goto(appBase + '/#/projects/103/admin');
-    await expect(page.locator('#project-page')).toContainText('找不到这个页面');
-    await page.goto(appBase + '/#/settings/github');
-    await expect(page.locator('#settings-panel')).toBeHidden();
-    await expect(page.locator('#page-title')).toHaveText('项目');
+    await expect(page).toHaveURL(/#\/projects\/103\/basic$/);
+    await expect(page.getByTestId('project-danger-readonly')).toBeVisible();
+    await page.goto(appBase + '/#/settings/users');
+    await expect(page.getByTestId('settings-forbidden')).toBeVisible();
 
-    // 5) Org-wide batch migration on #/identity/github-apps: move 101 & 103 to Fixture 专属 App, then offboard & delete it!
+    // 5) Org-wide batch migration on #/settings/github (legacy #/identity/github-apps redirects): move 101 & 103 to Fixture 专属 App, then offboard & delete it!
     await page.goto(appBase + '/#/identity/github-apps');
+    await expect(page).toHaveURL(/#\/settings\/github$/);
     const orgBatch = page.getByTestId('org-batch-migrate');
     await expect(orgBatch).toBeVisible();
     await page.getByTestId('org-batch-migrate-target').selectOption(orgAppRow.id);
     await page.getByTestId('org-batch-migrate-submit').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认迁移', exact: true }).click();
-    await expect(page.locator('#identity-panel')).toContainText('已原子迁移 2 个项目');
+    await expect(page.locator('#settings-panel')).toContainText('已原子迁移 2 个项目');
     expect(store2.get("SELECT account_id FROM repositories WHERE id='101'").account_id).toBe(orgAppRow.id);
     expect(store2.get("SELECT account_id FROM repositories WHERE id='103'").account_id).toBe(orgAppRow.id);
 
-    // Responsive 390x844 layout check on #/identity/github-apps/:id & #/projects/103/members?tab=account (zero horizontal overflow).
+    // Responsive 390x844 layout check on #/settings/github/org-apps/:id & #/projects/103/integrations (zero horizontal overflow).
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(appBase + '/#/identity/github-apps/' + encodeURIComponent(orgAppRow.id));
+    await expect(page).toHaveURL(new RegExp('#/settings/github/org-apps/' + encodeURIComponent(orgAppRow.id) + '$'));
     await expect(page.getByTestId('org-github-app-detail')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
@@ -437,7 +437,7 @@ test('trusted organization admin self-service GitHub App creation, self-start ac
     await page.getByTestId('org-app-batch-migrate-target').selectOption(f.a.id);
     await page.getByTestId('org-app-batch-migrate-submit').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认迁移', exact: true }).click();
-    await expect(page.locator('#identity-panel')).toContainText('已原子迁移 2 个项目');
+    await expect(page.locator('#settings-panel')).toContainText('已原子迁移 2 个项目');
     await page.getByTestId('org-app-delete-btn').click();
     await page.locator('dialog.confirm-dialog').getByRole('button', { name: '确认删除', exact: true }).click();
     await expect(page.getByTestId('org-github-apps-console')).toBeVisible();

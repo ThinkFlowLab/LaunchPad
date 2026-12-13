@@ -39,7 +39,7 @@ test('shared desktop rail and mobile navigation expose real destinations across 
       }
     }
     await page.setViewportSize({width:1440,height:1000});await page.goto(h.admin+'/#/projects/101/roles');
-    for(const name of ['项目总览','管理助手','待处理','用量与成本','Agent API 与 Skill','个人设置','全局设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
+    for(const name of ['项目总览','管理助手','待处理','用量与成本','Agent API 与 Skill','个人设置','系统设置']) await expect(page.locator('#console-sidebar').getByRole('link',{name,exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     // Settings categories stay separate from the scope work navigation.
     const projectNav = page.getByRole('navigation', { name: '项目设置类别' });
@@ -55,8 +55,8 @@ test('shared desktop rail and mobile navigation expose real destinations across 
     const picker=page.getByLabel('当前页面',{exact:true});
     for(const key of ['release','activity','costs','basic','members']) await expect(picker.locator(`option[value="#/projects/101/${key}"]`)).toHaveCount(1);
     await page.locator('#console-account').click();
-    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','全局设置']);
-    await page.locator('#console-account-menu').getByRole('link',{name:'全局设置',exact:true}).click();
+    await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
+    await page.locator('#console-account-menu').getByRole('link',{name:'系统设置',exact:true}).click();
     await expect(page).toHaveURL(/#\/settings\/access$/);await expect(page.locator('#console-account-menu')).toBeHidden();
     await expect(picker.locator('option[value="#/settings/access"]')).toHaveCount(1);
     await expect(picker.locator('option[value="#/settings/onboarding"]')).toHaveCount(0);
@@ -118,11 +118,11 @@ test('attention uses real tasks, does not count queued work, and handles failure
     await page.getByRole('button',{name:'查看任务',exact:true}).click();await expect(page.locator('#task-view')).toBeVisible();
     await page.keyboard.press('Escape');await expect(page.locator('#task-view')).not.toBeVisible();
     await expect(page.getByRole('button',{name:'查看任务',exact:true})).toBeFocused();
-    await page.route('**/api/tasks?attention=*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
+    await page.route('**/api/workbench*',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'fixture_unavailable'})}));
     await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
     await expect(page.getByRole('heading',{name:'待处理事项未能读取'})).toBeVisible();
     await expect(page.locator('.console-state')).toContainText('尚不能判断');
-    await page.unroute('**/api/tasks?attention=*');
+    await page.unroute('**/api/workbench*');
     await page.getByRole('button',{name:'重新加载',exact:true}).click();await expect(page.locator('.console-attention-row')).toHaveCount(1);
     h.store.run("UPDATE tasks SET status='succeeded' WHERE id='blocked'");
     await page.getByRole('button',{name:'刷新待处理',exact:true}).click();
@@ -138,24 +138,24 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     // #1369: a saved #/more opens the console home instead of the retired 更多功能 page.
     await page.setViewportSize({width:390,height:844});await login(page,h,password,'member-shell','#/more');
     await expect(page).toHaveURL(/#\/projects$/);await expect(page.locator('#rows .row')).toHaveCount(1);
-    await expect(page.getByRole('heading',{name:'全局设置',exact:true})).toHaveCount(0);
-    await expect(page.getByRole('link',{name:'飞书连接',exact:false})).toHaveCount(0);
+    await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toHaveCount(0);
+    await expect(page.getByRole('link',{name:'飞书接入',exact:false})).toHaveCount(0);
     await page.setViewportSize({width:1440,height:900});
-    // #1204, #1369: both roles get the same entries and the fixed 个人设置 under the account card; only 全局设置 remains super-admin-only.
+    // Both roles share the same left-rail entries (Agent API 与 Skill, 系统设置, 个人设置); System Settings filters categories by capability.
     const prefs=page.locator('#console-sidebar #identity').getByRole('link',{name:'个人设置',exact:true});
     await expect(prefs).toBeVisible();
     await prefs.click();
     await expect(page.locator('#identity-panel')).toBeVisible();
     await expect(prefs).toHaveAttribute('aria-current','page');
-    await expect(page.locator('.console-settings-nav').getByRole('link',{name:'全局设置',exact:true})).toBeHidden();
+    await expect(page.locator('.console-settings-nav').getByRole('link',{name:'系统设置',exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('link',{name:'用量与成本',exact:true})).toBeVisible();
     await expect(page.locator('#tabs').getByRole('button',{name:'仓库事件',exact:true})).toHaveCount(0);
     await page.setViewportSize({width:390,height:844});
     await expect(page.locator('#console-scope-projects [data-project-id="202"]')).toHaveCount(0);
-    await page.goto(h.admin+'/#/settings/users');await expect(page.locator('#settings-panel')).toBeHidden();
+    await page.goto(h.admin+'/#/settings/users');await expect(page.getByTestId('settings-forbidden')).toBeVisible();
     await page.goto(h.admin+'/#/projects/202/inbox');await expect(page.locator('.console-state')).toContainText('403');
     let release;const gate=new Promise(resolve=>{release=resolve;});
-    await page.route('**/api/tasks?attention=*',async route=>{await gate;await route.continue();});
+    await page.route('**/api/workbench*',async route=>{await gate;await route.continue();});
     await page.goto(h.admin+'/#/inbox');await expect(page.getByRole('heading',{name:'正在读取待处理事项'})).toBeVisible();
     await page.locator('#console-mobile-nav').getByRole('link',{name:'用量与成本',exact:true}).click();
     release();await expect(page.getByRole('heading',{name:'用量与成本',exact:true})).toBeVisible();
@@ -163,8 +163,8 @@ test('permissions, in-flight navigation, keyboard and history keep their boundar
     await page.emulateMedia({reducedMotion:'reduce'});await page.setViewportSize({width:320,height:500});
     expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
     await page.keyboard.press('Tab');
-    // The account menu holds Agent API 与 Skill and 个人设置 for a project administrator.
-    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置']);
+    // The account menu holds Agent API 与 Skill, 个人设置, and 系统设置 for every logged-in role.
+    await page.locator('#console-account').click();await expect(page.locator('#console-account-menu .console-link:visible')).toHaveText(['Agent API 与 Skill','个人设置','系统设置']);
     await page.locator('#console-account-menu').getByRole('link',{name:'个人设置',exact:true}).click();await expect(page.locator('#identity-panel')).toBeVisible();
     await page.goBack();await expect(page.getByRole('heading',{name:'用量与成本',exact:true})).toBeVisible();
     await page.locator('#console-account').click();await page.locator('#console-account-menu').getByRole('button',{name:'退出登录',exact:true}).click();await expect(page.locator('#console-mobile-nav')).toBeHidden();await expect(page.locator('#console-sidebar')).toBeHidden();

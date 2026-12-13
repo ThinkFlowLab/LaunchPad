@@ -194,3 +194,27 @@ test('configured custom skill bundles on non-QA roles coexist with trusted base-
   assert.ok(qaPaths.includes('SKILL.md'), 'QA retains explicit custom bundle');
   assert.ok(!qaPaths.some(p => p.includes('repo-ops')), 'QA (evaluator) must not auto-overlay repository .agents/skills/');
 });
+
+test('roleSkills reuses skill_bundle_revisions and role_snapshots across unrelated repo commits while creating a new revision when skill files change', t => {
+  const s = fixture(t);
+  const v1Files = { '.agents/skills/repo-ops/SKILL.md': '---\nname: repo-ops\ndescription: Ops v1.\n---\nRun checks v1.' };
+  const v2Files = { '.agents/skills/repo-ops/SKILL.md': '---\nname: repo-ops\ndescription: Ops v2.\n---\nRun checks v2.' };
+
+  const r1 = resolveRole(s, 'r', 'manager', 'development.issue', { repositorySkills: { sha: '1'.repeat(40), files: v1Files } });
+  const r2 = resolveRole(s, 'r', 'manager', 'development.issue', { repositorySkills: { sha: '2'.repeat(40), files: v1Files } });
+  const preview = resolveRole(s, 'r', 'manager', 'development.issue', { persist: false, repositorySkills: { sha: '3'.repeat(40), files: v1Files } });
+
+  assert.equal(r2.snapshot.skills.revision, r1.snapshot.skills.revision, 'unchanged .agents/skills across commits must reuse the same bundle revision');
+  assert.equal(r2.snapshot.skills.content_hash, r1.snapshot.skills.content_hash);
+  assert.equal(r2.id, r1.id, 'unchanged .agents/skills across commits must reuse the same role snapshot');
+  assert.equal(preview.id, r1.id, 'preview and persisted resolution stay identical');
+  assert.equal(s.get("SELECT count(*) n FROM skill_bundle_revisions WHERE repository_id='r' AND id='@role-skills/manager'").n, 1);
+  assert.equal(s.get("SELECT count(*) n FROM role_snapshots WHERE repository_id='r' AND role='manager'").n, 1);
+
+  const r3 = resolveRole(s, 'r', 'manager', 'development.issue', { repositorySkills: { sha: '4'.repeat(40), files: v2Files } });
+  assert.equal(r3.snapshot.skills.revision, r1.snapshot.skills.revision + 1, 'changed skill content must create a new revision');
+  assert.notEqual(r3.id, r1.id);
+  assert.equal(s.get("SELECT count(*) n FROM skill_bundle_revisions WHERE repository_id='r' AND id='@role-skills/manager'").n, 2);
+  const storedSource = JSON.parse(s.get("SELECT source FROM skill_bundle_revisions WHERE repository_id='r' AND id='@role-skills/manager' AND revision=?", r3.snapshot.skills.revision).source);
+  assert.equal(storedSource.repository.commit, '4'.repeat(40), 'stored revision row retains introducing commit SHA as metadata');
+});

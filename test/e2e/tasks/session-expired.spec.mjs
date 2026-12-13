@@ -74,7 +74,7 @@ test.describe('session-end', () => {
       expect((await admin('/api/users', 'POST', { username: 'second', password: second, role: 'super_admin' })).status).toBe(201);
       await page.goto(h.admin + '/#/settings/users');
       await signIn(page, password);
-      await expect(page).toHaveTitle('全局设置' + zh);
+      await expect(page).toHaveTitle('系统设置' + zh);
       const row = page.locator('#settings-panel .users-table tbody tr', { hasText: 'administrator' });
       await row.getByRole('button', { name: '删除', exact: true }).click();
       const confirm = page.getByRole('dialog').filter({ hasText: '删除你自己的账号' });

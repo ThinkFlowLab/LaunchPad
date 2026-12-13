@@ -29,6 +29,14 @@ export function currentOperation(taskId:string):{id:string;request:any}|null{
   const last=[...inFlight.get(taskId)?.entries()??[]].at(-1);
   return last?{id:last[0],request:last[1]}:null;
 }
+/** Test helper for populating or clearing an in-flight operation in this process. */
+export function setCurrentOperationForTest(taskId:string,op:{id:string;request:any}|null):void{
+  if(!op){inFlight.delete(taskId);return;}
+  const operations=inFlight.get(taskId)??new Map<string,any>();
+  inFlight.set(taskId,operations);
+  operations.delete(op.id);
+  operations.set(op.id,op.request);
+}
 
 /**
  * The project computer's work volume ran full (#671): the runner refused a call that would write, or a call or command

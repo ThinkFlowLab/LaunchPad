@@ -46,6 +46,8 @@ export const consoleAssets: Record<string, [string, string]> = {
   '/access.css': ['access.css', 'text/css'],
   '/workspace.js': ['workspace.js', 'text/javascript'],
   '/workspace.css': ['workspace.css', 'text/css'],
+  '/workbench.js': ['workbench.js', 'text/javascript'],
+  '/workbench.css': ['workbench.css', 'text/css'],
   '/overview.js': ['overview.js', 'text/javascript'],
   '/overview.css': ['overview.css', 'text/css'],
   '/task-create.js': ['task-create.js', 'text/javascript'],

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
-import { mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { useSetupSession } from '../helpers/setup-session.mjs';
+import { rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { harness, setup, account, repository } from '../../fixtures/helpers.mjs';
 import { managerFixture } from '../../fixtures/project-manager-fixture.mjs';
@@ -8,7 +9,24 @@ import { switchConsoleProject } from '../helpers/console-scope-picker.mjs';
 async function fixture(page) {
   const cleanup=[],f=await managerFixture({after:fn=>cleanup.push(fn)}),h=await harness(undefined,f.manager),{admin,password}=await setup(h),a=await account(admin);
   await repository(admin,a.id,'101');const errors=[];page.on('pageerror',e=>errors.push(e.message));
-  return {h,admin,errors,notesRoot:f.projects.notesRoot,async login(){await page.goto(h.admin+'/#/projects/101/notes');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();await expect(page.locator('.knowledge-workspace')).toBeVisible();},async close(){await h.stop();await rm(h.directory,{recursive:true,force:true});for(const fn of cleanup.reverse())await fn();}};
+  return {
+    h, admin, errors, notesRoot: f.projects.notesRoot,
+    async login({ throughForm = false } = {}) {
+      if (!throughForm) await useSetupSession(page, admin);
+      await page.goto(h.admin + '/#/projects/101/notes');
+      if (throughForm) {
+        await page.getByLabel('用户名', { exact: true }).fill('administrator');
+        await page.getByLabel('密码', { exact: true }).fill(password);
+        await page.getByRole('button', { name: '登录', exact: true }).click();
+      }
+      await expect(page.locator('.knowledge-workspace')).toBeVisible();
+    },
+    async close() {
+      await h.stop();
+      await rm(h.directory, { recursive: true, force: true });
+      for (const fn of cleanup.reverse()) await fn();
+    },
+  };
 }
 const panel=page=>page.locator('.knowledge-main');
 const exact=(page,name)=>page.getByRole('button',{name,exact:true});
@@ -24,7 +42,7 @@ test('real directories, stable file ids, safe previews and mobile version restor
     const base='/api/repositories/101/knowledge-files';await f.admin('/api/repositories/101/notes/old.txt','PUT',{content:'old\r\nfree file\r\n'});
     f.h.store.db.exec('CREATE TABLE IF NOT EXISTS project_memories(id TEXT PRIMARY KEY,repository_id TEXT NOT NULL,fact_key TEXT NOT NULL,revision INTEGER NOT NULL,data TEXT NOT NULL,updated_at TEXT NOT NULL)');
     f.h.store.run("INSERT INTO project_memories VALUES('legacy01','101','legacy',1,?,'2026-01-01T00:00:00Z')",JSON.stringify({kind:'experience',status:'active',body:'old knowledge body',catalog:{title:'原有知识'}}));
-    await f.login();await expect(page).toHaveURL(/\/knowledge$/);await treeFile(page,'old.txt').click();await exact(page,'编辑文件').click();await exact(page,'保存文件').click();
+    await f.login({ throughForm: true });await expect(page).toHaveURL(/\/knowledge$/);await treeFile(page,'old.txt').click();await exact(page,'编辑文件').click();await exact(page,'保存文件').click();
     expect((await f.admin('/api/repositories/101/notes/old.txt')).value.content).toBe('old\r\nfree file\r\n');await exact(page,'← 返回目录').click();
     await createFolder(page,'手册');await treeFolder(page,'手册').click();await expect(panel(page).getByText('这个目录是空的。',{exact:true})).toBeVisible();
     await exact(page,'新建文件').click();await page.getByLabel('文件名',{exact:true}).fill('开始.md');const original='# 项目手册\n\n保留完整内容。\n\n<script>window.fileExecuted=1</script>\n<img src=x onerror="window.fileExecuted=2">\n[危险链接](javascript:alert(1))';await page.getByLabel('内容',{exact:true}).fill(original);await exact(page,'保存文件').click();
@@ -65,7 +83,7 @@ test('six widths handle long paths and text, and failed reads retry without expo
   test.setTimeout(60000);const f=await fixture(page);
   try{
     const name='很长的文件名称用于检查窄屏换行和目录定位.txt';await f.admin('/api/repositories/101/knowledge-files','POST',{name,content:'long-line-'+ 'x'.repeat(4000)+'\n\n完整文本'});
-    await f.login();await treeFile(page,name).click();await mkdir('.tmp/knowledge-files-232/screenshots',{recursive:true});
+    await f.login();await treeFile(page,name).click();
     for(const width of [320,390,768,1024,1440,1920]){await page.setViewportSize({width,height:900});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),String(width)).toBe(true);}
     await exact(page,'← 返回目录').click();await page.route('**/api/repositories/101/knowledge-files?*',route=>route.fulfill({status:503,json:{error:'fixture_unavailable'}}));await exact(page,'刷新文件').click();
     // An unknown code keeps the raw message; the manager codes covered below get their own explanation while the code stays visible.
@@ -90,7 +108,7 @@ test('late file content cannot redraw a different project section',async({page})
 test('sidebar navigation, browser back, short screens and logout respect unsaved drafts',async({page})=>{
   test.setTimeout(60000);const f=await fixture(page);
   try{
-    await f.admin('/api/repositories/101/knowledge-files','POST',{name:'navigation.txt',content:'saved'});await f.login();await treeFile(page,'navigation.txt').click();await exact(page,'历史版本').click();await page.goBack();await expect(page.locator('.knowledge-workspace')).toHaveAttribute('data-scene','preview');await page.goBack();await expect(treeFile(page,'navigation.txt')).toBeVisible();
+    await f.admin('/api/repositories/101/knowledge-files','POST',{name:'navigation.txt',content:'saved'});await f.login({ throughForm: true });await treeFile(page,'navigation.txt').click();await exact(page,'历史版本').click();await page.goBack();await expect(page.locator('.knowledge-workspace')).toHaveAttribute('data-scene','preview');await page.goBack();await expect(treeFile(page,'navigation.txt')).toBeVisible();
     await treeFile(page,'navigation.txt').click();await exact(page,'编辑文件').click();await page.getByLabel('内容',{exact:true}).fill('retained');
     await page.locator('#tabs').getByRole('link',{name:'待处理',exact:true}).click();await expect(page.getByRole('dialog')).toBeVisible();await page.getByRole('dialog').getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByLabel('内容',{exact:true})).toHaveValue('retained');
     await page.setViewportSize({width:320,height:430});await page.getByLabel('内容',{exact:true}).focus();await exact(page,'保存文件').scrollIntoViewIfNeeded();const box=await exact(page,'保存文件').boundingBox(),nav=await page.locator('#console-mobile-nav').boundingBox();expect(box.y).toBeGreaterThanOrEqual(0);expect(box.y+box.height).toBeLessThanOrEqual(nav ? nav.y+1 : 431);
@@ -129,7 +147,6 @@ test('binary downloads keep raw bytes and useful previews share the console layo
     const [treeBox,previewBox]=await Promise.all([tree(page).boundingBox(),page.locator('.knowledge-content').boundingBox()]);
     expect(treeBox.x+treeBox.width).toBeLessThanOrEqual(previewBox.x);
     expect(previewBox.y).toBeLessThan(treeBox.y+treeBox.height);
-    await mkdir('.tmp/knowledge-files-232/previews',{recursive:true});
     await page.getByText('更多操作',{exact:true}).click();
     await expect(exact(page,'重命名或移动')).toBeInViewport();
     await page.getByText('更多操作',{exact:true}).click();

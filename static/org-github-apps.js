@@ -1,6 +1,12 @@
-// Organization-exclusive GitHub App self-service console (#/identity/github-apps and #/identity/github-apps/:id).
+// Organization-exclusive GitHub App self-service console (#/settings/github[?tab=org-apps] and #/settings/github/org-apps/:id).
 // Accessible to administrators of trusted organizations (and super_admin when trusted organizations exist).
 // Platform-shared accounts and other organizations' apps are strictly isolated on the server.
+function orgGithubAppsListHref() {
+  return typeof isSuperAdminUser === 'function' && isSuperAdminUser() ? '#/settings/github?tab=org-apps' : '#/settings/github';
+}
+function orgGithubAppsDetailHref(id) {
+  return '#/settings/github/org-apps/' + encodeURIComponent(id);
+}
 
 function orgColHeader(caption) {
   const cell = element('th', caption);
@@ -23,7 +29,7 @@ function orgGithubAppError(err) {
 function orgGithubAppsRoute(hash = location.hash) {
   const [path, query = ''] = String(hash || '').split('?');
   const params = new URLSearchParams(query);
-  const detail = /^#\/identity\/github-apps\/([^/]+)$/.exec(path);
+  const detail = /^#\/(?:settings\/github\/org-apps|identity\/github-apps)\/([^/]+)$/.exec(path);
   return {
     id: detail?.[1] ? safeDecode(detail[1]) : null,
     created: params.get('created') === '1',
@@ -237,7 +243,11 @@ function orgBatchMigrateCard(org, projects, migrationTargets, options, redraw) {
 }
 
 async function renderOrgGithubAppDetail(container, request, id, initialCreated) {
-  const isCurrent = () => request === renderVersion && container.isConnected !== false;
+  let mounted = container.isConnected === true;
+  const isCurrent = () => {
+    if (container.isConnected === true) mounted = true;
+    return request === renderVersion && (!mounted || container.isConnected !== false);
+  };
   const draw = async (noticeText = '', tone = 'view-success') => {
     container.replaceChildren(consoleState('正在读取组织专属 GitHub App', '正在获取脱敏状态、安装列表与绑定项目。', { tone: 'loading' }));
     let detail;
@@ -246,7 +256,7 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
     } catch (err) {
       if (!isCurrent()) return;
       const back = element('a', '← 返回组织 GitHub App 列表', 'button-link quiet');
-      back.href = '#/identity/github-apps';
+      back.href = orgGithubAppsListHref();
       container.replaceChildren(back, consoleState('无法读取该组织专属 GitHub App', orgGithubAppError(err), { tone: 'error', retry: () => draw() }));
       return;
     }
@@ -256,7 +266,7 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
     const layout = element('div', '', 'org-github-apps-layout');
     const headerBar = element('div', '', 'actions');
     const back = element('a', '← 返回组织 GitHub App 列表', 'button-link quiet');
-    back.href = '#/identity/github-apps';
+    back.href = orgGithubAppsListHref();
     headerBar.append(back);
     layout.append(headerBar);
 
@@ -463,7 +473,7 @@ async function renderOrgGithubAppDetail(container, request, id, initialCreated) 
             catch (err) { throw new Error(orgGithubAppError(err)); }
           },
         });
-        if (ok) location.hash = '#/identity/github-apps';
+        if (ok) location.hash = orgGithubAppsListHref();
       } finally { deleteBtn.disabled = false; }
     }, 'quiet destructive');
     deleteBtn.dataset.testid = 'org-app-delete-btn';
@@ -489,7 +499,11 @@ async function renderOrgGithubApps(container, request) {
     await renderOrgGithubAppDetail(container, request, addr.id, addr.created);
     return;
   }
-  const isCurrent = () => request === renderVersion && container.isConnected !== false;
+  let mounted = container.isConnected === true;
+  const isCurrent = () => {
+    if (container.isConnected === true) mounted = true;
+    return request === renderVersion && (!mounted || container.isConnected !== false);
+  };
   let selectedOwnerId = addr.ownerId;
 
   const draw = async (noticeText = '', tone = 'view-success') => {
@@ -585,7 +599,7 @@ async function renderOrgGithubApps(container, request) {
           acc.credentials_configured ? badge('凭据已配置', 'success') : badge('凭据已撤销', 'warning'),
         );
         const detailLink = element('a', '管理详情', 'button-link btn-secondary');
-        detailLink.href = '#/identity/github-apps/' + encodeURIComponent(acc.id);
+        detailLink.href = orgGithubAppsDetailHref(acc.id);
         const syncQuick = button('同步安装', async () => {
           syncQuick.disabled = true;
           try {
@@ -619,7 +633,7 @@ async function renderOrgGithubApps(container, request) {
         note('无需手动填写权限、事件订阅或复制私钥。提交后在 GitHub 确认创建，回调将严格核验归属组织 ID 并自动封存凭据（不会影响平台默认 App）。'),
       );
       if (!data.public_origin_configured) {
-        manifestBox.append(element('p', '当前平台尚未配置并验证公网 HTTPS 入口，请联系超级管理员在「全局设置 → 公网与外部接入」完成后再使用一键创建。', 'view-warning'));
+        manifestBox.append(element('p', '当前平台尚未配置并验证公网 HTTPS 入口，请联系超级管理员在「系统设置 → 公网与外部接入」完成后再使用一键创建。', 'view-warning'));
       } else {
         const mForm = element('form', '', 'project-form');
         mForm.dataset.testid = 'org-manifest-form';
@@ -712,7 +726,7 @@ async function renderOrgGithubApps(container, request) {
             private_key: manKey.value.trim(),
             webhook_secret: manSecret.value.trim(),
           });
-          location.hash = '#/identity/github-apps/' + encodeURIComponent(res.account.id);
+          location.hash = orgGithubAppsDetailHref(res.account.id);
         } catch (err) {
           manErr.textContent = orgGithubAppError(err);
         } finally {

@@ -47,13 +47,13 @@ test('the Manager edits its prompt and decisions, while project listeners own ev
     await expect(prompt).toHaveValue(plain);await page.reload();await expect(prompt).toHaveValue(plain);
     expect((await admin('/api/repositories/101/manager')).value.manager.prompt.content).toBe(plain);
 
-    // Events are configured at project scope inside 自动化与权限, outside Manager.
-    await page.getByRole('link', { name: /自动化与权限设置/ }).click();
+    // Events are configured at project scope inside 基本与自动化, outside Manager.
+    await page.getByRole('link', { name: /基本与自动化设置/ }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await page.getByLabel('PR 推送新提交', { exact: true }).uncheck();
     await page.getByLabel('有人给 Issue 加上这些标签时', { exact: true }).fill('needs-triage, docs');
-    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
-    await expect(page.getByText('已保存事件开关', { exact: true })).toBeVisible();
+    await page.getByTestId('console-save').click();
+    await expect(page.getByText('已保存事件开关', { exact: false })).toBeVisible();
     const events = (await admin('/api/repositories/101/manager')).value.manager.events;
     expect([events['pull_request.synchronize'], events['issue.labels']]).toEqual([false, ['needs-triage', 'docs']]);
 

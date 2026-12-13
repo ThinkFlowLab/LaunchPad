@@ -351,7 +351,7 @@ test('Docker.execRunner fallback uses base64url argv for <=95 KiB and AttachStdi
   const dir = mkdtempSync(join(tmpdir(), 'docker-exec-fallback-'));
   // The docker.sock address must stay below the 107-byte sun_path limit, also inside deep worktree TMPDIRs.
   const sockDir = Buffer.byteLength(join(dir, 'docker.sock')) < 100 ? dir : mkdtempSync(join('/tmp', 'docker-exec-fallback-'));
-  const sockPath = join(sockDir, 'docker.sock');
+  const sockPath = relative(process.cwd(), join(sockDir, 'docker.sock'));
   const execs = new Map();
   let seq = 0;
 

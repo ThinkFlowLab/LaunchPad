@@ -43,7 +43,7 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     expect((await admin('/api/repositories/101/policy', 'PATCH', { actions_failures_enabled: false })).status).toBe(200);
     await page.goto(h.admin); await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.getByRole('link', { name: '全局设置', exact: true }).click(); await page.locator('.project-nav').getByRole('link', { name: 'GitHub 连接', exact: true }).click();
+    await page.getByRole('link', { name: '系统设置', exact: true }).click(); await page.locator('.project-nav').getByRole('link', { name: 'GitHub 接入', exact: true }).click();
     const accountRow = page.locator('tr.gh-account-row', { hasText: 'Department App' });
     await accountRow.locator('.gh-tree-toggle').click();
     const accountDrawer = page.locator('.gh-account-drawer').first();
@@ -83,9 +83,9 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     await expect(result.locator('.github-gap-requirements')).not.toContainText('Subscribe to events');
     app.permissions = everything; app.events = allEvents; await accountDrawer.getByRole('button', { name: '重新检查', exact: true }).click();
     await expect(result).toContainText('App 权限和事件订阅齐全，覆盖全部功能。'); await expect(result).not.toContainText('安装'); await expect(settingsLink).toBeVisible();
-    await page.setViewportSize({ width: 1365, height: 900 }); await page.goto(h.admin + '/#/settings/projects');
+    await page.setViewportSize({ width: 1365, height: 900 }); await page.goto(h.admin + '/#/projects');
     await expect(page.getByRole('button', { name: '检查接入', exact: true })).toHaveCount(0);
-    const row = id => page.locator(`.global-project-row[data-repository-id="${id}"]`), message = page.locator('#message'), chip = id => row(id).locator('[data-permission]');
+    const row = id => page.locator(`#rows .project-list-row[data-repository-id="${id}"]`), message = page.locator('#message'), chip = id => row(id).locator('[data-permission]');
     const sync = page.getByRole('button', { name: '同步安装列表', exact: true });
     await sync.click(); await expect(message).toContainText('权限和事件订阅并非全部正常。');
     await expect(message).toContainText('fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、触发 Actions 工作流）');
@@ -119,13 +119,13 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
     }
     await page.setViewportSize({ width: 1365, height: 900 }); await gapsView.getByRole('button', { name: '关闭', exact: true }).click(); await expect(gapsView).toBeHidden();
     app.events = ['issues', 'pull_request']; await sync.click();
-    await expect(message).toContainText('App 定义仍有缺口，请到「全局设置 → 机器人账号」查看。');
+    await expect(message).toContainText('App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看。');
     app.events = allEvents; installations[0].permissions = everything; await sync.click();
     await expect(chip('101')).toHaveText('事件未订阅');
-    await row('101').getByRole('link', { name: /项目设置/ }).click();
+    await row('101').getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
     await expect(page.locator('#console-permission [data-permission]')).toHaveAttribute('title', /Pull request review comment.*Workflow run/);
-    await expect(page.locator('.project-head h1')).toHaveText('自动化与权限');
+    await expect(page.locator('.project-head h1')).toHaveText('基本与自动化');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
     await expect(page.locator('.project-head .workbench-tabs')).toHaveCount(0);
     for (const width of [1440, 390]) {
@@ -133,16 +133,16 @@ test('App 定义只在机器人账号检查，各功能的安装权限和事件�
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await page.goto(h.admin + '/#/projects/101/overview');
-    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+    await expect(page.getByTestId('project-collaboration-workbench')).toBeVisible();
     await expect(page.locator('#console-permission [data-permission]')).toHaveText('事件未订阅');
     await expect(page.locator('.project-head [data-permission]')).toHaveCount(0);
     await expect(page.locator('.workbench-top .workbench-tabs')).toBeVisible();
-    await expect(page.locator('[data-workbench-view="roles"] .workbench-tab-count')).toHaveText(/\d+/);
+    await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current', 'page');
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: 900 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    await page.goto(h.admin + '/#/settings/projects');
+    await page.goto(h.admin + '/#/projects');
     installations[0].events = allEvents; await sync.click();
     await expect(message.locator('span')).toHaveText('安装列表已同步，1 个安装的权限和事件订阅都正常。');
     await expect(message.locator('span')).toHaveClass('view-success');
@@ -265,8 +265,8 @@ test('中文界面的权限检查失败句逐字不变', async ({ page }) => {
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.getByRole('link', { name: '全局设置', exact: true }).click();
-    await page.locator('.project-nav').getByRole('link', { name: 'GitHub 连接', exact: true }).click();
+    await page.getByRole('link', { name: '系统设置', exact: true }).click();
+    await page.locator('.project-nav').getByRole('link', { name: 'GitHub 接入', exact: true }).click();
     const row = page.locator('tr.gh-account-row', { hasText: 'Department App' });
     await row.locator('.gh-tree-toggle').click();
     const drawer = page.locator('.gh-account-drawer').first();

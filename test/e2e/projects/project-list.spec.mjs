@@ -130,11 +130,11 @@ test('工作区项目列表行内可停用并重新启用项目，总览与基�
     await enabled;
     await expect(state).toContainText('已启用');
     await expect(row.getByRole('button', {name: '停用', exact: true})).toBeVisible();
-    // The project overview header and the first-screen 项目概况 row carry the same action beside their status.
+    // The project overview header carries the quick 停用 action; 基本与自动化 consolidates lifecycle actions in the bottom danger card.
     await page.goto(h.admin + '/#/projects/101/overview');
     await expect(page.locator('.project-head .title-group').getByRole('button', {name: '停用', exact: true})).toBeVisible();
     await page.goto(h.admin + '/#/projects/101/basic');
-    await expect(page.getByRole('button', {name: '停用', exact: true})).toBeVisible();
+    await expect(page.locator('.project-danger').getByRole('button', {name: '停用项目', exact: true})).toBeVisible();
   } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
 });
 
@@ -156,13 +156,7 @@ test('project list shows progress while settings own mutations and project admin
     await expect(lifecycleDialog).toContainText('正在执行的任务会中止'); await expect(lifecycleDialog).toContainText('公开看板');
     await lifecycleDialog.getByRole('button',{name:'取消',exact:true}).click();
     await row.getByRole('button',{name:'设置',exact:true}).click();
-    await expect(page.getByRole('button',{name:'停用项目',exact:true})).toHaveCount(0);
-    await page.getByTestId('project-nav-admin').click();
-    await expect(page.getByRole('button',{name:'停用项目',exact:true})).toBeVisible();
-    await page.goto(h.admin+'/#/settings/projects');
-    const globalRow=page.locator('.global-project-row[data-key="101"]');
-    await expect(globalRow.getByRole('switch',{name:'fixture/project-101 看板',exact:true})).toBeVisible();
-    await expect(globalRow.getByRole('switch',{name:'fixture/project-101 检视',exact:true})).toHaveCount(0);
+    await expect(page.locator('.project-danger').getByRole('button',{name:'停用项目',exact:true})).toBeVisible();
     const memberPassword=testPassword();await admin('/api/users','POST',{username:'project-admin',password:memberPassword,repository_ids:['101']});
     const context=await browser.newContext({viewport:{width:390,height:844}}),member=await context.newPage();
     try{
@@ -179,15 +173,26 @@ test('project list shows progress while settings own mutations and project admin
   }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
 });
 
-test('hidden repositories can be restored and hidden again from global settings',async({page})=>{
+test('hidden repositories can be restored from System Settings -> 组织与用户 and hidden again from the Projects list',async({page})=>{
   const h=await harness(),{admin,password}=await setup(h),a=await account(admin);
   try{
     h.store.run("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,'401','fixture/hidden','10','fixture',1,1,?)",a.id,new Date().toISOString());
     await page.goto(h.admin+'/#/settings/projects/hidden.0');await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
-    const row=page.locator('.global-project-row[data-key="401"]');await row.getByRole('button',{name:'恢复',exact:true}).click();await expect(row).toHaveCount(0);
-    await page.getByRole('link',{name:'返回项目管理',exact:false}).click();await clickGlobalProjectAction(page, '401', '删除');
-    await page.getByRole('dialog').getByRole('button',{name:'隐藏',exact:true}).click();await expect(row).toHaveCount(0);
-    await page.getByRole('link',{name:'管理已隐藏仓库',exact:false}).click();await expect(row).toBeVisible();
+    await expect(page).toHaveURL(/#\/settings\/organizations\?hidden=1$/);
+    const fold = page.getByTestId('settings-hidden-repos');
+    await expect(fold).toHaveAttribute('open', '');
+    await expect(fold).toContainText('fixture/hidden');
+    await fold.getByRole('button',{name:'恢复到项目列表',exact:true}).click();
+    await expect(fold).toContainText('当前没有已隐藏的未启动仓库');
+    await page.getByTestId('settings-organizations-projects-strip').getByRole('link',{name:/前往项目列表/}).click();
+    await expect(page).toHaveURL(/#\/projects$/);
+    const row = page.locator('#rows .project-list-row[data-key="401"]');
+    await expect(row).toBeVisible();
+    await row.getByRole('button',{name:'隐藏',exact:true}).click();
+    await page.getByRole('dialog').getByRole('button',{name:'隐藏',exact:true}).click();
+    await expect(row).toHaveCount(0);
+    await page.goto(h.admin+'/#/settings/organizations?hidden=1');
+    await expect(page.getByTestId('settings-hidden-repos')).toContainText('fixture/hidden');
   }finally{await h.stop();rmSync(h.directory,{recursive:true,force:true});}
 });
 
@@ -323,183 +328,34 @@ test('项目列表：组织可折叠、状态按类别成列对齐、主列表�
   } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
 });
 
-test('全局设置的项目管理复用紧凑表格，保留管理操作且宽窄屏不溢出', async ({page}) => {
+test('系统设置「组织与用户」移除重复项目大表，提供项目列表快捷入口与已隐藏仓库折叠恢复', async ({page}) => {
   const h = await harness(), {admin, password} = await setup(h), a = await account(admin), errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  const row = id => page.locator(`.global-project-row[data-repository-id="${id}"]`);
-  const lefts = id => row(id).locator(':scope > .project-cell').evaluateAll(cells => cells.map(cell => Math.round(cell.getBoundingClientRect().left)));
   try {
-    h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,installed,synced_at)
-      VALUES(?,'202','sasha/started','20','',1,?)`, a.id, new Date().toISOString());
-    for (const id of ['101', '202']) await repository(admin, a.id, id);
-    h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
-      VALUES(?,'501','fixture/unstarted','10','fixture',0,1,?)`, a.id, new Date().toISOString());
+    await repository(admin, a.id, '101');
     for (const id of ['601', '602']) h.store.run(`INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,hidden,synced_at)
       VALUES(?,?,?,?,?,0,1,1,?)`, a.id, id, `fixture/hidden-${id}`, '10', 'fixture', new Date().toISOString());
     await page.goto(h.admin + '/#/settings/projects');
     await page.getByLabel('用户名', {exact: true}).fill('administrator'); await page.getByLabel('密码', {exact: true}).fill(password);
     await page.getByRole('button', {name: '登录', exact: true}).click();
-    const table = page.locator('.global-project-table');
-    await expect(table).toBeVisible(); await expect(page.locator('.global-project-row')).toHaveCount(3);
-    const organization = table.getByRole('list', {name: 'fixture', exact: true});
-    const personalOwner = table.getByRole('list', {name: 'sasha', exact: true});
-    const ownerToggle = table.getByRole('button', {name: 'fixture', exact: true});
-    await expect(organization.locator('.row-title')).toHaveText(['fixture/project-101', 'fixture/unstarted']);
-    await expect(personalOwner.locator('.row-title')).toHaveText(['sasha/started']);
-    await expect(table.locator('.project-table-head .project-cell')).toHaveText(['项目', '启用', '检视', '开发', '权限', '门禁', '看板', '任务', '操作']);
-    await expect(page.getByLabel('全局设置中的项目')).toHaveCount(0);
-    for (const id of ['101', '202', '501']) await expect(row(id).locator(':scope > .project-cell')).toHaveCount(9);
-    await expect(row('101').getByRole('link', {name: /项目设置/})).toBeVisible();
-    await expect(row('101').getByRole('button', {name: '设置', exact: true})).toHaveCount(0);
-    await expect(row('101').getByRole('switch', {name: /看板/})).toBeVisible();
-    await expect(row('501').getByRole('button', {name: '启动', exact: true})).toBeVisible();
-    await expect(row('501').getByRole('button', {name: '删除', exact: true})).toBeVisible();
-    await expect(row('501').getByRole('link', {name: /项目设置/})).toHaveCount(0);
-    await page.setViewportSize({width: 1440, height: 900});
-    await ownerToggle.press('Enter');
-    await expect(ownerToggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(row('101')).toBeHidden();
-    await expect(row('501')).toBeHidden();
-    await expect(row('202')).toBeVisible();
-    await ownerToggle.press('Enter');
-    await expect(row('101')).toBeVisible();
-    expect(await lefts('202')).toEqual(await lefts('101'));
-    const directButtons = row('501').locator('.project-cell[data-label="actions"] button');
-    expect(await directButtons.evaluateAll(buttons => new Set(buttons.map(button => Math.round(button.getBoundingClientRect().top))).size), 'unstarted actions stay on one desktop row').toBe(1);
-    const rowHeights = await page.locator('.global-project-row').evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height));
-    expect(new Set(rowHeights.map(Math.round)).size, `all project rows have equal desktop height: ${rowHeights.join(', ')}`).toBe(1);
-    const actions = row('101').locator('.project-actions-menu'), toggle = actions.locator('.project-actions-toggle');
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(row('101').getByRole('button', {name: '停用', exact: true})).toHaveCount(0);
-    await toggle.click();
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(actions.locator('.project-actions-panel').getByRole('button')).toHaveText(['停用', '删除']);
-    await expect(actions.getByRole('button', {name: '接入门禁', exact: true})).toHaveCount(0);
-    await page.keyboard.press('Escape');
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(toggle).toBeFocused();
-    // #1039: a settings card title is an h2 now, so click the card heading by role and level.
-    await toggle.click(); await page.getByRole('heading', {name: '项目管理', exact: true, level: 2}).click();
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    for (const [label, width, height] of [['compact', 1024, 900], ['mobile', 390, 844], ['narrow', 320, 700]]) {
+    await expect(page).toHaveURL(/#\/settings\/organizations$/);
+    await expect(page.locator('.global-project-table')).toHaveCount(0);
+    await expect(page.getByTestId('settings-organizations-projects-strip')).toBeVisible();
+    await expect(page.getByRole('heading', {name: '受信任的组织', exact: true})).toBeVisible();
+    const fold = page.getByTestId('settings-hidden-repos');
+    await expect(fold).toBeVisible();
+    await fold.locator('summary').click();
+    await expect(fold).toContainText('fixture/hidden-601');
+    await expect(fold).toContainText('fixture/hidden-602');
+    for (const [width, height] of [[1440, 900], [1024, 900], [390, 844], [320, 700]]) {
       await page.setViewportSize({width, height});
-      if (width < 768) await expect(page.locator('#console-mobile-nav')).toBeVisible();
-      await expect(row('101')).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), String(width)).toBe(true);
-      expect(await page.locator('.global-project-row').evaluateAll(rows => rows.every(line => line.scrollWidth <= line.clientWidth + 1))).toBe(true);
-      await expect(row('101').locator('.project-cell[data-label="access"]')).toBeVisible();
-      if (label === 'mobile') {
-        await ownerToggle.press('Space');
-        await expect(row('101')).toBeHidden();
-        await expect(row('202')).toBeVisible();
-        await ownerToggle.press('Space');
-        await toggle.press('Enter');
-        await expect(actions.getByRole('button', {name: '停用', exact: true})).toBeVisible();
-        const panel = await actions.locator('.project-actions-panel').boundingBox();
-        expect(panel.x).toBeGreaterThanOrEqual(0); expect(panel.x + panel.width).toBeLessThanOrEqual(width);
-        await page.keyboard.press('Escape');
-      }
     }
-    await page.goto(h.admin + '/#/settings/projects/hidden.0');
-    const hiddenTable = page.locator('.global-project-table.is-hidden');
-    await expect(hiddenTable).toBeVisible();
-    await expect(row('601')).toBeVisible(); await expect(row('602')).toBeVisible();
-    await page.setViewportSize({width: 1440, height: 900});
-    await expect(hiddenTable.locator('.project-table-head .project-cell')).toHaveText(['项目', '操作']);
-    for (const id of ['601', '602']) await expect(row(id).locator(':scope > .project-cell')).toHaveCount(2);
-    expect(await lefts('602')).toEqual(await lefts('601'));
-    await page.setViewportSize({width: 390, height: 844});
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    expect(await page.locator('.global-project-row').evaluateAll(rows => rows.every(line => line.scrollWidth <= line.clientWidth + 1))).toBe(true);
-    await expect(row('601').getByRole('button', {name: '恢复', exact: true})).toBeVisible();
-    expect(errors).toEqual([]);
-  } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
-});
-
-test('全局项目管理跨页搜索，并可在桌面和手机用键盘折叠分组与打开对应仓库的启动表单', async ({page, context}) => {
-  const h = await harness(), {admin, password} = await setup(h), a = await account(admin);
-  try {
-    const insert = h.store.db.prepare(`INSERT INTO installed_repositories
-      (account_id,repository_id,full_name,owner_id,owner_login,installed,hidden,synced_at) VALUES(?,?,?,?,?,1,?,?)`);
-    const synced = new Date().toISOString();
-    h.store.transaction(() => {
-      for (let i = 0; i < 51; i++) insert.run(a.id, String(1000 + i), `alpha-labs/repo-${100 + i}`, '10', 'alpha-labs', 0, synced);
-      insert.run(a.id, '1100', 'alpha-labs/widget', '10', 'alpha-labs', 0, synced);
-      insert.run(a.id, '1200', 'zeta-tools/widget', '20', 'zeta-tools', 0, synced);
-      insert.run(a.id, '1300', 'sasha/widget', '30', '', 0, synced);
-      insert.run(a.id, '1400', 'zeta-tools/widget-hidden', '20', 'zeta-tools', 1, synced);
-    });
-    await repository(admin, a.id, '1100');
-    await page.setViewportSize({width: 1440, height: 900});
     await page.goto(h.admin + '/#/projects');
-    await page.getByLabel('用户名', {exact: true}).fill('administrator');
-    await page.getByLabel('密码', {exact: true}).fill(password);
-    await page.getByRole('button', {name: '登录', exact: true}).click();
-    await context.grantPermissions(['clipboard-read', 'clipboard-write'], {origin: h.admin});
-    await page.locator('.console-settings-nav').getByRole('link', {name: '全局设置', exact: true}).click();
-    await page.getByRole('navigation', {name: '全局设置类别'}).getByRole('link', {name: '项目与用户', exact: true}).click();
-    const search = page.getByRole('searchbox', {name: '搜索仓库', exact: true});
-    const table = page.getByRole('list', {name: '全局项目列表'});
-    const row = name => table.locator('.global-project-row').filter({has: page.getByText(name, {exact: true})});
-    const group = name => table.getByRole('button', {name, exact: true});
-    const next = page.getByRole('link', {name: '下一页', exact: true});
-    const replaceSearch = async value => {
-      await search.press('Control+a');
-      await page.evaluate(text => navigator.clipboard.writeText(text), value);
-      await page.keyboard.press('Control+v');
-    };
-    await expect(table.locator('.global-project-row')).toHaveCount(50);
-    await expect(row('zeta-tools/widget')).toHaveCount(0);
-    await search.pressSequentially('ALPHA-LABS');
-    await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 1 页 · 本页 50 个'})).toBeVisible();
-    await expect(table.getByRole('list', {name: 'alpha-labs', exact: true})
-      .getByRole('link', {name: /项目设置/})).toBeVisible();
-    await next.press('Enter');
-    await expect(search).toHaveValue('ALPHA-LABS');
-    await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 2 页 · 本页 2 个'})).toBeVisible();
-    await expect(row('alpha-labs/repo-150')).toBeVisible();
-    await expect(next).toHaveCount(0);
-    await group('alpha-labs').press('Space');
-    await expect(row('alpha-labs/repo-150')).toBeHidden();
-
-    for (const width of [1440, 390]) {
-      if (width === 390) {
-        await page.setViewportSize({width, height: 640});
-        await page.goto(h.admin + '/#/projects');
-        await clickAccountMenuEntry(page, '全局设置', ['Agent API 与 Skill', '个人设置', '全局设置']);
-        await page.getByLabel('当前页面', {exact: true}).selectOption('#/settings/projects');
-      }
-      await expect(search).toBeVisible();
-      await replaceSearch(' WIDGET ');
-      await expect(table.locator('.global-project-row')).toHaveCount(3);
-      await expect(search).toBeFocused();
-      await expect(page.getByRole('status').filter({hasText: '搜索结果 · 第 1 页 · 本页 3 个'})).toBeVisible();
-      for (const name of ['alpha-labs', 'sasha', 'zeta-tools']) await expect(row(name + '/widget')).toBeVisible();
-      await group('zeta-tools').press('Space');
-      await expect(group('zeta-tools')).toHaveAttribute('aria-expanded', 'false');
-      await expect(row('zeta-tools/widget')).toBeHidden();
-      await expect(row('sasha/widget')).toBeVisible();
-      await replaceSearch('ZETA-TOOLS/WIDGET');
-      await expect(table.locator('.global-project-row')).toHaveCount(1);
-      await expect(group('zeta-tools')).toHaveAttribute('aria-expanded', 'true');
-      const start = row('zeta-tools/widget').getByRole('button', {name: '启动', exact: true});
-      await start.scrollIntoViewIfNeeded();
-      expect(await start.evaluate(node => {
-        const {x, y, width, height} = node.getBoundingClientRect();
-        return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
-      })).toBe(true);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-      await start.press('Enter');
-      const dialog = page.getByRole('dialog', {name: '启动 zeta-tools/widget', exact: true});
-      await expect(dialog).toBeVisible();
-      await expect(dialog.getByRole('combobox', {name: '检视和开发使用的模型', exact: true})).toBeVisible();
-      await page.keyboard.press('Escape');
-      await expect(dialog).toBeHidden();
-      await replaceSearch('widget-hidden');
-      await expect(page.getByRole('heading', {name: '没有匹配的仓库', exact: true})).toBeVisible();
-      await search.press('Control+a'); await search.press('Backspace');
-      await expect(table.locator('.global-project-row')).toHaveCount(50);
-      await expect(next).toBeAttached();
-    }
+    await page.setViewportSize({width: 390, height: 844});
+    await clickAccountMenuEntry(page, '系统设置', ['Agent API 与 Skill', '个人设置', '系统设置']);
+    await page.getByLabel('当前页面', {exact: true}).selectOption('#/settings/organizations');
+    await expect(page.getByTestId('settings-organizations-projects-strip')).toBeVisible();
+    expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
 });

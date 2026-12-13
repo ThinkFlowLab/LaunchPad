@@ -27,6 +27,8 @@ test('parseEvalSplit only accepts declared splits', () => {
 
 test('parseEvalSource only accepts declared sources', () => {
   assert.equal(parseEvalSource('task_history'), 'task_history');
+  assert.equal(parseEvalSource('outcome'), 'outcome');
+  assert.equal(parseEvalSource('outcome_escape'), 'outcome_escape');
   assert.throws(() => parseEvalSource('imported'), /eval_invalid_source/);
 });
 

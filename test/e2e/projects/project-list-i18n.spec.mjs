@@ -234,7 +234,7 @@ test('English 界面：已隐藏仓库视图的计数、徽章和恢复按钮', 
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });
 
-test('English 界面：全局项目表的开关、预览、功能区与权限占位名称都是英文', async ({ page }) => {
+test('English 界面：项目列表缺少 access_gaps 时显示英文权限占位与预览提示', async ({ page }) => {
   const h = await harness(), errors = [];
   page.on('pageerror', error => errors.push(error.message));
   try {
@@ -249,7 +249,7 @@ test('English 界面：全局项目表的开关、预览、功能区与权限占
       }
       await route.fulfill({ response, json: body });
     });
-    await page.goto(h.admin + '/#/settings/projects/list.0');
+    await page.goto(h.admin + '/#/projects');
     await page.getByLabel('用户名', { exact: true }).fill('administrator');
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -257,11 +257,8 @@ test('English 界面：全局项目表的开关、预览、功能区与权限占
     await selectLocale(page, 'English');
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 
-    const table = page.locator('.global-project-table').first();
-    const row = table.locator('.global-project-row[data-key="101"]');
+    const row = page.locator('#rows .project-list-row[data-key="101"]');
     await expect(row).toHaveCount(1);
-    await expect(row.getByRole('group')).toHaveAttribute('aria-label', 'alpha/one features and tasks');
-    await expect(row.getByRole('switch')).toHaveAttribute('aria-label', 'alpha/one Board');
     await expect(row.locator('.project-cell[data-label="review"] .status')).toHaveAttribute('aria-label', 'alpha/one Review: Off');
     const preview = row.locator('.project-task-preview');
     await expect(preview).toHaveAttribute('title', '0 tasks running, 0 queued');
@@ -270,7 +267,7 @@ test('English 界面：全局项目表的开关、预览、功能区与权限占
     await expect(placeholder).toHaveText('—');
     await expect(placeholder).toHaveAttribute('title', 'An administrator checks repository permissions in the installation list');
     await expect(placeholder).toHaveAttribute('aria-label', 'An administrator checks repository permissions in the installation list');
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'global project table overflow at 390px').toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'project table overflow at 390px').toBe(true);
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
 });

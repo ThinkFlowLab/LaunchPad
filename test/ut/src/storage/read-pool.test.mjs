@@ -9,6 +9,7 @@ import { Store } from '../../../../dist/storage/database.js';
 import { StorageReport } from '../../../../dist/app/storage.js';
 import { costsApi } from '../../../../dist/metrics/api.js';
 import { boardApi } from '../../../../dist/board/api.js';
+import { workbenchApi } from '../../../../dist/board/workbench.js';
 import { queriesAsync } from '../../../../dist/app/queries.js';
 import { ProjectService } from '../../../../dist/projects/service.js';
 import { recentProjectLogs } from '../../../../dist/projects/recent-logs.js';
@@ -148,15 +149,28 @@ test(':memory: store falls back cleanly to main thread while file-backed store o
   assert.equal(audit.audit.length, 1);
   assert.equal(audit.audit[0].action, 'test.action');
 
+  const wbRepo = await workbenchApi(store, admin, 'GET', new URL('http://local/api/repositories/101/workbench'));
+  assert.equal(wbRepo.repository.id, '101');
+  assert.ok(typeof wbRepo.revision === 'string' && wbRepo.revision.length > 0);
+  const wbStatus = await workbenchApi(store, admin, 'GET', new URL('http://local/api/repositories/101/workbench/status'));
+  assert.equal(wbStatus.repository_id, '101');
+  assert.equal(wbStatus.revision, wbRepo.revision);
+  const wbGlobal = await workbenchApi(store, admin, 'GET', new URL('http://local/api/workbench'));
+  assert.equal(typeof wbGlobal.counts.total, 'number');
+
   const report = new StorageReport(store);
   await report.refresh();
   const status = store.readPoolStatus();
-  assert.ok(status.completed_jobs >= 8, `expected all 8 offloaded read jobs to run in worker pool, got ${status.completed_jobs}`);
+  assert.ok(status.completed_jobs >= 11, `expected all 11 offloaded read jobs to run in worker pool, got ${status.completed_jobs}`);
 
   // HttpError thrown inside the worker is faithfully revived with its status and code.
   await assert.rejects(
     boardApi(store, admin, 'GET', new URL('http://local/api/board/issues/101/999'), {}),
     err => err?.status === 404 && err?.code === 'board_issue_not_found',
+  );
+  await assert.rejects(
+    workbenchApi(store, admin, 'GET', new URL('http://local/api/repositories/999/workbench')),
+    err => err?.status === 404 && err?.code === 'repository_not_found',
   );
 });
 

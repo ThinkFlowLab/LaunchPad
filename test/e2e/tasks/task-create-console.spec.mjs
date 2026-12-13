@@ -194,7 +194,7 @@ test('a code delivery in a project below the develop capability ceiling is refus
     await login(page, f); await fill(page);
     await page.getByLabel('交付类型', { exact: true }).selectOption('reviewable_pull_request');
     await page.getByRole('button', { name: '提交任务', exact: true }).click();
-    const message = page.getByText('项目能力上限不到「可开 PR」，不能交付代码；请项目管理员在「项目设置 → 自动化与权限」调整。', { exact: true });
+    const message = page.getByText('项目能力上限不到「可开 PR」，不能交付代码；请项目管理员在「项目设置 → 基本与自动化」调整。', { exact: true });
     await expect(message).toBeVisible();
     // One generic task kind since #814: a refused creation leaves no new task.
     expect(tasks()).toBe(before);

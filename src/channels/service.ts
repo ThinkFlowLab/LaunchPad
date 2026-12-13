@@ -39,9 +39,9 @@ import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryab
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
   + '\n[长消息的其余内容保存在本地消息账本；请用 read_message_text 分页读取当前消息，不能只根据此节选回答。]' : content;
-const card = (value: string, link?: string, token?: string): Json => ({ config: { wide_screen_mode: true },
+const card = (value: string, link?: string, token?: string, label = '登录后台查看'): Json => ({ config: { wide_screen_mode: true },
   elements: [{ tag: 'div', text: { tag: 'plain_text', content: value } },
-    ...(link ? [{ tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: '登录后台查看' }, url: link },
+    ...(link ? [{ tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: label }, url: link },
       ...(token ? [{ tag: 'button', text: { tag: 'plain_text', content: '刷新执行状态' }, value: { token } }] : [])] }] : [])] });
 /** Why a private-chat task result was not sent (#844), by the code its recheck failed with. */
 const personalResultReasons: Record<string, string> = {
@@ -857,7 +857,13 @@ export class ChannelService {
     if (['uninstalled', 'audience_changed', 'message_recalled', 'bot_removed', 'chat_archived'].includes(e.kind)) { this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return; }
     this.source(e);
     if (e.kind === 'bot_added') {
-      this.queue(e, card('机器人会在应用获准的可见范围内记录本群消息并同步历史，仅查询本地记录；平台不可见或未同步的内容会标明。群聊助手须由已绑定飞书、对相关仓库有配置权限的维护人在控制台「个人设置 → 飞书绑定」点击「创建群绑定」另行启用，并选择仓库范围、权限与助手模型。'), row.id + ':notice', row.id);
+      // The join card carries the pending group's id so a maintainer lands on that group's binding page (#21).
+      // The page and the save both re-check identity, membership and project authority; the link itself grants nothing.
+      const chat = this.store.get('SELECT id FROM channel_chats WHERE provider=? AND app_id=? AND installation_tenant=? AND chat_id=?',
+        e.provider, e.app_id, e.installation_tenant, e.chat_id);
+      const link = this.options.origin && chat ? `${this.options.origin}/#/identity/feishu/groups/${String(chat.id)}` : undefined;
+      this.queue(e, card('机器人会在应用获准的可见范围内记录本群消息并同步历史，仅查询本地记录；平台不可见或未同步的内容会标明。群聊助手须由已绑定飞书、对相关仓库有配置权限的维护人另行启用，并选择仓库范围、权限与助手模型。点击下方链接可直接为这个群创建绑定；只有已绑定飞书、仍在本群且对目标仓库有配置权限的成员能完成保存。',
+        link, undefined, '为这个群创建绑定'), row.id + ':notice', row.id);
       this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id); return;
     }
     // Result cards no longer carry refresh actions; a click on an older card is answered as stale.
@@ -872,7 +878,7 @@ export class ChannelService {
       reply('双端身份绑定成功。这个飞书账号已绑定到你在控制台登录的平台账户；绑定本身不会增加项目权限。');
     } else if (['绑定', '/bind', '重新认证', '/reauth'].includes(content)) {
       const binding = this.bindings.begin(e);
-      reply('飞书身份认证字符串（五分钟内有效，仅可使用一次）：\n' + binding.code + '\n请在控制台「个人设置 → 飞书绑定」选择本机器人，粘贴认证字符串，核对当前平台账户后确认绑定。请勿转发认证字符串。可使用本地账户或 GitHub 登录，绑定不会授予项目权限。' + (this.options.origin ? '\n也可打开下方链接，登录后回到原私聊确认。' : ''),
+      reply('飞书身份认证字符串（五分钟内有效，仅可使用一次）：\n' + binding.code + '\n请在控制台「个人设置 → 我的飞书」选择本机器人，粘贴认证字符串，核对当前平台账户后确认绑定。请勿转发认证字符串。可使用本地账户或 GitHub 登录，绑定不会授予项目权限。' + (this.options.origin ? '\n也可打开下方链接，登录后回到原私聊确认。' : ''),
         this.options.origin ? this.options.origin + '/auth/channels/start?challenge=' + binding.challenge : undefined);
     } else if (/^(确认绑定|\/confirm) /.test(content)) {
       await this.bindings.confirm(e, content.slice(content.indexOf(' ') + 1).trim()); reply('双端身份绑定成功。项目权限仍由统一授权服务决定。');
@@ -910,7 +916,7 @@ export class ChannelService {
         }).finally(()=>this.business.delete(chat.id));
         this.business.set(chat.id,work);return;
       }
-      reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 飞书绑定」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在私聊发送“绑定”。');
+      reply('本群尚未绑定群聊助手。已绑定飞书的维护人可以在控制台「个人设置 → 我的飞书」点击「创建群绑定」为本群配置项目范围、权限、模型与提示词；个人绑定请在私聊发送“绑定”。');
     }
     this.store.run("UPDATE channel_inbox SET state='completed' WHERE id=?", row.id);
   }
@@ -1357,7 +1363,7 @@ export class ChannelService {
       else if(elements?.some(el=>el.tag==='action'&&el.actions?.some((a:any)=>a.value))){parts.push({delivery:{...delivery,resources:undefined,message_type:'interactive'}});}
       else{
         let value=String(elements?.[0]?.text?.content??'');
-        for(const el of elements??[])for(const action of el.actions??[])if(typeof action.url==='string'&&/^https?:\/\//.test(action.url))value+='\n\n[登录后台查看]('+action.url+')';
+        for(const el of elements??[])for(const action of el.actions??[])if(typeof action.url==='string'&&/^https?:\/\//.test(action.url))value+='\n\n['+String(action.text?.content??'登录后台查看')+']('+action.url+')';
         for(const content of markdownPosts(publicText(value, configuredRedactor(store)),this.options.origin,mentions))parts.push({delivery:{...delivery,resources:undefined,content,message_type:'post'}});
       }
       for(const id of delivery.resources??[])parts.push({delivery:{...delivery,resources:undefined,content:{}},resource_id:id});

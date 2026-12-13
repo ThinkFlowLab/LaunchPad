@@ -54,6 +54,15 @@ export function boardStorage(store: Store): void {
     CREATE INDEX IF NOT EXISTS board_task_latest ON tasks(repository_id,object_number,kind,coalesce(nullif(updated_at,''),created_at) DESC,created_at DESC);
     -- Everything the board needs from a task (see latestTasks in api.ts), so card lists never read a tasks row.
     CREATE INDEX IF NOT EXISTS board_task_cover ON tasks(kind,repository_id,object_number,updated_at,created_at,status,id);
+    DROP INDEX IF EXISTS board_tasks_repo_status_updated;
+    DROP INDEX IF EXISTS board_tasks_status_repo_updated;
+    DROP INDEX IF EXISTS board_tasks_status_updated;
+    CREATE INDEX IF NOT EXISTS board_tasks_open_repo_status ON tasks(repository_id,status,updated_at DESC,created_at DESC,id)
+      WHERE status NOT IN ('succeeded','completed','pr_opened','cancelled');
+    CREATE INDEX IF NOT EXISTS board_tasks_open_status_updated ON tasks(status,updated_at ASC,id,repository_id)
+      WHERE status NOT IN ('succeeded','completed','pr_opened','cancelled');
+    CREATE INDEX IF NOT EXISTS board_tasks_done_repo_updated ON tasks(repository_id,updated_at DESC,id)
+      WHERE status IN ('succeeded','completed','pr_opened');
     CREATE TABLE IF NOT EXISTS board_fields(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),name TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS board_options(id TEXT PRIMARY KEY,field_id TEXT NOT NULL REFERENCES board_fields(id) ON DELETE CASCADE,
       name TEXT NOT NULL,position INTEGER NOT NULL,UNIQUE(field_id,name),UNIQUE(field_id,id));
@@ -67,6 +76,29 @@ export function boardStorage(store: Store): void {
     CREATE INDEX IF NOT EXISTS board_user_views ON board_views(user_id);
     CREATE INDEX IF NOT EXISTS board_user_fields ON board_fields(user_id);
   `);
+  const extendBoardTable = (table: string, columns: Record<string, string>) => {
+    const names = new Set(store.all(`PRAGMA table_info(${table})`).map(row => String(row.name)));
+    for (const [name, type] of Object.entries(columns)) {
+      if (!names.has(name)) store.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+  };
+  extendBoardTable('board_issue_tasks', {
+    human_decision_json: 'TEXT',
+    diff_files_count: 'INTEGER',
+    workflows_touched: 'INTEGER NOT NULL DEFAULT 0',
+    delivered_at: 'TEXT',
+  });
+  extendBoardTable('board_pr_tasks', {
+    human_decision_json: 'TEXT',
+    diff_files_count: 'INTEGER',
+    workflows_touched: 'INTEGER NOT NULL DEFAULT 0',
+    delivered_at: 'TEXT',
+    findings_count: 'INTEGER NOT NULL DEFAULT 0',
+    actionable_findings_count: 'INTEGER NOT NULL DEFAULT 0',
+  });
+  if (store.hasTable('commit_checks')) {
+    store.db.exec('CREATE INDEX IF NOT EXISTS commit_checks_repo_updated ON commit_checks(repository_id,updated_at DESC)');
+  }
   const upsert = `ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET
     title=CASE WHEN excluded.title IS NOT NULL AND excluded.title_at>=board_objects.title_at THEN excluded.title ELSE board_objects.title END,
     title_at=CASE WHEN excluded.title IS NOT NULL THEN max(board_objects.title_at,excluded.title_at) ELSE board_objects.title_at END,
@@ -125,26 +157,75 @@ export function boardStorage(store: Store): void {
           ELSE NULL
         END
       ELSE NULL END`;
-  const issueTaskProjection = (where: string) => `INSERT INTO board_issue_tasks(
-      task_id,repository_id,object_number,role_kind,status,error_code,conclusion,recommendation,human_action,pr_number,pr_url,no_changes,summary,created_at,updated_at)
-    SELECT s.id,s.repository_id,s.object_number,(${issueRoleExpr}),s.status,s.error_code,
-      CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')))='text'
-        THEN substr(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')),1,64) END,
-      CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')))='text'
-        THEN substr(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')),1,500) END,
-      CASE WHEN json_valid(s.result) THEN substr((
+  const humanDecisionJsonExpr = `CASE WHEN json_valid(s.result) THEN
+      CASE
+        WHEN json_type(s.result,'$.human_decision')='object' THEN substr(json_extract(s.result,'$.human_decision'),1,8000)
+        WHEN json_type(s.result,'$.review_delivery.human_decision')='object' THEN substr(json_extract(s.result,'$.review_delivery.human_decision'),1,8000)
+        ELSE NULL
+      END
+    END`;
+  const diffFilesCountExpr = `CASE WHEN json_valid(s.result) THEN
+      CASE
+        WHEN typeof(json_extract(s.result,'$.diff_files_count'))='integer' AND json_extract(s.result,'$.diff_files_count')>=0 THEN json_extract(s.result,'$.diff_files_count')
+        WHEN typeof(json_extract(s.result,'$.changed_files_count'))='integer' AND json_extract(s.result,'$.changed_files_count')>=0 THEN json_extract(s.result,'$.changed_files_count')
+        WHEN json_type(s.result,'$.files')='array' THEN json_array_length(s.result,'$.files')
+        ELSE NULL
+      END
+    END`;
+  const workflowsTouchedExpr = `CASE
+      WHEN json_valid(s.result) AND (
+        json_extract(s.result,'$.workflows_touched')=1
+        OR json_extract(s.result,'$.workflows_touched')='true'
+        OR (json_type(s.result,'$.workflow_files')='array' AND json_array_length(s.result,'$.workflow_files')>0)
+      ) THEN 1
+      WHEN json_valid(s.input) AND json_type(s.input,'$.workflow_files')='array' AND json_array_length(s.input,'$.workflow_files')>0 THEN 1
+      ELSE 0
+    END`;
+  const deliveredAtExpr = `CASE WHEN s.status IN ('succeeded','completed','pr_opened') THEN coalesce(nullif(s.updated_at,''),s.created_at) ELSE NULL END`;
+  const humanActionExpr = `CASE WHEN json_valid(s.result) THEN substr(coalesce((
         SELECT coalesce(nullif(trim(json_extract(f.value,'$.human_action')),''),trim(json_extract(f.value,'$.body')))
         FROM json_each(CASE
           WHEN json_type(s.result,'$.findings')='array' THEN json_extract(s.result,'$.findings')
           WHEN json_type(s.result,'$.review_delivery.findings')='array' THEN json_extract(s.result,'$.review_delivery.findings')
           ELSE '[]' END) f
         WHERE json_type(f.value)='object' AND json_extract(f.value,'$.requires_human_decision')=1
-        LIMIT 1),1,500) END,
+        LIMIT 1),
+        CASE WHEN json_type(s.result,'$.human_decision')='object' THEN nullif(trim(json_extract(s.result,'$.human_decision.question')),'') END,
+        CASE WHEN json_type(s.result,'$.review_delivery.human_decision')='object' THEN nullif(trim(json_extract(s.result,'$.review_delivery.human_decision.question')),'') END,
+        CASE WHEN typeof(json_extract(s.result,'$.human_action'))='text' THEN nullif(trim(json_extract(s.result,'$.human_action')),'') END,
+        CASE WHEN typeof(json_extract(s.result,'$.review_delivery.human_action'))='text' THEN nullif(trim(json_extract(s.result,'$.review_delivery.human_action')),'') END
+      ),1,500) END`;
+  const findingsCountExpr = `CASE WHEN json_valid(s.result) THEN (
+      SELECT count(*) FROM json_each(CASE
+        WHEN json_type(s.result,'$.findings')='array' THEN json_extract(s.result,'$.findings')
+        WHEN json_type(s.result,'$.review_delivery.findings')='array' THEN json_extract(s.result,'$.review_delivery.findings')
+        ELSE '[]' END) f
+      WHERE json_type(f.value)='object'
+    ) ELSE 0 END`;
+  const actionableFindingsCountExpr = `CASE WHEN json_valid(s.result) THEN (
+      SELECT count(*) FROM json_each(CASE
+        WHEN json_type(s.result,'$.findings')='array' THEN json_extract(s.result,'$.findings')
+        WHEN json_type(s.result,'$.review_delivery.findings')='array' THEN json_extract(s.result,'$.review_delivery.findings')
+        ELSE '[]' END) f
+      WHERE json_type(f.value)='object' AND json_extract(f.value,'$.actionable')=1
+    ) ELSE 0 END`;
+  const issueTaskProjection = (where: string) => `INSERT INTO board_issue_tasks(
+      task_id,repository_id,object_number,role_kind,status,error_code,conclusion,recommendation,human_action,human_decision_json,pr_number,pr_url,no_changes,diff_files_count,workflows_touched,delivered_at,summary,created_at,updated_at)
+    SELECT s.id,s.repository_id,s.object_number,(${issueRoleExpr}),s.status,s.error_code,
+      CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')))='text'
+        THEN substr(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')),1,64) END,
+      CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')))='text'
+        THEN substr(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')),1,500) END,
+      ${humanActionExpr},
+      ${humanDecisionJsonExpr},
       CASE WHEN json_valid(s.result) AND typeof(json_extract(s.result,'$.pr_number'))='integer' AND json_extract(s.result,'$.pr_number') BETWEEN 1 AND 9007199254740991
         THEN json_extract(s.result,'$.pr_number') END,
       CASE WHEN json_valid(s.result) AND typeof(json_extract(s.result,'$.pr_url'))='text'
         THEN substr(json_extract(s.result,'$.pr_url'),1,500) END,
       CASE WHEN json_valid(s.result) AND json_extract(s.result,'$.status')='no_changes' THEN 1 ELSE 0 END,
+      ${diffFilesCountExpr},
+      ${workflowsTouchedExpr},
+      ${deliveredAtExpr},
       CASE WHEN typeof(s.summary)='text' THEN substr(s.summary,1,300) END,
       s.created_at,coalesce(nullif(s.updated_at,''),s.created_at)
     FROM tasks s
@@ -154,8 +235,10 @@ export function boardStorage(store: Store): void {
     ON CONFLICT(task_id) DO UPDATE SET
       repository_id=excluded.repository_id,object_number=excluded.object_number,role_kind=excluded.role_kind,
       status=excluded.status,error_code=excluded.error_code,conclusion=excluded.conclusion,
-      recommendation=excluded.recommendation,human_action=excluded.human_action,pr_number=excluded.pr_number,
-      pr_url=excluded.pr_url,no_changes=excluded.no_changes,summary=excluded.summary,updated_at=excluded.updated_at;`;
+      recommendation=excluded.recommendation,human_action=excluded.human_action,human_decision_json=excluded.human_decision_json,
+      pr_number=excluded.pr_number,pr_url=excluded.pr_url,no_changes=excluded.no_changes,
+      diff_files_count=excluded.diff_files_count,workflows_touched=excluded.workflows_touched,
+      delivered_at=excluded.delivered_at,summary=excluded.summary,updated_at=excluded.updated_at;`;
   const prRoleExpr = `CASE
       WHEN s.kind='development.pr' THEN 'development'
       WHEN s.kind='review.pr' THEN 'review'
@@ -171,22 +254,21 @@ export function boardStorage(store: Store): void {
         END
       ELSE NULL END`;
   const prTaskProjection = (where: string) => `INSERT INTO board_pr_tasks(
-      task_id,repository_id,object_number,role_kind,status,error_code,conclusion,recommendation,human_action,head_sha,no_changes,summary,created_at,updated_at)
+      task_id,repository_id,object_number,role_kind,status,error_code,conclusion,recommendation,human_action,human_decision_json,head_sha,no_changes,diff_files_count,workflows_touched,delivered_at,findings_count,actionable_findings_count,summary,created_at,updated_at)
     SELECT s.id,s.repository_id,s.object_number,(${prRoleExpr}),s.status,s.error_code,
       CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')))='text'
         THEN substr(coalesce(json_extract(s.result,'$.conclusion'),json_extract(s.result,'$.review_delivery.conclusion')),1,64) END,
       CASE WHEN json_valid(s.result) AND typeof(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')))='text'
         THEN substr(coalesce(json_extract(s.result,'$.recommendation'),json_extract(s.result,'$.review_delivery.recommendation')),1,500) END,
-      CASE WHEN json_valid(s.result) THEN substr((
-        SELECT coalesce(nullif(trim(json_extract(f.value,'$.human_action')),''),trim(json_extract(f.value,'$.body')))
-        FROM json_each(CASE
-          WHEN json_type(s.result,'$.findings')='array' THEN json_extract(s.result,'$.findings')
-          WHEN json_type(s.result,'$.review_delivery.findings')='array' THEN json_extract(s.result,'$.review_delivery.findings')
-          ELSE '[]' END) f
-        WHERE json_type(f.value)='object' AND json_extract(f.value,'$.requires_human_decision')=1
-        LIMIT 1),1,500) END,
+      ${humanActionExpr},
+      ${humanDecisionJsonExpr},
       CASE WHEN typeof(s.head_sha)='text' AND length(trim(s.head_sha))>0 THEN substr(trim(s.head_sha),1,64) END,
       CASE WHEN json_valid(s.result) AND json_extract(s.result,'$.status')='no_changes' THEN 1 ELSE 0 END,
+      ${diffFilesCountExpr},
+      ${workflowsTouchedExpr},
+      ${deliveredAtExpr},
+      ${findingsCountExpr},
+      ${actionableFindingsCountExpr},
       CASE WHEN typeof(s.summary)='text' THEN substr(s.summary,1,300) END,
       s.created_at,coalesce(nullif(s.updated_at,''),s.created_at)
     FROM tasks s
@@ -196,8 +278,11 @@ export function boardStorage(store: Store): void {
     ON CONFLICT(task_id) DO UPDATE SET
       repository_id=excluded.repository_id,object_number=excluded.object_number,role_kind=excluded.role_kind,
       status=excluded.status,error_code=excluded.error_code,conclusion=excluded.conclusion,
-      recommendation=excluded.recommendation,human_action=excluded.human_action,head_sha=excluded.head_sha,
-      no_changes=excluded.no_changes,summary=excluded.summary,updated_at=excluded.updated_at;`;
+      recommendation=excluded.recommendation,human_action=excluded.human_action,human_decision_json=excluded.human_decision_json,
+      head_sha=excluded.head_sha,no_changes=excluded.no_changes,diff_files_count=excluded.diff_files_count,
+      workflows_touched=excluded.workflows_touched,delivered_at=excluded.delivered_at,
+      findings_count=excluded.findings_count,actionable_findings_count=excluded.actionable_findings_count,
+      summary=excluded.summary,updated_at=excluded.updated_at;`;
   // Triggers also cover executor updates, retries and cancellations without changing execution policy.
   // On tasks, status/lease/phase updates only advance last_seen; input and result JSON are parsed only when those columns change.
   // Replaced on every start, so a database created before #1403 gets the triggers that read a moved body's summary.
@@ -278,7 +363,7 @@ export function boardStorage(store: Store): void {
       store.run("INSERT INTO settings VALUES('board_projection_v1','1')");
     });
   }
-  if (!store.get("SELECT 1 FROM settings WHERE key='board_issue_tasks_v2'")) {
+  if (!store.get("SELECT 1 FROM settings WHERE key='board_issue_tasks_v2'") || !store.get("SELECT 1 FROM settings WHERE key='board_issue_tasks_v3'")) {
     store.transaction(() => {
       store.db.exec('DELETE FROM board_issue_tasks');
       let after = 0;
@@ -293,9 +378,10 @@ export function boardStorage(store: Store): void {
       }
       store.run("INSERT OR REPLACE INTO settings VALUES('board_issue_tasks_v1','1')");
       store.run("INSERT OR REPLACE INTO settings VALUES('board_issue_tasks_v2','1')");
+      store.run("INSERT OR REPLACE INTO settings VALUES('board_issue_tasks_v3','1')");
     });
   }
-  if (!store.get("SELECT 1 FROM settings WHERE key='board_pr_tasks_v1'")) {
+  if (!store.get("SELECT 1 FROM settings WHERE key='board_pr_tasks_v1'") || !store.get("SELECT 1 FROM settings WHERE key='board_pr_tasks_v2'")) {
     store.transaction(() => {
       store.db.exec('DELETE FROM board_pr_tasks');
       let after = 0;
@@ -308,6 +394,7 @@ export function boardStorage(store: Store): void {
         after = end;
       }
       store.run("INSERT OR REPLACE INTO settings VALUES('board_pr_tasks_v1','1')");
+      store.run("INSERT OR REPLACE INTO settings VALUES('board_pr_tasks_v2','1')");
     });
   }
 }

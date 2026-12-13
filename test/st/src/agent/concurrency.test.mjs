@@ -225,7 +225,7 @@ test('the global settings page shows the running tag or a source run and saves t
     return emptyDeployment(path);
   });
   const text = node => [node.textContent, ...node.children.flatMap(text)].join(' ');
-  page.run("location.hash = '#/settings/computers'");
+  page.run("me = { id: 'admin-1', role: 'super_admin', csrf_token: 'csrf' }; location.hash = '#/settings/computers'");
   await page.run('renderSettings(renderVersion)');
   assert.match(text(page.$('settings-panel')), /v9\.9\.9/); assert.doesNotMatch(text(page.$('settings-panel')), /0\.1\.0/);
   const form = page.$('settings-panel').querySelector('form'), value = form.querySelectorAll('input').find(input => input.name === 'task_concurrency');
@@ -326,9 +326,9 @@ test('global settings change the wizard settings and shared models without a pro
   const confirm = async opening => { await settle(); await submit(view.querySelector('form')); await opening; };
   await page.run('renderSettings(renderVersion)');
   assert.deepEqual(panel.querySelectorAll('.project-nav a').map(node => [node.textContent, node.href]), [
-    ['公网与外部接入', '#/settings/access'], ['GitHub 连接', '#/settings/github'], ['飞书连接', '#/settings/feishu'],
-    ['模型与管理助手', '#/settings/models'], ['虚拟电脑与工具', '#/settings/computers'], ['计算节点与 SSH 主机', '#/settings/nodes'],
-    ['项目与用户', '#/settings/projects'], ['系统运维', '#/settings/operations'],
+    ['公网与外部接入', '#/settings/access'], ['GitHub 接入', '#/settings/github'], ['飞书接入', '#/settings/feishu'],
+    ['共享模型', '#/settings/models'], ['平台助手与记忆', '#/settings/assistant'], ['工作电脑与工具', '#/settings/computers'], ['计算节点与 SSH', '#/settings/nodes'],
+    ['组织与用户', '#/settings/organizations'], ['存储与清理', '#/settings/storage'], ['角色意见箱', '#/settings/feedback'],
   ]);
   assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网与外部接入');
   assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
@@ -336,8 +336,8 @@ test('global settings change the wizard settings and shared models without a pro
   // The category's old address (#/settings/general, 常规) still opens the first settings category.
   await open('general'); assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '公网与外部接入'); assert.deepEqual(cards(), ['公网 HTTPS 地址', '公开看板独立域名', 'Cloudflare Tunnel', 'GitHub 登录（只读）', '外部执行兑换地址']);
   await open('work-computers');
-  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '虚拟电脑与工具');
-  assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, '工作电脑');
+  assert.equal(panel.querySelector('.project-nav a[aria-current=page]').textContent, '工作电脑与工具');
+  assert.equal(panel.querySelector('.project-subtabs a[aria-current=page]').textContent, '默认规格与并发');
   assert.deepEqual(cards(), ['同时运行的任务', '默认资源', '当前运行版本']);
   assert.match(text(section('当前运行版本')), /v9\.9\.9/);
   assert.equal(String(section('同时运行的任务').querySelector('input').value), '2');
@@ -382,7 +382,7 @@ test('global settings change the wizard settings and shared models without a pro
   assert.doesNotMatch(text(app()), /webhook 不在当前公网地址下/);
 
   // The default is picked among shared models with a key; project models are not offered or listed.
-  await open('models'); assert.deepEqual(cards(), ['默认共享模型', '部署共享模型']);
+  await open('models'); assert.deepEqual(cards(), ['默认共享模型', '平台共享模型']);
   const choices = () => section('默认共享模型').querySelector('select').children.map(option => option.value);
   assert.deepEqual(choices(), ['', 'm1', 'm2']); assert.doesNotMatch(text(panel), /project-model/);
   section('默认共享模型').querySelector('select').value = 'm2'; await submit(section('默认共享模型').querySelector('form'));
@@ -390,28 +390,28 @@ test('global settings change the wizard settings and shared models without a pro
   assert.match(text(section('默认共享模型')), /second-model · two · https:\/\/two\.example\.com\/v1/);
 
   // Shared model rows edit, delete and add in place: no project is loaded or reloaded.
-  const row = name => section('部署共享模型').querySelectorAll('li').find(node => text(node).includes(name));
+  const row = name => section('平台共享模型').querySelectorAll('li').find(node => text(node).includes(name));
   buttons(row('second-model'), '修改模型名')[0].listeners.click[0]();
   const edit = page.run("document.body.querySelector('#model-edit')"), name = edit.querySelector('input');
   name.value = 'renamed-model'; await submit(edit.querySelector('form'));
   assert.deepEqual(sent.at(-1), ['PATCH', '/api/models/m2', { version: 1, model_name: 'renamed-model' }]);
-  assert.match(text(section('部署共享模型')), /已保存模型名 renamed-model/);
+  assert.match(text(section('平台共享模型')), /已保存模型名 renamed-model/);
   const deleting = buttons(row('renamed-model'), '删除')[0].listeners.click[0](); await settle();
   assert.match(view.querySelectorAll('p').map(node => node.textContent).join('\n'), /所有项目都不能再选/);
   assert.match(view.querySelectorAll('p').map(node => node.textContent).join('\n'), /系统初始化的默认模型/);
   assert.deepEqual(view.querySelectorAll('li').map(node => node.textContent), ['fixture/one']);
   await confirm(deleting);
   assert.deepEqual(sent.at(-1), ['DELETE', '/api/models/m2', {}]);
-  assert.match(text(section('部署共享模型')), /已删除模型 renamed-model/); assert.doesNotMatch(text(section('部署共享模型')), /renamed-model ·/);
+  assert.match(text(section('平台共享模型')), /已删除模型 renamed-model/); assert.doesNotMatch(text(section('平台共享模型')), /renamed-model ·/);
   assert.match(text(section('默认共享模型')), /未设置/);
-  buttons(section('部署共享模型'), '新增供应商')[0].listeners.click[0]();
+  buttons(section('平台共享模型'), '新增供应商')[0].listeners.click[0]();
   const add = page.run("document.body.querySelector('#provider-edit')").querySelector('form'), fields = Object.fromEntries(add.querySelectorAll('input').map(node => [node.name, node]));
   fields.api_url.value = 'https://four.example.com/v1'; fields.api_key.value = 'sk-fixture'; fields.model_name.value = 'added-model';
   // A provider needs a name (#1332); without one nothing is sent.
   await submit(add); assert.equal(sent.at(-1)[0], 'DELETE');
   fields.provider_name.value = 'four'; await submit(add);
   assert.deepEqual(sent.at(-1), ['POST', '/api/models/provider', { repository_id:null,name:'four',api_url:'https://four.example.com/v1',api_key:'sk-fixture',model_names:['added-model'],interface_type:'auto' }]);
-  assert.match(text(section('部署共享模型')), /已新增供应商，已添加 added-model/); assert.ok(row('added-model'));
+  assert.match(text(section('平台共享模型')), /已新增供应商，已添加 added-model/); assert.ok(row('added-model'));
   assert.equal(page.run('reloads'), 0); assert.equal(page.run('current'), null);
 });
 

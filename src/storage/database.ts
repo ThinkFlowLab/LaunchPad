@@ -58,6 +58,7 @@ import { projectToolsStorage } from '../projects/tools.js';
 import { projectSecretsStorage } from '../projects/secrets.js';
 import { feedbackStorage } from '../feedback/storage.js';
 import { caretakingStorage } from '../caretaking/storage.js';
+import { prMetricsStorage } from '../pr-metrics/storage.js';
 import { evalStorage } from '../eval/storage.js';
 import { syncStorage } from '../sync/storage.js';
 import { clusterStorage } from '../cluster/storage.js';
@@ -642,6 +643,8 @@ export class Store implements ReadStore {
     feedbackStorage(this);
     // Repository overview & daily caretaking lightweight indexes (immutable JSON bodies live in store.caretakingDir).
     caretakingStorage(this);
+    // PR delivery velocity, quality outcome attribution, nightly regression & main CI health ledger.
+    prMetricsStorage(this);
     // Evaluation task bank for RSI candidates: fixed splits and benchmark-private expected answers.
     evalStorage(this);
     // Unified FileSyncEngine conflict audit & scope revision tracking (#1377).

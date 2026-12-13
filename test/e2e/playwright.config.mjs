@@ -27,15 +27,23 @@ const envWorkers = process.env.BOT_E2E_WORKERS !== undefined && process.env.BOT_
   : defaultWorkers;
 const workers = Number.isInteger(envWorkers) && envWorkers >= 1 ? envWorkers : defaultWorkers;
 
+const reporters = [['list']];
+if (process.env.PLAYWRIGHT_JUNIT) reporters.push(['junit', { outputFile: resolve(process.env.PLAYWRIGHT_JUNIT) }]);
+const part = process.env.BOT_E2E_SHARD;
+if (part && !['1/1', '1/2', '2/2'].includes(part)) throw new Error('Invalid BOT_E2E_SHARD');
+const shard = part && part !== '1/1' ? { current: Number(part[0]), total: 2 } : null;
+if (shard) reporters.push([fileURLToPath(new URL('../framework/e2e-shards.mjs', import.meta.url))]);
+
 // A spec file is one test set: its tests stay in order, while independent files share the local worker pool.
 export default defineConfig({
   testDir: '.',
   workers,
   fullyParallel: false,
+  shard,
   timeout: 30000,
   outputDir: resolve('.tmp/e2e-results'),
   globalTeardown: fileURLToPath(new URL('./global-teardown.mjs', import.meta.url)),
   // PLAYWRIGHT_JUNIT: a JUnit report as well, which Nightly uploads for the public board's scheduled-run charts (#938).
-  reporter: process.env.PLAYWRIGHT_JUNIT ? [['list'], ['junit', { outputFile: resolve(process.env.PLAYWRIGHT_JUNIT) }]] : 'list',
+  reporter: reporters,
   use: { browserName: 'chromium', headless: true, locale: 'zh-CN' },
 });

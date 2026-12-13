@@ -478,6 +478,9 @@ test('bot join starts only local recording and visible-history work; project acc
   assert.equal(h.store.get('SELECT count(*) n FROM scoped_grants').n, before);
   assert.equal(h.store.get('SELECT count(*) n FROM channel_service_bindings').n, 0);
   assert.ok(JSON.stringify(wire.sent[0].content).includes('另行启用'));
+  // #21: the join card carries a deep link to this group's binding page, not just a hint to find the page.
+  const sentText = JSON.stringify(wire.sent[0].content);
+  assert.ok(sentText.includes(`[为这个群创建绑定](https://console.example.test/#/identity/feishu/groups/${chat.id})`), sentText);
   const user = await member('history-project-reader', { repository_ids: ['101'] });
   assert.equal((await user.client('/api/channels/chats')).status, 403);
   assert.equal((await user.client(`/api/channels/chats/${chat.id}/messages`)).status, 403);

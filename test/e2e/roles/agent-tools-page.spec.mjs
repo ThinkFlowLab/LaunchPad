@@ -38,7 +38,7 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
 
     await fill(page, h.admin + '/#/settings/agent-tools', 'administrator', password);
     // An empty volume is an empty state plus a usable form and per-agent actions for all 4 third-party agents (excluding built-in Pi).
-    await expect(page.locator('nav.project-nav a', { hasText: '虚拟电脑与工具' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('nav.project-nav a', { hasText: '工作电脑与工具' })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByTestId('settings-tab-computers-tools')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '工具卷', exact: true })).toBeVisible();
     for (const cli of ['claude_code', 'codex', 'icode', 'workswarm']) {
@@ -116,11 +116,11 @@ test('the tool volume page installs a CLI, reports a refused download and keeps 
     const memberPage = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     try {
       await fill(memberPage, h.admin + '/#/settings/agent-tools', 'member', memberPassword);
-      // Signing in opens the project list; the one settings category this role may open has no tool entry.
+      await expect(memberPage.getByTestId('settings-forbidden')).toBeVisible();
       await memberPage.goto(h.admin + '/#/settings/storage');
-      // #1369: that category is 存储 under 个人设置.
-      const settingsNav = memberPage.getByRole('navigation', { name: '个人设置类别' });
-      await expect(settingsNav.getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
+      const settingsNav = memberPage.getByRole('navigation', { name: '系统设置类别' });
+      await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+      await expect(settingsNav).not.toContainText('工作电脑与工具');
       await expect(settingsNav).not.toContainText('Agent CLI 工具卷');
     } finally { await memberPage.close(); }
     expect(errors).toEqual([]);

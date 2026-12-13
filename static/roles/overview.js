@@ -128,7 +128,7 @@ function roleOverviewCards(state, redraw) {
   }
   overview.append(table);
   const controller = draft.roles.find(role => role.role_id === draft.controller.role);
-  overview.append(consoleLink(`#/projects/${current.id}/basic`, '自动化与权限设置', `配置项目能力上限、自动合并与事件来源；新任务默认由 ${controller?.name || draft.controller.role} 安排`));
+  overview.append(consoleLink(`#/projects/${current.id}/basic`, '基本与自动化设置', `配置项目能力上限、自动合并与事件来源；新任务默认由 ${controller?.name || draft.controller.role} 安排`));
   const requiredNames = new Intl.ListFormat(consoleLocale()).format(draft.roles.filter(requiredRoleLocked).map(roleConfigName));
   const custom = card('自定义角色'), name = input('new_role', '', { placeholder: '如 security_checker', maxLength: 32 });
   const error = element('p', '', 'view-error'); custom.append(field('新角色标识', name), button('添加角色', () => {

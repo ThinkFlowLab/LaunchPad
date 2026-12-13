@@ -1,6 +1,6 @@
 import { taskRoleTrace } from './flow.js';
 import {listedHarnesses} from './harness.js';
-import {agentBackends,modelConnectivity,probeRepositoryModel,recommendedBackend} from './backends.js';
+import {agentBackends,modelConnectivity,probeRepositoryModel,recommendedBackend,type ModelConnectivityStatus} from './backends.js';
 import type {Store} from '../storage/database.js';
 import {repository,scope,type Actor} from '../app/auth.js';
 import {authorize} from '../identity/authorization.js';
@@ -35,8 +35,9 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     // A "follow the defaults" revision stores no roles: it shows the defaults of the current version.
     return {configuration:Array.isArray(old!.roles)?old:roleConfiguration(s,repo,old)};}
    const current=roleConfiguration(s,repo),workflow=url.searchParams.get('workflow')||'development.issue';
+   const connectivityCache=new Map<string,ModelConnectivityStatus>();
    const models=s.all(`SELECT m.id,m.provider_name,m.model_name,m.api_url,m.version,m.updated_at,m.repository_id FROM models m WHERE m.api_key IS NOT NULL AND (m.repository_id=? OR (m.repository_id IS NULL AND (m.restricted=0 OR EXISTS(SELECT 1 FROM model_projects mp WHERE mp.model_id=m.id AND mp.repository_id=?)))) ORDER BY m.model_name,m.id`,repo,repo)
-    .map(m=>({id:m.id,name:m.model_name,provider_name:m.provider_name??null,host:host(m.api_url),version:m.version,profile_hash:modelProfileHash(m),shared:m.repository_id==null,protocol:modelProtocol(s,m as any),connectivity:modelConnectivity(s,repo,m)}));
+    .map(m=>({id:m.id,name:m.model_name,provider_name:m.provider_name??null,host:host(m.api_url),version:m.version,profile_hash:modelProfileHash(m),shared:m.repository_id==null,protocol:modelProtocol(s,m as any),connectivity:modelConnectivity(s,repo,m,connectivityCache)}));
    const source=cachedRuleFiles(s,repo);
    const preview=current.roles.filter(r=>r.enabled).map(r=>{try{const {id,snapshot}=resolveRole(s,repo,r.role_id,workflow,{persist:false});return {role:r.role_id,snapshot_id:id,model:snapshot.model,harness:snapshot.harness,skills:snapshot.skills&&{id:snapshot.skills.id,revision:snapshot.skills.revision,content_hash:snapshot.skills.content_hash}};}catch(error){if(error instanceof TaskError)return {role:r.role_id,error:error.code,detail:error.detail??null};throw error;}});
    // The editable sources of the current bundles, so a console edit can resave them unchanged.
@@ -63,7 +64,7 @@ export function roleApi(s:Store,user:Actor,method:string,url:URL,input:Json,cliC
     // The tier of each role's defaults, so the editor folds a tier that equals it like any other default item.
     default_write_tiers:Object.fromEntries(current.roles.map(r=>[r.role_id,githubWriteTier(builtIn.find(b=>b.role_id===r.role_id)?.permissions??defaultPermissions(r.role_id,r.kind))])),
     permission_defaults:Object.fromEntries(current.roles.filter(r=>!builtIn.some(b=>b.role_id===r.role_id)).map(r=>[r.role_id,defaultPermissions(r.role_id,r.kind)])),
-    role_defaults:{observer:{kind:'observer',permissions:defaultPermissions('observer','observer'),environment_profile_ref:{id:'candidate-checkout'},output_schema_ref:{id:'role-findings'},skill_refs:[]},...Object.fromEntries(builtIn.map(({role_id,kind,permissions,environment_profile_ref,output_schema_ref,skill_refs})=>[role_id,{kind,permissions,environment_profile_ref,output_schema_ref,skill_refs:skill_refs??[]}]))},stage_capabilities:capabilityNames.filter(id=>id!=='run_isolation').map(id=>({id,name:({fixed_candidate_read:'读取固定候选',raw_evidence:'提供原始证据',run_isolation:'运行隔离',cancel:'可中断',version_binding:'绑定执行版本',output_validation:'校验输出',fresh_context:'全新上下文'})[id]})),harnesses:listedHarnesses(),backends:agentBackends(s,repo,undefined,cliConfig),recommended_backend:recommendedBackend,...catalog(),models,skill_inputs,skill_presets,skill_upgrades,builtin_bundles,bundle_upgrades,bundle_origins,
+    role_defaults:{observer:{kind:'observer',permissions:defaultPermissions('observer','observer'),environment_profile_ref:{id:'candidate-checkout'},output_schema_ref:{id:'role-findings'},skill_refs:[]},...Object.fromEntries(builtIn.map(({role_id,kind,permissions,environment_profile_ref,output_schema_ref,skill_refs})=>[role_id,{kind,permissions,environment_profile_ref,output_schema_ref,skill_refs:skill_refs??[]}]))},stage_capabilities:capabilityNames.filter(id=>id!=='run_isolation').map(id=>({id,name:({fixed_candidate_read:'读取固定候选',raw_evidence:'提供原始证据',run_isolation:'运行隔离',cancel:'可中断',version_binding:'绑定执行版本',output_validation:'校验输出',fresh_context:'全新上下文'})[id]})),harnesses:listedHarnesses(),backends:agentBackends(s,repo,undefined,cliConfig,connectivityCache),recommended_backend:recommendedBackend,...catalog(),models,skill_inputs,skill_presets,skill_upgrades,builtin_bundles,bundle_upgrades,bundle_origins,
     skill_sources:{repository:source?{commit:source.sha,paths:Object.keys(source.files).filter(p=>p.startsWith('.agents/skills/'))}:null},
     revisions:s.all('SELECT revision,hash,actor,created_at FROM role_config_revisions WHERE repository_id=? ORDER BY revision DESC LIMIT 20',repo)};
   }

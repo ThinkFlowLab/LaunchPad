@@ -103,7 +103,7 @@ test.describe('admin-grants', () => {
       await page.goto(h.admin);
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
-      await page.getByRole('link', { name: '全局设置', exact: true }).click(); await page.locator('.project-nav').getByRole('link', { name: '项目与用户', exact: true }).click(); await page.getByTestId('settings-tab-projects-users').click();
+      await page.getByRole('link', { name: '系统设置', exact: true }).click(); await page.locator('.project-nav').getByRole('link', { name: '组织与用户', exact: true }).click(); await page.getByTestId('settings-tab-organizations-users').click();
       await page.getByRole('button', { name: '新增用户', exact: true }).click();
       // One group per organization; its first option is the whole organization, and repositories not enabled yet are listed too.
       const editor = page.locator('#editor'), picker = editor.getByLabel('仓库权限');

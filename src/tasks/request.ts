@@ -86,6 +86,7 @@ import { hasRepositoryActiveWork, queryRepositoryActiveWork } from '../review/pr
 import { issueClaims } from '../review/claims.js';
 import { Publisher, assertOwnedPR } from '../github/publisher.js';
 import { publicationDecision, publicationFact } from './publication.js';
+import { humanDecisionSchema, validateHumanDecision } from '../board/decision.js';
 import type { PiConversation } from '../agent/pi.js';
 
 const headComparison = (compare: any) => ({
@@ -1602,6 +1603,7 @@ export async function runRequest(
                 artifacts: { type: 'array', items: { type: 'object', properties: { path: { type: 'string' }, description: { type: 'string' } }, required: ['path', 'description'], additionalProperties: false } },
                 evidence: { type: 'array', items: { type: 'object', properties: { source: { type: 'string' }, result: { type: 'string' } }, required: ['source', 'result'], additionalProperties: false } },
                 unknowns: { type: 'array', items: { type: 'string' } },
+                human_decision: humanDecisionSchema,
               },
               required: ['summary', 'artifacts'],
               additionalProperties: false,
@@ -1651,6 +1653,13 @@ export async function runRequest(
         const validateReport = (value: any, pr = software()) => {
           if (!value || typeof value.summary !== 'string' || !value.summary.trim() || !Array.isArray(value.artifacts) || (pr && (typeof value.change_title !== 'string' || !value.change_title.trim()))) {
             return stop('agent_output_invalid', 'retry_wait', '提交需要结构化结果及 artifact 引用；软件交付还需 change_title。');
+          }
+          if (value.human_decision !== undefined) {
+            const checkedDecision = validateHumanDecision(value.human_decision);
+            if (!checkedDecision.ok) {
+              return stop('agent_output_invalid', 'retry_wait', checkedDecision.detail);
+            }
+            return redactor.clean({ ...value, human_decision: checkedDecision.value });
           }
           return redactor.clean(value);
         };
@@ -1818,6 +1827,7 @@ export async function runRequest(
                   updates_through: reviewUpdateCursor(store, String(task.id)),
                   ...(reviewDelivery.conclusion ? { conclusion: reviewDelivery.conclusion } : {}),
                   ...(reviewDelivery.recommendation ? { recommendation: reviewDelivery.recommendation } : {}),
+                  ...(reviewDelivery.human_decision ? { human_decision: reviewDelivery.human_decision } : {}),
                   ...(reviewDelivery.overlapping_work?.length ? { overlapping_work: reviewDelivery.overlapping_work } : {}),
                   findings: reviewDelivery.findings,
                 });
@@ -2716,6 +2726,23 @@ export async function runRequest(
               local_sha: settledPush.head_sha,
               ...(settledPush.test_command ? { test_command: settledPush.test_command } : {}),
               ...(settledPush.validation ? { validation: settledPush.validation } : {}),
+              ...(Array.isArray(settledPush.workflow_files) && settledPush.workflow_files.length
+                ? { workflows_touched: true, workflow_files: settledPush.workflow_files }
+                : {}),
+              ...(Array.isArray(committedFiles) && Array.isArray(blobValue(store, input.snapshot_files))
+                ? (() => {
+                    const base = blobValue(store, input.snapshot_files) as Array<{ path: string; sha: string; mode: string }>;
+                    const baseMap = new Map(base.map(f => [f.path, f]));
+                    const curSet = new Set(committedFiles!.map(f => f.path));
+                    let changed = 0;
+                    for (const f of committedFiles!) {
+                      const prev = baseMap.get(f.path);
+                      if (!prev || prev.sha !== f.sha || prev.mode !== f.mode) changed++;
+                    }
+                    for (const b of base) if (!curSet.has(b.path)) changed++;
+                    return { diff_files_count: changed };
+                  })()
+                : {}),
             },
           };
         }

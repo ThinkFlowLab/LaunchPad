@@ -17,6 +17,11 @@ import {
   type ProjectBoardConfig,
 } from './config.js';
 import {
+  getRepositoryDeliverySnapshot,
+  getRepositoryDeliveryTimeseries,
+  sanitizeDeliverySnapshotForPublicBoard,
+} from '../pr-metrics/snapshot.js';
+import {
   configurePublicBoard,
   independentBoardOrigin,
   parseBoardScopes,
@@ -51,6 +56,7 @@ import {
 import { claimDueExtensionTriggers } from './extension-triggers.js';
 import { removeProjectBoardScripts } from './scripts.js';
 import { removeProjectBoardData } from './data.js';
+import { addObsoleteCiShards } from './ci-shards.js';
 import { servePublishedBoard, type ServeBoardOptions } from './serve.js';
 
 export type { ServeBoardOptions } from './serve.js';
@@ -392,6 +398,7 @@ export class PublicBoards {
     repositoryId: string,
     prevDir: string | undefined,
     extraRemoveSlugs: readonly string[] = [],
+    stagingDir?: string,
   ): Promise<string[]> {
     const skip = new Set<string>(RETIRED_PREV_PATHS);
     const hasIndependentOrigin = Boolean(independentBoardOrigin(this.store));
@@ -406,6 +413,7 @@ export class PublicBoards {
           skip.add(`board/apps/${slug}`);
         }
       }
+      if (stagingDir) await addObsoleteCiShards(skip, prevDir, stagingDir);
     }
     return [...skip];
   }
@@ -639,9 +647,26 @@ export class PublicBoards {
           const prevDirectory = freshJob?.active_path ? String(freshJob.active_path) : undefined;
           const redactor = boardRedactorForRepo(this.store, String(repo.repository_id), github.redactor);
           const seedCaches = await this.collectSeedCaches(String(repo.repository_id), prevDirectory, root);
-          const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory);
+          const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory, [], staging!);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
+          if (this.store.hasTable('pr_lifecycle_metrics')) {
+            try {
+              const deliverySnap = getRepositoryDeliverySnapshot(this.store, String(repo.repository_id), { window: '7d', nowMs: this.now() });
+              const deliveryTrend = getRepositoryDeliveryTimeseries(this.store, String(repo.repository_id), { window: '180d', nowMs: this.now() });
+              const sanitizedDelivery = sanitizeDeliverySnapshotForPublicBoard(deliverySnap, deliveryTrend);
+              await mkdir(join(staging!, 'board/data'), { recursive: true });
+              await writeFile(join(staging!, 'board/data/delivery-health.json'), JSON.stringify(sanitizedDelivery));
+              const summaryPath = join(staging!, 'summary.json');
+              try {
+                const rawSummary = JSON.parse(await readFile(summaryPath, 'utf8'));
+                if (rawSummary && typeof rawSummary === 'object' && !Array.isArray(rawSummary)) {
+                  rawSummary.deliveryHealth = sanitizedDelivery;
+                  await writeFile(summaryPath, JSON.stringify(rawSummary));
+                }
+              } catch {}
+            } catch {}
+          }
 
           const fingerprint = configuredRedactorFingerprint(this.store);
           const fullRedaction = !prevDirectory || freshJob?.redaction_fingerprint !== fingerprint;

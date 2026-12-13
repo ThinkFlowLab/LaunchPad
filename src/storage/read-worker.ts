@@ -5,6 +5,14 @@ import { sqlFingerprint, type ReadStore, type Row, type SlowSqlOp, type SlowSqlS
 import { queryCosts, type CostsQueryInput } from '../metrics/costs-query.js';
 import { queryBoardIssueDetail, queryBoardIssuesList, type BoardIssueDetailQuery, type BoardIssuesListQuery } from '../board/issues.js';
 import { queryBoardPrDetail, queryBoardPrsList, type BoardPrDetailQuery, type BoardPrsListQuery } from '../board/prs.js';
+import {
+  queryGlobalWorkbench,
+  queryRepoWorkbench,
+  queryRepoWorkbenchStatus,
+  type GlobalWorkbenchQuery,
+  type RepoWorkbenchQuery,
+  type RepoWorkbenchStatusQuery,
+} from '../board/workbench.js';
 import { computeStorageDbSnapshot, type StorageDbSnapshotInput, type StorageDbSnapshotResult } from '../app/storage-snapshot.js';
 import { planWorkspaceSweep, type WorkspaceSweepPlanInput, type WorkspaceSweepPlanResult } from '../projects/workspace-cleanup.js';
 import { readAuditList, readTasksList, type AuditListQueryInput, type TasksListQueryInput } from '../app/queries-read.js';
@@ -22,6 +30,9 @@ export interface ReadWorkerJobMap {
   'board.issues.detail': { input: BoardIssueDetailQuery; output: Json };
   'board.prs.list': { input: BoardPrsListQuery; output: Json };
   'board.prs.detail': { input: BoardPrDetailQuery; output: Json };
+  'board.workbench.repo': { input: RepoWorkbenchQuery; output: Json };
+  'board.workbench.status': { input: RepoWorkbenchStatusQuery; output: Json };
+  'board.workbench.global': { input: GlobalWorkbenchQuery; output: Json };
   'storage.refresh': { input: StorageDbSnapshotInput; output: StorageDbSnapshotResult };
   'workspace.plan': { input: WorkspaceSweepPlanInput; output: WorkspaceSweepPlanResult };
   'queries.tasks': { input: TasksListQueryInput; output: Json };
@@ -170,6 +181,12 @@ function executeJob(store: WorkerReadStore, kind: ReadWorkerJobKind, payload: un
       return queryBoardPrsList(store, payload as BoardPrsListQuery);
     case 'board.prs.detail':
       return queryBoardPrDetail(store, payload as BoardPrDetailQuery);
+    case 'board.workbench.repo':
+      return queryRepoWorkbench(store, payload as RepoWorkbenchQuery);
+    case 'board.workbench.status':
+      return queryRepoWorkbenchStatus(store, payload as RepoWorkbenchStatusQuery);
+    case 'board.workbench.global':
+      return queryGlobalWorkbench(store, payload as GlobalWorkbenchQuery);
     case 'storage.refresh':
       return computeStorageDbSnapshot(store, payload as StorageDbSnapshotInput);
     case 'workspace.plan':

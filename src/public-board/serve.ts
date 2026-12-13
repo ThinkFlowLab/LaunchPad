@@ -15,6 +15,11 @@ import {
   scanPublicBoardBuffer,
 } from './security-scan.js';
 import { independentBoardOrigin, publishedRepositories } from './state.js';
+import {
+  getRepositoryDeliverySnapshot,
+  getRepositoryDeliveryTimeseries,
+  sanitizeDeliverySnapshotForPublicBoard,
+} from '../pr-metrics/snapshot.js';
 
 export interface ServeBoardOptions {
   independentHost?: boolean;
@@ -109,8 +114,20 @@ export async function servePublishedBoard(
     };
   };
   if (path === '/dashboard/data/index.json') {
-    const summaries = await aggregate<any>(available, 'summary.json');
-    return json({ generatedAt: new Date().toISOString(), repos: summaries.data, unavailable: summaries.unavailable });
+    const results = await Promise.all(available.map(async row => ({ row, loaded: await loadOptional<any>(row, 'summary.json') })));
+    const reposData = results.flatMap(item => {
+      if (!item.loaded.ok) return [];
+      let deliveryHealth = item.loaded.data?.deliveryHealth ?? null;
+      if (!deliveryHealth && store.hasTable('pr_lifecycle_metrics')) {
+        try {
+          const snap = getRepositoryDeliverySnapshot(store, String(item.row.repository_id), { window: '7d' });
+          deliveryHealth = sanitizeDeliverySnapshotForPublicBoard(snap);
+        } catch {}
+      }
+      return [{ ...item.loaded.data, ...(deliveryHealth ? { deliveryHealth } : {}) }];
+    });
+    const unavailable = results.flatMap(item => item.loaded.ok ? [] : [{ repository: String(item.row.full_name), file: 'summary.json', reason: item.loaded.reason }]);
+    return json({ generatedAt: new Date().toISOString(), repos: reposData, unavailable });
   }
   if (path === '/dashboard/data/config.json') {
     const configs = (await aggregate<any>(available, 'config.json'));
@@ -242,6 +259,22 @@ export async function servePublishedBoard(
         if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
         if (asset === 'data/manifest.json') isManifestAsset = true;
         if (!repo.active_path) return fail(503, 'board_collecting');
+        if (asset === 'data/delivery-health.json' && store.hasTable('pr_lifecycle_metrics')) {
+          const snap = getRepositoryDeliverySnapshot(store, String(repo.repository_id), { window: '7d' });
+          const trend = getRepositoryDeliveryTimeseries(store, String(repo.repository_id), { window: '180d' });
+          const sanitized = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
+          const redactor = boardRedactorForRepo(store, String(repo.repository_id));
+          const body = Buffer.from(JSON.stringify(publicContent(sanitized, redactor)), 'utf8');
+          const etag = computeEtag(body);
+          if (etagMatches(req.headers['if-none-match'], etag)) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+            res.end();
+            return true;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ETag: etag });
+          res.end(req.method === 'HEAD' ? undefined : body);
+          return true;
+        }
         file = join(repo.active_path, 'board', asset);
         isExportedAsset = true;
       }

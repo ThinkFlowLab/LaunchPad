@@ -184,7 +184,7 @@ test('ManagementService supports board config, independent scripts, static-site 
   assert.equal(cfg1.project_id, '101');
   assert.equal(cfg1.can_configure, true);
   assert.equal(cfg1.can_toggle_visibility, true);
-  assert.equal(cfg1.console_path, '#/projects/101/board');
+  assert.equal(cfg1.console_path, '#/projects/101/integrations?tab=board');
 
   const settingsReceipt = await service.submit(adminActor, {
     operation: 'board.settings.update',

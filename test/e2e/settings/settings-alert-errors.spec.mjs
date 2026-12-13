@@ -48,7 +48,7 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
     expect((await reading(retention)).text).toBe('已保存，下一次每日清理按新设置执行。');
 
     // 2. 外部执行兑换地址 — a service failure keeps the service's own code, again through readErrorText.
-    await page.goto(h.admin + '/#/settings/external');
+    await page.goto(h.admin + '/#/settings/access');
     const external = page.locator('form').filter({ has: page.getByRole('button', { name: '保存兑换地址', exact: true }) });
     await expect(external).toBeVisible();
     await external.getByLabel('兑换地址').fill('https://receiver.invalid/external/token');
@@ -81,7 +81,7 @@ test('#879 设置页三张保存表单：失败用 alert 播报，成功回到 s
 
     // Narrow screen: the roles are viewport-independent, but a region whose role changed must not start overflowing.
     await page.setViewportSize({ width: 390, height: 900 });
-    await page.goto(h.admin + '/#/settings/external');
+    await page.goto(h.admin + '/#/settings/access');
     await expect(external).toBeVisible();
     expect((await reading(external)).role).toBe('status');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -141,14 +141,13 @@ test.describe('settings-load-error', () => {
       await signIn(page, h.admin, password);
 
       await readFailureRecovers(page, h.admin, {
-        hash: '#/settings/projects', patterns: [/\/api\/installations\?/],
-        heading: '项目管理读取失败', recovered: 'fixture/project-101'
+        hash: '#/settings/organizations?tab=users', patterns: [/\/api\/users(\?|$)/],
+        heading: '用户与授权读取失败', recovered: 'administrator'
       });
-      await expect(page.locator('#settings-panel .global-project-table')).toBeVisible();
 
       await readFailureRecovers(page, h.admin, {
         hash: '#/settings/storage', patterns: [/\/api\/storage(\?|$)/],
-        heading: '存储读取失败', recovered: '这里统计'
+        heading: '存储与清理读取失败', recovered: '这里统计'
       });
       await expect(page.locator('.storage-share-table')).toContainText('fixture/project-101');
       await page.getByText('查看采集、回收与项目明细', { exact: true }).click();
@@ -157,7 +156,7 @@ test.describe('settings-load-error', () => {
       // The models tab reads two endpoints together; both refused is the reported shape of the failure.
       await readFailureRecovers(page, h.admin, {
         hash: '#/settings/models', patterns: [/\/api\/onboarding(\?|$)/, /\/api\/models(\?|$)/],
-        heading: '模型读取失败', recovered: '默认共享模型'
+        heading: '共享模型读取失败', recovered: '默认共享模型'
       });
 
       // Control pages (用量与成本 / 身份与权限) keep their own error cards and retry recovery.

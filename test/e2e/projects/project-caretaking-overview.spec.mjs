@@ -134,7 +134,7 @@ function seedOverviewFixture(store, repoId) {
   return { milestone };
 }
 
-async function loginPage(page, h, username, password, hash = '#/projects/101/overview') {
+async function loginPage(page, h, username, password, hash = '#/projects/101/overview/health') {
   await page.goto(h.admin + '/' + hash);
   await page.getByLabel('用户名', { exact: true }).fill(username);
   await page.getByLabel('密码', { exact: true }).fill(password);
@@ -170,8 +170,8 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.setViewportSize({ width: 1440, height: 920 });
     await loginPage(page, h, 'administrator', password);
 
-    // 1. Default route lands on Repository Overview with SVG radar + unknown ci_delivery dimension + trend
-    await expect(page.locator('[data-workbench-view="summary"]')).toHaveAttribute('aria-current', 'page');
+    // 1. Health & Roadmap tab renders SVG radar + unknown ci_delivery dimension + trend
+    await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current', 'page');
     const overviewRoot = page.getByTestId('project-caretaking-overview');
     await expect(overviewRoot).toBeVisible();
     await expect(page.getByTestId('caretaking-overall-score')).toHaveText('81 分');
@@ -234,7 +234,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     expect(autoSentDiscussionCount).toBe(0);
 
     // Return to overview and verify the finding remained unadopted (open) and no goal was created
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(findingsCard).toBeVisible();
     await expect(findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"]')).toHaveCount(1);
     await expect(page.getByTestId('caretaking-goals-card')).not.toContainText('热点调度文件缺少边界单测');
@@ -284,7 +284,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     });
 
     // Clicking "与助手聊一聊" on the previously discussed finding resumes THAT session without duplicating or overwriting composer
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(findingsCard).toBeVisible();
     await findingsCard.locator('[data-finding-fingerprint="testing:hotspot-low-coverage:src/tasks/request.ts"] [data-action="finding-chat-assistant"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/management$/);
@@ -296,7 +296,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(findingComposer).toHaveValue('');
 
     // Clicking an un-messaged finding again reuses its empty session without creating duplicates and keeps the prefilled prompt
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(findingsCard).toBeVisible();
     await findingsCard.locator('[data-finding-fingerprint="docs:stale-example:docs/README.md"] [data-action="finding-chat-assistant"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/management$/);
@@ -308,7 +308,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     page.off('request', trackFindingChat);
 
     // Return to overview for subsequent adopt/dismiss/goal checks
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(findingsCard).toBeVisible();
 
     // 3. Finding adopt -> goal appears; finding dismiss -> suppressed; milestone goal detail & link pin/exclude
@@ -362,27 +362,36 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
 
     // 5. 5-second background polling isolation in summary mode via Playwright clock
     await page.clock.install();
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(page.getByTestId('caretaking-overall-score')).toHaveText('81 分');
-    // Wait for initial mount batch to settle, then start recording strictly background poll requests
-    await page.clock.runFor(200);
+    // Wait for the entire initial update() batch (including board/roles/env) to finish and re-enable refresh,
+    // guaranteeing the first 5s setTimeout(poll, 5000) is armed before advancing the fake clock.
+    const refreshBtn = page.getByRole('button', { name: '刷新总览', exact: true });
+    await expect(refreshBtn).toBeEnabled();
     const pollUrls = [];
     const onReq = req => {
       const path = new URL(req.url()).pathname;
       if (path.startsWith('/api/')) pollUrls.push(path);
     };
     page.on('request', onReq);
-    // Advance two 5-second poll cycles (waiting for each async fetch to settle before advancing the next timer)
+    // Advance two 5-second poll cycles, waiting for each status response and re-armed timer before the next tick.
+    const poll1 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.length).toBeGreaterThanOrEqual(1);
+    await poll1;
+    await expect(refreshBtn).toBeEnabled();
+    const poll2 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.length).toBeGreaterThanOrEqual(2);
+    await poll2;
+    await expect(refreshBtn).toBeEnabled();
+    expect(pollUrls.length).toBeGreaterThanOrEqual(2);
     expect(pollUrls.every(p => p === '/api/repositories/101/overview/status')).toBe(true);
 
     // Bump settings revision in SQLite -> next 5s poll detects change and reloads /overview once!
     saveCaretakingSettings(h.store, '101', 'user:1', { target_scores: { docs: 90 } });
+    const reloadResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.includes('/api/repositories/101/overview')).toBe(true);
+    await reloadResp;
+    await expect(refreshBtn).toBeEnabled();
     page.off('request', onReq);
     await page.clock.resume();
 
@@ -402,7 +411,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await expect(page.getByLabel('Cron（分 时 日 月 周）', { exact: true }).or(page.getByLabel('Cron 表达式', { exact: true }))).toHaveValue('0 2 * * *');
 
     // 7b. Brand-new repository (settings.revision === 0) can save target scores from UI without 400
-    await page.goto(h.admin + '/#/projects/102/overview');
+    await page.goto(h.admin + '/#/projects/102/overview/health');
     await expect(page.getByTestId('caretaking-settings-toggle')).toBeVisible();
     await page.getByTestId('caretaking-settings-toggle').click();
     await page.getByTestId('caretaking-settings-form').getByRole('button', { name: '保存设置', exact: true }).click();
@@ -414,7 +423,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.getByLabel('用户名', { exact: true }).fill('ov-ro-viewer');
     await page.getByLabel('密码', { exact: true }).fill(viewerPw);
     await page.getByRole('button', { name: '登录', exact: true }).click();
-    await page.goto(h.admin + '/#/projects/101/overview');
+    await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
     await expect(page.getByTestId('caretaking-health-radar')).toBeVisible();
     await expect(page.getByTestId('caretaking-evaluate-now')).toHaveCount(0);
@@ -424,7 +433,7 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
 
     await page.getByRole('region', { name: '公开看板', exact: true })
       .getByRole('link', { name: '查看看板设置', exact: true }).click();
-    await expect(page).toHaveURL(/#\/projects\/101\/members\?tab=board$/);
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
     await expect(page.getByRole('heading', { name: '基础看板配置', exact: true })).toBeVisible();
     await expect(page.getByLabel('看板副标题 / 部署标签', { exact: true })).toBeDisabled();
     await expect(page.getByRole('button', { name: /^(开启|关闭)公开看板$/ })).toHaveCount(0);

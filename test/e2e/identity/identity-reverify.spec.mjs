@@ -127,6 +127,7 @@ test('重新验证 GitHub 权限：请求超时后显示错误并恢复按钮', 
   const f = await identityFixture(), errors = [];
   page.on('pageerror', e => errors.push(e.message));
   try {
+    await page.clock.install();
     await page.goto(f.h.admin);
     await page.getByRole('link', { name: '使用 GitHub 登录' }).click();
     await expect(page.getByRole('heading', { name: '我的 GitHub 连接' })).toBeVisible();
@@ -139,16 +140,28 @@ test('重新验证 GitHub 权限：请求超时后显示错误并恢复按钮', 
     await expect(panel.locator('.identity-connection-status')).toContainText('GitHub 授权待验证');
 
 
-    await page.route('**/api/identity/refresh', async route => {
-      await new Promise(resolve => setTimeout(resolve, 60_000));
-      await route.abort();
-    });
+    // Freeze before the click so the request's entire 20-second timeout is under test control.
+    await page.clock.pauseAt(new Date(Date.now() + 1_000));
+    const stalled = Promise.withResolvers();
+    await page.route('**/api/identity/refresh', route => stalled.resolve(route), { times: 1 });
     const refresh = page.getByRole('button', { name: /重新验证 GitHub 权限|正在验证/ });
     await expect(refresh).toBeEnabled();
     const started = Date.now();
     await refresh.click();
-    await expect(refresh).toHaveText('正在验证…');
-    await expect(panel.getByRole('alert')).toContainText('验证超时', { timeout: 25_000 });
+    const route = await stalled.promise;
+    try {
+      expect(route.request().method()).toBe('POST');
+      await expect(refresh).toBeDisabled();
+      await expect(refresh).toHaveText('正在验证…');
+      await page.clock.fastForward(19_999);
+      await expect(refresh).toBeDisabled();
+      await expect(refresh).toHaveText('正在验证…');
+      await page.clock.fastForward(1);
+      await expect(panel.getByRole('alert')).toContainText('验证超时');
+    } finally {
+      await route.abort();
+      await page.clock.resume();
+    }
     expect(Date.now() - started).toBeLessThan(30_000);
     await expect(refresh).toBeEnabled();
     await expect(refresh).toHaveText('重新验证 GitHub 权限');

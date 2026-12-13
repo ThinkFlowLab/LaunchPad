@@ -46,7 +46,7 @@ test('模型行显示使用位置与单价，供应商组显示 Key 状态', asy
     await expect(pricedRow.locator('.model-usage')).toHaveText('无项目默认引用');
     await expect(unpricedRow.locator('.model-usage')).toHaveText('无项目默认引用');
     // The shared model is the default of two projects, so both full names appear, in project order.
-    const sharedRow = card('部署共享模型').locator('li.model-entry').filter({ hasText: 'shared-model' });
+    const sharedRow = card('平台共享模型').locator('li.model-entry').filter({ hasText: 'shared-model' });
     await expect(sharedRow.locator('.model-usage')).toHaveText('项目默认引用：fixture/project-101、fixture/project-202');
 
     // The usage line is part of the row on a phone too: it must not push the card wider than the screen.

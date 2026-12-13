@@ -904,10 +904,11 @@ export class ChannelServiceBindings {
   }
 
   /** The creation editor is the only caller. Each page bounds provider work across concurrent console requests. */
-  async candidates(actor: ActorContext, cursor: string): Promise<Json> {
+  async candidates(actor: ActorContext, cursor: string, only?: string): Promise<Json> {
+    if (only !== undefined && !/^[a-f0-9]{48}$/.test(only)) fail(400, 'invalid_chat');
     const cursorPurpose = 'channel-binding-candidates:' + actor.principal_id;
     let after = '';
-    if (cursor) {
+    if (only === undefined && cursor) {
       try {
         if (cursor.length > 512) fail(400, 'invalid_pagination');
         after = String(this.store.secrets.open(cursor, cursorPurpose).after);
@@ -921,11 +922,14 @@ export class ChannelServiceBindings {
     const tenants = this.store.all('SELECT id FROM tenants').filter(t => holdsInTenant(actor, 'config.write', t.id)).map(t => t.id);
     const eligible = connectors.filter(c => c.owner_tenant ? tenants.includes(c.owner_tenant) : tenants.length > 0);
     if (!eligible.length) return { chats: [], errors: [], status: 'scope_required', next_after: null };
-    const rows = this.store.all(`SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
+    if (only !== undefined) this.assertCandidate(actor, only, eligible.map(c => String(c.id)));
+    const rows = only === undefined
+      ? this.store.all(`SELECT h.id FROM channel_chats h JOIN channel_connectors c ON c.id=h.connector_id
       WHERE h.id>? AND h.connector_id IN (SELECT value FROM json_each(?)) AND h.chat_type='group' AND h.state='active'
       AND h.provider=c.provider AND h.app_id=c.app_id AND h.installation_tenant=c.installation_tenant
       AND NOT EXISTS (SELECT 1 FROM channel_service_bindings b WHERE b.chat_id=h.id)
-      ORDER BY h.id LIMIT ?`, after, JSON.stringify(eligible.map(c => c.id)), candidateBatchSize + 1);
+      ORDER BY h.id LIMIT ?`, after, JSON.stringify(eligible.map(c => c.id)), candidateBatchSize + 1)
+      : this.store.all('SELECT id FROM channel_chats WHERE id=?', only);
     if (this.checkingCandidates) fail(429, 'channel_candidate_check_busy');
     this.checkingCandidates = true;
     try {
@@ -951,6 +955,8 @@ export class ChannelServiceBindings {
           return { chat, name, guard };
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
+          // A linked group has exactly one answer: say why it cannot be configured instead of dropping it silently.
+          if (only !== undefined) throw error;
           if (error.code !== 'channel_employee_member_required') errors.add(error.code);
           return null;
         }
@@ -968,9 +974,28 @@ export class ChannelServiceBindings {
         return [{ id: chat.id, chat_id: chat.chat_id, organization: chat.connector.owner_tenant || null,
           ...chatProfile(this.store, chat.id), display_name: name, can_refresh_name: false }];
       });
-      const next = rows.length > page.length ? this.store.secrets.seal({ after: page.at(-1)!.id }, cursorPurpose) : null;
+      const next = only === undefined && rows.length > page.length ? this.store.secrets.seal({ after: page.at(-1)!.id }, cursorPurpose) : null;
       return { chats, errors: [...errors], status: 'checked', next_after: next };
     } finally { this.checkingCandidates = false; }
+  }
+  /**
+   * Why one linked group cannot be configured from its join card (#21). Every answer is final for that chat: the page
+   * never falls back to listing other groups, so a forwarded link cannot be used to browse someone else's groups.
+   */
+  private assertCandidate(actor: ActorContext, id: string, eligible: string[]): void {
+    const chat = this.store.get('SELECT * FROM channel_chats WHERE id=?', id) ?? fail(404, 'channel_chat_not_found');
+    if (chat.chat_type !== 'group') fail(400, 'channel_service_binding_group_required');
+    if (chat.state !== 'active') fail(409, 'channel_employee_source_inactive');
+    if (this.get(id)) fail(409, 'channel_service_binding_exists');
+    if (!this.store.get('SELECT 1 FROM channel_connectors WHERE id=? AND enabled=1', chat.connector_id))
+      fail(409, 'channel_employee_source_inactive');
+    if (eligible.includes(String(chat.connector_id))) return;
+    // The connector is enabled but the actor holds no config.write in its organization: distinguish a missing personal
+    // Feishu identity from a missing project authority, so the page can point at the step that is actually missing.
+    const linked = this.store.get(`SELECT 1 FROM external_identities WHERE connector=? AND principal_id=? AND provider='feishu'
+      AND host='open.feishu.cn' AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
+      `${chat.connector_id}:${chat.app_id}`, actor.principal_id, Date.now());
+    fail(403, linked ? 'capability_forbidden' : 'external_binding_required');
   }
 }
 /** Only an authorization refusal means "no"; a changed authorization or a server fault still propagates. */

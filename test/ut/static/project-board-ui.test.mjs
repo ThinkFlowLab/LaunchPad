@@ -96,61 +96,51 @@ test('project board UI exposes visibility toggle to project_admin and super_admi
       if (method === 'GET' && path === '/api/repositories/101/board') return [200, payload];
       return [200, {}];
     });
-    const section = mode === 'admin' ? 'admin' : 'members';
+    const section = 'integrations';
     page.run(`
       me = { id: 'u-1', role: ${JSON.stringify(role)}, csrf_token: 'csrf' };
       current = { id: '101', canConfigure: ${JSON.stringify(payload.can_configure)}, repository: { id: '101', full_name: 'acme/alpha' }, section: ${JSON.stringify(section)} };
     `);
-    const nodes = page.run(mode === 'admin'
-      ? `(() => { const out = [adminBoardVisibilityCard()]; $('project-page').replaceChildren(...out); return out; })()`
-      : `(() => { const out = projectBoardSection({ showVisibilityToggle: true }); $('project-page').replaceChildren(...out); return out; })()`);
+    const nodes = page.run(`(() => { const out = projectBoardSection({ showVisibilityToggle: true }); $('project-page').replaceChildren(...out); return out; })()`);
     await settle();
     return { root: nodes[0], page, calls };
   };
 
-  // 1. Super admin retains visibility toggle & #/settings/access link in #/projects/:id/admin AND in #/projects/:id/members?tab=board.
+  // 1. Super admin sees visibility toggle & #/settings/access link in #/projects/:id/integrations?tab=board.
   const { root: adminRoot } = await renderFor('super_admin', {
     can_configure: true,
     can_toggle_visibility: true,
     board: { ...sampleBoardPayload().board, state: 'origin_required', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
-  }, 'admin');
+  });
   const adminText = textOf(adminRoot);
   assert.match(adminText, /关闭公开看板/);
   assert.match(adminText, /待配置独立看板域名/);
-  assert.match(adminText, /前往「全局设置/);
+  assert.match(adminText, /前往「系统设置/);
   assert.ok(findLink(adminRoot, '#/settings/access'));
   assert.equal(findBtn(adminRoot, '关闭公开看板')?.disabled, false);
-
-  const { root: adminOffNoOrigin } = await renderFor('super_admin', {
-    can_configure: true,
-    can_toggle_visibility: true,
-    board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
-    board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
-  }, 'admin');
-  assert.equal(findBtn(adminOffNoOrigin, '开启公开看板')?.disabled, true);
 
   const { root: superProjectRoot } = await renderFor('super_admin', {
     can_configure: true,
     can_toggle_visibility: true,
     board: { ...sampleBoardPayload().board, enabled: false, state: 'off', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
-  }, 'project');
+  });
   assert.ok(findBtn(superProjectRoot, '开启公开看板')?.disabled, 'super_admin enable button disabled without independent origin');
   assert.ok(findLink(superProjectRoot, '#/settings/access'), 'super_admin sees #/settings/access link when independent origin is missing');
 
-  // 2. Project admin in members?tab=board sees visibility toggle (disable allowed, enable disabled without origin) and NO #/settings/access link.
+  // 2. Project admin in integrations?tab=board sees visibility toggle (disable allowed, enable disabled without origin) and NO #/settings/access link.
   const { root: projAdminOnNoOrigin } = await renderFor('project_admin', {
     can_configure: true,
     can_toggle_visibility: true,
     board: { ...sampleBoardPayload().board, enabled: true, state: 'origin_required', url: null },
     board_origin: { origin: null, source: 'none', saved_origin: null, checked_at: null, deployment_origin: null, console_origin: null },
-  }, 'project');
+  });
   const projAdminText = textOf(projAdminOnNoOrigin);
   assert.match(projAdminText, /关闭公开看板/);
   assert.equal(findBtn(projAdminOnNoOrigin, '关闭公开看板')?.disabled, false);
   assert.equal(findLink(projAdminOnNoOrigin, '#/settings/access'), null);
-  assert.doesNotMatch(projAdminText, /前往「全局设置/);
+  assert.doesNotMatch(projAdminText, /前往「系统设置/);
   assert.match(projAdminText, /需先由超级管理员配置独立公开看板域名/);
   assert.match(projAdminText, /立即重新采集/);
   assert.equal(findBtn(projAdminOnNoOrigin, '立即重新采集')?.disabled, true);

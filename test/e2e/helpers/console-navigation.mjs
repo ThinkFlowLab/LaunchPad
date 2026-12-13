@@ -1,15 +1,20 @@
 // Exercise the visible navigation at each breakpoint, rather than clicking a hidden desktop menu.
-// #1369: every role has the same entries; the personal pages (存储 among them) sit under 个人设置, and 全局设置 is the one
-// entry only a super administrator has. The phone reaches both settings through the account menu.
+// All roles share the same left-rail entries (Agent API 与 Skill, 系统设置, 个人设置); System Settings filters
+// categories by backend capability, and Personal Settings holds pure personal items only.
 // If the visible nav does not carry the destination, the helper follows the address (permissions are unchanged).
 import { expect } from '@playwright/test';
 
 const addresses = {
-  '全局设置': '#/settings/access', '外部执行端': '#/external', '存储': '#/storage',
-  '身份与权限': '#/identity', 'Agent API 与 Skill': '#/identity/agent-tokens', '个人助手记忆': '#/identity/memory', '飞书绑定': '#/identity/feishu', '设置': '#/preferences', '个人设置': '#/identity',
+  '系统设置': '#/settings/access', '全局设置': '#/settings/access',
+  '外部执行端': '#/settings/access?tab=external', '存储': '#/settings/storage', '存储与清理': '#/settings/storage',
+  '身份与权限': '#/identity', 'Agent API 与 Skill': '#/identity/agent-tokens', 'Agent API 与令牌': '#/identity/agent-tokens',
+  '个人助手记忆': '#/identity/memory', '我的飞书': '#/identity/feishu', '飞书绑定': '#/identity/feishu',
+  '设置': '#/preferences', '个人设置': '#/identity',
   '飞书会话': '#/conversations', '用量与成本': '#/costs', '管理助手': '#/management', '项目': '#/projects'
 };
-const personal = ['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '外部执行端', '飞书会话', '存储'];
+const personalAliases = { '飞书绑定': '我的飞书', 'Agent API 与 Skill': 'Agent API 与令牌' };
+const personal = ['身份与权限', '我的飞书', '个人助手记忆', 'Agent API 与令牌'];
+const systemSubpages = { '存储': '#/settings/storage', '存储与清理': '#/settings/storage', '外部执行端': '#/settings/access?tab=external' };
 const accountMenu = page => page.locator('#console-account-menu');
 const accountLinks = page => page.locator('#console-account-menu .console-link:visible');
 
@@ -75,16 +80,40 @@ export async function selectLocale(page, name, attempts = 3) {
 
 export async function consoleNavigate(page, name) {
   const address = addresses[name];
-  const goHash = async () => {
-    if (!address) throw new Error('Unknown console navigation: ' + name);
-    await page.evaluate(hash => { location.hash = hash; }, address);
+  const goHash = async (target = address) => {
+    if (!target) throw new Error('Unknown console navigation: ' + name);
+    await page.evaluate(hash => { location.hash = hash; }, target);
   };
+  const resolvedPersonal = personalAliases[name] || name;
+  const isSystemRoot = name === '系统设置' || name === '全局设置';
   if (!await page.evaluate(() => matchMedia('(max-width:767px)').matches)) {
-    if (personal.includes(name)) {
+    if (name === 'Agent API 与 Skill') {
+      const link = page.locator('#console-sidebar .console-settings-nav').getByRole('link', { name: 'Agent API 与 Skill', exact: true });
+      if (await link.isVisible()) { await link.click(); return; }
+      return goHash();
+    }
+    if (isSystemRoot) {
+      const link = page.locator('#console-sidebar .console-settings-nav').getByRole('link', { name: '系统设置', exact: true });
+      if (await link.isVisible()) { await link.click(); return; }
+      return goHash();
+    }
+    if (systemSubpages[name]) {
+      const link = page.locator('#console-sidebar .console-settings-nav').getByRole('link', { name: '系统设置', exact: true });
+      if (await link.isVisible()) {
+        await link.click();
+        if (name === '存储' || name === '存储与清理') {
+          await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name: '存储与清理', exact: true }).click();
+          return;
+        }
+        return goHash(systemSubpages[name]);
+      }
+      return goHash(systemSubpages[name]);
+    }
+    if (personal.includes(resolvedPersonal)) {
       const prefs = page.locator('#console-sidebar [data-console-nav=preferences]');
       if (await prefs.isVisible()) {
         await prefs.click();
-        await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name, exact: true }).click();
+        await page.locator('#console-secondary-nav .project-nav').getByRole('link', { name: resolvedPersonal, exact: true }).click();
         return;
       }
       return goHash();
@@ -100,15 +129,21 @@ export async function consoleNavigate(page, name) {
   }
   const bar = page.locator('#console-mobile-nav').getByRole('link', { name, exact: true });
   if (['项目', '用量与成本'].includes(name) && await bar.isVisible()) { await bar.click(); return; }
-  const settings = name === '全局设置' ? '全局设置' : personal.includes(name) || name === '设置' || name === '个人设置' ? '个人设置' : null;
-  if (!settings) return goHash();
+  const settingsEntry = name === 'Agent API 与 Skill'
+    ? 'Agent API 与 Skill'
+    : (isSystemRoot || systemSubpages[name])
+      ? '系统设置'
+      : (personal.includes(resolvedPersonal) || name === '设置' || name === '个人设置')
+        ? '个人设置'
+        : null;
+  if (!settingsEntry) return goHash();
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await openAccountMenu(page);
     } catch {
       return goHash();
     }
-    const entry = page.locator('#console-account-menu').getByRole('link', { name: settings, exact: true });
+    const entry = page.locator('#console-account-menu').getByRole('link', { name: settingsEntry, exact: true });
     if (!await entry.isVisible()) { await page.keyboard.press('Escape'); return goHash(); }
     try {
       await entry.click({ timeout: 2000 });
@@ -117,8 +152,13 @@ export async function consoleNavigate(page, name) {
       if (attempt === 2) throw err;
     }
   }
-  // A personal page other than the first one is picked from the phone's 当前页面 list.
-  if (settings === '个人设置' && address !== '#/identity' && address !== '#/preferences') {
+  if (settingsEntry === '个人设置' && address !== '#/identity' && address !== '#/preferences') {
     await page.getByLabel('当前页面', { exact: true }).selectOption(address);
+  } else if (settingsEntry === '系统设置' && systemSubpages[name]) {
+    if (name === '存储' || name === '存储与清理') {
+      await page.getByLabel('当前页面', { exact: true }).selectOption('#/settings/storage');
+    } else {
+      await goHash(systemSubpages[name]);
+    }
   }
 }

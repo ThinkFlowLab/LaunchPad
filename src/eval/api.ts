@@ -13,6 +13,7 @@ import {
   updateEvalTask,
 } from './service.js';
 import { cancelEvalRun, createEvalRun, getEvalRun, getEvalRunReport, getEvalRunResult, listEvalRuns, startEvalRun } from './run-service.js';
+import { mineOutcomeEvalTasks } from './outcome-miner.js';
 import { EVAL_SPLITS, EVAL_TASK_STATUSES, type EvalSplit, type EvalTaskStatus } from './storage.js';
 
 const setRoute = /^\/api\/eval\/sets\/([A-Za-z0-9_-]{1,120})$/;
@@ -94,6 +95,11 @@ export async function evalApi(store: Store, user: Actor, method: string, url: UR
   if (path === '/api/eval/tasks/import') {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
     return importEvalTaskFromHistory(store, input, user.id) as unknown as Json;
+  }
+
+  if (path === '/api/eval/outcome-mining/import') {
+    if (method !== 'POST') return fail(405, 'method_not_allowed');
+    return mineOutcomeEvalTasks(store, input, user.id) as unknown as Json;
   }
 
   const retire = taskRetireRoute.exec(path);

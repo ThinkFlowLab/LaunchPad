@@ -281,14 +281,14 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await detail.locator('#task-back-link').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
     await expect(page.locator('.workbench-task-row[data-task-id="t-952"]')).toBeVisible();
-    await expect(page.locator('.workbench-top [data-workbench-view="tasks"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('.wb-drill-bar [data-workbench-view="tasks"]')).toHaveAttribute('aria-current', 'page');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(await page.locator('.workspace-overview').evaluate(el => el.querySelectorAll('[style]').length)).toBe(0);
 
     await page.locator('[data-workbench-view="roles"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/roles$/);
     await expect(page.locator('[data-role-row="dev"]')).toContainText('gpt-5.4');
-    await expect(page.locator('.workbench-top [data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('.wb-drill-bar [data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     // 4. Read-only viewer perspective (`tasks.read` only): hides `+ 新建任务` and task mutation controls

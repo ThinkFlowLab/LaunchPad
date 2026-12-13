@@ -1,27 +1,27 @@
-// Global settings (super administrators only), laid out like a project page: 8 consolidated pages across 3 groups on
-// the left, one page (with in-page subtabs where appropriate) on the right, each with its own address so reloads and
-// legacy links stay compatible. Non-super-admin storage lives under Personal Settings (#/storage).
-titles.settings = '全局设置';
-titles.storage = '存储';
+// Unified System Settings (#/settings/*): one business-domain navigation skeleton shared across all roles.
+// Categories are filtered by backend capability flags so users never see empty or forbidden sections, while
+// eliminating dual-track duplicates between Personal Settings and Global Settings.
+titles.settings = '系统设置';
+titles.storage = '存储与清理';
 // waiting_token with a saved token means this deployment has no tunnel status endpoint to read.
 const tunnelStates = { waiting_token: '读不到状态', not_running: 'tunnel 服务未运行', connecting: '正在连接', connected: '已连接' };
-// #1555 Slice 4: Global Settings is 100% super-admin-only and consolidated into 8 pages across 3 groups.
-// Completed onboarding moves out of the sidebar to the 「重新运行初始化向导」 action on 公网与外部接入 while keeping
-// #/settings/onboarding[/0..6] directly routable.
+
 const settingsGroups = [
-  ['connectivity', '接入与连接', [
+  ['connectivity', '连接与接入', [
     ['access', '公网与外部接入'],
-    ['github', 'GitHub 连接'],
-    ['feishu', '飞书连接'],
+    ['github', 'GitHub 接入'],
+    ['feishu', '飞书接入'],
   ]],
-  ['compute', '模型与算力', [
-    ['models', '模型与管理助手'],
-    ['computers', '虚拟电脑与工具'],
-    ['nodes', '计算节点与 SSH 主机'],
+  ['compute', '模型、助手与算力', [
+    ['models', '共享模型'],
+    ['assistant', '平台助手与记忆'],
+    ['computers', '工作电脑与工具'],
+    ['nodes', '计算节点与 SSH'],
   ]],
   ['governance', '治理与运维', [
-    ['projects', '项目与用户'],
-    ['operations', '系统运维'],
+    ['organizations', '组织与用户'],
+    ['storage', '存储与清理'],
+    ['feedback', '角色意见箱'],
   ]],
 ];
 const settingsSections = settingsGroups.flatMap(([, , items]) => items);
@@ -35,79 +35,120 @@ const settingsSectionCaptions = {
   github: 'settings.nav.github',
   feishu: 'settings.nav.feishu',
   models: 'settings.nav.models',
+  assistant: 'settings.nav.assistant',
   computers: 'settings.nav.computers',
   nodes: 'settings.nav.nodes',
-  projects: 'settings.nav.projects',
-  operations: 'settings.nav.operations',
+  organizations: 'settings.nav.organizations',
+  storage: 'settings.nav.storage',
+  feedback: 'settings.nav.feedback',
 };
 const settingsCaption = (captions, key, caption) => (captions[key] ? t(captions[key]) : caption);
-// #1039: a settings page carries its own h1 (全局设置, or 存储 on #/storage), so cards under it are h2.
+// #1039: a settings page carries its own h1 (系统设置), so cards under it are h2.
 const settingsCard = (title, level = 'h2') => card(title, level);
 function settingsPageTitle() { return t('nav.settings'); }
-// #1555 Slice 4: Global Settings is strictly super-admin-only; non-super-admins open personal storage at #/storage.
+// Storage is now unified in System Settings (#/settings/storage) for every role.
 function storageInPersonalSettings() { return false; }
+
+function canAccessSettingsSection(key) {
+  if (typeof me !== 'object' || !me) return false;
+  if (me.role === 'super_admin') return key === 'onboarding' || settingsSections.some(([k]) => k === key);
+  if (key === 'access' || key === 'storage') return true;
+  if (key === 'github') return typeof canManageOrgGithubApps === 'function' ? canManageOrgGithubApps() : !!me.can_manage_org_github_apps;
+  if (key === 'feishu') return typeof canManageFeishuApps === 'function' ? canManageFeishuApps() : !!me.can_manage_feishu_apps;
+  return false;
+}
+
 const visibleSettingsGroups = () => {
-  if (typeof me === 'object' && me && me.role !== 'super_admin') return [];
-  return settingsGroups.map(([group, title, items]) => [
-    settingsCaption(settingsGroupCaptions, group, title),
-    items.map(([key, caption]) => [key, settingsCaption(settingsSectionCaptions, key, caption)]),
-  ]);
+  if (typeof ensurePersonalAppsCapability === 'function') ensurePersonalAppsCapability();
+  const out = [];
+  for (const [group, title, items] of settingsGroups) {
+    const allowed = items.filter(([key]) => canAccessSettingsSection(key));
+    if (!allowed.length) continue;
+    out.push([
+      settingsCaption(settingsGroupCaptions, group, title),
+      allowed.map(([key, caption]) => [key, settingsCaption(settingsSectionCaptions, key, caption)]),
+    ]);
+  }
+  return out;
 };
 const visibleSettingsSections = () => visibleSettingsGroups().flatMap(([, items]) => items);
+function hasAccessibleSystemSettings() { return visibleSettingsSections().length > 0; }
 
-// In-page subtabs for the 5 composite Global Settings pages. GitHub connections (#/settings/github) merges bot
-// accounts and installation archives into one unified Bot -> Organization -> Repository view without subtabs.
+// In-page subtabs for composite System Settings pages. Single-tab views omit the tab strip automatically.
 const settingsSubTabDefs = {
-  models: {
-    ariaLabel: () => '模型与管理助手分页',
-    defaultTab: 'models',
+  access: {
+    ariaLabel: () => t('settings.subtabs.access_aria'),
+    defaultTab: () => (isSuperAdminUser() ? 'public' : 'external'),
+    items: () => isSuperAdminUser()
+      ? [
+        ['public', t('settings.subtabs.access_public'), '#/settings/access'],
+        ['external', t('settings.subtabs.access_external'), '#/settings/access?tab=external'],
+      ]
+      : [
+        ['external', t('settings.subtabs.access_external'), '#/settings/access?tab=external'],
+      ],
+  },
+  github: {
+    ariaLabel: () => t('settings.subtabs.github_aria'),
+    defaultTab: () => (isSuperAdminUser() ? 'connections' : 'org-apps'),
+    items: () => isSuperAdminUser()
+      ? [
+        ['connections', t('settings.subtabs.github_connections'), '#/settings/github'],
+        ['org-apps', t('settings.subtabs.github_org_apps'), '#/settings/github?tab=org-apps'],
+      ]
+      : [
+        ['org-apps', t('settings.subtabs.github_org_apps'), '#/settings/github'],
+      ],
+  },
+  assistant: {
+    ariaLabel: () => t('settings.subtabs.assistant_aria'),
+    defaultTab: () => 'role',
     items: () => [
-      ['models', '共享模型', '#/settings/models'],
-      ['assistant', '管理助手', '#/settings/models?tab=assistant'],
-      ['memory', '夜间记忆整理', '#/settings/models?tab=memory'],
+      ['role', t('settings.subtabs.assistant_role'), '#/settings/assistant'],
+      ['computers', t('settings.subtabs.assistant_computers'), '#/settings/assistant?tab=computers'],
+      ['memory', t('settings.subtabs.assistant_memory'), '#/settings/assistant?tab=memory'],
     ],
   },
   computers: {
-    ariaLabel: () => '虚拟电脑与工具分页',
-    defaultTab: 'work',
+    ariaLabel: () => t('settings.subtabs.computers_aria'),
+    defaultTab: () => 'work',
     items: () => [
-      ['work', '工作电脑', '#/settings/computers'],
-      ['assistant', '助手电脑', '#/settings/computers?tab=assistant'],
-      ['tools', 'Agent CLI 工具卷', '#/settings/computers?tab=tools'],
+      ['work', t('settings.subtabs.computers_work'), '#/settings/computers'],
+      ['tools', t('settings.subtabs.computers_tools'), '#/settings/computers?tab=tools'],
     ],
   },
   nodes: {
-    ariaLabel: () => '计算节点与 SSH 主机分页',
-    defaultTab: 'compute',
+    ariaLabel: () => t('settings.subtabs.nodes_aria'),
+    defaultTab: () => 'compute',
     items: () => [
-      ['compute', '计算节点', '#/settings/nodes'],
-      ['ssh', 'SSH 远程主机', '#/settings/nodes?tab=ssh'],
+      ['compute', t('settings.subtabs.nodes_compute'), '#/settings/nodes'],
+      ['ssh', t('settings.subtabs.nodes_ssh'), '#/settings/nodes?tab=ssh'],
     ],
   },
-  projects: {
-    ariaLabel: () => '项目与用户分页',
-    defaultTab: 'projects',
+  organizations: {
+    ariaLabel: () => t('settings.subtabs.organizations_aria'),
+    defaultTab: () => 'trusted',
     items: () => [
-      ['projects', '项目管理', '#/settings/projects'],
-      ['users', '用户管理', '#/settings/projects?tab=users'],
-    ],
-  },
-  operations: {
-    ariaLabel: () => '系统运维分页',
-    defaultTab: 'storage',
-    items: () => [
-      ['storage', t('settings.nav.storage'), '#/settings/operations'],
-      ['feedback', t('settings.nav.feedback'), '#/settings/operations?tab=feedback'],
+      ['trusted', t('settings.subtabs.organizations_trusted'), '#/settings/organizations'],
+      ['users', t('settings.subtabs.organizations_users'), '#/settings/organizations?tab=users'],
     ],
   },
 };
+
+function settingsDefaultSubTab(section) {
+  const def = Object.hasOwn(settingsSubTabDefs, section) ? settingsSubTabDefs[section] : null;
+  if (!def) return null;
+  return typeof def.defaultTab === 'function' ? def.defaultTab() : def.defaultTab;
+}
 
 function settingsSubTabs(section, activeKey) {
   const def = Object.hasOwn(settingsSubTabDefs, section) ? settingsSubTabDefs[section] : null;
   if (!def) return null;
+  const items = def.items();
+  if (items.length <= 1) return null;
   const bar = element('nav', '', 'project-subtabs');
   bar.setAttribute('aria-label', def.ariaLabel());
-  for (const [key, label, href] of def.items()) {
+  for (const [key, label, href] of items) {
     const link = element('a', label, 'project-subtab');
     link.href = href;
     link.dataset.testid = `settings-tab-${section}-${key}`;
@@ -117,47 +158,59 @@ function settingsSubTabs(section, activeKey) {
   return bar;
 }
 
-// Legacy global settings routes mapped cleanly to canonical consolidated addresses without 404 regressions.
+// Legacy settings routes mapped cleanly to canonical System Settings addresses without 404 regressions.
 const legacySettingsListRoutes = {
-  external: '#/settings/access',
+  external: '#/settings/access?tab=external',
   general: '#/settings/access',
   accounts: '#/settings/github',
   installations: '#/settings/github',
-  'management-assistant': '#/settings/models?tab=assistant',
-  'service-roles': '#/settings/models?tab=assistant',
-  'memory-consolidation': '#/settings/models?tab=memory',
+  'management-assistant': '#/settings/assistant',
+  'service-roles': '#/settings/assistant',
+  'assistant-computers': '#/settings/assistant?tab=computers',
+  'memory-consolidation': '#/settings/assistant?tab=memory',
   'work-computers': '#/settings/computers',
-  'assistant-computers': '#/settings/computers?tab=assistant',
   'agent-tools': '#/settings/computers?tab=tools',
   'compute-nodes': '#/settings/nodes',
   'ssh-targets': '#/settings/nodes?tab=ssh',
-  users: '#/settings/projects?tab=users',
-  storage: '#/settings/operations',
-  feedback: '#/settings/operations?tab=feedback',
+  users: '#/settings/organizations?tab=users',
 };
 
 function normalizeSettingsHash(hash = location.hash) {
   const raw = String(hash || '');
+  if (raw === '#/settings' || raw === '#/settings/') return '#/settings/access';
   if (!raw.startsWith('#/settings/')) return null;
   const [path, query = ''] = raw.split('?');
+  const params = new URLSearchParams(query);
   const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(path);
   if (!match) return null;
   const [, key, rest] = match;
-  // Preserve detail addresses (#/settings/accounts/:id, #/settings/installations/:ref, #/settings/users/:id,
-  // #/settings/feedback/:id), onboarding steps (#/settings/onboarding[/0..6]), feishu wizard subpaths, and projects paging.
+  // Preserve detail addresses (#/settings/accounts/:id, #/settings/installations/:ref, #/settings/github/org-apps/:id,
+  // #/settings/users/:id, #/settings/feedback/:id), onboarding steps (#/settings/onboarding[/0..6]), and feishu subpaths.
   if (rest) return null;
-  if (Object.hasOwn(legacySettingsListRoutes, key)) return legacySettingsListRoutes[key];
-  if (key === 'github' && query) {
-    const params = new URLSearchParams(query);
-    if (params.has('tab')) {
+  if (key === 'operations') {
+    return params.get('tab') === 'feedback' ? '#/settings/feedback' : '#/settings/storage';
+  }
+  if (key === 'projects') {
+    return params.get('tab') === 'users' ? '#/settings/organizations?tab=users' : '#/settings/organizations';
+  }
+  if (key === 'models') {
+    const tab = params.get('tab');
+    if (tab === 'assistant') return '#/settings/assistant';
+    if (tab === 'memory') return '#/settings/assistant?tab=memory';
+    if (tab) {
       params.delete('tab');
       const remaining = params.toString();
-      return `#/settings/github${remaining ? '?' + remaining : ''}`;
+      return `#/settings/models${remaining ? '?' + remaining : ''}`;
     }
+    return null;
   }
+  if (key === 'computers' && params.get('tab') === 'assistant') {
+    return '#/settings/assistant?tab=computers';
+  }
+  if (Object.hasOwn(legacySettingsListRoutes, key)) return legacySettingsListRoutes[key];
   if (Object.hasOwn(settingsSubTabDefs, key) && query) {
-    const params = new URLSearchParams(query);
-    if (params.get('tab') === settingsSubTabDefs[key].defaultTab) {
+    const defaultTab = settingsDefaultSubTab(key);
+    if (params.get('tab') === defaultTab) {
       params.delete('tab');
       const remaining = params.toString();
       return `#/settings/${key}${remaining ? '?' + remaining : ''}`;
@@ -166,9 +219,8 @@ function normalizeSettingsHash(hash = location.hash) {
   return null;
 }
 
-// Resolve a settings address to { section, subtab, id }. Works both for canonical addresses and for direct legacy hashes
-// (including unit tests that call renderSettings() directly without route()). Unknown / prototype names fall back to the
-// first settings category (access). Malformed percent-encoded ids read as null so the list still renders (#736).
+// Resolve a settings address to { section, subtab, id }. Works for canonical and legacy hashes (including unit tests
+// calling renderSettings() directly without route()). Unknown names fall back to the first accessible section.
 function settingsRoute(rawHash = location.hash) {
   const raw = String(rawHash || '');
   const [path, query = ''] = raw.split('?');
@@ -180,51 +232,65 @@ function settingsRoute(rawHash = location.hash) {
     const valid = def.items().map(([k]) => k);
     if (requestedTab && valid.includes(requestedTab)) return requestedTab;
     if (fallback && valid.includes(fallback)) return fallback;
-    return def.defaultTab;
+    return settingsDefaultSubTab(section);
   };
   if (/^#\/settings\/onboarding(?:\/|$)/.test(path)) return { section: 'onboarding', subtab: null, id: null };
   if (/^#\/settings\/feishu(?:\/|$)/.test(path)) return { section: 'feishu', subtab: null, id: null };
+  const orgAppMatch = /^#\/settings\/github\/org-apps\/([^/]+)$/.exec(path);
+  if (orgAppMatch) return { section: 'github', subtab: 'org-apps', id: safeDecode(orgAppMatch[1]) };
   const match = /^#\/settings\/([a-z-]+)(?:\/(.+))?$/.exec(path);
   const key = match?.[1] || '';
   const id = match?.[2] ? safeDecode(match[2]) : null;
-  if (key === 'external' || key === 'general' || key === 'access') return { section: 'access', subtab: null, id: null };
-  if (key === 'accounts') return { section: 'github', subtab: id ? 'accounts' : null, id };
-  if (key === 'installations') return { section: 'github', subtab: id ? 'installations' : null, id };
-  if (key === 'github') return { section: 'github', subtab: null, id: null };
-  if (key === 'management-assistant' || key === 'service-roles') return { section: 'models', subtab: 'assistant', id: null };
-  if (key === 'memory-consolidation') return { section: 'models', subtab: 'memory', id: null };
-  if (key === 'models') return { section: 'models', subtab: resolveTab('models'), id: null };
+  if (key === 'external') return { section: 'access', subtab: 'external', id: null };
+  if (key === 'general' || key === 'access') return { section: 'access', subtab: resolveTab('access'), id: null };
+  if (key === 'accounts') return { section: 'github', subtab: id ? 'accounts' : resolveTab('github', 'connections'), id };
+  if (key === 'installations') return { section: 'github', subtab: id ? 'installations' : resolveTab('github', 'connections'), id };
+  if (key === 'github') return { section: 'github', subtab: resolveTab('github'), id: null };
+  if (key === 'management-assistant' || key === 'service-roles') return { section: 'assistant', subtab: 'role', id: null };
+  if (key === 'assistant-computers') return { section: 'assistant', subtab: 'computers', id: null };
+  if (key === 'memory-consolidation') return { section: 'assistant', subtab: 'memory', id: null };
+  if (key === 'assistant') return { section: 'assistant', subtab: resolveTab('assistant'), id: null };
+  if (key === 'models') {
+    if (requestedTab === 'assistant') return { section: 'assistant', subtab: 'role', id: null };
+    if (requestedTab === 'memory') return { section: 'assistant', subtab: 'memory', id: null };
+    return { section: 'models', subtab: null, id: null };
+  }
   if (key === 'work-computers') return { section: 'computers', subtab: 'work', id: null };
-  if (key === 'assistant-computers') return { section: 'computers', subtab: 'assistant', id: null };
   if (key === 'agent-tools') return { section: 'computers', subtab: 'tools', id: null };
-  if (key === 'computers') return { section: 'computers', subtab: resolveTab('computers'), id: null };
+  if (key === 'computers') {
+    if (requestedTab === 'assistant') return { section: 'assistant', subtab: 'computers', id: null };
+    return { section: 'computers', subtab: resolveTab('computers'), id: null };
+  }
   if (key === 'compute-nodes') return { section: 'nodes', subtab: 'compute', id: null };
   if (key === 'ssh-targets') return { section: 'nodes', subtab: 'ssh', id: null };
   if (key === 'nodes') return { section: 'nodes', subtab: resolveTab('nodes'), id: null };
-  if (key === 'users') return { section: 'projects', subtab: 'users', id };
-  if (key === 'projects') return { section: 'projects', subtab: resolveTab('projects'), id };
-  if (key === 'storage') return { section: 'operations', subtab: 'storage', id: null };
-  if (key === 'feedback') return { section: 'operations', subtab: 'feedback', id };
-  if (key === 'operations') return { section: 'operations', subtab: resolveTab('operations'), id: null };
-  const first = settingsSections[0][0];
+  if (key === 'users') return { section: 'organizations', subtab: 'users', id };
+  if (key === 'projects') return { section: 'organizations', subtab: resolveTab('organizations', requestedTab === 'users' ? 'users' : 'trusted'), id: null };
+  if (key === 'organizations') return { section: 'organizations', subtab: resolveTab('organizations'), id: null };
+  if (key === 'storage') return { section: 'storage', subtab: null, id: null };
+  if (key === 'feedback') return { section: 'feedback', subtab: null, id };
+  if (key === 'operations') {
+    return requestedTab === 'feedback'
+      ? { section: 'feedback', subtab: null, id: null }
+      : { section: 'storage', subtab: null, id: null };
+  }
+  const first = visibleSettingsSections()[0]?.[0] || settingsSections[0][0];
   return { section: first, subtab: resolveTab(first), id: null };
 }
 
 function settingsErrorCaption(address) {
-  if (address.section === 'projects' && address.subtab === 'projects') return '项目管理';
-  if (address.section === 'projects' && address.subtab === 'users') return '用户';
-  if (address.section === 'operations' && address.subtab === 'storage') return '存储';
-  if (address.section === 'operations' && address.subtab === 'feedback') return '意见箱';
-  if (address.section === 'models' && address.subtab === 'models') return '模型';
-  if (address.section === 'models' && address.subtab === 'assistant') return '管理助手';
-  if (address.section === 'models' && address.subtab === 'memory') return '夜间记忆整理';
+  if (address.section === 'organizations' && address.subtab === 'users') return '用户与授权';
+  if (address.section === 'organizations') return '受信任的组织';
+  if (address.section === 'storage') return '存储与清理';
+  if (address.section === 'feedback') return '角色意见箱';
+  if (address.section === 'models') return '共享模型';
   if (address.section === 'onboarding') return '系统初始化';
   const def = Object.hasOwn(settingsSubTabDefs, address.section) ? settingsSubTabDefs[address.section] : null;
   if (def && address.subtab) {
     const match = def.items().find(([k]) => k === address.subtab);
     if (match) return match[1];
   }
-  return visibleSettingsSections().find(([key]) => key === address.section)?.[1] ?? '设置';
+  return visibleSettingsSections().find(([key]) => key === address.section)?.[1] ?? '系统设置';
 }
 
 // What the cards draw from; the model cards are redrawn together because deleting the default model clears it.

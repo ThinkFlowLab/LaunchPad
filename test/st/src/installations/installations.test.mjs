@@ -437,7 +437,7 @@ test('sync conclusions count installations and retain gaps, account failures and
   missing.results[0].app.missing_events = ['issue_comment'];
   assert.match(message(missing), /并非全部正常。fixture（安装 7）：Actions 需要「Read and write」，现在「Read-only」（影响发版本、Actions 失败分析、触发 Actions 工作流）；未订阅事件 Workflow run（影响 Actions 失败分析）。点仓库行上的提示查看处理方法。/);
   assert.equal(conclusion(missing).tone, '');
-  assert.match(message(missing), /App 定义仍有缺口，请到「全局设置 → 机器人账号」查看/);
+  assert.match(message(missing), /App 定义仍有缺口，请到「系统设置 → GitHub 接入」查看/);
   missing.results.push({ account_id: 'broken', error: 'github_http_503' });
   assert.match(message(missing), /部分账号同步失败：Broken App（github_http_503），因此还不能判断全部安装/);
   assert.match(message(missing), /fixture（安装 7）/);

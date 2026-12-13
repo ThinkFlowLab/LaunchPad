@@ -2,6 +2,7 @@
 // on a loopback upstream (with pricing), the repository default policy, and an eval API caller
 // wired the same way src/server.ts dispatches it. Registration order matters on Windows: the store
 // must close before its directory is removed.
+import { EventEmitter, once } from 'node:events';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -42,6 +43,16 @@ export async function evalRunFixture(t) {
     callApi: call(superAdmin),
     callAdminApi: call(projectAdmin),
   };
+}
+
+// The unscored task would immediately persist a skipped result (one per arm).
+// Break created_at ties before the roster is built, then hold the first real fetch
+// open until the caller cancels it. A running row alone does not prove dispatch.
+export function holdFirstCompletion(fx, scoredTask, timeoutMs) {
+  fx.store.run('UPDATE eval_tasks SET created_at=? WHERE id=?', '2000-01-01T00:00:00.000Z', scoredTask.id);
+  const upstream = new EventEmitter();
+  fx.upstream.state.handler = () => { upstream.emit('request'); };
+  return once(upstream, 'request', { signal: AbortSignal.timeout(timeoutMs) });
 }
 
 export async function httpError(fx, method, path, input = {}) {

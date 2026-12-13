@@ -229,7 +229,7 @@ test('角色按能力选择 Agent 后端，展示外部后端的就绪状态与�
       expect(await readerPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       // #740: a project administrator cannot open the tool volume category, so the same role page names who can install.
       await readerPage.goto(h.admin + '/#/projects/101/roles/dev');
-      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「全局设置 → Agent CLI 工具卷」中安装兼容版本。');
+      await expect(readerPage.getByTestId('backend-runtime-status')).toContainText('请平台管理员在「系统设置 → 工作电脑与工具」中安装兼容版本。');
       await expect(readerPage.getByTestId('backend-runtime-status').getByRole('link', { name: '打开工具卷设置' })).toHaveCount(0);
     } finally {
       await readerContext.close();

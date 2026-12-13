@@ -14,42 +14,40 @@ function notePersonalGithubApps(data) {
   if (next !== personalCanManageGithubApps) { personalCanManageGithubApps = next; if (typeof syncConsoleShell === 'function') syncConsoleShell(); }
 }
 function resetPersonalApps() { personalCanManageApps = false; personalCanManageGithubApps = false; personalAppsOwner = null; }
+function canManageOrgGithubApps() {
+  return !!(me && (me.can_manage_org_github_apps === true || (personalAppsOwner === me.id && personalCanManageGithubApps)));
+}
+function canManageFeishuApps() {
+  return !!(me && (me.role === 'super_admin' || me.can_manage_feishu_apps === true || (personalAppsOwner === me.id && personalCanManageApps)));
+}
+function ensurePersonalAppsCapability() {
+  if (!me || me.role === 'super_admin') return;
+  if (typeof me.can_manage_feishu_apps === 'boolean') return;
+  if (personalAppsOwner === me.id) return;
+  personalCanManageApps = false;
+  personalCanManageGithubApps = !!me.can_manage_org_github_apps;
+  personalAppsOwner = me.id;
+  const owner = me;
+  api('/api/channels/bindings').then(data => { if (me === owner) notePersonalApps(data); }).catch(() => {});
+}
 function personalSettingsNav() {
   titles.preferences = t('nav.preferences'); titles.conversations = t('nav.conversations');
-  if (me && personalAppsOwner !== me.id) {
-    // First personal page for this user: read the capability once instead of waiting for the identity overview.
-    personalCanManageApps = false;
-    personalCanManageGithubApps = !!me.can_manage_org_github_apps;
-    personalAppsOwner = me.id;
-    const owner = me;
-    api('/api/channels/bindings').then(data => { if (me === owner) notePersonalApps(data); }).catch(() => {});
-  } else if (me && me.can_manage_org_github_apps && !personalCanManageGithubApps) {
-    personalCanManageGithubApps = true;
-  }
   const nav = element('nav', '', 'project-nav'), hash = location.hash;
   nav.setAttribute('aria-label', t('nav.personal_categories'));
-  // #615: the bar only lists pages that really open; a caption that looks clickable but goes nowhere is gone.
-  const activeKey = tab === 'storage' ? 'storage' : tab === 'external' ? 'external'
-    : tab === 'conversations' || hash === '#/identity/feishu/conversations' ? 'conversations'
-    : /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
+  // Pure personal settings categories, identical across every role. Organization/platform apps, storage, and external
+  // executors live in System Settings (#/settings/*); Feishu conversations live in the workspace (#/conversations).
+  const activeKey = /^#\/identity\/agent-tokens(?:$|\?|\/)/.test(hash) ? 'agent-tokens'
     : /^#\/identity\/memory(?:$|\?|\/)/.test(hash) ? 'memory'
-    : /^#\/identity\/github-apps(?:\/|$|\?)/.test(hash) ? 'github-apps'
-    : /^#\/identity\/feishu-apps(?:\/|$)/.test(hash) ? 'feishu-apps'
     : /^#\/identity\/feishu(?:$|\?|\/)/.test(hash) ? 'feishu' : 'identity';
-  const showOrgGithubApps = personalCanManageGithubApps || activeKey === 'github-apps';
   const items = [
     ['identity', '#/identity', t('nav.identity')],
-    ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens')],
-    ['memory', '#/identity/memory', t('nav.personal_memory')],
-    ...(showOrgGithubApps ? [['github-apps', '#/identity/github-apps', t('nav.org_github_apps')]] : []),
     ['feishu', '#/identity/feishu', t('nav.feishu')],
-    ...(personalCanManageApps || activeKey === 'feishu-apps' ? [['feishu-apps', '#/identity/feishu-apps', t('nav.feishu_apps')]] : []),
-    ['conversations', '#/conversations', t('nav.conversations')],
-    ['external', '#/external', t('nav.external')],
-    ['storage', '#/storage', t('nav.storage')],
+    ['memory', '#/identity/memory', t('nav.personal_memory')],
+    ['agent-tokens', '#/identity/agent-tokens', t('nav.agent_tokens_personal')],
   ];
   for (const [key, href, caption] of items) {
     const item = element('a', caption); item.href = href;
+    item.dataset.testid = `personal-nav-${key}`;
     if (key === activeKey) item.setAttribute('aria-current', 'page');
     nav.append(item);
   }
@@ -139,8 +137,12 @@ async function renderChannelConsole(request) {
   const connectorFilter = hashParams.get('connector') || '';
   const requestedSection = hashParams.get('section') || '';
   const conversationHref = id => `#/conversations/${id}${connectorFilter ? '?connector=' + encodeURIComponent(connectorFilter) : ''}`;
-  const head = element('div', '', 'console-page-head'), headTop = element('div', '', 'feishu-section-head');
-  headTop.append(element('h1', '飞书会话'), channelLink('#/identity/feishu', '返回飞书绑定', 'button-link quiet'));
+  const head = element('div', '', 'console-page-head'), headTop = element('div', '', 'feishu-section-head'), headActions = element('div', '', 'actions');
+  headActions.append(
+    channelLink('#/management', '返回管理助手', 'button-link quiet'),
+    channelLink('#/identity/feishu', '返回飞书绑定', 'button-link quiet'),
+  );
+  headTop.append(element('h1', '飞书会话'), headActions);
   head.append(element('p', '消息与执行', 'eyebrow'), headTop, note('在同一处查看成员消息、助手执行过程、会话定时任务、派生任务与本地消息同步。'));
   const layout = element('div', '', 'channel-console-layout'), sidebar = element('aside', '', 'channel-chat-list'), thread = element('section', '', 'channel-thread'), related = element('aside', '', 'channel-related');
   sidebar.setAttribute('aria-label', '可查看的飞书会话'); thread.setAttribute('aria-label', '当前飞书会话'); related.setAttribute('aria-label', '会话派生任务');

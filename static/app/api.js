@@ -23,8 +23,14 @@ function currentRoleText() {
   return me?.role === 'super_admin' ? t('role.super_admin') : t('role.project_admin');
 }
 // Sign in again and come back to this address: GitHub sign-in returns to #/identity, so the hash is kept for one boot.
+function rememberSessionReturn() { try { sessionStorage.setItem(sessionReturnKey, location.hash); } catch {} }
+// The sign-in screen's GitHub link only keeps a group's binding address (#21). Any other address there belongs to a page
+// the account that signs in next may not be allowed to open, so it is not restored after the callback.
+function rememberGroupDeepLink() {
+  if (/^#\/identity\/feishu\/groups(?:\/|$)/.test(location.hash)) rememberSessionReturn();
+}
 async function signInAgain() {
-  try { sessionStorage.setItem(sessionReturnKey, location.hash); } catch {}
+  rememberSessionReturn();
   let github = false;
   try { github = !!(await api('/api/auth/github/status')).enabled; } catch {}
   if (github) location.assign('/auth/github/start'); else location.reload();

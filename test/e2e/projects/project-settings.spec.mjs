@@ -34,12 +34,8 @@ test('settings preserve a draft across refresh and save errors, with separate co
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    // #1: the first-screen 项目概况 row carries the short stop/start action; the danger area lives on the admin page.
-    await expect(page.getByRole('button', { name: '停用', exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
-    // Super-admin lifecycle and public board visibility controls live in #/projects/101/admin (#1555).
-    await page.getByTestId('project-nav-admin').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
+    // No duplicate inline stop button in 项目概况; danger zone lives cleanly at the bottom of 基本与自动化.
+    await expect(page.locator('.project-overview-strip').getByRole('button', { name: '停用', exact: true })).toHaveCount(0);
     const danger = page.locator('.project-danger');
     await danger.getByRole('button', { name: '停用项目', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('正在执行的任务会中止'); await expect(dialog).toContainText('公开看板');
@@ -50,7 +46,11 @@ test('settings preserve a draft across refresh and save errors, with separate co
     await dialog.getByRole('button', { name: '停用', exact: true }).click();
     await expect(danger.getByRole('alert')).toContainText('disable_unavailable');
     await expect(danger.getByRole('button', { name: '停用项目', exact: true })).toBeEnabled();
-    const visibility = page.getByTestId('admin-board-visibility');
+    // Public board visibility controls live in 接入与对外 → 公开看板 (#/projects/101/integrations?tab=board).
+    await page.getByTestId('project-nav-integrations').click();
+    await page.getByTestId('integrations-tab-board').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/integrations\?tab=board$/);
+    const visibility = page.getByTestId('project-board-visibility');
     const publish = visibility.getByRole('button', { name: '开启公开看板', exact: true });
     // Without an independent public-board origin, enabling the board stays disabled.
     await expect(publish).toBeDisabled();
@@ -79,7 +79,7 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     await page.route('**/api/repositories/101/policy', async route => { await gate; await route.continue(); });
     await consoleSave(page).click();
     await page.evaluate(() => { location.hash = '#/projects/201/basic'; });
-    await expect(page.locator('#project-page .project-head h1')).toHaveText('自动化与权限');
+    await expect(page.locator('#project-page .project-head h1')).toHaveText('基本与自动化');
     await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('other / project-201');
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue(otherBranch);
     await page.getByLabel('基准分支', { exact: true }).fill('new-project-draft');
@@ -105,17 +105,14 @@ test('project members show inherited and explicit sources, and removing a local 
       await page.evaluate(() => scrollTo(0, 0));
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
-    // Legacy super-admin project administrator assignment card lives in #/projects/101/admin (#1555).
-    await page.getByTestId('project-nav-admin').click();
-    await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
-    const assignment = page.getByTestId('admin-legacy-members').locator('.history li').filter({ hasText: 'inherited-member' });
+    // Legacy super-admin project administrator assignment card lives on the same 成员与权限 page.
+    const assignment = page.getByTestId('project-legacy-members').locator('.history li').filter({ hasText: 'inherited-member' });
     await assignment.getByRole('button', { name: '移除', exact: true }).click();
     const dialog = page.getByRole('dialog'); await expect(dialog).toContainText('来自组织和 GitHub 的权限');
     await dialog.getByRole('button', { name: '移除分配', exact: true }).click();
     await expect(assignment.getByRole('button', { name: '移除', exact: true })).toHaveCount(0);
     expect(f.h.store.get('SELECT 1 FROM project_admin_assignments WHERE user_id=? AND repository_id=?', user.id, '101')).toBeUndefined();
     expect(f.h.store.get('SELECT 1 FROM project_admin_organizations WHERE user_id=?', user.id)).toBeTruthy();
-    await page.goto(f.h.admin + '/#/projects/101/members');
     await expect(page.locator('.project-member-list')).toContainText('来自组织授权（继承）');
     expect(errors).toEqual([]);
   } finally { await f.close(); }
@@ -136,10 +133,10 @@ test('member read failures replace previous grants, and a project administrator 
     const context = await browser.newContext({ viewport: { width: 390, height: 844 } }), member = await context.newPage();
     try {
       await login(member, f, '/#/projects/101/members', 'project-member', password);
-      await expect(member.locator('.project-nav a')).toHaveCount(6);
+      await expect(member.locator('.project-nav a')).toHaveCount(7);
       await expect(member.locator('.project-nav a[href="#/projects/101/members"]')).toHaveCount(1);
       await expect(member.locator('.project-nav a[href="#/projects/101/admin"]')).toHaveCount(0);
-      await expect(member.locator('.project-nav [aria-current=page]')).toHaveText('成员与集成');
+      await expect(member.locator('.project-nav [aria-current=page]')).toHaveText('成员与权限');
       await expect(member.getByLabel('当前页面',{exact:true})).toHaveValue('#/projects/101/members');
       await expect(member.locator('.project-member-list')).toContainText('project-member');
       await expect(member.getByLabel('添加项目管理员', { exact: true })).toHaveCount(0);
@@ -199,7 +196,7 @@ test.describe('basic-layering', () => {
     await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
   }
 
-  test('#1555 自动化与权限合并常用策略与事件开关，技术信息与危险操作隔离到超管设置', async ({ page }) => {
+  test('基本与自动化统一收口常用策略、事件开关、折叠技术信息与底部危险操作', async ({ page }) => {
     test.setTimeout(90000);
     const h = await harness(undefined, undefined, store => ({ engine: new TaskEngine(store, { call: async () => null }) }));
     try {
@@ -208,7 +205,7 @@ test.describe('basic-layering', () => {
 
       await page.setViewportSize({ width: 1440, height: 900 });
       await loginBasic(page, h, password);
-      await expect(page.locator('.project-head h1')).toHaveText('自动化与权限');
+      await expect(page.locator('.project-head h1')).toHaveText('基本与自动化');
       await expect(page.getByLabel('只读', { exact: true })).toBeVisible();
       await expect(page.getByLabel('可开 PR', { exact: true })).toBeVisible();
       await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
@@ -219,31 +216,21 @@ test.describe('basic-layering', () => {
       await expect(page.getByLabel('开发中标签', { exact: true })).toHaveValue('bot-developing');
       await expect(page.locator('#project-page')).not.toContainText('当前配置一览');
       await expect(page.locator('#project-page')).not.toContainText('规则来源');
-      // Technical IDs and the danger card never appear on ordinary project settings; the short 停用 action does.
-      await expect(page.getByText('仓库 ID', { exact: true })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: '停用', exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
-
-      // Super-admin controls live exclusively under #/projects/101/admin.
-      await page.getByTestId('project-nav-admin').click();
-      await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
+      // Technical IDs stay folded by default; danger controls live cleanly at the bottom without duplicate overview stop buttons.
+      await expect(page.locator('.project-overview-strip').getByRole('button', { name: '停用', exact: true })).toHaveCount(0);
       await expect(page.getByRole('button', { name: '停用项目', exact: true })).toBeVisible();
       await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
-      const techFold = page.getByTestId('admin-tech-info');
+      const techFold = page.getByTestId('project-tech-info');
       await expect(techFold).not.toHaveAttribute('open', /.+/);
       await expect(page.getByText('仓库 ID', { exact: true })).toBeHidden();
       await techFold.locator('summary').click();
       await expect(page.getByText('仓库 ID', { exact: true })).toBeVisible();
       await expect(page.locator('#project-page')).toContainText('处理账号');
 
-      // Narrow mobile layout stays clean without horizontal overflow on both pages.
+      // Narrow mobile layout stays clean without horizontal overflow.
       await page.setViewportSize({ width: 390, height: 844 });
       await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
-      await page.goto(h.admin + '/#/projects/101/basic');
       await expect(page.getByLabel('基准分支', { exact: true })).toBeVisible();
-      await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
-      await expect(page.evaluate(() => document.documentElement.scrollWidth)).resolves.toBeLessThanOrEqual(390);
     } finally { await h.stop(); }
   });
 });
@@ -268,9 +255,6 @@ test.describe('project-danger-tasks', () => {
       await page.getByLabel('密码', { exact: true }).fill(f.password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
       await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
-      // Super-admin danger zone lives in #/projects/101/admin (#1555) with the same 刷新项目设置 header action.
-      await page.getByTestId('project-nav-admin').click();
-      await expect(page).toHaveURL(/#\/projects\/101\/admin$/);
       const impact = page.locator('[data-project-danger-tasks]');
       await expect(impact).toBeVisible();
       await expect(impact).toContainText('当前 2 项任务在推进中');
@@ -302,23 +286,26 @@ test.describe('eval-task-bank-ui', () => {
     return paths;
   };
 
-  test('the default-off flag leaves the super-admin settings page byte-identical apart from the toggle card', async ({ page }) => {
+  test('the default-off flag leaves 角色与工作流 without an eval tab and issues zero eval API calls', async ({ page }) => {
     const f = await identityFixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
     try {
       const evalPaths = evalRequests(page);
-      await login(page, f, '/#/projects/101/admin');
-      // The toggle card is the only new element; it names the feature and its default-off state.
+      await login(page, f, '/#/projects/101/roles?tab=library');
+      // Experimental flags sit in the collapsed fold at the bottom of 技能 tab.
+      const fold = page.getByTestId('roles-experimental-flags');
+      await expect(fold).toBeVisible();
+      await fold.locator('summary').click();
       const flagCard = page.getByTestId('admin-eval-bank-flag');
       await expect(flagCard).toContainText('实验性 · 未正式发布');
       await expect(flagCard).toContainText('已关闭（默认关闭）');
-      // No eval tab in the settings sub-navigation, and no eval bank content anywhere.
-      const tabs = page.getByRole('navigation', { name: '超管设置页签' });
-      await expect(tabs.getByRole('link')).toHaveText(['管控与状态', '资源与节点', 'SSH 主机']);
+      // No eval tab in the roles sub-navigation, and no eval bank content anywhere.
+      const tabs = page.getByRole('navigation', { name: '角色与工作流页签' });
+      await expect(tabs.getByRole('link')).toHaveText(['团队角色', 'Manager 提示词与规则', '技能']);
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
-      // A stale ?tab=eval address falls back to the controls tab instead of rendering eval content.
+      // A stale ?tab=eval address (or legacy admin?tab=eval) falls back safely instead of rendering eval content.
       await page.goto(f.h.admin + '/#/projects/101/admin?tab=eval');
-      await expect(page).toHaveURL(/#\/projects\/101\/admin\?tab=eval$/);
-      await expect(tabs.locator('[aria-current=page]')).toHaveText('管控与状态');
+      await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=eval$/);
+      await expect(tabs.locator('[aria-current=page]')).toHaveText('团队角色');
       await expect(page.getByTestId('admin-eval-bank')).toHaveCount(0);
       // Red line: with the flag off the console never asks the eval API at all.
       expect(evalPaths).toEqual([]);
@@ -333,13 +320,14 @@ test.describe('eval-task-bank-ui', () => {
       f.h.store.run(
         `INSERT INTO tasks(id,repository_id,object_number,kind,status,summary,input,result,created_at,updated_at)
          VALUES('import-src-1','101',1,'review.issue','succeeded','修复登录超时','{}',NULL,'2026-11-11T12:00:00.000Z','2026-11-11T12:00:00.000Z')`);
-      await login(page, f, '/#/projects/101/admin');
+      await login(page, f, '/#/projects/101/roles?tab=library');
+      await page.getByTestId('roles-experimental-flags').locator('summary').click();
       await page.getByTestId('admin-eval-bank-flag').getByRole('button', { name: '开启评测题库界面', exact: true }).click();
-      // The toggle persists and the settings page re-renders with the experimental tab.
-      await expect(page.getByTestId('admin-tab-eval')).toBeVisible();
+      // The toggle persists and the roles page re-renders with the experimental tab.
+      await expect(page.getByTestId('roles-tab-eval')).toBeVisible();
       expect(f.h.store.get("SELECT value FROM settings WHERE key='eval.task_bank_ui'").value).toBe('1');
-      await page.getByTestId('admin-tab-eval').click();
-      await expect(page).toHaveURL(/#\/projects\/101\/admin\?tab=eval$/);
+      await page.getByTestId('roles-tab-eval').click();
+      await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=eval$/);
       await expect(page.getByTestId('admin-eval-bank')).toContainText('实验性 · 未正式发布');
 
       // Create a set; the list shows it with its counts.
@@ -393,11 +381,10 @@ test.describe('eval-task-bank-ui', () => {
 });
 
 test.describe('flatten-settings-nav', () => {
-  const ordinarySettings = [['自动化与权限','basic'],['角色与工作流','roles'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与集成','members']];
-  const superSettings = [...ordinarySettings, ['超管设置','admin']];
+  const projectSettings = [['基本与自动化','basic'],['角色与工作流','roles'],['模型','model'],['运行环境','machine'],['定时与通知','schedules'],['成员与权限','members'],['接入与对外','integrations']];
   const manager = { call: async (_method, path) => ({ repository_id: path.split('/')[3], generation: 1, state: 'ready', desired: 'ready', revision: 1, computer: {} }) };
 
-  test('project settings expose 6 ordinary categories + isolated super-admin category and share the phone picker', async ({ page, browser }) => {
+  test('project settings expose 7 role-uniform business categories and share the phone picker', async ({ page, browser }) => {
     test.setTimeout(120000);
     const h = await harness(undefined, manager, store => ({ engine: new TaskEngine(store, { call: async () => null }) })), errors=[];
     page.on('pageerror', e=>errors.push(e.message));
@@ -412,17 +399,17 @@ test.describe('flatten-settings-nav', () => {
       const categories=page.getByRole('navigation',{name:'项目设置类别',includeHidden:true}), picker=page.getByLabel('当前页面',{exact:true});
       for(const width of [1440,768,390]) {
         await page.setViewportSize({width,height:1000});
-        for(const [caption,key] of superSettings) {
+        for(const [caption,key] of projectSettings) {
           if(width>=768) await categories.getByRole('link',{name:caption,exact:true}).click();
           else await picker.selectOption('#/projects/101/'+key);
           await expect(page).toHaveURL(new RegExp('#/projects/101/'+key+'$'));
           await expect(page.locator('#project-page .project-head h1')).toHaveText(caption);
           await expect(page.locator('#project-page .project-content > .console-state-loading')).toHaveCount(0);
-          await expect(categories.getByRole('link',{includeHidden:true})).toHaveText(superSettings.map(([name])=>name));
+          await expect(categories.getByRole('link',{includeHidden:true})).toHaveText(projectSettings.map(([name])=>name));
           await expect(categories.locator('[aria-current=page]')).toHaveText(caption);
           await expect(picker).toHaveValue('#/projects/101/'+key);
-          expect(await picker.locator('optgroup[label="设置"] option').evaluateAll(nodes=>nodes.map(n=>n.value))).toEqual(ordinarySettings.map(([,id])=>'#/projects/101/'+id));
-          expect(await picker.locator('optgroup[label="超管管控"] option').evaluateAll(nodes=>nodes.map(n=>n.value))).toEqual(['#/projects/101/admin']);
+          expect(await picker.locator('optgroup[label="设置"] option').evaluateAll(nodes=>nodes.map(n=>n.value))).toEqual(projectSettings.map(([,id])=>'#/projects/101/'+id));
+          await expect(picker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
           if(width>=768) {
             await expect(page.locator('#tabs [aria-current=page]')).toHaveText('项目设置');
             for(const item of await categories.getByRole('link',{includeHidden:true}).all()) await expect(item).toBeInViewport({ratio:1});
@@ -430,9 +417,9 @@ test.describe('flatten-settings-nav', () => {
           expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
         }
       }
-      await page.reload(); await expect(categories.locator('[aria-current=page]')).toHaveText('超管设置');
+      await page.reload(); await expect(categories.locator('[aria-current=page]')).toHaveText('接入与对外');
 
-      // Non-super-admin project_admin sees ONLY the 6 ordinary settings categories and zero super-admin group.
+      // Non-super-admin project_admin sees the exact same 7 business categories, and legacy #/projects/101/admin redirects to basic.
       const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } }), member = await ctx.newPage();
       try {
         await member.goto(h.admin + '/#/projects/101/basic');
@@ -441,10 +428,11 @@ test.describe('flatten-settings-nav', () => {
         await member.getByRole('button', { name: '登录', exact: true }).click();
         const memberNav = member.getByRole('navigation', { name: '项目设置类别', includeHidden: true });
         const memberPicker = member.getByLabel('当前页面', { exact: true });
-        await expect(memberNav.getByRole('link', { includeHidden: true })).toHaveText(ordinarySettings.map(([name]) => name));
+        await expect(memberNav.getByRole('link', { includeHidden: true })).toHaveText(projectSettings.map(([name]) => name));
         await expect(memberPicker.locator('optgroup[label="超管管控"]')).toHaveCount(0);
         await member.goto(h.admin + '/#/projects/101/admin');
-        await expect(member.locator('[data-page-not-found="project"]')).toBeVisible();
+        await expect(member).toHaveURL(/#\/projects\/101\/basic$/);
+        await expect(member.getByTestId('project-danger-readonly')).toBeVisible();
       } finally { await ctx.close(); }
       expect(errors).toEqual([]);
     } finally {await h.stop();}

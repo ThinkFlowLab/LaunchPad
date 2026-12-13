@@ -88,7 +88,7 @@ test('the management assistant uses its own model and ledger even when the first
   const before=f.requests.length,missing=await web(f,'你好');
   assert.equal(missing.message.state,'failed');assert.equal(f.requests.length,before);
   const failure=missing.events.find(e=>e.type==='error').data;
-  assert.equal(failure.error,'service_role_model_not_configured');assert.match(failure.notice,/全局设置 → 管理助手/);
+  assert.equal(failure.error,'service_role_model_not_configured');assert.match(failure.notice,/系统设置 → 平台助手与记忆/);
 });
 
 test('legacy service role monetary budgets never block unpriced, over-limit or differently priced usage',async t=>{

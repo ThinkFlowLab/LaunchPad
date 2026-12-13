@@ -39,8 +39,10 @@
 | `manual` | 控制台手工录入 | 录入时提供 |
 | `task_history` | 从一条已完成任务导入 | **必须由人补充**：平台记录"发生了什么"，不记录"应该发生什么" |
 | `failure` | 从失败簇生成（后续版本） | 人工校验后补充 |
+| `outcome` | 从默认分支合入满 30 天无异常的安全 PR 挖掘的正样本对照题 | 挖掘器按合入时间与结果自动生成标准确定性 `checks` 契约 |
+| `outcome_escape` | 从已确认的历史故障（回滚、回归修复、事故、定时回归失守）挖掘的负样本题 | 挖掘器基于故障类型与归因自动生成标准确定性 `checks` 契约 |
 
-导入只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。
+导入历史任务只复制题面（`task_records.contract.goal`，缺失时退回任务摘要）与来源引用，不会把历史执行结果当成标准答案。历史交付故障挖掘器（`src/eval/outcome-miner.ts`）则由超管经 `POST /api/eval/outcome-mining/import` 显式触发，读取 `pr_lifecycle_metrics` 与 `pr_outcome_attributions` 中确定性或人工确认的故障（严格排除未确认推断与已驳回记录）以及合入满 30 天无故障的安全 PR（支持确定性分层抽样），按 `merged_at` 严格单调划分 `train` / `validation` / `test` 三切分（杜绝未来信息泄漏至训练集），经 `evalChecks` 校验后写入私有 `expected`；旧库通过幂等 SQLite 表重建迁移安全放宽 `eval_tasks.source` 约束（全程保留外键与全部现有数据），响应严格仅返回 `EvalTaskSummary[]`（零 `expected` 泄漏），且生产 `model_requests` 与 `eval_run_usage` 零写入。
 
 ## HTTP API
 
@@ -54,6 +56,7 @@
 | `GET /api/eval/sets/:id/tasks?split=&status=` | 列出题目（不含 `expected`） |
 | `POST /api/eval/sets/:id/tasks` | 新建题目 |
 | `POST /api/eval/tasks/import` | 从 `tasks` 导入一条题目 |
+| `POST /api/eval/outcome-mining/import` | 从 PR 交付质量台账挖掘历史故障负样本（`outcome_escape`）与安全 PR 对照正样本（`outcome`），按合入时间严格单调切分入 `train`/`validation`/`test`（仅返回 `EvalTaskSummary[]`，不含 `expected`） |
 | `PATCH /api/eval/tasks/:id` | 修订题面、标题、上下文、标签与 `expected`；题面变化会重算 `task_key`，切分不可改 |
 | `GET /api/eval/tasks/:id` | 读取题目详情（含 `expected`） |
 | `POST /api/eval/tasks/:id/retire` | 退役题目（保留历史，不再计入活跃题数） |
@@ -69,7 +72,7 @@
 
 ## 控制台题库界面（实验性 · 默认关闭）
 
-`static/project/eval-admin.js` 是 `/api/eval` 的纯前端消费者，挂靠在超管设置页（`static/project/admin.js`）新增的「评测题库」页签下，由一个默认关闭的平台开关控制：
+`static/project/eval-admin.js` 是 `/api/eval` 的纯前端消费者，挂靠在「角色与工作流」（`static/roles/console.js`）的「评测题库」页签下（开关卡片位于「技能」页签底部仅超管可见的折叠区），由一个默认关闭的平台开关控制：
 
 - 开关存于全局设置键 `eval.task_bank_ui`（`src/app/settings.ts`，`GET /api/settings` 视图暴露为 `eval_task_bank_ui`，`PATCH /api/settings` 仅超管可写并审计）。`/api/auth/me` 只对 `super_admin` 会话附带该标志，因此前端读取它**零额外请求**。
 - 关闭时零影响：`projectAdminSection()` 不渲染页签、不发任何 `/api/eval` 请求；陈旧的 `?tab=eval` 地址回落到「管控与状态」。唯一始终渲染的是「管控与状态」页签末尾的开关卡片——它是关闭后重新进入该功能的唯一入口。
@@ -191,6 +194,27 @@
 - 取消是协作式，语义与评测运行一致：任务间检查 + `AbortController` 中断在飞请求；被取消的在飞尝试仍记账（state `cancelled`）且无结果行，已产生的计数保留、聚合三量保持 NULL。
 - API 面（全部仅超管，门禁顺序：`super_admin` → 配对开关 → 候选开关 → `repository()`）：`POST .../candidates/:c/evaluate`、`GET .../evaluations`、`GET .../evaluations/:e`、`GET .../evaluations/:e/report`、`POST .../evaluations/:e/cancel`、`GET .../evaluations/:e/results/:r`，挂载在技能候选命名空间下（评测路由先于候选路由匹配）。
 
+## 技能晋升门禁与晋升回滚
+
+`src/roles/skill-promotion.ts` 加上 `src/roles/skill-library.ts` 的受控版本写入口，构成演进计划第 4 步：消费配对评测的比较证据，把 `evaluating` 候选裁决为晋升（技能下一个不可变版本）或驳回，并提供晋升回滚。
+
+### 默认休眠（hard red line）
+
+- 新增独立开关 `eval.skill_promotion`（默认关闭，键缺失即关闭）：关闭时晋升、驳回与回滚端点先回答 `409 skill_promotion_disabled`，一个 `evaluating` 候选的冻结行为与开关引入前完全一致（`evaluating` 候选只能经本阶段退出，开关把整条流水线停在原位）。开启路径只有超管设置 PATCH（写入审计）。晋升还要求候选开关同时开启（否则 `409 skill_candidates_disabled`）；配对开关不是晋升门禁的一部分（驳回是超管的显式裁决，不消费配对证据）。开关状态经 `/api/auth/me` 超管 payload 暴露，`GET /api/settings` 的视图形状保持不变。
+
+### 晋升门禁（硬编码，无放宽路径）
+
+- 裁决是对**重新计算的证据**的纯函数（`skillPromotionGate`）：输入只有数字，任何设置、环境变量或请求字段都无法触达裁决。证据从候选私有的每题结果行与 usage 行重算，**从不读配对行的汇总列**（篡改汇总列无法伪造改进）。
+- 门禁按序判定，全部硬编码：`gate_not_grounded`（配对非 `completed`、任一臂在 validation 切分有失败题或一题未得分——validation 是门禁的切分）；`gate_no_improvement`（候选臂 `valid` 未**严格大于**基线臂，平局即驳回）；`gate_cost_unknown`（任一臂存在无法计费的 validation 调用，成本不可核验时关门而非盲晋升）；`gate_cost_ratio`（候选臂证据成本超过基线臂的 `SKILL_PROMOTION_MAX_COST_RATIO = 2` 倍，恰好 2 倍通过）。裁决随流转事件落库，晋升证据永远可追溯。
+- 驳回是门禁的另一条出路：超管显式 `POST .../candidates/:c/reject`（必填原因），不消费配对证据，原因写入候选轨迹与审计。
+
+### 晋升物化与回滚
+
+- 门禁通过后，存储的提案在事务内端到端重新校验（三级 Scope 门 → 技能库同一套文件契约 → `content_hash` 一致），并经技能库普通版本写入物化为下一个不可变版本：bump 钉在候选快照的 `base_version` 上（`expected_version` 守卫，配对启动后技能移动过的候选拒绝 `skill_candidate_base_stale`），且只允许 console 来源技能（builtin/repository 内容归其来源所有，下次同步会无声覆盖晋升版本，故拒绝 `skill_promotion_origin_readonly`）。状态迁移（`evaluating → promoted`，事件 `promoted` 带 eval_id、版本号与完整裁决）、版本 bump 与轨迹事件同事务提交或回滚。
+- 版本号永不复用：回滚把 `latest_version` 指针移回基线而保留全部版本行，因此下一次版本写入分配 `max(version) + 1` 而非指针 +1（无回滚时两者恒等，普通写入不受影响）。回滚依据候选自身轨迹记录的晋升版本号（而非 `base_version + 1` 推算）判定"最后一步"，`latest_version` 不再指向晋升版本或内容不一致时拒绝 `skill_rollback_conflict`——绝不无声倒退过后续工作。
+- 回滚是纯指针操作：版本行保持不可变、候选保持 `promoted` 并追加 `rolled_back` 轨迹事件、控制面 `audit` 记录 `skill_candidate.rolled_back`，全部历史可追溯。
+- API 面（全部仅超管，门禁顺序：`super_admin` → 晋升开关 → 候选开关 → `repository()`）：`POST .../candidates/:c/promote`、`POST .../candidates/:c/reject`、`POST .../candidates/:c/rollback`，挂载在技能候选命名空间下（评测路由之后、候选路由之前匹配）。
+
 ## 与 CO-RSI 的对应关系
 
 | CO-RSI 概念 | 本模块 |
@@ -205,5 +229,5 @@
 
 1. ✅ 确定性评分器（分层信号、`zero_is_failure`）——已落地为 `expected.checks` 契约与 `src/eval/scoring.ts` 的纯函数评分器（见「期望检查契约与确定性评分器」）。
 2. ✅ 评测运行与独立用量账本——已落地为 `src/eval/run-service.ts`（编排）与 `eval_run_usage` 独立账本（见「评测运行与独立用量账本」）；默认休眠：唯一触发入口是超管 start API，生产 `model_requests` 零写入。
-3. ✅ 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）——候选实体与三级 Scope 校验已落地：`skill_candidates` / `skill_candidate_events` 表、`src/roles/skill-candidates.ts` 的纯函数 Scope 门（仅 `.agents/skills/<slug>/**` 可写，兄弟技能目录只读，其余硬编码拒绝且无放宽路径）与超管 API / 控制台入口（见「独立 Skill 版本库」设计文档）；整体默认关闭（`eval.skill_candidates_ui`），本阶段仅 `draft` 创建与撤回。配对评测运行已落地（见下节）：独立开关 `eval.skill_variants_pairing` 默认关闭，激活 `draft → evaluating` 与基线冻结，配对产物全部落在候选私有表。
-4. 对照评测门禁与晋升回滚（严格提升 + retention + 成本比）——消费配对报告（两臂 `valid` 差值 + 成本比）驱动 `evaluating → promoted | rejected` 与晋升回滚。
+3. ✅ 技能候选与 Scope 校验（`Editable` / `Readonly` / `NoAccess`）——候选实体与三级 Scope 校验已落地：`skill_candidates` / `skill_candidate_events` 表、`src/roles/skill-candidates.ts` 的纯函数 Scope 门（仅 `.agents/skills/<slug>/**` 可写，兄弟技能目录只读，其余硬编码拒绝且无放宽路径）与超管 API / 控制台入口（见「独立 Skill 版本库」设计文档）；整体默认关闭（`eval.skill_candidates_ui`）。配对评测运行已落地（见上节）：独立开关 `eval.skill_variants_pairing` 默认关闭，激活 `draft → evaluating` 与基线冻结，配对产物全部落在候选私有表。
+4. ✅ 对照评测门禁与晋升回滚（严格提升 + retention + 成本比）——已落地为 `src/roles/skill-promotion.ts` 与技能库受控版本写入（见上节）：门禁规则硬编码无放宽路径（严格 `valid` 提升、validation 切分、成本比 ≤ 2、成本不可核验关门），独立开关 `eval.skill_promotion` 默认关闭；晋升经同一组纯校验器重新物化为不可变版本，回滚为纯指针操作且版本号永不复用。至此 RSI 三阶段（候选实体与 Scope 校验 → 变体注入与配对执行 → 晋升门禁与回滚）全部闭环。

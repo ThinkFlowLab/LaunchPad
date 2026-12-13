@@ -10,4 +10,5 @@
  * views/task-cards.js
  * views/github-gap-guidance.js
  * views/project-list.js
+ * views/delivery-snapshot.js
  */

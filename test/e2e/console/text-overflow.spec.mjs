@@ -132,10 +132,9 @@ test('#561 长文本截断，窄屏不遮挡主操作，桌面不误截中等名
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(h.admin + '/#/settings/projects');
-    await expect(page.locator('#settings-panel .global-project-table')).toBeVisible();
-    await expect(page.locator('.project-list-row .row-title').filter({ hasText: longName })).toBeVisible();
-    await assertOperationSeparated(page, longName, 44);
+    await page.goto(h.admin + '/#/settings/organizations');
+    await expect(page.getByTestId('settings-organizations-projects-strip')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
     // Folded state first: the page's primary action stays visible and no note is drawn over it (F5).
     await page.goto(h.admin + '/#/identity');

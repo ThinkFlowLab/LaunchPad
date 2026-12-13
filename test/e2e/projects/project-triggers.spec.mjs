@@ -23,13 +23,13 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await admin('/api/users', 'POST', { username: 'project-manager', password: memberPassword, repository_ids: ['101'] });
     const { configuration } = (await admin('/api/repositories/101/roles')).value;
     h.store.run("INSERT INTO settings VALUES('roles:101',?)", JSON.stringify({ ...configuration, enabled: false, controller: { role: 'manager', entries: { development: false, request: false, review: false, actions: false } } }));
-    // Legacy #/projects/101/triggers redirects cleanly to #/projects/101/basic (自动化与权限, #1555).
+    // Legacy #/projects/101/triggers redirects cleanly to #/projects/101/basic (基本与自动化).
     await page.goto(h.admin + '/#/projects/101/triggers');
     await page.getByLabel('用户名', { exact: true }).fill(role === 'super_admin' ? 'administrator' : 'project-manager');
     await page.getByLabel('密码', { exact: true }).fill(role === 'super_admin' ? password : memberPassword);
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
-    await expect(page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '自动化与权限', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '基本与自动化', exact: true })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '监听的事件来源', exact: true })).toBeVisible();
     expect(roleReads).toEqual([]); // Project listeners do not need to load any role definition.
     await expect(page.getByLabel('Manager 提示词', { exact: true })).toHaveCount(0);
@@ -59,8 +59,8 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     const actions = page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true });
     await expect(actions).not.toBeChecked(); await actions.check();
     await page.getByLabel('PR 推送新提交', { exact: true }).uncheck();
-    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
-    await expect(page.getByText('已保存事件开关', { exact: true })).toBeVisible();
+    await consoleSave(page).click();
+    await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
     await page.reload(); await expect(actions).toBeChecked();
     await expect(page.getByLabel('PR 推送新提交', { exact: true })).not.toBeChecked();
 
@@ -78,10 +78,10 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByLabel('职责', { exact: true }).fill('Coordinate the task.'); await consoleSave(page).click();
     await expect(page.locator('.flash')).toHaveText('角色配置已保存，新任务使用新配置；收回权限会阻止后续调用');
     await page.getByTestId('roles-tab-manager').click();
-    await page.getByRole('link', { name: /自动化与权限设置/ }).click();
+    await page.getByRole('link', { name: /基本与自动化设置/ }).click();
     await expect(actions).toBeChecked(); await expect(development).toBeChecked();
-    await actions.uncheck(); await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
-    await expect(page.getByText('已保存事件开关', { exact: true })).toBeVisible();
+    await actions.uncheck(); await consoleSave(page).click();
+    await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
     await readOnly.check(); await consoleSave(page).click();
     await expect(page.locator('#project-page .flash')).toHaveText('已保存');
     await page.reload(); await expect(actions).not.toBeChecked(); await expect(readOnly).toBeChecked(); await expect(development).not.toBeChecked();
@@ -91,7 +91,7 @@ for (const role of ['super_admin', 'project_admin']) test(`${role} configures pr
     await page.getByRole('navigation', { name: '项目设置类别' }).getByRole('link', { name: '角色与工作流', exact: true }).click();
     await expect(page.getByLabel('开启角色协调', { exact: true })).toHaveCount(0);
     await expect(page.getByText(/交给主控（/)).toHaveCount(0);
-    await screenshots(page, role, 'roles', page.getByRole('link', { name: /自动化与权限设置/ }));
+    await screenshots(page, role, 'roles', page.getByRole('link', { name: /基本与自动化设置/ }));
     expect(errors).toEqual([]);
   } finally { await h.stop(); }
 });
@@ -111,7 +111,7 @@ test('project listeners load without the role engine, retry failed reads and rej
     const actions = page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true }); await expect(actions).not.toBeChecked();
     const { manager } = (await admin('/api/repositories/101/manager')).value;
     expect((await admin('/api/repositories/101/manager', 'PUT', { expected_revision: manager.prompt.revision, prompt: 'Updated elsewhere.' })).status).toBe(200);
-    await actions.check(); await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
+    await actions.check(); await consoleSave(page).click();
     await expect(page.getByRole('alert').filter({ hasText: '项目配置已被修改' })).toBeVisible();
     expect((await admin('/api/repositories/101')).value.policy.actions_failures_enabled).toBe(0);
     await page.reload(); await expect(actions).not.toBeChecked();
@@ -128,12 +128,12 @@ test.describe('actions-failures', () => {
       await page.getByLabel('用户名', { exact: true }).fill('administrator'); await page.getByLabel('密码', { exact: true }).fill(password);
       await page.getByRole('button', { name: '登录', exact: true }).click();
       // Failed Actions runs are an event source, configured alongside the other project event sources.
-      const toggle=page.getByLabel('接收默认分支和版本标签的 Actions 失败事件',{exact:true}), save=page.getByRole('button',{name:'保存事件开关',exact:true});
+      const toggle=page.getByLabel('接收默认分支和版本标签的 Actions 失败事件',{exact:true}), save=consoleSave(page);
       await expect(toggle).not.toBeChecked();
       const status = page.locator('[data-actions-status]');
-      await expect(status).toHaveText('未开启。');
+      await expect(status).toHaveText('Actions 失败补扫：未开启。');
       await toggle.check(); await save.click();
-      await expect(page.getByText('已保存事件开关', { exact: true })).toBeVisible();
+      await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
       expect((await admin('/api/repositories/101')).value.policy.actions_failures_enabled).toBe(1);
       expect((await admin('/api/repositories/101')).value.policy.development_enabled).toBe(0);
       await expect(toggle).toBeChecked();
@@ -152,7 +152,7 @@ test.describe('actions-failures', () => {
       await page.setViewportSize({ width: 1440, height: 1000 });
       // Saving the Actions switch leaves the review work types alone.
       await toggle.uncheck(); await save.click();
-      await expect(page.getByText('已保存事件开关', { exact: true })).toBeVisible();
+      await expect(page.locator('#project-page .flash')).toContainText('已保存事件开关');
       expect((await admin('/api/repositories/101')).value.policy.actions_failures_enabled).toBe(0);
       await expect(toggle).not.toBeChecked();
       await expect(page.getByText('此仓库使用的 App 安装没有 Actions 权限', { exact: false })).not.toBeVisible();

@@ -29,7 +29,7 @@ export class ChannelApi {
     if (path === '/api/channels/employees' && method === 'GET') return this.service.employees.list(actor);
     if (path === '/api/channels/service-bindings' && method === 'GET') return this.service.serviceBindings.list(actor);
     if (path === '/api/channels/service-bindings/candidates' && method === 'GET')
-      return this.service.serviceBindings.candidates(actor, url.searchParams.get('after') ?? '');
+      return this.service.serviceBindings.candidates(actor, url.searchParams.get('after') ?? '', url.searchParams.get('chat') ?? undefined);
     const owner = /^\/api\/channels\/chats\/([a-f0-9]{48})\/service-binding\/owner$/.exec(path);
     if (owner && method === 'PUT') return this.service.serviceBindings.transfer(actor, owner[1]!, input);
     const binding = /^\/api\/channels\/chats\/([a-f0-9]{48})\/service-binding$/.exec(path);

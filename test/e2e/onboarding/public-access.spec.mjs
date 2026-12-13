@@ -93,7 +93,7 @@ test('已启用现有工作 GitHub App 时只读页展示关联 App 与回调地
     expect(saved.status).toBe(200);
     await localLogin(page, h.admin, password);
     await page.waitForLoadState('networkidle'); reads.length = 0;
-    await page.getByRole('link', { name: '全局设置', exact: true }).click();
+    await page.getByRole('link', { name: '系统设置', exact: true }).click();
     await expect(page).toHaveURL(/#\/settings\/access$/);
     const card = loginCard(page);
     await expect(card).toContainText('已启用：用户可以用 GitHub 账号登录');
@@ -161,19 +161,18 @@ test.describe('unstarted-project', () => {
       await expect(state.getByRole('heading', {name: 'fixture/unstarted-501 还没有启动', exact: true})).toBeVisible();
       await expect(page.locator('#project-page')).not.toContainText('tenant_forbidden');
       await expect(page.locator('#project-page')).not.toContainText('repository_not_found');
-      await expect(state.getByRole('link', {name: /全局设置 · 项目/})).toHaveAttribute('href', '#/settings/projects');
+      await expect(state.getByRole('link', {name: /前往项目列表/})).toHaveAttribute('href', '#/projects');
       await state.getByRole('button', {name: '启动', exact: true}).click();
       await page.locator('#activation-view').getByRole('button', {name: '启动', exact: true}).click();
-      await expect(page.locator('#project-page .project-head h1')).toHaveText('自动化与权限');
+      await expect(page.locator('#project-page .project-head h1')).toHaveText('基本与自动化');
       await expect(page).toHaveURL(/#\/projects\/501\/basic$/);
       await expect(page.locator('#project-page .project-head .project-head-scope')).toHaveText('fixture / unstarted-501');
 
-      // The global project list links only started repositories to their project page.
-      await page.goto(h.admin + '/#/settings/projects');
-      const global = id => page.locator(`.global-project-row[data-repository-id="${id}"]`);
-      await expect(global('501').getByRole('link', {name: /项目设置/})).toBeVisible();
-      await expect(global('502').getByRole('button', {name: '启动', exact: true})).toBeVisible();
-      await expect(global('502').getByRole('link', {name: /项目设置/})).toHaveCount(0);
+      // The top-level Projects list shows 设置 only for started repositories and 启动 for unstarted ones.
+      await page.goto(h.admin + '/#/projects');
+      await expect(row('501').getByRole('button', {name: '设置', exact: true})).toBeVisible();
+      await expect(row('502').getByRole('button', {name: '启动', exact: true})).toBeVisible();
+      await expect(row('502').getByRole('button', {name: '设置', exact: true})).toHaveCount(0);
       expect(errors).toEqual([]);
     } finally { await h.stop(); rmSync(h.directory, {recursive: true, force: true}); }
   });

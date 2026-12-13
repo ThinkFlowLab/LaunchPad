@@ -1,9 +1,9 @@
-// Project workbench (#952, #1215, #1222, #1564): five focused views under #/projects/:id/overview —
-// 1. Default "仓库概览" (Repository Overview & Daily Caretaking): 6-dim native SVG health radar, trend, findings, unified roadmap goals, and prefilled management assistant CTA.
-// 2. "角色视图" (Role View, overview/roles): live occupancy, configured capacity limits, running tasks and genuinely attributable queues per role.
-// 3. "任务视图" (Task List View, overview/tasks): single-row task list with associated Issue/PR/Actions badges and inline Role Flow Diagram.
-// 4. "Issue 进展" (Issue Auto-Development View, overview/issues): per-Issue lifecycle status, linked PRs, why an Issue could not be developed, and expandable dispatch/task chain.
-// 5. "PR 进展" (Pull Request Progress View, overview/prs): per-PR review/revision/CI status, Bot PR & source Issue badges, and expandable dispatch/task chain.
+// Project workbench (#952, #1215, #1222, #1564, Human-AI Collaboration Workbench):
+// Three primary tabs under #/projects/:id/overview:
+// 1. Default "协作看板" (Collaboration Workbench, overview): human decisions, PRs awaiting human review, live AI activity + steppers, recent outcomes + skip reasons, and collapsed system blockers.
+// 2. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
+// 3. "健康与路线图" (Health & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
+// Legacy drill-down routes overview/roles and overview/tasks remain fully functional with a back-to-workbench bar.
 
 const workspaceTaskGroups = [
   ['all', '全部'],
@@ -40,6 +40,7 @@ const issueStatusMeta = {
 
 const workspacePrGroups = [
   ['all', '全部'],
+  ['ready_for_human_review', '待人工检视'],
   ['needs_attention', '需人工处理'],
   ['revising', '跟进修改中'],
   ['reviewing', '检视中'],
@@ -49,6 +50,7 @@ const workspacePrGroups = [
 ];
 
 const prStatusMeta = {
+  ready_for_human_review: ['待人工检视', 'warning'],
   needs_attention: ['需人工处理', 'danger'],
   revising: ['跟进修改中', 'info'],
   reviewing: ['检视中', 'info'],
@@ -71,19 +73,21 @@ const roleDutyLabels = {
 };
 
 function parseWorkbenchRoute(item) {
-  if (!item || item === 'summary') return { view: 'summary', group: 'all', offset: 0 };
-  if (item === 'roles') return { view: 'roles', group: 'all', offset: 0 };
-  if (item === 'tasks') return { view: 'tasks', group: 'all', offset: 0 };
-  if (item === 'issues') return { view: 'issues', group: 'all', offset: 0 };
-  if (item === 'prs') return { view: 'prs', group: 'all', offset: 0 };
+  if (!item || item === 'workbench') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
+  if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
+  if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
+  if (item === 'roles') return { view: 'roles', subview: null, group: 'all', offset: 0 };
+  if (item === 'tasks') return { view: 'tasks', subview: null, group: 'all', offset: 0 };
+  if (item === 'issues') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
+  if (item === 'prs') return { view: 'objects', subview: 'prs', group: 'all', offset: 0 };
   const issueRoute = /^issues\.(all|pr_opened|developing|needs_human|needs_information|human_decision_required|blocked|skipped|pending)(?:\.(\d+))?$/.exec(item);
-  if (issueRoute) return { view: 'issues', group: issueRoute[1], offset: Number(issueRoute[2] || 0) };
-  const prRoute = /^prs\.(all|needs_attention|revising|reviewing|reviewed|draft|pending)(?:\.(\d+))?$/.exec(item);
-  if (prRoute) return { view: 'prs', group: prRoute[1], offset: Number(prRoute[2] || 0) };
+  if (issueRoute) return { view: 'objects', subview: 'issues', group: issueRoute[1], offset: Number(issueRoute[2] || 0) };
+  const prRoute = /^prs\.(all|ready_for_human_review|needs_attention|revising|reviewing|reviewed|draft|pending)(?:\.(\d+))?$/.exec(item);
+  if (prRoute) return { view: 'objects', subview: 'prs', group: prRoute[1], offset: Number(prRoute[2] || 0) };
   const prefixed = /^tasks\.(all|active|queued|attention|completed)(?:\.(\d+))?$/.exec(item);
-  if (prefixed) return { view: 'tasks', group: prefixed[1], offset: Number(prefixed[2] || 0) };
+  if (prefixed) return { view: 'tasks', subview: null, group: prefixed[1], offset: Number(prefixed[2] || 0) };
   const legacy = /^(all|active|queued|attention|completed)(?:\.(\d+))?$/.exec(item);
-  if (legacy) return { view: 'tasks', group: legacy[1], offset: Number(legacy[2] || 0) };
+  if (legacy) return { view: 'tasks', subview: null, group: legacy[1], offset: Number(legacy[2] || 0) };
   return null;
 }
 
@@ -477,7 +481,20 @@ function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }
   }
   infoCol.append(headLine);
   const sub = element('div', '', 'issue-row-sub');
+  if (item.high_risk_stale) {
+    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  } else if (item.is_high_risk) {
+    const hrBadge = badge('高风险', 'warning');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  }
+  if (item.has_conflict) sub.append(badge('有合并冲突', 'danger'));
+  if (item.reverted_by_pr_number) sub.append(badge(`已被 #${item.reverted_by_pr_number} 回滚`, 'danger'));
   if (item.is_bot_pr) sub.append(badge('Bot PR', 'info'));
+  if (item.workflows_touched) sub.append(badge('含 CI 改动', 'warning'));
+  if (Number.isSafeInteger(item.diff_files_count)) sub.append(badge(`改 ${item.diff_files_count} 文件`, ''));
   if (item.bot_pr?.source_issue_number) {
     const srcText = `← Issue #${item.bot_pr.source_issue_number}`;
     const srcNode = item.bot_pr.source_issue_url ? link(item.bot_pr.source_issue_url, srcText, 'issue-pr-link') : element('span', srcText, 'issue-pr-link');
@@ -545,7 +562,9 @@ function workspaceOverview() {
 
   const id = current.id, owner = me.id;
   let routeKey = location.hash, { offset } = parsed;
-  const { view: viewMode, group } = parsed;
+  const { view: viewMode, subview, group } = parsed;
+  const isIssuesView = viewMode === 'objects' && subview === 'issues';
+  const isPrsView = viewMode === 'objects' && subview === 'prs';
   const taskParams = new URLSearchParams(routeKey.split('?')[1]);
   const scheduledOnly = viewMode === 'tasks' && taskParams.get('trigger') === 'scheduled';
   let searchQuery = viewMode === 'tasks' ? (taskParams.get('q') ?? '').trim().slice(0, 200) : '';
@@ -569,49 +588,41 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // View tabs stay with live capacity and actions in this row.
+  // Converged 3-tab primary navigation bar (Collaboration Workbench, Issue & PR, Health & Roadmap).
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
   viewTabs.dataset.projectId = id;
 
-  const summaryTab = element('a', '', 'workbench-tab');
-  summaryTab.href = `#/projects/${id}/overview`;
-  summaryTab.dataset.workbenchView = 'summary';
+  const workbenchTab = element('a', '', 'workbench-tab');
+  workbenchTab.href = `#/projects/${id}/overview`;
+  workbenchTab.dataset.workbenchView = 'workbench';
+  const workbenchPendingBadge = element('span', '', 'workbench-tab-count');
+  workbenchPendingBadge.hidden = true;
+  workbenchTab.append(element('span', '协作看板'), workbenchPendingBadge);
+  if (viewMode === 'workbench') workbenchTab.setAttribute('aria-current', 'page');
+
+  const objectsTab = element('a', '', 'workbench-tab');
+  objectsTab.href = `#/projects/${id}/overview/objects`;
+  objectsTab.dataset.workbenchView = 'objects';
+  objectsTab.append(element('span', 'Issue 与 PR'));
+  if (viewMode === 'objects') objectsTab.setAttribute('aria-current', 'page');
+
+  const healthTab = element('a', '', 'workbench-tab');
+  healthTab.href = `#/projects/${id}/overview/health`;
+  healthTab.dataset.workbenchView = 'health';
   const summaryScoreBadge = element('span', '', 'workbench-tab-score');
   summaryScoreBadge.hidden = true;
-  summaryTab.append(element('span', '仓库概览'), summaryScoreBadge);
-  if (viewMode === 'summary') summaryTab.setAttribute('aria-current', 'page');
+  healthTab.append(element('span', '健康与路线图'), summaryScoreBadge);
+  if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  const roleTab = element('a', '', 'workbench-tab');
-  roleTab.href = `#/projects/${id}/overview/roles`;
-  roleTab.dataset.workbenchView = 'roles';
+  viewTabs.append(workbenchTab, objectsTab, healthTab);
+
+  // Secondary counts kept for sub-navigation bars in objects / drill-down views.
   const roleCountBadge = element('span', '—', 'workbench-tab-count');
-  roleTab.append(element('span', '角色视图'), roleCountBadge);
-  if (viewMode === 'roles') roleTab.setAttribute('aria-current', 'page');
-
-  const taskTab = element('a', '', 'workbench-tab');
-  taskTab.href = `#/projects/${id}/overview/tasks`;
-  taskTab.dataset.workbenchView = 'tasks';
   const taskTotalBadge = element('span', '—', 'workbench-tab-count');
-  taskTab.append(element('span', '任务视图'), taskTotalBadge);
-  if (viewMode === 'tasks') taskTab.setAttribute('aria-current', 'page');
-
-  const issueTab = element('a', '', 'workbench-tab');
-  issueTab.href = `#/projects/${id}/overview/issues`;
-  issueTab.dataset.workbenchView = 'issues';
   const issueTotalBadge = element('span', '—', 'workbench-tab-count');
-  issueTab.append(element('span', 'Issue 进展'), issueTotalBadge);
-  if (viewMode === 'issues') issueTab.setAttribute('aria-current', 'page');
-
-  const prTab = element('a', '', 'workbench-tab');
-  prTab.href = `#/projects/${id}/overview/prs`;
-  prTab.dataset.workbenchView = 'prs';
   const prTotalBadge = element('span', '—', 'workbench-tab-count');
-  prTab.append(element('span', 'PR 进展'), prTotalBadge);
-  if (viewMode === 'prs') prTab.setAttribute('aria-current', 'page');
-
-  viewTabs.append(summaryTab, roleTab, taskTab, issueTab, prTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -626,6 +637,45 @@ function workspaceOverview() {
   rightBar.append(liveSummary, refresh, newTaskBtn);
   topBar.append(viewTabs, rightBar);
   root.append(topBar);
+
+  // Sub-toggle bar for "Issue 与 PR" tab (keeps overview/issues and overview/prs deep links first-class).
+  const objectsSwitch = element('nav', '', 'wb-objects-switch');
+  objectsSwitch.setAttribute('aria-label', 'Issue 与 PR 切换');
+  objectsSwitch.hidden = viewMode !== 'objects';
+  const subIssueLink = element('a', '', 'wb-objects-btn');
+  subIssueLink.href = `#/projects/${id}/overview/issues`;
+  subIssueLink.dataset.workbenchSubview = 'issues';
+  subIssueLink.append(element('span', 'Issue 进展'), issueTotalBadge);
+  if (isIssuesView) subIssueLink.setAttribute('aria-current', 'page');
+  const subPrLink = element('a', '', 'wb-objects-btn');
+  subPrLink.href = `#/projects/${id}/overview/prs`;
+  subPrLink.dataset.workbenchSubview = 'prs';
+  subPrLink.append(element('span', 'PR 进展'), prTotalBadge);
+  if (isPrsView) subPrLink.setAttribute('aria-current', 'page');
+  objectsSwitch.append(subIssueLink, subPrLink);
+
+  // Drill-down bar for secondary routes (overview/roles and overview/tasks) with one-click return to 协作看板.
+  const drillBar = element('div', '', 'wb-drill-bar');
+  drillBar.hidden = viewMode !== 'roles' && viewMode !== 'tasks';
+  const backToWb = element('a', '← 返回协作看板', 'wb-drill-back');
+  backToWb.href = `#/projects/${id}/overview`;
+  const drillNav = element('nav', '', 'wb-objects-switch');
+  drillNav.setAttribute('aria-label', '执行详情下钻视图');
+  const drillRolesLink = element('a', '', 'wb-objects-btn');
+  drillRolesLink.href = `#/projects/${id}/overview/roles`;
+  drillRolesLink.dataset.workbenchView = 'roles';
+  drillRolesLink.append(element('span', '角色视图'), roleCountBadge);
+  if (viewMode === 'roles') drillRolesLink.setAttribute('aria-current', 'page');
+  const drillTasksLink = element('a', '', 'wb-objects-btn');
+  drillTasksLink.href = `#/projects/${id}/overview/tasks`;
+  drillTasksLink.dataset.workbenchView = 'tasks';
+  drillTasksLink.append(element('span', '全部任务表'), taskTotalBadge);
+  if (viewMode === 'tasks') drillTasksLink.setAttribute('aria-current', 'page');
+  drillNav.append(drillRolesLink, drillTasksLink);
+  drillBar.append(backToWb, drillNav);
+
+  if (viewMode === 'objects') root.append(objectsSwitch);
+  if (viewMode === 'roles' || viewMode === 'tasks') root.append(drillBar);
 
   // Filter pills (rendered in Task View, and kept in DOM with counts updated so deep links & tests work seamlessly)
   const metrics = element('nav', '', 'workspace-metrics workbench-filter-pills');
@@ -676,14 +726,20 @@ function workspaceOverview() {
   const taskToolbar = element('div', '', 'workbench-task-toolbar');
   taskToolbar.append(metrics, searchInput);
 
-  // Repository Overview & Caretaking Summary Section (#1564, default view)
+  // Collaboration Workbench Section (default view: overview)
+  const workbenchSection = element('section', '', 'workbench-collab-section');
+  workbenchSection.dataset.testid = 'project-collaboration-workbench';
+  workbenchSection.hidden = viewMode !== 'workbench';
+
+  // Repository Health & Roadmap Section (#1564, overview/health & legacy overview/summary)
   const summarySection = element('section', '', 'workbench-summary-section');
   summarySection.dataset.testid = 'project-caretaking-overview';
-  summarySection.hidden = viewMode !== 'summary';
+  summarySection.hidden = viewMode !== 'health';
 
   // Role View Section
   const roleSection = element('section', '', 'workbench-role-section');
   roleSection.hidden = viewMode !== 'roles';
+  roleSection.append(element('h2', '角色并发视图', 'sr-only'));
   const roleStatus = note('正在读取角色队列与并发状态…');
   roleStatus.classList.add('workspace-role-status');
   roleStatus.setAttribute('role', 'status');
@@ -703,6 +759,7 @@ function workspaceOverview() {
   // Task View Section
   const taskSection = element('section', '', 'workbench-task-section');
   taskSection.hidden = viewMode !== 'tasks';
+  taskSection.append(element('h2', '全部任务列表', 'sr-only'));
   const taskStatus = note('正在读取完整任务范围…');
   taskStatus.classList.add('workspace-task-status');
   taskStatus.setAttribute('role', 'status');
@@ -720,7 +777,7 @@ function workspaceOverview() {
 
   // Issue Auto-Development Progress Section (#1215)
   const issueSection = element('section', '', 'workbench-issue-section');
-  issueSection.hidden = viewMode !== 'issues';
+  issueSection.hidden = !isIssuesView;
   issueSection.append(element('h2', 'Issue 进展', 'sr-only'));
   const issuePills = element('nav', '', 'workspace-metrics workbench-filter-pills');
   issuePills.setAttribute('aria-label', 'Issue 自动开发状态范围');
@@ -730,7 +787,7 @@ function workspaceOverview() {
     const a = element('a', '', 'workbench-filter-pill');
     a.href = issueAddress(key, 0);
     a.dataset.issueGroup = key;
-    if (viewMode === 'issues' && (key === group || (key === 'needs_human' && inNeedsHumanGroup))) a.setAttribute('aria-current', 'page');
+    if (isIssuesView && (key === group || (key === 'needs_human' && inNeedsHumanGroup))) a.setAttribute('aria-current', 'page');
     const count = element('strong', '—');
     a.append(element('span', caption), count);
     issueCounts.set(key, count);
@@ -739,12 +796,12 @@ function workspaceOverview() {
 
   const issueSubPills = element('nav', '', 'workbench-issue-subpills');
   issueSubPills.setAttribute('aria-label', '不可开发原因细分');
-  issueSubPills.hidden = !(viewMode === 'issues' && inNeedsHumanGroup);
+  issueSubPills.hidden = !(isIssuesView && inNeedsHumanGroup);
   for (const [key, caption] of workspaceIssueSubGroups) {
     const a = element('a', '', 'workbench-filter-pill workbench-sub-pill');
     a.href = issueAddress(key, 0);
     a.dataset.issueGroup = key;
-    if (viewMode === 'issues' && key === group) a.setAttribute('aria-current', 'page');
+    if (isIssuesView && key === group) a.setAttribute('aria-current', 'page');
     const count = element('strong', '—');
     a.append(element('span', caption), count);
     issueCounts.set(key, count);
@@ -801,7 +858,7 @@ function workspaceOverview() {
 
   // Pull Request Progress Section (#1222)
   const prSection = element('section', '', 'workbench-pr-section');
-  prSection.hidden = viewMode !== 'prs';
+  prSection.hidden = !isPrsView;
   prSection.append(element('h2', 'PR 进展', 'sr-only'));
   const prPills = element('nav', '', 'workspace-metrics workbench-filter-pills');
   prPills.setAttribute('aria-label', 'PR 进展状态范围');
@@ -810,15 +867,22 @@ function workspaceOverview() {
     const a = element('a', '', 'workbench-filter-pill');
     a.href = prAddress(key, 0);
     a.dataset.prGroup = key;
-    if (viewMode === 'prs' && key === group) a.setAttribute('aria-current', 'page');
+    if (isPrsView && key === group) a.setAttribute('aria-current', 'page');
     const count = element('strong', '—');
     a.append(element('span', caption), count);
     prCounts.set(key, count);
     prPills.append(a);
   }
 
+  const initialPrFilter = (() => {
+    const qIdx = String(location.hash || '').indexOf('?');
+    if (qIdx < 0) return '';
+    return new URLSearchParams(String(location.hash).slice(qIdx + 1)).get('filter') || '';
+  })();
   let prSearchQuery = '';
   let prBotOnly = false;
+  let prHighRiskStaleOnly = isPrsView && initialPrFilter === 'high_risk_stale';
+  let prConflictedOnly = isPrsView && initialPrFilter === 'conflicted';
   let prIncludeClosed = false;
   let prSearchTimer = null;
   const prSearchInput = element('input', '', 'workbench-task-search');
@@ -833,6 +897,28 @@ function workspaceOverview() {
       void loadPrs();
     }, 180);
   });
+
+  const prHighRiskCount = element('strong', '0');
+  const prHighRiskBtn = button('', () => {
+    prHighRiskStaleOnly = !prHighRiskStaleOnly;
+    prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
+    prSignature = '';
+    void loadPrs();
+  }, 'quiet workbench-filter-pill');
+  prHighRiskBtn.dataset.prFilter = 'high_risk_stale';
+  prHighRiskBtn.setAttribute('aria-pressed', String(prHighRiskStaleOnly));
+  prHighRiskBtn.append(element('span', '高风险超 24h'), prHighRiskCount);
+
+  const prConflictCount = element('strong', '0');
+  const prConflictBtn = button('', () => {
+    prConflictedOnly = !prConflictedOnly;
+    prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
+    prSignature = '';
+    void loadPrs();
+  }, 'quiet workbench-filter-pill');
+  prConflictBtn.dataset.prFilter = 'conflicted';
+  prConflictBtn.setAttribute('aria-pressed', String(prConflictedOnly));
+  prConflictBtn.append(element('span', '有冲突'), prConflictCount);
 
   const prBotLabel = element('label', '', 'workbench-issue-closed-check');
   const prBotCheck = document.createElement('input');
@@ -857,7 +943,7 @@ function workspaceOverview() {
   prClosedLabel.append(prClosedCheck, document.createTextNode('含已关闭'));
 
   const prControls = element('div', '', 'workbench-issue-controls');
-  prControls.append(prSearchInput, prBotLabel, prClosedLabel);
+  prControls.append(prSearchInput, prHighRiskBtn, prConflictBtn, prBotLabel, prClosedLabel);
 
   const prToolbar = element('div', '', 'workbench-task-toolbar');
   prToolbar.append(prPills, prControls);
@@ -883,22 +969,27 @@ function workspaceOverview() {
   healthStatus.className = 'muted workspace-health-status';
   healthStatus.setAttribute('role', 'status');
   const quickLinks = element('div', '', 'workbench-quick-links');
-  quickLinks.append(
-    element('a', '角色与并发配置 →', 'workbench-quick-link'),
-    element('a', '待处理中心 →', 'workbench-quick-link'),
-    element('a', '项目电脑状态 →', 'workbench-quick-link'),
-  );
-  quickLinks.children[0].href = `#/projects/${id}/roles`;
-  quickLinks.children[1].href = consolePageAddress('inbox', id);
-  quickLinks.children[2].href = `#/projects/${id}/machine`;
+  const footerLinkSpec = [
+    ['角色视图 →', `#/projects/${id}/overview/roles`],
+    ['全部任务 →', `#/projects/${id}/overview/tasks`],
+    ['角色与并发配置 →', `#/projects/${id}/roles`],
+    ['待处理中心 →', consolePageAddress('inbox', id)],
+    ['项目电脑状态 →', `#/projects/${id}/machine`],
+  ];
+  for (const [label, href] of footerLinkSpec) {
+    const a = element('a', label, 'workbench-quick-link');
+    a.href = href;
+    quickLinks.append(a);
+  }
   footer.append(healthStatus, quickLinks);
 
   root.append(
-    ...(viewMode === 'summary' ? [summarySection] : []),
-    roleSection,
-    taskSection,
-    ...(viewMode === 'issues' ? [issueSection] : []),
-    ...(viewMode === 'prs' ? [prSection] : []),
+    ...(viewMode === 'workbench' ? [workbenchSection] : []),
+    ...(viewMode === 'health' ? [summarySection] : []),
+    ...(viewMode === 'roles' ? [roleSection] : []),
+    ...(viewMode === 'tasks' ? [taskSection] : []),
+    ...(isIssuesView ? [issueSection] : []),
+    ...(isPrsView ? [prSection] : []),
     footer,
   );
 
@@ -1085,29 +1176,29 @@ function workspaceOverview() {
       issueDetailErrors.set(issueNumber, err);
     } finally {
       issueDetailLoading.delete(issueNumber);
-      if (alive() && viewMode === 'issues') renderIssueListNodes();
+      if (alive() && isIssuesView) renderIssueListNodes();
     }
   }
 
   async function loadIssues() {
     const req = ++issueReqSeq;
-    if (viewMode === 'issues') issueRows.setAttribute('aria-busy', 'true');
+    if (isIssuesView) issueRows.setAttribute('aria-busy', 'true');
     try {
       const effectiveOffset = (issueSearchQuery || issueIncludeClosed) ? 0 : offset;
       const params = new URLSearchParams({
         repository_id: id,
-        status: viewMode === 'issues' ? group : 'all',
-        limit: viewMode === 'issues' ? String(issueSize) : '1',
-        offset: viewMode === 'issues' ? String(effectiveOffset) : '0',
+        status: isIssuesView ? group : 'all',
+        limit: isIssuesView ? String(issueSize) : '1',
+        offset: isIssuesView ? String(effectiveOffset) : '0',
       });
-      if (viewMode === 'issues' && issueIncludeClosed) params.set('include_closed', '1');
-      if (viewMode === 'issues' && issueSearchQuery) params.set('q', issueSearchQuery);
+      if (isIssuesView && issueIncludeClosed) params.set('include_closed', '1');
+      if (isIssuesView && issueSearchQuery) params.set('q', issueSearchQuery);
       const data = await api('/api/board/issues?' + params);
       if (!alive() || req !== issueReqSeq) return;
       lastIssues = data.sampled_at;
       if (!issueSearchQuery && !issueIncludeClosed) issueTotalBadge.textContent = String(data.counts?.all ?? '—');
       for (const [key, count] of issueCounts) count.textContent = String(data.counts?.[key] ?? 0);
-      if (viewMode !== 'issues') return;
+      if (!isIssuesView) return;
 
       issueStatus.classList.remove('view-error');
       issueStatus.setAttribute('role', 'status');
@@ -1140,7 +1231,7 @@ function workspaceOverview() {
     const focusedToggle = prRows.contains(document.activeElement) ? document.activeElement.dataset?.prToggle : null;
     if (!latestPrsList.length) {
       prRows.replaceChildren(consoleState(
-        offset ? '本页已没有 PR' : ((prSearchQuery || prBotOnly) ? '没有匹配筛选条件的 PR' : '当前筛选下没有 PR'),
+        offset ? '本页已没有 PR' : ((prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly) ? '没有匹配筛选条件的 PR' : '当前筛选下没有 PR'),
         offset ? 'PR 状态可能已变化，可返回上一页。' : '这里只统计系统已接收事件或任务关联过的 PR；没有条目不代表仓库没有开放 PR。',
       ));
       return;
@@ -1174,36 +1265,40 @@ function workspaceOverview() {
       prDetailErrors.set(prNumber, err);
     } finally {
       prDetailLoading.delete(prNumber);
-      if (alive() && viewMode === 'prs') renderPrListNodes();
+      if (alive() && isPrsView) renderPrListNodes();
     }
   }
 
   async function loadPrs() {
     const req = ++prReqSeq;
-    if (viewMode === 'prs') prRows.setAttribute('aria-busy', 'true');
+    if (isPrsView) prRows.setAttribute('aria-busy', 'true');
     try {
-      const effectiveOffset = (prSearchQuery || prBotOnly || prIncludeClosed) ? 0 : offset;
+      const effectiveOffset = (prSearchQuery || prBotOnly || prHighRiskStaleOnly || prConflictedOnly || prIncludeClosed) ? 0 : offset;
       const params = new URLSearchParams({
         repository_id: id,
-        status: viewMode === 'prs' ? group : 'all',
-        limit: viewMode === 'prs' ? String(prSize) : '1',
-        offset: viewMode === 'prs' ? String(effectiveOffset) : '0',
+        status: isPrsView ? group : 'all',
+        limit: isPrsView ? String(prSize) : '1',
+        offset: isPrsView ? String(effectiveOffset) : '0',
       });
-      if (viewMode === 'prs' && prBotOnly) params.set('bot_only', '1');
-      if (viewMode === 'prs' && prIncludeClosed) params.set('include_closed', '1');
-      if (viewMode === 'prs' && prSearchQuery) params.set('q', prSearchQuery);
+      if (isPrsView && prBotOnly) params.set('bot_only', '1');
+      if (isPrsView && prHighRiskStaleOnly) params.set('high_risk_stale', '1');
+      if (isPrsView && prConflictedOnly) params.set('conflicted', '1');
+      if (isPrsView && prIncludeClosed) params.set('include_closed', '1');
+      if (isPrsView && prSearchQuery) params.set('q', prSearchQuery);
       const data = await api('/api/board/prs?' + params);
       if (!alive() || req !== prReqSeq) return;
       lastPrs = data.sampled_at;
-      if (!prSearchQuery && !prBotOnly && !prIncludeClosed) prTotalBadge.textContent = String(data.counts?.all ?? '—');
+      if (!prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prTotalBadge.textContent = String(data.counts?.all ?? '—');
       for (const [key, count] of prCounts) count.textContent = String(data.counts?.[key] ?? 0);
-      if (viewMode !== 'prs') return;
+      prHighRiskCount.textContent = String(data.counts?.high_risk_stale ?? 0);
+      prConflictCount.textContent = String(data.counts?.conflicted ?? 0);
+      if (!isPrsView) return;
 
       prStatus.classList.remove('view-error');
       prStatus.setAttribute('role', 'status');
       const total = data.total ?? 0;
       const shown = data.prs?.length ? `显示 ${effectiveOffset + 1}–${effectiveOffset + data.prs.length} 项 · ` : '';
-      prStatus.textContent = `${total} 个 PR · Bot PR ${data.counts?.bot_pr ?? 0} · 需人工 ${data.counts?.needs_attention ?? 0} · ${shown}更新于 ${timestamp(lastPrs)}`;
+      prStatus.textContent = `${total} 个 PR · 高风险超 24h ${data.counts?.high_risk_stale ?? 0} · 有冲突 ${data.counts?.conflicted ?? 0} · Bot PR ${data.counts?.bot_pr ?? 0} · 待检视 ${data.counts?.ready_for_human_review ?? 0} · ${shown}更新于 ${timestamp(lastPrs)}`;
 
       const nextSig = JSON.stringify(data.prs || []);
       if (prSignature !== nextSig || !prRows.childElementCount) {
@@ -1218,7 +1313,7 @@ function workspaceOverview() {
       if (prPaging.dataset.pageKey !== pageKey) {
         prPaging.dataset.pageKey = pageKey; prPaging.replaceChildren();
         if (effectiveOffset) prPaging.append(consoleLink(prAddress(group, Math.max(0, effectiveOffset - prSize)), '上一页'));
-        if (hasNext && !prSearchQuery && !prBotOnly && !prIncludeClosed) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
+        if (hasNext && !prSearchQuery && !prBotOnly && !prHighRiskStaleOnly && !prConflictedOnly && !prIncludeClosed) prPaging.append(consoleLink(prAddress(group, effectiveOffset + prSize), '下一页'));
       }
     } catch (err) {
       if (!alive() || req !== prReqSeq || revoke(err)) return;
@@ -1252,12 +1347,32 @@ function workspaceOverview() {
     statSlots.textContent = `项目并发槽位：${running} / ${slots}`;
   };
 
-  const publicBoard = viewMode === 'summary'
+  const workbenchCtrl = viewMode === 'workbench' && typeof createCollaborationWorkbenchController === 'function'
+    ? createCollaborationWorkbenchController({
+        repositoryId: id,
+        container: workbenchSection,
+        alive,
+        onRevoke: revoke,
+        onLiveCapacity: applyLiveCapacity,
+        onPendingBadge: n => {
+          if (n > 0) {
+            workbenchPendingBadge.textContent = String(n);
+            workbenchPendingBadge.hidden = false;
+          } else {
+            workbenchPendingBadge.textContent = '';
+            workbenchPendingBadge.hidden = true;
+          }
+        },
+        onCanWriteTasks: writable => { newTaskBtn.hidden = !writable; },
+      })
+    : null;
+
+  const publicBoard = viewMode === 'health'
     ? createOverviewPublicBoard({ repositoryId: id, alive, onRevoke: revoke })
     : null;
   if (publicBoard) root.insertBefore(publicBoard.section, summarySection);
 
-  const summaryCtrl = viewMode === 'summary' && typeof createCaretakingOverviewController === 'function'
+  const summaryCtrl = viewMode === 'health' && typeof createCaretakingOverviewController === 'function'
     ? createCaretakingOverviewController({
         repositoryId: id,
         container: summarySection,
@@ -1282,17 +1397,31 @@ function workspaceOverview() {
     if (!alive() || pending) return;
     pending = true; refresh.disabled = true;
     try {
-      if (viewMode === 'summary' && summaryCtrl) {
+      if (viewMode === 'workbench' && workbenchCtrl) {
         if (!initialLoaded || manual) {
           initialLoaded = true;
-          await Promise.all([summaryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
+          await Promise.all([workbenchCtrl.loadFull(), environment()]);
         } else {
-          // 5s background poll in summary mode strictly hits ONLY GET /api/repositories/:id/overview/status (zero disk JSON IO).
+          // 5s background poll in workbench mode strictly hits ONLY GET /api/repositories/:id/workbench/status.
+          await workbenchCtrl.pollStatus();
+        }
+      } else if (viewMode === 'health' && summaryCtrl) {
+        if (!initialLoaded || manual) {
+          initialLoaded = true;
+          await Promise.all([summaryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), environment()]);
+        } else {
+          // 5s background poll in health mode strictly hits ONLY GET /api/repositories/:id/overview/status (zero disk JSON IO).
           await summaryCtrl.pollStatus();
         }
+      } else if (viewMode === 'objects') {
+        initialLoaded = true;
+        await Promise.all([loadIssues(), loadPrs(), loadRoleBoard(), environment()]);
+      } else if (viewMode === 'roles') {
+        initialLoaded = true;
+        await Promise.all([loadRoleBoard(), environment()]);
       } else {
         initialLoaded = true;
-        await Promise.all([loadRoleBoard(), tasks(), loadIssues(), loadPrs(), environment()]);
+        await Promise.all([tasks(), loadRoleBoard(), environment()]);
       }
     } finally { pending = false; refresh.disabled = false; }
   }

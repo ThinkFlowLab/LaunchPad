@@ -88,6 +88,10 @@ async function start() {
 
   const channelChallenge = /^#\/identity\/feishu\?challenge=([a-f0-9]{48})$/.exec(location.hash)?.[1];
   $('github-login').href = '/auth/github/start' + (channelChallenge ? '?channel_challenge=' + channelChallenge : '');
+  // A group binding deep link (a join card, #21) survives sign-in: restoreSessionReturn() reopens it after the OAuth
+  // callback lands on #/identity. Other addresses are not kept: signing in from a settings page must not drop the next
+  // account on a page it cannot open.
+  $('github-login').addEventListener('click', () => { if (typeof rememberGroupDeepLink === 'function') rememberGroupDeepLink(); });
   const authError = new URLSearchParams(location.search).get('auth_error');
   if (authError) notice('message', identityError(authError), '', 'alert');
   if (typeof syncConsoleShell === 'function') syncConsoleShell();

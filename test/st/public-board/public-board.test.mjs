@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credentialExamples, maskedExamples } from '../../fixtures/public-credentials.mjs';
 import { readFile, readdir, mkdir, stat, writeFile } from 'node:fs/promises';
-import { calendarRuns, publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
+import { calendarRuns, panoramaWorkflows, publicBoardFixture } from '../../fixtures/public-board-fixtures.mjs';
 import { PublicBoards } from '../../../dist/public-board/service.js';
 import { storeGithubPacer } from '../../../dist/github/pacer.js';
 import { installationBucket, record as recordRateLimit } from '../../../dist/github/rate-limits.js';
@@ -46,7 +46,7 @@ test('verified deliveries update both public contracts through the real local co
   assert.equal(snapshot.repository.stars, 1);
   assert.ok(snapshot.sections.ci);
   // Generic data only (#938): no gate verdicts, test reports or coverage, whatever the repository's CI looks like.
-  assert.equal(snapshot.schema_version, 5);
+  assert.equal(snapshot.schema_version, 6);
   assert.deepEqual(Object.keys(snapshot.sections).sort(), ['ci', 'issues', 'ops', 'prs', 'repo', 'scheduled']);
   assert.equal(snapshot.sections.ci.data.gates, undefined);
   assert.equal((await get('/boards/octo/hello/data/history/manifest.json')).status, 200);
@@ -285,7 +285,7 @@ test('collecting again after the upgrade removes what the gate, coverage and E2E
       for (const field of ['tests', 'coverage', 'reports_status']) assert.equal(field in run, false, `${file}: ${field}`);
     }
   }
-  assert.equal((await get('/boards/octo/hello/data/snapshot.json')).data.schema_version, 5);
+  assert.equal((await get('/boards/octo/hello/data/snapshot.json')).data.schema_version, 6);
 });
 
 test('noise events are filtered, cooldown coalesces repeated webhooks, and unchanged shards reuse hard links until credentials rotate', async t => {
@@ -411,4 +411,71 @@ test('built-in public board collection routes through the unified GitHub quota p
   const job = h.store.get('SELECT last_error, next_attempt FROM public_board_jobs');
   assert.equal(job.last_error, 'github_rate_limited');
   assert.ok(job.next_attempt >= resetAt, `expected next_attempt >= resetAt (${resetAt}), got ${job.next_attempt}`);
+});
+
+test('dual-source workflow catalog produces Schema v6 panorama, serves redacted per-workflow shards with hard-link reuse, and prunes obsolete shards', async t => {
+  const { h, boards, state, hook, get, boardOrigin } = await publicBoardFixture(t);
+  panoramaWorkflows(state);
+  // Register a secret and embed it in a Nightly job step name to verify off-thread shard redaction.
+  const leakedSecret = 'super_secret_ci_shard_token_XYZ789';
+  const modelId = 's'.repeat(48);
+  h.store.run(
+    `INSERT INTO models(id,repository_id,api_url,model_name,api_key,version,updated_at) VALUES(?,NULL,'https://api.example','gpt',?,1,?)`,
+    modelId, h.store.secrets.seal({ value: leakedSecret }, `model:${modelId}`), new Date().toISOString(),
+  );
+  state.jobs[9205][1].steps[0].name = `Run scenario suite with ${leakedSecret}`;
+
+  await hook('panorama-first');
+  await boards.drain();
+
+  const snapshot = (await get('/boards/octo/hello/data/snapshot.json')).data;
+  assert.equal(snapshot.schema_version, 6);
+  const ci = snapshot.sections.ci.data;
+  assert.ok(Array.isArray(ci.catalog) && ci.catalog.length >= 7);
+  assert.ok(ci.summary.yaml_parse_errors >= 1, 'invalid YAML file is recorded in yaml_parse_errors without aborting catalog');
+  assert.ok(ci.alerts.some(a => a.type === 'branch_streak' && a.workflow_id === 102 && a.streak === 2));
+  assert.ok(ci.alerts.some(a => a.type === 'disabled_inactivity' && a.workflow_id === 105));
+  assert.ok(ci.topology.edges.some(e => e.kind === 'workflow_call'));
+  assert.ok(ci.topology.edges.some(e => e.kind === 'workflow_run' && e.from === 'wf:102' && e.to === 'wf:103'));
+  assert.equal(ci.workflow_shards['102'], './data/ci/wf-102.json');
+
+  // Static ci-view.js asset and per-workflow shard JSON are served over HTTP with redaction and ETag/304.
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/ci-view.js')).status, 200);
+  const shardRes = await fetch(boardOrigin + '/boards/octo/hello/data/ci/wf-102.json');
+  assert.equal(shardRes.status, 200);
+  const etag = shardRes.headers.get('etag');
+  assert.ok(etag);
+  assert.equal((await fetch(boardOrigin + '/boards/octo/hello/data/ci/wf-102.json', { headers: { 'If-None-Match': etag } })).status, 304);
+  const shard = await shardRes.json();
+  assert.equal(shard.workflow.name, 'Nightly E2E');
+  assert.equal(shard.default_branch_streak.failure_streak, 2);
+  assert.ok(shard.metrics.some(m => m.name === 'pass rate' && m.unit === '%'));
+  assert.ok(!JSON.stringify(shard).includes(leakedSecret), 'secret inside per-workflow shard must be redacted');
+  assert.ok(JSON.stringify(shard).includes('[REDACTED]'));
+
+  // Second collection with a repo-only change (stars) reuses unchanged workflow YAML blobs AND hard-links unchanged wf-*.json!
+  const active1 = h.store.get('SELECT active_path FROM public_board_jobs').active_path;
+  const shard1Stat = await stat(`${active1}/board/data/ci/wf-101.json`);
+  const shard103Stat1 = await stat(`${active1}/board/data/ci/wf-103.json`);
+  const beforeReqs = state.requests.length;
+  state.stars = 42;
+  await hook('panorama-second');
+  await boards.drain();
+  const afterPaths = state.requests.slice(beforeReqs).map(r => r.path);
+  assert.ok(!afterPaths.some(p => /\/contents\/\.github\/workflows\/[^/]+$/.test(p)), `unchanged YAML blobs must not be re-fetched: ${JSON.stringify(afterPaths)}`);
+  const active2 = h.store.get('SELECT active_path FROM public_board_jobs').active_path;
+  assert.notEqual(active2, active1);
+  const shard2Stat = await stat(`${active2}/board/data/ci/wf-101.json`);
+  const shard103Stat2 = await stat(`${active2}/board/data/ci/wf-103.json`);
+  assert.equal(shard2Stat.ino, shard1Stat.ino, 'unchanged per-workflow shard wf-101 must reuse hard link across generations');
+  assert.equal(shard103Stat2.ino, shard103Stat1.ino, 'unchanged downstream shard wf-103 must reuse hard link across generations');
+
+  // Removing a YAML-only workflow prunes its stale shard from the next published generation.
+  const reusableItem = ci.catalog.find(w => w.path === '.github/workflows/_reusable-unit.yml');
+  assert.ok(reusableItem);
+  assert.equal((await get(`/boards/octo/hello/data/ci/wf-${reusableItem.key}.json`)).status, 200);
+  delete state.workflowFiles['_reusable-unit.yml'];
+  await hook('panorama-prune');
+  await boards.drain();
+  assert.equal((await get(`/boards/octo/hello/data/ci/wf-${reusableItem.key}.json`)).status, 404);
 });

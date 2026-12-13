@@ -58,7 +58,7 @@ test('the lifecycle action confirms the shared copy, posts the matching endpoint
   assert.equal(view.open, true);
   assert.deepEqual(view.querySelectorAll('h2').map(node => node.textContent), ['停用 fixture/project-101？']);
   assert.ok(view.querySelectorAll('p').some(node => node.textContent.includes('新 Issue／PR 不再处理；正在执行的任务会中止，虚拟电脑停止，已有数据保留。')));
-  assert.ok(view.querySelectorAll('p').some(node => node.textContent.includes('公开看板的可见性由「项目设置 → 看板」独立控制。')));
+  assert.ok(view.querySelectorAll('p').some(node => node.textContent.includes('公开看板的可见性由「项目设置 → 接入与对外」独立控制。')));
   view.querySelector('form').listeners.submit[0]({ preventDefault() {} });
   await settle();
   assert.equal(view.open, false);
@@ -185,17 +185,22 @@ test('the project overview badge and the basic 项目概况 row use 已停用 wi
   assert.equal(headerAction.textContent, '启用');
 
   const [layout] = page.run('basicSection()');
-  const info = layout.children[0], facts = info.querySelectorAll('.facts');
+  const info = layout.querySelectorAll('.project-overview-strip')[0], facts = info.querySelectorAll('.facts');
   const statusFact = facts.find(list => list.children.some(node => node.textContent === '项目状态'));
   assert.ok(statusFact, '项目概况 keeps its 项目状态 row on the first screen');
   assert.match(textOf(statusFact), /已停用/);
-  const basicAction = statusFact.querySelectorAll('button').find(button => button.dataset.projectLifecycle === 'activate');
-  assert.equal(basicAction.textContent, '启用', 'the short label avoids a second 停用项目 button');
+  assert.equal(statusFact.querySelectorAll('button').length, 0, 'basic 项目概况 does not duplicate the lifecycle button beside the bottom danger card');
 
-  const danger = page.run('adminProjectDangerCard()');
-  assert.match(textOf(danger), /停用会停止新任务/);
+  const danger = page.run('projectDangerCard()');
+  assert.match(textOf(danger), /停用会停止接收新任务/);
   const dangerAction = buttonNamed(danger, '启用项目');
-  assert.equal(dangerAction.dataset.projectLifecycle, 'activate', 'the danger action stays beside the status-row action');
+  assert.equal(dangerAction.dataset.projectLifecycle, 'activate', 'the danger card carries the full 启用项目 action on basic');
+
+  // Non-super-admins see a clear read-only notice on the danger card instead of interactive stop/delete buttons.
+  page.run("me = { id: 'u2', role: 'project_admin', csrf_token: 'csrf' };");
+  const readonlyDanger = page.run('projectDangerCard()');
+  assert.match(textOf(readonlyDanger), /仅由超级管理员执行/);
+  assert.equal(readonlyDanger.querySelectorAll('button').length, 0);
 });
 
 test('project lifecycle wording is 停用 across the console dictionaries and archived delivery outcomes', () => {

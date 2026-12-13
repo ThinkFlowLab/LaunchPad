@@ -1,7 +1,7 @@
 // Global management assistant editor (#1249). Saving sends expected_revision so concurrent edits report a conflict.
 const serviceRoleErrors = { service_role_permissions_fixed: '管理助手固定允许全部能力，实际操作仍受当前用户授权约束。', service_role_revision_conflict: '配置已被其他操作修改，请刷新本页、核对当前配置后重新保存。',
   shared_model_required: '只能选择部署共享模型。', builtin_service_role_required: '管理助手不能停用或删除。',
-  service_role_group_moved: '飞书群聊助手的模型与提示词已统一在「个人设置 → 飞书绑定」的各群绑定中直接配置。' };
+  service_role_group_moved: '飞书群聊助手的模型与提示词已统一在「个人设置 → 我的飞书」的各群绑定中直接配置。' };
 async function serviceRoleRequest(path, method, body) {
   try { return await api(path, method, body); }
   catch (err) {

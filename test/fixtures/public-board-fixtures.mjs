@@ -19,6 +19,7 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
   const defaultBlobSha = createHash('sha1').update(`blob ${defaultBlobBuf.length}\0`).update(defaultBlobBuf).digest('hex');
   const state = { stars: 1, private: false, requests: [], tokens: 0, revoked: 0, fail: false, runs: true,
     extraRuns: [], jobs: {}, checkRuns: {}, artifacts: {}, blobs: {},
+    workflows: null, workflowFiles: null, requiredChecks: null,
     git: {
       commitSha: 'a'.repeat(40),
       treeSha: 'b'.repeat(40),
@@ -53,7 +54,55 @@ export async function publicBoardFixture(t, collector, options = {}, extraServer
     if (path.startsWith('/blob/') && state.blobs[path.slice(6)]) { res.writeHead(200, { 'Content-Type': 'application/zip' }); return res.end(state.blobs[path.slice(6)]); }
     if (path.endsWith('/jobs')) return send(200, { jobs: state.jobs[runOf] || [] });
     if (path.endsWith('/artifacts')) return send(200, { total_count: (state.artifacts[runOf] || []).length, artifacts: state.artifacts[runOf] || [] });
-    if (path.endsWith('/actions/workflows')) return send(200, { workflows: [] });
+    if (path.endsWith('/actions/workflows')) {
+      if (Array.isArray(state.workflows)) return send(200, { workflows: state.workflows });
+      const runs = [...(state.runs ? [{ workflow_id: 12, name: 'CI' }] : []), ...state.extraRuns];
+      const byId = new Map();
+      for (const r of runs) {
+        if (r.workflow_id != null && !byId.has(r.workflow_id)) {
+          byId.set(r.workflow_id, {
+            id: r.workflow_id,
+            name: r.name || `Workflow #${r.workflow_id}`,
+            path: `.github/workflows/wf-${r.workflow_id}.yml`,
+            state: 'active',
+            html_url: `https://github.com/octo/hello/actions/workflows/wf-${r.workflow_id}.yml`,
+          });
+        }
+      }
+      return send(200, { workflows: [...byId.values()] });
+    }
+    if (path.endsWith('/contents/.github/workflows')) {
+      if (!state.workflowFiles || typeof state.workflowFiles !== 'object') return send(404, { message: 'Not Found' });
+      const entries = Object.entries(state.workflowFiles).map(([name, content]) => {
+        const buf = Buffer.from(String(content), 'utf8');
+        const sha = createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+        return {
+          name,
+          path: `.github/workflows/${name}`,
+          sha,
+          type: 'file',
+          html_url: `https://github.com/octo/hello/blob/main/.github/workflows/${name}`,
+        };
+      });
+      return send(200, entries);
+    }
+    const wfFileMatch = /\/contents\/\.github\/workflows\/([^/]+)$/.exec(path);
+    if (wfFileMatch && state.workflowFiles && Object.hasOwn(state.workflowFiles, decodeURIComponent(wfFileMatch[1]))) {
+      const name = decodeURIComponent(wfFileMatch[1]);
+      const content = String(state.workflowFiles[name]);
+      const accept = String(req.headers.accept || '');
+      if (accept.includes('raw')) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(content);
+      }
+      const buf = Buffer.from(content, 'utf8');
+      const sha = createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+      return send(200, { name, path: `.github/workflows/${name}`, sha, encoding: 'base64', content: buf.toString('base64') });
+    }
+    if (path.endsWith('/protection/required_status_checks')) {
+      if (Array.isArray(state.requiredChecks)) return send(200, { contexts: state.requiredChecks });
+      return send(404, { message: 'Branch not protected' });
+    }
     if (path.endsWith('/actions/artifacts')) return send(200, { total_count: 0, artifacts: [] });
     if (path.endsWith('/issues') || path.endsWith('/pulls') || path.endsWith('/contributors') || path.endsWith('/releases') || path.endsWith('/branches') || path.endsWith('/commits')) return send(200, []);
     if (state.git) {
@@ -144,4 +193,156 @@ export function calendarRuns(state) {
     run(8111, 'workflow_call', 'Build', 350, { status: 'in_progress', conclusion: null }),
   );
   return new Date(midnight + offset).toISOString().slice(0, 10);
+}
+
+// Multi-workflow fixture matching the CI Panorama & Single Workflow design:
+// required gate, reusable workflow_call, failing Nightly E2E with metrics + aligned downstream workflow_run,
+// idle Docs Preview, disabled_inactivity Stale Check, disabled_manually Legacy Bench, and one invalid YAML file.
+export function panoramaWorkflows(state) {
+  state.runs = false;
+  state.requiredChecks = ['unit', 'CodeQL'];
+  state.workflows = [
+    { id: 101, name: 'CI Checks', path: '.github/workflows/checks.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/checks.yml' },
+    { id: 102, name: 'Nightly E2E', path: '.github/workflows/nightly.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/nightly.yml' },
+    { id: 103, name: 'Publish Report', path: '.github/workflows/publish-report.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/publish-report.yml' },
+    { id: 104, name: 'Docs Preview', path: '.github/workflows/docs.yml', state: 'active', html_url: 'https://github.com/octo/hello/actions/workflows/docs.yml' },
+    { id: 105, name: 'Stale Check', path: '.github/workflows/stale.yml', state: 'disabled_inactivity', html_url: 'https://github.com/octo/hello/actions/workflows/stale.yml' },
+    { id: 106, name: 'Legacy Bench', path: '.github/workflows/legacy.yml', state: 'disabled_manually', html_url: 'https://github.com/octo/hello/actions/workflows/legacy.yml' },
+  ];
+  state.workflowFiles = {
+    'checks.yml': `name: CI Checks
+on:
+  pull_request:
+    branches: [main, release/*]
+  merge_group:
+  push:
+    branches: [main]
+jobs:
+  unit:
+    uses: ./.github/workflows/_reusable-unit.yml
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`,
+    'nightly.yml': `name: Nightly E2E
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+jobs:
+  unit-regression:
+    uses: ./.github/workflows/_reusable-unit.yml
+  e2e-real-scenarios:
+    name: e2e-real-scenarios
+    needs: unit-regression
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo e2e
+`,
+    'publish-report.yml': `name: Publish Report
+on:
+  workflow_run:
+    workflows: ['Nightly E2E']
+    types: [completed]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo publish
+`,
+    'docs.yml': `name: Docs Preview
+on:
+  pull_request:
+    paths: ['docs/**']
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo docs
+`,
+    '_reusable-unit.yml': `name: _reusable-unit.yml
+on:
+  workflow_call:
+jobs:
+  run-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm test
+`,
+    'stale.yml': `name: Stale Check
+on:
+  schedule:
+    - cron: '0 0 * * *'
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo stale
+`,
+    'legacy.yml': `name: Legacy Bench
+on:
+  workflow_dispatch:
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo bench
+`,
+    'broken.yml': 'name: Broken\non: [push\n  invalid: : yaml',
+  };
+
+  const day = 86400_000;
+  const iso = (daysAgo, hourOffset = 0, durSec = 0) => new Date(Date.now() - daysAgo * day + hourOffset * 3600_000 + durSec * 1000).toISOString();
+  const makeRun = (id, wfId, name, event, branch, conclusion, daysAgo, durSec, extra = {}) => {
+    const { actorLogin = 'octocat', ...rest } = extra;
+    return {
+      id, workflow_id: wfId, name, event, head_branch: branch, head_sha: `${id}${'a'.repeat(40)}`.slice(0, 40),
+      run_attempt: 1, status: 'completed', conclusion,
+      created_at: iso(daysAgo, 0, 0), run_started_at: iso(daysAgo, 0, 0), updated_at: iso(daysAgo, 0, durSec),
+      html_url: `https://github.com/octo/hello/actions/runs/${id}`, actor: { login: actorLogin },
+      pull_requests: [], ...rest,
+    };
+  };
+
+  // CI Checks: green on main (must NOT wash out Nightly E2E's 2-run streak!)
+  for (let d = 5; d >= 0; d -= 1) {
+    const id = 9100 + d;
+    state.extraRuns.push(makeRun(id, 101, 'CI Checks', d % 2 === 0 ? 'pull_request' : 'push', 'main', 'success', d, 480));
+    state.jobs[id] = [
+      { name: 'unit', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 260), steps: [] },
+      { name: 'CodeQL', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 480), steps: [] },
+    ];
+  }
+
+  // Nightly E2E: 4 passing days then 2 consecutive failures on main + 1 passing manual run on release/2.0
+  for (let d = 5; d >= 0; d -= 1) {
+    const id = 9200 + (5 - d);
+    const suite = 9600 + (5 - d);
+    const failed = d <= 1;
+    state.extraRuns.push(makeRun(id, 102, 'Nightly E2E', 'schedule', 'main', failed ? 'failure' : 'success', d, 2400 - d * 60, { check_suite_id: suite }));
+    const passRate = failed ? 79.5 : 95.2;
+    state.checkRuns[suite] = [{
+      id: suite,
+      name: 'e2e-summary',
+      output: { summary: `| pass rate | tests | fail |\n|---|---|---|\n| ${passRate}% | 1200 | ${failed ? 24 : 0} |` },
+    }];
+    state.jobs[id] = [
+      { name: 'unit-regression', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 240), steps: [] },
+      { name: 'e2e-real-scenarios', status: 'completed', conclusion: failed ? 'failure' : 'success', started_at: iso(d, 0, 240), completed_at: iso(d, 0, 2100), steps: failed ? [{ name: 'Run scenario suite', conclusion: 'failure' }] : [] },
+    ];
+  }
+  state.extraRuns.push(makeRun(9290, 102, 'Nightly E2E', 'workflow_dispatch', 'release/2.0', 'success', 2, 2100, { actorLogin: 'maintainer' }));
+  state.jobs[9290] = [
+    { name: 'unit-regression', status: 'completed', conclusion: 'success', started_at: iso(2, 0, 0), completed_at: iso(2, 0, 220), steps: [] },
+    { name: 'e2e-real-scenarios', status: 'completed', conclusion: 'success', started_at: iso(2, 0, 220), completed_at: iso(2, 0, 2100), steps: [] },
+  ];
+
+  // Publish Report: downstream workflow_run aligned on same days
+  for (let d = 5; d >= 0; d -= 1) {
+    const id = 9300 + (5 - d);
+    state.extraRuns.push(makeRun(id, 103, 'Publish Report', 'workflow_run', 'main', 'success', d, 65));
+    state.jobs[id] = [{ name: 'publish', status: 'completed', conclusion: 'success', started_at: iso(d, 0, 0), completed_at: iso(d, 0, 65), steps: [] }];
+  }
 }

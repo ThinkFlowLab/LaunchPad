@@ -48,7 +48,7 @@ async function renderFeishuBindingsPage(panel, current) {
   let openPersonalCreator = () => {};
   const createPersonalBtn = button('创建个人绑定', () => openPersonalCreator(), activePersonal.length ? 'quiet' : '');
   personalActions.append(createPersonalBtn);
-  if (data.can_manage_applications) personalActions.append(channelLink('#/identity/feishu-apps', '连接或管理本组织的飞书应用', 'button-link quiet'));
+  if (data.can_manage_applications) personalActions.append(channelLink('#/settings/feishu', '管理飞书应用接入', 'button-link quiet'));
   personalHead.append(element('h2', '飞书身份绑定'), personalActions);
   personalSection.append(personalHead,
     note('将本人的飞书账号关联到当前平台账户（本地账户和 GitHub 登录均可使用）。私聊使用管理助手并按当前账户实际获准的项目权限执行，绑定本身不会增加仓库权限。'));
@@ -362,8 +362,33 @@ async function renderFeishuGroupEditorView(panel, current, targetChatId, preload
     if (!current()) return;
     if (targetChatId) {
       if (!groupData.bindings.some(b => b.chat_id === targetChatId)) {
-        panel.replaceChildren(back, consoleState('无法打开群绑定', '群绑定不存在，或你没有查看权限。'));
-        return;
+        // A join-card link points at one group that has no binding yet (#21). Resolve exactly that group: the answer is
+        // either this group or a reason, never a list of other groups the reader may configure.
+        panel.replaceChildren(back, consoleState('正在核验飞书群成员', '正在从飞书核对你和机器人是否都在这个群。', { tone: 'loading' }));
+        try {
+          const single = await api('/api/channels/service-bindings/candidates?chat=' + encodeURIComponent(targetChatId));
+          if (!current()) return;
+          chats = single.chats;
+          if (!chats.length) {
+            const hint = single.status === 'binding_required' ? '请先在「飞书身份绑定」完成这个机器人的个人飞书绑定，再回到本页继续。'
+              : single.status === 'scope_required' ? '请联系管理员，为你开通这个群所属组织或目标仓库的配置权限。'
+              : '你和机器人都需要在这个群里，才能创建群绑定。确认后刷新本页重试。';
+            panel.replaceChildren(back, consoleState('无法为此群创建绑定', hint, { retry, retryLabel: '重新核验群成员' }));
+            return;
+          }
+        } catch (err) {
+          if (!current()) return;
+          if (err.code === 'channel_service_binding_exists') {
+            // Someone saved the binding between the list read and this link: open the saved configuration instead.
+            const fresh = await api('/api/channels/service-bindings').catch(() => null);
+            if (!current()) return;
+            if (fresh?.bindings.some(b => b.chat_id === targetChatId)) groupData = fresh;
+            else { panel.replaceChildren(back, consoleState('无法打开群绑定', '这个群已经有群绑定，但你没有查看权限。', { tone: 'error' })); return; }
+          } else {
+            panel.replaceChildren(back, consoleState('无法为此群创建绑定', groupLinkErrorText(err), { tone: 'error', retry, retryLabel: '重新核验群成员' }));
+            return;
+          }
+        }
       }
     } else {
       panel.replaceChildren(back, consoleState('正在核验飞书群成员', '正在从飞书查找你可以绑定的群。', { tone: 'loading' }));
@@ -401,6 +426,33 @@ async function renderFeishuGroupEditorView(panel, current, targetChatId, preload
     { tone: 'error', retry, retryLabel: '重新核验群成员' })] : []), editorCard);
 }
 
+// A join-card link resolves one group (#21): every refusal names what is missing for that group, and never other groups.
+function groupLinkErrorText(err) {
+  switch (err.code) {
+    case 'channel_chat_not_found': case 'channel_service_binding_forbidden':
+      return '这个群不存在，或你没有查看权限。链接只定位待配置的群；转发来的链接需要群内维护人自己的账号重新打开进群卡片。';
+    case 'channel_employee_member_required':
+      return '你当前不在这个群中。请让群管理员把你加入群后刷新本页，或由群内已绑定的维护人完成绑定。';
+    case 'channel_bot_not_in_chat':
+      return '机器人当前不在这个群中。请重新把机器人拉入群，再打开进群卡片。';
+    case 'channel_employee_source_inactive':
+      return '飞书应用已停用、机器人已移出或群已归档，暂时无法配置。';
+    case 'external_binding_required':
+      return '请先在「飞书身份绑定」完成这个机器人的个人飞书绑定，再回到本页继续为这个群配置。';
+    case 'capability_forbidden':
+      return '你在该群所属组织没有配置权限（config.write）。请让对该组织有配置权限的维护人来完成绑定。';
+    case 'channel_service_binding_group_required':
+      return '这个会话不是群聊，不能创建群绑定。';
+    case 'channel_configuration_changed':
+      return '群或飞书应用刚刚发生变化，请刷新本页重试。';
+    case 'channel_audience_permission_required':
+      return '飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「全局设置 → 飞书连接」开通 im:chat.members:read 并发布新版本后重试。';
+    case 'channel_audience_unverified':
+      return '飞书未返回完整群成员列表。请联系群管理员检查成员可见范围后重试。';
+    default:
+      return readErrorText(err);
+  }
+}
 function groupCandidateHints(errors) {
   const hints = [];
   if (errors.has('channel_audience_permission_required'))
@@ -419,7 +471,7 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_employee_project_inactive: '项目已停用。', channel_employee_disabled: '旧群员工授权已停用。',
   channel_employee_sync_paused: '群授权或受众待核验，历史同步已暂停。', channel_bot_not_in_chat: '机器人当前不在这个群中。',
   channel_audience_unverified: '平台未提供完整成员范围，暂时无法核验。', channel_history_forbidden: '需要该群助手的负责人，或在其全部项目范围内有配置权限。',
-  channel_audience_permission_required: '飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「全局设置 → 飞书连接」查看缺少的权限，为应用开通 im:chat.members:read 并发布新版本后再保存。',
+  channel_audience_permission_required: '飞书应用还没有读取群成员的权限，无法核验你是否在群中。请超级管理员在「系统设置 → 飞书接入」查看缺少的权限，为应用开通 im:chat.members:read 并发布新版本后再保存。',
   channel_revision_conflict: '这个群的配置已被其他人修改，请刷新本页后重新保存。', service_role_unavailable: '本群的历史配置已失效，请重新保存群配置。', service_role_not_bindable: '管理助手不能绑定到群聊。',
   channel_service_scope_paused: '配置人在全部所选仓库的权限都已变化，助手暂停。', channel_service_binding_disabled: '群聊助手已停用。',
   schedule_destination_binding_required: '这个群没有启用的群聊助手绑定。',
@@ -436,5 +488,5 @@ const employeeErrors = { channel_employee_revalidation_required: '群成员正�
   channel_service_ssh_target_unverified: '仅支持勾选已通过连接验证的密钥认证 SSH 主机，请先在 SSH 远程主机页完成验证。',
   shared_model_required: '绑定整个组织时只能选择部署共享模型。',
   model_not_found: '所选模型已不存在，请刷新本页重新选择。',
-  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「全局设置 → 管理助手」中选择。' };
+  service_role_model_not_configured: '管理助手尚未配置模型，请超级管理员在「系统设置 → 平台助手与记忆」中选择。' };
 const employeeError = value => Object.entries(employeeErrors).find(([key]) => String(value).includes(key))?.[1] || String(value);

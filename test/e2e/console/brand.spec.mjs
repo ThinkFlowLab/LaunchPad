@@ -23,7 +23,7 @@ test('浏览器标题与页头品牌在登录页和管理控制台都是 launchp
     // The console route keeps the same title and brand; the name is not only on the login page.
     // #737: the console page names itself in front of the brand, so a tab reads as the page it belongs to. A first
     // sign-in with no robot account lands on the access wizard, which is a global-settings page.
-    await expect(page).toHaveTitle('全局设置 · ' + brand + ' 管理');
+    await expect(page).toHaveTitle('系统设置 · ' + brand + ' 管理');
     await expect(page.locator('#console-sidebar .console-sidebar-brand strong')).toHaveText(brand);
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }
@@ -41,7 +41,7 @@ test('外部执行端复制的接入说明用 launchpad 指代本项目', async 
     await page.getByRole('button', { name: '登录', exact: true }).click();
     await expect(page.getByRole('button', { name: '退出登录', exact: true })).toBeVisible();
     await consoleNavigate(page, '外部执行端');
-    const guide = page.locator('#external-panel .external-guide');
+    const guide = page.locator('#settings-panel .external-guide');
     await guide.locator(':scope > summary').click();
     await guide.getByRole('combobox', { name: '复制指令所用客户端', exact: true }).selectOption(a.client.id);
     await guide.getByRole('button', { name: '复制给我的 AI agent', exact: true }).click();

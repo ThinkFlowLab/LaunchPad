@@ -433,7 +433,9 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   const globalBound101 = seedVerifiedSshTarget(f.h.store, { alias: 'shared-box', ownerProject: null, host: '198.51.100.77', port: 2299 });
   const globalUnbound = seedVerifiedSshTarget(f.h.store, { alias: 'secret-global', ownerProject: null, host: '198.51.100.88', port: 2288 });
   const proj101 = seedVerifiedSshTarget(f.h.store, { alias: 'web-1', ownerProject: '101', host: '198.51.100.11', port: 2211 });
-  const proj102 = seedVerifiedSshTarget(f.h.store, { alias: 'web-1', ownerProject: '102', host: '198.51.100.22', port: 2222 });
+  const proj102 = seedVerifiedSshTarget(f.h.store, {
+    id: '2222'.padEnd(48, 'a'), alias: 'web-1', ownerProject: '102', host: '198.51.100.22', port: 2222,
+  });
   const unverified101 = seedVerifiedSshTarget(f.h.store, { alias: 'unverified-1', ownerProject: '101', verified: 0 });
   bindGlobalTarget(f.h.store, globalBound101.id, '101');
 
@@ -446,14 +448,43 @@ test('Feishu group bindings enforce SSH toggle (default off), strict allowlist v
   assert.deepEqual(initialBinding.ssh_targets, []);
   assert.equal(initialBinding.ssh_unavailable_count, 0);
 
-  // list() exposes ONLY verified targets within configurable projects and NEVER leaks real IP/port/key.
-  const rawListText = JSON.stringify(initialList.ssh_targets);
-  assert.doesNotMatch(rawListText, /198\.51\.100\.|2299|2288|2211|2222|PRIVATE KEY/);
-  assert.deepEqual(
-    initialList.ssh_targets.map(item => item.effective_alias),
-    ['acme__one--web-1', 'acme__two--web-1', 'shared-box'],
-  );
-  assert.ok(!initialList.ssh_targets.some(item => item.id === globalUnbound.id || item.id === unverified101.id));
+  // The opaque target ID can contain the port digits. Compare the exact public
+  // metadata so extra fields or leaked values still fail the assertion.
+  assert.deepEqual(initialList.ssh_targets, [
+    {
+      id: proj101.id,
+      alias: 'web-1',
+      effective_alias: 'acme__one--web-1',
+      scope: 'project',
+      owner_project: '101',
+      owner_project_name: 'Acme/One',
+      has_jump: false,
+      project_ids: ['101'],
+      project_names: ['Acme/One'],
+    },
+    {
+      id: proj102.id,
+      alias: 'web-1',
+      effective_alias: 'acme__two--web-1',
+      scope: 'project',
+      owner_project: '102',
+      owner_project_name: 'Acme/Two',
+      has_jump: false,
+      project_ids: ['102'],
+      project_names: ['Acme/Two'],
+    },
+    {
+      id: globalBound101.id,
+      alias: 'shared-box',
+      effective_alias: 'shared-box',
+      scope: 'global',
+      owner_project: null,
+      owner_project_name: null,
+      has_jump: false,
+      project_ids: ['101'],
+      project_names: ['Acme/One'],
+    },
+  ]);
 
   // Verify upgrade fence byte-compatibility using an independent pre-#1436 digest computed from raw SQLite rows.
   const rawChat = f.h.store.get('SELECT context_revision FROM channel_chats WHERE id=?', chat.id);

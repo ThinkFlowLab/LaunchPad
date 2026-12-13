@@ -20,7 +20,7 @@ const boardExtensionErrorHints = {
   board_extension_revision_conflict: '该自定义静态标签已被其他人或管理助手更新（版本已变化），请刷新后重试。',
   board_extension_run_not_found: '指定的构建运行记录不存在。',
   board_extension_run_in_progress: '该静态标签当前已有正式发布任务正在执行，请稍后再试。',
-  board_origin_required: '启用或发布自定义静态标签前，须先在「全局设置 → 公网与外部接入」配置并验证独立公开看板域名。',
+  board_origin_required: '启用或发布自定义静态标签前，须先在「系统设置 → 公网与外部接入」配置并验证独立公开看板域名。',
   board_github_read_requires_github_app: '签发单仓只读 GitHub 令牌仅支持 GitHub App 接入的仓库。',
   board_extension_secret_in_source: '检测到构建命令包含疑似密钥、私钥或预签名 URL，已拦截保存；请改用项目密钥环境并通过 bot-secret 读取。',
   board_extension_output_limit_super_admin_only: '项目管理员的输出体积上限为 50 MiB；如需提高至 200 MiB 请联系超级管理员调整。',
@@ -538,7 +538,7 @@ function projectBoardStaticTabsSection(ctx) {
     box.append(headRow);
 
     if (!hasIndependentOrigin) {
-      box.append(note('当前未配置独立公开看板域名：可先以「停用」状态创建并试跑（Dry-run）静态标签；启用与公开发布须先在「全局设置 → 公网与外部接入」配置并验证独立公开看板域名。'));
+      box.append(note('当前未配置独立公开看板域名：可先以「停用」状态创建并试跑（Dry-run）静态标签；启用与公开发布须先在「系统设置 → 公网与外部接入」配置并验证独立公开看板域名。'));
     }
     if (flashText) {
       const p = element('p', flashText, 'view-success flash');

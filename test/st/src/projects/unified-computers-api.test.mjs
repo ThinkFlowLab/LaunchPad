@@ -222,7 +222,7 @@ test('management assistant queries and commands enforce tiered permissions for g
   assert.equal(memberEnv.global_defaults.env, undefined);
   assert.equal(memberEnv.env.GLOBAL_FLAG, undefined, 'merged global env values must not leak in top-level computer.env for non-super actors');
 
-  // Super admin resource/egress edits return the super-admin compute tab; software-only edits still point to machine.
+  // Super admin and project admin environment edits all point to unified #/projects/:id/machine.
   const envBeforeSuper = await mgmt.query(superActor, { operation: 'get_environment', target: { project_id: '101' }, arguments: {} });
   const superResourceCfg = await mgmt.submit(superActor, {
     operation: 'environment.configure',
@@ -234,7 +234,7 @@ test('management assistant queries and commands enforce tiered permissions for g
     source_message: 'm6',
   });
   assert.equal(superResourceCfg.state, 'succeeded');
-  assert.equal(superResourceCfg.result.configuration_url, '#/projects/101/admin?tab=compute');
+  assert.equal(superResourceCfg.result.configuration_url, '#/projects/101/machine');
 
   const envBeforeSoft = await mgmt.query(superActor, { operation: 'get_environment', target: { project_id: '101' }, arguments: {} });
   const superSoftCfg = await mgmt.submit(superActor, {

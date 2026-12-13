@@ -75,59 +75,231 @@ function machineConfigField(label, control, name, pc, own, unread) {
   return wrap;
 }
 
-// Concise read-only list of verified SSH aliases on ordinary project pages (hidden when no verified alias exists; zero admin controls).
-function projectSshAliasesSummaryCard(projectId) {
-  const target = current, token = typeof renderToken === 'number' ? renderToken : 0;
-  const section = card('可用 SSH 远程主机');
-  section.dataset.testid = 'machine-ssh-readonly-summary';
-  section.hidden = true;
-  const bodyHost = element('div', '');
-  section.append(bodyHost);
-  const live = () => current === target && (typeof renderToken !== 'number' || renderToken === token) && section.isConnected !== false;
-  api(`/api/repositories/${encodeURIComponent(projectId)}/ssh-targets`).then(data => {
-    if (!live()) return;
-    const rows = (Array.isArray(data?.targets) ? data.targets : []).filter(row => row?.verified === true);
-    if (!rows.length) return;
-    section.hidden = false;
-    const { table, body } = projectTable(['别名', '范围', '验证状态', '通道'], '可用 SSH 远程主机');
-    table.classList.add('ssh-target-table', 'ssh-target-table-summary');
-    for (const row of rows) {
-      const tr = document.createElement('tr');
-      tr.dataset.sshId = row.id;
-      tr.dataset.sshAlias = row.alias;
-      tableCell(tr, '别名', element('strong', row.alias));
-      tableCell(tr, '范围', note(row.owner_project ? '项目专属' : '全局绑定'));
-      tableCell(tr, '验证状态', sshTargetStatusCell(row));
-      tableCell(tr, '通道', sshTargetChannelCell(row));
-      body.append(tr);
-    }
-    bodyHost.replaceChildren(
-      note('任务内可直接使用下方已验证的别名连接 ssh / scp / sftp / rsync（真实地址与密钥由控制面托管）。'),
-      table,
-    );
-  }).catch(() => {});
-  return section;
-}
-
 function machineSection() {
   const id = String(current.id);
-  const activeTab = projectQueryParams().get('tab') === 'secrets' ? 'secrets' : 'computer';
+  const rawTab = projectQueryParams().get('tab') || '';
+  const activeTab = ['build', 'secrets', 'ssh'].includes(rawTab) ? rawTab : 'computer';
   const tabs = projectSubTabs('运行环境页签', [
-    { key: 'computer', label: '电脑与构建', href: `#/projects/${id}/machine`, testId: 'machine-tab-computer' },
+    { key: 'computer', label: '电脑与资源', href: `#/projects/${id}/machine`, testId: 'machine-tab-computer' },
+    { key: 'build', label: '构建与软件', href: `#/projects/${id}/machine?tab=build`, testId: 'machine-tab-build' },
     { key: 'secrets', label: '环境与密钥', href: `#/projects/${id}/machine?tab=secrets`, testId: 'machine-tab-secrets' },
+    { key: 'ssh', label: 'SSH 主机', href: `#/projects/${id}/machine?tab=ssh`, testId: 'machine-tab-ssh' },
   ], activeTab);
   if (activeTab === 'secrets') return [tabs, ...secretsSection()];
+  if (activeTab === 'ssh') return [tabs, sshTargetsCard(id, isSuperAdminUser())];
+  if (activeTab === 'build') return [tabs, ...machineBuildTab()];
+  return [tabs, ...machineComputerTab()];
+}
 
-  const { environment } = current, pc = environment?.environment.computer;
+function machineComputerTab() {
+  const { environment } = current, pc = environment?.environment?.computer;
+  const isSuper = isSuperAdminUser();
+  const canConfigure = isSuper || environment?.can_configure === true || current.canConfigure === true;
+  const status = element('div', '', 'status-grid computer-status-grid');
+  status.id = 'machine-status';
+  status.append(...machineStatus());
+  const nodeBinding = nodeBindingCard(isSuper);
+  const projectTools = projectToolsCard(canConfigure);
+  const concurrency = concurrencyForm(canConfigure);
+  const resourceResult = machineResourceOverridesCard(isSuper);
+  const page = element('div', '', 'machine-settings');
+  if (!canConfigure) {
+    page.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，运行环境配置为只读；如需修改请联系项目管理员或超级管理员。'));
+  }
+  page.append(concurrency, resourceResult.card, nodeBinding, projectTools);
+  const barSections = [];
+  if (canConfigure) barSections.push(concurrency);
+  if (resourceResult.editable && resourceResult.form) barSections.push(resourceResult.form);
+  if (barSections.length) {
+    attachUnifiedSettingsBar(page, barSections, {
+      dirty: () => barSections.some(section => !!section.settingDirty?.()),
+      advanced: resourceResult.advanced || null,
+    });
+  }
+  return [status, page];
+}
+
+function machineResourceOverridesCard(isSuper) {
+  const { environment } = current, pc = environment?.environment?.computer;
+  if (!pc) {
+    const fallback = card('容器资源与外网访问');
+    fallback.dataset.testid = 'machine-resource-overrides';
+    fallback.append(
+      note('暂时读不到虚拟电脑规格。连接恢复后可重新读取配置。'),
+      button('重新读取电脑配置', () => reloadProject().catch(error), 'btn-secondary'),
+    );
+    return { card: fallback, editable: false, form: null, advanced: null };
+  }
+  const unread = !current.rules;
+  const effective = current.rules?.computer || pc;
+  const shown = {
+    ...pc,
+    ...effective,
+    network_policy: effective.egress === undefined ? pc.network_policy : effective.egress ? 'internet egress' : 'internal, no egress',
+  };
+  const own = name => current.rules?.computer ? current.rules.computer[name] : pc.inherited?.includes(name) ? undefined : pc[name];
+
+  if (!isSuper) {
+    const section = card('容器资源与外网访问');
+    section.classList.add('machine-config-card');
+    section.dataset.testid = 'machine-resource-overrides';
+    const formatValue = (name, unit) => {
+      const value = own(name) ?? pc[name];
+      const source = own(name) == null ? '跟随系统默认' : '项目覆写';
+      return value == null ? '未知' : `${value} ${unit}（${source}）`;
+    };
+    section.append(
+      facts([
+        ['CPU 上限', formatValue('cpus', '核')],
+        ['内存上限', formatValue('memory_mb', 'MB')],
+        ['进程数上限', formatValue('pids', '个')],
+        ['/tmp 大小', formatValue('tmp_mb', 'MB')],
+        ['网络访问', shown.network_policy === 'internet egress' ? '允许访问外网' : '仅内网（不允许外网）'],
+      ]),
+      consoleReadOnlyBanner('容器资源覆写与外网策略由超级管理员统一维护；如需调整规格或外网权限请联系超级管理员。', { testId: 'machine-resource-readonly' }),
+    );
+    return { card: section, editable: false, form: null, advanced: null };
+  }
+
+  const names = { cpus: 'CPU', memory_mb: '内存', pids: '进程数', tmp_mb: '/tmp', egress: '外网访问' };
+  const configField = (label, control, name) => machineConfigField(label, control, name, pc, own, unread);
+  const resourceGrid = element('div', '', 'field-grid');
+  resourceGrid.append(
+    configField('CPU（核）', buildMachineResourceControl(pc, own, 'cpus', '0.25'), 'cpus'),
+    configField('内存（MB）', buildMachineResourceControl(pc, own, 'memory_mb', '128'), 'memory_mb'),
+    configField('进程数上限', buildMachineResourceControl(pc, own, 'pids', '1'), 'pids'),
+    configField('/tmp 大小（MB）', buildMachineResourceControl(pc, own, 'tmp_mb', '16'), 'tmp_mb'),
+  );
+  const egressControl = checkbox('egress', shown.network_policy === 'internet egress', '允许访问外网（安装依赖、访问测试地址）');
+
+  const resourceNote = '留空跟随系统默认（系统设置 → 工作电脑与工具）。构建预编译镜像时按此项目的 CPU 与内存上限执行。'
+    + (pc.host_memory_cap_mb != null ? ` 当前宿主机单容器内存安全上限为 ${pc.host_memory_cap_mb} MB（预留 25% 给宿主机与控制面）` : '')
+    + (pc.host_clamped ? `，已将原目标 ${pc.configured_memory_mb} MB 自动收紧至 ${pc.memory_mb} MB 生效。` : pc.host_memory_cap_mb != null ? '。' : '');
+
+  const group = (title, text, ...children) => {
+    const section = element('section', '', 'machine-config-group');
+    section.append(element('h4', title), note(text), ...children);
+    return section;
+  };
+  const fields = element('div', '', 'machine-config-fields');
+  fields.append(
+    group('资源上限', resourceNote, resourceGrid),
+    group('网络访问', '控制项目电脑是否允许访问外网。', configField('网络访问', egressControl, 'egress')),
+  );
+
+  const impact = element('aside', '', 'machine-config-impact'), draft = element('p', '', 'machine-config-draft');
+  draft.setAttribute('role', 'status');
+  impact.append(
+    element('h4', '保存影响'),
+    draft,
+    note('保存后将按新的资源上限或外网策略更新项目电脑；工作卷、笔记与代次保留。'),
+  );
+  if (pc.resources_pending) impact.append(note('系统默认已变化，电脑等待空闲后重建。'));
+
+  const layout = element('div', '', 'machine-config-layout');
+  layout.append(fields, impact);
+  const nodes = [
+    note(unread ? '暂时读不到已保存的机器配置，目前显示电脑报告的值。' : '留空某项即恢复继承系统默认；仅保存与当前已保存覆写不同的字段。'),
+    layout,
+  ];
+
+  const readSpec = (form, releasing = false) => {
+    const spec = {};
+    for (const name of specFields) {
+      const control = form.elements[name], text = control.value.trim();
+      if (releasing) control.machineReleaseIfAccepted?.();
+      const reason = control.machineValueError?.(text) ?? '';
+      if (control.dataset.invalidNumber === '1' || reason) {
+        throw new Error(`${names[name]}：${reason || '这个字段只能填数字'}`);
+      }
+      const value = text === '' ? null : Number(text);
+      if (value !== (own(name) ?? null)) spec[name] = value;
+    }
+    if (form.elements.egress.checked !== (shown.network_policy === 'internet egress')) spec.egress = form.elements.egress.checked;
+    return spec;
+  };
+
+  const canEdit = !unread;
+  const form = settingsForm('容器资源与外网访问', nodes, async (form, progress) => {
+    const spec = readSpec(form, true);
+    if (!Object.keys(spec).length) return '没有改动';
+    progress('正在按新配置更新虚拟电脑…');
+    await api(`/api/environments/${current.id}/configure`, 'POST', {
+      operation_id: operationId(),
+      generation: environment.environment.generation,
+      spec,
+    });
+    return '已保存，虚拟电脑已按新配置重建';
+  }, { editable: canEdit, hideActions: canEdit });
+  form.classList.add('machine-config-card');
+  form.dataset.testid = 'machine-resource-overrides';
+
+  const update = () => {
+    try {
+      const changes = Object.keys(readSpec(form.querySelector('form')));
+      draft.textContent = changes.length ? '有未保存的更改：' + changes.map(key => names[key]).join('、') : '已保存';
+    } catch (err) {
+      draft.textContent = '有未保存的更改：' + readErrorText(err);
+    }
+  };
+  form.addEventListener('input', update);
+  form.addEventListener('change', update);
+  update();
+  form.settingDirty = () => { try { return !!Object.keys(readSpec(form.querySelector('form'))).length; } catch { return true; } };
+  form.settingClearDraft = () => {};
+
+  const sourceReadError = element('p', '', 'view-error');
+  sourceReadError.hidden = true;
+  const reread = button('重新读取电脑配置', async () => {
+    const target = current, actor = me, address = location.hash, live = () => current === target && me === actor && location.hash === address;
+    let dirty = true; try { dirty = !!Object.keys(readSpec(form.querySelector('form'))).length; } catch {}
+    if (dirty && !await askConfirm({ title: '重新读取已保存配置？', body: ['本组未保存的输入将被替换。取消可继续保留草稿。'], action: '重新读取' })) return;
+    if (!live()) return;
+    reread.disabled = true; sourceReadError.hidden = true;
+    try { if (live()) await reloadProject(); }
+    catch (err) {
+      if (live()) {
+        sourceReadError.textContent = '重新读取失败：' + readErrorText(err);
+        sourceReadError.setAttribute('role', 'alert');
+        sourceReadError.hidden = false;
+      }
+    } finally { reread.disabled = false; }
+  }, 'quiet');
+
+  const heading = form.querySelector('h3'), toolbar = element('div', '', 'heading');
+  heading.replaceWith(toolbar);
+  if (!canEdit) toolbar.append(heading, reread);
+  else toolbar.append(heading);
+  toolbar.after(sourceReadError);
+  if (unread) toolbar.after(note('已保存的机器配置读取失败，不能区分项目自己的值和默认值。请重新读取配置后保存。'));
+  return { card: form, editable: canEdit, form, advanced: canEdit ? [reread] : null };
+}
+
+function machineBuildStatus() {
+  const environment = current.environment;
+  if (!environment) return [];
+  const env = environment.environment, pc = env.computer || {};
+  const observed = environment.observation;
+  const available = observed?.status === 'available' && Object.hasOwn(states, observed.state) && !current.environmentReadError;
+  const canConfigure = me.role === 'super_admin' || environment?.can_configure === true || current.canConfigure === true;
+  return [preparationCard(pc, available && !!env.computer, canConfigure)];
+}
+
+function machineBuildTab() {
+  const id = String(current.id);
+  const { environment } = current, pc = environment?.environment?.computer;
   const canConfigure = isSuperAdminUser() || environment?.can_configure === true || current.canConfigure === true;
   const editable = canConfigure && !!pc;
-  const status = element('div', '', 'status-grid computer-status-grid'); status.id = 'machine-status'; status.append(...machineStatus());
-  const sshSummary = projectSshAliasesSummaryCard(id);
-  const projectTools = projectToolsCard(canConfigure);
+  const buildStatus = element('div', '', 'machine-build-status');
+  buildStatus.id = 'machine-build-status';
+  buildStatus.append(...machineBuildStatus());
   if (!pc) {
-    return [tabs, status, concurrencyPage(), sshSummary, projectTools,
-      note('暂时读不到虚拟电脑规格。连接恢复后可重新读取本页配置；未保存改动请先保存。'),
-      button('重新读取电脑配置', () => reloadProject().catch(error))];
+    const empty = card('构建与预编译配置');
+    empty.append(
+      note('暂时读不到虚拟电脑构建配置。连接恢复后可重新读取配置。'),
+      button('重新读取电脑配置', () => reloadProject().catch(error), 'btn-secondary'),
+    );
+    return [buildStatus, empty];
   }
   const unread = !current.rules;
   const effective = current.rules?.computer || pc;
@@ -150,9 +322,9 @@ function machineSection() {
   const globalEnvKeys = Array.isArray(globalDefaults.env_keys) ? globalDefaults.env_keys : Object.keys(globalDefaults.env || {});
   const hasGlobalSetup = globalDefaults.has_setup_script ?? !!globalDefaults.setup_script?.trim();
   const globalBaseline = facts([
-    ['全局预装软件包（自动继承）', globalPkgList],
-    ['全局初始化脚本（自动继承）', hasGlobalSetup ? '已配置（本项目脚本将叠加在其之后执行）' : '无'],
-    ['全局环境变量（自动继承）', globalEnvKeys.length ? globalEnvKeys.join('、') : '无'],
+    ['系统默认预装软件包（自动继承）', globalPkgList],
+    ['系统默认初始化脚本（自动继承）', hasGlobalSetup ? '已配置（本项目脚本将叠加在其之后执行）' : '无'],
+    ['系统默认环境变量（自动继承）', globalEnvKeys.length ? globalEnvKeys.join('、') : '无'],
   ]);
   const legacyEnvCount = Object.keys(shown.env || {}).length;
   const secretsCallout = element('div', '', 'machine-secrets-callout');
@@ -175,13 +347,13 @@ function machineSection() {
     element('summary', legacyEnvCount > 0
       ? `高级：容器构建与兼容环境变量（已配置 ${legacyEnvCount} 项）`
       : '高级：容器构建与兼容环境变量（仅构建期与旧兼容使用）'),
-    note('仅用于非敏感的构建期（setup_script）或容器级兼容变量；对仓库代码可见，同名项覆盖全局默认值，切勿在此填写密钥。'),
+    note('仅用于非敏感的构建期（setup_script）或容器级兼容变量；对仓库代码可见，同名项覆盖系统默认值，切勿在此填写密钥。'),
     configField('容器兼容环境变量', textarea('env', envText(shown.env), { rows: 3, spellcheck: false, placeholder: '每行 名称=值。仅用于非敏感构建期/容器兼容变量，切勿填写密钥' }), 'env'),
   );
 
   const fields = element('div', '', 'machine-config-fields');
   fields.append(
-    group('软件与初始化', pc.build?.toolchain ? '基础镜像已包含：' + pc.build.toolchain + '。本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。' : '本项目软件包与初始化脚本叠加在全局默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。',
+    group('软件与初始化', pc.build?.toolchain ? '基础镜像已包含：' + pc.build.toolchain + '。本项目软件包与初始化脚本叠加在系统默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。' : '本项目软件包与初始化脚本叠加在系统默认之上自动预编译并缓存（UID 10001 安装至 /opt/preinstalled）。',
       globalBaseline,
       configField('额外系统软件包', textarea('packages', packagesText(shown.packages), { rows: 2, spellcheck: false, placeholder: 'Debian 包名，空格或换行分隔，例如 ffmpeg libpq-dev（自动叠加在全局包之上）' }), 'packages'),
       configField('初始化脚本', textarea('setup_script', shown.setup_script || '', { rows: 5, spellcheck: false, className: 'code', placeholder: '以 UID 10001 在构建期运行，工具安装到 /opt/preinstalled（uv/pip/npm -g/cargo/go/$HOME/.local/bin 已自动指向并加入 PATH）' }), 'setup_script'),
@@ -193,8 +365,8 @@ function machineSection() {
   const impact = element('aside', '', 'machine-config-impact'), draft = element('p', '', 'machine-config-draft'); draft.setAttribute('role', 'status');
   impact.append(element('h4', '保存影响'), draft,
     note(!canConfigure ? '当前账号仅有只读权限。' : '保存后若需要预编译镜像，构建将在后台串行自动执行，上方卡片实时显示构建日志且可随时停止；构建完成前运行中的虚拟电脑不受影响。'),
-    note('工作卷、笔记和代次保留。项目任务并发单独保存，不会重建电脑。'));
-  if (pc.resources_pending) impact.append(note('全局或项目资源配置已变化，电脑等待空闲后重建。'));
+    note('工作卷、笔记和代次保留。'));
+  if (pc.resources_pending) impact.append(note('系统或项目资源配置已变化，电脑等待空闲后重建。'));
   if (pc.image_pending) impact.append(note('新的预编译镜像已就绪，电脑将在运行任务空闲后平滑切换，不中断进行中的任务。'));
   if (pc.tools_pending) impact.append(note('项目工具卷已发布新版本，电脑将在空闲后自动整卷轮换。'));
   if (pc.toolchain_pending) impact.append(note('预编译工具链正在构建或等待切换，新任务将暂缓认领直到就绪。'));
@@ -250,18 +422,18 @@ function machineSection() {
   else toolbar.append(heading);
   toolbar.after(sourceReadError);
   if (unread) toolbar.after(note('已保存的机器配置读取失败，不能区分项目自己的值和默认值。请重新读取配置后保存。'));
-  const concurrency = concurrencyForm();
   const page = element('div', '', 'machine-settings');
-  page.append(concurrency, form, sshSummary, projectTools);
+  if (!canConfigure) {
+    page.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，构建与预编译配置为只读；如需修改请联系项目管理员或超级管理员。'));
+  }
+  page.append(form);
   if (canEdit) {
-    attachUnifiedSettingsBar(page, [form, concurrency], {
-      dirty: () => form.settingDirty() || !!concurrency.settingDirty?.(),
+    attachUnifiedSettingsBar(page, [form], {
+      dirty: () => form.settingDirty(),
       advanced: [reread],
     });
-  } else {
-    attachUnifiedSettingsBar(page, [concurrency]);
   }
-  return [tabs, status, page];
+  return [buildStatus, page];
 }
 
 // #1380: Per-project compute node binding card inside「机器配置」.
@@ -329,7 +501,7 @@ function nodeBindingCard(isSuper) {
       const formActions = element('div', '', 'actions form-actions');
       formActions.append(submit);
       const rebindNote = note('切换前会先将项目笔记经同步引擎写回控制面，停止并回收旧节点工作区与容器，再在目标节点重建项目电脑（不跨节点拷贝工作卷）。如需接入或管理远端节点，请前往 ');
-      const inlineNodesLink = element('a', '全局设置 → 计算节点', 'ssh-inline-link');
+      const inlineNodesLink = element('a', '系统设置 → 计算节点与 SSH', 'ssh-inline-link');
       inlineNodesLink.href = '#/settings/nodes';
       rebindNote.append(inlineNodesLink, '。');
       form.append(
@@ -417,7 +589,7 @@ function projectToolsCard(canConfigure) {
   const guidanceList = element('ol', '', 'project-tools-priority-list');
   for (const line of [
     '优先使用基础镜像已预装的通用工具链（Node.js、Python/uv、git、gh、gcc/make、ripgrep、jq、Chromium 等）。',
-    '凡可通过 Debian apt 或在线/内网软件源声明式安装的软件与 SDK，优先在上方「软件与初始化」配置 packages 与 setup_script 预编译缓存。',
+    '凡可通过 Debian apt 或在线/内网软件源声明式安装的软件与 SDK，优先在「构建与软件」页签配置 packages 与 setup_script 预编译缓存。',
     '仅当需要私有、离线或闭源预编译二进制工具时，才上传到本项目工具卷。工具卷按项目严格隔离、只读挂载在 /opt/project-tools（/opt/project-tools/bin 追加在 PATH 末尾，绝不覆盖系统工具）；群聊助手仅只读挂载已授权项目到 /opt/project-tools/<owner>__<repo>；更新后等待空闲整卷轮换，不中断正在执行的任务。',
   ]) guidanceList.append(element('li', line));
   guidance.append(guidanceTitle, guidanceList);
@@ -867,6 +1039,8 @@ function cliConfigCard(canConfigure) {
     setEditorAvailability = available => { writeBtn.disabled = !available; contentBox.disabled = !available; };
     setEditorAvailability(false);
     section.append(editor);
+  } else {
+    section.append(consoleReadOnlyBanner('当前账号仅有本项目查看权限，仅可查看 CLI 配置文件状态；如需写入或删除请联系项目管理员或超级管理员。', { testId: 'cli-config-readonly' }));
   }
   void loadStatus();
   return section;
@@ -879,13 +1053,13 @@ function concurrencyPage() {
 }
 // How many tasks this computer runs at once: the project's own value, or empty for the global default. Project
 // administrators change it too; it never rebuilds the computer.
-function concurrencyForm() {
+function concurrencyForm(editable = true) {
   const own = current.policy.task_concurrency, fallback = current.concurrencyDefault;
-  const value = input('task_concurrency', own ?? '', { type: 'number', min: 1, max: 32, step: 1, placeholder: `留空使用全局默认（${fallback}）` });
+  const value = input('task_concurrency', own ?? '', { type: 'number', min: 1, max: 32, step: 1, placeholder: `留空使用系统默认（${fallback}）` });
   return settingsForm('同时运行的任务', [field('这台虚拟电脑同时运行的任务数', value),
-    note(`当前生效 ${own ?? fallback} 个（${own == null ? '全局默认' : '项目覆写'}）。这是项目任务并发，与角色并发限额分开。取 1–32，留空跟随全局默认；超出的任务继续排队。每个任务用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限；保存不会重建虚拟电脑。`)],
+    note(`当前生效 ${own ?? fallback} 个（${own == null ? '系统默认' : '项目覆写'}）。这是项目任务并发，与角色并发限额分开。取 1–32，留空跟随系统默认；超出的任务继续排队。每个任务用自己的工作目录，共用这台电脑的 CPU、内存和进程数上限；保存不会重建虚拟电脑。`)],
   form => { const text = form.elements.task_concurrency.value.trim(); return patchPolicy(changed({ task_concurrency: text === '' ? null : Number(text) }, { task_concurrency: own ?? null })); },
-  { draftKey: 'concurrency', hideActions: true });
+  { editable, draftKey: 'concurrency', hideActions: editable });
 }
 // Status cards of the machine section, re-rendered by the refresh loop without touching the form.
 function machineStatus() {
@@ -910,8 +1084,7 @@ function machineStatus() {
   const work=card('运行与排队记录'), count=value=>Array.isArray(value)?value.length:'未知';
   work.append(facts([['运行任务记录',count(environment.running_tasks)],['排队任务记录',count(environment.queued_tasks)]]),
     consoleLink(`#/projects/${current.id}/activity`,'查看运行与排队任务','与本页使用同一项目电脑记录'),note('任务记录与电脑连接分别读取；配置页的项目任务并发与角色容量是不同限制。'));
-  const canConfigure = me.role === 'super_admin' || environment?.can_configure === true;
-  return [machine, usageCard(), work, preparationCard(pc, available && !!env.computer, canConfigure)];
+  return [machine, usageCard(), work];
 }
 let usage = null;
 function usageCard() {
@@ -945,6 +1118,9 @@ function preparationCard(pc, known = true, canConfigure = false) {
     cancelled: ['初始化构建已取消', 'warning'],
   }[setup.state] || [setup.state, ''];
   const head = element('div', '', 'actions'); head.append(badge(...buildState), badge(...setupState));
+  const refreshBuildBtn = button('刷新构建状态', () => refreshProjectStatus(renderToken).catch(error), 'quiet');
+  refreshBuildBtn.id = 'computer-build-refresh';
+  head.append(refreshBuildBtn);
   if (canConfigure && (build?.can_cancel || ['queued', 'building'].includes(build?.state))) {
     const cancelBtn = button('停止构建', async event => {
       if (!await askConfirm({ title: '停止当前镜像构建？', body: ['正在排队或构建中的镜像任务会立即中止；当前正在运行的虚拟电脑和已有工作卷不受影响。'], action: '停止构建', danger: true })) return;
@@ -977,7 +1153,7 @@ let projectStatusRead = 0;
 async function refreshProjectStatus(token) {
   clearTimeout(projectTimer);
   if (token !== renderToken || !['machine', 'activity'].includes(current?.section)) return;
-  if (current.section === 'machine' && projectQueryParams().get('tab') === 'secrets') return;
+  if (current.section === 'machine' && ['secrets', 'ssh'].includes(projectQueryParams().get('tab') || '')) return;
   const target=current,id=target.id,section=target.section,tab=projectQueryParams().get('tab')||'',read=++projectStatusRead;
   const settled=promise=>promise.then(value=>({value}),error=>({error}));
   const [environment, stats] = await Promise.all([settled(api('/api/environments/' + id)),
@@ -994,6 +1170,7 @@ async function refreshProjectStatus(token) {
   if (section === 'machine') {
     usage = { id, stats:stats.error?(usage?.id===id?usage.stats:null):stats.value, error:stats.error?.message||'' };
     const status = $('machine-status');if(status){const focused=status.contains(document.activeElement)?document.activeElement.id:null;keepOpen(status, () => status.replaceChildren(...machineStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
+    const buildStatus = $('machine-build-status');if(buildStatus){const focused=buildStatus.contains(document.activeElement)?document.activeElement.id:null;keepOpen(buildStatus, () => buildStatus.replaceChildren(...machineBuildStatus()));if(focused)document.getElementById(focused)?.focus({preventScroll:true});}
   }
   else { const box = $('activity-status'); if (box) keepOpen(box, () => box.replaceChildren(...activityCards())); }
   const activeBuild = ['queued', 'building', 'cancelling'].includes(target.environment?.environment?.computer?.build?.state);

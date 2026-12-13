@@ -176,19 +176,25 @@ export function roleSkills(
       origin: bundle.source?.origin === 'builtin' ? 'builtin' : 'project',
       source: bundle.source,
     }));
+  // Exclude volatile repository HEAD commit from content_hash & snapshot source (matching pinRepositorySkillEntries)
+  // so unrelated commits that do not change `.agents/skills/**` reuse the existing revision & role snapshot instead
+  // of duplicating 200 KB skill bundles on every push. Keep commit metadata in the stored DB row when a new revision is created.
   const source = {
     type: 'role_skills',
     role: role.id,
     ...(directSkills.length ? { skills: directSkills } : {}),
     ...(legacyBundles.length ? { bundles: legacyBundles } : {}),
-    ...(autoFiles.length ? { repository: { commit: repositorySource?.sha ?? null, path_prefix: 'repository/', source_path_root: '.agents/skills/' } } : {}),
+    ...(autoFiles.length ? { repository: { path_prefix: 'repository/', source_path_root: '.agents/skills/' } } : {}),
   };
+  const storedSource = autoFiles.length
+    ? { ...source, repository: { commit: repositorySource?.sha ?? null, path_prefix: 'repository/', source_path_root: '.agents/skills/' } }
+    : source;
   const content_hash = hash(JSON.stringify({ source, files: listing })), id = '@role-skills/' + role.id;
   const pin = () => {
     const existing = s.get('SELECT revision FROM skill_bundle_revisions WHERE repository_id=? AND id=? AND content_hash=? ORDER BY revision DESC LIMIT 1', repositoryId, id, content_hash);
     if (existing) return Number(existing.revision);
     const revision = Number(s.get('SELECT max(revision) revision FROM skill_bundle_revisions WHERE repository_id=? AND id=?', repositoryId, id)?.revision ?? 0) + 1;
-    if (persist) s.run('INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)', repositoryId, id, revision, JSON.stringify(source), JSON.stringify(files), content_hash, new Date().toISOString());
+    if (persist) s.run('INSERT INTO skill_bundle_revisions VALUES(?,?,?,?,?,?,?)', repositoryId, id, revision, JSON.stringify(storedSource), JSON.stringify(files), content_hash, new Date().toISOString());
     return revision;
   };
   const revision = persist ? s.transaction(pin) : pin();

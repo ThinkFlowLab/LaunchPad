@@ -1,7 +1,7 @@
 const feishuWizardSteps = ['应用与凭据', '订阅事件与发布', '完成与绑定'];
-// Both global settings (#/settings/feishu, super_admin only) and personal settings (#/identity/feishu-apps, anyone
-// with application management capability including super_admin) share this console (#424). The server decides which apps each person sees and may change.
-const feishuBase = () => location.hash.startsWith('#/identity/') ? '#/identity/feishu-apps' : '#/settings/feishu';
+// Unified System Settings -> 飞书接入 (#/settings/feishu) shared by super_admin and authorized org/repo admins (#424).
+// The server decides which apps each person sees and may change.
+const feishuBase = () => '#/settings/feishu';
 const feishuWizardAddress = (id = 'new', step = 0) => id === 'new' ? `${feishuBase()}/new/${step}` : `${feishuBase()}/${id}/setup/${step}`;
 const feishuDetailAddress = id => `${feishuBase()}/${id}`;
 const feishuOwner = c => c.owner ? `组织 ${c.owner.name} 的应用${c.creator ? ' · 创建人 ' + c.creator : ''}` : '全平台共用';
@@ -175,9 +175,9 @@ function renderFeishuList(panel, data, request) {
   const overview = settingsCard('飞书应用连接'), setupLinks = element('div', '', 'actions');
   if (data.platform || data.organizations.length) setupLinks.append(channelLink(feishuWizardAddress('new', 0), '新增飞书应用连接', 'button-link'));
   setupLinks.append(channelLink('#/identity/feishu', '管理个人与群绑定', 'button-link quiet'));
-  if (data.platform) setupLinks.append(channelLink('#/settings/models?tab=assistant', '配置管理助手', 'button-link quiet'));
+  if (data.platform) setupLinks.append(channelLink('#/settings/assistant', '配置管理助手', 'button-link quiet'));
   overview.append(note(data.platform
-    ? '超级管理员可以连接全平台共用的应用，也可以为某个组织连接应用。组织管理员和组织内仓库的管理员可以在「个人设置 → 组织飞书应用」为本组织连接企业自建应用。每位用户在「个人设置 → 飞书绑定」中绑定本人身份或配置飞书群的仓库与权限。'
+    ? '超级管理员可以连接全平台共用的应用，也可以为某个组织连接应用。组织管理员和组织内仓库的管理员同样在此页为本组织连接企业自建应用。每位用户在「个人设置 → 我的飞书」中绑定本人身份或配置飞书群的仓库与权限。'
     : '你可以为下列组织连接企业自建的飞书应用（SDK 长连接）。组织的应用只有该组织内有授权的人能看到和绑定；它所在的群只能选择本组织的仓库，经它绑定的飞书身份也只能使用本组织内的权限。应用由创建人、组织管理员和超级管理员管理。'),
   ...(data.platform || data.organizations.length ? [] : [note('你当前不能为任何组织新增应用，只能管理下方已有的应用。')]),
   setupLinks);
@@ -658,9 +658,9 @@ async function renderFeishuWizard(panel, data, id, step, request) {
   // Step 2 (index 2): 完成与绑定
   body.append(
     feishuList([
-      '让每位使用者在「个人设置 → 飞书绑定」点击「创建个人绑定」生成绑定串并在机器人私聊发送（旧私聊 /bind 链接仍保留兼容）。',
+      '让每位使用者在「个人设置 → 我的飞书」点击「创建个人绑定」生成绑定串并在机器人私聊发送（旧私聊 /bind 链接仍保留兼容）。',
       '绑定后直接在私聊发送“你好”或“我能管理哪些项目”，确认收到助手回复后即完成接入。绑定本身不增加仓库权限。',
-      '需要群内使用时，由已绑定飞书、在该群中并对相关仓库有配置权限的维护人，在「个人设置 → 飞书绑定」点击「创建群绑定」，配置仓库范围、权限、模型与提示词。',
+      '需要群内使用时，由已绑定飞书、在该群中并对相关仓库有配置权限的维护人，在「个人设置 → 我的飞书」点击「创建群绑定」，配置仓库范围、权限、模型与提示词。',
       '日常启停、更新密钥、查看权限状态、收发诊断与历史维护，请随时进入该应用的管理详情页。',
     ]),
   );

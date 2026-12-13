@@ -9,44 +9,41 @@ const projectSections = [
   ['release', '发版本'],
   ['knowledge', '项目知识'],
   ['activity', '运行状态'],
-  ['basic', '自动化与权限'],
+  ['basic', '基本与自动化'],
   ['roles', '角色与工作流'],
   ['model', '模型'],
   ['machine', '运行环境'],
   ['schedules', '定时与通知'],
-  ['members', '成员与集成'],
-  ['admin', '超管设置', true],
+  ['members', '成员与权限'],
+  ['integrations', '接入与对外'],
 ];
-// Ordinary project settings (visible to project admins and super admins); super-admin-only controls live strictly in `admin`.
+// Seven role-uniform project settings categories organized purely by business domain (no separate super-admin page).
 const projectSettingsSections = [
-  ['basic', '自动化与权限', '分支、标签、能力上限、自动合并与事件来源'],
+  ['basic', '基本与自动化', '项目概况、能力上限、自动合并、分支标签、事件来源与危险操作'],
   ['roles', '角色与工作流', '团队角色、Manager 提示词与常设规则、技能库'],
-  ['model', '模型', '项目默认模型、专属模型与 CLI 本地配置'],
-  ['machine', '运行环境', '虚拟电脑、预编译构建、工具卷与环境密钥'],
+  ['model', '模型', '项目默认模型、项目专属模型、共享模型与 CLI 本地配置'],
+  ['machine', '运行环境', '虚拟电脑、资源与节点、预编译构建、工具卷、环境密钥与 SSH 主机'],
   ['schedules', '定时与通知', '项目定时任务与事件通知'],
-  ['members', '成员与集成', '项目成员、处理账号、公开看板配置与外部执行端'],
-];
-const projectSuperSettingsSections = [
-  ['admin', '超管设置', '项目启停删除、容器资源与外网覆写、计算节点、SSH 主机与公开可见性', true],
+  ['members', '成员与权限', '项目成员授权来源与本地项目管理员分配'],
+  ['integrations', '接入与对外', 'GitHub 处理账号、公开看板与外部执行端'],
 ];
 function isSuperAdminUser() { return typeof me !== 'undefined' && me?.role === 'super_admin'; }
-function visibleProjectSettingsSections(isSuper = isSuperAdminUser()) {
-  return isSuper ? [...projectSettingsSections, ...projectSuperSettingsSections] : [...projectSettingsSections];
+function visibleProjectSettingsSections() {
+  return [...projectSettingsSections];
 }
-function isProjectSettingsSection(section, isSuper = isSuperAdminUser()) {
-  return visibleProjectSettingsSections(isSuper).some(([key]) => key === section);
+function isProjectSettingsSection(section) {
+  return projectSettingsSections.some(([key]) => key === section);
 }
-// One source for the scope sidebar and the phone page picker; the super-admin group is exposed only to super_admin.
+// One source for the scope sidebar and the phone page picker; every role sees the same project architecture.
 function projectWorkSections() {
   return [['overview', t('nav.project_overview')], ['inbox', t('nav.inbox')], ['management', t('nav.management')],
     ['release', t('nav.project_release')], ['knowledge', t('nav.project_knowledge')], ['activity', t('nav.project_activity')],
     ['costs', t('nav.costs')]];
 }
-function projectNavigationGroups(isSuper = isSuperAdminUser()) {
+function projectNavigationGroups() {
   return [
     [t('nav.project_work'), projectWorkSections()],
     [t('nav.project_settings_group'), projectSettingsSections],
-    ...(isSuper ? [[t('nav.project_super_settings_group'), projectSuperSettingsSections]] : []),
   ];
 }
 function projectQueryParams(hash = location.hash) {
@@ -81,11 +78,30 @@ function normalizeProjectHash(hash = location.hash) {
   if (section === 'notes') return { hash: `#/projects/${id}/knowledge` + (query ? '?' + query : '') };
   if (section === 'triggers') return { hash: `#/projects/${id}/basic`, focus: 'project-events' };
   if (section === 'secrets') return { hash: `#/projects/${id}/machine?tab=secrets` };
-  if (section === 'board') return { hash: `#/projects/${id}/members?tab=board` };
+  if (section === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };
   if (section === 'external') {
     const next = new URLSearchParams({ tab: 'external' });
     if (item) next.set('client', item);
-    return { hash: `#/projects/${id}/members?` + next.toString() };
+    return { hash: `#/projects/${id}/integrations?` + next.toString() };
+  }
+  if (section === 'admin') {
+    const tab = params.get('tab') || '';
+    if (tab === 'compute') return { hash: `#/projects/${id}/machine` };
+    if (tab === 'ssh') return { hash: `#/projects/${id}/machine?tab=ssh` };
+    if (tab === 'eval') return { hash: `#/projects/${id}/roles?tab=eval` };
+    if (tab === 'skill-candidates') return { hash: `#/projects/${id}/roles?tab=skill-candidates` };
+    return { hash: `#/projects/${id}/basic` };
+  }
+  if (section === 'members') {
+    const tab = params.get('tab') || '';
+    if (tab === 'account') return { hash: `#/projects/${id}/integrations` };
+    if (tab === 'board') return { hash: `#/projects/${id}/integrations?tab=board` };
+    if (tab === 'external') {
+      const next = new URLSearchParams({ tab: 'external' });
+      const client = params.get('client');
+      if (client) next.set('client', client);
+      return { hash: `#/projects/${id}/integrations?` + next.toString() };
+    }
   }
   if (section === 'workflows') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'manager-prompt' };
   if (section === 'rules') return { hash: `#/projects/${id}/roles?tab=manager`, focus: 'rule-sources' };

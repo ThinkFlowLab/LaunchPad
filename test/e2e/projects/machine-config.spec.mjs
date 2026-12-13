@@ -25,7 +25,7 @@ async function fixture() {
     return { h, password, manager, close };
   } catch (err) { await close(); throw err; }
 }
-async function login(page, f, hash = '/#/projects/101/admin?tab=compute') {
+async function login(page, f, hash = '/#/projects/101/machine') {
   await page.goto(f.h.admin + hash);
   await page.getByLabel('用户名', { exact: true }).fill('administrator');
   await page.getByLabel('密码', { exact: true }).fill(f.password);
@@ -37,8 +37,8 @@ const configField = (page, name) => page.locator('.machine-config-field').filter
 test('each machine field names its own source and target, and the same groups remain usable at six widths', async ({ page }) => {
   const f = await fixture(), errors = []; page.on('pageerror', err => errors.push(err.message));
   try {
-    // 1. Ordinary #/projects/101/machine keeps build config, secrets entry, and demoted legacy env without super-admin resource overrides.
-    await login(page, f, '/#/projects/101/machine');
+    // 1. Build & software tab (#/projects/101/machine?tab=build) keeps build config, secrets entry, and demoted legacy env.
+    await login(page, f, '/#/projects/101/machine?tab=build');
     await expect(page.getByLabel('CPU（核）', { exact: true })).toHaveCount(0);
     await expect(page.getByLabel('允许访问外网（安装依赖、访问测试地址）', { exact: true })).toHaveCount(0);
     await expect(page.locator('.machine-config-impact')).toContainText('工作卷、笔记和代次保留');
@@ -65,10 +65,11 @@ test('each machine field names its own source and target, and the same groups re
     expect(await page.getByTestId('machine-legacy-env').evaluate(el => el.open)).toBe(true);
     await expect(page.getByLabel('容器兼容环境变量', { exact: true })).toHaveValue('MODE=test');
 
-    // 2. Super-admin resource & egress overrides live cleanly in #/projects/101/admin?tab=compute.
+    // 2. Super-admin resource & egress overrides live cleanly in #/projects/101/machine (legacy #/projects/101/admin?tab=compute redirects).
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.goto(f.h.admin + '/#/projects/101/admin?tab=compute');
-    await expect(page.getByTestId('admin-resource-overrides')).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/machine$/);
+    await expect(page.getByTestId('machine-resource-overrides')).toBeVisible();
     await expect(configField(page, 'CPU（核）')).toContainText('已保存来源：项目控制台');
     await expect(configField(page, '内存（MB）')).toContainText('已保存来源：全局默认');
     await expect(configField(page, '内存（MB）')).toContainText('配置目标 16384 · 电脑报告 16384');

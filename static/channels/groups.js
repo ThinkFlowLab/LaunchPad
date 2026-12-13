@@ -95,7 +95,12 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
   section.append(head,
     note('第一个配置的维护人成为该群助手负责人（需已绑定个人飞书、在该群中，并对所选仓库或组织有配置权限）；之后负责人、所属组织管理员和超级管理员均可在此修改仓库范围、权限、模型与提示词。'));
 
-  const available = targetChatId ? data.bindings.filter(b => b.chat_id === targetChatId).map(b => b.chat) : data.chats;
+  const available = targetChatId
+    ? (() => {
+      const bound = data.bindings.filter(b => b.chat_id === targetChatId).map(b => b.chat);
+      return bound.length ? bound : data.chats.filter(c => c.id === targetChatId);
+    })()
+    : data.chats;
   const profiles = new Map(available.map(c => [c.id, c]));
   // Native select menus can be wider than the field. Keep group names readable on narrow screens.
   const shorten = (value, limit) => {
@@ -392,7 +397,7 @@ function buildGroupBindingEditor(data, { targetChatId = null, onClose = () => { 
     if (!sshToggle.checked) return;
     if (!visible.length) {
       sshCounter.textContent = scopeProjects.length
-        ? '当前所选仓库范围内暂无已验证的 SSH 主机（请先在「全局设置 → SSH 远程主机」或对应项目的「SSH 远程主机」页完成验证并绑定）。'
+        ? '当前所选仓库范围内暂无已验证的 SSH 主机（请先在「系统设置 → 计算节点与 SSH」或对应项目的「运行环境 → SSH 主机」页签完成验证并绑定）。'
         : '请先在上方选择至少一个仓库或组织，再勾选该范围内可用的 SSH 主机。';
       sshEmptyHint.hidden = true;
       return;

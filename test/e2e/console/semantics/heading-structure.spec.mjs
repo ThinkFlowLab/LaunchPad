@@ -98,13 +98,13 @@ for (const [width, height] of viewports) {
       problems.push(...prs.problems);
       checked.push('#/projects/101/overview/prs');
 
-      // The categories come from the registry the settings shell itself uses (8 consolidated pages across 3 groups),
+      // The categories come from the registry the settings shell itself uses (10 unified pages across 3 groups),
       // plus every in-page subtab and every detail page their list cards link to.
       const sections = await page.evaluate(() => {
         location.hash = '#/settings/access';
         return settingsSections.map(([key]) => key);
       });
-      expect(sections.length).toBe(8);
+      expect(sections.length).toBe(10);
       const collectDetails = async content => {
         const links = await content.locator('a[href]').evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))
           .filter(href => href && /^#\/settings\/(accounts|installations|users|feedback|projects)\/.+/.test(href)));
@@ -133,7 +133,7 @@ for (const [width, height] of viewports) {
           nodes.filter(n => n.getAttribute('aria-current') !== 'page').map(n => n.getAttribute('href')));
         for (const subRoute of subtabHrefs) {
           const subContent = await openSettings(page, h.admin, subRoute);
-          await expect(subContent.locator('.side-card, .console-state').first()).toBeVisible();
+          await expect(subContent.locator('.side-card, .console-state, .external-group').first()).toBeVisible();
           problems.push(...(await outlineProblems(page, subRoute)).problems);
           checked.push(subRoute);
           await collectDetails(subContent);
@@ -196,9 +196,9 @@ test('#756: #editor and #detail take their accessible name from their visible ti
     await expect(page.locator('#workspace')).toBeVisible({ timeout: 15000 });
 
     // The credential/user editor's title is written per kind and per row; here it is the fixed "新增用户" heading.
-    await page.getByRole('link', { name: '全局设置', exact: true }).click();
-    await page.locator('.project-nav').getByRole('link', { name: '项目与用户', exact: true }).click();
-    await page.getByTestId('settings-tab-projects-users').click();
+    await page.getByRole('link', { name: '系统设置', exact: true }).click();
+    await page.locator('.project-nav').getByRole('link', { name: '组织与用户', exact: true }).click();
+    await page.getByTestId('settings-tab-organizations-users').click();
     await page.getByRole('button', { name: '新增用户', exact: true }).click();
     const editor = page.locator('#editor');
     await expect(editor).toBeVisible();

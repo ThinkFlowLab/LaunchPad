@@ -112,15 +112,15 @@ test('an overview permission change replaces the old project header with the sha
       else await page.goto(h.admin + '/#/projects/101/overview');
       const tabs = page.locator('.workbench-top .workbench-tabs');
       await expect(tabs).toBeVisible();
-      await expect(tabs.locator('.workbench-tab-count').first()).toHaveText(/\d+/);
-      await page.route('**/api/repositories/101/role-board', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
+      await expect(page.getByTestId('workbench-status-strip')).toBeVisible();
+      await page.route('**/api/repositories/101/workbench*', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
       await page.getByRole('button', { name: '刷新总览', exact: true }).click();
       await expect(page.getByRole('heading', { name: '项目访问已变化', exact: true })).toBeVisible();
       await expect(page.locator('#project-page .project-head')).toHaveCount(0);
       await expect(tabs).toHaveCount(0);
       await expect(page.locator('.console-scope-trigger:visible')).toHaveAttribute('data-project-id', '');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.unroute('**/api/repositories/101/role-board');
+      await page.unroute('**/api/repositories/101/workbench*');
     }
     expect(errors).toEqual([]);
   } finally { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); }

@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../../../../dist/storage/database.js';
-import { evalRunFixture, httpError, waitForStatus } from '../../../fixtures/eval-run-fixture.mjs';
+import { evalRunFixture, holdFirstCompletion, httpError, waitForStatus } from '../../../fixtures/eval-run-fixture.mjs';
 
 const SECRET = 'ghp_secret_token';
 const T1_PROMPT = 'Route the incident to the on-call owner';
@@ -233,11 +233,12 @@ test('the state machine refuses double starts, cancelled starts and terminal can
 
 test('cancelling a running run aborts the in-flight completion and keeps the metered attempt', async t => {
   const fx = await evalRunFixture(t);
-  const { set } = await seedBank(fx);
-  fx.upstream.state.handler = () => { /* hold the request open: the fetch hangs until the cancel aborts it */ };
+  const { set, tasks } = await seedBank(fx);
+  const started = holdFirstCompletion(fx, tasks.t1, 2000);
   const run = await fx.callApi('POST', '/api/eval/runs', { set_id: set.id, model_id: 'model-1' });
 
   const start = fx.callApi('POST', `/api/eval/runs/${run.id}/start`);
+  await started;
   await waitForStatus(fx, run.id, 'running');
   const cancelled = await fx.callApi('POST', `/api/eval/runs/${run.id}/cancel`);
   assert.equal(cancelled.status, 'cancelled');

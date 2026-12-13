@@ -1,7 +1,7 @@
 function rolesConsole() {
   const target = current, id = target.id, token = renderToken, holder = element('div', '', 'roles-page'), message = element('p', '', 'view-error');
   message.setAttribute('role', 'alert');
-  const live = () => current === target && renderToken === token && current.section === 'roles' && holder.isConnected;
+  const live = () => current === target && renderToken === token && current.section === 'roles' && holder.isConnected !== false;
   let state, request = 0;
   const failed = err => {
     if (!live()) return;
@@ -26,17 +26,25 @@ function rolesConsole() {
     holder.replaceChildren(); roleDraftStatus = null;
     const params = projectQueryParams();
     const requestedTab = params.get('tab') || params.get('view') || '';
+    const evalBank = typeof evalBankUiEnabled === 'function' && evalBankUiEnabled();
+    const skillCandidates = typeof skillCandidatesUiEnabled === 'function' && skillCandidatesUiEnabled();
     const activeTab = !current.item && requestedTab === 'manager'
       ? 'manager'
       : !current.item && (requestedTab === 'library' || requestedTab === 'skills')
         ? 'library'
-        : 'team';
+        : !current.item && skillCandidates && requestedTab === 'skill-candidates'
+          ? 'skill-candidates'
+          : !current.item && evalBank && requestedTab === 'eval'
+            ? 'eval'
+            : 'team';
     const fields = element('fieldset', '', 'role-editor-fields'); fields.disabled = !!state.busy;
     const role = state.draft.roles.find(role => role.role_id === current.item);
     const tabs = projectSubTabs('角色与工作流页签', [
       { key: 'team', label: '团队角色', href: `#/projects/${id}/roles`, testId: 'roles-tab-team' },
       { key: 'manager', label: 'Manager 提示词与规则', href: `#/projects/${id}/roles?tab=manager`, testId: 'roles-tab-manager' },
       { key: 'library', label: '技能', href: `#/projects/${id}/roles?tab=library`, testId: 'roles-tab-library' },
+      ...(skillCandidates ? [{ key: 'skill-candidates', label: '技能候选（实验版）', href: `#/projects/${id}/roles?tab=skill-candidates`, testId: 'roles-tab-skill-candidates' }] : []),
+      ...(evalBank ? [{ key: 'eval', label: '评测题库（实验性）', href: `#/projects/${id}/roles?tab=eval`, testId: 'roles-tab-eval' }] : []),
     ], activeTab);
     holder.append(tabs);
 
@@ -44,6 +52,23 @@ function rolesConsole() {
       fields.append(...managerSection(state.data));
     } else if (activeTab === 'library') {
       fields.append(roleSkillLibraryWorkspace(state, draw, { live, failed, repositoryId: id }));
+      if (isSuperAdminUser() && typeof adminSkillCandidatesFlagCard === 'function' && typeof adminEvalBankFlagCard === 'function') {
+        const flagsFold = element('details', '', 'fold roles-experimental-flags');
+        flagsFold.dataset.testid = 'roles-experimental-flags';
+        flagsFold.append(
+          element('summary', '高级 · 实验性功能（技能候选与评测题库）'),
+          note('以下实验性界面开关默认关闭，仅超级管理员可见；开启后会在本页顶部出现对应子页签。'),
+          adminSkillCandidatesFlagCard(),
+          adminEvalBankFlagCard(),
+        );
+        fields.append(flagsFold);
+      }
+    } else if (activeTab === 'skill-candidates') {
+      fields.append(...adminSkillCandidatesTab(id));
+    } else if (activeTab === 'eval') {
+      fields.append(...adminEvalBankTab(id));
+    } else if (state.rolesError) {
+      fields.append(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read));
     } else {
       if (current.item) {
         const nav = element('nav', '', 'role-nav'); nav.setAttribute('aria-label', '角色列表');
@@ -133,7 +158,7 @@ function rolesConsole() {
     });
     actions.classList.add('role-save');
     state.saveBar = actions;
-    if (activeTab === 'team' || state.dirty || state.conflict) holder.append(actions);
+    if ((activeTab === 'team' && !state.rolesError) || state.dirty || state.conflict) holder.append(actions);
 
     if (activeTab === 'team' && comparison) holder.append(comparison);
     holder.append(fields);
@@ -158,14 +183,15 @@ function rolesConsole() {
   };
   const read = async () => {
     const revision = ++request; holder.replaceChildren(note('正在读取角色配置…'), message); message.textContent = '';
-    try {
-      const [data, skillLibrary] = await Promise.all([
-        api(`/api/repositories/${id}/roles`),
-        api(`/api/repositories/${id}/skills?limit=100`).catch(() => null),
-      ]);
-      if (!live() || revision !== request) return;
+    const [rolesResult, skillLibrary] = await Promise.all([
+      api(`/api/repositories/${id}/roles`).then(data => ({ ok: true, data }), err => ({ ok: false, err })),
+      api(`/api/repositories/${id}/skills?limit=100`).catch(() => null),
+    ]);
+    if (!live() || revision !== request) return;
+    if (rolesResult.ok) {
+      const { data } = rolesResult;
       state = target.rolesDraft;
-      if (!state || !state.dirty) {
+      if (!state || !state.dirty || state.rolesError) {
         const base = editableRoleDraft(data);
         state = { data, base, dirty: false, draft: { ...editableRoleDraft(data), deleted_roles: [] }, skillLibrary };
         target.rolesDraft = state;
@@ -174,11 +200,20 @@ function rolesConsole() {
       }
       state.refreshSkillLibrary = refreshSkillLibrary;
       draw();
-    } catch (err) {
-      if (!live() || revision !== request) return;
-      failed(err);
-      if (![401,403].includes(err.status)) holder.replaceChildren(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read));
+      return;
     }
+    const { err } = rolesResult;
+    failed(err);
+    if ([401, 403].includes(err.status)) return;
+    const requestedTab = projectQueryParams().get('tab') || projectQueryParams().get('view') || '';
+    const nonTeamTab = !current.item && ['manager', 'library', 'skills', 'skill-candidates', 'eval'].includes(requestedTab);
+    if (err.status === 404 || nonTeamTab) {
+      const fallbackData = { configured: false, can_edit: target.canConfigure !== false, configuration: { revision: 0, controller: { role: 'manager' }, roles: [] }, models: [] };
+      state = { data: fallbackData, base: { roles: [] }, dirty: false, draft: { roles: [], deleted_roles: [] }, skillLibrary, rolesError: err, refreshSkillLibrary };
+      draw();
+      return;
+    }
+    holder.replaceChildren(note('角色配置读取失败，当前状态未知。保留的草稿尚未提交。'), message, button('重试读取角色配置', read));
   };
   holder.append(note('正在读取角色配置…')); void read();
   return [holder];

@@ -50,7 +50,7 @@ const setupStub = route => route.fulfill({ status: 200, contentType: 'applicatio
 // A child of the identity panel: it survives the check only if the panel is not drawn again.
 const markPanel = page => page.evaluate(() => {
   const marker = document.createElement('span'); marker.id = 'repaint-probe'; marker.textContent = 'probe';
-  document.getElementById('identity-panel').append(marker); return marker.id;
+  document.getElementById('settings-panel').append(marker); return marker.id;
 });
 
 test('核验结束时，身份子页上正在填写的凭据不被重绘清掉', async ({ page }) => {
@@ -75,7 +75,7 @@ test('核验结束时，身份子页上正在填写的凭据不被重绘清掉',
     await expect(page.locator('input[name="app_id"]')).toHaveValue('cli_typed_by_person');
     await expect(page.locator('input[name="app_secret"]')).toHaveValue('secret_typed_by_person');
     await expect(page.locator('#repaint-probe')).toHaveCount(1);
-    await expect(page).toHaveURL(/#\/identity\/feishu-apps\/new\/1$/);
+    await expect(page).toHaveURL(/#\/settings\/feishu\/new\/1$/);
     expect(errors).toEqual([]);
   } finally { f.state.apiGate = undefined; release(); await f.close(); }
 });
@@ -96,7 +96,7 @@ test('核验结束时，没有人填写的身份子页仍然重绘，授权页�
     await expect(page.locator('#github-verification')).toBeHidden();
     // Nothing was typed: the sub-page follows the check as before, and the project picker still gains the new project.
     await expect(page.locator('#repaint-probe')).toHaveCount(0);
-    await expect(page.locator('#identity-panel')).toContainText('飞书应用连接向导');
+    await expect(page.locator('#settings-panel')).toContainText('飞书应用连接向导');
     await expect(page.locator('#console-scope-projects [role=option][title="fixture/project-101"]')).toHaveCount(1);
     expect(errors).toEqual([]);
   } finally { f.state.apiGate = undefined; release(); await f.close(); }

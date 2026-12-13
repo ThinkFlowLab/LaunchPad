@@ -37,8 +37,8 @@ export function managementFailure(code:string):string {
   if(code==='channel_resource_permission_required')return '飞书应用缺少图片与文件权限，请管理员在控制台飞书连接设置中导入完整权限，并在飞书发布生效后重试。';
   if(code==='channel_resource_too_large')return '附件超过本次处理的大小限制，请缩小文件后重试；较大的图片可通过项目电脑处理。';
   if(code==='channel_image_model_limit'||code==='channel_image_format_unsupported'||code==='channel_binary_requires_computer')return '此附件需要通过已授权项目的电脑工具处理，当前模型不能直接查看。';
-  if(code==='service_role_model_not_configured')return '管理助手尚未配置模型，请超级管理员在控制台「全局设置 → 管理助手」中为它选择共享模型。';
-  if(/^service_role_/.test(code))return '管理助手当前不可用，请超级管理员在「全局设置 → 管理助手」中检查配置。';
+  if(code==='service_role_model_not_configured')return '管理助手尚未配置模型，请超级管理员在控制台「系统设置 → 平台助手与记忆」中为它选择共享模型。';
+  if(/^service_role_/.test(code))return '管理助手当前不可用，请超级管理员在「系统设置 → 平台助手与记忆」中检查配置。';
   if(modelFault.test(code))return '管理助手的模型配置或服务暂不可用，请在控制台检查模型设置后重试。';
   if(outputFault.test(code))return '管理助手的模型返回了无法处理的结果，本次未完成；请重试，持续出现时请在控制台查看执行记录。';
   if(contextFault.test(code))return '本次请求需要的上下文超过模型请求上限，请缩小范围（例如指定项目或时间段）后重试。';
@@ -127,10 +127,10 @@ export function pausedGroupNotice(store:Store,paused:{full_name:string;grantor_i
     const proof=githubProof(store,grantor),name=proof?.login||store.get('SELECT username FROM users WHERE id=?',grantor)?.username||'本群的授权人';
     const list=repositories.slice(0,3).join('、')+(repositories.length>3?` 等 ${repositories.length} 个仓库`:'');
     if(!store.get('SELECT 1 FROM principals p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.active=1 AND u.active=1',grantor))
-      return `${list} 暂停使用：本群的授权人 ${name} 的账号已停用。请项目管理员在控制台「个人设置 → 飞书绑定」重新配置本群。`;
+      return `${list} 暂停使用：本群的授权人 ${name} 的账号已停用。请项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
     if(proof?.state==='reauthorize')return `${list} 暂停使用：本群的授权人 ${name} 的 GitHub 授权已失效。请 ${name} 登录控制台并用 GitHub 重新登录，本群随后自动恢复。`;
     if(proof?.state==='pending')return `${list} 暂停使用：暂时无法在 GitHub 上核验本群授权人 ${name} 的权限，平台会自动重试；持续出现时，请 ${name} 登录控制台查看「身份与权限」。`;
-    return `${list} 暂停使用：本群的授权人 ${name} 在这些仓库上已没有配置权限。请有权限的项目管理员在控制台「个人设置 → 飞书绑定」重新配置本群。`;
+    return `${list} 暂停使用：本群的授权人 ${name} 在这些仓库上已没有配置权限。请有权限的项目管理员在控制台「个人设置 → 我的飞书」重新配置本群。`;
   }).join('\n');
 }
 export const managementStates:Record<string,string>={pending:'等待处理',running:'处理中',completed:'处理完成',succeeded:'已执行',failed:'未完成',unknown:'执行结果待确认，请先对账，勿重复提交',rejected:'审批已拒绝',interrupted:'服务重启中断，请检查已有回执',stopped:'已停止后续调用',executing:'正在执行'};

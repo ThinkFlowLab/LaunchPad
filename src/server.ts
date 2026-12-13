@@ -19,7 +19,10 @@ import { models } from './app/models.js';
 import { queriesAsync } from './app/queries.js';
 import { taskChecksApi } from './tasks/external-links.js';
 import { boardApi } from './board/api.js';
+import { workbenchApi } from './board/workbench.js';
 import { overviewApi } from './caretaking/api.js';
+import { prMetricsApi } from './pr-metrics/api.js';
+import type { PrMetricsBackfillWorker } from './pr-metrics/backfill.js';
 import { costsApi } from './metrics/api.js';
 import { acceptWebhook } from './app/webhook.js';
 import { WebhookProcessor, type WebhookProcessorOptions } from './app/webhook-processor.js';
@@ -34,7 +37,7 @@ import { integrationsApi } from './app/integrations.js';
 import { retiredApi } from './app/retired.js';
 import { RuleService } from './rules/service.js';
 import { managerApi } from './dispatch/api.js';
-import { evalTaskBankUiEnabled, evalSkillCandidatesUiEnabled, evalSkillVariantsPairingEnabled, settingsApi } from './app/settings.js';
+import { evalTaskBankUiEnabled, evalSkillCandidatesUiEnabled, evalSkillVariantsPairingEnabled, evalSkillPromotionEnabled, settingsApi } from './app/settings.js';
 import { agentToolsApi } from './app/agent-tools.js';
 import { AgentToolManager, DEFAULT_AGENT_TOOLS_ROOT } from './harness/agent-tools.js';
 import { activeCliVersions } from './roles/role-run.js';
@@ -74,6 +77,7 @@ import { ConfigurationPR } from './management/configuration-pr.js';
 import { ChannelService, type ChannelOptions } from './channels/service.js';
 import { ChannelApi } from './channels/api.js';
 import { ChannelConnections } from './channels/connections.js';
+import { applicationConsole } from './channels/applications.js';
 import { ScheduleService } from './schedules/service.js';
 import { Scheduler } from './schedules/worker.js';
 import { registerScheduledChecks } from './dispatch/schedule.js';
@@ -90,6 +94,7 @@ import { evalApi } from './eval/api.js';
 import { skillLibraryApi } from './roles/skill-library-api.js';
 import { skillCandidatesApi } from './roles/skill-candidates.js';
 import { skillCandidateEvalsApi } from './roles/skill-candidate-evals.js';
+import { skillPromotionApi } from './roles/skill-promotion.js';
 import { createDefaultSyncRuntime, syncTokensApi, type CreateDefaultSyncRuntimeOptions, type SyncRuntime } from './sync/index.js';
 import { clusterApi, ClusterManager } from './cluster/index.js';
 import { defaultWaitMs, readPauseStatus, safeShutdown } from './maintenance/safe-shutdown.js';
@@ -101,6 +106,7 @@ interface Options { store: Store; staticDirectory: string; secureCookies?: boole
   publicBoardOrigin?: string; maxBodyBytes?: number; projects?: ProjectService; engine?: TaskEngine; gitCache?: GitCache;
   installations?: InstallationSync; external?: ExternalService; onboarding?: Onboarding;
   integrations?: IntegrationChecker; githubUrl?: string; releases?: ReleaseService; actionsScheduleGuard?: ActionsScheduleGuard;
+  prMetricsBackfill?: PrMetricsBackfillWorker;
   // BOT_IMAGE_TAG of the running deployment; unset when the control plane runs from a source checkout.
   imageTag?: string; boards?: PublicBoards;
   /** Optional JWKS override for GitHub Actions OIDC board data ingest (used in offline tests). */
@@ -573,9 +579,10 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       respond(res, 200, {
         ...publicActor(user),
         can_manage_org_github_apps: canManageAnyOrgGithubApp(store, user),
+        can_manage_feishu_apps: user.context ? applicationConsole(store, user.context) : false,
         // The experimental eval task-bank console ships dark (#83): only super admins learn the flag
         // exists, so every other session's identity payload stays byte-identical with the flag off.
-        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store) } : {}),
+        ...(user.role === 'super_admin' ? { eval_task_bank_ui: evalTaskBankUiEnabled(store), eval_skill_candidates_ui: evalSkillCandidatesUiEnabled(store), eval_skill_variants_pairing: evalSkillVariantsPairingEnabled(store), eval_skill_promotion: evalSkillPromotionEnabled(store) } : {}),
         github_verification: githubIdentity?.verification(user.id) ?? null,
       });
       return;
@@ -753,7 +760,9 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? serviceRolesApi(store, user, method, path, input)
       ?? trustedOrganizationsApi(store, user, method, path, input)
       ?? await boardApi(store, user, method, url, input)
+      ?? await workbenchApi(store, user, method, url)
       ?? overviewApi(store, user, method, url, input)
+      ?? prMetricsApi(store, user, method, url, input, options.prMetricsBackfill)
       ?? await publicBoardApi(store, user, method, url, input, options.boards, options.publicOrigin)
       ?? await onboarding.api(user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), writableOrigins(req))
       ?? await orgGithubAppsApi(store, user, method, url, input, mutation && req.headers.origin || deploymentOrigin(req), {
@@ -770,6 +779,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await managerApi(store, rules, user, method, url, input)
       ?? await rules.api(user, method, url, input)
       ?? await skillCandidateEvalsApi(store, current, method, url, input)
+      ?? skillPromotionApi(store, current, method, url, input)
       ?? skillCandidatesApi(store, current, method, url, input)
       ?? await skillLibraryApi(store, current, method, url, input, { githubUrl: options.githubUrl })
       ?? external.api(user, method, url, input)
@@ -794,7 +804,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     );
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
-    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
+    const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);
     if (mutation && !consoleOnly && (path.startsWith('/api/repositories') || path.startsWith('/api/installations') || path === '/api/settings')) void options.projects?.reconcile().catch(() => {});
     const activatedRepo = method === 'POST' ? /^\/api\/installations\/([1-9]\d*)\/activate$/.exec(path)?.[1] : undefined;
     if (activatedRepo) githubLogin.identity?.scheduleRepositoryMemberSync(activatedRepo);

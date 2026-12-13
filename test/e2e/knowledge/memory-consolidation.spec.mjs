@@ -102,8 +102,8 @@ test('global settings, project knowledge consolidation & restore, and group/pers
     await settingsPanel.locator('input[name="window_end"]').fill('04:30');
     await settingsPanel.locator('input[name="max_concurrency"]').fill('3');
     await settingsPanel.locator('select[name="model_id"]').selectOption(f.shared.id);
-    await settingsPanel.getByRole('button', { name: '保存全局设置', exact: true }).click();
-    await expect(settingsPanel.getByText('夜间记忆整理全局设置已保存。')).toBeVisible();
+    await settingsPanel.getByRole('button', { name: '保存夜间整理设置', exact: true }).click();
+    await expect(settingsPanel.getByText('夜间记忆整理设置已保存。')).toBeVisible();
     await f.assertNoHorizontalOverflow('global-settings-1440');
 
     await page.reload();

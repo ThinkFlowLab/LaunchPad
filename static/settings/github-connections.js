@@ -868,6 +868,7 @@ function githubConnectionsCard(view, reloadAll) {
       try {
         await api('/api/installations/sync', 'POST', {});
         if (typeof forgetConsoleGaps === 'function') forgetConsoleGaps();
+        if (typeof syncConsoleShell === 'function') syncConsoleShell(projectRoute());
         await reloadAll(t('settings.github.sync_all_done'), false);
       } catch (err) {
         setBanner(t('settings.github.sync_failed', { message: installationErrorText(err) }), true);

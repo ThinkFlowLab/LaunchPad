@@ -46,7 +46,7 @@ test('a full disk waits for space without using up retries; an expired manager r
   assert.equal(isAttemptFailure('operation_result_expired', 'waiting_environment'), true);
   assert.equal(automaticState('disk_full', 'waiting_environment'), 'waiting_environment');
   const explained = explainFailure('disk_full', 'waiting_environment');
-  assert.equal(explained.automatic, true); assert.match(explained.action, /「存储」/); assert.match(explained.action, /自动继续/);
+  assert.equal(explained.automatic, true); assert.match(explained.action, /「系统设置 → 存储与清理」/); assert.match(explained.action, /自动继续/);
   assert.match(explainFailure('operation_result_expired', 'waiting_environment').action, /新的尝试/);
 });
 

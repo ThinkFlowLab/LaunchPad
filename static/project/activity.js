@@ -165,7 +165,7 @@ function ruleCard(path) {
 function retiredRulesNotice(rules = current.rules) {
   const box = element('div', '', 'retired-rules'); box.dataset.retiredRules = '';
   box.append(element('strong', '仓库里的 .bot/ 文件已迁入角色配置，可以删除'),
-    note(`默认分支还有 ${rules.retired_files.join('、')}。bot 已不再读取 .bot/：规则在 Manager 提示词的章节里，检视和开发标签在「自动化与权限」里，运行环境与资源覆写分别在「运行环境」和「超管设置」里。${rules.imported?.files?.length ? `升级时已导入 ${rules.imported.files.join('、')}。` : ''}从仓库删除这些文件不会改变 bot 的行为。`));
+    note(`默认分支还有 ${rules.retired_files.join('、')}。bot 已不再读取 .bot/：规则在 Manager 提示词的章节里，检视和开发标签在「基本与自动化」里，运行环境、资源覆写与 SSH 主机统一在「运行环境」里。${rules.imported?.files?.length ? `升级时已导入 ${rules.imported.files.join('、')}。` : ''}从仓库删除这些文件不会改变 bot 的行为。`));
   return box;
 }
 function ruleSync() {

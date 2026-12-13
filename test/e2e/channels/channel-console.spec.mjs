@@ -148,7 +148,7 @@ test('project tasks, independent conclusions and private assistant answers remai
 test('settings keep platform mutations in global settings and project administrators retain their settings', async ({ page }) => {
   const f = await channelFixture();
   try {
-    await login(page, f, '#/projects/101/admin');
+    await login(page, f, '#/projects/101/basic');
     await expect(page.getByRole('button', { name: '停用项目', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toBeVisible();
     await page.getByRole('button', { name: '退出登录', exact: true }).click();
@@ -158,21 +158,20 @@ test('settings keep platform mutations in global settings and project administra
     const prefs = page.locator('#console-sidebar [data-console-nav=preferences]');
     await expect(prefs).toHaveCount(1);
     await expect(prefs).toHaveAttribute('aria-current', 'page');
-    // #1369: the same sidebar entries as a super administrator, without 全局设置.
+    // Both roles share left-rail entries; System Settings filters categories by capability.
     await expect(page.locator('#tabs [data-console-nav=costs]')).toBeVisible();
-    await expect(page.locator('#tabs [data-console-nav=settings]')).toBeHidden();
+    await expect(page.locator('.console-settings-nav [data-console-nav=settings]')).toBeVisible();
     await switchConsoleProject(page, '101');
     await page.evaluate(() => { location.hash = '#/projects/101/basic'; });
     await expect(page.getByLabel('基准分支', { exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: '删除项目', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: '停用项目', exact: true })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: '停用', exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('project-danger-readonly')).toBeVisible();
     await expect(page.getByTestId('project-nav-admin')).toHaveCount(0);
     await page.goto(f.h.admin + '/#/projects/101/admin');
-    await expect(page.getByRole('heading', { name: '找不到这个页面', exact: true })).toBeVisible();
+    await expect(page).toHaveURL(/#\/projects\/101\/basic$/);
     await page.goto(f.h.admin + '/#/settings/projects/101'); await expect(page.locator('#settings-panel')).toBeHidden();
-    await page.goto(f.h.admin + '/#/settings/work-computers'); await expect(page.locator('#rows .row')).toHaveCount(1);
-    await expect(page.getByRole('heading', { name: '全局设置', exact: true })).toHaveCount(0);
+    await page.goto(f.h.admin + '/#/settings/work-computers'); await expect(page.getByTestId('settings-forbidden')).toBeVisible();
   } finally { await f.close(); }
 });
 
@@ -338,7 +337,7 @@ for (const type of ['text', 'post']) test(`a mention-only ${type} message remain
   } finally { await f.close(); }
 });
 
-test('个人设置与全局设置类别只列出真正能打开的页面，目录文案与实际落点一致', async ({ page, browser }) => {
+test('个人设置仅列出纯个人项，系统设置按能力过滤可见分类，目录文案与实际落点一致', async ({ page, browser }) => {
   const h = await harness();
   try {
     const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
@@ -347,44 +346,36 @@ test('个人设置与全局设置类别只列出真正能打开的页面，目�
     await page.getByRole('button', { name: '登录', exact: true }).click();
     const nav = page.getByRole('navigation', { name: '个人设置类别' });
     await expect(nav).toBeVisible();
-    // The group caption was a <p> that looked clickable: every entry in this bar must be a real link.
     await expect(nav.locator('p')).toHaveCount(0);
     await expect(nav.locator(':scope > :not(a)')).toHaveCount(0);
-    await expect(nav.getByRole('link')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '组织飞书应用', '飞书会话', '外部执行端', '存储']);
-    // At 390 the horizontal bar itself is display:none, so a role query over it can never fail. The phone's real control
-    // is the 当前页面 picker, which mirrors the same groups as optgroups: no group label means no optgroup at all.
+    await expect(nav.getByRole('link')).toHaveText(['身份与权限', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
     await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/identity');
     await expect(page.locator('#console-secondary-nav')).toBeHidden();
     const sectionPicker = page.locator('#console-section');
     await expect(sectionPicker).toBeVisible(); await expect(sectionPicker).toHaveAccessibleName('当前页面');
-    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', 'Agent API 与 Skill', '个人助手记忆', '飞书绑定', '组织飞书应用', '飞书会话', '外部执行端', '存储']);
+    await expect(sectionPicker.locator('option')).toHaveText(['身份与权限', '我的飞书', '个人助手记忆', 'Agent API 与令牌']);
     await expect(sectionPicker.locator('optgroup')).toHaveCount(0);
     await expect(sectionPicker).not.toContainText('个人设置');
-    // The category entry names the page it opens instead of pointing at 个人设置 that renders 身份与权限.
     await page.setViewportSize({ width: 1440, height: 900 }); await page.goto(h.admin + '/#/identity');
     const identityEntry = nav.locator('a[href="#/identity"]');
     await expect(identityEntry).toHaveCount(1); await expect(identityEntry).toHaveText('身份与权限');
     await expect(page.locator('#console-sidebar a[href="#/preferences"]')).toHaveCount(0);
-    // #1369 / #1555: a project administrator's storage view lives under personal settings (#/storage) and redirects legacy #/settings/storage there.
+    // Project administrator opens unified System Settings -> 存储与清理 (#/settings/storage, legacy #/storage redirects).
     const memberPassword = testPassword(); await admin('/api/users', 'POST', { username: 'member', password: memberPassword, role: 'project_admin', repository_ids: ['101'] });
-    const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/settings/storage');
+    const context = await browser.newContext(), member = await context.newPage(); await member.goto(h.admin + '/#/storage');
     await member.getByLabel('用户名', { exact: true }).fill('member'); await member.getByLabel('密码', { exact: true }).fill(memberPassword);
     await member.getByRole('button', { name: '登录', exact: true }).click();
-    await member.goto(h.admin + '/#/settings/storage');
-    await expect(member).toHaveURL(/#\/storage$/);
-    await expect(member.locator('#storage-panel')).toBeVisible();
-    await expect(member.locator('#settings-panel')).toBeHidden();
-    const settingsNav = member.getByRole('navigation', { name: '个人设置类别' });
-    await expect(settingsNav.getByRole('link', { name: '存储', exact: true })).toHaveAttribute('aria-current', 'page');
-    await expect(settingsNav.locator('p')).toHaveCount(0);
-    await expect(member.getByRole('navigation', { name: '设置类别', exact: true })).toHaveCount(0);
-    await expect(member.locator('#settings-panel')).not.toContainText('模型与算力');
-    // The same check on the control a phone actually shows: no group heading and no optgroup named 模型与算力.
+    await expect(member).toHaveURL(/#\/settings\/storage$/);
+    await expect(member.locator('#settings-panel')).toBeVisible();
+    const settingsNav = member.getByRole('navigation', { name: '系统设置类别' });
+    await expect(settingsNav.getByRole('link', { name: '存储与清理', exact: true })).toHaveAttribute('aria-current', 'page');
+    // Repository admins can also manage Feishu apps for their organization, so 飞书接入 is shown alongside 公网与外部接入 and 存储与清理.
+    await expect(settingsNav.getByRole('link')).toHaveText(['公网与外部接入', '飞书接入', '存储与清理']);
+    await expect(member.locator('#settings-panel')).not.toContainText('模型、助手与算力');
     await member.setViewportSize({ width: 390, height: 844 });
     const memberPicker = member.locator('#console-section');
-    await expect(memberPicker).toBeVisible(); await expect(memberPicker).toHaveValue('#/storage');
-    await expect(memberPicker.locator('optgroup')).toHaveCount(0);
-    await expect(memberPicker).not.toContainText('模型与算力');
+    await expect(memberPicker).toBeVisible(); await expect(memberPicker).toHaveValue('#/settings/storage');
+    await expect(memberPicker).not.toContainText('模型、助手与算力');
     await context.close();
   } finally { await h.stop(); }
 });
@@ -480,7 +471,7 @@ test.describe('channels', () => {
       expect(JSON.stringify(groupReplies)).not.toMatch(/Project computer is stopped|environment_not_ready|Inspect task facts/);
       await page.goto(h.admin + '/#/settings/feishu/' + id + '/4');
       await expect(page.getByRole('heading', { name: '连接健康与收发记录' })).toBeVisible();
-      await expect(page.getByText('群聊的项目范围、权限、模型与提示词在「个人设置 → 飞书绑定」中为每个群单独设置', { exact: false })).toBeVisible();
+      await expect(page.getByText('群聊的项目范围、权限、模型与提示词在「个人设置 → 我的飞书」中为每个群单独设置', { exact: false })).toBeVisible();
       await page.setViewportSize({ width: 390, height: 844 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       const web = (await admin('/api/management/commands/' + operation.id)).value;

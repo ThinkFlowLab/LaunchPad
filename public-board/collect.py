@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent / "single-repo"))
 from gsb import github
 from gsb.sync import Sync
-from gsb.incremental_project import build_snapshot
+from gsb.incremental_project import build_snapshot_bundle
 from gsb.history import encode, read_json
 
 BUILTIN_TAB_IDS = ("overview", "issues", "prs", "ci")
@@ -76,11 +76,30 @@ gh = github.GitHub(os.environ["GITHUB_TOKEN"], timeout=30)
 sync = Sync(gh, state, repo, settings=board_config).collect()
 prev_snapshot_path = (prev_dir / "board/data/snapshot.json") if prev_dir else None
 prev_snapshot = read_json(prev_snapshot_path, None) if (prev_snapshot_path and prev_snapshot_path.is_file()) else None
-snapshot = build_snapshot(sync, old_snapshot=prev_snapshot)
+prev_has_shards = True
+if prev_snapshot and isinstance(prev_snapshot, dict):
+    prev_shards = ((prev_snapshot.get("sections") or {}).get("ci") or {}).get("data", {}).get("workflow_shards")
+    if isinstance(prev_shards, dict) and prev_shards and prev_dir:
+        prev_has_shards = all((prev_dir / "board" / rel.removeprefix("./")).is_file() for rel in prev_shards.values())
+snapshot, ci_shards = build_snapshot_bundle(sync, old_snapshot=prev_snapshot, require_shards=not prev_has_shards)
 # When the snapshot is unchanged and already present in the previous published generation, let the staging
 # finalizer hard-link it directly instead of rewriting and re-redacting several megabytes of JSON.
 if not (prev_snapshot is not None and snapshot is prev_snapshot):
     write_atomic(output / "board/data/snapshot.json", encode(snapshot))
+if isinstance(ci_shards, dict):
+    for rel_path, shard_doc in ci_shards.items():
+        prev_shard_path = (prev_dir / "board" / rel_path) if prev_dir else None
+        if prev_shard_path and prev_shard_path.is_file():
+            try:
+                prev_shard = json.loads(prev_shard_path.read_text(encoding="utf-8"))
+                if (isinstance(prev_shard, dict)
+                        and {k: v for k, v in prev_shard.items() if k != "generated_at"}
+                        == {k: v for k, v in shard_doc.items() if k != "generated_at"}):
+                    # Unchanged per-workflow shard: let the staging finalizer hard-link it untouched.
+                    continue
+            except (OSError, ValueError):
+                pass
+        write_atomic(output / "board" / rel_path, encode(shard_doc))
 raw_title = board_config.get("title_label")
 title_label = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
 raw_rev = board_config.get("revision")

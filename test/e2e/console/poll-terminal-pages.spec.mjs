@@ -71,7 +71,7 @@ test('#743 监听与触发页：403 之后停止 Actions 配置检查并写终�
     await loginAs(page, h.admin + '/#/projects/101/triggers', password);
     // Enable the event source through its own switch, the way the page turns the check on.
     await page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true }).check();
-    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
+    await page.getByTestId('console-save').click();
     const status = page.locator('[data-actions-status]');
     await expect(status).toContainText('配置检查通过后', { timeout: 10000 });
     await page.route('**/api/repositories/101', route => route.fulfill({ status: 403, json: { error: 'repository_forbidden' } }));
@@ -90,7 +90,7 @@ async function triggersPageWithActionsCheck(page, h, password) {
   await loginAs(page, h.admin + '/#/projects/101/triggers', password);
   // Enable the event source through its own switch, the way the page turns the check on.
   await page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true }).check();
-  await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
+  await page.getByTestId('console-save').click();
   const status = page.locator('[data-actions-status]');
   await expect(status).toContainText('配置检查通过后', { timeout: 10000 });
   return status;
@@ -154,7 +154,7 @@ test('#1078 监听与触发页：状态行常驻 polite live region，失败与�
     await expect(status).toContainText('未开启。');
     await expectSemantics('the status row is a polite live region from its first render');
     await page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true }).check();
-    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
+    await page.getByTestId('console-save').click();
     await expect(status).toContainText('配置检查通过后', { timeout: 10000 });
     await expectSemantics('a successful read keeps the role');
     // The successful poll answers the same sentence every five seconds. Watch the row across one full interval: the
@@ -200,7 +200,7 @@ test('#1079 监听与触发页：策略句搬到同级的 note，状态行只讲
     await loginAs(page, h.admin + '/#/projects/101/triggers', password);
     const status = page.locator('[data-actions-status]'), policy = page.locator('[data-actions-policy]');
     await page.getByLabel('接收默认分支和版本标签的 Actions 失败事件', { exact: true }).check();
-    await page.getByRole('button', { name: '保存事件开关', exact: true }).click();
+    await page.getByTestId('console-save').click();
     // Nothing has failed yet, so the policy sentence is the only thing to say and it stays in the row, word for word.
     await expect(status).toContainText('配置检查通过后随 Webhook 处理', { timeout: 10000 });
     await expect(policy).toBeHidden();

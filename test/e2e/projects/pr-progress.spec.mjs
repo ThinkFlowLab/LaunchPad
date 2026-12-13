@@ -141,11 +141,14 @@ test('PR Progress panel, retired board redirects, and simplified navigation work
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/tasks$/);
     await expect(page.locator('.workspace-overview')).toBeVisible();
 
-    // 2. Open PR Progress 4th tab and check counts, badges, CI and statuses
-    await page.locator('[data-workbench-view="prs"]').click();
+    // 2. Open Issue & PR tab -> PR Progress subview and check counts, badges, CI and statuses
+    await page.locator('[data-workbench-view="objects"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/objects$/);
+    await page.locator('[data-workbench-subview="prs"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/prs$/);
-    await expect(page.locator('[data-workbench-view="prs"]')).toHaveAttribute('aria-current', 'page');
-    await expect(page.locator('[data-workbench-view="prs"] .workbench-tab-count')).toHaveText('6');
+    await expect(page.locator('[data-workbench-view="objects"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-workbench-subview="prs"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('[data-workbench-subview="prs"] .workbench-tab-count')).toHaveText('6');
     await expect(page.locator('[data-pr-group="all"] strong')).toHaveText('6');
     await expect(page.locator('[data-pr-group="needs_attention"] strong')).toHaveText('1');
     await expect(page.locator('[data-pr-group="revising"] strong')).toHaveText('1');

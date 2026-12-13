@@ -58,11 +58,11 @@ async function renderOnboarding(request,panel,feedback=''){
     // The same model fields as a project's add-model form: resolved addresses, upstream list and test (project.js).
     panel.append(wizardForm('添加模型',[note('保存的接口视为可信，可接收启用项目的代码、日志和测试材料。Key 加密保存，不明文回读。'),...modelFields(null)],'保存并继续',async value=>{const {provider_name,...model}=value;let result;try{result=await api('/api/models','POST',{...model,...(provider_name.trim()?{provider_name}:{}),repository_id:null});}catch(error){throw new Error(providerErrorText(error));}await api('/api/onboarding/model','POST',{model_id:result.model.id});wizardStep(5);}));next();
   }else if(onboardingStep===5){
-    panel.append(note('四份内置规则覆盖标签、Issue 检视、PR 检视和明确要求改代码时的开发，项目在「角色与工作流 → Manager 提示词与规则」里改写对应章节；检视和开发标签的名字在项目「自动化与权限」里。仓库里的 .bot/ 文件不再读取。PR 修改仓库 skill 时必须由人决定，不能自动合并。'));
+    panel.append(note('四份内置规则覆盖标签、Issue 检视、PR 检视和明确要求改代码时的开发，项目在「角色与工作流 → Manager 提示词与规则」里改写对应章节；检视和开发标签的名字在项目「基本与自动化」里。仓库里的 .bot/ 文件不再读取。PR 修改仓库 skill 时必须由人决定，不能自动合并。'));
     // The built-in texts by the Manager section each one is (#935); the keys are the retired .bot/ names.
     const sectionNames={'.bot/guide.md':'行为指南 · guide','.bot/rules/labels.md':'标签规则 · labels','.bot/rules/issue-review.md':'检视 Issue · review.issue','.bot/rules/pr-review.md':'检视 PR · review.pr','.bot/rules/issue-development.md':'开发与跟进 bot PR · development'};
     for(const [path,content]of Object.entries(data.defaults))if(sectionNames[path])panel.append(collapsible(sectionNames[path]+' · 内置文本',content));
-    panel.append(note('仓库还可提供 .agents/skills/**/SKILL.md。项目「模型」页配置项目默认模型与 CLI 本地配置，「角色与工作流」页可按角色单独指定模型、职责、权限和预算，并在「Manager 提示词与规则」页签编辑分派提示词、常设规则并查看仓库 skill。项目「自动化与权限」页配置能力上限、事件来源和标签触发。项目电脑的构建与密钥在「运行环境」修改；资源覆写、计算节点与 SSH 主机由超级管理员在「超管设置」管理。'));next();
+    panel.append(note('仓库还可提供 .agents/skills/**/SKILL.md。项目「模型」页配置项目默认模型、项目专属模型与 CLI 本地配置，「角色与工作流」页可按角色单独指定模型、职责、权限和预算，并在「Manager 提示词与规则」页签编辑分派提示词、常设规则并查看仓库 skill。项目「基本与自动化」页配置能力上限、事件来源和标签触发。项目电脑的规格、构建、环境密钥、计算节点与 SSH 主机统一在「运行环境」管理。'));next();
   }else{
     const loginSummary = data.github_login?.enabled
       ? (data.github_login.application_type === 'github_app'
@@ -82,7 +82,7 @@ async function renderOnboarding(request,panel,feedback=''){
       }
       projects.append(row);
     }
-    projects.append(note('这里包括已安装但尚未启动的仓库。未看到新仓时点击同步。自动开发默认关闭，在对应项目的「自动化与权限」把能力上限设为「可开 PR」或更高；尚未安装时不开始检视。'));
+    projects.append(note('这里包括已安装但尚未启动的仓库。未看到新仓时点击同步。自动开发默认关闭，在对应项目的「基本与自动化」把能力上限设为「可开 PR」或更高；尚未安装时不开始检视。'));
     const actions=element('div','','actions'),message=element('p','','view-error');message.setAttribute('role','alert');
     message.textContent=feedback;
     const current=()=>request===renderVersion&&location.hash===address&&rootPanel.isConnected;
