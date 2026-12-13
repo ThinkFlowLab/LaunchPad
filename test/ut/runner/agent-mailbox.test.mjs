@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,17 @@ async function session(t, state = { state: 'running', pid: process.pid }) {
 const poll = (root, extra = {}) => agentOperation({ type: 'workspace_agent_poll', offset: 0, ...extra }, root);
 async function timed(work) { const start = Date.now(); const value = await work; return { value, ms: Date.now() - start }; }
 const later = (ms, work) => new Promise(resolve => setTimeout(resolve, ms)).then(work);
-const request = (dir, kind, id, value = {}) => mkdir(join(dir, kind), { recursive: true }).then(() => writeFile(join(dir, kind, id + '.json'), JSON.stringify({ id, ...value })));
+// Match pi-entry and tool-dispatch: a poll awakened by a file change must always see a complete JSON document.
+async function publish(dir, name, value) {
+  const temp = join(dir, name + '.tmp');
+  await writeFile(temp, JSON.stringify(value));
+  await rename(temp, join(dir, name + '.json'));
+}
+async function request(dir, kind, id, value = {}) {
+  const requests = join(dir, kind);
+  await mkdir(requests, { recursive: true });
+  await publish(requests, id, { id, ...value });
+}
 
 test('a poll without wait_ms answers at once as before; a long poll with nothing new waits out its limit', async t => {
   const { root } = await session(t);
@@ -42,10 +52,10 @@ test('a long poll returns as soon as the session asks for a tool, a token or a t
   const changes = {
     tool: dir => request(dir, 'tool-requests', A, { kind: 'control', name: 'probe', arguments: {} }),
     token: dir => request(dir, 'token-requests', A),
-    boundary: dir => writeFile(join(dir, 'boundary.json'), JSON.stringify({ id: A, stage: 'turn' })),
-    completed: dir => writeFile(join(dir, 'state.json'), JSON.stringify({ state: 'completed', pid: process.pid, result: { done: true } })),
+    boundary: dir => publish(dir, 'boundary', { id: A, stage: 'turn' }),
+    completed: dir => publish(dir, 'state', { state: 'completed', pid: process.pid, result: { done: true } }),
     // A process of an earlier boot of the computer is gone.
-    interrupted: dir => writeFile(join(dir, 'state.json'), JSON.stringify({ state: 'running', pid: process.pid, boot: 'an-earlier-boot' })),
+    interrupted: dir => publish(dir, 'state', { state: 'running', pid: process.pid, boot: 'an-earlier-boot' }),
   };
   for (const [name, change] of Object.entries(changes)) {
     const { root, dir } = await session(t);
