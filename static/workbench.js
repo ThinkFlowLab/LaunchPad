@@ -421,6 +421,7 @@ function createCollaborationWorkbenchController({
   onRevoke,
   onLiveCapacity,
   onPendingBadge,
+  onDeliveryBadge,
   onCanWriteTasks,
 }) {
   const wbState = {
@@ -463,6 +464,12 @@ function createCollaborationWorkbenchController({
       if (typeof onPendingBadge === 'function') {
         const pendingHuman = Number(data.counts?.decisions ?? 0) + Number(data.counts?.human_reviews ?? 0);
         onPendingBadge(pendingHuman);
+      }
+      if (typeof onDeliveryBadge === 'function' && data.delivery_guardrails) {
+        const dg = data.delivery_guardrails;
+        const breached = Boolean(dg.main_ci?.breached || dg.high_risk_stale?.breached || dg.open_conflicts?.breached);
+        const attention = !breached && dg.main_ci?.status === 'broken';
+        onDeliveryBadge(breached ? 'breached' : attention ? 'attention' : 'healthy');
       }
       if (typeof onCanWriteTasks === 'function') {
         onCanWriteTasks(data.can_write_tasks !== false);
@@ -583,7 +590,7 @@ function createCollaborationWorkbenchController({
       const cfVal = `${cf.conflict_ratio_pct ?? 0}% (${cf.conflicted_count ?? 0}/${cf.open_non_draft_count ?? 0})`;
 
       guardBar.append(
-        makeGuardLink(`#/projects/${repositoryId}/overview/health`, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci'),
+        makeGuardLink(`#/projects/${repositoryId}/overview/delivery`, `默认分支 ${dg.default_branch || 'main'} CI`, ciVal, ciTone, 'wb-guard-main-ci'),
         makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=high_risk_stale`, `高风险 PR 滞留 >${hr.sla_hours || 24}h`, hrVal, hrTone, 'wb-guard-high-risk'),
         makeGuardLink(`#/projects/${repositoryId}/overview/prs?filter=conflicted`, '开放 PR 冲突占比', cfVal, cfTone, 'wb-guard-conflicts'),
       );

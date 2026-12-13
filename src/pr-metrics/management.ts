@@ -47,7 +47,7 @@ export function runPrMetricsManagementQuery(
       project_id: targetProjectId,
       project_name: String(repo.full_name),
       revision: projectRevision ?? null,
-      console_path: `#/projects/${targetProjectId}/overview/health`,
+      console_path: `#/projects/${targetProjectId}/overview/delivery`,
     } as unknown as Json;
   }
 
@@ -91,6 +91,6 @@ export function executePrMetricsManagementCommand(
     settings: updated.health,
     nightly_workflows: updated.nightly_workflows,
     snapshot: getRepositoryDeliverySnapshot(store, projectId, { window: '7d' }),
-    console_path: `#/projects/${projectId}/overview/health`,
+    console_path: `#/projects/${projectId}/overview/delivery`,
   } as unknown as Json;
 }

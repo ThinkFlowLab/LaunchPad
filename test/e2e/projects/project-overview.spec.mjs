@@ -35,15 +35,15 @@ test('project defaults to collaboration workbench and switches cleanly to health
     await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
 
-    // Switch to Role View (#952) via footer quick link
+    // Switch to Role View (#952) via primary tab / footer quick link
     await page.locator('.workbench-quick-links').getByRole('link',{name:'角色视图 →',exact:true}).click();
     await expect(page).toHaveURL(/overview\/roles$/);
-    await expect(page.locator('.wb-drill-bar [data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
+    await expect(page.locator('.workbench-tabs [data-workbench-view="roles"]')).toHaveAttribute('aria-current','page');
     await expect(page.getByTestId('project-role-board')).toBeVisible();
     await expect(page.locator('[data-role-row="manager"]')).toContainText('排队 12');
 
-    // Switch to Task View via drill bar
-    await page.locator('.wb-drill-bar [data-workbench-view="tasks"]').click();
+    // Switch to Task View via Role View header link
+    await page.locator('[data-workbench-view="tasks"]').click();
     await expect(page).toHaveURL(/overview\/tasks$/);
     await expect(metric(page,'all')).toHaveText('92');await expect(metric(page,'active')).toHaveText('2');
     await expect(metric(page,'queued')).toHaveText('12');await expect(metric(page,'attention')).toHaveText('2');

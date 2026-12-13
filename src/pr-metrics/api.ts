@@ -20,6 +20,15 @@ import {
 } from './snapshot.js';
 import { queueRepositoryBackfill, type PrMetricsBackfillWorker } from './backfill.js';
 
+function canCapability(user: Actor, repositoryId: string, capability: string): boolean {
+  try {
+    if (user.context) authorize(user.context, capability, { project_id: repositoryId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function prMetricsApi(
   store: Store,
   user: Actor,
@@ -70,11 +79,15 @@ export function prMetricsApi(
     const window = parseDeliveryWindow(url.searchParams.get('window'), '7d');
     const includeTimeseries = url.searchParams.get('include_timeseries') === '1';
     const snapshot = getRepositoryDeliverySnapshot(store, repoId, { window });
+    const permissions = {
+      can_write_tasks: canCapability(user, repoId, 'tasks.write'),
+      can_configure: canCapability(user, repoId, 'config.write'),
+    };
     if (includeTimeseries) {
       const timeseries = getRepositoryDeliveryTimeseries(store, repoId, { window: '180d' });
-      return { ...snapshot, timeseries } as unknown as Json;
+      return { ...snapshot, timeseries, permissions } as unknown as Json;
     }
-    return snapshot as unknown as Json;
+    return { ...snapshot, permissions } as unknown as Json;
   }
 
   if (method === 'GET' && tail === 'timeseries') {

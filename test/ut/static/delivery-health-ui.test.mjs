@@ -269,6 +269,41 @@ test('delivery health dashboard distinguishes backfill pause reasons and allows 
   assert.ok(textOf(findByTestId(ctrl.section, 'delivery-backfill-badge')).includes('缺少 GitHub 读取权限'));
 });
 
+test('createDeliveryMetricsTabController loads standalone delivery metrics view with permissions and tab badge', async () => {
+  const badges = [];
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/overview.js'], (_method, path) => {
+    if (path.startsWith('/api/repositories/101/pr-metrics/overview')) {
+      return [200, {
+        ...sampleDeliverySnapshot,
+        timeseries: sampleDeliverySnapshot.weekly_trend,
+        permissions: { can_configure: true, can_write_tasks: true },
+      }];
+    }
+    return [200, {}];
+  });
+  const win = page.run('window');
+  const container = win.document.createElement('section');
+  container.isConnected = true;
+
+  const tabCtrl = win.createDeliveryMetricsTabController({
+    repositoryId: '101',
+    container,
+    alive: () => true,
+    onDeliveryBadge: st => badges.push(st),
+  });
+  await tabCtrl.loadFull();
+  await settle();
+
+  assert.deepEqual(badges, ['breached']);
+  assert.ok(findByTestId(container, 'delivery-health-dashboard'));
+  assert.ok(findByTestId(container, 'delivery-settings-toggle'));
+  assert.ok(findByTestId(container, 'delivery-health-trend'));
+  const txt = textOf(container);
+  assert.ok(txt.includes('核心交付目标'));
+  assert.ok(txt.includes('实时护栏'));
+  assert.ok(txt.includes('客观观测与趋势'));
+});
+
 test('collaboration workbench renders top delivery guardrails strip and high-risk/conflict badges on review cards', async () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/workbench.js'], (method, path) => {
     if (path.startsWith('/api/repositories/101/workbench')) {

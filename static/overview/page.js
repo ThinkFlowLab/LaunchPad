@@ -113,6 +113,7 @@ function createCaretakingOverviewController({
   onRevoke,
   onLiveCapacity,
   onSummaryBadge,
+  onDeliveryBadge,
 }) {
   const state = {
     data: null,
@@ -133,7 +134,6 @@ function createCaretakingOverviewController({
     submitting: false,
     lastKey: null,
     reqSeq: 0,
-    deliveryCtrl: null,
   };
 
   function statusKeyOf(overviewOrStatus) {
@@ -171,6 +171,9 @@ function createCaretakingOverviewController({
       if (typeof onSummaryBadge === 'function') {
         const score = data.latest_run?.overall_score;
         onSummaryBadge(typeof score === 'number' ? String(score) : '—');
+      }
+      if (typeof onDeliveryBadge === 'function' && data.delivery_health?.health_status) {
+        onDeliveryBadge(data.delivery_health.health_status);
       }
       // Refresh expanded goal detail if open and goal still exists
       if (state.expandedGoalId && (data.goals || []).some(g => g.id === state.expandedGoalId)) {
@@ -416,6 +419,8 @@ function createCaretakingOverviewController({
     const topRow = element('div', '', 'overview-header-top');
 
     // Score & meta
+    const scoreWrap = element('div', '', 'overview-score-wrap');
+    scoreWrap.append(element('p', 'AI 定期只读体检 · 六维工程成熟度与路线图', 'overview-eyebrow'));
     const scoreBlock = element('div', '', 'overview-score-block');
     const scoreText = typeof latestRun?.overall_score === 'number' ? `${latestRun.overall_score} 分` : '暂无评分';
     const scoreVal = element('strong', scoreText, 'overview-score-value');
@@ -446,6 +451,7 @@ function createCaretakingOverviewController({
       meta.append(element('span', '未绑定定时看护计划'));
     }
     scoreBlock.append(meta);
+    scoreWrap.append(scoreBlock);
 
     // Header actions
     const actions = element('div', '', 'overview-header-actions');
@@ -475,7 +481,7 @@ function createCaretakingOverviewController({
     schedLink.classList.add('workbench-quick-link');
     actions.append(schedLink);
 
-    topRow.append(scoreBlock, actions);
+    topRow.append(scoreWrap, actions);
     cardEl.append(topRow);
 
     if (snap?.overall_summary) {
@@ -514,21 +520,19 @@ function createCaretakingOverviewController({
       cardEl.append(fb);
     }
 
-    // Objective signals strip
-    if (snap?.objective_signals) {
-      const sig = snap.objective_signals;
-      const strip = element('div', '', 'overview-signals-strip');
-      if (sig.ci_30d && typeof sig.ci_30d.success_rate === 'number') {
-        const pct = Math.round(sig.ci_30d.success_rate * 100);
-        const dur = sig.ci_30d.median_duration_sec != null ? ` · 中位 ${sig.ci_30d.median_duration_sec}s` : '';
-        strip.append(element('span', `近 30 天 CI 成功率 ${pct}% (${sig.ci_30d.concluded_runs} 次${dur})`, 'overview-signal-chip'));
-      }
-      if (sig.open_issues != null) strip.append(element('span', `开放 Issue：${sig.open_issues}`, 'overview-signal-chip'));
-      if (sig.open_prs != null) strip.append(element('span', `开放 PR：${sig.open_prs}`, 'overview-signal-chip'));
-      if (sig.stale_issues_30d != null) strip.append(element('span', `超 30 天未更新 Issue：${sig.stale_issues_30d}`, 'overview-signal-chip'));
-      if (sig.commits_since_last != null) strip.append(element('span', `距上次评估提交：${sig.commits_since_last}`, 'overview-signal-chip'));
-      if (strip.childElementCount) cardEl.append(strip);
-    }
+    // Cross-reference strip pointing to the dedicated real-time Delivery Metrics tab
+    const crossStrip = element('div', '', 'overview-crosslink-strip');
+    const dh = data.delivery_health;
+    const dhNote = dh?.health_status === 'breached'
+      ? `实时交付指标当前存在 ${Array.isArray(dh.breaches) ? dh.breaches.filter(b => b.severity === 'breach').length : 1} 项越线告警，并已同步作为 AI 评估客观输入。`
+      : dh?.health_status === 'attention'
+        ? '实时交付指标当前存在质量关注提醒，并已同步作为 AI 评估客观输入。'
+        : 'PR 交付速度、回滚率、定时回归与主干 CI 等实时客观指标已独立展示，并同步作为 AI 评估输入。';
+    crossStrip.append(
+      element('span', dhNote, 'overview-crosslink-text'),
+      consoleLink(`#/projects/${encodeURIComponent(repositoryId)}/overview/delivery`, '查看实时交付指标 →'),
+    );
+    cardEl.append(crossStrip);
 
     // Collapsible settings editor (only for config.write)
     if (state.showSettings && perms.can_configure) {
@@ -695,28 +699,54 @@ function createCaretakingOverviewController({
     }
     cardEl.append(dimGrid);
 
-    // Selected dimension detail drawer
-    if (state.selectedDimension) {
-      const selected = radarDims.find(d => d.key === state.selectedDimension);
-      if (selected) {
-        const detailBox = element('div', '', 'overview-goal-detail');
-        detailBox.dataset.testid = 'caretaking-selected-dimension-detail';
-        detailBox.append(element('strong', `${selected.name} 评估说明`));
-        if (selected.summary) detailBox.append(element('p', selected.summary, 'overview-item-detail'));
-        if (selected.delta_reason) detailBox.append(element('p', `变化原因：${selected.delta_reason}`, 'overview-item-suggestion'));
-        if (Array.isArray(selected.evidence) && selected.evidence.length) {
-          const ul = element('ul', '', 'overview-evidence-list');
-          for (const ev of selected.evidence.slice(0, 6)) {
-            const li = element('li', '');
-            li.append(element('code', `${ev.kind}: ${ev.ref}`), document.createTextNode(` — ${ev.note}`));
-            ul.append(li);
-          }
-          detailBox.append(ul);
-        }
-        cardEl.append(detailBox);
-      }
+    return cardEl;
+  }
+
+  function renderDimensionDetailCard(data) {
+    const cardEl = element('section', '', 'overview-card overview-dim-detail-card');
+    const settings = data.settings || { target_scores: {} };
+    const snapDims = data.latest_run?.snapshot?.dimensions || [];
+    const byKey = new Map(snapDims.map(d => [d.key, d]));
+    const selectedMeta = state.selectedDimension
+      ? CARETAKING_RADAR_DIMENSIONS.find(m => m.key === state.selectedDimension)
+      : null;
+
+    if (!selectedMeta) {
+      const head = element('div', '', 'overview-card-head');
+      head.append(element('h2', '维度评估依据'));
+      cardEl.append(head, element('p', '点击左侧任意健康维度，可在此查看该维度的评分说明、变化原因与代码证据，并联动筛选下方改进发现。', 'muted'));
+      return cardEl;
     }
 
+    const selected = byKey.get(selectedMeta.key) || {
+      key: selectedMeta.key,
+      name: selectedMeta.name,
+      score: null,
+      level: null,
+      target_score: settings.target_scores?.[selectedMeta.key] ?? selectedMeta.defaultTarget,
+      delta: null,
+      summary: '尚未评估',
+      evidence: [],
+    };
+
+    cardEl.dataset.testid = 'caretaking-selected-dimension-detail';
+    const head = element('div', '', 'overview-card-head');
+    head.append(
+      element('h2', `${selected.name} · 评估依据`),
+      badge(selected.score == null ? '未知' : `${selected.score} 分 · 目标 ${selected.target_score}`, selected.score == null ? '' : selected.score >= selected.target_score ? 'success' : 'warning'),
+    );
+    cardEl.append(head);
+    if (selected.summary) cardEl.append(element('p', selected.summary, 'overview-item-detail'));
+    if (selected.delta_reason) cardEl.append(element('p', `变化原因：${selected.delta_reason}`, 'overview-item-suggestion'));
+    if (Array.isArray(selected.evidence) && selected.evidence.length) {
+      const ul = element('ul', '', 'overview-evidence-list');
+      for (const ev of selected.evidence.slice(0, 6)) {
+        const li = element('li', '');
+        li.append(element('code', `${ev.kind}: ${ev.ref}`), document.createTextNode(` — ${ev.note}`));
+        ul.append(li);
+      }
+      cardEl.append(ul);
+    }
     return cardEl;
   }
 
@@ -724,7 +754,7 @@ function createCaretakingOverviewController({
     const cardEl = element('section', '', 'overview-card');
     const head = element('div', '', 'overview-card-head');
     const trend = Array.isArray(data.trend) ? data.trend : [];
-    head.append(element('h3', '历史健康趋势'), element('span', `最近 ${trend.length} 次评估`, 'muted'));
+    head.append(element('h2', '历史健康趋势'), element('span', `最近 ${trend.length} 次评估`, 'muted'));
     cardEl.append(head);
 
     if (!trend.length) {
@@ -1348,29 +1378,24 @@ function createCaretakingOverviewController({
     const frag = document.createDocumentFragment();
     frag.append(renderHeaderCard(state.data));
 
-    if (typeof createDeliveryHealthDashboard === 'function' && state.data.delivery_health) {
-      if (!state.deliveryCtrl) {
-        state.deliveryCtrl = createDeliveryHealthDashboard({
-          repositoryId,
-          initialData: state.data.delivery_health,
-          canConfigure: Boolean(state.data.permissions?.can_configure),
-          onRefreshed: () => void loadFull({ preserveFeedback: true }),
-        });
-      } else {
-        state.deliveryCtrl.update(state.data.delivery_health);
-      }
-      frag.append(state.deliveryCtrl.section);
-    }
+    // Band 2: Diagnostic overview (6-dim radar on left, trend + selected dimension evidence on right)
+    const diagGrid = element('div', '', 'overview-diagnostic-grid');
+    const diagLeft = element('div', '', 'overview-col');
+    diagLeft.append(renderRadarCard(state.data));
+    const diagRight = element('div', '', 'overview-col');
+    diagRight.append(renderTrendCard(state.data), renderDimensionDetailCard(state.data));
+    diagGrid.append(diagLeft, diagRight);
+    frag.append(diagGrid);
 
-    const grid = element('div', '', 'overview-main-grid');
-    const leftCol = element('div', '', 'overview-col');
-    leftCol.append(renderRadarCard(state.data), renderTrendCard(state.data), renderFindingsCard(state.data));
+    // Band 3: Action & planning loop (Findings on left, Roadmap Goals side-by-side on right)
+    const actionGrid = element('div', '', 'overview-action-grid');
+    const actionLeft = element('div', '', 'overview-col');
+    actionLeft.append(renderFindingsCard(state.data));
+    const actionRight = element('div', '', 'overview-col');
+    actionRight.append(renderGoalsCard(state.data));
+    actionGrid.append(actionLeft, actionRight);
+    frag.append(actionGrid);
 
-    const rightCol = element('div', '', 'overview-col');
-    rightCol.append(renderGoalsCard(state.data));
-
-    grid.append(leftCol, rightCol);
-    frag.append(grid);
     container.replaceChildren(frag);
   }
 

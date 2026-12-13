@@ -1,4 +1,4 @@
-/* Delivery Efficiency & Quality Health Dashboard embedded inside #/projects/<id>/overview/health */
+/* Delivery Efficiency & Quality Health Dashboard rendered in #/projects/<id>/overview/delivery */
 
 const DELIVERY_STATUS_META = {
   healthy: ['健康', 'success'],
@@ -200,7 +200,11 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
   const dState = {
     window: initialData?.window || '7d',
     snapshot: initialData || null,
-    timeseries: Array.isArray(initialData?.weekly_trend) ? initialData.weekly_trend : [],
+    timeseries: Array.isArray(initialData?.weekly_trend)
+      ? initialData.weekly_trend
+      : Array.isArray(initialData?.timeseries)
+        ? initialData.timeseries
+        : [],
     loading: false,
     error: null,
     feedback: null,
@@ -447,6 +451,8 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
 
     // Header row
     const head = element('div', '', 'overview-card-head delivery-head');
+    const titleBox = element('div', '', 'delivery-title-box');
+    titleBox.append(element('p', '实时客观指标 · Webhook 与历史回填自动计算', 'overview-eyebrow'));
     const titleWrap = element('div', '', 'delivery-title-wrap');
     titleWrap.append(element('h2', 'PR 交付效能与质量健康', 'overview-card-title'));
     const [stLabel, stTone] = DELIVERY_STATUS_META[snap.health_status] || ['健康', 'success'];
@@ -461,6 +467,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     bfBadge.dataset.testid = 'delivery-backfill-badge';
     if (bf?.last_error) bfBadge.title = bf.last_error;
     titleWrap.append(bfBadge);
+    titleBox.append(titleWrap);
 
     const ctrlWrap = element('div', '', 'delivery-controls');
     const winBar = element('div', '', 'overview-filter-bar');
@@ -490,7 +497,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
       ctrlWrap.append(cfgBtn);
     }
 
-    head.append(titleWrap, ctrlWrap);
+    head.append(titleBox, ctrlWrap);
     nodes.push(head);
 
     if (dState.error) {
@@ -541,7 +548,10 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
       nodes.push(banner);
     }
 
-    // 3 Core Goals Grid
+    // Section 1: 3 Core Goals
+    const goalsHead = element('div', '', 'delivery-section-head');
+    goalsHead.append(element('h3', '核心交付目标（默认分支）', 'delivery-section-title'), element('span', '质量稳定、交付速度与定时回归/发版三类联合目标', 'delivery-kv-sub'));
+    nodes.push(goalsHead);
     const goalsGrid = element('div', '', 'delivery-goals-grid');
 
     // Goal 1: Post-merge quality stability
@@ -550,7 +560,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     g1.dataset.testid = 'delivery-goal-quality';
     const g1Head = element('div', '', 'delivery-metric-head');
     g1Head.append(
-      element('h3', '1. 合入后质量稳定（默认分支）', 'delivery-metric-title'),
+      element('h4', '1. 合入后质量稳定（默认分支）', 'delivery-metric-title'),
       badge(q.breached ? '越线' : q.attention ? '关注' : '稳定', q.breached ? 'danger' : q.attention ? 'warning' : 'success'),
     );
     const g1Grid = element('dl', '', 'delivery-kv-grid');
@@ -571,7 +581,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     g2.dataset.testid = 'delivery-goal-velocity';
     const g2Head = element('div', '', 'delivery-metric-head');
     g2Head.append(
-      element('h3', '2. PR 交付速度与吞吐（默认分支）', 'delivery-metric-title'),
+      element('h4', '2. PR 交付速度与吞吐（默认分支）', 'delivery-metric-title'),
       badge(vel.breached ? `P90 超 ${vel.merge_p90_target_hours}h` : `目标 P90 ≤ ${vel.merge_p90_target_hours}h`, vel.breached ? 'danger' : 'success'),
     );
     const g2Grid = element('dl', '', 'delivery-kv-grid');
@@ -588,7 +598,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     g3.dataset.testid = 'delivery-goal-nightly-release';
     const g3Head = element('div', '', 'delivery-metric-head');
     g3Head.append(
-      element('h3', '3. 定时回归（Nightly）与发版健康', 'delivery-metric-title'),
+      element('h4', '3. 定时回归（Nightly）与发版健康', 'delivery-metric-title'),
       badge(g3Breached ? '存在异常' : '正常', g3Breached ? 'danger' : 'success'),
     );
     const g3Body = element('div', '', 'delivery-nightly-body');
@@ -630,7 +640,10 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     goalsGrid.append(g1, g2, g3);
     nodes.push(goalsGrid);
 
-    // 3 Real-Time Guardrails Strip
+    // Section 2: 3 Real-Time Guardrails Strip
+    const guardHead = element('div', '', 'delivery-section-head');
+    guardHead.append(element('h3', '实时护栏（即时告警）', 'delivery-section-title'), element('span', '高风险 PR 滞留、开放合并冲突与默认分支 CI 红灯时长', 'delivery-kv-sub'));
+    nodes.push(guardHead);
     const gr = snap.guardrails || {};
     const hr = gr.high_risk_stale || { count: 0, sla_hours: 24, breached: false, items: [] };
     const cf = gr.open_conflicts || { open_non_draft_count: 0, conflicted_count: 0, conflict_ratio_pct: 0, target_pct: 20, breached: false };
@@ -644,7 +657,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
       element('div', '', 'delivery-metric-head'),
     );
     gr1.firstChild.append(
-      element('h3', `护栏 1：高风险敏感 PR 滞留 >${hr.sla_hours}h`, 'delivery-metric-title'),
+      element('h4', `护栏 1：高风险敏感 PR 滞留 >${hr.sla_hours}h`, 'delivery-metric-title'),
       badge(hr.breached ? `${hr.count} 个越线` : '0 个', hr.breached ? 'danger' : 'success'),
     );
     if (Array.isArray(hr.items) && hr.items.length) {
@@ -667,7 +680,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     gr2.dataset.testid = 'delivery-guardrail-conflicts';
     const gr2Head = element('div', '', 'delivery-metric-head');
     gr2Head.append(
-      element('h3', '护栏 2：开放 PR 合并冲突占比', 'delivery-metric-title'),
+      element('h4', '护栏 2：开放 PR 合并冲突占比', 'delivery-metric-title'),
       badge(`${cf.conflict_ratio_pct ?? 0}%`, cf.breached ? 'danger' : 'success'),
     );
     gr2.append(
@@ -684,7 +697,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
       ? `持续红灯 ${fmtDeliveryHours(mc.red_duration_hours)}`
       : mc.status === 'healthy' ? '绿灯正常' : '尚无记录';
     gr3Head.append(
-      element('h3', `护栏 3：默认分支 CI 红灯时长`, 'delivery-metric-title'),
+      element('h4', `护栏 3：默认分支 CI 红灯时长`, 'delivery-metric-title'),
       badge(mcText, mcTone),
     );
     const mcDetail = mc.status === 'broken'
@@ -697,7 +710,10 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     guardGrid.append(gr1, gr2, gr3);
     nodes.push(guardGrid);
 
-    // Objective Observation (Report-Only Formal Approval + PR Size Reference)
+    // Section 3: Objective Observation & Weekly Trend
+    const obsSectionHead = element('div', '', 'delivery-section-head');
+    obsSectionHead.append(element('h3', '客观观测与趋势', 'delivery-section-title'), element('span', '以下指标仅作客观观测参考，不设全平台硬门槛', 'delivery-kv-sub'));
+    nodes.push(obsSectionHead);
     const fa = snap.formal_approval || {};
     const sz = snap.change_size_reference || {};
     const obsRow = element('div', '', 'delivery-observation-row');
@@ -705,7 +721,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     const obsLeft = element('div', '', 'delivery-obs-box');
     const obsHead = element('div', '', 'delivery-metric-head');
     obsHead.append(
-      element('h3', '默认分支非作者正式批准占比', 'delivery-metric-title'),
+      element('h4', '默认分支非作者正式批准占比', 'delivery-metric-title'),
       badge('仅客观观测 · 不设硬指标', ''),
     );
     obsLeft.append(
@@ -721,7 +737,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     const obsRight = element('div', '', 'delivery-obs-box');
     const szHead = element('div', '', 'delivery-metric-head');
     szHead.append(
-      element('h3', 'PR 改动规模参考', 'delivery-metric-title'),
+      element('h4', 'PR 改动规模参考', 'delivery-metric-title'),
       badge('仅供分析 · 不设全平台硬门槛', ''),
     );
     obsRight.append(
@@ -740,7 +756,7 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     const trendWrap = element('div', '', 'delivery-trend-wrap');
     const trendHead = element('div', '', 'delivery-metric-head');
     trendHead.append(
-      element('h3', '近 12 周交付速度与质量趋势（默认分支）', 'delivery-metric-title'),
+      element('h4', '近 12 周交付速度与质量趋势（默认分支）', 'delivery-metric-title'),
       element('span', '柱形：周合入数（红色表示该周出现回滚） · 实线：P90 耗时 · 虚线：P50 耗时', 'delivery-kv-sub'),
     );
     trendWrap.append(trendHead, renderDeliveryTrendSvg(dState.timeseries));
@@ -752,11 +768,93 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
   render();
   return {
     section,
+    getWindow() {
+      return dState.window;
+    },
     update(nextData) {
       if (!nextData) return;
       dState.snapshot = nextData;
+      if (nextData.window) dState.window = nextData.window;
       if (Array.isArray(nextData.weekly_trend)) dState.timeseries = nextData.weekly_trend;
+      else if (Array.isArray(nextData.timeseries)) dState.timeseries = nextData.timeseries;
       render();
+    },
+  };
+}
+
+function createDeliveryMetricsTabController({
+  repositoryId,
+  container,
+  alive,
+  onRevoke,
+  onDeliveryBadge,
+}) {
+  const tState = {
+    data: null,
+    loading: false,
+    error: null,
+    reqSeq: 0,
+    dashboard: null,
+  };
+
+  function render() {
+    if (!alive()) return;
+    if (tState.loading && !tState.data) {
+      container.replaceChildren(consoleState('正在读取交付效能与质量健康指标…', '正在加载默认分支合入速度、回滚率、定时回归、实时护栏与近 12 周趋势。', { tone: 'loading' }));
+      return;
+    }
+    if (tState.error && !tState.data) {
+      const box = element('div', '', 'overview-card');
+      const errP = element('p', `交付指标暂时无法读取：${readErrorText(tState.error)}`, 'view-error');
+      errP.setAttribute('role', 'alert');
+      box.append(errP, button('重新加载交付指标', () => void loadFull(), 'quiet'));
+      container.replaceChildren(box);
+      return;
+    }
+    if (!tState.data) return;
+
+    if (!tState.dashboard) {
+      tState.dashboard = createDeliveryHealthDashboard({
+        repositoryId,
+        initialData: tState.data,
+        canConfigure: Boolean(tState.data.permissions?.can_configure),
+        onRefreshed: () => void loadFull(),
+      });
+    } else {
+      tState.dashboard.update(tState.data);
+    }
+    if (container.firstChild !== tState.dashboard.section || container.childElementCount !== 1) {
+      container.replaceChildren(tState.dashboard.section);
+    }
+  }
+
+  async function loadFull() {
+    const seq = ++tState.reqSeq;
+    tState.loading = !tState.data;
+    tState.error = null;
+    if (!tState.data) render();
+    try {
+      const win = tState.dashboard?.getWindow?.() || '7d';
+      const data = await api(`/api/repositories/${encodeURIComponent(repositoryId)}/pr-metrics/overview?window=${encodeURIComponent(win)}&include_timeseries=1`);
+      if (!alive() || seq !== tState.reqSeq) return;
+      tState.data = data;
+      tState.loading = false;
+      tState.error = null;
+      if (typeof onDeliveryBadge === 'function') onDeliveryBadge(data.health_status || 'healthy');
+      render();
+    } catch (err) {
+      if (!alive() || seq !== tState.reqSeq) return;
+      if (typeof onRevoke === 'function' && onRevoke(err)) return;
+      tState.loading = false;
+      tState.error = err;
+      render();
+    }
+  }
+
+  return {
+    loadFull,
+    destroy() {
+      tState.reqSeq++;
     },
   };
 }

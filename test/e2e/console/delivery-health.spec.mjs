@@ -132,8 +132,10 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await expect(page.locator('[data-pr-filter="conflicted"]')).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.workbench-pr-row[data-pr-number="42"]')).toBeVisible();
 
-    // 4. Switch to Health & Roadmap (#/projects/101/overview/health)
-    await page.goto(`${h.admin}/#/projects/101/overview/health`);
+    // 4. Switch to standalone Delivery Metrics tab (#/projects/101/overview/delivery)
+    await page.locator('[data-workbench-view="delivery"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
+    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
     const dashboard = page.getByTestId('delivery-health-dashboard');
     await expect(dashboard).toBeVisible();
     await expect(page.getByTestId('delivery-breach-banner')).toBeVisible();
@@ -152,6 +154,15 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     await settingsForm.getByRole('button', { name: '保存指标配置' }).click();
     expect((await saveResp).status()).toBe(200);
     await expect(page.getByTestId('delivery-goal-velocity')).toContainText('36h');
+
+    // Verify AI Evaluation & Roadmap (#/projects/101/overview/health) stays focused on AI Caretaking without mixing in delivery-health-dashboard
+    await page.locator('[data-workbench-view="health"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/health$/);
+    await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
+    await expect(page.getByTestId('delivery-health-dashboard')).toHaveCount(0);
+    await page.getByRole('link', { name: '查看实时交付指标 →' }).click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
+    await expect(dashboard).toBeVisible();
 
     // Verify mobile viewport (390x844) layout stays overflow-free
     await page.setViewportSize({ width: 390, height: 844 });
