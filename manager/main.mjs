@@ -42,7 +42,7 @@ const { server, recovered } = createManagerServer({ projects, token, assistants 
 server.listen(8793, '0.0.0.0');
 // Bound HTTP draining and teardown below compose.yaml stop_grace_period (100s) so deployments never hit Docker SIGKILL.
 const shutdownDrainMs = 5_000, shutdownLimitMs = 80_000;
-let timer, assistantTimer, stopping = false, checking = false, checkingAssistants = false;
+let timer, assistantTimer, stopping = false, checking, checkingAssistants, sealing;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if (stopping) return; stopping = true;
   clearInterval(timer); clearInterval(assistantTimer);
@@ -53,7 +53,9 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   server.close(async () => {
     clearTimeout(forceConnections);
     try {
-      await recovered; await assistants.shutdown(); await projects.shutdown(); await db.close();
+      await recovered;
+      await Promise.allSettled([checking, checkingAssistants, sealing]);
+      await assistants.shutdown(); await projects.shutdown(); await db.close();
       clearTimeout(forceExit);
       process.exit(0);
     } catch (error) {
@@ -66,7 +68,15 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
 await recovered;
 // Background work once the manager is ready: close trajectory files a stopped process left open, then remove the files no
 // call replays any more (#671).
-if (!stopping) void projects.trajectories.seal().catch(error => console.error('[manager] sealing trajectory files failed:', error)).then(() => { if (!stopping) projects.expiry.start(); });
-if (!stopping) timer = setInterval(async () => { if (checking) return; checking = true; try { await projects.check(assistants.activeImages()); } finally { checking = false; } }, 5000);
+if (!stopping) sealing = projects.trajectories.seal().catch(error => console.error('[manager] sealing trajectory files failed:', error)).then(() => { if (!stopping) projects.expiry.start(); });
+if (!stopping) timer = setInterval(() => {
+  if (checking || stopping) return;
+  checking = projects.check(assistants.activeImages())
+    .catch(error => console.error('[manager] project check failed:', error)).finally(() => { checking = undefined; });
+}, 5000);
 // Assistant computers keep their own timer: their idle timeouts never wait behind a slow project check.
-if (!stopping) assistantTimer = setInterval(async () => { if (checkingAssistants) return; checkingAssistants = true; try { await assistants.check(); } catch (error) { console.error('[manager] assistant computer check failed:', error); } finally { checkingAssistants = false; } }, 5000);
+if (!stopping) assistantTimer = setInterval(() => {
+  if (checkingAssistants || stopping) return;
+  checkingAssistants = assistants.check()
+    .catch(error => console.error('[manager] assistant computer check failed:', error)).finally(() => { checkingAssistants = undefined; });
+}, 5000);

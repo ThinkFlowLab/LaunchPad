@@ -42,6 +42,7 @@ export async function addUsage(sql, changes) {
   const rows = [...sums.values()];
   await sql`INSERT INTO trajectory_usage (repository_id, kind, count, bytes)
     SELECT * FROM unnest(${rows.map(row => row[0])}::text[], ${rows.map(row => row[1])}::text[], ${rows.map(row => row[2])}::bigint[], ${rows.map(row => row[3])}::bigint[])
+    ORDER BY 1, 2
     ON CONFLICT (repository_id, kind) DO UPDATE SET count = trajectory_usage.count + excluded.count, bytes = trajectory_usage.bytes + excluded.bytes`;
 }
 /** The usage rows of a file's totals, added (sign 1) when it closes or taken off (sign -1) when it expires. */
@@ -166,16 +167,15 @@ export class Trajectories {
     handle.closed = true;
     if (this.open.get(handle.scope.key) === handle) this.open.delete(handle.scope.key);
     const closing = { at: new Date(), bytes: handle.bytes, records: handle.records, last: handle.last, counts: { ...handle.counts } };
-    handle.closing = this.track(this.db.pool.begin(async sql => {
-      const values = [closing.at, closing.bytes, closing.records, closing.last, json(closing.counts)];
-      let [changed] = await sql`UPDATE trajectory_files SET closed_at = ${values[0]}, bytes = ${values[1]}, records = ${values[2]}, last_sha256 = ${values[3]},
-        counts = ${values[4]}::text::jsonb WHERE id = ${handle.id} AND closed_at IS NULL RETURNING id`;
-      // An entry whose insert never landed is written closed; one a sealer closed first stays as it is.
-      if (!changed) [changed] = await sql`INSERT INTO trajectory_files (id, repository_id, workspace_id, path, created_at, closed_at, bytes, records, last_sha256, counts)
-        VALUES (${handle.id}, ${handle.scope.repository_id}, ${handle.scope.workspace_id}, ${handle.path}, ${handle.created_at}, ${values[0]}, ${values[1]}, ${values[2]}, ${values[3]}, ${values[4]}::text::jsonb)
-        ON CONFLICT (id) DO NOTHING RETURNING id`;
+    // This file exists independently of the caller's transaction. One upsert also covers an insert still in flight.
+    handle.closing = this.track(this.db.outside(() => this.db.transaction(async sql => {
+      const [changed] = await sql`INSERT INTO trajectory_files (id, repository_id, workspace_id, path, created_at, closed_at, bytes, records, last_sha256, counts)
+        VALUES (${handle.id}, ${handle.scope.repository_id}, ${handle.scope.workspace_id}, ${handle.path}, ${handle.created_at}, ${closing.at},
+          ${closing.bytes}, ${closing.records}, ${closing.last}, ${json(closing.counts)}::text::jsonb)
+        ON CONFLICT (id) DO UPDATE SET closed_at=excluded.closed_at, bytes=excluded.bytes, records=excluded.records,
+          last_sha256=excluded.last_sha256, counts=excluded.counts WHERE trajectory_files.closed_at IS NULL RETURNING id`;
       if (changed) await addUsage(sql, fileUsage(handle.scope.repository_id, closing.bytes, closing.counts, 1));
-    })).catch(error => { console.error(`[manager] closing trajectory file ${handle.path} failed:`, error); });
+    }))).catch(error => { console.error(`[manager] closing trajectory file ${handle.path} failed:`, error); });
     handle.chain = handle.chain.then(() => new Promise(done => fdatasync(handle.fd, () => closeAsync(handle.fd, () => done()))));
     void Promise.all([handle.chain, handle.closing]).then(() => { if (this.handles.get(handle.id) === handle) this.handles.delete(handle.id); });
     return handle.closing;

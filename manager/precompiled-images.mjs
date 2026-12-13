@@ -269,8 +269,8 @@ export class PrecompiledImageBuilder {
       if (existing?.Id) {
         await this.persisted();
         const [row] = await this.db.sql`SELECT output FROM precompiled_images WHERE image_key = ${imageKey}`;
-        if (row) this.touchRow(imageKey, existing.Size ?? null);
-        else this.upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state: 'ready', sizeBytes: existing.Size ?? null, finishedAt: nowIso() });
+        if (row) void this.touchRow(imageKey, existing.Size ?? null);
+        else void this.upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state: 'ready', sizeBytes: existing.Size ?? null, finishedAt: nowIso() });
         const buildId = newBuildId();
         return {
           build_id: buildId,
@@ -335,7 +335,7 @@ export class PrecompiledImageBuilder {
       };
       this.jobsByKey.set(jobKey, job);
       this.queue.push(job);
-      this.upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state: 'queued', output: '' });
+      void this.upsertRow({ imageKey, tag, kind, parentImageId, baseImageId, spec, state: 'queued', output: '' });
       try { onProgress?.(this.snapshotJob(job, subId)); } catch {}
       this.drain();
     }
@@ -368,7 +368,7 @@ export class PrecompiledImageBuilder {
         job.state = 'cancelled';
         job.finishedAt = nowIso();
         job.updatedAt = job.finishedAt;
-        this.upsertRow({
+        void this.upsertRow({
           imageKey: job.imageKey, tag: job.tag, kind: job.kind, parentImageId: job.parentImageId,
           baseImageId: job.baseImageId, spec: job.spec, state: 'cancelled', output: job.output || null, finishedAt: job.finishedAt,
         });
@@ -387,7 +387,7 @@ export class PrecompiledImageBuilder {
     const job = this.queue.shift();
     this.active = job;
     this.notifyQueuePositions();
-    void this.runJob(job).finally(() => {
+    this.runningJob = this.runJob(job).catch(error => this.logFailure('image build failed', error)).finally(() => {
       if (this.active === job) this.active = null;
       if (this.jobsByKey.get(job.jobKey) === job) this.jobsByKey.delete(job.jobKey);
       this.drain();
@@ -399,7 +399,7 @@ export class PrecompiledImageBuilder {
       job.state = 'cancelled';
       job.finishedAt = nowIso();
       job.updatedAt = job.finishedAt;
-      this.upsertRow({
+      void this.upsertRow({
         imageKey: job.imageKey, tag: job.tag, kind: job.kind, parentImageId: job.parentImageId,
         baseImageId: job.baseImageId, spec: job.spec, state: 'cancelled', output: job.output || null, finishedAt: job.finishedAt,
       });
@@ -419,7 +419,7 @@ export class PrecompiledImageBuilder {
         job.state = 'ready';
         job.finishedAt = finished;
         job.updatedAt = finished;
-        this.touchRow(job.imageKey, existing.Size ?? null);
+        void this.touchRow(job.imageKey, existing.Size ?? null);
         this.notifySubscribers(job);
         for (const sub of [...job.subscribers]) {
           if (!sub.cancelled) sub.resolve({ image: existing, image_key: job.imageKey, tag: job.tag, cached: true, output: null });
@@ -429,7 +429,7 @@ export class PrecompiledImageBuilder {
       }
     }
 
-    this.upsertRow({
+    void this.upsertRow({
       imageKey: job.imageKey, tag: job.tag, kind: job.kind, parentImageId: job.parentImageId,
       baseImageId: job.baseImageId, spec: job.spec, state: 'building', output: '',
     });
@@ -467,7 +467,7 @@ export class PrecompiledImageBuilder {
           if (now - job.lastPersistAt >= 1000) {
             job.lastPersistAt = now;
             const { output, updatedAt, imageKey } = job;
-            this.persist(() => this.db.sql`UPDATE precompiled_images SET output = ${output}, last_used_at = ${updatedAt} WHERE image_key = ${imageKey}`);
+            void this.persist(() => this.db.sql`UPDATE precompiled_images SET output = ${output}, last_used_at = ${updatedAt} WHERE image_key = ${imageKey}`);
           }
           this.notifySubscribers(job);
         },
@@ -480,7 +480,7 @@ export class PrecompiledImageBuilder {
       job.state = 'ready';
       job.finishedAt = nowIso();
       job.updatedAt = job.finishedAt;
-      this.upsertRow({
+      void this.upsertRow({
         imageKey: job.imageKey, tag: job.tag, kind: job.kind, parentImageId: job.parentImageId,
         baseImageId: job.baseImageId, spec: job.spec, state: 'ready', output: job.output, sizeBytes: image.Size ?? null, finishedAt: job.finishedAt,
       });
@@ -495,7 +495,7 @@ export class PrecompiledImageBuilder {
       job.state = cancelled ? 'cancelled' : 'failed';
       job.finishedAt = nowIso();
       job.updatedAt = job.finishedAt;
-      this.upsertRow({
+      void this.upsertRow({
         imageKey: job.imageKey, tag: job.tag, kind: job.kind, parentImageId: job.parentImageId,
         baseImageId: job.baseImageId, spec: job.spec, state: job.state, output: job.output || null, finishedAt: job.finishedAt,
       });
@@ -728,6 +728,7 @@ export class PrecompiledImageBuilder {
     if (this.active) {
       for (const sub of [...this.active.subscribers]) this.cancelSubscriber(this.active, sub);
     }
+    await this.runningJob;
     await this.removeBuildNetwork();
     await this.persisted();
   }

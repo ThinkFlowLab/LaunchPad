@@ -582,7 +582,7 @@ export class Projects {
         // The last call to leave answers once the computer reads ready again, so its caller sees the state it left.
         return settled;
       });
-    const settled = run.catch(() => {}); this.pending.add(settled); settled.then(() => this.pending.delete(settled));
+    const settled = run.catch(() => {}); this.pending.add(settled); void settled.then(() => this.pending.delete(settled));
     return run;
   }
   running(repo) { return this.gates.get(repo)?.shared || 0; }
@@ -1326,7 +1326,7 @@ export class Projects {
       const cached = await this.images.checkLayeredCache({ approvedImage: approved, globalSpec: globalEnv, projectSpec, egress: spec.egress });
       if (cached.cached && cached.image) {
         const finished_at = new Date().toISOString();
-        if (cached.image_key) this.images.touchRow(cached.image_key, cached.image.Size ?? null);
+        if (cached.image_key) void this.images.touchRow(cached.image_key, cached.image.Size ?? null);
         const existingOutput = await this.buildOutput(repo);
         record({
           image_key: cached.image_key, image_id: cached.image.Id, tag: cached.tag, phase: projectSpec.packages.length || normalizeScript(projectSpec.setup_script) ? 'project' : 'global',
@@ -1933,11 +1933,17 @@ export class Projects {
   async check(assistantImages = []) {
     const projects = await this.list();
     for (const row of projects) if (['ready', 'busy'].includes(row.state)) this.prune(row.repository_id, row.generation);
-    void this.scanStorage(); void this.readDockerUsage(); void this.refreshFootprint();
-    void this.reconcileGlobalImage().catch(error => logFailure('reconciling global precompiled image failed', error));
+    const track = work => {
+      if (!work) return;
+      const settled = work.catch(error => logFailure('background maintenance failed', error));
+      this.pending.add(settled);
+      void settled.finally(() => this.pending.delete(settled));
+    };
+    track(this.scanStorage()); track(this.readDockerUsage()); track(this.refreshFootprint());
+    track(this.reconcileGlobalImage());
     if (Date.now() - this.lastPruneAt >= 30 * 60_000) {
       this.lastPruneAt = Date.now();
-      void this.prunePrecompiledImages(assistantImages, { force: false }).catch(error => logFailure('precompiled image GC failed', error));
+      track(this.prunePrecompiledImages(assistantImages, { force: false }));
     }
     await Promise.all(projects.filter(p => p.state === 'ready' && !this.gates.has(p.repository_id)).map(row => this.lock(row.repository_id, async () => {
       const current = await this.get(row.repository_id); if (current?.state !== 'ready') return;
@@ -1955,7 +1961,16 @@ export class Projects {
   // The storage page's numbers from this manager: trajectory totals per project (kind 'open' sizes the files still being
   // written, one per running task; 'expired' counts the files removed after their window), the database's size, the disk
   // with its reserve and the expiry. trajectory_usage holds a few rows per project: nothing here scans the ledger.
+  async reclaimStorage(input) {
+    await this.setRetention(input);
+    const result = await this.expiry.pass();
+    await this.readingFootprint;
+    this.footprint = null;
+    await this.refreshFootprint(Date.now(), { force: true });
+    return result;
+  }
   async storage() {
+    await this.loadScanState();
     const sql = this.db.sql;
     const [usage, openFiles, [{ bytes }], computers, docker, precompiledRows, workspaces, expiry] = await Promise.all([
       sql`SELECT repository_id, kind, count, bytes FROM trajectory_usage`,
@@ -2149,7 +2164,9 @@ export class Projects {
   async shutdown() {
     await this.images.shutdown();
     // The database stays open: its owner (main.mjs, the compute driver) closes it once this returns.
-    await this.expiry.stop(); await Promise.all([...this.pending]); for (const row of await this.list()) await this.stopAll(row.repository_id);
+    await this.expiry.stop();
+    await Promise.allSettled([...this.pending, this.readingFootprint, this.reconcilingGlobal]);
+    for (const row of await this.list()) await this.stopAll(row.repository_id);
     this.trajectories.closeAll(); await this.trajectories.settle(); await Promise.all([...this.chains.values()]);
   }
 }

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { managerFixture } from '../../../fixtures/project-manager-fixture.mjs';
 import { once } from 'node:events';
-import { TrajectoryExpiry } from '../../../../manager/trajectories.mjs';
+import { TrajectoryExpiry, Trajectories } from '../../../../manager/trajectories.mjs';
 import { createManagerServer } from '../../../../manager/server.mjs';
 import { ManagerClient } from '../../../../dist/projects/service.js';
 
@@ -145,4 +145,20 @@ test('the manager answers a write that failed on a full disk with disk_full', as
   t.mock.method(f.projects.trajectories, 'append', () => { throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' }); });
   const client = new ManagerClient(`http://127.0.0.1:${server.address().port}`, token);
   await assert.rejects(client.call('POST', '/v1/projects/101/execute', call(generation, { type: 'workspace_command', command: 'a' })), error => error.code === 'disk_full' && error.status === 507);
+});
+
+test('closing a trajectory ahead of its delayed index insert records the file exactly once', async t => {
+  const f = await managerFixture(t);
+  await ready(f);
+  const tr = f.projects.trajectories, insert = tr.insertEntry.bind(tr);
+  const { promise, resolve } = Promise.withResolvers();
+  tr.insertEntry = async handle => { await promise; await insert(handle); };
+  const handle = tr.handle(Trajectories.scope('101', workspace));
+  try { await tr.finish(handle); } finally { resolve(); }
+  await tr.settle();
+  await tr.finish(handle);
+  const file = await one(f.db.sql`SELECT closed_at FROM trajectory_files WHERE id = ${handle.id}`);
+  assert.ok(file.closed_at);
+  const usage = await one(f.db.sql`SELECT count FROM trajectory_usage WHERE repository_id='101' AND kind='files'`);
+  assert.equal(Number(usage.count), 1);
 });

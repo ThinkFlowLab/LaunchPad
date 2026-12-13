@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { NodeAgent } from '../../../manager/node-agent.mjs';
+import { DockerComputeDriver } from '../../../manager/compute-driver.mjs';
 import { Projects } from '../../../manager/projects.mjs';
 import { AssistantComputers } from '../../../manager/assistant-computers.mjs';
 import { managerDatabase } from '../../fixtures/manager-database.mjs';
@@ -369,4 +371,25 @@ test('manager mounts model-gateway read-only on project and assistant computers 
     Target: '/run/model-gateway',
     ReadOnly: true,
   });
+});
+
+test('a remote project start waits for its database revision and syncs before dispatch', async () => {
+  const events = [];
+  const node = Object.assign(Object.create(NodeAgent.prototype), {
+    driver: { projects: { async get() { return { tools_revision: 7 }; } },
+      async dispatchLocalManagerRequest() { events.push('dispatch'); } },
+    sync: { async syncProjectTools(id, revision) { events.push([id, revision]); } },
+    _syncOptionalNamespace: async () => {}, _syncRequiredNamespace: fn => fn(),
+  });
+  await node._executeOperation('POST', '/v1/projects/101/start', {});
+  assert.deepEqual(events, [['101', 7], 'dispatch']);
+});
+
+test('remote mount discovery includes active assistant leases through the local manager interface', async () => {
+  const assistants = { leases: new Map([['owner', { state: 'busy' }]]) };
+  const driver = Object.assign(Object.create(DockerComputeDriver.prototype), {
+    init: async () => {}, ready: true, assistants,
+    projects: { async activeProjectToolMounts(source) { assert.equal(source, assistants); return [...source.leases.keys()]; } },
+  });
+  assert.deepEqual(await driver.dispatchLocalManagerRequest('GET', '/v1/project-tools/mounts'), ['owner']);
 });

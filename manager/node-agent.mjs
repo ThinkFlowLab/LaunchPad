@@ -872,7 +872,7 @@ export class NodeAgent extends EventEmitter {
         const repoId = projProvision[1];
         await this._syncOptionalNamespace(() => this.sync.syncAgentTools(normalizeNodeArch(process.arch)));
         await this._syncOptionalNamespace(() => this.sync.syncSkillStore(`projects/${repoId}`));
-        const desiredToolsRev = this.driver.projects?.get?.(repoId)?.tools_revision;
+        const desiredToolsRev = (await this.driver.projects?.get?.(repoId))?.tools_revision;
         if (Number.isSafeInteger(desiredToolsRev) && desiredToolsRev >= 1) {
           await this._syncRequiredNamespace(() => this.sync.syncProjectTools(repoId, desiredToolsRev));
         }

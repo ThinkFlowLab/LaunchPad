@@ -1,4 +1,4 @@
-// Fails on a statement that drops a Promise (or another thenable) without handling it, under src/:
+// Fails on a statement that drops a Promise (or another thenable) without handling it, under src/ and manager/:
 //
 //   db.sql`UPDATE …`;          // never sent: a postgres.js query only runs once awaited
 //   repo.save(task);           // the caller goes on before the write, and its error is lost
@@ -18,7 +18,8 @@ const configPath = ts.findConfigFile(root, ts.sys.fileExists, 'tsconfig.json');
 const { config, error } = ts.readConfigFile(configPath, ts.sys.readFile);
 if (error) throw new Error(ts.flattenDiagnosticMessageText(error.messageText, '\n'));
 const parsed = ts.parseJsonConfigFileContent(config, ts.sys, root);
-const program = ts.createProgram(parsed.fileNames, { ...parsed.options, noEmit: true });
+const manager = ts.sys.readDirectory(root + '/manager', ['.mjs']);
+const program = ts.createProgram([...parsed.fileNames, ...manager], { ...parsed.options, noEmit: true, allowJs: true });
 const checker = program.getTypeChecker();
 
 function thenable(type, at) {
@@ -49,7 +50,7 @@ function guarded(node) {
 
 const findings = [];
 for (const file of program.getSourceFiles()) {
-  if (file.isDeclarationFile || !relative(root, file.fileName).startsWith('src/')) continue;
+  if (file.isDeclarationFile || !/^(src|manager)\//.test(relative(root, file.fileName))) continue;
   const visit = node => {
     if (ts.isExpressionStatement(node)) {
       let expression = node.expression;
@@ -76,4 +77,4 @@ if (findings.length) {
   console.error(`Unhandled Promises (await, return, or \`void\` with a .catch) — scripts/check-floating-promises.mjs:\n${findings.map(line => '  ' + line).join('\n')}`);
   process.exit(1);
 }
-console.log('No unhandled Promises under src/');
+console.log('No unhandled Promises under src/ and manager/');

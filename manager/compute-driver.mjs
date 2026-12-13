@@ -140,7 +140,12 @@ export class DockerComputeDriver {
   async recover() {
     await this.init();
     if (!this._recovered) {
-      this._recovered = this.projects.recover();
+      this._recovered = (async () => {
+        await this.projects.recover();
+        await this.assistants.recover();
+        await this.projects.trajectories.seal();
+        this.projects.expiry.start();
+      })().catch(error => { this._recovered = null; throw error; });
     }
     await this._recovered;
     this.ready = true;
@@ -148,29 +153,18 @@ export class DockerComputeDriver {
 
   startBackgroundChecks(intervalMs = 5_000) {
     if (this._timers.length || !this.projects || !this.assistants) return;
-    const projectTimer = setInterval(async () => {
-      if (this._checking || !this.projects || !this.assistants) return;
-      this._checking = true;
-      try {
-        await this.projects.check(this.assistants.activeImages());
-      } catch {
-        // background check failures are logged internally
-      } finally {
-        this._checking = false;
-      }
+    const projectTimer = setInterval(() => {
+      if (this._checking) return;
+      this._checking = this.projects.check(this.assistants.activeImages())
+        .catch(error => console.error('[manager] project check failed:', error))
+        .finally(() => { this._checking = null; });
     }, intervalMs);
     projectTimer.unref?.();
-
-    const assistantTimer = setInterval(async () => {
-      if (this._checkingAssistants || !this.assistants) return;
-      this._checkingAssistants = true;
-      try {
-        await this.assistants.check();
-      } catch {
-        // ignore transient background error
-      } finally {
-        this._checkingAssistants = false;
-      }
+    const assistantTimer = setInterval(() => {
+      if (this._checkingAssistants) return;
+      this._checkingAssistants = this.assistants.check()
+        .catch(error => console.error('[manager] assistant check failed:', error))
+        .finally(() => { this._checkingAssistants = null; });
     }, intervalMs);
     assistantTimer.unref?.();
 
@@ -207,7 +201,7 @@ export class DockerComputeDriver {
         runningProjects = list.filter(p => p.state === 'ready' || p.state === 'busy').length;
       } catch {}
       try {
-        const imgs = await this.projects.precompiledImages();
+        const imgs = await this.projects.listPrecompiledImages(this.assistants?.activeImages());
         precompiledImages = Array.isArray(imgs?.images) ? imgs.images.length : 0;
       } catch {}
     }
@@ -272,13 +266,14 @@ export class DockerComputeDriver {
     if (method === 'POST' && path === '/v1/defaults/build/cancel') return projects.cancelGlobalBuild();
     if (method === 'GET' && path === '/v1/storage') return await projects.storage();
     if (method === 'PUT' && path === '/v1/storage/retention') return projects.setRetention(input);
-    if (method === 'POST' && path === '/v1/storage/reclaim') return await projects.reclaimStorage();
-    if (method === 'GET' && path === '/v1/precompiled-images') return await projects.precompiledImages();
+    if (method === 'POST' && path === '/v1/storage/reclaim') return projects.reclaimStorage(input);
+    if (method === 'PUT' && path === '/v1/storage/scan-schedule') return projects.setScanSchedule(input);
+    if (method === 'GET' && path === '/v1/precompiled-images') return await projects.listPrecompiledImages(assistants?.activeImages());
     if (method === 'POST' && path === '/v1/precompiled-images/prune') {
-      return await projects.prunePrecompiledImages(assistants?.activeImages() ?? new Set());
+      return await projects.prunePrecompiledImages(assistants?.activeImages(), { force: true });
     }
     if (method === 'GET' && path === '/v1/project-tools/mounts') {
-      return projects.projectToolsMounts(assistants?.list?.()?.computers ?? []);
+      return projects.activeProjectToolMounts(assistants);
     }
     if (method === 'PUT' && /^\/v1\/projects\/[1-9]\d{0,19}\/tools$/.test(path)) {
       return projects.setToolsRevision(path.split('/')[3], input.revision === undefined ? null : input.revision);
@@ -430,6 +425,7 @@ export class DockerComputeDriver {
     for (const timer of this._timers) clearInterval(timer);
     this._timers = [];
     if (this._recovered) await this._recovered.catch(() => {});
+    await Promise.allSettled([this._checking, this._checkingAssistants]);
     if (this.assistants) await this.assistants.shutdown().catch(() => {});
     if (this.projects) await this.projects.shutdown().catch(() => {});
     if (this.ownsDb && this.db) { await this.db.close().catch(() => {}); this.db = null; }

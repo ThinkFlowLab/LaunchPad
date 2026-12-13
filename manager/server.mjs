@@ -41,11 +41,7 @@ export function createManagerServer({ projects, token, assistants = null }) {
       else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/notes\/reclaim$/.test(path)) result = await projects.reclaimNotes(path.split('/')[3]);
       else if (req.method === 'GET' && path === '/v1/storage') result = await projects.storage();
       else if (req.method === 'POST' && path === '/v1/storage/reclaim') {
-        await projects.setRetention(await json(req));
-        result = await projects.expiry.pass();
-        await projects.readingFootprint;
-        projects.footprint = null;
-        await projects.refreshFootprint(Date.now(), { force: true });
+        result = await projects.reclaimStorage(await json(req));
       }
       // The window of the manager's copies of runner-call bodies, set from the control plane's storage settings (#671).
       else if (req.method === 'PUT' && path === '/v1/storage/retention') result = await projects.setRetention(await json(req));
