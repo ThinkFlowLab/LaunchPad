@@ -349,7 +349,9 @@ test('manager/server.mjs accepts >1.5 MiB execute payloads and proxies async /v1
 
 test('Docker.execRunner fallback uses base64url argv for <=95 KiB and AttachStdin --stdin upgrade for 1 MiB+ chunks up to 8 MiB', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'docker-exec-fallback-'));
-  const sockPath = relative(process.cwd(), join(dir, 'docker.sock'));
+  // The docker.sock address must stay below the 107-byte sun_path limit, also inside deep worktree TMPDIRs.
+  const sockDir = Buffer.byteLength(join(dir, 'docker.sock')) < 100 ? dir : mkdtempSync(join('/tmp', 'docker-exec-fallback-'));
+  const sockPath = relative(process.cwd(), join(sockDir, 'docker.sock'));
   const execs = new Map();
   let seq = 0;
 
@@ -431,6 +433,7 @@ test('Docker.execRunner fallback uses base64url argv for <=95 KiB and AttachStdi
   t.after(async () => {
     await new Promise(r => server.close(r));
     rmSync(dir, { recursive: true, force: true });
+    rmSync(sockDir, { recursive: true, force: true });
   });
 
   const docker = new Docker(sockPath);
