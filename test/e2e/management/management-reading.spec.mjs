@@ -320,7 +320,11 @@ test('long management conversation loads latest page first, prepends older pages
         try { await route.fulfill({ response }); } catch { /* Aborted on conversation switch. */ }
       } finally { staleDone.resolve(); }
     }, { times: 1 });
-    await historyBar.getByRole('button', { name: '加载更早记录', exact: true }).click();
+    // Trigger the older-page load by scrolling to the top instead of clicking the bar button: the click's own
+    // scrollIntoViewIfNeeded raced the TOP_LOAD_THRESHOLD auto-load, which replaced the button with the loading
+    // text mid-click and left the click waiting for a node that no longer exists under CI load.
+    await feed.evaluate(node => { node.scrollTop = 0; });
+    await expect(historyBar).toHaveAttribute('data-state', 'loading');
     await staleArrived;
     await page.locator(`.management-conversation[data-conversation-id="${convB}"]`).click();
     await expect(feed.locator('.management-turn')).toHaveCount(2);
