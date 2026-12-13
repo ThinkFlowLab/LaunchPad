@@ -180,7 +180,14 @@ async function piRuntime(){
 // daemon started that process itself (runner/ssh-agent.mjs rearm); state.json alone proves nothing.
 async function startAgent(dir,root,boot,workspaceId,{onSpawn,onAttach,env}={}){
   const old=await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>null);
-  if(old){if(old.state==='running')try{if(old.boot!==boot)throw new Error();process.kill(old.pid,0);}catch{return {error:'agent_interrupted'};}
+  if(old){if(old.state==='running'){
+      try{if(old.boot!==boot)throw new Error();process.kill(old.pid,0);}
+      catch{
+        const reread=await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>null);
+        if(!reread||reread.state==='running')return {error:'agent_interrupted'};
+        return {started:true};
+      }
+    }
     if(old.state==='running'&&Number.isSafeInteger(old.pid))try{onAttach?.(old.pid);}catch{}
     return {started:true};}
   JSON.parse(await readFile(dir+'/input.json','utf8'));
@@ -203,7 +210,15 @@ const knownIds=value=>new Set(Array.isArray(value)?value.filter(id=>typeof id===
 const activeAgentStates=['running','review_resuming'];
 async function agentState(dir,boot){
   const state=await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>({state:'missing'}));
-  if(['running','review_ready','review_resuming'].includes(state.state)&&state.pid)try{if(state.boot!==undefined&&state.boot!==boot)throw new Error();process.kill(state.pid,0);}catch{state.state='interrupted';}
+  if(['running','review_ready','review_resuming'].includes(state.state)&&state.pid){
+    try{if(state.boot!==undefined&&state.boot!==boot)throw new Error();process.kill(state.pid,0);}
+    catch{
+      // Re-read before marking interrupted: pi-entry.mjs atomically writes completed/failed right before exiting.
+      const reread=await readFile(dir+'/state.json','utf8').then(JSON.parse).catch(()=>null);
+      if(reread&&!['running','review_ready','review_resuming'].includes(reread.state))return reread;
+      state.state='interrupted';
+    }
+  }
   return state;
 }
 const unseenRequestFile=async(subdir,known)=>(await readdir(subdir).catch(()=>[])).some(name=>/^[a-f0-9]{48}\.json$/.test(name)&&!known.has(name.slice(0,48)));

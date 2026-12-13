@@ -364,25 +364,34 @@ test('repository overview renders 6-dim SVG radar with unknown axis, supports go
     await page.clock.install();
     await page.goto(h.admin + '/#/projects/101/overview/health');
     await expect(page.getByTestId('caretaking-overall-score')).toHaveText('81 分');
-    // Wait for initial mount batch to settle, then start recording strictly background poll requests
-    await page.clock.runFor(200);
+    // Wait for the entire initial update() batch (including board/roles/env) to finish and re-enable refresh,
+    // guaranteeing the first 5s setTimeout(poll, 5000) is armed before advancing the fake clock.
+    const refreshBtn = page.getByRole('button', { name: '刷新总览', exact: true });
+    await expect(refreshBtn).toBeEnabled();
     const pollUrls = [];
     const onReq = req => {
       const path = new URL(req.url()).pathname;
       if (path.startsWith('/api/')) pollUrls.push(path);
     };
     page.on('request', onReq);
-    // Advance two 5-second poll cycles (waiting for each async fetch to settle before advancing the next timer)
+    // Advance two 5-second poll cycles, waiting for each status response and re-armed timer before the next tick.
+    const poll1 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.length).toBeGreaterThanOrEqual(1);
+    await poll1;
+    await expect(refreshBtn).toBeEnabled();
+    const poll2 = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview/status');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.length).toBeGreaterThanOrEqual(2);
+    await poll2;
+    await expect(refreshBtn).toBeEnabled();
+    expect(pollUrls.length).toBeGreaterThanOrEqual(2);
     expect(pollUrls.every(p => p === '/api/repositories/101/overview/status')).toBe(true);
 
     // Bump settings revision in SQLite -> next 5s poll detects change and reloads /overview once!
     saveCaretakingSettings(h.store, '101', 'user:1', { target_scores: { docs: 90 } });
+    const reloadResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/repositories/101/overview');
     await page.clock.runFor(5200);
-    await expect.poll(() => pollUrls.includes('/api/repositories/101/overview')).toBe(true);
+    await reloadResp;
+    await expect(refreshBtn).toBeEnabled();
     page.off('request', onReq);
     await page.clock.resume();
 

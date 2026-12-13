@@ -1,5 +1,4 @@
 import { test, expect } from '@playwright/test';
-import { nextFrames } from '../helpers/settle.mjs';
 import { releaseFixture, run, target, previous, other, writes } from '../../fixtures/release-fixtures.mjs';
 import { testPassword } from '../../fixtures/helpers.mjs';
 import { runEventTasks, releaseGitHub, observationAgent } from '../../fixtures/event-tasks.mjs';
@@ -152,14 +151,21 @@ test('运行分析从失败探索代码、其他Issue与PR，并展示脱敏日�
       send({ choices: [{ message: replies[index] }] }); return true;
     };
     await page.route('**/api/repositories/*/rules', route => route.fulfill({ json: { rules: { files: [], computer: {} } } }));
-    await login(page, f.h.admin, 'administrator', f.password); await page.goto(f.h.admin + '/#/projects/101/release');
+    await login(page, f.h.admin, 'administrator', f.password);
+    await page.clock.install();
+    await page.goto(f.h.admin + '/#/projects/101/release');
     // Asking queues a task of the CI observation workflow; the page says so until the project computer has finished it.
     const analyze = page.getByRole('button', { name: /让智能体看这次运行/ }); await analyze.click();
     await expect(page.locator('#project-page')).toContainText('运行分析在项目电脑里排队或执行中');
     const observed = runEventTasks(f.h.store, 'release.observe', observationAgent(f.h.store, f.apiUrl), { github: releaseGitHub(f.h.store, f.apiUrl) });
     await agentStarted;
-    await nextFrames(page, 2);
+    await page.clock.runFor(50);
     await expect(page.locator('#project-page')).toContainText('运行分析在项目电脑里排队或执行中'); release(); await observed;
+    // Drive the 5-second release polling timer deterministically via Playwright clock instead of racing wall-clock time.
+    const polled = page.waitForResponse(res => new URL(res.url()).pathname === '/api/repositories/101/releases' && res.request().method() === 'GET');
+    await page.clock.runFor(5200);
+    await polled;
+    await page.clock.resume();
     await expect(page.locator('#project-page')).toContainText('日志第 1 行显示 package missing');
     await page.getByText('release 日志 · 第 1–2 行', { exact: true }).click();
     const primaryLog=page.locator('#project-page details').filter({has:page.getByText('release 日志 · 第 1–2 行',{exact:true})}).locator('pre');

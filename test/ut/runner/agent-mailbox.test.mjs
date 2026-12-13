@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import childProcess, { execFile } from 'node:child_process';
@@ -156,4 +156,26 @@ test('on a full work volume the runner refuses the piece that would start the se
   assert.deepEqual([started.ok, started.result.written, started.result.started], [true, true, true]);
   assert.ok(!existsSync(join(dir, 'tool-requests', A + '.json')));
   assert.equal((await readFile(spawned, 'utf8')).trim().split('\n').length, 1);
+});
+
+test('a poll that races with pi-entry saving a terminal state and exiting returns completed instead of interrupted', async t => {
+  const { root, dir } = await session(t, { state: 'running', pid: 999991 });
+  const dead = await session(t, { state: 'running', pid: 999992 });
+  const originalKill = process.kill;
+  const killMock = t.mock.method(process, 'kill', (pid, sig) => {
+    if (pid === 999991 && sig === 0) {
+      writeFileSync(join(dir, 'state.json'), JSON.stringify({ state: 'completed', pid: 999991, result: { message: 'finished' } }));
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    }
+    if (pid === 999992 && sig === 0) throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    return originalKill.call(process, pid, sig);
+  });
+  t.after(() => killMock.mock.restore());
+
+  const polled = await poll(root);
+  assert.equal(polled.state, 'completed');
+  assert.deepEqual(polled.result, { message: 'finished' });
+
+  // A process that dies while state.json stays running is still reported as interrupted.
+  assert.equal((await poll(dead.root)).state, 'interrupted');
 });

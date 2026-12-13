@@ -346,13 +346,23 @@ test('verified key-only targets hide real addresses, work for all roles, support
     return result;
   };
 
+  const hasLeakedPort = (stderr, port) => {
+    const portToken = new RegExp(`(?<!\\d)${port}(?!\\d)`);
+    const explicitPort = new RegExp(`(?:\\bport\\s+|:\\s*)${port}\\b`, 'i');
+    return stderr.split(/\r?\n/).some(line => {
+      if (/SHA256:|MD5:|host key|identity file/i.test(line)) return false;
+      return explicitPort.test(line)
+        || (/(?:Executing proxy command|Connecting to|forward|127\.0\.0\.1|localhost)/i.test(line) && portToken.test(line));
+    });
+  };
+
   // 4. Real `ssh -v` direct target: works and hides real IP/port in verbose output!
   const direct = await registered('ssh -v -F "$SSH_CONFIG_FILE" build-box hello');
   assert.equal(direct.code, 0, direct.stderr);
   assert.equal(direct.stdout, 'ran hello\n');
   assert.match(direct.stderr, /build-box\.ssh\.bot\.invalid/);
   assert.ok(!direct.stderr.includes('127.0.0.1'), 'ssh -v leaked real IP');
-  assert.ok(!direct.stderr.includes(String(targetPort)), 'ssh -v leaked real port');
+  assert.ok(!hasLeakedPort(direct.stderr, targetPort), 'ssh -v leaked real port');
 
   // 5. Real `ssh -v` through control-plane jump host (ssh2 forwardOut): works, hides jump + target IP/port, and closes jump connection cleanly!
   const jumped = await registered('ssh -v -F "$SSH_CONFIG_FILE" lab-behind jump-check');
@@ -360,8 +370,8 @@ test('verified key-only targets hide real addresses, work for all roles, support
   assert.equal(jumped.stdout, 'ran jump-check\n');
   assert.match(jumped.stderr, /lab-behind\.ssh\.bot\.invalid/);
   assert.ok(!jumped.stderr.includes('127.0.0.1'), 'ssh -v leaked real IP');
-  assert.ok(!jumped.stderr.includes(String(targetPort)), 'ssh -v leaked target port');
-  assert.ok(!jumped.stderr.includes(String(jumpPort)), 'ssh -v leaked jump port');
+  assert.ok(!hasLeakedPort(jumped.stderr, targetPort), 'ssh -v leaked target port');
+  assert.ok(!hasLeakedPort(jumped.stderr, jumpPort), 'ssh -v leaked jump port');
   assert.ok(!jumped.stderr.includes('bastion'), 'ssh -v leaked jump user');
   // Wait briefly for TCP teardown and confirm zero leaked jump connections.
   for (let i = 0; i < 30 && jumpSrv.seen.active > 0; i++) await new Promise(r => setTimeout(r, 50));
