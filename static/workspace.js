@@ -1,9 +1,11 @@
 // Project workbench (#952, #1215, #1222, #1564, Human-AI Collaboration Workbench):
-// Three primary tabs under #/projects/:id/overview:
+// Five primary tabs under #/projects/:id/overview:
 // 1. Default "协作看板" (Collaboration Workbench, overview): human decisions, PRs awaiting human review, live AI activity + steppers, recent outcomes + skip reasons, and collapsed system blockers.
-// 2. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
-// 3. "健康与路线图" (Health & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
-// Legacy drill-down routes overview/roles and overview/tasks remain fully functional with a back-to-workbench bar.
+// 2. "角色视图" (Role View, overview/roles): per-role backend/model, concurrency capacity, active runs, and queued tasks, with quick link to the full task list (overview/tasks).
+// 3. "Issue 与 PR" (Objects, overview/objects, overview/issues, overview/prs): per-Issue and per-PR lifecycle boards with expandable dispatch/task chains.
+// 4. "交付指标" (Delivery Metrics, overview/delivery): real-time objective PR delivery efficiency, quality stability, Nightly/release health, guardrails, formal approval observation, and weekly trend.
+// 5. "AI 评估与路线图" (AI Evaluation & Roadmap, overview/health, legacy overview/summary): 6-dim native SVG health radar, trend, findings, public board link, and unified roadmap goals.
+// Secondary drill-down route overview/tasks remains fully functional with a back-to-roles bar.
 
 const workspaceTaskGroups = [
   ['all', '全部'],
@@ -74,9 +76,10 @@ const roleDutyLabels = {
 
 function parseWorkbenchRoute(item) {
   if (!item || item === 'workbench') return { view: 'workbench', subview: null, group: 'all', offset: 0 };
-  if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
-  if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
   if (item === 'roles') return { view: 'roles', subview: null, group: 'all', offset: 0 };
+  if (item === 'objects') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
+  if (item === 'delivery') return { view: 'delivery', subview: null, group: 'all', offset: 0 };
+  if (item === 'health' || item === 'summary') return { view: 'health', subview: null, group: 'all', offset: 0 };
   if (item === 'tasks') return { view: 'tasks', subview: null, group: 'all', offset: 0 };
   if (item === 'issues') return { view: 'objects', subview: 'issues', group: 'all', offset: 0 };
   if (item === 'prs') return { view: 'objects', subview: 'prs', group: 'all', offset: 0 };
@@ -588,11 +591,17 @@ function workspaceOverview() {
   const root = element('section', '', 'workspace-overview');
   const alive = () => root.isConnected && me?.id === owner && current?.id === id && current.section === 'overview' && location.hash === routeKey;
 
-  // Converged 3-tab primary navigation bar (Collaboration Workbench, Issue & PR, Health & Roadmap).
+  // Five primary tabs: 协作看板, 角色视图, Issue 与 PR, 交付指标, AI 评估与路线图.
   const topBar = element('div', '', 'workbench-top');
   const viewTabs = element('nav', '', 'workbench-tabs');
   viewTabs.setAttribute('aria-label', '项目工作台视图');
   viewTabs.dataset.projectId = id;
+
+  const roleCountBadge = element('span', '', 'workbench-tab-count');
+  roleCountBadge.hidden = true;
+  const taskTotalBadge = element('span', '—', 'workbench-tab-count');
+  const issueTotalBadge = element('span', '—', 'workbench-tab-count');
+  const prTotalBadge = element('span', '—', 'workbench-tab-count');
 
   const workbenchTab = element('a', '', 'workbench-tab');
   workbenchTab.href = `#/projects/${id}/overview`;
@@ -602,27 +611,35 @@ function workspaceOverview() {
   workbenchTab.append(element('span', '协作看板'), workbenchPendingBadge);
   if (viewMode === 'workbench') workbenchTab.setAttribute('aria-current', 'page');
 
+  const rolesTab = element('a', '', 'workbench-tab');
+  rolesTab.href = `#/projects/${id}/overview/roles`;
+  rolesTab.dataset.workbenchView = 'roles';
+  rolesTab.append(element('span', '角色视图'), roleCountBadge);
+  if (viewMode === 'roles') rolesTab.setAttribute('aria-current', 'page');
+
   const objectsTab = element('a', '', 'workbench-tab');
   objectsTab.href = `#/projects/${id}/overview/objects`;
   objectsTab.dataset.workbenchView = 'objects';
   objectsTab.append(element('span', 'Issue 与 PR'));
   if (viewMode === 'objects') objectsTab.setAttribute('aria-current', 'page');
 
+  const deliveryTab = element('a', '', 'workbench-tab');
+  deliveryTab.href = `#/projects/${id}/overview/delivery`;
+  deliveryTab.dataset.workbenchView = 'delivery';
+  const deliveryStatusBadge = element('span', '', 'workbench-tab-status');
+  deliveryStatusBadge.hidden = true;
+  deliveryTab.append(element('span', '交付指标'), deliveryStatusBadge);
+  if (viewMode === 'delivery') deliveryTab.setAttribute('aria-current', 'page');
+
   const healthTab = element('a', '', 'workbench-tab');
   healthTab.href = `#/projects/${id}/overview/health`;
   healthTab.dataset.workbenchView = 'health';
   const summaryScoreBadge = element('span', '', 'workbench-tab-score');
   summaryScoreBadge.hidden = true;
-  healthTab.append(element('span', '健康与路线图'), summaryScoreBadge);
+  healthTab.append(element('span', 'AI 评估与路线图'), summaryScoreBadge);
   if (viewMode === 'health') healthTab.setAttribute('aria-current', 'page');
 
-  viewTabs.append(workbenchTab, objectsTab, healthTab);
-
-  // Secondary counts kept for sub-navigation bars in objects / drill-down views.
-  const roleCountBadge = element('span', '—', 'workbench-tab-count');
-  const taskTotalBadge = element('span', '—', 'workbench-tab-count');
-  const issueTotalBadge = element('span', '—', 'workbench-tab-count');
-  const prTotalBadge = element('span', '—', 'workbench-tab-count');
+  viewTabs.append(workbenchTab, rolesTab, objectsTab, deliveryTab, healthTab);
 
   const rightBar = element('div', '', 'workbench-right-bar');
   const liveSummary = element('div', '', 'workbench-live-stats');
@@ -654,28 +671,23 @@ function workspaceOverview() {
   if (isPrsView) subPrLink.setAttribute('aria-current', 'page');
   objectsSwitch.append(subIssueLink, subPrLink);
 
-  // Drill-down bar for secondary routes (overview/roles and overview/tasks) with one-click return to 协作看板.
+  // Drill-down bar for full task list route (overview/tasks) with one-click return to 角色视图.
   const drillBar = element('div', '', 'wb-drill-bar');
-  drillBar.hidden = viewMode !== 'roles' && viewMode !== 'tasks';
-  const backToWb = element('a', '← 返回协作看板', 'wb-drill-back');
-  backToWb.href = `#/projects/${id}/overview`;
+  drillBar.hidden = viewMode !== 'tasks';
+  const backToRoles = element('a', '← 返回角色视图', 'wb-drill-back');
+  backToRoles.href = `#/projects/${id}/overview/roles`;
   const drillNav = element('nav', '', 'wb-objects-switch');
-  drillNav.setAttribute('aria-label', '执行详情下钻视图');
-  const drillRolesLink = element('a', '', 'wb-objects-btn');
-  drillRolesLink.href = `#/projects/${id}/overview/roles`;
-  drillRolesLink.dataset.workbenchView = 'roles';
-  drillRolesLink.append(element('span', '角色视图'), roleCountBadge);
-  if (viewMode === 'roles') drillRolesLink.setAttribute('aria-current', 'page');
+  drillNav.setAttribute('aria-label', '执行详情视图');
   const drillTasksLink = element('a', '', 'wb-objects-btn');
   drillTasksLink.href = `#/projects/${id}/overview/tasks`;
   drillTasksLink.dataset.workbenchView = 'tasks';
   drillTasksLink.append(element('span', '全部任务表'), taskTotalBadge);
   if (viewMode === 'tasks') drillTasksLink.setAttribute('aria-current', 'page');
-  drillNav.append(drillRolesLink, drillTasksLink);
-  drillBar.append(backToWb, drillNav);
+  drillNav.append(drillTasksLink);
+  drillBar.append(backToRoles, drillNav);
 
   if (viewMode === 'objects') root.append(objectsSwitch);
-  if (viewMode === 'roles' || viewMode === 'tasks') root.append(drillBar);
+  if (viewMode === 'tasks') root.append(drillBar);
 
   // Filter pills (rendered in Task View, and kept in DOM with counts updated so deep links & tests work seamlessly)
   const metrics = element('nav', '', 'workspace-metrics workbench-filter-pills');
@@ -731,18 +743,28 @@ function workspaceOverview() {
   workbenchSection.dataset.testid = 'project-collaboration-workbench';
   workbenchSection.hidden = viewMode !== 'workbench';
 
-  // Repository Health & Roadmap Section (#1564, overview/health & legacy overview/summary)
+  // Delivery Metrics Section (overview/delivery: real-time objective PR metrics & guardrails)
+  const deliverySection = element('section', '', 'workbench-delivery-section');
+  deliverySection.dataset.testid = 'project-delivery-metrics';
+  deliverySection.hidden = viewMode !== 'delivery';
+
+  // AI Evaluation & Roadmap Section (#1564, overview/health & legacy overview/summary)
   const summarySection = element('section', '', 'workbench-summary-section');
   summarySection.dataset.testid = 'project-caretaking-overview';
   summarySection.hidden = viewMode !== 'health';
 
-  // Role View Section
+  // Role View Section (primary tab: overview/roles)
   const roleSection = element('section', '', 'workbench-role-section');
   roleSection.hidden = viewMode !== 'roles';
   roleSection.append(element('h2', '角色并发视图', 'sr-only'));
+  const roleHeaderBar = element('div', '', 'workbench-role-head');
   const roleStatus = note('正在读取角色队列与并发状态…');
   roleStatus.classList.add('workspace-role-status');
   roleStatus.setAttribute('role', 'status');
+  const roleToTasksLink = element('a', '全部任务表 →', 'wb-section-link');
+  roleToTasksLink.href = `#/projects/${id}/overview/tasks`;
+  roleToTasksLink.dataset.workbenchView = 'tasks';
+  roleHeaderBar.append(roleStatus, roleToTasksLink);
   const roleTable = element('div', '', 'role-board-table');
   roleTable.dataset.testid = 'project-role-board';
   const roleHead = element('div', '', 'role-board-head');
@@ -754,7 +776,7 @@ function workspaceOverview() {
   );
   const roleRows = element('div', '', 'role-board-rows');
   roleTable.append(roleHead, roleRows);
-  roleSection.append(roleStatus, roleTable);
+  roleSection.append(roleHeaderBar, roleTable);
 
   // Task View Section
   const taskSection = element('section', '', 'workbench-task-section');
@@ -972,6 +994,7 @@ function workspaceOverview() {
   const footerLinkSpec = [
     ['角色视图 →', `#/projects/${id}/overview/roles`],
     ['全部任务 →', `#/projects/${id}/overview/tasks`],
+    ['交付指标 →', `#/projects/${id}/overview/delivery`],
     ['角色与并发配置 →', `#/projects/${id}/roles`],
     ['待处理中心 →', consolePageAddress('inbox', id)],
     ['项目电脑状态 →', `#/projects/${id}/machine`],
@@ -985,6 +1008,7 @@ function workspaceOverview() {
 
   root.append(
     ...(viewMode === 'workbench' ? [workbenchSection] : []),
+    ...(viewMode === 'delivery' ? [deliverySection] : []),
     ...(viewMode === 'health' ? [summarySection] : []),
     ...(viewMode === 'roles' ? [roleSection] : []),
     ...(viewMode === 'tasks' ? [taskSection] : []),
@@ -1031,6 +1055,7 @@ function workspaceOverview() {
 
       const visibleRoles = (board.roles || []).filter(r => r.enabled);
       roleCountBadge.textContent = String(visibleRoles.length);
+      roleCountBadge.hidden = !visibleRoles.length;
 
       const activeRoleCount = visibleRoles.filter(r => (r.running || []).some(run => !run.delegated_active)).length;
       const queuedTaskCount = board.project?.queued_tasks ?? 0;
@@ -1347,6 +1372,22 @@ function workspaceOverview() {
     statSlots.textContent = `项目并发槽位：${running} / ${slots}`;
   };
 
+  const applyDeliveryBadge = status => {
+    if (status === 'breached') {
+      deliveryStatusBadge.textContent = '越线';
+      deliveryStatusBadge.className = 'workbench-tab-status is-danger';
+      deliveryStatusBadge.hidden = false;
+    } else if (status === 'attention') {
+      deliveryStatusBadge.textContent = '关注';
+      deliveryStatusBadge.className = 'workbench-tab-status is-warning';
+      deliveryStatusBadge.hidden = false;
+    } else {
+      deliveryStatusBadge.textContent = '';
+      deliveryStatusBadge.className = 'workbench-tab-status';
+      deliveryStatusBadge.hidden = true;
+    }
+  };
+
   const workbenchCtrl = viewMode === 'workbench' && typeof createCollaborationWorkbenchController === 'function'
     ? createCollaborationWorkbenchController({
         repositoryId: id,
@@ -1363,14 +1404,27 @@ function workspaceOverview() {
             workbenchPendingBadge.hidden = true;
           }
         },
+        onDeliveryBadge: applyDeliveryBadge,
         onCanWriteTasks: writable => { newTaskBtn.hidden = !writable; },
       })
     : null;
 
-  const publicBoard = viewMode === 'health'
+  const publicBoard = (viewMode === 'health' || viewMode === 'delivery')
     ? createOverviewPublicBoard({ repositoryId: id, alive, onRevoke: revoke })
     : null;
-  if (publicBoard) root.insertBefore(publicBoard.section, summarySection);
+  if (publicBoard) {
+    root.insertBefore(publicBoard.section, viewMode === 'delivery' ? deliverySection : summarySection);
+  }
+
+  const deliveryCtrl = viewMode === 'delivery' && typeof createDeliveryMetricsTabController === 'function'
+    ? createDeliveryMetricsTabController({
+        repositoryId: id,
+        container: deliverySection,
+        alive,
+        onRevoke: revoke,
+        onDeliveryBadge: applyDeliveryBadge,
+      })
+    : null;
 
   const summaryCtrl = viewMode === 'health' && typeof createCaretakingOverviewController === 'function'
     ? createCaretakingOverviewController({
@@ -1379,6 +1433,7 @@ function workspaceOverview() {
         alive,
         onRevoke: revoke,
         onLiveCapacity: applyLiveCapacity,
+        onDeliveryBadge: applyDeliveryBadge,
         onSummaryBadge: text => {
           if (text && text !== '—') {
             summaryScoreBadge.textContent = text;
@@ -1404,6 +1459,13 @@ function workspaceOverview() {
         } else {
           // 5s background poll in workbench mode strictly hits ONLY GET /api/repositories/:id/workbench/status.
           await workbenchCtrl.pollStatus();
+        }
+      } else if (viewMode === 'delivery' && deliveryCtrl) {
+        if (!initialLoaded || manual) {
+          initialLoaded = true;
+          await Promise.all([deliveryCtrl.loadFull(), publicBoard.load(), loadRoleBoard(), environment()]);
+        } else {
+          await loadRoleBoard();
         }
       } else if (viewMode === 'health' && summaryCtrl) {
         if (!initialLoaded || manual) {

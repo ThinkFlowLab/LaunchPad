@@ -14,16 +14,18 @@ function loadFn(src, names) {
   return ctx.__exports;
 }
 
-test('parseWorkbenchRoute maps new 3 primary tabs and preserves all legacy overview subroutes', () => {
+test('parseWorkbenchRoute maps 5 primary tabs and preserves all legacy overview subroutes', () => {
   const { parseWorkbenchRoute } = loadFn(workspaceSrc, ['parseWorkbenchRoute']);
 
   const parse = item => structuredClone(parseWorkbenchRoute(item));
 
-  // Default & new primary tabs
+  // Default & 5 primary tabs
   assert.deepEqual(parse(''), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse(undefined), { view: 'workbench', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('workbench'), { view: 'workbench', subview: null, group: 'all', offset: 0 });
+  assert.deepEqual(parse('roles'), { view: 'roles', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('objects'), { view: 'objects', subview: 'issues', group: 'all', offset: 0 });
+  assert.deepEqual(parse('delivery'), { view: 'delivery', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('health'), { view: 'health', subview: null, group: 'all', offset: 0 });
 
   // Legacy route compatibility
@@ -33,7 +35,6 @@ test('parseWorkbenchRoute maps new 3 primary tabs and preserves all legacy overv
   assert.deepEqual(parse('prs'), { view: 'objects', subview: 'prs', group: 'all', offset: 0 });
   assert.deepEqual(parse('prs.ready_for_human_review'), { view: 'objects', subview: 'prs', group: 'ready_for_human_review', offset: 0 });
   assert.deepEqual(parse('prs.needs_attention.40'), { view: 'objects', subview: 'prs', group: 'needs_attention', offset: 40 });
-  assert.deepEqual(parse('roles'), { view: 'roles', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('tasks'), { view: 'tasks', subview: null, group: 'all', offset: 0 });
   assert.deepEqual(parse('tasks.active.10'), { view: 'tasks', subview: null, group: 'active', offset: 10 });
   assert.deepEqual(parse('attention.20'), { view: 'tasks', subview: null, group: 'attention', offset: 20 });

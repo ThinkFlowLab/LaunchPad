@@ -160,6 +160,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(ovRes.value.nightly.workflows[0].consecutive_failures, 2);
   assert.equal(ovRes.value.nightly.workflows[0].consecutive_failures_breached, true);
   assert.ok(Array.isArray(ovRes.value.timeseries));
+  assert.deepEqual(ovRes.value.permissions, { can_write_tasks: true, can_configure: true });
 
   // Project admin for 101 is forbidden from reading 102
   const forbRes = await pAdmin('/api/repositories/102/pr-metrics/overview');
@@ -229,6 +230,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(qSingle.status, 201);
   assert.equal(qSingle.value.project_id, '101');
   assert.equal(qSingle.value.quality.reverts_7d_count, 1);
+  assert.equal(qSingle.value.console_path, '#/projects/101/overview/delivery');
   assert.ok(Array.isArray(qSingle.value.timeseries));
 
   const qCross = await admin('/api/management/query', 'POST', {
@@ -252,6 +254,7 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
   assert.equal(cmd.status, 201);
   assert.equal(cmd.value.state, 'succeeded');
   assert.equal(cmd.value.result.settings.merge_p90_target_hours, 36);
+  assert.equal(cmd.value.result.console_path, '#/projects/101/overview/delivery');
 
   // 6. Verify Public Board live serving injects sanitized deliveryHealth on both single-repo & /dashboard/data/index.json
   const snapDir = mkdtempSync(join(tmpdir(), 'pb-delivery-snap-'));

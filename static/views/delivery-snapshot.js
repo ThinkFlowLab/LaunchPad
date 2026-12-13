@@ -153,7 +153,7 @@ async function renderCrossRepoDeliverySnapshot(requestVersion) {
 
       // 1. Project link
       const tdRepo = document.createElement('td');
-      const repoLink = consoleLink(`#/projects/${r.repository_id}/overview/health`, r.full_name, `查看 ${r.full_name} 交付健康与路线图`);
+      const repoLink = consoleLink(`#/projects/${r.repository_id}/overview/delivery`, r.full_name, `查看 ${r.full_name} 交付指标`);
       tdRepo.append(repoLink, element('div', `默认分支 ${r.default_branch}`, 'cross-cell-sub'));
 
       // 2. Status

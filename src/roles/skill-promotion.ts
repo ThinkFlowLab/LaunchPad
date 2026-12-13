@@ -228,7 +228,7 @@ const nowIso = () => new Date().toISOString();
  */
 function promotedVersionFromTrail(store: Store, candidateId: string): number {
   const row = store.get(
-    "SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='promoted' AND to_status='promoted' ORDER BY created_at DESC, id DESC LIMIT 1",
+    "SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='promoted' AND to_status='promoted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
     candidateId,
   );
   if (!row) fail(409, 'skill_rollback_conflict', 'latest_version');
