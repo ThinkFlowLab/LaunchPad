@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -13,6 +14,7 @@ function identity() {
 export default class CoverageReporter {
   onBegin(config, suite) {
     this.shard = config.shard;
+    this.workers = config.workers;
     this.tests = suite.allTests();
   }
 
@@ -23,6 +25,12 @@ export default class CoverageReporter {
       ids: this.tests.map(test => test.id),
       passed: current ? this.tests.filter(test => test.results.length === 1 && test.results[0].status === 'passed').length : 0,
     };
+    // Distinguish runner differences from an uneven split. Discovery is not a timing sample.
+    if (current) {
+      report.cpu = cpus()[0]?.model || 'unknown';
+      report.workers = this.workers;
+      report.seconds = result.duration / 1000;
+    }
     mkdirSync('.tmp/e2e-coverage', { recursive: true });
     writeFileSync(current ? '.tmp/e2e-coverage/shard.json' : '.tmp/e2e-coverage/plan.json', JSON.stringify(report));
   }
