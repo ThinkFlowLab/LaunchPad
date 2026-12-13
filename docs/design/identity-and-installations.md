@@ -57,7 +57,7 @@ flowchart LR
 - **并发同步**：登录用的实例和兜底刷新（或多个进程）可能同时同步同一安装。提交缓存的 PostgreSQL 事务先按安装取咨询锁（`pg_advisory_xact_lock`），两次提交串行；每个缓存行的 `dirty` 计数在同步开始时记下，提交时只有没变才清零，所以同步期间 Webhook 新标记的变化会留到下一轮再查。
 - **登录配置围栏**：保存 GitHub 登录配置时独占一把咨询锁，登录回调、令牌刷新与核验在各自事务里共享这把锁并重读配置；配置在它们开始后变了就以 `github_login_configuration_changed` 失败，保存配置时读到的外部身份也就包含了刚提交的登录。
 - **秒级登录与容错**：OAuth 登录命中就绪缓存时直接派生授权并生效；冷启动尚未完成首次同步时登录不阻塞，后台单飞同步并通过 `/api/auth/me` 报告进度。遇到 429/5xx/网络故障时保留上一份已证实缓存并退避，不误撤有效权限。非超级管理员若持有独立显式委派（非 `project_delegation`），豁免 GitHub 校验并清理 `github_derived` 授权；已绑定 GitHub 身份的超级管理员在平台级控制台写操作与全平台入口继续免于阻塞式 OAuth 核验，但仍从本地成员缓存正常派生自身在各组织/仓库的真实 `github_derived` 授权，供组织专属飞书应用经 `confineActor` 剥离平台权限后按实际组织权限降级生效。
-- **Webhook 联动撤权**：`github_app_authorization.revoked`（严格按当前生效的登录配置隔离，仅对当前作为登录认证源的平台共享 GitHub App 生效，组织专属 App、无关 App 及独立 OAuth App 模式下的 GitHub App 事件不会误伤现有登录会话）、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。
+- **Webhook 联动撤权**：`github_app_authorization.revoked`（严格按当前生效的登录配置隔离，仅对当前作为登录认证源的平台共享 GitHub App 生效，组织专属 App、无关 App 及独立 OAuth App 模式下的 GitHub App 事件不会误伤现有登录会话）、`member.removed`、`organization.member_removed` 立即挂起/撤销对应身份与派生授权并触发缓存刷新。成员移除时，派生授权的到期时间和权限变更判断都取控制面的时钟，保证数据库时钟偏快时也能在同一事务递增授权版本。时间戳 `0` 用于请求立即重新核验，成员移除时使用实际撤权时间，避免下一次写请求直接触发续期。
 
 ## 4. 统一授权与授权版本（`ActorContext`）
 

@@ -327,7 +327,9 @@ async function activate(store: Store, user: Actor, id: string, input: Json, chec
     await lockProjectConfiguration(sql, id);
     const removing = await removalMark(sql, id);
     if (removing) return fail(409, 'repository_deleting');
-    if ((removing !== undefined) !== !!registered) return fail(409, 'repository_changed');
+    // A concurrent first activation can win before this lock or at the unique constraint. Report both alike.
+    if (!registered && removing !== undefined) return fail(409, 'repository_exists');
+    if (registered && removing === undefined) return fail(409, 'repository_changed');
     await check(sql);
     if (!registered) {
       await registerRepository(store, { id, full_name: String(chosen!.full_name), owner_id: String(chosen!.owner_id), account_id: String(chosen!.account_id) });

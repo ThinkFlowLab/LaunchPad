@@ -42,8 +42,10 @@ async function revokeWebhookAuthority(store: Store, accountId: string, event: st
     const principals = (await store.pg.sql`SELECT DISTINCT principal_id FROM external_identities WHERE provider = 'github'
       AND external_actor = ${String(subject?.id || '')} AND status = 'active' ORDER BY principal_id`).map(row => String(row.principal_id));
     if (principals.length) await changeAuthority(store, principals, async sql => {
-      await sql`UPDATE scoped_grants SET expires_at = to_timestamp(0) WHERE principal_id = ANY(${principals}::text[]) AND source = 'github_derived'
-        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > to_timestamp(0))`;
+      // Use the same clock as scopesIn. Epoch zero would trigger immediate renewal in GitHubIdentity.lapsed.
+      const expiredAt = new Date(Date.now());
+      await sql`UPDATE scoped_grants SET expires_at = ${expiredAt} WHERE principal_id = ANY(${principals}::text[]) AND source = 'github_derived'
+        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ${expiredAt})`;
       await store.changes.changed('scoped_grants');
     });
   }

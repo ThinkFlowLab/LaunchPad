@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { identityFixture } from '../../../fixtures/identity-fixture.mjs';
 import { testPassword } from '../../../fixtures/helpers.mjs';
 import { createSession } from '../../../../dist/identity/users.js';
-import { listEffectiveScopes } from '../../../../dist/identity/authorization.js';
+import { listEffectiveScopes, revision } from '../../../../dist/identity/authorization.js';
 import { GitHubRefresh, fullRefreshInterval } from '../../../../dist/identity/github-refresh.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
@@ -210,8 +210,14 @@ test('webhook revocations still take effect at once, without asking GitHub', asy
   const credentials = await createSession(h.store, p, login.result.identity_id);
   const hook = (event, delivery, payload) => h.hook(f.a.path, f.a.secret, delivery, payload, { 'X-GitHub-Event': event });
   assert.equal((await write(f, credentials)).status, 200);
-  const sent = state.requests.length;
-  assert.equal((await hook('organization', 'membership-1', { action: 'member_removed', membership: { user: { id: 42 } } })).status, 200);
+  const sent = state.requests.length, before = revision(h.store, p);
+  // The database clock can be ahead of the clock that decides whether the principal lost authority.
+  const now = Date.now, clock = t.mock.method(Date, 'now', () => now() - 30_000);
+  try {
+    assert.equal((await hook('organization', 'membership-1', { action: 'member_removed', membership: { user: { id: 42 } } })).status, 200);
+    assert.equal(revision(h.store, p), before + 1);
+    assert.deepEqual(usable(h, p), []);
+  } finally { clock.mock.restore(); }
   assert.equal((await write(f, credentials)).status, 403);
   assert.equal(state.requests.length, sent);
   await f.identity.reverify(p); assert.equal((await write(f, credentials)).status, 200);
