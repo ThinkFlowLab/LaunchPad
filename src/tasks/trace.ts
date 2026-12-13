@@ -188,19 +188,35 @@ export async function interruptRuns(store:Store,taskIds?:string[]){
     await tx`UPDATE role_conversations SET lease=NULL,lease_until=0 WHERE id=ANY(${expired})`;
   });
 }
+async function tracePermissions(store:Store,taskId:string,access?:MemoryAccess){
+  const repo=(await store.pg.sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
+  const manager=await taskControllerReads(store,taskId,access);
+  const permitRun=(runId:string|undefined)=>{if(manager||!access||!runId)return;if(!access.role)memoryAuthorize(access,repo,true);};
+  return {repo,permitRun};
+}
+const capturedSource=(value:any)=>value?.schema_version===1&&typeof value.sha256==='string'?traceClean(value):JSON.parse(traceSnapshot(value));
+async function readRunSnapshot(store:Store,stored:string,kind:string){
+  let snapshot:string;try{snapshot=await runSnapshot(store,stored);}catch(error){return unreadable(error);}
+  // The context keeps the candidate as stored, file lists as blob references (#1403); a reader gets them back whole.
+  const value=JSON.parse(snapshot);if(kind==='context'&&value?.data?.input_candidate)try{value.data.input_candidate=resolvedTaskCandidate(store,value.data.input_candidate);}catch(error){return unreadable(error);}
+  // The input keeps its values over 2 KiB as blobs (#1403); a reader gets them back like the task's own readers do.
+  if(kind==='context'&&value?.data)try{
+    if(value.data.input&&typeof value.data.input==='object')value.data.input=await resolvedWakeEvents(store,taskInput(store,value.data.input));
+    if(Object.hasOwn(value.data,'recovery'))value.data.recovery=taskInput(store,{recovery:value.data.recovery}).recovery;
+  }catch(error){return unreadable(error);}
+  return traceClean(value);
+}
 export async function traceSource(store:Store,taskId:string,source:string,access?:MemoryAccess):Promise<any>{
   const sql=store.pg.sql;
-  const repo=(await sql`SELECT repository_id FROM tasks WHERE id=${taskId}`)[0]?.repository_id;
-  const manager=await taskControllerReads(store,taskId,access);
+  const {repo,permitRun}=await tracePermissions(store,taskId,access);
   const safe=(value:any)=>traceClean(value);
-  const capturedSource=(value:any)=>value?.schema_version===1&&typeof value.sha256==='string'?traceClean(value):JSON.parse(traceSnapshot(value));
-  const permitRun=(runId:string|undefined)=>{if(manager||!access||!runId)return;if(!access.role)memoryAuthorize(access,repo,true);};
   if(source==='task:'+taskId){
     const [task]=oldRows(await sql`SELECT id,repository_id,kind,status,phase,attempt,priority,queue_seq,head_sha,source_task_id,updated_at FROM tasks WHERE id=${taskId}`);
     const [record]=oldRows(await sql`SELECT contract,revision,candidate,acceptance FROM task_records WHERE task_id=${taskId}`);
     if(task&&record)return JSON.parse(traceSnapshot({mutable:true,task,revision:record.revision,contract:JSON.parse(String(record.contract)),candidate_id:JSON.parse(String(record.candidate||'null'))?.id??null,acceptance:JSON.parse(String(record.acceptance||'null'))}));
   }
   const contract=/^contract:revision:(\d+)$/.exec(source);if(contract){
+    if(Number(contract[1])>2147483647)fail(404,'trace_source_not_found');
     const [event]=await sql`SELECT data FROM task_history WHERE task_id=${taskId} AND type='contract' AND task_history_field(data,'revision')=${String(Number(contract[1]))} ORDER BY id DESC LIMIT 1`;
     if(event)return JSON.parse(traceSnapshot(JSON.parse(event.data)));
     const [current]=oldRows(await sql`SELECT contract,revision FROM task_records WHERE task_id=${taskId} AND revision=${Number(contract[1])}`);
@@ -208,7 +224,7 @@ export async function traceSource(store:Store,taskId:string,source:string,access
 
   const memory=/^project_memories:([^:]+):(\d+)$/.exec(source);
   if(memory){
-    if(!access?.actor)fail(404,'trace_source_not_found');
+    if(!access?.actor || Number(memory[2])>2147483647)fail(404,'trace_source_not_found');
     memoryAuthorize(access,repo);
     const [row]=await sql`SELECT m.id,m.repository_id,m.fact_key,m.revision AS current_revision,v.revision,v.data
       FROM project_memory_versions v JOIN project_memories m ON m.id=v.memory_id
@@ -223,21 +239,13 @@ export async function traceSource(store:Store,taskId:string,source:string,access
   if(model){const [row]=await sql`SELECT run_id,${sql(model[2]+'_snapshot')},${sql(model[2]+'_ref')} FROM model_requests WHERE id=${model[1]!} AND task_id=${taskId}`;permitRun(row?.run_id);
     let snapshot:string|null;try{snapshot=row?await modelSnapshot(store,row,model[2] as 'request'|'response'):null;}catch(error){return unreadable(error);}
     return snapshot?safe(JSON.parse(snapshot)):{complete:false,missing_reason:'not_captured_or_unavailable'};}
-  const h=/^task_history:(\d+)$/.exec(source);if(h){const [row]=oldRows(await sql`SELECT data,run_id,type FROM task_history WHERE id=${h[1]!} AND task_id=${taskId}`);if(row){if(!runFreeHistory.has(String(row.type)))permitRun(row.run_id as string);
+  const h=/^task_history:(\d+)$/.exec(source);if(h && Number.isSafeInteger(Number(h[1]))){const [row]=oldRows(await sql`SELECT data,run_id,type FROM task_history WHERE id=${h[1]!} AND task_id=${taskId}`);if(row){if(!runFreeHistory.has(String(row.type)))permitRun(row.run_id as string);
     try{return capturedSource(JSON.parse(await historyData(store,row)));}catch(error){return unreadable(error);}}}
   // A role run snapshot of this task's project: what a run was configured with, by its content hash.
   const role=/^role_snapshots:([a-f0-9]{64})$/.exec(source);if(role){const [row]=await sql`SELECT s.snapshot FROM role_snapshots s JOIN tasks t ON t.repository_id=s.repository_id WHERE t.id=${taskId} AND s.id=${role[1]!}`;if(row)return safe(JSON.parse(row.snapshot));}
   const run=/^task_runs:([^:]+):(context|config)$/.exec(source);if(run){permitRun(run[1]);
     const [row]=await sql`SELECT ${sql(run[2]+'_snapshot')} AS snapshot FROM task_runs WHERE id=${run[1]!} AND task_id=${taskId}`;
-    if(row){let snapshot:string;try{snapshot=await runSnapshot(store,row.snapshot);}catch(error){return unreadable(error);}
-    // The context keeps the candidate as stored, file lists as blob references (#1403); a reader gets them back whole.
-    const value=JSON.parse(snapshot);if(run[2]==='context'&&value?.data?.input_candidate)try{value.data.input_candidate=resolvedTaskCandidate(store,value.data.input_candidate);}catch(error){return unreadable(error);}
-    // The input keeps its values over 2 KiB as blobs (#1403); a reader gets them back like the task's own readers do.
-    if(run[2]==='context'&&value?.data)try{
-      if(value.data.input&&typeof value.data.input==='object')value.data.input=await resolvedWakeEvents(store,taskInput(store,value.data.input));
-      if(Object.hasOwn(value.data,'recovery'))value.data.recovery=taskInput(store,{recovery:value.data.recovery}).recovery;
-    }catch(error){return unreadable(error);}
-    return safe(value);}}
+    if(row)return await readRunSnapshot(store,row.snapshot,run[2]!);}
   const entity=/^(task_tools|task_logs|github_effects):/.test(source);if(entity){
     const [row]=oldRows(await sql`SELECT id,data,run_id,type FROM task_history WHERE task_id=${taskId} AND source_ref=${source} ORDER BY id DESC LIMIT 1`);
     if(row){permitRun(row.run_id as string);
@@ -254,23 +262,27 @@ export async function traceSource(store:Store,taskId:string,source:string,access
 const runFreeHistory=new Set(['long_execution_report','long_execution_decision','long_execution_notification_fault','merge_checks','retry_failure','retry_report','retry_decision','retry_resolved','retry_evidence','role_result','role_candidate','role_handoff','execution_evidence','acceptance_evidence','memory_read','memory_search','repository_evolved','publication','publication_decision','merge_requested','merge_version_context','merge_queue','version_reference','version_comparison','integration_result','integration_requested','integration_decision','acceptance_evaluated','branch_pushed','pr_written','event_subscribed','event_woken','event_subscription_woken','event_subscription_timed_out','event_subscription_cancelled','pr_settlement_skipped','delivery','task_continued']);
 export async function taskTrace(store:Store,taskId:string,url:URL,section:string,access?:MemoryAccess){
   const sql=store.pg.sql;
-  const sourceView=async(ref:string)=>{try{return await traceSource(store,taskId,ref,access);}catch(error){if(['trace_role_private','capability_forbidden'].includes((error as any).code))return {complete:false,missing_reason:'role_private'};throw error;}};
+  // Reuse rows from the task-scoped page. Checking each reference again would re-query the task and row for every event.
+  let permissions: Awaited<ReturnType<typeof tracePermissions>> | undefined;
+  const sourceView=async(runId:string|undefined,read:()=>Promise<any>)=>{try{
+    permissions??=await tracePermissions(store,taskId,access);
+    permissions.permitRun(runId);
+    return await read();}catch(error){if(['trace_role_private','capability_forbidden'].includes((error as any).code))return {complete:false,missing_reason:'role_private'};throw error;}};
   if(section==='runs'){
     const after=Number(url.searchParams.get('after')??0),limit=Number(url.searchParams.get('limit')??20);if(!Number.isSafeInteger(after)||after<0||!Number.isSafeInteger(limit)||limit<1||limit>100)fail(400,'invalid_pagination');
     const rows=oldRows(await sql`SELECT seq AS sequence,* FROM task_runs WHERE task_id=${taskId} AND seq>${after} ORDER BY seq LIMIT ${limit+1}`),more=rows.length>limit;rows.splice(limit);
     const runs=[];
     for(const r of rows){const {context_snapshot,config_snapshot,seq,...metadata}=r;
-      runs.push({...metadata,context_source:'task_runs:'+r.id+':context',config_source:'task_runs:'+r.id+':config',...(url.searchParams.get('include_snapshots')==='1'?{context_snapshot:await sourceView('task_runs:'+r.id+':context'),config_snapshot:await sourceView('task_runs:'+r.id+':config')}:{})});}
+      runs.push({...metadata,context_source:'task_runs:'+r.id+':context',config_source:'task_runs:'+r.id+':config',...(url.searchParams.get('include_snapshots')==='1'?{context_snapshot:await sourceView(String(r.id),()=>readRunSnapshot(store,String(context_snapshot),'context')),config_snapshot:await sourceView(String(r.id),()=>readRunSnapshot(store,String(config_snapshot),'config'))}:{})});}
     return {runs,next_after:more?rows.at(-1)!.sequence:null,coverage:{legacy_runs_not_reconstructed:true}};
   }
   if(section==='source')return {source:await traceSource(store,taskId,url.searchParams.get('ref')||'',access)};
   if(section==='lineage'){
-    const links=async(column:'task_id'|'parent_id')=>{const out=[];
-      for(const r of oldRows(await sql`SELECT * FROM task_followups WHERE ${sql(column)}=${taskId}`)){
-        const [acceptance]=await sql`SELECT id FROM task_history WHERE task_id=${String(r.parent_id)} AND type='acceptance' AND task_history_field(data,'candidate_id')=${String(r.candidate_id)}
-          AND coalesce(task_history_json(data)->'followups','[]'::jsonb) ? ${String(r.task_id)} ORDER BY id LIMIT 1`;
-        out.push({...r,acceptance_event_id:acceptance?Number(acceptance.id):null});}
-      return out;};
+    const links=async(column:'task_id'|'parent_id')=>oldRows(await sql`SELECT f.*,
+      (SELECT h.id FROM task_history h WHERE h.task_id=f.parent_id AND h.type='acceptance'
+        AND task_history_field(h.data,'candidate_id')=f.candidate_id
+        AND coalesce(task_history_json(h.data)->'followups','[]'::jsonb) ? f.task_id ORDER BY h.id LIMIT 1) AS acceptance_event_id
+      FROM task_followups f WHERE ${sql(column)}=${taskId}`);
     return {decomposition:await childTaskContext(store,taskId),parents:await links('task_id'),children:await links('parent_id'),
       acceptances:(await sql`SELECT id,data FROM task_history WHERE task_id=${taskId} AND type='acceptance' ORDER BY id`).map(r=>({source:'task_history:'+r.id,data:JSON.parse(r.data)}))};
   }
@@ -279,7 +291,7 @@ export async function taskTrace(store:Store,taskId:string,url:URL,section:string
   const filters=[sql`task_id=${taskId} AND id>${after}`];
   for(const column of ['run_id','type'] as const){const v=url.searchParams.get(column);if(v)filters.push(sql`${sql(column)}=${v}`);}
   for(const field of ['revision','candidate_id'] as const){const value=url.searchParams.get(field);if(value){
-    if(field==='revision'&&(!Number.isSafeInteger(Number(value))||Number(value)<1))fail(400,'invalid_task_revision');
+    if(field==='revision'&&(!Number.isSafeInteger(Number(value))||Number(value)<1||Number(value)>2147483647))fail(400,'invalid_task_revision');
     const text=field==='revision'?String(Number(value)):value;
     filters.push(field==='revision'
       ?sql`(task_history_field(data,'revision')=${text} OR run_id IN (SELECT id FROM task_runs WHERE revision=${Number(text)} AND task_id=${taskId}))`
@@ -304,7 +316,10 @@ export async function taskTrace(store:Store,taskId:string,url:URL,section:string
     if(bytes>65536){r.body_chars=bytes;r.data=null;continue;}
     try{const expanded=await historyData(store,r);r.body_chars=expanded.length;if(expanded.length>8192)r.data=null;}catch{r.data=null;}}
   const events=[];
-  for(const r of rows)events.push({...r,event_id:'task_history:'+r.id,data:r.data&&url.searchParams.get('include_data')==='1'?(await sourceView('task_history:'+r.id)).data??{body_omitted:true,missing_reason:'role_private'}:{body_omitted:true,source:'task_history:'+r.id,characters:r.body_chars},caused_by:JSON.parse(String(r.caused_by))});
+  const readEvent=async(r:typeof rows[number])=>sourceView(runFreeHistory.has(String(r.type))?undefined:r.run_id as string,async()=>{
+    try{return capturedSource(JSON.parse(await historyData(store,r)));}catch(error){return unreadable(error);}
+  });
+  for(const r of rows)events.push({...r,event_id:'task_history:'+r.id,data:r.data&&url.searchParams.get('include_data')==='1'?(await readEvent(r)).data??{body_omitted:true,missing_reason:'role_private'}:{body_omitted:true,source:'task_history:'+r.id,characters:r.body_chars},caused_by:JSON.parse(String(r.caused_by))});
   return {events,next_after:more?rows.at(-1)!.id:null,coverage:{legacy_run_links_may_be_missing:true}};
 }
 import { withConversationTurn } from '../roles/repo/conversations.js';

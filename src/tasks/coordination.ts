@@ -90,7 +90,7 @@ export async function readCoordinationEvidence(s:Store,ids:string[],a:any){
    return {ref:a.ref,content:data.slice(offset,offset+8000),offset,next_offset:offset+8000<data.length?offset+8000:null,total_chars:data.length};
   }
   const match=/^task_history:(\d+)$/.exec(a.ref);
-  const [row]=match?await s.pg.sql`SELECT id,type,data FROM task_history WHERE id=${Number(match[1])} AND task_id=${a.task_id}`:[];
+  const [row]=match && Number.isSafeInteger(Number(match[1])) ? await s.pg.sql`SELECT id,type,data FROM task_history WHERE id=${Number(match[1])} AND task_id=${a.task_id}`:[];
   if(!row)return {error:'coordination_evidence_not_found'};
   const data=historyBody(s,row.data);
   return {ref:a.ref,type:row.type,content:data.slice(offset,offset+8000),offset,next_offset:offset+8000<data.length?offset+8000:null,total_chars:data.length};

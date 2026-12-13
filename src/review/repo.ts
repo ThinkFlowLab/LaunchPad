@@ -224,34 +224,28 @@ export async function changeBotPrState(store: Store, repository: string, number:
 // counts distinct (task_id, round) pairs so continuous multi-round PR tasks count each revision round accurately
 // without double-counting comments merged into the same round.
 export async function revisionFacts(store: Store, repositoryId: string, number: number, author: unknown) {
-  const count = async (authorId?: string) => {
-    const sql = store.pg.sql;
-    const rows = await sql`SELECT task_id,created_at FROM bot_pr_requests
-      WHERE repository_id=${repositoryId} AND number=${number} AND state='done' ${authorId ? sql`AND author_id=${authorId}` : sql``}`;
-    if (!rows.length) return 0;
-    const roundsByTask = new Map<string, { round: number; at: string }[]>();
-    for (const taskId of new Set(rows.map(r => String(r.task_id || '')))) {
-      if (!taskId) continue;
-      const conts = oldRows(await store.pg.sql`SELECT task_history_field(data,'round') AS round, created_at FROM task_history
-        WHERE task_id=${taskId} AND run_id IS NULL AND type='task_continued' ORDER BY id ASC`);
-      if (conts.length) {
-        roundsByTask.set(
-          taskId,
-          conts.map(c => ({ round: Number(c.round) || 2, at: String(c.created_at || '') })),
-        );
-      }
+  const sql = store.pg.sql;
+  const requests = await sql`SELECT task_id,created_at,author_id FROM bot_pr_requests
+    WHERE repository_id=${repositoryId} AND number=${number} AND state='done'`;
+  const ids = [...new Set(requests.map(r => String(r.task_id || '')).filter(Boolean))];
+  const rounds = new Map<string, { round: number; at: string }[]>();
+  if (ids.length) {
+    const continuations = oldRows(await sql`SELECT task_id,task_history_field(data,'round') AS round,created_at
+      FROM task_history WHERE task_id=ANY(${ids}) AND run_id IS NULL AND type='task_continued' ORDER BY id`);
+    for (const c of continuations) {
+      const task = String(c.task_id);
+      if (!rounds.has(task)) rounds.set(task, []);
+      rounds.get(task)!.push({ round: Number(c.round) || 2, at: String(c.created_at || '') });
     }
-    const distinct = new Set<string>();
-    for (const r of rows) {
-      const taskId = String(r.task_id || '');
-      const at = String(r.created_at || '');
-      let round = 1;
-      for (const c of roundsByTask.get(taskId) ?? []) {
-        if (c.at <= at) round = c.round;
-      }
-      distinct.add(`${taskId}:${round}`);
-    }
-    return distinct.size;
-  };
-  return { for_requests: await count(), for_this_author: author ? await count(String(author)) : 0 };
+  }
+  const all = new Set<string>(), byAuthor = new Set<string>();
+  for (const request of requests) {
+    const task = String(request.task_id || '');
+    let round = 1;
+    for (const c of rounds.get(task) ?? []) if (c.at <= String(request.created_at || '')) round = c.round;
+    const key = `${task}:${round}`;
+    all.add(key);
+    if (author && request.author_id === String(author)) byAuthor.add(key);
+  }
+  return { for_requests: all.size, for_this_author: byAuthor.size };
 }

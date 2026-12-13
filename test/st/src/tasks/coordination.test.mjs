@@ -7,6 +7,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import { openStore, seed, seedRoleHead } from '../../../fixtures/store.mjs';
+import {traceSource} from '../../../../dist/tasks/trace.js';
 import {TaskRecords} from '../../../../dist/tasks/service.js';
 import {waitForCoordinatedTasks,coordinationContext,resumeCoordinatedTasks,coordinationApi,readProjectTask,readCoordinationEvidence} from '../../../../dist/tasks/coordination.js';
 import {runTeam} from '../../../../dist/roles/team.js';
@@ -92,6 +93,9 @@ test('read_project_task discovers same-project tasks and exposes bounded paged e
  const index=await readProjectTask(f.s,'r',{});
  assert.ok(index.tasks.some(task=>task.id==='independent'));
  assert.ok(!index.tasks.some(task=>task.id==='foreign'));
+ const oversized='task_history:9223372036854775808';
+ assert.equal((await readProjectTask(f.s,'r',{task_id:'b',ref:oversized})).error,'coordination_evidence_not_found');
+ await assert.rejects(traceSource(f.s,'b',oversized),{code:'trace_source_not_found'});
  const page=await readProjectTask(f.s,'r',{task_id:'b',ref:'task_history:'+evidence.id});
  assert.equal(page.content.length,8000);assert.equal(page.next_offset,8000);
  assert.equal((await readProjectTask(f.s,'r',{task_id:'foreign',ref:'task_history:'+evidence.id})).error,'coordination_task_out_of_scope');
