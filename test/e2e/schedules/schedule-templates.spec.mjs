@@ -47,7 +47,7 @@ test('#572 #1027 可用模板创建项目定时任务和失败时通知，没有
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每天检查 Nightly 的结果，指标变差就分析并提 Issue。');
     await page.getByLabel('常用触发时间', { exact: true }).selectOption('0 18 * * *');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     const plan = copyGet(f.h.store, 'SELECT id, state, spec FROM schedules');
     const spec = typeof plan.spec === 'string' ? JSON.parse(plan.spec) : plan.spec;
     expect(spec.name).toBe('项目定时任务');
@@ -125,7 +125,7 @@ test('#905 可用模板创建项目定时任务，并在桌面与窄屏上看到
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('每周检查未关闭的过期 Issue，只报告发现。');
     await page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true }).selectOption('allow');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     const plan = copyGet(f.h.store, 'SELECT id, spec FROM schedules');
     const spec = typeof plan.spec === 'string' ? JSON.parse(plan.spec) : plan.spec;
     expect(spec.name).toBe('项目定时任务');
@@ -160,13 +160,13 @@ test('#905 未设置的 file_issues 原样保存，允许与拒绝可以往返',
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
     await page.getByRole('textbox', { name: '要做什么', exact: true }).fill('检查未关闭的 Issue，权限跟随角色。');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT count(*) n FROM schedules').n).toBe(1);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM schedules`)[0].n).toBe(1);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
     const planId = copyGet(f.h.store, 'SELECT id FROM schedules').id;
     await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);
     await expect(page.getByRole('combobox', { name: '创建 Issue 的权限', exact: true })).toHaveValue('inherit');
     await page.getByRole('button', { name: '保存计划', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT revision FROM schedules').revision).toBe(2);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT revision FROM schedules`)[0].revision).toBe(2);
     expect(savedSpec().parameters.file_issues).toBeUndefined();
 
     await page.getByLabel('编辑计划', { exact: true }).selectOption(planId);

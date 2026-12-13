@@ -24,7 +24,7 @@ test('项目页完整 beta 发版：确认 SHA、Release lane、草稿编辑和�
     await confirm.click(); const dialog = page.getByRole('dialog'); await expect(dialog).toContainText(target);
     await dialog.getByRole('button', { name: '取消', exact: true }).click(); expect(writes(f.state)).toHaveLength(0);
     await confirm.click(); await dialog.getByRole('button', { name: '确认打标签', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT COUNT(*) n FROM project_releases').n).toBe(1);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int n FROM project_releases`)[0].n).toBe(1);
     const record = copyGet(f.h.store, 'SELECT id FROM project_releases');
     await f.service.worker.process(record.id);
     f.state.runs = [run({ head_branch: 'v1.2.3-beta.1' })];

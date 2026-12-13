@@ -89,7 +89,7 @@ test('a delayed settings receipt cannot replace the next project or its unsaved 
     release(); await page.unrouteAll({ behavior: 'wait' });
     await expect(page).toHaveURL(/#\/projects\/201\/basic$/);
     await expect(page.getByLabel('基准分支', { exact: true })).toHaveValue('new-project-draft');
-    await expect.poll(() => copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='101'").base_branch).toBe('old-project-branch');
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT base_branch FROM policies WHERE repository_id='101'`)[0].base_branch).toBe('old-project-branch');
     expect(copyGet(f.h.store, "SELECT base_branch FROM policies WHERE repository_id='201'").base_branch).toBe(otherBranch);
   } finally { release(); await f.close(); }
 });

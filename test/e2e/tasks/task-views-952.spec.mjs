@@ -259,7 +259,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await detail.getByRole('button', { name: '追加指令', exact: true }).click();
     await page.getByLabel('补充指令内容', { exact: true }).fill('请同时补充 390px 窄屏下的无横向溢出断言');
     await page.getByRole('button', { name: '发送指令', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, "SELECT COUNT(*) AS n FROM task_history WHERE task_id='t-952' AND type='supplemental_instruction'").n).toBe(1);
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT count(*)::int AS n FROM task_history WHERE task_id='t-952' AND type='supplemental_instruction'`)[0].n).toBe(1);
 
     // Continuing a paused task is a queue position, not a badge: the task leaves `paused` and keeps the
     // `queue_seq` it held before the pause (#1318). The badge is transient here — the engine may claim the
@@ -269,7 +269,7 @@ test('role view, task flow list view, and #/tasks/:id two-level collapsible deta
     await detail.getByRole('button', { name: '暂停', exact: true }).click();
     await expect(detail.locator('#task-badges')).toContainText('已暂停');
     await detail.getByRole('button', { name: '重试', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, "SELECT status FROM tasks WHERE id='t-952'").status).not.toBe('paused');
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id='t-952'`)[0].status).not.toBe('paused');
     const resumed = copyGet(f.h.store, "SELECT status,queue_seq FROM tasks WHERE id='t-952'");
     expect(['queued', 'running', 'waiting_permission']).toContain(resumed.status);
     expect(resumed.queue_seq).toBe(queueSeq);

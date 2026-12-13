@@ -12,8 +12,9 @@ async function fixture() {
   const h = await harness(), { admin, password } = await setup(h), a = await account(admin);
   await repository(admin, a.id, '101');
   for (const id of ['trace-page', 'other-trace']) await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase) VALUES(?,'101','review.pr','failed',?,7,'model')", id, id);
-  for (let i = 0; i < 215; i++) await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)', 'line-' + i, 'trace-page',
-    JSON.stringify({ type: 'model', step: i + 1, content: 'Public output ' + i, reasoning: 'PRIVATE_REASONING_SENTINEL' }), '2026-11-11T00:00:00Z');
+  const logs = Array.from({ length: 215 }, (_, i) => ['line-' + i, 'trace-page',
+    JSON.stringify({ type: 'model', step: i + 1, content: 'Public output ' + i, reasoning: 'PRIVATE_REASONING_SENTINEL' }), '2026-11-11T00:00:00Z']);
+  await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES ' + logs.map(() => '(?,?,?,?)').join(','), ...logs.flat());
   await seed(h.store, "INSERT INTO task_logs(id,task_id,content) VALUES('other-line','other-trace',?)", JSON.stringify({ type: 'model', content: 'Other task public output' }));
   return { h, password, close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); } };
 }

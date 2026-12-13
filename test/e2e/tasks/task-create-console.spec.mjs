@@ -58,9 +58,9 @@ test('new task uses a real management receipt, persists the contract and opens t
     await expect(page.locator('#task-view')).toBeVisible();
     // Pause through the same real management API used by the existing management-chat action.
     expect((await f.admin('/api/tasks/' + id + '/pause', 'POST', {})).status).toBe(201);
-    await expect.poll(() => copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', id).status).toBe('paused');
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id=${id}`)[0].status).toBe('paused');
     await page.getByRole('button', { name: '重试', exact: true }).click();
-    await expect.poll(() => copyGet(f.h.store, 'SELECT status FROM tasks WHERE id=?', id).status).toBe('queued');
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM tasks WHERE id=${id}`)[0].status).toBe('queued');
     expect(createCount(f)).toBe(1); expect(errors).toEqual([]);
     await page.keyboard.press('Escape'); await page.getByRole('button', { name: '再建一个任务', exact: true }).click();
     await expect(page.getByLabel('原始需求', { exact: true })).toHaveValue('');

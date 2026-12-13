@@ -11,8 +11,12 @@ async function fixture() {
   const seed=async (id,status,repo='101')=>await seedTable(h.store, 'INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',id,repo,'task.request',status,
     {active:'检查移动端导航与任务详情',publishing:'整理验证证据并准备回复',blocked:'补齐项目模型配置',failed:'检查验证失败的原因'}[id]||`项目工作 ${id}`,1,'2026-11-10T14:00:00Z','2026-11-10T14:00:00Z');
   await seed('active','running');await seed('publishing','result_ready');await seed('blocked','waiting_configuration');await seed('failed','failed');await seed('automatic','retry_wait');await seed('foreign-private','failed','202');
-  for(let i=0;i<12;i++)await seed('queued-'+String(i).padStart(2,'0'),'queued');
-  for(let i=0;i<75;i++)await seed('done-'+i,'succeeded');
+  const rows=Array.from({length:87},(_,i)=>{
+    const id=i<12?'queued-'+String(i).padStart(2,'0'):'done-'+(i-12);
+    return [id,'101','task.request',i<12?'queued':'succeeded',`项目工作 ${id}`,1,'2026-11-10T14:00:00Z','2026-11-10T14:00:00Z'];
+  });
+  await seedTable(h.store,'INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,created_at,updated_at) VALUES '+
+    rows.map(()=>'(?,?,?,?,?,?,?,?)').join(','),...rows.flat());
   return {h,admin,password,seed};
 }
 async function login(page,h,password,username='administrator',hash='#/projects/101/overview') {

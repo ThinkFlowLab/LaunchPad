@@ -59,8 +59,11 @@ test('empty and inverted cost dates survive a scope change without sending a def
 test('an authorized project outside the first management directory page opens by target',async({page})=>{
  test.setTimeout(60000);const {h,admin,password,a}=await fixture();try{
   const now=new Date().toISOString();
-  for(let id=1000;id<1100;id++)await seed(h.store, `INSERT INTO repositories VALUES(?,?,?,?)`,String(id),`fixture/project-${id}`,'10',a.id);
-  for(let id=1000;id<1100;id++)await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?) ON CONFLICT DO NOTHING`,a.id,String(id),`fixture/project-${id}`,'10','fixture',now);
+  const projects=Array.from({length:100},(_,i)=>[String(1000+i),`fixture/project-${1000+i}`,'10',a.id]);
+  await seed(h.store, 'INSERT INTO repositories VALUES '+projects.map(()=>'(?,?,?,?)').join(','),...projects.flat());
+  await seed(h.store, `INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at)
+    VALUES ${projects.map(()=>'(?,?,?,?,?,0,1,?)').join(',')} ON CONFLICT DO NOTHING`,
+    ...projects.flatMap(([id,name,owner,account])=>[account,id,name,owner,'fixture',now]));
   await seed(h.store, "INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) SELECT id,1,0,0,'comment' FROM repositories WHERE length(id)=4 AND id BETWEEN '1000' AND '1099'");
   const first=(await admin('/api/management/query','POST',{operation:'list_projects',target:{},arguments:{limit:100}})).value;
   const target=['101','202',...Array.from({length:100},(_,i)=>String(i+1000))].find(id=>!first.projects.some(p=>p.id===id));expect(first.projects).toHaveLength(100);expect(target).toBeTruthy();

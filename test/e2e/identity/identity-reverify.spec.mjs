@@ -39,7 +39,7 @@ test('重新验证 GitHub 权限：待验证身份经服务端复核后回到已
     // 服务端必须真的被调用一次，且只调用一次。
     await expect.poll(() => posts.length).toBe(1);
     // 复核结果以服务端状态为准：身份回到已验证。
-    await expect.poll(() => copyGet(f.h.store, "SELECT status FROM external_identities WHERE id=?", identity.id).status).toBe('active');
+    await expect.poll(async () => (await f.h.store.pg.sql`SELECT status FROM external_identities WHERE id=${identity.id}`)[0].status).toBe('active');
     await expect(panel.getByRole('status')).toHaveText('GitHub 权限已重新验证。');
     await expect(panel.locator('.identity-connection-status')).not.toHaveText('GitHub 授权待验证');
     await expect(panel.getByRole('button', { name: '正在验证…' })).toHaveCount(0);
