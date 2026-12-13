@@ -89,7 +89,7 @@ test('the deployment docs name the server timeout dependency, its bounds and its
 // #1463: every release pauses running work at safe points before anything is recreated, and never fails because of it.
 test('the Deploy step pulls, runs the safe shutdown, and only then recreates; the pause never blocks the release', () => {
   const script = step.run, at = text => script.indexOf(text);
-  const pull = at('docker compose pull'), pause = at('node dist/safe-shutdown.js --wait'), up = at('docker compose up -d');
+  const pull = at('docker compose pull'), pause = at('node dist/safe-shutdown.js --wait'), up = at('docker compose up -d </dev/null');
   assert.ok(pull > -1 && pause > pull && up > pause, 'pull, then safe shutdown, then recreate');
   // The command runs as an if-condition, so set -e never ends the deployment on its exit code; a timeout or an old version
   // only warns.
