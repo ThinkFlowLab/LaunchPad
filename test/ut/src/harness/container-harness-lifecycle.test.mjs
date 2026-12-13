@@ -930,7 +930,12 @@ writeFileSync(process.env.FIXTURE_LOGIN_MARKER, JSON.stringify({
   // The CLI PATH itself: wrapper first, then Node (local mode adds the runner's own Node), then the user's tool directories.
   assert.equal(cliPath[0], dirname(wrapperGh));
   assert.ok(cliPath.includes(dirname(process.execPath)));
-  assert.ok(Object.keys(tools).every(dir => cliPath.indexOf(join(root, 'home', dir)) < cliPath.indexOf('/usr/bin')));
+  // The user's tool directories come before the system directories. When Node itself lives in a system directory
+  // (/usr/bin/node on #1024's host), the deduplicated CLI PATH has that one entry serve as the Node directory ahead
+  // of the tools, so compare against the first system directory that is not the Node directory.
+  const nodeBinDir = dirname(process.execPath);
+  const systemDirIndex = Math.min(...['/usr/local/bin', '/usr/bin', '/bin'].filter(dir => dir !== nodeBinDir).map(dir => cliPath.indexOf(dir)));
+  assert.ok(Object.keys(tools).every(dir => cliPath.indexOf(join(root, 'home', dir)) < systemDirIndex));
   for (const shell of ['sh', 'bash', 'nested']) {
     const lines = result[shell];
     assert.ok(Array.isArray(lines), `${shell}: ${lines?.error}`);
