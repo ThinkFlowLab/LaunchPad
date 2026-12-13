@@ -21,6 +21,20 @@ def record(name, data):
     os.replace(temporary, run / name)
 
 
+def report_failure(kind, error, trace):
+    # The runner reports only a child exit. Keep the failing fixture line, never the request or exception text.
+    line = None
+    while trace:
+        if trace.tb_frame.f_code.co_filename == __file__:
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    record(sys.argv[1] + "-failure.json", {"type": kind.__name__, "line": line, "errno": getattr(error, "errno", None)})
+
+
+if not os.environ.get("FIXTURE_ICODE") and sys.argv[1] in ("agent", "sidecar"):
+    sys.excepthook = report_failure
+
+
 def post(url, headers, body):
     request = urllib.request.Request(
         url, json.dumps(body).encode(), {"Content-Type": "application/json", **headers}

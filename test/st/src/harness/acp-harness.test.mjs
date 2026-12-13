@@ -12,7 +12,8 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { Redactor, TaskError } from '../../../../dist/agent/common.js';
-import { openModel } from '../../../../dist/agent/model.js';
+import { selectedModel } from '../../../../dist/agent/model.js';
+import { readTask } from '../../../../dist/tasks/repo/tasks.js';
 import { withContainerHarnessSession } from '../../../../dist/harness/container-session.js';
 import { agentBackends } from '../../../../dist/roles/backends.js';
 import { resolveRole } from '../../../../dist/roles/definition.js';
@@ -26,7 +27,6 @@ import { icodeTestedVersion, readAcpProduct, workswarmLaunch, workswarmRelease }
 import { configureWorkSwarm } from '../../../../runner/workswarm.mjs';
 import { configureICode, icodeAnswer } from '../../../../runner/icode.mjs';
 import { writeICodeProduct } from '../../../fixtures/icode-product.mjs';
-import { copyGet, copyAll } from '../../../fixtures/identity-copies.mjs';
 
 // The shared ACP session code runs iCode and WorkSwarm, which both need a project computer. These tests drive it in local
 // mode through a test-only product registered like them but unlisted (#1339: there is no generic ACP backend to use).
@@ -83,14 +83,24 @@ async function fixture(t) {
     res.end(JSON.stringify({ id: 'model-response', model: 'acp-model', choices: [{ index: 0, message: { role: 'assistant', content: 'fixture model' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 19, completion_tokens: 7, total_tokens: 26 } }));
   });
+  const runs = () => (existsSync(agentDir) ? readdirSync(agentDir) : []).filter(name => name.startsWith('acp-')).map(name => join(agentDir, name));
+  t.after(async () => {
+    try {
+      await deliver({ type: 'reap' });
+      for (const run of runs()) {
+        for (const child of ['sidecar', 'agent']) {
+          const failure = join(run, child + '-failure.json');
+          if (existsSync(failure)) t.diagnostic(`ACP ${child} failed: ${JSON.stringify(json(failure))}`);
+        }
+      }
+    } finally {
+      provider.close();
+      await store.closeAsync();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
-  t.after(async () => {
-    await deliver({ type: 'reap' });
-    provider.close();
-    store.close();
-    rmSync(root, { recursive: true, force: true });
-  });
   const tools = writeAcpFixture(root);
   const prior = process.env.BOT_AGENT_TOOLS_DIR;
   process.env.BOT_AGENT_TOOLS_DIR = tools;
@@ -105,9 +115,9 @@ async function fixture(t) {
   let binding = {}, revoked = false;
   const runToken = 'rrt_' + newId();
   const spec = {
-    store, task: copyGet(store, "SELECT * FROM tasks WHERE id='task'"),
+    store, task: await readTask(store, 'task'),
     roleWorkspace: { task: { workspace_id: workspace }, deliver, deliverCleanup: deliver },
-    model: openModel(store, copyGet(store, "SELECT * FROM models WHERE id='model'")),
+    model: await selectedModel(store, '1'),
     redactor: new Redactor(), guard: async () => {}, system: 'Fixture system', prompt: 'Fixture task records',
     tools: [tool('read_fact'), tool('finish')], execute: async () => ({ fact: 'verified fact' }),
     finish: { name: 'finish', validate(args) {
@@ -125,7 +135,7 @@ async function fixture(t) {
     onHarnessEvent: event => events.push(event),
   };
   return { tools, deliver, spec, store, requests, submissions, events, checked, agentDir, runToken,
-    revoke: () => { revoked = true; }, runs: () => (existsSync(agentDir) ? readdirSync(agentDir) : []).filter(name => name.startsWith('acp-')).map(name => join(agentDir, name)) };
+    revoke: () => { revoked = true; }, runs };
 }
 
 async function waitFor(predicate) {
@@ -389,7 +399,7 @@ test('iCode and WorkSwarm are the ACP backends: their role kinds are declared in
     // The generic container ACP backend (#1339), the older ACP backend (#705) and the unlisted test product are not offered.
     assert.deepEqual(backends.filter(item => harnesses.find(driver => driver.id === item.id)?.events === 'acp_v1').map(item => item.id).sort(), ['icode', 'workswarm']);
     for (const retired of ['container_acp', 'acp']) assert.throws(() => roleHarness(retired), /unknown_role_harness/);
-  } finally { store.close(); }
+  } finally { await store.closeAsync(); }
 });
 
 test('ACP negotiates, streams, answers requests, validates HTTP MCP submissions, meters gateway use, and resumes or rebuilds', async t => {
@@ -409,8 +419,8 @@ test('ACP negotiates, streams, answers requests, validates HTTP MCP submissions,
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].path, '/v1/chat/completions');
   assert.equal(f.requests[0].auth, 'Bearer fixture-provider-key');
-  const [usage] = copyAll(f.store, 'SELECT input_tokens, output_tokens FROM model_requests');
-  assert.deepEqual({ ...usage }, { input_tokens: 19, output_tokens: 7 });
+  const usage = await f.store.pg.sql`SELECT input_tokens, output_tokens FROM model_requests`;
+  assert.deepEqual([...usage], [{ input_tokens: 19, output_tokens: 7 }]);
   assert.equal(JSON.stringify(f.events).includes(f.runToken), false);
   assert.equal(json(join(f.runs()[0], 'close.json')), true);
   await noProcesses(f.runs()[0]);
