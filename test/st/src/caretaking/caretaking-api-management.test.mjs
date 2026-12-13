@@ -251,6 +251,9 @@ test('Overview REST API enforces RBAC, supports full CRUD, keeps /overview/statu
     expected_revision: 1,
   });
   assert.equal(stalePatch.status, 409);
+  assert.equal((await collab(`/api/repositories/101/overview/goals/${encodeURIComponent(goalId)}`, 'PATCH',
+    { status: 'paused', expected_revision: 1 })).status, 409);
+  assert.equal((await viewer(`/api/repositories/101/overview/goals/${encodeURIComponent(goalId)}`)).value.goal.status, 'active');
 
   // POST /overview/goals/:goalId/links (exclude PR #1567 and link Issue #1600)
   const exRes = await collab(`/api/repositories/101/overview/goals/${encodeURIComponent(goalId)}/links`, 'POST', {

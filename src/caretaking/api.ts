@@ -594,7 +594,7 @@ export async function overviewApi(
           ...(input.target_date !== undefined ? { target_date: input.target_date === null ? null : String(input.target_date) } : {}),
           ...(input.dimension_key !== undefined ? { dimension_key: parseDimensionKeyInput(input.dimension_key) } : {}),
           expected_revision: expectedRevision,
-        }));
+        }, hasStatus ? String(input.status) as CaretakingGoalStatus : undefined));
         goalRow = updatedDef.goal;
         definition = updatedDef.definition;
       } else {
@@ -606,7 +606,7 @@ export async function overviewApi(
         goalRow = existing;
       }
 
-      if (hasStatus) {
+      if (hasStatus && !hasDefFields) {
         goalRow = (await updateCaretakingGoalStatus(store, repoId, goalId, actorId, String(input.status) as CaretakingGoalStatus, expectedRevision));
       }
       if (!definition) {

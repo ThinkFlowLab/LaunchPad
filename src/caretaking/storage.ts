@@ -1211,6 +1211,7 @@ export async function updateCaretakingGoalDefinition(
   goalId: string,
   actorId: string,
   patch: UpdateGoalDefinitionPatch,
+  status?: CaretakingGoalStatus,
 ): Promise<{ goal: CaretakingGoalRow; definition: CaretakingGoalDefinitionFile }> {
   const existing = (await getCaretakingGoal(store, repositoryId, goalId));
   if (!existing) return fail(404, 'caretaking_goal_not_found');
@@ -1275,6 +1276,8 @@ export async function updateCaretakingGoalDefinition(
           console.error(`[caretaking] removing superseded goal definition ${existing.payload_path} failed:`, error);
         }
       });
+      // A combined PATCH checks the client revision once and commits both changes together.
+      if (status !== undefined) return updateCaretakingGoalStatus(store, repositoryId, goalId, actorId, status, nextRevision);
       return (await getCaretakingGoal(store, repositoryId, goalId))!;
     });
     return { goal, definition: written.sanitized };
