@@ -66,7 +66,7 @@ test('a finished SQLite manager imports with its conversions, reports what it sk
   await assert.rejects(importManager(source, db), /incomplete manager import: projects row 102/);
   const sqlite = new DatabaseSync(source);
   try {
-    sqlite.exec("DELETE FROM projects WHERE id='102'");
+    sqlite.exec("DELETE FROM projects WHERE repository_id='102'");
     await assert.rejects(importManager(source, db), /incomplete manager import: trajectory_files row f2/);
     sqlite.exec("DELETE FROM trajectory_files WHERE id='f2'");
     await assert.rejects(importManager(source, db), /incomplete manager import: settings row payload_retention/);

@@ -591,7 +591,7 @@ test('management and onboarding import with their order, retire what was waiting
     VALUES('msg-new','conv-1','m9','{}','pending',1,now(),now()) RETURNING seq`;
   const [event] = await db.sql`INSERT INTO management_events(message_id,type,data,created_at) VALUES('msg-new','running','{}',now()) RETURNING sequence`;
   const [request] = await db.sql`INSERT INTO onboarding_requests(id,repository_id,requested_by,requested_at,state,updated_at) VALUES('req-2','104','p1',now(),'lapsed',now()) RETURNING seq`;
-  assert.deepEqual([message.seq, event.sequence, request.seq], [10, 41, 6]);
+  assert.deepEqual([message.seq, event.sequence, request.seq], [10, 42, 6], 'event 41 was allocated even though its message could not be imported');
 });
 
 test('event intake imports deliveries with their bytes and order, releases the stopped process\'s claims and keeps terminal rows', async t => {
@@ -967,7 +967,7 @@ test('missing startup markers and unexpected non-task skips cannot certify a con
     await assert.rejects(importControl(source, db), /missing markers: migration:1555/);
     sqlite.exec("INSERT INTO settings VALUES ('migration:1555:direct-skill-refs','1'); UPDATE settings SET value='' WHERE key='identity.github_login'");
     await assert.rejects(importControl(source, db), /incomplete settings import: settings row identity.github_login/);
-    sqlite.exec("DELETE FROM settings WHERE key='identity.github_login'; UPDATE users SET role='bad' WHERE id='pat'");
+    sqlite.exec("DELETE FROM settings WHERE key='identity.github_login'; PRAGMA ignore_check_constraints=ON; UPDATE users SET role='bad' WHERE id='pat'");
     await assert.rejects(importControl(source, db), /incomplete identity import: users row pat/);
     assert.deepEqual([...await db.sql`SELECT key FROM settings`], []);
   } finally { sqlite.close(); }
