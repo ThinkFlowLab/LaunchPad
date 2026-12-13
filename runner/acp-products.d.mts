@@ -22,7 +22,7 @@ export interface AcpProductManifest {
 export const acpProductId: RegExp;
 export const acpVersion: RegExp;
 export function validateAcpLaunch(launch: unknown): AcpProductLaunch;
-export function readAcpProduct(root: string, id: string, version?: string): AcpProductManifest;
+export function readAcpProduct(root: string, id: string, version?: string, arch?: string): AcpProductManifest;
 export {
   icodeProductId,
   icodeTestedVersion,
