@@ -39,9 +39,26 @@ jobs:
 
       # Match relay/go.mod so Go relay unit tests and real-binary integration tests run deterministically in CI.
       - uses: actions/setup-go@v7
+        id: go
         with:
           go-version-file: relay/go.mod
           cache: false
+
+      # Restore compiler intermediates only on the runner that owns the real
+      # relay tests. Never cache the test executable or a successful test result.
+      - id: relay
+        run: |
+          node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
+          import { discoverSets, planShards } from './test/framework/test-plan.mjs';
+          const { shards } = planShards(discoverSets());
+          console.log('owner=' + shards.find(s => s.sets.some(t => t.name === 'ssh-relay-binary')).index);
+          NODE
+      - uses: actions/cache/restore@v6
+        id: relay-cache
+        if: steps.relay.outputs.owner == matrix.shard
+        with:
+          path: .tmp/go-relay-build
+          key: relay-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('relay/**/*.go', 'relay/go.mod', 'relay/go.sum') }}
 
       - run: npm ci
       # The Pi SDK of the project computer image, for the real Pi controller test; BOT_REQUIRE_PI turns a skip into a failure.
@@ -78,6 +95,13 @@ jobs:
           docker compose -f docker/compose.yaml config --quiet
           docker compose -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
           BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml -f docker/compose.build.yaml config --quiet
+
+      # As for Chromium, only trusted Nightly builds on main populate the cache.
+      - uses: actions/cache/save@v6
+        if: steps.relay.outputs.owner == matrix.shard && steps.relay-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        with:
+          path: .tmp/go-relay-build
+          key: ${{ steps.relay-cache.outputs.cache-primary-key }}
 
   # Keep the required check named unit. Success requires both jobs and a disjoint,
   # complete report for the current source/weight plan, including on merge_group.

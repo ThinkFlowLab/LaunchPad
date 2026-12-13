@@ -203,6 +203,13 @@ test('the workflow keeps the unit gate dependent on two four-worker shards and p
   for (const event of ['pull_request', 'merge_group', 'workflow_call']) assert.ok(Object.hasOwn(workflow.on, event));
   const shard = workflow.jobs['unit-shards'], gate = workflow.jobs.unit;
   assert.deepEqual(shard.strategy.matrix.shard, [1, 2]); assert.equal(shard.strategy['fail-fast'], false);
+  const cache = shard.steps.find(step => step.id === 'relay-cache');
+  assert.equal(cache.if, 'steps.relay.outputs.owner == matrix.shard');
+  assert.equal(cache.with.path, '.tmp/go-relay-build');
+  const save = shard.steps.find(step => step.uses?.startsWith('actions/cache/save@') && step.with.path === cache.with.path);
+  assert.ok(save.if.includes(cache.if) && save.if.includes("github.ref == 'refs/heads/main'"));
+  assert.ok(save.if.includes("github.event_name == 'schedule'") && save.if.includes("github.event_name == 'workflow_dispatch'"));
+  assert.equal(save.with.key, '${{ steps.relay-cache.outputs.cache-primary-key }}');
   const step = shard.steps.find(step => step.run?.includes('npm test'));
   assert.equal(step.env.BOT_TEST_JOBS, '4'); assert.equal(step.env.BOT_REQUIRE_PI, '1');
   assert.equal(step.env.BOT_TEST_SHARD, '${{ matrix.shard }}/2');
