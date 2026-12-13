@@ -11,7 +11,7 @@
 // ledger never see a single row from any of this.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { pause } from '../../../fixtures/eval-run-fixture.mjs';
+import { holdFirstCompletion } from '../../../fixtures/eval-run-fixture.mjs';
 import {
   createDraftCandidate,
   httpError,
@@ -338,18 +338,11 @@ test('a stale proposal, an empty bank, a foreign set and a broken model referenc
 test('cancelling a pairing keeps what happened, measures nothing and freezes the terminal state', async t => {
   const fx = await pairingFixture(t);
   const candidate = await createDraftCandidate(fx);
-  const { set } = await seedBank(fx);
-  fx.upstream.state.handler = (record, res) => {
-    setTimeout(() => fx.upstream.answer(res, 200, fx.upstream.bodyFor(record.url, 'ACK IMPROVED runbook', { input: 10, output: 5 })), 400);
-  };
-
+  const { set, tasks } = await seedBank(fx);
+  const started = holdFirstCompletion(fx, tasks.t1, 500);
   const pending = fx.callApi('POST', `${pairingPath(fx.skillId, candidate.id)}/evaluate`, { set_id: set.id, model_id: 'model-1' });
-  // Wait until the start call has filed its pairing row, then cancel mid-flight.
-  let evalId = null;
-  for (let i = 0; i < 100 && !evalId; i++) {
-    evalId = fx.store.get('SELECT id FROM skill_candidate_evals')?.id ?? null;
-    if (!evalId) await pause(5);
-  }
+  await started;
+  const evalId = fx.store.get('SELECT id FROM skill_candidate_evals')?.id;
   assert.ok(evalId, 'the pairing row must exist while the start call is executing');
   await fx.callApi('POST', `${pairingPath(fx.skillId, candidate.id)}/evaluations/${evalId}/cancel`);
   const finished = await pending;
