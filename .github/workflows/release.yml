@@ -239,14 +239,19 @@ jobs:
           done
           for name in bot manager; do
             # Match the two startup checks. A new PostgreSQL installation has no SQLite file or import marker.
-            source_state=$(docker compose exec -T "$name" node -e '
+            probe='
               const bot = process.argv[1] === "bot";
               if (!process.env[bot ? "BOT_DATABASE_URL" : "MANAGER_DATABASE_URL"]) process.exit(1);
               const file = bot ? process.env.BOT_DATABASE_PATH || "/data/control.sqlite"
                 : require("node:path").join(process.env.BOT_MANAGER_DATA_DIR || "/data", "manager.sqlite");
               const stat = require("node:fs").statSync(file, { throwIfNoEntry: false });
               console.log(stat ? "legacy" : "fresh");
-            ' "$name" </dev/null) || refuse "$name"
+            '
+            # A stopped application can still be inspected with its existing service definition and volumes.
+            # Do not start its dependencies or run its normal entrypoint before verifying the import marker.
+            if ! source_state=$(docker compose exec -T "$name" node -e "$probe" "$name" </dev/null); then
+              source_state=$(docker compose run --rm -T --no-deps --entrypoint node "$name" -e "$probe" "$name" </dev/null) || refuse "$name"
+            fi
             case "$source_state" in
               fresh) continue ;;
               legacy) ;;
@@ -330,19 +335,15 @@ jobs:
           else
             echo "::warning title=Safe shutdown skipped::bot is not running, so nothing was paused before the recreate"
           fi
-          # Recreate every service from this release's compose.yaml, so running this job again converges whatever an
-          # interrupted deployment left. A release changes every image tag, so every container is recreated anyway and a
-          # normal deployment is down no longer.
-          timeout -k 30s 35m docker compose up -d --force-recreate </dev/null
-          # The control-plane image's healthcheck turns healthy once the business listener (8791) answers. A start that
-          # compacts control.sqlite first (#671, docs/deployment.md) listens only afterwards: wait while the container keeps
-          # running, up to 85 minutes (1700 rounds of 3 seconds, plus two docker inspect calls each, so about 88
-          # minutes of wall clock at most), and show the compaction's progress; a container that stops fails at once.
+          # Compose replaces changed images and configurations without bouncing an unchanged PostgreSQL service.
+          # A same-tag retry can leave the paused application in place, in which case it must resume.
+          timeout -k 30s 35m docker compose up -d </dev/null
+          lift_pause
+          # Allow up to 85 minutes for migrations and listener startup. Stop immediately on container exit.
           bot=$(docker compose ps -q bot)
           for i in $(seq 1 1700); do
             if [ "$(docker inspect --format '{{.State.Health.Status}}' "$bot")" = healthy ]; then docker compose ps; exit 0; fi
             if [ "$(docker inspect --format '{{.State.Status}}' "$bot")" != running ]; then break; fi
-            if [ $((i % 20)) = 0 ]; then docker compose logs --since 60s bot manager 2>&1 | grep -E 'compact' | tail -2 || true; fi
             sleep 3
           done
           docker compose logs --tail 50 bot

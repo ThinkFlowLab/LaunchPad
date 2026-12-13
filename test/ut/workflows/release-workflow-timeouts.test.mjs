@@ -31,7 +31,7 @@ test('the release and deploy jobs of the release workflow stop at a declared tim
 });
 
 test('the remote commands of the Deploy step are bounded on the server, and the bounds fit inside the step', () => {
-  const script = step.run, pull = /timeout -k (\d+)s (\d+)m docker compose pull\n/.exec(script), up = /timeout -k (\d+)s (\d+)m docker compose up -d --force-recreate[^\n]*\n/.exec(script);
+  const script = step.run, pull = /timeout -k (\d+)s (\d+)m docker compose pull\n/.exec(script), up = /timeout -k (\d+)s (\d+)m docker compose up -d[^\n]*\n/.exec(script);
   // A local timeout around ssh only kills the client; the bound belongs to the remote command so that the EXIT trap in
   // the script still prints the containers' state and the step's log says what timed out.
   assert.ok(pull, 'docker compose pull runs under a command-level timeout with a kill grace period inside the remote script');
@@ -89,7 +89,7 @@ test('the deployment docs name the server timeout dependency, its bounds and its
 // #1463: every release pauses running work at safe points before anything is recreated, and never fails because of it.
 test('the Deploy step pulls, runs the safe shutdown, and only then recreates; the pause never blocks the release', () => {
   const script = step.run, at = text => script.indexOf(text);
-  const pull = at('docker compose pull'), pause = at('node dist/safe-shutdown.js --wait'), up = at('docker compose up -d --force-recreate');
+  const pull = at('docker compose pull'), pause = at('node dist/safe-shutdown.js --wait'), up = at('docker compose up -d');
   assert.ok(pull > -1 && pause > pull && up > pause, 'pull, then safe shutdown, then recreate');
   // The command runs as an if-condition, so set -e never ends the deployment on its exit code; a timeout or an old version
   // only warns.

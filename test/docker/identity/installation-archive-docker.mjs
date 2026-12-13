@@ -11,16 +11,25 @@ const dockerEnv = { ...process.env, DOCKER_CONFIG: resolve(output, 'docker-confi
 const docker = args => execFileSync('docker', args, { env: dockerEnv, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
 const composeFile = resolve(output, 'compose.json'), emptyEnv = resolve(output, 'empty.env'); writeFileSync(emptyEnv, '');
 const compose = args => docker(['compose', '--env-file', emptyEnv, '-p', project, '-f', composeFile, ...args]);
+const passwords = { POSTGRES_PASSWORD_FILE: '/database-keys/postgres/password',
+  BOT_DATABASE_PASSWORD_FILE: '/database-keys/bot/password', MANAGER_DATABASE_PASSWORD_FILE: '/database-keys/manager/password' };
+const dbKeys = ['postgres', 'bot', 'manager'].map(name => `${name}keys:/database-keys/${name}`);
 const composeConfig = {
   services: {
     github: { image, command: ['node', 'test/fixtures/installation-github.mjs'], ports: ['127.0.0.1::8080'],
       volumes: [`${resolve('test/fixtures/installation-github.mjs')}:/app/test/fixtures/installation-github.mjs:ro`] },
-    'key-init': { image, command: ['node', 'dist/keygen.js', '/keys/master.key', '/internal/manager.token'], volumes: ['keys:/keys', 'internal:/internal'], network_mode: 'none' },
-    bot: { image, depends_on: { 'key-init': { condition: 'service_completed_successfully' }, github: { condition: 'service_started' } },
-      environment: { BOT_DATABASE_PATH: '/data/control.sqlite', BOT_MASTER_KEY_FILE: '/keys/master.key', BOT_MANAGER_TOKEN_FILE: '/internal/manager.token',
+    'key-init': { image, command: ['node', 'dist/keygen.js', '/keys/master.key', '/internal/manager.token'], environment: passwords,
+      volumes: ['keys:/keys', 'internal:/internal', ...dbKeys], network_mode: 'none' },
+    postgres: { image: 'postgres:18.7-alpine', user: '70:70', depends_on: { 'key-init': { condition: 'service_completed_successfully' } },
+      volumes: ['pgdata:/var/lib/postgresql', 'postgreskeys:/database-keys/postgres:ro'], environment: { POSTGRES_PASSWORD_FILE: passwords.POSTGRES_PASSWORD_FILE },
+      healthcheck: { test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'], interval: '2s', timeout: '3s', retries: 30 } },
+    'db-init': { image, command: ['node', 'dist/db-init.js'], volumes: dbKeys.map(volume => volume + ':ro'),
+      depends_on: { postgres: { condition: 'service_healthy' } }, environment: { ...passwords, POSTGRES_HOST: 'postgres' } },
+    bot: { image, depends_on: { postgres: { condition: 'service_healthy' }, 'db-init': { condition: 'service_completed_successfully' }, github: { condition: 'service_started' } },
+      environment: { BOT_DATABASE_URL: 'postgres://bot@postgres:5432/bot', BOT_DATABASE_PASSWORD_FILE: passwords.BOT_DATABASE_PASSWORD_FILE, BOT_MASTER_KEY_FILE: '/keys/master.key', BOT_MANAGER_TOKEN_FILE: '/internal/manager.token',
         BOT_MANAGER_URL: 'http://github:8080', BOT_GITHUB_API_URL: 'http://github:8080', BOT_COOKIE_SECURE: 'false' },
-      volumes: ['data:/data', 'keys:/keys:ro', 'internal:/internal:ro'], ports: ['127.0.0.1::8791'], read_only: true, tmpfs: ['/tmp'] },
-  }, volumes: { data: {}, keys: {}, internal: {} },
+      volumes: ['data:/data', 'botkeys:/database-keys/bot:ro', 'keys:/keys:ro', 'internal:/internal:ro'], ports: ['127.0.0.1::8791'], read_only: true, tmpfs: ['/tmp'] },
+  }, volumes: { data: {}, keys: {}, internal: {}, pgdata: {}, postgreskeys: {}, botkeys: {}, managerkeys: {} },
 };
 writeFileSync(composeFile, JSON.stringify(composeConfig, null, 2));
 const evidence = { project, image, github: '本地模拟 GitHub，无真实外部写入', checks: [] };

@@ -52,5 +52,6 @@ test('the SearXNG settings answer JSON to an internal caller and keep a fixed en
 test('a release pulls every image of compose.yaml, searxng included', () => {
   const release = readFileSync('.github/workflows/release.yml', 'utf8');
   assert.match(release, /timeout -k 30s 15m docker compose pull\s*\n/, 'the pull is not limited to a list of services');
-  assert.match(release, /docker compose up -d --force-recreate/);
+  assert.match(release, /docker compose up -d/);
+  assert.doesNotMatch(release, /docker compose up [^\n]*--force-recreate/);
 });

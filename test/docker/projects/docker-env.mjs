@@ -48,8 +48,13 @@ try {
   await api('/api/accounts','POST',{ name:'Token fixture',type:'bot_account',token:githubToken,webhook_secret:id() });
   const a = (await api('/api/accounts','POST',{ name:'Environment fixture',type:'github_app',app_id:'123',private_key:privateKey,webhook_secret:webhookSecret })).account;
   // Repositories come only from installation sync. This suite has no GitHub, so it records them as installed the way a sync would, then starts them.
-  const installed = repo => compose(['exec','-T','bot','node','-e',`const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.env.BOT_DATABASE_PATH);db.exec('PRAGMA busy_timeout=5000');
-    db.prepare("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES(?,?,?,?,?,0,1,?) ON CONFLICT DO NOTHING").run(${JSON.stringify(a.id)},'${repo}','fixture/project-${repo}','10','fixture',new Date().toISOString());db.close();`]);
+  const installed = repo => compose(['exec','-T','bot','node','--input-type=module','-e',`
+    import { Database, databaseConfigFromEnv } from './dist/db/database.js';
+    const db = new Database(databaseConfigFromEnv('BOT'));
+    try {
+      await db.sql.unsafe("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES($1,$2,$3,'10','fixture',false,true,now()) ON CONFLICT DO NOTHING",
+        [${JSON.stringify(a.id)},${JSON.stringify(repo)},${JSON.stringify('fixture/project-' + repo)}]);
+    } finally { await db.close(); }`]);
   for (const repo of ['101','202']) { installed(repo); await api(`/api/installations/${repo}/activate`,'POST',{ account_id:a.id }); }
   await api('/api/models','POST',{ repository_id:'101',api_url:'https://model.invalid',api_key:modelKey,model_name:'fixture' });
   await api('/api/users','POST',{ username:'member',password:memberPassword,repository_ids:['101'] });

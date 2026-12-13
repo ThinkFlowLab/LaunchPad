@@ -40,6 +40,7 @@ for (const [path, directoryMode, fileMode] of databasePasswords) {
   mkdirSync(dirname(path), { recursive: true, mode: directoryMode }); chmodSync(dirname(path), directoryMode);
   try { writeFileSync(path, randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: fileMode }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+  if (!readFileSync(path, 'utf8').trim()) throw new Error('empty database password file');
   chmodSync(path, fileMode);
 }
 if (databasePasswords.some(([path]) => path)) console.log('Database passwords are ready');

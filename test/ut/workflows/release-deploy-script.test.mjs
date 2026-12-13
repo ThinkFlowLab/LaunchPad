@@ -29,15 +29,17 @@ esac
 case "$*" in
   "compose config --services") printf '%s\\n' bot manager; [ "$INSTALL" = sqlite ] || printf '%s\\n' postgres db-init ;;
   "compose exec -T bot node -e "*|"compose exec -T manager node -e "*)
-    case "$INSTALL" in stopped) exit 1 ;; fresh) echo fresh ;; *) echo legacy ;; esac ;;
+    case "$INSTALL" in stopped|retry-*) exit 1 ;; fresh) echo fresh ;; *) echo legacy ;; esac ;;
+  "compose run --rm -T --no-deps --entrypoint node "*)
+    case "$INSTALL" in retry-fresh) echo fresh ;; retry-imported|retry-no-marker) echo legacy ;; *) exit 1 ;; esac ;;
   "compose exec -T postgres psql "*)
     case "$*" in
-      *"-d bot_manager "*) [ "$INSTALL" = missing-manager ] || echo 1 ;;
+      *"-d bot_manager "*) [ "$INSTALL" = missing-manager ] || [ "$INSTALL" = retry-no-marker ] || echo 1 ;;
       *"-d bot "*) [ "$INSTALL" = missing-bot ] || echo 1 ;;
       *) exit 1 ;;
     esac ;;
   *"safe-shutdown.js --wait"*) exit "$(cat "$fake/drain-exit")" ;;
-  "compose up "*) code=$(cat "$fake/up-exit"); [ "$code" != 0 ] || touch "$fake/recreated"; exit "$code" ;;
+  "compose up "*) code=$(cat "$fake/up-exit"); [ "$code" != 0 ] || [ "$INSTALL" = unchanged ] || touch "$fake/recreated"; exit "$code" ;;
   "compose ps -q bot") if [ -e "$fake/recreated" ]; then echo new-bot; else echo old-bot; fi ;;
   "inspect --format {{.State.Health.Status}} "*) echo healthy ;;
   "inspect --format {{.State.Status}} "*) echo running ;;
@@ -65,7 +67,7 @@ function deploy(t, { drain = 0, up = 0, install = false } = {}) {
     calls: readFileSync(join(bin, 'calls.log'), 'utf8').trim().split('\n') };
 }
 
-for (const install of ['sqlite', 'missing-bot', 'missing-manager', 'stopped']) {
+for (const install of ['sqlite', 'missing-bot', 'missing-manager', 'stopped', 'retry-no-marker']) {
   test(`Deploy refuses ${install} before replacing Compose or stopping either service`, t => {
     const run = deploy(t, { install });
     assert.notEqual(run.status, 0);
@@ -75,11 +77,12 @@ for (const install of ['sqlite', 'missing-bot', 'missing-manager', 'stopped']) {
     assert.ok(!run.calls.some(call => /safe-shutdown|compose (pull|up)/.test(call)));
   });
 }
-for (const install of ['fresh', 'imported']) {
+for (const install of ['fresh', 'imported', 'retry-fresh', 'retry-imported']) {
   test(`Deploy accepts a verified ${install} PostgreSQL installation`, t => {
     const run = deploy(t, { install });
     assert.equal(run.status, 0, run.output);
-    assert.equal(run.calls.filter(call => call.includes('postgres psql')).length, install === 'fresh' ? 0 : 2);
+    assert.equal(run.calls.filter(call => call.includes('postgres psql')).length, install.endsWith('fresh') ? 0 : 2);
+    assert.equal(run.calls.filter(call => call.startsWith('compose run ')).length, install.startsWith('retry-') ? 2 : 0);
     assert.ok(run.calls.some(call => call.startsWith('compose up ')));
   });
 }
@@ -94,7 +97,7 @@ for (const drain of [0, 1, 3]) {
     assert.deepEqual(run.calls.filter(call => /^compose (pull|exec|up)|^inspect --format \{\{\.State\.Health/.test(call)), [
       'compose pull',
       'compose exec -T bot node dist/safe-shutdown.js --wait 15m --annotate [stdin 0 bytes]',
-      'compose up -d --force-recreate [stdin 0 bytes]',
+      'compose up -d [stdin 0 bytes]',
       'inspect --format {{.State.Health.Status}} new-bot',
     ], 'pull, safe shutdown, recreate and health wait all run, and none of them reads the script');
     assert.equal(run.calls.at(-1), 'compose ps', 'a healthy bot ends the step with the containers of the release');
@@ -109,4 +112,10 @@ test('a recreate that fails lifts the pause without reading the rest of the scri
   assert.match(run.output, /Lifting the safe shutdown of the bot container that was not replaced/);
   assert.ok(run.calls.includes('compose exec -T bot node dist/safe-shutdown.js --cancel [stdin 0 bytes]'), run.calls.join('\n'));
   assert.equal(run.calls.at(-1), 'compose ps -a', 'the failure trap still prints every container');
+});
+
+test('a same-tag deployment resumes a paused application retained by Compose', t => {
+  const run = deploy(t, { install: 'unchanged' });
+  assert.equal(run.status, 0, run.output);
+  assert.ok(run.calls.includes('compose exec -T bot node dist/safe-shutdown.js --cancel [stdin 0 bytes]'));
 });

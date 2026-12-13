@@ -117,6 +117,8 @@ services:
         condition: service_completed_successfully
       db-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       manager:
         condition: service_healthy
     environment:
@@ -372,6 +374,8 @@ services:
         condition: service_completed_successfully
       db-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
       project-image:
         condition: service_completed_successfully
     environment:
