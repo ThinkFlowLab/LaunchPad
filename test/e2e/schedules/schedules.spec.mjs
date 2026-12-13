@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { useSetupSession } from '../helpers/setup-session.mjs';
 import { openScheduleTimeRules, openScheduleIdentity } from '../helpers/open-schedule-folds.mjs';
 import { rmSync, writeFileSync } from 'node:fs';
 import { randomId } from '../../../dist/core/security.js';
@@ -6,27 +7,34 @@ import { defaultLimits } from '../../../dist/schedules/types.js';
 import { migrateDailyReports } from '../../../dist/schedules/migration.js';
 import { channelFixture, privateChat, boundGroup, registerDestination } from '../../fixtures/channel-fixture.mjs';
 
-async function environment() {
+async function environment({ privateDestination = false } = {}) {
   let now = Date.now(), worker;
   const f = await channelFixture(undefined, { schedules: { automatic: false, clock: () => now }, onSchedules: s => { worker = s; } });
   now = Date.now(); f.worker = worker; f.advance = ms => { now += ms; }; f.now = () => now;
   // A project scheduled task (manager.check) runs while its project is on (#1027).
   f.h.store.run("UPDATE policies SET enabled=1 WHERE repository_id='101'");
-  // Event subscriptions still choose a chat; destinations are registered in the console (#312).
-  f.chat = await privateChat(f); f.destination = await registerDestination(f.admin, f.chat);
-  await f.service.tick(); return f;
+  // Keep a real destination for delivery, revocation and migration checks.
+  if (privateDestination) {
+    f.destination = await registerDestination(f.admin, await privateChat(f));
+    await f.service.tick();
+  }
+  return f;
 }
-async function login(page, f, username = 'administrator', password = f.password) {
+async function login(page, f, username, password = f.password) {
+  if (!username) await useSetupSession(page, f.admin);
   await page.goto(f.h.admin + '/#/projects/101/schedules');
-  await page.getByLabel('用户名', { exact: true }).fill(username); await page.getByLabel('密码', { exact: true }).fill(password);
-  await page.getByRole('button', { name: '登录', exact: true }).click();
+  if (username) {
+    await page.getByLabel('用户名', { exact: true }).fill(username);
+    await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+  }
   await expect(page.getByRole('button', { name: '预览触发时间', exact: true })).toBeVisible();
 }
 const read = async (f, operation) => (await f.admin('/api/management/query', 'POST', { operation, target: { project_id: '101' }, arguments: {} })).value;
 test('user previews and creates a timezone-aware project scheduled task, then explicitly runs and stops it; nothing goes to Feishu', async ({ page }) => {
-  test.setTimeout(90000); const f = await environment(), errors = [];
+  test.setTimeout(90000); const f = await environment({ privateDestination: true }), errors = [];
   page.on('pageerror', e => errors.push(e.message));  try {
-    await page.setViewportSize({ width: 1440, height: 1100 }); await login(page, f);
+    await page.setViewportSize({ width: 1440, height: 1100 }); await login(page, f, 'administrator');
     // #1027: a project plan has no Feishu destination and one kind of work, written as what to do.
     await expect(page.getByLabel('计划目的地', { exact: true })).toHaveCount(0);
     await expect(page.getByRole('combobox', { name: '执行内容', exact: true })).toHaveCount(0);
@@ -106,7 +114,7 @@ test('user previews and creates a timezone-aware project scheduled task, then ex
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 test('user personal schedule pauses after revocation and its queued run never starts', async ({ page }) => {
-  test.setTimeout(90000); const f = await environment();  try {
+  test.setTimeout(90000); const f = await environment({ privateDestination: true });  try {
     // The same human can own a personal schedule and later lose their project authorization.
     await login(page, f); await page.getByRole('button', { name: '保存计划', exact: true }).click();
     await expect.poll(() => f.h.store.get('SELECT count(*) n FROM schedules').n).toBe(1);
@@ -120,7 +128,7 @@ test('user personal schedule pauses after revocation and its queued run never st
   } finally { await f.close(); rmSync(f.h.directory, { recursive: true, force: true }); }
 });
 test('a group destination of an event subscription stops at preview and before delivery once its binding no longer reaches the project', async ({ page }) => {
-  test.setTimeout(90000); const f = await environment();  try {
+  test.setTimeout(90000); const f = await environment({ privateDestination: true });  try {
     const chat = await boundGroup(f, ['101']), groupDestination = await registerDestination(f.admin, chat); await f.service.tick();
     await login(page, f); const editor = page.getByRole('region', { name: '事件订阅管理', exact: true });
     await page.getByLabel('订阅目的地', { exact: true }).selectOption(groupDestination); await page.getByLabel('订阅名称', { exact: true }).fill('群里的失败通知');
@@ -383,7 +391,7 @@ test('schedule preview matches the server after a timezone change, is reachable 
 
 // #1027: daily report plans of an older version are moved to their chats' timers at start; the page lists each one.
 test('the daily report migration report lists every moved plan and the stopped plan cannot be edited', async ({ page }) => {
-  test.setTimeout(90000); const f = await environment(), errors = []; page.on('pageerror', e => errors.push(e.message));
+  test.setTimeout(90000); const f = await environment({ privateDestination: true }), errors = []; page.on('pageerror', e => errors.push(e.message));
   try {
     const spec = { name: '项目日报', kind: 'personal', actor_id: f.principal, owner_id: f.principal, maintainer_id: f.principal, workflow: 'report.daily', parameters: {},
       timezone: 'Asia/Shanghai', cron: '0 9 * * *', start_at: f.now(), enabled: true, misfire: 'skip', grace_ms: 60000, destination_id: f.destination, limits: defaultLimits };
