@@ -120,6 +120,7 @@ function sshServer({ hostKey = keyPair(), users, workdir, allowTcpip = false, al
           listener.on('error', () => reject?.());
           listener.listen(info.bindPort, info.bindAddr || '127.0.0.1', () => {
             remoteForwardServers.push(listener);
+            seen.remoteForwardPort = listener.address().port;
             accept?.(listener.address().port);
           });
         });
@@ -403,39 +404,45 @@ test('verified key-only targets hide real addresses, work for all roles, support
   assert.equal(readFileSync(join(remoteDir, 'synced.txt'), 'utf8'), 'hello-via-rsync-1434\n');
 
   // 8. Real `ssh -L` local port forwarding through the unified tunnel.
-  const localForwardPort = await freePort();
-  const fwdChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -L 127.0.0.1:${localForwardPort}:127.0.0.1:${backendEcho.address().port} -N build-box`], {
-    env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let fwdStderr = '';
-  fwdChild.stderr.on('data', d => { fwdStderr += d; });
-  assert.ok(broker.register(fwdChild.pid, grant.payload, 'command'));
-  try {
-    let replyL = '';
-    for (let attempt = 0; attempt < 40; attempt++) {
-      try {
-        replyL = await new Promise((resolve, reject) => {
-          const s = tcpConnect(localForwardPort, '127.0.0.1');
-          let out = '';
-          s.on('error', reject);
-          s.on('data', d => { out += d; });
-          s.on('end', () => resolve(out));
-          s.on('connect', () => { s.write('ping-L'); s.end(); });
-        });
-        break;
-      } catch {
+  // OpenSSH needs a port number for -L. Another process may take the probe's port during authentication.
+  // Only send the probe once OpenSSH owns the listener, and reselect only on an explicit bind collision.
+  let fwdStderr = '', replyL = '';
+  for (let remaining = 40; remaining > 0;) {
+    const localForwardPort = await freePort();
+    const fwdChild = spawn('/bin/sh', ['-c', `exec ssh -v -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -L 127.0.0.1:${localForwardPort}:127.0.0.1:${backendEcho.address().port} -N build-box`], {
+      env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    fwdChild.stderr.on('data', d => { stderr += d; });
+    assert.ok(broker.register(fwdChild.pid, grant.payload, 'command'));
+    try {
+      const listening = () => stderr.includes('new port-listener') || stderr.includes('Entering interactive session');
+      while (remaining > 0 && !listening() && fwdChild.exitCode === null) {
+        remaining--;
         await new Promise(r => setTimeout(r, 100));
       }
+      fwdStderr = stderr;
+      if (stderr.includes(`bind [127.0.0.1]:${localForwardPort}: Address already in use`)) continue;
+      if (!listening()) break;
+      replyL = await new Promise((resolve, reject) => {
+        const s = tcpConnect(localForwardPort, '127.0.0.1');
+        let out = '';
+        s.on('error', reject);
+        s.on('data', d => { out += d; });
+        s.on('end', () => resolve(out));
+        s.on('connect', () => { s.write('ping-L'); s.end(); });
+      });
+      break;
+    } finally {
+      if (fwdChild.exitCode === null) try { process.kill(-fwdChild.pid, 'SIGKILL'); } catch {}
+      broker.release(fwdChild.pid);
     }
-    assert.equal(replyL, 'echo:ping-L', `ssh -L failed: ${fwdStderr}`);
-  } finally {
-    try { process.kill(-fwdChild.pid, 'SIGKILL'); } catch {}
-    broker.release(fwdChild.pid);
   }
+  assert.equal(replyL, 'echo:ping-L', `ssh -L failed: ${fwdStderr}`);
 
   // 9. Real `ssh -R` remote port forwarding through the jump-host tunnel, and verify grant.close() kills jump tunnel cleanly!
-  const remoteForwardPort = await freePort();
-  const revChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -R 127.0.0.1:${remoteForwardPort}:127.0.0.1:${localService.address().port} -N lab-behind`], {
+  // For -R the test server can ask the OS to allocate the port at bind time.
+  const revChild = spawn('/bin/sh', ['-c', `exec ssh -F "$SSH_CONFIG_FILE" -o ExitOnForwardFailure=yes -R 127.0.0.1:0:127.0.0.1:${localService.address().port} -N lab-behind`], {
     env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let revStderr = '';
@@ -444,6 +451,8 @@ test('verified key-only targets hide real addresses, work for all roles, support
   try {
     let replyR = '';
     for (let attempt = 0; attempt < 40; attempt++) {
+      const remoteForwardPort = targetSrv.seen.remoteForwardPort;
+      if (!remoteForwardPort) { await new Promise(r => setTimeout(r, 100)); continue; }
       try {
         replyR = await new Promise((resolve, reject) => {
           const s = tcpConnect(remoteForwardPort, '127.0.0.1');

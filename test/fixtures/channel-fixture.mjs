@@ -123,8 +123,9 @@ export async function post(h, id, data, { encrypted = false, headers = {}, times
   return { status: response.status, value: await response.json() };
 }
 export async function until(read, check = v => !!v, timeout = 10000) {
-  const end = Date.now() + timeout;
-  while (Date.now() < end) { const value = await read(); if (check(value)) return value; await new Promise(r => setTimeout(r, 20)); }
+  // A test may hold the application clock at a quota boundary. Keep the fixture's deadline in real elapsed time.
+  const end = performance.now() + timeout;
+  while (performance.now() < end) { const value = await read(); if (check(value)) return value; await new Promise(r => setTimeout(r, 20)); }
   throw new Error('channel_fixture_timeout');
 }
 export const finished = (h, id) => until(() => channelGet(h.store,

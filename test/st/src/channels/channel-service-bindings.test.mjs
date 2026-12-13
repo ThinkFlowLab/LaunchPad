@@ -148,18 +148,23 @@ test('the repository assistant answers any member across its repositories withou
 
 test('a rate-limited first GitHub read is reported as a rate limit and a read after the reset in the same turn succeeds (#1393)', async t => {
   const f = await fixture(t), bound = await f.bind(); assert.equal(bound.status, 200, JSON.stringify(bound.value));
-  // The installation's window is used up until shortly from now, as when other work there spent it.
-  const reset = Date.now() + 1500;
-  await seed(f.h.store, `INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
-    VALUES('installation:55','core','installation',?,'55',5000,0,5000,?,?)`, f.a.id, reset, new Date().toISOString());
+  let reset;
   f.modelState.respond = async (body, res) => {
     const seen = observations(body);
-    if (seen.length === 0) return call(res, 'github_read', { repository: repo(101), path: '/pulls?state=open' });
-    if (seen.length === 1) return call(res, 'github_search', { repository: repo(101), query: 'is:open' });
-    if (seen.length === 2) {
-      await new Promise(resolve => setTimeout(resolve, Math.max(0, Date.parse(seen[0].reset_at) - Date.now()) + 20));
+    if (seen.length === 0) {
+      // Message dispatch and database work may take longer than the entire window. Control only the application clock.
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      reset = Date.now() + 1500;
+      await seed(f.h.store, `INSERT INTO github_rate_limits(bucket,resource,kind,account_id,installation_id,quota,remaining,used,reset_at,observed_at)
+        VALUES('installation:55','core','installation',?,'55',5000,0,5000,?,?)`, f.a.id, reset, new Date().toISOString());
       return call(res, 'github_read', { repository: repo(101), path: '/pulls?state=open' });
     }
+    if (seen.length === 1) return call(res, 'github_search', { repository: repo(101), query: 'is:open' });
+    if (seen.length === 2) {
+      t.mock.timers.setTime(reset + 1);
+      return call(res, 'github_read', { repository: repo(101), path: '/pulls?state=open' });
+    }
+    t.mock.timers.reset();
     return say(res, 'admin-fixture-101 有 1 个未关闭的 PR：#7 Bind group assistants。');
   };
   const row = await done(f, await post(f.h, f.id, groupMessage('bot 仓库最近有哪些未关闭的 PR？')));
