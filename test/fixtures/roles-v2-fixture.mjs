@@ -39,7 +39,7 @@ export async function fixture(t, handler) {
   await seed(s, "INSERT INTO policies(repository_id,model_id,enabled,development_enabled,review_enabled) VALUES('r','m',1,1,1)");
   t.after(async () => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    s.close();
+    await s.closeAsync();
     rmSync(dbDir, { recursive: true, force: true });
   });
   const task = copyGet(s, "SELECT * FROM tasks WHERE id='t'");

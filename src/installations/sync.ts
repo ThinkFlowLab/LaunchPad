@@ -398,6 +398,7 @@ export class InstallationSync {
     } catch (error) {
       const code = /^[a-z_0-9]+$/.test((error as Error).message) ? (error as Error).message : 'sync_failed';
       await this.store.pg.transaction(async sql => {
+        await lockSyncClaim(sql, claim);
         await sql`UPDATE account_syncs SET sync_error = ${code} WHERE account_id = ${accountId}`;
       });
       throw new Error(code);

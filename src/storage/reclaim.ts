@@ -26,16 +26,16 @@ export class ManualReclaim {
     if (this.active) return this.state();
     const result: Result = { status: 'running', started_at: new Date().toISOString(), count: 0, file_bytes: 0, payload_bytes: 0, failed: 0 };
     const begun = this.store.pg.transaction(async () => { this.store.audit(actor, 'storage.reclaim.started', 'storage'); await this.save(result); });
+    const previous = this.latest;
     this.latest = result;
-    this.active = begun.then(() => this.pass(result))
+    this.active = begun.then(() => this.pass(result)
       .then(() => result.failed ? 'partial' as const : 'completed' as const, () => { result.failed++; return 'failed' as const; })
       .then(async status => {
         // The outcome shows once it is saved and the pass let go, so whoever reads it can start the next one.
         const done: Result = { ...result, status, finished_at: new Date().toISOString() };
         await this.save(done).catch(() => { done.status = 'failed'; });
         this.latest = done;
-        this.active = undefined;
-      });
+      }), () => { this.latest = previous; }).finally(() => { this.active = undefined; });
     await begun;
     return result;
   }

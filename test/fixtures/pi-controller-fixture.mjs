@@ -36,7 +36,7 @@ export async function entryFixture(t, kind, respond, controlled = false) {
     replyChatCompletion(res, respond(body), { stream: Boolean(body.stream), usage: { prompt_tokens: 10, completion_tokens: 5 } });
   });
   model.listen(0, '127.0.0.1'); await once(model, 'listening');
-  t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); store.close(); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { await manager.recover(); await new Promise(resolve => { model.close(resolve); model.closeAllConnections(); }); await store.closeAsync(); rmSync(root, { recursive: true, force: true }); });
   await seedTable(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','a','github_app','1','{}','now')"); await seedTable(store, "INSERT INTO repositories VALUES('101','fixture/pi','o','a')");
   await seedTable(store, 'INSERT INTO models(id,repository_id,api_url,model_name,api_key,updated_at) VALUES(?,?,?,?,?,?)', 'm', '101', `http://127.0.0.1:${model.address().port}/v1`, 'fixture', store.secrets.seal({ value: 'entry-fixture-key' }, 'model:m'), 'now');
   await seedTable(store, "INSERT INTO policies(repository_id,model_id,enabled) VALUES('101','m',1)");

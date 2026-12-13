@@ -1,4 +1,5 @@
 import { liveRoleConfiguration } from '../roles/definition.js';
+import { removalMark } from '../projects/registry.js';
 import { grantPolicyModel, lockProjectConfiguration, readPolicy, writePolicy } from '../projects/repo/configuration.js';
 import { holdModel } from '../models/repo.js';
 import type { TransactionSql } from '../db/database.js';
@@ -441,6 +442,7 @@ export async function updatePolicy(store:Store,user:Actor,id:string,body:Json):P
       for (const key of ['review_enabled', 'development_enabled', 'actions_failures_enabled', 'enabled']) if (body[key] !== undefined && typeof body[key] !== 'boolean') fail(400, 'invalid_policy');
       const policy = await store.pg.transaction(async sql => {
       await lockProjectConfiguration(sql, id);
+      if (await removalMark(sql, id)) return fail(409, 'repository_deleting');
       const previous = await readPolicy(store, id);
       if (!previous) return fail(404, 'repository_not_found');
       if (Object.keys(labels).length) await checkedLabels(store, id, labels);

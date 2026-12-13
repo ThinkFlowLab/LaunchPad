@@ -204,7 +204,7 @@ export async function queueOwnerSync(store: Store, ref: InstallationRef, targetI
       // An organization's own App only serves its organization: another target's installation never queues it. A super
       // admin's request names no target.
       const [row] = await sql`SELECT account_id FROM github_installations WHERE ref = ${key}`;
-      const [account] = row ? await sql`SELECT id, scope_owner_id FROM accounts WHERE id = ${row.account_id} FOR SHARE`
+      const [account] = row?.account_id ? await sql`SELECT id, scope_owner_id FROM accounts WHERE id = ${row.account_id} FOR SHARE`
         : ref.github_host === 'github.com' ? await sql`SELECT id, scope_owner_id FROM accounts WHERE type = 'github_app' AND app_id = ${ref.app_id}
           AND (scope_owner_id IS NULL OR scope_owner_id = ${targetId ?? null} OR ${targetId === undefined}) ORDER BY created_at, id LIMIT 1 FOR SHARE` : [];
       if (!account) return fail(409, 'installation_credentials_missing');

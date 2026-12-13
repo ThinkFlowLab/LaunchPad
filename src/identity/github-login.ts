@@ -62,6 +62,8 @@ function readStoredConfiguration(store: Store): { value: string; config: Configu
  */
 async function saveConfiguration(store: Store, config: Configuration, actor: string | null, credentialsChanged: boolean): Promise<void> {
   await store.pg.transaction(async sql => {
+    if (config.account_id && !(await sql`SELECT 1 FROM accounts WHERE id=${config.account_id} FOR SHARE`).length)
+      fail(409, 'github_login_configuration_changed');
     await sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
     const identities = await sql`SELECT DISTINCT principal_id FROM external_identities WHERE provider='github' AND status<>'revoked' ORDER BY principal_id`;
     await changeAuthority(store, identities.map(row => String(row.principal_id)), async tx => {
@@ -99,12 +101,16 @@ export function isAccountUsedForGithubLogin(store: Store, accountId: string): bo
   return activeGithubLoginAccountId(store) === String(accountId);
 }
 
-/** Clears a stale `account_id` reference on a disabled GitHub login config when its account is removed. */
-export async function cleanupDisabledGithubLoginAccountRef(store: Store, accountId: string): Promise<void> {
-  const stored = readStoredConfiguration(store);
-  if (!stored || stored.config.enabled) return;
-  if (stored.config.account_id !== String(accountId)) return;
-  const next: Configuration = { ...stored.config, account_id: null };
+// Called by account deletion after locking the account. Use the same lock order as saveConfiguration.
+export async function detachGithubLoginAccount(store: Store, accountId: string): Promise<void> {
+  const sql = store.pg.sql;
+  await sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
+  const [row] = await sql`SELECT value FROM settings WHERE key=${key} FOR UPDATE`;
+  if (typeof row?.value !== 'string') return;
+  const config = store.secrets.open(row.value, key) as unknown as Configuration;
+  if (config.account_id !== String(accountId)) return;
+  if (config.enabled) return fail(409, 'account_used_for_github_login');
+  const next: Configuration = { ...config, account_id: null };
   // A disabled configuration has no sign-in to fence, so nothing else is invalidated.
   await store.settings.set(key, store.secrets.seal(next, key));
 }

@@ -930,8 +930,8 @@ export function sshTargetsApi(store: Store, user: Actor, method: string, url: UR
   const saved = await store.pg.transaction(async () => {
     const visible = project
       ? await clusterSql.get(store, `SELECT 1 FROM ssh_targets WHERE (owner_project=? OR id IN (SELECT target_id FROM ssh_target_projects WHERE repository_id=?))
-          AND id<>? AND alias=?`, project, project, targetId, alias)
-      : await clusterSql.get(store, 'SELECT 1 FROM ssh_targets WHERE owner_project IS NULL AND id<>? AND alias=?', targetId, alias);
+          AND id<>? AND lower(alias)=lower(?)`, project, project, targetId, alias)
+      : await clusterSql.get(store, 'SELECT 1 FROM ssh_targets WHERE owner_project IS NULL AND id<>? AND lower(alias)=lower(?)', targetId, alias);
     if (visible) fail(409, 'ssh_alias_in_use');
     if (!project && id && await clusterSql.get(store, `SELECT 1 FROM ssh_target_projects b JOIN ssh_targets t ON t.owner_project=b.repository_id
         WHERE b.target_id=? AND lower(t.alias)=lower(?)`, id, alias)) fail(409, 'ssh_alias_in_use');

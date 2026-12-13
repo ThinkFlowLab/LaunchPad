@@ -44,8 +44,8 @@ export async function fixture(t, env = {}, config = {}) {
   configure();
   const old = process.env.BOT_CODEX_CONFIG;
   process.env.BOT_CODEX_CONFIG = path;
-  t.after(() => {
-    s.close();
+  t.after(async () => {
+    await s.closeAsync();
     if (old === undefined) delete process.env.BOT_CODEX_CONFIG;
     else process.env.BOT_CODEX_CONFIG = old;
     rmSync(root, { recursive: true, force: true });
@@ -73,7 +73,7 @@ export async function fixture(t, env = {}, config = {}) {
     events: () => copyAll(s, "SELECT data FROM task_history WHERE type='harness_event' ORDER BY id").map(r => JSON.parse(r.data)),
     runEvents: () => Promise.all(copyAll(s, "SELECT type,data FROM task_history WHERE type='role_run_event' ORDER BY id").map(async r => JSON.parse(await historyData(s, r)))),
     get reads() { return copyGet(s, "SELECT count(*) n FROM task_history WHERE type='role_record_read' AND json_extract(data,'$.via')='gateway'").n; },
-    async reopen() { s.close(); s = await openStore(file, key, { readWorkers: 0 }); return { ...spec, store: s, task: copyGet(s, "SELECT * FROM tasks WHERE id='t'") }; },
+    async reopen() { await s.closeAsync(); s = await openStore(file, key, { readWorkers: 0 }); return { ...spec, store: s, task: copyGet(s, "SELECT * FROM tasks WHERE id='t'") }; },
   };
 }
 

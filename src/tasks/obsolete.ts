@@ -12,7 +12,7 @@ import { oldRow, oldRows } from './repo/shape.js';
 
 export type ObsoleteRule = 'superseded' | 'closed' | 'expired';
 // Every rule leaves `cancelled`, the state of the bot's own stop (#655), with its reason code. The board then shows a
-// card whose newest task was dismissed where the newest task that was not stopped this way left it (settledStatusSQL),
+// card whose newest task was dismissed where the newest task that was not stopped this way left it,
 // so a dismissed failure newer by updated_at than the review that took over shows that review, not 未检视 as
 // `superseded` would.
 export const obsoleteOutcomes: Record<ObsoleteRule, { status: 'cancelled', code: string }> = {

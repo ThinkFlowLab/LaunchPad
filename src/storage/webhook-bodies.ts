@@ -149,6 +149,3 @@ export function deliverySummary(body: Buffer): string | null {
   for (const key of ['check_run', 'check_suite', 'workflow_run']) { const value = run(payload[key]); if (value) summary[key] = value; }
   return JSON.stringify(summary);
 }
-
-/** The JSON text of a delivery's body for SQL that reads its fields: the summary of a body kept in its own file, else the body. */
-export const deliveryJsonSql = (row: string) => `CASE WHEN ${row}.payload_ref IS NOT NULL THEN ${row}.payload_summary ELSE CAST(${row}.payload AS TEXT) END`;

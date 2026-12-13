@@ -403,3 +403,16 @@ test('POST /api/tasks/:id/respond-decision records human decision, re-queues nee
   assert.equal(ok2.value.task_id, 't-dec-replan');
   assert.equal(ok2.value.status, 'queued');
 });
+
+test('reprojecting a delivered task keeps its delivery time and stores a parseable bounded decision', async t => {
+  const { h } = await fixture(t);
+  const sql = h.store.pg.sql;
+  const result = JSON.stringify({ human_decision: { kind: 'decision', question: 'Proceed?', context: 'x'.repeat(9000) } });
+  await sql`INSERT INTO tasks(id, repository_id, kind, status, summary, object_number, result, updated_at)
+    VALUES ('workbench-time', '101', 'development.issue', 'completed', 'done', 123, ${result}::text::jsonb, '2026-01-01T00:00:00Z')`;
+  await sql`UPDATE tasks SET summary='edited', updated_at='2026-02-01T00:00:00Z' WHERE id='workbench-time'`;
+  const [row] = await sql`SELECT delivered_at, human_decision_json FROM board_issue_tasks WHERE task_id='workbench-time'`;
+  assert.equal(row.delivered_at.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.ok(row.human_decision_json.length <= 8000);
+  assert.equal(JSON.parse(row.human_decision_json).question, 'Proceed?');
+});

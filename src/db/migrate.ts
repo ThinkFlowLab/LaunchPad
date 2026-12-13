@@ -70,6 +70,8 @@ export async function migrate(pool: Sql, migrations: Migration[], log: (line: st
       const done = new Set(rows.map(row => row.version)), applied: string[] = [];
       for (const migration of migrations) {
         if (done.has(migration.version)) continue;
+        if (migration.version < (rows.at(-1)?.version ?? 0))
+          throw new Error(`migration ${migration.file} would run out of order; assign a new version`);
         const started = Date.now();
         if (migration.transactional) {
           await reserved`BEGIN`;

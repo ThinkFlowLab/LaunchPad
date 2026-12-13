@@ -210,6 +210,8 @@ class UsageCounters {
   private async load(counter: InstanceUsageCounter): Promise<void> {
     const sql = this.store.pg.sql, time = (value: unknown) => value === null || value === undefined ? null : new Date(value as string | Date).getTime();
     const runs = await sql`SELECT id, started_at, ended_at FROM task_runs WHERE role_instance_id = ${counter.instanceId}`;
+    // release may have discarded this generation, or a retry may already own the same run.
+    if (this.counters.get(counter.instanceId) !== counter) return;
     const ids = runs.map(run => String(run.id));
     for (const row of runs) {
       const id = String(row.id), run = counter.runs.get(id);
@@ -222,6 +224,7 @@ class UsageCounters {
     if (!ids.length) return;
     await this.readLedger(() => sql<LedgerRow[]>`SELECT id, run_id, accounting_source, input_tokens, output_tokens FROM model_requests
       WHERE run_id = ANY(${ids})`);
+    if (this.counters.get(counter.instanceId) !== counter) return;
     // Rows fed since the runs were followed are read here as well; their ids tell them apart.
     const facts = await sql`SELECT id, run_id, type, task_history_field(data, 'type') AS kind, task_history_field(data, 'turnId') AS turn,
         task_history_field(data, 'phase') AS phase,
@@ -230,6 +233,7 @@ class UsageCounters {
         CASE WHEN type = 'external_model_usage' THEN data END AS data
       FROM task_history WHERE run_id = ANY(${ids}) AND (type IN ('tool_observation', 'external_model_usage')
         OR (type = 'harness_event' AND task_history_field(data, 'type') IN ('usage', 'turn'))) ORDER BY id`;
+    if (this.counters.get(counter.instanceId) !== counter) return;
     for (const fact of facts) counter.fact({ id: Number(fact.id), run_id: String(fact.run_id), type: String(fact.type), kind: fact.kind ?? null, turn: fact.turn ?? null,
       phase: fact.phase ?? null, input: fact.input ?? null, output: fact.output ?? null, data: fact.data ?? undefined });
   }

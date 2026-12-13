@@ -10,7 +10,7 @@ export const dispatchLeaseMs = 5 * 60_000;
 const unreadCopies = ['review_updates', 'dispatch_threads', 'development_candidates'];
 export async function readDispatchEvent(store: Store, id: string, lock = false): Promise<Row | undefined> {
   const sql = store.pg.sql;
-  return (await sql<Row[]>`SELECT * FROM dispatch_events WHERE id=${id} ${lock ? sql`FOR UPDATE` : sql``}`)[0];
+  return (await sql<Row[]>`SELECT *,lease_until>(extract(epoch FROM clock_timestamp())*1000)::bigint AS lease_live FROM dispatch_events WHERE id=${id} ${lock ? sql`FOR UPDATE` : sql``}`)[0];
 }
 
 export async function lockDispatchKeys(sql: Queryable, event: Row, skipLocked = false): Promise<boolean> {
@@ -32,22 +32,25 @@ const isHead = (sql: Queryable) => sql`
     WHERE p.repository_id=e.repository_id AND p.object_type=e.object_type AND p.object_number=e.object_number
     AND p.state IN ('pending','dispatching') AND p.seq<e.seq))`;
 
-const due = (sql: Queryable, now: number) => sql`
-  ((e.state='pending' AND e.next_run_at<=${now}) OR (e.state='dispatching' AND e.lease_until<=${now}))`;
+const due = (sql: Queryable) => {
+  const now = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
+  return sql`
+    ((e.state='pending' AND e.next_run_at<=${now}) OR (e.state='dispatching' AND e.lease_until<=${now}))`;
+};
 
 export async function claimDispatchEvent(store: Store, excluded: string[] = []): Promise<Row | undefined> {
   const instance = engineInstance(store);
   await instance.start(store.pg);
-  const sql = store.pg.sql, now = Date.now();
+  const sql = store.pg.sql;
   const candidates = await sql<Row[]>`SELECT id,thread_key,repository_id,object_type,object_number FROM dispatch_events e
-    WHERE ${due(sql, now)} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
+    WHERE ${due(sql)} AND ${isHead(sql)} AND NOT (id=ANY(${excluded}::text[])) ORDER BY seq LIMIT 200`;
   for (const candidate of candidates) {
     const claimed = await store.pg.transaction(async tx => {
       if (!await lockDispatchKeys(tx, candidate, true)) return;
-      const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx, now)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
+      const [head] = await tx`SELECT id FROM dispatch_events e WHERE id=${candidate.id} AND ${due(tx)} AND ${isHead(tx)} FOR UPDATE SKIP LOCKED`;
       if (!head) return;
       const [row] = await tx<Row[]>`UPDATE dispatch_events SET state='dispatching', lease=${randomId()}, lease_owner=${instance.id},
-        lease_until=${Date.now() + dispatchLeaseMs}, attempts=attempts+1
+        lease_until=(extract(epoch FROM clock_timestamp())*1000)::bigint+${dispatchLeaseMs}, attempts=attempts+1
         WHERE id=${candidate.id} RETURNING *`;
       return row;
     });
@@ -65,8 +68,8 @@ export async function recoverDispatchClaims(store: Store): Promise<void> {
     WHERE state='dispatching' AND (lease_owner IS NULL OR lease_owner=ANY(${dead}::text[]))`;
 }
 
-export function validDispatchLease(row: Row, token: string, now = Date.now()): boolean {
-  return row.state === 'dispatching' && row.lease === token && Number(row.lease_until) > now;
+export function validDispatchLease(row: Row, token: string): boolean {
+  return row.state === 'dispatching' && row.lease === token && row.lease_live === true;
 }
 
 export async function returnDispatchClaim(store: Store, id: string, token: string): Promise<void> {

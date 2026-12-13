@@ -23,7 +23,7 @@ import { requestedCeiling, trustCeiling, trustedOrganization, trustOrganization 
 import { adoptOnboardingUsage, onboardingConversations } from '../management/storage.js';
 import { covers, projectCeiling, setCeiling } from '../projects/ceiling.js';
 import { activateActions } from '../actions/storage.js';
-import { registerRepository } from '../projects/registry.js';
+import { registerRepository, removalMark } from '../projects/registry.js';
 import { accountHasCredentials, allRepositoryAccountCandidates } from './account-switch.js';
 import { accountMatchesOwner } from './account-scope.js';
 import { githubConnectionsView } from './github-connections.js';
@@ -325,6 +325,9 @@ async function activate(store: Store, user: Actor, id: string, input: Json, chec
   let trust: { owner: string; model_id: string | null; capability_ceiling: string } | undefined;
   await store.pg.transaction(async sql => {
     await lockProjectConfiguration(sql, id);
+    const removing = await removalMark(sql, id);
+    if (removing) return fail(409, 'repository_deleting');
+    if ((removing !== undefined) !== !!registered) return fail(409, 'repository_changed');
     await check(sql);
     if (!registered) {
       await registerRepository(store, { id, full_name: String(chosen!.full_name), owner_id: String(chosen!.owner_id), account_id: String(chosen!.account_id) });

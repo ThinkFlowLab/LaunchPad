@@ -182,11 +182,11 @@ export class ProjectRemoval {
     }
     if (!registered) {
       if (await readRepository(this.store, id)) fail(409, 'repository_started');
-      // The onboarding rows go first (PostgreSQL): removing them again finds nothing, should the rest fail.
-      await deleteOnboarding(this.store.pg.sql, id);
       // Audited with the removal of what the accounts saw of the repository; a start that registered it meanwhile wins.
       await this.store.pg.transaction(async sql => {
+        await lockProjectConfiguration(sql, id);
         if ((await sql`SELECT 1 FROM repositories WHERE id=${id}`).length) fail(409, 'repository_started');
+        await deleteOnboarding(sql, id);
         await forgetInstalledRepository(this.store, id);
         this.store.audit(user.id, 'repository.removed', id, id);
       });

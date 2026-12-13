@@ -37,13 +37,13 @@ export async function deliverDispatchHandoffs(
   prefix?: string,
 ): Promise<void> {
   const sql = store.pg.sql;
-  const token = randomId(), now = Date.now();
+  const token = randomId(), now = sql`(extract(epoch FROM statement_timestamp())*1000)::bigint`;
   const rows = await sql`WITH due AS (
       SELECT key FROM dispatch_handoffs WHERE done_at IS NULL AND attempts<${dispatchHandoffMaxAttempts} AND next_run_at<=${now}
         ${prefix ? sql`AND starts_with(key, ${prefix})` : sql``}
       ORDER BY next_run_at,key LIMIT 200 FOR UPDATE SKIP LOCKED
     )
-    UPDATE dispatch_handoffs h SET lease=${token},next_run_at=${now + 60_000},attempts=h.attempts+1
+    UPDATE dispatch_handoffs h SET lease=${token},next_run_at=(extract(epoch FROM clock_timestamp())*1000)::bigint+60000,attempts=h.attempts+1
     FROM due WHERE h.key=due.key RETURNING h.key,h.data,h.attempts`;
   for (const row of rows.sort((a, b) => String(a.key).localeCompare(String(b.key)))) {
     const action = row.data as DispatchHandoff;
@@ -64,8 +64,8 @@ export async function deliverDispatchHandoffs(
       await sql`UPDATE dispatch_handoffs SET done_at=now(),lease=NULL WHERE key=${row.key} AND lease=${token}`;
     } catch (error) {
       const exhausted = row.attempts >= dispatchHandoffMaxAttempts;
-      const retryAt = Date.now() + (exhausted ? 0 : 1000 * row.attempts);
-      await sql`UPDATE dispatch_handoffs SET lease=NULL,next_run_at=${retryAt} WHERE key=${row.key} AND lease=${token}`;
+      const delay = exhausted ? 0 : 1000 * row.attempts;
+      await sql`UPDATE dispatch_handoffs SET lease=NULL,next_run_at=${now}+${delay} WHERE key=${row.key} AND lease=${token}`;
       console.error(exhausted ? '[dispatch] handoff attempts exhausted:' : '[dispatch] handoff failed:', row.key, error);
     }
   }

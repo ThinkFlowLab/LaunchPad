@@ -76,10 +76,11 @@ export class TaskRecords {
   /** Runs `fn` in a PostgreSQL transaction (a savepoint inside the caller's). */
   atomic<T>(fn:()=>Promise<T>):Promise<T> { return this.store.pg.transaction(()=>fn()); }
   private get sql() { return this.store.pg.sql; }
-  /** Refuses a write of an execution whose claim was revoked; locks the task row, so the claim stands until the caller commits. */
+  /** Refuses a write of an execution whose claim was revoked; keeps the claim stable.
+   * NO KEY UPDATE still allows the foreign-key check of a returning child's task_child_events insert. */
   async assertClaim(id: string, token?: string) {
     if(!token)return;
-    const [task]=await this.sql`SELECT claim_token,status FROM tasks WHERE id=${id} FOR UPDATE`,[claim]=await this.sql`SELECT token FROM task_claims WHERE task_id=${id}`;
+    const [task]=await this.sql`SELECT claim_token,status FROM tasks WHERE id=${id} FOR NO KEY UPDATE`,[claim]=await this.sql`SELECT token FROM task_claims WHERE task_id=${id}`;
     if(task?.claim_token!==token||claim?.token!==token||['cancelled','superseded'].includes(task?.status))stop('task_claim_revoked','cancelled','任务执行权已变化，拒绝提交旧执行的状态。');
   }
   async history(id: string, type: string, data: unknown,runId?:string|null) {
@@ -150,8 +151,10 @@ export class TaskRecords {
       const [row]=await this.sql`SELECT revision,facts FROM project_context WHERE repository_id=${id} FOR UPDATE`;
       if(Number(row?.revision||0)!==expectedRevision)throw new Error('project_revision_changed');
       if(row&&row.facts===JSON.stringify(facts))return;
-      await this.sql`INSERT INTO project_context(repository_id,revision,facts,updated_at) VALUES(${id},${expectedRevision+1},${JSON.stringify(facts)},now())
-        ON CONFLICT(repository_id) DO UPDATE SET revision=excluded.revision,facts=excluded.facts,updated_at=excluded.updated_at`;
+      const write=await this.sql`INSERT INTO project_context(repository_id,revision,facts,updated_at) VALUES(${id},${expectedRevision+1},${JSON.stringify(facts)},now())
+        ON CONFLICT(repository_id) DO UPDATE SET revision=excluded.revision,facts=excluded.facts,updated_at=excluded.updated_at
+        WHERE project_context.revision=${expectedRevision}`;
+      if(!write.count)throw new Error('project_revision_changed');
     });
   }
   async contract(id: string, value: Contract, expectedRevision?: number) {
@@ -229,7 +232,7 @@ export class TaskRecords {
     return this.atomic(async()=>{
       await this.assertClaim(id,token);
       const sql=this.sql;
-      const [locked]=await sql`SELECT * FROM tasks WHERE id=${id} FOR UPDATE`;
+      const [locked]=await sql`SELECT * FROM tasks WHERE id=${id} FOR NO KEY UPDATE`;
       await sql`SELECT 1 FROM task_records WHERE task_id=${id} FOR UPDATE`;
       const current=await this.get(id),task=oldRow(locked!);
       if(!current.candidate||current.candidate.id!==candidateId||current.revision!==revision)throw new Error('stale_acceptance');

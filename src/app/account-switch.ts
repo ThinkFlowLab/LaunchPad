@@ -12,7 +12,7 @@ import { accountActorSummaries, accountActorSummary, resolveMentionNames, type A
 import type { RunningBoards, RunningTasks, RunningWebhooks } from '../projects/removal.js';
 import { accountMatchesOwner, ownerNames, requireTrustedOrgAppAccess, resolveScopeOwnerLogin, type OwnerName } from './account-scope.js';
 import { lockAccount, type AccountRecord } from './accounts.js';
-import { lockRepositories, setRepositoryAccount, type RepositoryRecord } from '../projects/registry.js';
+import { lockRepositories, removalMark, setRepositoryAccount, type RepositoryRecord } from '../projects/registry.js';
 
 export interface AccountSwitchRuntime {
   engine?: RunningTasks;
@@ -323,6 +323,7 @@ async function moveProjects(store: Store, userId: string, select: { ids: string[
   return store.pg.transaction(async sql => {
     const target = await lockAccount(sql, toId);
     const chosen = await choose(await lockRepositories(sql, select), target);
+    for (const repo of chosen) if (await removalMark(sql, repo.id)) fail(409, 'repository_deleting');
     await setRepositoryAccount(store, sql, chosen.map(repo => repo.id), toId);
     for (const repo of chosen) await migratePublicBoardRows(store, sql, repo.id, repo.account_id, toId);
     // The member caches are read again through the new account.

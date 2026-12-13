@@ -21,8 +21,7 @@ export async function evalRunFixture(t) {
   const databasePath = join(directory, 'control.sqlite');
   const key = randomBytes(32);
   const store = await fixtureStore(databasePath, key);
-  t.after(() => store.close());
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  t.after(async () => { await store.closeAsync(); rmSync(directory, { recursive: true, force: true }); });
   await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES(?,?,?,'1','{}',?)", 'acct-1', 'acct', 'github_app', new Date().toISOString());
   await seed(store, 'INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES(?,?,?,?)', 'repo-1', 'owner/repo-1', 'owner-1', 'acct-1');
   const upstream = await evalUpstream(t);

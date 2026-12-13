@@ -10,8 +10,3 @@ export const actionStatuses = `(${actionStatusList.map(status => `'${status}'`).
 export const actionStatusSQL = (status: string) => `${status} IN ${actionStatuses}`;
 // The stop the bot makes by itself, kept apart from the states that ask a person for something.
 export const autoStoppedSQL = (status: string) => `${status}='cancelled'`;
-// The newest task of the same work on the same object that the bot did not stop by itself, NULL when there is none: the
-// card then stays where that last real task left it instead of turning into work for a person.
-export const settledStatusSQL = (alias: string) => `(SELECT p.status FROM tasks p
-  WHERE p.repository_id=${alias}.repository_id AND p.object_number=${alias}.object_number AND p.kind=${alias}.kind
-    AND p.status<>'cancelled' ORDER BY coalesce(nullif(p.updated_at,''),p.created_at) DESC,p.created_at DESC,p.rowid DESC LIMIT 1)`;

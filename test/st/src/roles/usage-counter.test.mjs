@@ -15,7 +15,7 @@ const pick = usage => Object.fromEntries(fields.map(key => [key, usage[key]]));
 
 test('a role instance\'s usage counted in memory equals the usage read from its rows', async t => {
   const s = await openStore(':memory:', randomBytes(32));
-  t.after(() => s.close());
+  t.after(() => s.closeAsync());
   await seed(s, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", s.secrets.seal({ token: 'fixture' }, 'account:a'));
   await seed(s, "INSERT INTO repositories VALUES('101','fixture/usage','10','a')");
   await seed(s, "INSERT INTO tasks(id,repository_id,kind,status,summary,input,attempt) VALUES('t','101','task.request','running','Usage','{}',1)");
@@ -50,6 +50,9 @@ test('a role instance\'s usage counted in memory equals the usage read from its 
   await ledger('r1', 'native', 100, 20); await ledger('r1', 'native', null, null); await ledger('r1', 'provider_requests', 999, 999);
   await history('r1', 'tool_observation', { tool: 'read_file' }); await history('r1', 'tool_observation', { tool: 'run_command' });
 
+  // A failed attempt releases its counter while the initial run query is still pending.
+  const abandoned = holdInstanceUsage(s, 'i', 'r2');
+  abandoned.release();
   const counted = holdInstanceUsage(s, 'i', 'r2');
   t.after(() => counted.release());
   const at = base + 600_000;

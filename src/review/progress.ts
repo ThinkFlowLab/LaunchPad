@@ -316,6 +316,10 @@ export async function settleProgress(store: Store, taskId: string, github: GitHu
   };
   try {
     return await settle(store, taskId, github, { repository, number, token }, renew);
+  } catch (error) {
+    // The final renewal while deferring a failed write can also lose the claim.
+    if (error instanceof Error && error.message === 'issue_progress_claim_lost') return false;
+    throw error;
   } finally {
     await sql`DELETE FROM issue_progress_claims WHERE repository_id=${repository} AND number=${number} AND token=${token}`;
   }

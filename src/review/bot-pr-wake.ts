@@ -444,10 +444,11 @@ export async function syncBotPullRequestState(store: Store, repositoryId: string
     if (!owned) return false;
     if (pr?.user?.id != null && String(pr.user.id) !== String(owned.author_id)) return false;
     if (pr?.head?.repo?.id != null && String(pr.head.repo.id) !== String(owned.head_repository_id)) return false;
-    const [prev] = await sql<Row[]>`SELECT * FROM bot_pr_states WHERE repository_id=${repositoryId} AND number=${number} FOR UPDATE`;
+    const [prev] = await sql<Row[]>`SELECT *,reconcile_lease_until > extract(epoch FROM clock_timestamp())*1000 AS lease_live
+      FROM bot_pr_states WHERE repository_id=${repositoryId} AND number=${number} FOR UPDATE`;
     if (prev && remoteUpdatedAt != null && prev.remote_updated_at != null && remoteUpdatedAt < Number(prev.remote_updated_at)) return false;
     if (observation && (!prev || Number(prev.observation_version) !== observation.version ||
-        prev.reconcile_token !== observation.token || Number(prev.reconcile_lease_until) <= Date.now())) return false;
+        prev.reconcile_token !== observation.token || !prev.lease_live)) return false;
     const state = typeof pr?.state === 'string' && pr.state ? pr.state : String(prev?.state ?? 'open');
     const draft = pr?.draft !== undefined ? (pr.draft === true ? 1 : 0) : Number(prev?.draft ?? 0);
     const baseRef = typeof pr?.base?.ref === 'string' && pr.base.ref ? pr.base.ref : (prev?.base_ref ? String(prev.base_ref) : null);

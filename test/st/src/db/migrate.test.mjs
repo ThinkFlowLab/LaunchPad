@@ -37,6 +37,15 @@ test('pending migrations run once, in order, and are recorded', async t => {
   assert.deepEqual(await migrate(sql, loadMigrations(dir), () => {}), { applied: [], current: 2 });
 });
 
+test('a retired version cannot be inserted behind the latest applied migration', async t => {
+  const { sql } = await connect(t);
+  const dir = directory(t, { '0001_create.sql': 'CREATE TABLE a(id int);', '0003_next.sql': 'SELECT 1;' });
+  await migrate(sql, loadMigrations(dir), () => {});
+  writeFileSync(join(dir, '0002_retired.sql'), 'SELECT 1;');
+  await assert.rejects(migrate(sql, loadMigrations(dir), () => {}), /out of order/);
+  assert.deepEqual(await versions(sql), [1, 3]);
+});
+
 test('a migration that fails leaves nothing behind and names its file', async t => {
   const { sql } = await connect(t);
   const dir = directory(t, { '0001_ok.sql': 'CREATE TABLE a(id int);', '0002_broken.sql': 'CREATE TABLE b(id int);\nSELECT * FROM missing;' });

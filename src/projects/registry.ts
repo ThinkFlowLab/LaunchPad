@@ -132,7 +132,7 @@ export async function renameRepositories(store: Store, accountId: string, reposi
 export async function lockRepositories(sql: TransactionSql, where: { ids: string[] } | { accountId: string }): Promise<RepositoryRecord[]> {
   return 'ids' in where
     ? [...await sql<RepositoryRecord[]>`SELECT id, full_name, owner_id, account_id FROM repositories WHERE id = ANY(${where.ids}) ORDER BY id FOR UPDATE`]
-    : [...await sql<RepositoryRecord[]>`SELECT id, full_name, owner_id, account_id FROM repositories WHERE account_id = ${where.accountId} ORDER BY full_name, id FOR UPDATE`];
+    : [...await sql<RepositoryRecord[]>`SELECT id, full_name, owner_id, account_id FROM repositories WHERE account_id = ${where.accountId} ORDER BY id FOR UPDATE`];
 }
 
 /** Moves projects to another account, in the caller's transaction (after `lockRepositories`). */

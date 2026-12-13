@@ -25,8 +25,8 @@ export async function testDatabase(t, { target = 'control', empty = false } = {}
   try {
     if (owner !== undefined && owner !== browserTests.current) {
       for (const ended of browserTests.names.splice(0)) {
-        // Without FORCE: a store that an ended test left open keeps its database, which goes with the run's server.
-        await admin.unsafe(`DROP DATABASE IF EXISTS "${ended}"`).catch(() => {});
+        // Each name belongs to an ended test in this worker, never to another worker or the template.
+        await admin.unsafe(`DROP DATABASE IF EXISTS "${ended}" WITH (FORCE)`);
       }
       browserTests.current = owner;
     }

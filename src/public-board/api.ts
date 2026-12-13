@@ -132,10 +132,10 @@ export async function saveProjectBoardSettings(
   options: { expectedRevision?: number } = {},
 ): Promise<SaveProjectBoardSettingsResult> {
   const saved = await store.pg.transaction(async sql => {
-    const [repo] = await sql`SELECT full_name FROM repositories WHERE id=${repositoryId}`;
+    const [repo] = await sql`SELECT full_name FROM repositories WHERE id=${repositoryId} FOR NO KEY UPDATE`;
     if (!repo) return fail(404, 'repository_not_found');
     const fullName = String(repo.full_name);
-    // The saved row, locked: two saves of one revision cannot both pass the check.
+    // The repository also serializes the first save, when the settings row does not exist yet.
     const [row] = oldRows(await sql`SELECT repository_id, enabled, enabled_explicit, config_json, revision, updated_at, updated_by
       FROM public_board_settings WHERE repository_id=${repositoryId} FOR UPDATE`) as Row[];
     const current = projectBoardSettings(repositoryId, fullName, row);

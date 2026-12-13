@@ -11,7 +11,7 @@ import {
 import { tenantId } from '../identity/storage.js';
 import { trustedOrganization } from './trusted-organizations.js';
 import { dropUninstalledIntegrations } from '../projects/integrations.js';
-import { cleanupDisabledGithubLoginAccountRef, isAccountUsedForGithubLogin } from '../identity/github-login.js';
+import { detachGithubLoginAccount } from '../identity/github-login.js';
 import { deleteAccount } from './accounts.js';
 
 /** Maximum number of organization-scoped GitHub Apps allowed per trusted organization. */
@@ -234,17 +234,13 @@ export async function deleteAccountRecord(store: Store, userId: string, id: stri
   // Its webhook entries, actor, listing and sync state go with the account in PostgreSQL, and with them the cached status
   // of repositories no other account lists.
   const deleted = await store.pg.transaction(async sql => {
-    const removed = await deleteAccount(store, id, () => {
-      // The account the GitHub login signs in with stays until the login is switched to another App.
-      if (isAccountUsedForGithubLogin(store, id)) fail(409, 'account_used_for_github_login');
-    });
+    const removed = await deleteAccount(store, id, () => detachGithubLoginAccount(store, id));
     if (!removed) return false;
     await dropUninstalledIntegrations(sql);
     await sql`DELETE FROM app_manifest_states WHERE account_id=${id}`;
     // The onboarding wizard must not keep offering an App that is gone.
     await store.settings.remove('onboarding.app', value => !!value && typeof value === 'object' && !Array.isArray(value) && value.account_id === id);
     await store.settings.remove(`github_app.settings:${id}`);
-    await cleanupDisabledGithubLoginAccountRef(store, id);
     return true;
   });
   if (!deleted) return fail(404, 'account_not_found');

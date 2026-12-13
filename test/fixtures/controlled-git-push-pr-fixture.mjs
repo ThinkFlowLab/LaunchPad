@@ -231,7 +231,7 @@ export async function createRealGitHubFixture(t, { app = false, installationPerm
   t.after(async () => {
     await computer.recover().catch(() => {});
     await new Promise(r => { api.close(r); api.closeAllConnections(); });
-    store.close();
+    await store.closeAsync();
     rmSync(root, { recursive: true, force: true });
   });
 

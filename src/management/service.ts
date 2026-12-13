@@ -313,13 +313,13 @@ export class ManagementService {
   }
   private async fence(actor:ActorContext,project:string):Promise<string>{
     if(project==='platform')return parameterHash({scope:'platform',principal:actor.principal_id,auth:actor.authorization_revision});
-    // The project, its account and its installations, in one statement.
+    // Keep the pre-cutover canonical shape: integer flags, absent accounts and binary reference order.
     const [p]=await this.store.pg.sql`SELECT r.account_id,r.owner_id,
       (SELECT json_build_object('type',a.type,'app_id',a.app_id,'credentials',a.credentials) FROM accounts a WHERE a.id=r.account_id) AS account,
-      (SELECT json_agg(json_build_object('ref',g.ref,'revision',g.revision,'status',g.status,'scope_pending',g.scope_pending,'present',ir.present) ORDER BY g.ref)
+      (SELECT json_agg(json_build_object('ref',g.ref,'revision',g.revision,'status',g.status,'scope_pending',g.scope_pending::int,'present',ir.present::int) ORDER BY g.ref COLLATE "C")
         FROM github_installations g JOIN installation_repositories ir ON ir.installation_ref=g.ref WHERE g.account_id=r.account_id AND ir.repository_id=r.id) AS installations
       FROM repositories r WHERE r.id=${project}`;
-    return parameterHash({project:{account_id:p!.account_id,owner_id:p!.owner_id},account:p!.account,installations:p!.installations??[],policy:await this.policy(actor,project)});
+    return parameterHash({project:{account_id:p!.account_id,owner_id:p!.owner_id},account:p!.account??undefined,installations:p!.installations??[],policy:await this.policy(actor,project)});
   }
   // Project secrets and board scripts are for a person's own session or assistant only: never a service principal, and
   // never a Feishu group's binding. Its principal is read in PostgreSQL, so that half is asynchronous.
