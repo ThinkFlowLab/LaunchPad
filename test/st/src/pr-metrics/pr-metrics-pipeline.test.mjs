@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { harness, setup, account, repository, testPassword } from '../../../fixtures/helpers.mjs';
 import { PrMetricsBackfillWorker, queueRepositoryBackfill } from '../../../../dist/pr-metrics/backfill.js';
+import { getRepositoryDeliverySnapshot } from '../../../../dist/pr-metrics/snapshot.js';
 import { TaskError } from '../../../../dist/agent/common.js';
 import { servePublishedBoard } from '../../../../dist/public-board/serve.js';
 import { configuredRedactor } from '../../../../dist/core/redaction.js';
@@ -377,7 +380,20 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
         return { content: Buffer.from(yaml, 'utf8').toString('base64') };
       }
       if (path.includes('/actions/runs?event=schedule')) {
-        return { workflow_runs: [{ id: 8801, name: 'Nightly', path: '.github/workflows/nightly.yml', head_branch: 'main', head_sha: 'n1', conclusion: 'success', updated_at: daysAgo(1) }] };
+        return {
+          workflow_runs: [
+            { id: 8801, name: 'Nightly', path: '.github/workflows/nightly.yml', head_branch: 'main', head_sha: 'n1', conclusion: 'success', updated_at: daysAgo(2) },
+            { id: 8803, name: 'Nightly', path: '.github/workflows/nightly.yml', head_branch: 'main', head_sha: 'n2', conclusion: 'cancelled', updated_at: daysAgo(0.2) },
+          ],
+        };
+      }
+      if (path.includes('/actions/runs?event=workflow_dispatch')) {
+        return {
+          workflow_runs: [
+            { id: 8804, name: 'Nightly', path: '.github/workflows/nightly.yml', head_branch: 'main', head_sha: 'n2', conclusion: 'success', updated_at: daysAgo(0.5) },
+            { id: 8805, name: 'Manual Deploy', path: '.github/workflows/deploy.yml', head_branch: 'main', head_sha: 'd1', conclusion: 'success', updated_at: daysAgo(0.4) },
+          ],
+        };
       }
       if (path.includes('/actions/runs?branch=main')) {
         return { workflow_runs: [{ id: 8802, name: 'CI', path: '.github/workflows/ci.yml', event: 'push', head_branch: 'main', head_sha: 'c1', conclusion: 'success', updated_at: daysAgo(0.1) }] };
@@ -422,7 +438,124 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
   assert.equal(Number(pr201.is_revert), 1);
   assert.equal(Number(pr200.formal_non_author_approved), 0);
 
-  const nightly = h.store.get('SELECT workflow_name, runs_7d_passed FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/nightly.yml');
+  const nightly = h.store.get('SELECT workflow_name, runs_7d_passed, distinct_days_7d, last_run_id, last_run_conclusion FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/nightly.yml');
   assert.equal(nightly.workflow_name, 'Nightly');
-  assert.equal(Number(nightly.runs_7d_passed), 1);
+  assert.equal(Number(nightly.runs_7d_passed), 2);
+  assert.equal(Number(nightly.distinct_days_7d), 2);
+  assert.equal(Number(nightly.last_run_id), 8804);
+  assert.equal(nightly.last_run_conclusion, 'success');
+  // Unregistered workflow_dispatch workflows must NOT be auto-registered as Nightly
+  const deployWf = h.store.get('SELECT * FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/deploy.yml');
+  assert.equal(deployWf, undefined);
+});
+
+test('PrMetricsBackfillWorker merges required + optional read permissions for GitHub App private repos and reports pause_reason + TaskError.detail accurately', async (t) => {
+  const h = await harness(t);
+  const { admin } = await setup(h);
+  const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privateKey = keys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const acc = await account(admin, { type: 'github_app', app_id: '555', private_key: privateKey, token: undefined });
+  await repository(admin, acc.id, '101');
+
+  const installationToken = randomBytes(24).toString('hex');
+  const mintedRequests = [];
+  let denyGraphql = false;
+
+  const ghServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const path = decodeURIComponent(url.pathname);
+    res.setHeader('Content-Type', 'application/json');
+
+    if (path.endsWith('/installation')) {
+      res.end(JSON.stringify({
+        id: 77,
+        account: { id: 10, login: 'fixture' },
+        permissions: {
+          metadata: 'read',
+          pull_requests: 'write',
+          contents: 'write',
+          issues: 'write',
+          actions: 'write',
+          checks: 'write',
+        },
+      }));
+      return;
+    }
+    if (path.endsWith('/access_tokens')) {
+      const body = JSON.parse(raw);
+      mintedRequests.push(body);
+      res.end(JSON.stringify({ token: installationToken, permissions: body.permissions, expires_at: new Date(Date.now() + 3_600_000).toISOString() }));
+      return;
+    }
+    if (path === '/repositories/101') {
+      res.end(JSON.stringify({ id: 101, full_name: 'fixture/project-101', owner: { id: 10 }, default_branch: 'main', private: true }));
+      return;
+    }
+    if (path === '/graphql') {
+      if (denyGraphql) {
+        res.end(JSON.stringify({
+          errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible by integration' }],
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        data: {
+          repository: {
+            defaultBranchRef: { name: 'main' },
+            pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      }));
+      return;
+    }
+    if (path.includes('/contents/.github/workflows') || path.includes('/releases')) {
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (path.includes('/actions/runs')) {
+      res.end(JSON.stringify({ workflow_runs: [] }));
+      return;
+    }
+    if (req.method === 'DELETE' && path === '/installation/token') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  ghServer.listen(0, '127.0.0.1');
+  await once(ghServer, 'listening');
+  t.after(() => new Promise(resolve => ghServer.close(resolve)));
+
+  const apiUrl = `http://127.0.0.1:${ghServer.address().port}`;
+  const worker = new PrMetricsBackfillWorker(h.store, { apiUrl, log: () => {} });
+
+  // 1. Normal GitHub App backfill must request BOTH required AND optional read permissions (needed for private repos!)
+  queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
+  const okJob = await worker.processJob('101');
+  assert.equal(okJob.status, 'completed');
+  assert.equal(mintedRequests.length, 1);
+  assert.deepEqual(mintedRequests[0].permissions, {
+    metadata: 'read',
+    pull_requests: 'read',
+    contents: 'read',
+    issues: 'read',
+    actions: 'read',
+    checks: 'read',
+  });
+
+  // 2. When GraphQL genuinely returns FORBIDDEN, last_error preserves TaskError.detail and snapshot reports pause_reason='permission'
+  denyGraphql = true;
+  queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
+  const permPaused = await worker.processJob('101');
+  assert.equal(permPaused.status, 'paused');
+  assert.match(permPaused.last_error, /^github_permission_graphql:/);
+  assert.match(permPaused.last_error, /Resource not accessible by integration/);
+  const snap = getRepositoryDeliverySnapshot(h.store, '101');
+  assert.equal(snap.backfill.status, 'paused');
+  assert.equal(snap.backfill.pause_reason, 'permission');
+  assert.match(snap.backfill.last_error, /Resource not accessible by integration/);
 });

@@ -197,6 +197,78 @@ test('console delivery health dashboard renders 3 goals, 3 guardrails, report-on
   assert.ok(findByTestId(ctrl.section, 'delivery-settings-form'));
 });
 
+test('delivery health dashboard distinguishes backfill pause reasons and allows retrying blocked backfill', async () => {
+  const calls = [];
+  const page = loadConsole(['static/app.js', 'static/views.js', 'static/overview.js'], (method, path, body) => {
+    calls.push({ method, path, body });
+    if (path.includes('/pr-metrics/backfill') && method === 'POST') return [200, { job: { status: 'pending' } }];
+    if (path.includes('/pr-metrics/overview')) {
+      return [200, {
+        ...sampleDeliverySnapshot,
+        backfill: { status: 'running', pause_reason: null, lookback_days: 180, scanned_prs: 0, attributed_outcomes: 0, finished_at: null, last_error: null },
+      }];
+    }
+    return [200, {}];
+  });
+  const win = page.run('window');
+
+  // 1. Permission-blocked paused job must NOT say waiting for quota; must show permission label, error detail, and retry button
+  const ctrl = win.createDeliveryHealthDashboard({
+    repositoryId: '101',
+    initialData: {
+      ...sampleDeliverySnapshot,
+      backfill: {
+        status: 'paused',
+        pause_reason: 'permission',
+        lookback_days: 180,
+        scanned_prs: 0,
+        attributed_outcomes: 0,
+        finished_at: null,
+        last_error: 'github_permission_graphql: Resource not accessible by integration',
+      },
+    },
+    canConfigure: true,
+  });
+
+  const badgeEl = findByTestId(ctrl.section, 'delivery-backfill-badge');
+  assert.ok(badgeEl);
+  assert.ok(textOf(badgeEl).includes('缺少 GitHub 读取权限'));
+  assert.ok(!textOf(badgeEl).includes('等待配额恢复'));
+
+  const noticeEl = findByTestId(ctrl.section, 'delivery-backfill-notice');
+  assert.ok(noticeEl);
+  assert.ok(textOf(noticeEl).includes('Resource not accessible by integration'));
+
+  const retryBtn = findByTestId(ctrl.section, 'delivery-backfill-retry');
+  assert.ok(retryBtn);
+  retryBtn.click();
+  await settle();
+  assert.ok(calls.some(c => c.method === 'POST' && c.path.includes('/api/repositories/101/pr-metrics/backfill')));
+
+  // 2. Yielding between pages shows batch progress badge and NO error notice
+  ctrl.update({
+    ...sampleDeliverySnapshot,
+    backfill: { status: 'paused', pause_reason: 'yielding', lookback_days: 180, scanned_prs: 200, attributed_outcomes: 1, finished_at: null, last_error: null },
+  });
+  assert.ok(textOf(findByTestId(ctrl.section, 'delivery-backfill-badge')).includes('历史基线分批回填中 (200 PR)'));
+  assert.equal(findByTestId(ctrl.section, 'delivery-backfill-notice'), null);
+
+  // 3. Rate-limited pause accurately shows waiting for quota
+  ctrl.update({
+    ...sampleDeliverySnapshot,
+    backfill: { status: 'paused', pause_reason: 'rate_limited', lookback_days: 180, scanned_prs: 50, attributed_outcomes: 0, finished_at: null, last_error: 'github_rate_limited: quota exhausted' },
+  });
+  assert.ok(textOf(findByTestId(ctrl.section, 'delivery-backfill-badge')).includes('等待配额恢复） (50 PR)'));
+  assert.ok(findByTestId(ctrl.section, 'delivery-backfill-notice'));
+
+  // 4. Legacy paused row without pause_reason field still classifies github_permission_graphql as permission
+  ctrl.update({
+    ...sampleDeliverySnapshot,
+    backfill: { status: 'paused', lookback_days: 180, scanned_prs: 0, attributed_outcomes: 0, finished_at: null, last_error: 'github_permission_graphql' },
+  });
+  assert.ok(textOf(findByTestId(ctrl.section, 'delivery-backfill-badge')).includes('缺少 GitHub 读取权限'));
+});
+
 test('collaboration workbench renders top delivery guardrails strip and high-risk/conflict badges on review cards', async () => {
   const page = loadConsole(['static/app.js', 'static/views.js', 'static/workbench.js'], (method, path) => {
     if (path.startsWith('/api/repositories/101/workbench')) {

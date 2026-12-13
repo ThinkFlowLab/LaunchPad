@@ -271,7 +271,7 @@ export function recomputeNightlyWorkflowHealth(
     const occurredMs = Date.parse(occurredAt);
     const runId = Number(row.run_id);
 
-    if (lastRunAt === null && occurredAt) {
+    if (SCORED_NIGHTLY_CONCLUSIONS.has(conclusion) && lastRunAt === null && occurredAt) {
       lastRunId = runId;
       lastRunConclusion = conclusion || null;
       lastRunAt = occurredAt;
@@ -389,7 +389,7 @@ export function evaluateNightlyHealthLive(
         const conclusion = String(r.conclusion || '').toLowerCase();
         const occurredAt = String(r.occurred_at || '');
         const occurredMs = Date.parse(occurredAt);
-        if (lastRunAt === null && occurredAt) {
+        if (SCORED_NIGHTLY_CONCLUSIONS.has(conclusion) && lastRunAt === null && occurredAt) {
           lastRunId = Number(r.run_id);
           lastRunConclusion = conclusion || null;
           lastRunAt = occurredAt;

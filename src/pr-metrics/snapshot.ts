@@ -5,6 +5,8 @@ import {
   DEFAULT_NIGHTLY_STALE_GAP_HOURS,
   DEFAULT_RELEASE_OVERDUE_DAYS_THRESHOLD,
   DELIVERY_WINDOWS,
+  type BackfillJobRow,
+  type BackfillPauseReason,
   type ConflictedPrItem,
   type CrossRepoDeliveryRow,
   type CrossRepoDeliverySnapshot,
@@ -27,6 +29,19 @@ import { computeReleaseOverdueDays, evaluateNightlyHealthLive } from './nightly-
 export function parseDeliveryWindow(raw: string | null | undefined, fallback: DeliveryWindow = '7d'): DeliveryWindow {
   if (raw && (DELIVERY_WINDOWS as readonly string[]).includes(raw)) return raw as DeliveryWindow;
   return fallback;
+}
+
+export function inferBackfillPauseReason(
+  job: Pick<BackfillJobRow, 'status' | 'last_error'> | null,
+): BackfillPauseReason | null {
+  if (!job || job.status !== 'paused') return null;
+  const err = typeof job.last_error === 'string' ? job.last_error.trim() : '';
+  if (!err) return 'yielding';
+  if (/^github_rate_limited\b|rate[\s_-]*limit|流控|限流|额度已用完/i.test(err)) return 'rate_limited';
+  if (/^github_permission|^github_installation_|^github_token_missing|^github_repository_scope_changed|permission|权限|FORBIDDEN|INSUFFICIENT_SCOPES/i.test(err)) {
+    return 'permission';
+  }
+  return 'retry_wait';
 }
 
 export function windowToDays(window: DeliveryWindow): number {
@@ -581,6 +596,7 @@ export function getRepositoryDeliverySnapshot(
     backfill: backfillJob
       ? {
           status: backfillJob.status,
+          pause_reason: inferBackfillPauseReason(backfillJob),
           lookback_days: backfillJob.lookback_days,
           scanned_prs: backfillJob.scanned_prs,
           attributed_outcomes: backfillJob.attributed_outcomes,
@@ -589,6 +605,7 @@ export function getRepositoryDeliverySnapshot(
         }
       : {
           status: 'not_started',
+          pause_reason: null,
           lookback_days: 180,
           scanned_prs: 0,
           attributed_outcomes: 0,

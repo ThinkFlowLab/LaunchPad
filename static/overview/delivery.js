@@ -9,11 +9,39 @@ const DELIVERY_STATUS_META = {
 const DELIVERY_BACKFILL_META = {
   completed: ['历史基线已就绪', 'success'],
   running: ['正在回填历史基线', 'info'],
-  paused: ['回填已暂停（等待配额恢复）', 'warning'],
+  paused: ['历史基线分批回填中', 'info'],
   pending: ['待回填 6 个月历史基线', ''],
   failed: ['历史回填异常', 'danger'],
   not_started: ['等待自动回填', ''],
 };
+
+const DELIVERY_BACKFILL_PAUSE_META = {
+  rate_limited: ['回填已暂停（等待配额恢复）', 'warning'],
+  permission: ['回填受阻（缺少 GitHub 读取权限）', 'danger'],
+  retry_wait: ['回填等待重试（临时接口异常）', 'warning'],
+  yielding: ['历史基线分批回填中', 'info'],
+};
+
+function resolveDeliveryBackfillPauseReason(bf) {
+  if (!bf || bf.status !== 'paused') return null;
+  if (bf.pause_reason && DELIVERY_BACKFILL_PAUSE_META[bf.pause_reason]) return bf.pause_reason;
+  const err = typeof bf.last_error === 'string' ? bf.last_error.trim() : '';
+  if (!err) return 'yielding';
+  if (/^github_rate_limited\b|rate[\s_-]*limit|流控|限流|额度已用完/i.test(err)) return 'rate_limited';
+  if (/^github_permission|^github_installation_|^github_token_missing|^github_repository_scope_changed|permission|权限|FORBIDDEN|INSUFFICIENT_SCOPES/i.test(err)) {
+    return 'permission';
+  }
+  return 'retry_wait';
+}
+
+function resolveDeliveryBackfillMeta(bf) {
+  const status = bf?.status || 'not_started';
+  if (status === 'paused') {
+    const reason = resolveDeliveryBackfillPauseReason(bf);
+    return DELIVERY_BACKFILL_PAUSE_META[reason] || DELIVERY_BACKFILL_META.paused;
+  }
+  return DELIVERY_BACKFILL_META[status] || ['等待回填', ''];
+}
 
 const DELIVERY_OUTCOME_LABELS = {
   revert: '回滚 (Revert)',
@@ -255,6 +283,24 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     }
   }
 
+  async function retryBackfill() {
+    if (dState.submitting) return;
+    dState.submitting = true;
+    dState.feedback = null;
+    render();
+    try {
+      await api(`/api/repositories/${encodeURIComponent(repositoryId)}/pr-metrics/backfill`, 'POST', { force: true });
+      dState.feedback = { tone: 'info', text: '已触发历史基线重新回填，后台将以低配额方式自动执行。' };
+      await loadWindow(dState.window);
+      if (typeof onRefreshed === 'function') onRefreshed();
+    } catch (err) {
+      dState.feedback = { tone: 'error', text: `触发历史回填失败：${readErrorText(err)}` };
+    } finally {
+      dState.submitting = false;
+      render();
+    }
+  }
+
   function renderSettingsForm(snap) {
     const s = snap.settings || {};
     const form = element('form', '', 'overview-inline-form delivery-settings-form');
@@ -408,8 +454,13 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
     stBadge.dataset.testid = 'delivery-health-status-badge';
     titleWrap.append(stBadge);
     titleWrap.append(element('span', `默认分支：${snap.default_branch}`, 'muted'));
-    const [bfLabel, bfTone] = DELIVERY_BACKFILL_META[snap.backfill?.status] || ['等待回填', ''];
-    titleWrap.append(badge(bfLabel + (snap.backfill?.scanned_prs ? ` (${snap.backfill.scanned_prs} PR)` : ''), bfTone));
+    const bf = snap.backfill || null;
+    const bfPauseReason = resolveDeliveryBackfillPauseReason(bf);
+    const [bfLabel, bfTone] = resolveDeliveryBackfillMeta(bf);
+    const bfBadge = badge(bfLabel + (bf?.scanned_prs ? ` (${bf.scanned_prs} PR)` : ''), bfTone);
+    bfBadge.dataset.testid = 'delivery-backfill-badge';
+    if (bf?.last_error) bfBadge.title = bf.last_error;
+    titleWrap.append(bfBadge);
 
     const ctrlWrap = element('div', '', 'delivery-controls');
     const winBar = element('div', '', 'overview-filter-bar');
@@ -455,6 +506,25 @@ function createDeliveryHealthDashboard({ repositoryId, initialData, canConfigure
 
     if (dState.showSettings && canConfigure) nodes.push(renderSettingsForm(snap));
     if (dState.showAttributions) nodes.push(renderAttributionsPanel());
+
+    if (bf && (bf.status === 'failed' || (bf.status === 'paused' && bfPauseReason !== 'yielding'))) {
+      const isCritical = bf.status === 'failed' || bfPauseReason === 'permission';
+      const notice = element('div', '', `delivery-breach-banner delivery-backfill-notice ${isCritical ? 'is-breached' : 'is-attention'}`);
+      notice.dataset.testid = 'delivery-backfill-notice';
+      const noticeHead = element('div', '', 'delivery-backfill-notice-head');
+      noticeHead.append(element('strong', bfLabel));
+      if (canConfigure) {
+        const retryBtn = button('立即重试回填', () => void retryBackfill(), 'quiet');
+        retryBtn.disabled = dState.submitting;
+        retryBtn.dataset.testid = 'delivery-backfill-retry';
+        noticeHead.append(retryBtn);
+      }
+      notice.append(noticeHead);
+      if (bf.last_error) {
+        notice.append(element('p', `原因：${bf.last_error}`, 'delivery-backfill-notice-detail'));
+      }
+      nodes.push(notice);
+    }
 
     // Active Breaches & Attentions Banner
     if (Array.isArray(snap.breaches) && snap.breaches.length) {

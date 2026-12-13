@@ -219,11 +219,13 @@ export class PrMetricsBackfillWorker {
     this.stopped = false;
     // Recover any interrupted 'running' job from a previous restart
     if (this.store.hasTable('pr_metrics_backfill_jobs')) {
+      const nowMs = this.now();
       this.store.run(
-        "UPDATE pr_metrics_backfill_jobs SET status='paused', updated_at=? WHERE status='running'",
-        new Date(this.now()).toISOString(),
+        "UPDATE pr_metrics_backfill_jobs SET status='paused', last_error=NULL, next_run_at=?, updated_at=? WHERE status='running'",
+        nowMs,
+        new Date(nowMs).toISOString(),
       );
-      seedMissingBackfillJobs(this.store, this.lookbackDays, this.now());
+      seedMissingBackfillJobs(this.store, this.lookbackDays, nowMs);
     }
     this.timer = setInterval(() => {
       if (this.stopped || this.inflight) return;
@@ -314,7 +316,7 @@ export class PrMetricsBackfillWorker {
       await github.connect(
         false,
         { metadata: 'read', pull_requests: 'read' },
-        { contents: 'read', actions: 'read', checks: 'read' },
+        { contents: 'read', issues: 'read', actions: 'read', checks: 'read' },
         false,
       );
       let defaultBranch = github.defaultBranch || 'main';
@@ -396,7 +398,7 @@ export class PrMetricsBackfillWorker {
         this.store.run(
           `UPDATE pr_metrics_backfill_jobs
            SET status='paused', cursor=?, scanned_prs=?, attributed_outcomes=?,
-               next_run_at=?, updated_at=?
+               last_error=NULL, next_run_at=?, updated_at=?
            WHERE repository_id=?`,
           cursor,
           scannedPrs,
@@ -409,7 +411,7 @@ export class PrMetricsBackfillWorker {
     } catch (error) {
       const errNow = this.now();
       const errIso = new Date(errNow).toISOString();
-      const message = error instanceof Error ? error.message : String(error);
+      const message = formatBackfillError(error);
 
       if (error instanceof TaskError && (error.code === 'github_rate_limited' || error.state === 'retry_wait')) {
         const waitMs = Math.max(30_000, Math.min(3_600_000, error.retryAfterMs ?? 120_000));
@@ -421,7 +423,7 @@ export class PrMetricsBackfillWorker {
           cursor,
           scannedPrs,
           attributedOutcomes,
-          message.slice(0, 500),
+          message,
           errNow + waitMs,
           errIso,
           repositoryId,
@@ -435,7 +437,7 @@ export class PrMetricsBackfillWorker {
           cursor,
           scannedPrs,
           attributedOutcomes,
-          message.slice(0, 500),
+          message,
           errNow + 15 * 60_000,
           errIso,
           repositoryId,
@@ -449,7 +451,7 @@ export class PrMetricsBackfillWorker {
           cursor,
           scannedPrs,
           attributedOutcomes,
-          message.slice(0, 500),
+          message,
           errNow + 30 * 60_000,
           errIso,
           repositoryId,
@@ -533,6 +535,52 @@ export class PrMetricsBackfillWorker {
       if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
     }
 
+    // 2b. Backfill default-branch workflow_dispatch runs for registered scheduled workflows
+    // (captures actions_schedule_guard fallback runs and manual re-runs when late schedule runs are cancelled).
+    const hasTrackedNightly = !!this.store.get(
+      'SELECT 1 FROM repository_nightly_health WHERE repository_id=? AND enabled=1 LIMIT 1',
+      repositoryId,
+    );
+    if (hasTrackedNightly) {
+      try {
+        const res = await github.request(
+          'GET',
+          github.path(`/actions/runs?event=workflow_dispatch&branch=${encodeURIComponent(defaultBranch)}&status=completed&per_page=100`),
+          undefined,
+          true,
+        );
+        const runs = Array.isArray(res?.workflow_runs) ? res.workflow_runs : [];
+        if (runs.length) {
+          const cutoff = nowMs - 14 * 86_400_000;
+          this.store.transaction(() => {
+            for (const run of runs) {
+              const occurredAt = String(run.updated_at || run.created_at || '');
+              if (!occurredAt || Date.parse(occurredAt) < cutoff) continue;
+              const wfPath = String(run.path || run.name || '').trim();
+              if (!wfPath) continue;
+              recordNightlyWorkflowRun(
+                this.store,
+                repositoryId,
+                {
+                  workflowPath: wfPath,
+                  workflowName: String(run.name || wfPath),
+                  runId: Number(run.id),
+                  event: 'workflow_dispatch',
+                  headBranch: String(run.head_branch || defaultBranch),
+                  headSha: typeof run.head_sha === 'string' ? run.head_sha : null,
+                  conclusion: String(run.conclusion || ''),
+                  occurredAt,
+                },
+                nowMs,
+              );
+            }
+          });
+        }
+      } catch (error) {
+        if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
+      }
+    }
+
     // 3. Backfill recent default-branch CI runs (oldest -> newest so broken_since anchors accurately)
     try {
       const res = await github.request(
@@ -596,6 +644,14 @@ export class PrMetricsBackfillWorker {
       if (error instanceof TaskError && error.code === 'github_rate_limited') throw error;
     }
   }
+}
+
+export function formatBackfillError(error: unknown): string {
+  if (error instanceof TaskError) {
+    const detail = typeof error.detail === 'string' ? error.detail.trim() : '';
+    return (detail && detail !== error.code ? `${error.code}: ${detail}` : error.code).slice(0, 500);
+  }
+  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
 }
 
 export function ingestBackfillPrNode(

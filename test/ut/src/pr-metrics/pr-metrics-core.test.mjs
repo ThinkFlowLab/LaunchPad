@@ -27,6 +27,7 @@ import {
 import {
   getRepositoryDeliverySnapshot,
   getRepositoryDeliveryTimeseries,
+  inferBackfillPauseReason,
   percentile,
   sanitizeDeliverySnapshotForPublicBoard,
 } from '../../../../dist/pr-metrics/snapshot.js';
@@ -476,4 +477,78 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   assert.ok(!serialized.includes('secret-internal-dev'), 'public payload must not leak author logins');
   assert.equal(pub.guardrails.high_risk_stale.count, 1);
   assert.equal(pub.nightly.workflows.length, 2);
+});
+
+test('inferBackfillPauseReason classifies yielding, rate_limited, permission, and retry_wait accurately', () => {
+  assert.equal(inferBackfillPauseReason(null), null);
+  assert.equal(inferBackfillPauseReason({ status: 'completed', last_error: null }), null);
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: null }), 'yielding');
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: '' }), 'yielding');
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: 'github_rate_limited: GitHub 流控' }), 'rate_limited');
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: 'github_permission_graphql' }), 'permission');
+  assert.equal(
+    inferBackfillPauseReason({ status: 'paused', last_error: 'github_permission_graphql: Resource not accessible by integration' }),
+    'permission',
+  );
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: 'github_permissions_insufficient: missing contents' }), 'permission');
+  assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: 'github_unavailable: ETIMEDOUT' }), 'retry_wait');
+});
+
+test('nightly workflow health ignores cancelled schedule duplicates for last_run_at and counts workflow_dispatch fallback runs', (t) => {
+  const store = createTempStore(t);
+  const nowMs = Date.parse('2026-12-13T08:00:00.000Z');
+  const hoursAgo = (h) => new Date(nowMs - h * 3_600_000).toISOString();
+
+  // Case 1: workflow only saw cancelled schedule runs -> no scored run yet, stale_gap & under_run must breach
+  recordNightlyWorkflowRun(store, '101', {
+    workflowPath: '.github/workflows/nightly-cancelled-only.yml',
+    workflowName: 'Cancelled Only',
+    runId: 5001,
+    event: 'schedule',
+    headBranch: 'main',
+    headSha: 'sha-c1',
+    conclusion: 'cancelled',
+    occurredAt: hoursAgo(2),
+  }, nowMs);
+
+  // Case 2: registered workflow ran via workflow_dispatch (actions_schedule_guard fallback) and late schedule run was cancelled
+  recordNightlyWorkflowRun(store, '101', {
+    workflowPath: '.github/workflows/ci-gates.yml',
+    workflowName: 'CI gates',
+    runId: 6001,
+    event: 'schedule',
+    headBranch: 'main',
+    headSha: 'sha-g1',
+    conclusion: 'cancelled',
+    occurredAt: hoursAgo(2),
+  }, nowMs);
+  recordNightlyWorkflowRun(store, '101', {
+    workflowPath: '.github/workflows/ci-gates.yml',
+    workflowName: 'CI gates',
+    runId: 6000,
+    event: 'workflow_dispatch',
+    headBranch: 'main',
+    headSha: 'sha-g1',
+    conclusion: 'success',
+    occurredAt: hoursAgo(16),
+  }, nowMs);
+
+  const snap = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
+  const cancelledOnly = snap.nightly.workflows.find(w => w.workflow_path === '.github/workflows/nightly-cancelled-only.yml');
+  assert.ok(cancelledOnly);
+  assert.equal(cancelledOnly.last_run_at, null);
+  assert.equal(cancelledOnly.last_run_conclusion, null);
+  assert.equal(cancelledOnly.hours_since_last_run, null);
+  assert.equal(cancelledOnly.stale_gap_breached, true);
+  assert.equal(cancelledOnly.under_run_7d_breached, true);
+
+  const gates = snap.nightly.workflows.find(w => w.workflow_path === '.github/workflows/ci-gates.yml');
+  assert.ok(gates);
+  assert.equal(gates.last_run_id, 6000);
+  assert.equal(gates.last_run_conclusion, 'success');
+  assert.equal(gates.hours_since_last_run, 16);
+  assert.equal(gates.stale_gap_breached, false);
+  assert.equal(gates.runs_7d_total, 1);
+  assert.equal(gates.runs_7d_passed, 1);
+  assert.equal(gates.distinct_days_7d, 1);
 });

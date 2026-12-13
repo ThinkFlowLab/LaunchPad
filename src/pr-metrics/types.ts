@@ -37,6 +37,7 @@ export type PrOutcomeConfidence = 'deterministic' | 'inferred' | 'manual_confirm
 export type MainCiStatus = 'healthy' | 'broken' | 'recovering' | 'unknown';
 
 export type BackfillJobStatus = 'pending' | 'running' | 'completed' | 'paused' | 'failed';
+export type BackfillPauseReason = 'rate_limited' | 'permission' | 'retry_wait' | 'yielding';
 
 export type DeliveryWindow = '7d' | '30d' | '90d' | '180d';
 
@@ -374,6 +375,7 @@ export interface RepositoryDeliverySnapshot {
   };
   backfill: {
     status: BackfillJobStatus | 'not_started';
+    pause_reason: BackfillPauseReason | null;
     lookback_days: number;
     scanned_prs: number;
     attributed_outcomes: number;

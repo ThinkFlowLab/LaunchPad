@@ -436,7 +436,17 @@ export class GitHub {
       this.installationId = String(installation.id);
       this.tokenWindow = installationBucket(account!.id, String(installation.id), installation.account?.login ? String(installation.account.login) : null);
       if (String(installation.account?.id) !== this.repository.owner_id) stop('github_installation_owner_changed','waiting_permission', `GitHub App 安装 ${installation.id} 的所属账号与仓库登记的所有者不一致。`);
-      const requested: Record<string,string> = requiredPermissions || requestedPermissions || { contents: development ? 'write':'read', issues:'write',pull_requests:'write' };
+      let requested: Record<string,string>;
+      if (requiredPermissions || requestedPermissions) {
+        requested = { ...(requestedPermissions || {}) };
+        for (const [key, value] of Object.entries(requiredPermissions || {})) {
+          if (!requested[key] || (permissionRank[value] || 0) > (permissionRank[requested[key]] || 0)) {
+            requested[key] = value;
+          }
+        }
+      } else {
+        requested = { contents: development ? 'write':'read', issues:'write', pull_requests:'write' };
+      }
       if(requiredPermissions&&Object.entries(requiredPermissions).some(([key,value])=>!installation.permissions?.[key]||value==='write'&&installation.permissions[key]!=='write'))stop('github_permissions_insufficient','waiting_permission', `GitHub App 安装 ${installation.id} 缺少本次操作所需的权限，请检查安装授权。`);
       const permissions: Record<string,string> = {};
       for (const [key,value] of Object.entries(requested)) if (installation.permissions?.[key]) permissions[key] = installation.permissions[key] === 'read' ? 'read':value;
