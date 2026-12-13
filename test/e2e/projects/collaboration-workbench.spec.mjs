@@ -153,8 +153,8 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await page.getByLabel('密码', { exact: true }).fill(password);
     await page.getByRole('button', { name: '登录', exact: true }).click();
 
-    // 1. Default view is the 3-tab Collaboration Workbench
-    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(3);
+    // 1. Default view is the 5-tab Collaboration Workbench (协作看板, 角色视图, Issue 与 PR, 交付指标, AI 评估与路线图)
+    await expect(page.locator('.workbench-tabs [data-workbench-view]')).toHaveCount(5);
     await expect(page.locator('[data-workbench-view="workbench"]')).toHaveAttribute('aria-current', 'page');
     const wb = page.getByTestId('project-collaboration-workbench');
     await expect(wb).toBeVisible();
@@ -231,16 +231,27 @@ test('human-AI collaboration workbench renders 4 sections + collapsed blockers, 
     await expect.poll(() => h.store.get("SELECT status FROM tasks WHERE id='t-wb-help'").status).toBe('queued');
     await expect(decSec.locator('[data-task-id="t-wb-help"]')).toHaveCount(0);
 
-    // 4. Tab switching (Issue 与 PR, 健康与路线图) & legacy overview/summary compatibility
+    // 4. Tab switching (角色视图, Issue 与 PR, 交付指标, AI 评估与路线图) & legacy overview/summary compatibility
+    await page.locator('[data-workbench-view="roles"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/roles$/);
+    await expect(page.locator('[data-workbench-view="roles"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('project-role-board')).toBeVisible();
+
     await page.locator('[data-workbench-view="objects"]').click();
     await expect(page).toHaveURL(/#\/projects\/101\/overview\/objects$/);
     await page.locator('[data-workbench-subview="prs"]').click();
     await expect(page.locator('[data-pr-group="ready_for_human_review"] strong')).toHaveText('1');
     await expect(page.locator('[data-pr-number="301"]')).toContainText('待人工检视');
 
+    await page.locator('[data-workbench-view="delivery"]').click();
+    await expect(page).toHaveURL(/#\/projects\/101\/overview\/delivery$/);
+    await expect(page.locator('[data-workbench-view="delivery"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('delivery-health-dashboard')).toBeVisible();
+
     await page.goto(h.admin + '/#/projects/101/overview/summary');
     await expect(page.getByTestId('project-caretaking-overview')).toBeVisible();
     await expect(page.locator('[data-workbench-view="health"]')).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByTestId('delivery-health-dashboard')).toHaveCount(0);
 
     // 5. Global #/inbox renders 3 clear groups + project filter + sidebar badge without changing link text
     await page.goto(h.admin + '/#/inbox');
