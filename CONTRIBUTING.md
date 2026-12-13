@@ -64,6 +64,7 @@ npm run test:e2e
 - 回环测试默认注入 `BOT_GITHUB_PACING_DISABLED=1` 关闭 GitHub 写限速的 1.5s 真实睡眠；需要验证真实 `runner.mjs --stdin` 单次子进程冷启动路径时可传 `BOT_LOCAL_RUNNER_ONESHOT=1`。
 - 单个测试集默认最多运行 1800 秒，到点先 `SIGTERM`、10 秒后 `SIGKILL`（连同它拉起及逃逸的进程；Windows 上无进程组，用 `taskkill /T /F` 结束整棵进程树），该集记为失败，其余集照常运行；机器很忙或调试挂住的集时用 `BOT_TEST_SET_TIMEOUT=<秒>` 调整。本机默认仍是 1800 秒；CI 的 `npm test` 把它设为 900 秒，让开跑后 590 秒内启动的集挂住时，能在外层 1500 秒的 `timeout --signal=KILL` 之前被点名。
 - 仅运行单个 E2E spec：`npm run test:e2e -- test/e2e/console/console-shell.spec.mjs`（E2E 临时文件自动隔离在 `.tmp/e2e-tmp/` 并在结束后清理）
+- 复现 PR 或合并队列的一片可用 `BOT_E2E_SHARD=1/2 npm run test:e2e` 或 `BOT_E2E_SHARD=2/2 npm run test:e2e`。不同片在独立工作树运行，避免覆盖构建和浏览器产物。不设置该变量时仍跑全量。
 
 ### 测试分层与编写约定
 
@@ -113,7 +114,7 @@ npm run test:e2e
 ## CI 与合入流程
 
 - `main` 分支仅允许经 Pull Request 通过 **rebase + Merge Queue** 合入，禁止强推。
-- PR 与合并队列必须通过 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) 的全部必需检查：`unit`（`npm run check`、两片并行 `npm test`、Compose 配置校验）与 `e2e`（`npm run test:e2e`）。PR、合并队列和合入 `main` 都不构建 Docker 镜像。
+- PR 与合并队列必须通过 [`.github/workflows/checks.yml`](.github/workflows/checks.yml) 的全部必需检查：`unit`（`npm run check`、两片并行 `npm test`、Compose 配置校验）与 `e2e`（两片 `npm run test:e2e` 并行，全量清单校验）。PR、合并队列和合入 `main` 都不构建 Docker 镜像。
 - [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml) 每天北京时间 0 点运行（也可在 Actions 页手动运行），复用 `checks.yml`，执行 [`.github/workflows/codeql.yml`](.github/workflows/codeql.yml) 代码扫描，并由 [`.github/workflows/images.yml`](.github/workflows/images.yml) 构建四个 Docker 镜像、对项目电脑基础镜像做 Chromium/虚拟桌面冒烟测试：
   - 在 `main` 上运行（定时或手动）时发布该提交的 `sha-<12 位提交>` 镜像，四个镜像都发布成功后把 `latest` 移到该提交；冒烟不通过的项目电脑镜像不发布，`latest` 也不移动。
   - 在其他分支手动运行只构建、不发布。镜像问题要到合入后的 Nightly 才会在 CI 暴露，因此改动 `docker/` 或镜像内容时，合入前请在本地叠加 `docker/compose.build.yaml` 构建验证，或在该分支手动运行 Nightly。

@@ -123,9 +123,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  e2e:
-    name: e2e
+  e2e-shards:
+    name: e2e shard ${{ matrix.shard }} / ${{ strategy.job-total }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Nightly keeps a single full JUnit report for the public board.
+        shard: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '[1,2]' || '[1]') }}
     # #734: 400 s was the slowest recent push run of this job (run 43790528730), so the same 30-minute bound as unit
     # leaves room for a cold Playwright download without ever reaching the platform default.
     timeout-minutes: 30
@@ -181,6 +186,19 @@ jobs:
       - run: timeout --signal=KILL 1200 npm run test:e2e
         env:
           PLAYWRIGHT_JUNIT: .tmp/e2e-junit.xml
+          BOT_E2E_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+
+      # List after the build, without BOT_E2E_SHARD. This collects IDs only.
+      - if: strategy.job-total == 2 && matrix.shard == 1
+        run: ./node_modules/.bin/playwright test -c test/e2e/playwright.config.mjs --list --reporter=./test/framework/e2e-shards.mjs
+      - uses: actions/upload-artifact@v7
+        if: strategy.job-total == 2
+        with:
+          name: e2e-coverage-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: .tmp/e2e-coverage
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
 
       - uses: actions/upload-artifact@v7
         if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -193,6 +211,35 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: e2e-results
+          name: e2e-results-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: .tmp/e2e-results
           retention-days: 7
+
+  # Keep the required check name. A failing/skipped matrix cannot silently
+  # turn into a successful skipped dependent job.
+  e2e:
+    name: e2e
+    needs: e2e-shards
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: All browser jobs succeeded
+        env:
+          SHARD_RESULT: ${{ needs.e2e-shards.result }}
+        run: test "$SHARD_RESULT" = success
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        with:
+          pattern: e2e-coverage-*
+          path: .tmp/e2e-shards
+      - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: node test/framework/e2e-shards.mjs .tmp/e2e-shards

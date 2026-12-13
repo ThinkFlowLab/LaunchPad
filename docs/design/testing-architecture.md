@@ -34,6 +34,7 @@
 - `.github/workflows/checks.yml` 将 UT/ST 拆为 2 个独立 runner（`BOT_TEST_SHARD=1/2`、`2/2`，每台固定 `BOT_TEST_JOBS=4`），基于仓内签入的 `test/framework/test-set-weights.json` 做确定性贪心负载均衡（本地 `.tmp/test-set-durations.json` 只影响启动顺序，绝不改变分片成员）。
 - 汇总作业 `unit` 运行 `node test/framework/unit-shards.mjs merge .tmp/unit-shards`，强校验两片在同一 `planHash`/`corpusHash`/`revision` 下互斥、全覆盖、零失败、零取消。
 - E2E 由 `test/e2e/playwright.config.mjs` 按 spec 文件级并行（文件内串行、文件间共享本机 worker 池，默认并行度封顶 `Math.min(availableParallelism(), 4)`，支持 `--workers` / `BOT_E2E_WORKERS` 覆盖），并将单次运行的 `TMPDIR`/`TMP`/`TEMP` 隔离在 `.tmp/e2e-tmp/` 下，由 `test/e2e/global-teardown.mjs` 结束时回收，避免向宿主机 `/tmp` 泄漏临时目录。
+- PR 和合并队列在两台 runner 上按 Playwright 原生 `shard` 分摊 spec，文件内顺序保持不变。第一片还用不分片的 `--list` 收集全量用例 ID。必需检查 `e2e` 同时要求矩阵作业成功、两片 ID 互斥、并集等于清单、每个用例实际通过一次。重跑只接受同一次运行且提交相同的各片最新报告，沿用的片保留原始 attempt。Nightly 仍在单机执行全量，保留 `e2e-junit` 指标。
 
 ## 防止测试架构腐化的五条设计红线
 
