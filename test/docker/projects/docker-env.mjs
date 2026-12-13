@@ -18,20 +18,36 @@ const id = () => randomBytes(24).toString('hex');
 const password = id(), memberPassword = id(), githubToken = id(), modelKey = id();
 const privateKey = generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({type:'pkcs8',format:'pem'}), webhookSecret=id();
 let cookie = '', csrf = '', token, deployment;
-async function wait(fn, description) {
-  const end = Date.now() + 90000;
-  while (Date.now() < end) { try { const result = await fn(); if (result) return result; } catch {} await new Promise(r => setTimeout(r, 250)); }
-  throw new Error('Timed out: ' + description);
+async function wait(fn, description, maxMs = 90_000) {
+  const end = Date.now() + maxMs;
+  const signal = AbortSignal.timeout(maxMs);
+  let lastError;
+  while (Date.now() < end) {
+    try {
+      const result = await fn(signal);
+      if (result) return result;
+      lastError = undefined;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise(r => setTimeout(r, 250));
+  }
+  const detail = typeof description === 'function' ? description() : description;
+  const reason = lastError ? ' (' + (lastError.cause?.code || lastError.name) + ')' : '';
+  throw new Error('Timed out: ' + detail + reason);
 }
-async function api(path, method = 'GET', body) {
-  const response = await fetch(base + path, { method, headers: { 'Content-Type':'application/json', Cookie:cookie,'X-CSRF-Token':csrf }, ...(body ? { body:JSON.stringify(body) } : {}) });
+async function api(path, method = 'GET', body, signal) {
+  const response = await fetch(base + path, { method, signal, headers: { 'Content-Type':'application/json', Cookie:cookie,'X-CSRF-Token':csrf }, ...(body ? { body:JSON.stringify(body) } : {}) });
   const result = await response.json(); if (!response.ok) throw new Error(path + ': ' + result.error);
   if (response.headers.get('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
   if (result.csrf_token) csrf = result.csrf_token; return result;
 }
+// Synchronous git and Docker commands can block the client past the manager's keep-alive
+// timeout. Use fresh connections for these calls, without retrying operations on failure.
+const managerHeaders = () => ({ Authorization: 'Bearer ' + token, Connection: 'close' });
 async function manager(repo, action, request, generation = 1, operation = id()) {
   const response = await fetch(`${managerUrl}/v1/projects/${repo}${action ? '/' + action : ''}`, { method: action ? 'POST' : 'GET',
-    headers: { Authorization:'Bearer ' + token, 'Content-Type':'application/json' },
+    headers: { ...managerHeaders(), 'Content-Type':'application/json' },
     ...(action ? { body:JSON.stringify({ operation_id:operation, generation, ...(request ? {request} : {}) }) } : {}) });
   const value = await response.json(); if (!response.ok) throw new Error(value.error); return value.result;
 }
@@ -48,12 +64,13 @@ try {
   await api('/api/accounts','POST',{ name:'Token fixture',type:'bot_account',token:githubToken,webhook_secret:id() });
   const a = (await api('/api/accounts','POST',{ name:'Environment fixture',type:'github_app',app_id:'123',private_key:privateKey,webhook_secret:webhookSecret })).account;
   // Repositories come only from installation sync. This suite has no GitHub, so it records them as installed the way a sync would, then starts them.
+  const installationId = 77;
   const installed = repo => compose(['exec','-T','bot','node','--input-type=module','-e',`
     import { Database, databaseConfigFromEnv } from './dist/db/database.js';
     const db = new Database(databaseConfigFromEnv('BOT'));
     try {
-      await db.sql.unsafe("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at) VALUES($1,$2,$3,'10','fixture',false,true,now()) ON CONFLICT DO NOTHING",
-        [${JSON.stringify(a.id)},${JSON.stringify(repo)},${JSON.stringify('fixture/project-' + repo)}]);
+      await db.sql.unsafe("INSERT INTO installed_repositories(account_id,repository_id,full_name,owner_id,owner_login,private,installed,synced_at,installation_id) VALUES($1,$2,$3,'10','fixture',false,true,now(),$4) ON CONFLICT DO NOTHING",
+        [${JSON.stringify(a.id)},${JSON.stringify(repo)},${JSON.stringify('fixture/project-' + repo)},${JSON.stringify(String(installationId))}]);
     } finally { await db.close(); }`]);
   for (const repo of ['101','202']) { installed(repo); await api(`/api/installations/${repo}/activate`,'POST',{ account_id:a.id }); }
   await api('/api/models','POST',{ repository_id:'101',api_url:'https://model.invalid',api_key:modelKey,model_name:'fixture' });
@@ -103,7 +120,7 @@ try {
   assert.equal(inspect(name('101')).HostConfig.Init,true); passed('commands run in the same long-lived container without restarting it');
   const egress = await run('101', `node -e "fetch('https://github.com',{signal:AbortSignal.timeout(20000)}).then(r=>{console.log(r.status);process.exit(0)},e=>{console.log(e.cause?.code||e.message);process.exit(1)})"`);
   assert.equal(egress.result.exit_code,0,egress.result.output); passed('project containers can reach the internet');
-  const output = async op => (await (await fetch(`${managerUrl}/v1/projects/101/output/${op}?offset=0`,{headers:{Authorization:'Bearer '+token}})).json()).result;
+  const output = async op => (await (await fetch(`${managerUrl}/v1/projects/101/output/${op}?offset=0`,{headers:managerHeaders()})).json()).result;
   const longOp = id(), longRun = manager('101','execute',{type:'command',command:'echo started; sleep 65; echo finished',timeout_ms:90000},1,longOp);
   const partial = await wait(async () => { const r = await output(longOp); return r?.data === 'started\n' && r; }, 'live output');
   assert.equal(partial.state,'running'); const long = await longRun; assert.equal(long.result.exit_code,0); assert.equal(long.result.output,'started\nfinished\n');
@@ -165,11 +182,18 @@ try {
   const software = await api('/api/environments/101/configure','POST',{operation_id:id(),generation:1,spec:{packages:['tree'],env:{GREETING:'hello'},
     setup_script:'mkdir -p "$HOME/.local/bin" && ln -sf /bin/echo "$HOME/.local/bin/greet"'}});
   assert.ok(['queued','building','ready'].includes(software.environment.computer.build.state),software.environment.computer.build.state);
-  const built = await wait(async () => {
-    const pc = (await api('/api/environments/101')).environment.computer;
-    return ['ready','failed','cancelled'].includes(pc.build?.state) ? pc : null;
-  }, 'precompiled image build');
-  assert.deepEqual([built.build.state,built.setup.mode,built.setup.exit_code],['ready','precompiled',0]);
+  // Package downloads can be silent between Docker build messages. Bound the whole
+  // operation, including the switch to the new image after the build reports ready.
+  let buildState;
+  const built = await wait(async signal => {
+    const { environment, observation } = await api('/api/environments/101', 'GET', undefined, signal);
+    const pc = environment.computer;
+    buildState = pc?.build?.state ?? observation.status;
+    if (['failed','cancelled'].includes(buildState)) return pc;
+    if (buildState !== 'ready') return null;
+    return pc.image === pc.build.image_id && pc.setup && observation.state === 'ready' ? pc : null;
+  }, () => `precompiled image build and activation (last state: ${buildState})`, 240_000);
+  assert.deepEqual([built.build.state,built.setup?.mode,built.setup?.exit_code],['ready','precompiled',0]);
   const tools = await run('101','tree --version >/dev/null && echo "$GREETING" && greet from-setup');
   assert.equal(tools.result.output,'hello\nfrom-setup\n',tools.result.output);
   const stats = (await api('/api/environments/101/stats')).stats;
@@ -194,11 +218,11 @@ try {
   const browser=await chromium.launch();
   try {
     const page=await browser.newPage({viewport:{width:1365,height:900},locale:'zh-CN'}); const errors=[];page.on('pageerror',e=>errors.push(e.message));
-    await page.goto(base); await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
-    await page.getByRole('button',{name:'项目',exact:true}).click();await page.locator('#rows .row').nth(1).waitFor();
+    await page.goto(base+'/#/projects'); await page.getByLabel('用户名',{exact:true}).fill('administrator');await page.getByLabel('密码',{exact:true}).fill(password);await page.getByRole('button',{name:'登录',exact:true}).click();
+    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('#rows .row').nth(1).waitFor();
     assert.equal(await page.locator('#rows .row').count(),2);await page.screenshot({path:'.tmp/project-env/admin-desktop.png',fullPage:true});
     await page.getByRole('button',{name:'退出登录',exact:true}).click();await page.getByLabel('用户名',{exact:true}).fill('member');await page.getByLabel('密码',{exact:true}).fill(memberPassword);await page.getByRole('button',{name:'登录',exact:true}).click();
-    await page.getByRole('button',{name:'项目',exact:true}).click();await page.locator('#rows .row').first().waitFor();assert.equal(await page.locator('#rows .row').count(),1);
+    await page.getByRole('heading',{name:'项目',exact:true}).waitFor();await page.locator('#rows .row').first().waitFor();assert.equal(await page.locator('#rows .row').count(),1);
     assert.ok((await page.locator('#rows').innerText()).includes('project-101'));assert.ok(!(await page.locator('#rows').innerText()).includes('project-202'));
     // Settings opens 基本与自动化; its category nav lists the 7 role-uniform project settings pages, so 运行环境 is one click away.
     await page.locator('#rows .row').first().getByRole('button',{name:'设置',exact:true}).click();
@@ -219,7 +243,7 @@ try {
     await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:'.tmp/project-env/project-mobile.png',fullPage:true});
     assert.deepEqual(errors,[]);passed('desktop and mobile environment page obey administrator scope');
   } finally {await browser.close();}
-  const removed=JSON.stringify({action:'deleted',installation:{account:{id:10}}});
+  const removed=JSON.stringify({action:'deleted',installation:{id:installationId,account:{id:10}}});
   const removal=await fetch('http://127.0.0.1:18881'+a.endpoints[0].webhook_path,{method:'POST',headers:{'X-GitHub-Event':'installation','X-GitHub-Delivery':id(),'X-Hub-Signature-256':'sha256='+createHmac('sha256',webhookSecret).update(removed).digest('hex')},body:removed});assert.equal(removal.status,200);
   await wait(async()=> (await manager('101')).state==='stopped'&&(await manager('202')).state==='stopped','uninstallation stop');
   assert.ok(docker(['volume','inspect',workVolume(c1)]));assert.ok(docker(['volume','inspect',workVolume(c2)]));passed('uninstallation stops environments and preserves volumes');
