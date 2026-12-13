@@ -462,7 +462,9 @@ export function getSkillCandidate(
 /** Events of one candidate, oldest first: the per-candidate audit trail of every transition. */
 export function listSkillCandidateEvents(store: Store, repositoryId: string, skillId: string, candidateId: string): SkillCandidateEvent[] {
   candidateRow(store, repositoryId, skillId, candidateId);
-  return store.all('SELECT * FROM skill_candidate_events WHERE candidate_id=? ORDER BY created_at ASC, id ASC', candidateId)
+  // `created_at` is millisecond ISO, so events written in the same millisecond tie on it; the
+  // random hex `id` is not insertion-ordered and would scramble them. `rowid` is.
+  return store.all('SELECT * FROM skill_candidate_events WHERE candidate_id=? ORDER BY created_at ASC, rowid ASC', candidateId)
     .map(row => ({
       id: String(row.id),
       candidate_id: String(row.candidate_id),
