@@ -102,6 +102,9 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
         const [row] = await sql<{ used: boolean }[]>`SELECT EXISTS (SELECT 1 FROM ${sql(table)}) AS used`;
         if (row?.used) throw new Error(`table ${table} already has rows: the import only fills an empty database`);
       }
+      const requiredJson = new Set((await sql`SELECT attrelid::regclass::text AS relation, attname FROM pg_attribute
+        WHERE attnotnull AND atttypid='jsonb'::regtype AND NOT attisdropped AND pg_table_is_visible(attrelid)`)
+        .map(row => row.relation + '.' + row.attname));
       const tables: TableReport[] = [];
       for (const { step, tables: converted } of read) {
         await step.start?.(sql, source);
@@ -112,8 +115,11 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
           function* batches() {
             for (const rows of table.batches ? table.batches() : [table.rows]) {
               for (const row of rows) {
-                for (const key of table.json ?? []) if (jsonNul(row[key]))
-                  throw new Error(`invalid JSON in ${table.table}.${key}: decoded NUL character`);
+                for (const key of table.json ?? []) {
+                  if (row[key] == null && requiredJson.has(table.table + '.' + key))
+                    throw new Error(`invalid JSON in ${table.table}.${key}: required value is null`);
+                  if (jsonNul(row[key])) throw new Error(`invalid JSON in ${table.table}.${key}: decoded NUL character`);
+                }
                 if ((written++) % stride === 0 && picked.length < sample) picked.push(row);
               }
               if (rows.length) yield rows;

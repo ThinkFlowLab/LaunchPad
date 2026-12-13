@@ -1,3 +1,5 @@
+import { digest } from '../../core/security.js';
+import { oldValue } from '../old-sql.js';
 import { restoreSequence } from './engine.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ImportedTable, ImportStep } from './control.js';
@@ -175,6 +177,33 @@ export const channelsImport: ImportStep = {
     });
   },
   async finish(sql, source) {
+    // jsonb can reorder the keys in a result. Reuse an outbox entry or a sibling callback only when
+    // its old digest proves it represents the exact task snapshot pending at cutover.
+    if (hasSourceTable(source, 'channel_task_results') && hasSourceTable(source, 'tasks')) {
+      const original = source.prepare('SELECT result FROM tasks WHERE id=?');
+      let after = '';
+      for (;;) {
+        const pending = await sql`SELECT t.id, t.status, t.result, t.error_code, r.revision
+          FROM (SELECT DISTINCT task_id FROM channel_task_results WHERE state='pending' AND task_id>${after}
+            ORDER BY task_id LIMIT 100) e JOIN tasks t ON t.id=e.task_id
+          LEFT JOIN task_records r ON r.task_id=t.id ORDER BY t.id`;
+        if (!pending.length) break;
+        for (const row of pending) {
+          after = String(row.id);
+          const before = original.get(after)?.result, current = oldValue(row.result);
+          if (before === current || before === undefined) continue;
+          const hash = (result: unknown) => digest(JSON.stringify([row.status, result, row.error_code, row.revision]));
+          const oldHash = hash(before), newHash = hash(current);
+          for (const prefix of ['task-result:', 'personal-task-result:', 'service-task-result:']) {
+            const base = prefix + after + ':';
+            await sql`UPDATE channel_outbox SET idempotency_key=${base + newHash} WHERE idempotency_key=${base + oldHash}`;
+            if (prefix === 'service-task-result:')
+              await sql`UPDATE channel_task_results SET snapshot_key=${base + newHash}
+                WHERE task_id=${after} AND snapshot_key=${base + oldHash}`;
+          }
+        }
+      }
+    }
     const resultCursor = hasSourceTable(source, 'channel_result_cursor')
       ? Number(source.prepare('SELECT sequence FROM channel_result_cursor WHERE id=1').get()?.sequence ?? 0) : 0;
     await sql`UPDATE channel_result_cursor SET sequence=${resultCursor} WHERE id=1`;

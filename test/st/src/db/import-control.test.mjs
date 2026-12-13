@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { digest } from '../../../../dist/core/security.js';
 import { DatabaseSync } from 'node:sqlite';
 import { Database } from '../../../../dist/db/database.js';
 import { loadMigrations, migrationsDir } from '../../../../dist/db/migrate.js';
@@ -536,6 +537,7 @@ test('role runtime import preserves sealed bytes and event IDs while retiring in
       fence TEXT,title TEXT,state TEXT,history TEXT,created_at INTEGER,updated_at INTEGER,error TEXT);
     CREATE TABLE service_harness_sessions(id TEXT PRIMARY KEY,service_role_id TEXT,turn_id TEXT,state TEXT,updated_at INTEGER);
     INSERT INTO service_harness_sessions VALUES('binding','assistant','turn','{}',123);
+    INSERT INTO service_harness_sessions VALUES('binding2','assistant','turn','{}',123);
     CREATE TABLE service_harness_events(id INTEGER PRIMARY KEY,session_id TEXT,type TEXT,payload TEXT,created_at INTEGER);
   `);
   const privateSession=JSON.stringify([{role:'assistant',content:'visible',reasoning_content:'PRIVATE_MIGRATION_FIELD'}]);
@@ -553,7 +555,7 @@ test('role runtime import preserves sealed bytes and event IDs while retiring in
   const tables = report.tables.filter(table => table.step === 'role-runtime');
   assert.deepEqual(tables.map(table=>[table.table,table.written,table.sampled]), [
     ['role_instances',2,2],['role_conversations',1,1],['role_conversation_turns',2,2],['role_conversation_events',1,1],
-    ['service_roles',1,1],['service_role_own_tasks',1,1],['service_harness_sessions',1,1],['service_harness_events',1,1],
+    ['service_roles',1,1],['service_role_own_tasks',1,1],['service_harness_sessions',2,2],['service_harness_events',1,1],
   ]);
   assert.deepEqual([...await db.sql`SELECT id,session FROM role_instances ORDER BY id`],[
     {id:'clean',session:cleanSession},{id:'dirty',session:'[{"role":"assistant","content":"visible"}]'},
@@ -971,4 +973,22 @@ test('missing startup markers and unexpected non-task skips cannot certify a con
     await assert.rejects(importControl(source, db), /incomplete identity import: users row pat/);
     assert.deepEqual([...await db.sql`SELECT key FROM settings`], []);
   } finally { sqlite.close(); }
+});
+
+test('a pending channel result keeps its outbox identity when jsonb reorders the task result', async t => {
+  const { source, db } = await setup(t);
+  const sqlite = new DatabaseSync(source);
+  const key = result => 'service-task-result:t-review:' + digest(JSON.stringify(['completed', result, null, 1]));
+  const result = '{"summary":"done","a":1}';
+  try {
+    sqlite.prepare("UPDATE tasks SET status='completed',result=?,error_code=NULL WHERE id='t-review'").run(result);
+    sqlite.prepare("UPDATE channel_outbox SET idempotency_key=? WHERE id='out-send'").run(key(result));
+    sqlite.prepare('UPDATE channel_task_results SET snapshot_key=? WHERE id=6').run(key(result));
+  } finally { sqlite.close(); }
+  await importControl(source, db, { steps: controlImportSteps });
+  const [task] = await db.sql`SELECT result FROM tasks WHERE id='t-review'`;
+  const current = key(JSON.stringify(task.result));
+  assert.notEqual(current, key(result));
+  assert.equal((await db.sql`SELECT id FROM channel_outbox WHERE idempotency_key=${current}`)[0].id, 'out-send');
+  assert.equal((await db.sql`SELECT snapshot_key FROM channel_task_results WHERE id=6`)[0].snapshot_key, current);
 });
