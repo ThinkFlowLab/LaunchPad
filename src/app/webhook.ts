@@ -42,8 +42,8 @@ async function revokeWebhookAuthority(store: Store, accountId: string, event: st
     const principals = (await store.pg.sql`SELECT DISTINCT principal_id FROM external_identities WHERE provider = 'github'
       AND external_actor = ${String(subject?.id || '')} AND status = 'active' ORDER BY principal_id`).map(row => String(row.principal_id));
     if (principals.length) await changeAuthority(store, principals, async sql => {
-      await sql`UPDATE scoped_grants SET expires_at = now() WHERE principal_id = ANY(${principals}::text[]) AND source = 'github_derived'
-        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`;
+      await sql`UPDATE scoped_grants SET expires_at = to_timestamp(0) WHERE principal_id = ANY(${principals}::text[]) AND source = 'github_derived'
+        AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > to_timestamp(0))`;
       await store.changes.changed('scoped_grants');
     });
   }
@@ -152,8 +152,6 @@ export async function acceptWebhook(
   // Control/installation events and unknown repositories remain visible only to the super administrator.
   const candidate = payload?.repository;
   const repoId = candidate && typeof candidate === 'object' ? String((candidate as Json).id || '') : '';
-  const project = status === 200 && !isInstallationControlEvent(event) ? store.directory.project(repoId) : undefined;
-  const owner = project?.account_id === accountId ? project : undefined;
   const action = typeof payload?.action === 'string' ? payload.action.slice(0, 100) : '';
   const kind = event === 'issues' ? 'issue' : event;
   const route = kind + (action ? `.${action}` : '');
@@ -164,12 +162,9 @@ export async function acceptWebhook(
   const accountRow = status === 200 ? endpoint : undefined;
   const accountScopeOwnerId = accountRow?.scope_owner_id ? String(accountRow.scope_owner_id) : null;
   const appControl = status === 200 && isInstallationControlEvent(event) && accountRow?.type === 'github_app';
-  // An accepted body goes to its own file before the row that points to it is written (#1403); the write waits for the
-  // disk off the event loop. A body the transaction below does not end up pointing to is removed again.
-  const body: StoredBody | null = status === 200 && !appControl && bytes.length > inlineDeliveryBytes
-    ? await writeDeliveryBody(store, owner?.id, id, bytes)
-    : null;
-
+  // File writes are idempotent across retries. Never remove a committed body on a later member-cache error.
+  const staged = new Map<string, StoredBody>();
+  let committed: StoredBody | null = null;
   try {
     // One transaction records the delivery (design/postgresql W5). Its receipt is the first write: of two receivers of
     // one delivery the second waits on the receipt's key until the first commits, then finds it and archives a
@@ -210,6 +205,15 @@ export async function acceptWebhook(
           if (binding) await writePolicy(store, sql, projectId, { enabled: 0 });
         }
       }
+      // The directory can lag a commit on another instance. Keep this binding stable through both inserts.
+      const [owner] = accepted && repoId && !isInstallationControlEvent(event)
+        ? await sql`SELECT id FROM repositories WHERE id=${repoId} AND account_id=${accountId} FOR SHARE` : [];
+      const projectId = owner ? String(owner.id) : null;
+      let body: StoredBody | null = null;
+      if (accepted && !appControl && bytes.length > inlineDeliveryBytes) {
+        body = staged.get(projectId ?? '') ?? await writeDeliveryBody(store, projectId, id, bytes);
+        staged.set(projectId ?? '', body);
+      }
       const shouldQueue = accepted && !duplicate && !appControl && !!payload && (!!owner || (!!repoId && event !== 'ping'));
       const response: Json = accepted
         ? { ok: true, record_id: id, duplicate, accepted: true, queued: shouldQueue, tasks_created: 0 }
@@ -226,7 +230,7 @@ export async function acceptWebhook(
         id,
         account_id: endpoint ? accountId : null,
         endpoint_id: endpoint ? endpointId : null,
-        repository_id: owner?.id ? String(owner.id) : null,
+        repository_id: projectId,
         delivery_id: deliveryId,
         event,
         route,
@@ -248,7 +252,7 @@ export async function acceptWebhook(
           deliveryRecordId: id,
           accountId,
           endpointId,
-          repositoryId: owner?.id ? String(owner.id) : null,
+          repositoryId: projectId,
           deliveryId,
           event,
           action,
@@ -257,14 +261,20 @@ export async function acceptWebhook(
       // A repository that left every installation is no longer checked, so its cached status would stay stale for good.
       if (accepted && (appControl || recorded)) await dropUninstalledIntegrations(store.pg.sql);
       const sync = accepted && !!payload && (appControl ? archived === 'archived' : recorded);
-      return { status, response, sync, duplicate, queued: shouldQueue, inboxRow };
+      return { status, response, sync, duplicate, queued: shouldQueue, inboxRow, body };
     });
+    committed = receipt.body;
     // The member caches the event concerns are checked again, once, by the receiver whose receipt was new.
     const memberSync = accepted && payload && !receipt.duplicate ? await markWebhookMemberCacheDirty(store, accountId, event, payload) : [];
     return { status: receipt.status, response: receipt.response, sync: receipt.sync, memberSync, queued: receipt.queued, inboxRow: receipt.inboxRow };
-  } catch (error) {
-    if (body) try { removeDeliveryBody(store, body.ref); } catch {}
-    throw error;
+  } finally {
+    for (const body of staged.values()) if (body !== committed) {
+      // A disconnect at COMMIT has an unknown outcome. Only unlink a confirmed orphan.
+      try {
+        if (!(await store.pg.sql`SELECT 1 FROM deliveries WHERE id=${id} AND payload_ref=${body.ref}`).length)
+          removeDeliveryBody(store, body.ref);
+      } catch { /* Leave uncertain files for the orphan sweep. */ }
+    }
   }
 }
 

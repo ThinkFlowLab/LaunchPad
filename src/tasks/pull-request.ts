@@ -30,6 +30,7 @@ export const isRequestedTask = (task: { kind?: unknown }) => ['task.request', 't
 export const workflowChanges = async (
   task: { repository_id?: unknown; kind?: unknown; object_number?: unknown; input?: unknown; summary?: unknown },
   store?: Store,
+  visited = new Set<string>(),
 ): Promise<boolean> => {
   try {
     // With a store, values kept as blobs (#1403) are read back; the changed files are a blob over 2 KiB.
@@ -51,13 +52,14 @@ export const workflowChanges = async (
             : null;
     if (store && repoId && prNumber != null && prNumber > 0) {
       const [owned] = await store.pg.sql`SELECT source_task_id FROM bot_pull_requests WHERE repository_id=${repoId} AND number=${prNumber}`;
-      if (owned?.source_task_id) {
+      if (owned?.source_task_id && !visited.has(String(owned.source_task_id))) {
+        visited.add(String(owned.source_task_id));
         try {
           const candidate = await readDevelopmentCandidate(store, String(owned.source_task_id), true);
           if (candidate && changedWorkflowPaths(candidate.files ?? [], candidate.snapshot_files ?? []).length) return true;
         } catch { /* ignore */ }
         const [sourceTask] = oldRows(await store.pg.sql`SELECT repository_id,kind,object_number,input,summary FROM tasks WHERE id=${String(owned.source_task_id)}`);
-        if (sourceTask && await workflowChanges(sourceTask, store)) return true;
+        if (sourceTask && await workflowChanges(sourceTask, store, visited)) return true;
       }
     }
     // 3. Explicit task contract scope / request / goal / summary references.

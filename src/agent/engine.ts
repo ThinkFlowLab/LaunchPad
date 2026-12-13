@@ -210,18 +210,21 @@ export class TaskEngine {
     const sql = this.store.pg.sql;
     const orphaned = await orphanedOwners(this.store, (await sql`SELECT DISTINCT owner FROM task_claims`).map(row => String(row.owner)));
     if (!startup && !orphaned.length) return;
-    const ids = (startup
-      ? await sql`SELECT id FROM tasks WHERE kind=ANY(${engineKindList}) AND status=ANY(${activeStatuses})
-          AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=tasks.id AND c.owner<>ALL(${orphaned}))`
-      : await sql`SELECT task_id AS id FROM task_claims WHERE owner=ANY(${orphaned})`).map(row => String(row.id));
-    // A process may have stopped between checkpoints; never charge its downtime as task runtime. At the start that is
-    // every open clock without a live claim, of any kind (one this engine does not run, too); later the released ones.
-    if (startup) await updateTasks(this.store, sql => sql`active_since IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=tasks.id AND c.owner<>ALL(${orphaned}))`, { active_since: null, runtime_complete: 0 });
-    else if (ids.length) await updateTasks(this.store, sql => sql`id=ANY(${ids}) AND active_since IS NOT NULL`, { active_since: null, runtime_complete: 0 });
-    if (ids.length) await updateTasks(this.store, sql => sql`id=ANY(${ids}) AND status=ANY(${activeStatuses})`, { status: 'queued', claim_token: null });
-    await sql`DELETE FROM task_claims WHERE owner=ANY(${orphaned})`;
-    await interruptRuns(this.store, startup ? undefined : ids);
+    // Claims lock the task before changing ownership. A conflicting recovery retries with a fresh snapshot.
+    await this.store.pg.serializable(async sql => {
+      const ids = (startup
+        ? await sql`SELECT id FROM tasks WHERE kind=ANY(${engineKindList}) AND status=ANY(${activeStatuses})
+            AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=tasks.id AND c.owner<>ALL(${orphaned})) ORDER BY id FOR UPDATE`
+        : await sql`SELECT t.id FROM tasks t JOIN task_claims c ON c.task_id=t.id WHERE c.owner=ANY(${orphaned}) ORDER BY t.id FOR UPDATE OF t,c`).map(row => String(row.id));
+      // A process may have stopped between checkpoints; never charge its downtime as task runtime. At the start that is
+      // every open clock without a live claim, of any kind (one this engine does not run, too); later the released ones.
+      if (startup) await updateTasks(this.store, sql => sql`active_since IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM task_claims c WHERE c.task_id=tasks.id AND c.owner<>ALL(${orphaned})) `, { active_since: null, runtime_complete: 0 });
+      else if (ids.length) await updateTasks(this.store, sql => sql`id=ANY(${ids}) AND active_since IS NOT NULL`, { active_since: null, runtime_complete: 0 });
+      if (ids.length) await updateTasks(this.store, sql => sql`id=ANY(${ids}) AND status=ANY(${activeStatuses})`, { status: 'queued', claim_token: null });
+      await sql`DELETE FROM task_claims WHERE owner=ANY(${orphaned})`;
+      await interruptRuns(this.store, startup ? undefined : ids);
+    });
   }
   /** Runs one tick after the one running now, if any; resolves when it has run. */
   tick(): Promise<void> {
@@ -333,6 +336,7 @@ export class TaskEngine {
       // A queued poll can finish after another caller already integrated/cancelled this intent.
       // Its old failure must not overwrite the new state or strand the replacement candidate.
       await this.store.pg.transaction(async sql => {
+        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:' + request.task_id},0))`;
         const [live] = await sql`SELECT state, expected_sha, error FROM task_merge_requests WHERE task_id=${String(request.task_id)} FOR UPDATE`;
         if (!live || live.state !== request.state || live.expected_sha !== request.expected_sha) return;
         const previous = live.error;

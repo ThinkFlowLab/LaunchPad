@@ -296,3 +296,24 @@ test('a failed first LISTEN releases all subscribers and cannot signal a replace
   await stop();
   assert.deepEqual(delivered, ['ready', 'current', 'stopped']);
 });
+
+test('a nested transaction cannot silently weaken serializability or discard its parent hooks', async t => {
+  for (const size of ['0', '1']) assert.throws(() => databaseConfigFromEnv('BOT', {
+    BOT_DATABASE_URL: 'postgres://x', BOT_DATABASE_POOL_MAX: size,
+  }), /at least 2/);
+  const { db } = await open(t), entered = Promise.withResolvers(), release = Promise.withResolvers(), events = [];
+  await db.transaction(async () => {
+    await assert.rejects(db.serializable(async () => {}), /serializable outer/);
+    const child = db.transaction(async () => {
+      await db.afterCommit(() => events.push('child'));
+      entered.resolve();
+      await release.promise;
+      throw new Error('rollback');
+    });
+    await entered.promise;
+    await db.afterCommit(() => events.push('parent'));
+    release.resolve();
+    await assert.rejects(child, /rollback/);
+  });
+  assert.deepEqual(events, ['parent']);
+});

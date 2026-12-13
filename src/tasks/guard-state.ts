@@ -100,7 +100,7 @@ export class GuardStates {
   /** The task's origin chain, read once while the task is held (task origins never change). */
   chain(taskId: string, read: () => Promise<Row[]>): Promise<Row[]> {
     const entry = this.entries.get(taskId);
-    if (!entry || !this.live) return read();
+    if (!entry || !this.live || this.store.pg.inTransaction) return read();
     // A failed read is not kept.
     return entry.chain ??= read().catch(error => { entry.chain = undefined; throw error; });
   }
@@ -151,6 +151,7 @@ export class GuardStates {
 
   /** The held entry of `taskId`, current; undefined when it is not held or nothing can be kept yet. */
   private async current(taskId: string): Promise<Entry | undefined> {
+    if (this.store.pg.inTransaction) return undefined;
     const entry = this.entries.get(taskId);
     if (!entry) return undefined;
     await this.listening;

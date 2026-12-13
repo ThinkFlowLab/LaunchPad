@@ -53,6 +53,7 @@ export function databaseConfigFromEnv(prefix: 'BOT' | 'MANAGER', env: NodeJS.Pro
     if (raw === undefined) return undefined;
     const parsed = Number(raw);
     if (!Number.isInteger(parsed) || parsed < 0) throw new Error(`${prefix}_DATABASE_${name} must be a non-negative integer`);
+    if (name === 'POOL_MAX' && parsed < 2) throw new Error(`${prefix}_DATABASE_POOL_MAX must be at least 2`);
     return parsed;
   };
   return {
@@ -81,6 +82,7 @@ type Hook = (() => unknown) & { gather?: { key: object; batch: unknown } };
 /** An item `beforeCommit` queued for `write`, which receives every item queued with it at once. */
 interface Pending { write: (items: unknown[]) => Promise<unknown>; item: unknown }
 interface TransactionState {
+  isolation: Isolation;
   saving?: boolean;
   sql: TransactionSql;
   /** Hooks of the transaction and of each open savepoint, innermost last. */
@@ -98,6 +100,8 @@ export function isRetryable(error: unknown): boolean {
 
 export class Database {
   readonly pool: Sql;
+  /** A dedicated non-recycling connection. Losing the backend also loses any session locks. */
+  readonly ownerSession: (lost: () => void) => Sql;
   /** Autocommit writes a transaction may wait for, such as indexing a file before saving its ref. */
   readonly independentSql: Sql;
   private readonly context = new AsyncLocalStorage<TransactionState>();
@@ -121,13 +125,20 @@ export class Database {
         TimeZone: 'UTC',
       },
     } satisfies postgres.Options<typeof types>;
+    this.ownerSession = lost => createPool(config.url, {
+      ...options, max: 1, max_lifetime: false, idle_timeout: 0, onclose: lost,
+    });
     this.pool = createPool(config.url, { ...options, max: config.max ?? 20 });
     // These writes must finish even when all the main pool's connections are waiting in transactions.
     this.independentSql = createPool(config.url, { ...options, max: 1 });
   }
 
   /** The connection of the caller's transaction, or the pool. */
-  get sql(): Queryable { return this.context.getStore()?.sql ?? this.pool; }
+  get sql(): Queryable {
+    const state = this.context.getStore();
+    if (state?.saving) throw new Error('await the nested transaction before using its parent connection');
+    return state?.sql ?? this.pool;
+  }
   get inTransaction(): boolean { return this.context.getStore() !== undefined; }
 
   /**
@@ -137,7 +148,11 @@ export class Database {
    */
   async transaction<T>(fn: (sql: TransactionSql) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     const outer = this.context.getStore();
-    if (outer) return this.savepoint(outer, fn);
+    if (outer) {
+      if (options.isolation === 'serializable' && outer.isolation !== 'serializable')
+        throw new Error('serializable transaction requires a serializable outer transaction');
+      return this.savepoint(outer, fn);
+    }
     const isolation = options.isolation ?? 'read committed';
     const retries = options.retries ?? (isolation === 'serializable' ? 5 : 2);
     const mode = `isolation level ${isolation}${options.readOnly ? ' read only' : ''}`;
@@ -145,7 +160,7 @@ export class Database {
       let hooks: Hook[] = [];
       try {
         const result = await this.pool.begin(mode, tx => {
-          const state: TransactionState = { sql: tx, hooks: [[]], pending: [[]], readOnly: !!options.readOnly };
+          const state: TransactionState = { sql: tx, isolation, hooks: [[]], pending: [[]], readOnly: !!options.readOnly };
           return this.context.run(state, async () => {
             if (!options.readOnly) for (const hook of this.beginHooks) await hook(tx);
             const value = await fn(tx);
@@ -232,18 +247,14 @@ export class Database {
     if (outer.saving) throw new Error('overlapping sibling savepoints: await the previous nested transaction first');
     outer.saving = true;
     const hooks: Hook[] = [], pending: Pending[] = [];
-    outer.hooks.push(hooks);
-    outer.pending.push(pending);
     try {
-      const result = await outer.sql.savepoint(sp => this.context.run({ ...outer, sql: sp, saving: false }, () => fn(sp)));
-      outer.hooks.pop(); outer.pending.pop();
+      // An asynchronous sibling using the parent context must not put its hooks in this savepoint.
+      const result = await outer.sql.savepoint(sp => this.context.run({
+        ...outer, sql: sp, saving: false, hooks: [...outer.hooks, hooks], pending: [...outer.pending, pending],
+      }, () => fn(sp)));
       outer.hooks.at(-1)!.push(...hooks);
       outer.pending.at(-1)!.push(...pending);
       return result as T;
-    } catch (error) {
-      // The savepoint rolled back, and with it whatever its hooks were meant to follow and what it queued.
-      outer.hooks.pop(); outer.pending.pop();
-      throw error;
     } finally { outer.saving = false; }
   }
 

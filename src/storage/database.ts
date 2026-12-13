@@ -9,7 +9,7 @@ import { releaseIdleDrafts } from '../releases/storage.js';
 import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
 import { guardStates } from '../tasks/guard-state.js';
 import { DiskGuard } from './disk.js';
-import { SecretBox, randomId } from '../core/security.js';
+import { SecretBox, randomId, fail } from '../core/security.js';
 import { retireLegacyTasks } from '../dispatch/migration.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { settleManagementState } from '../management/storage.js';
@@ -72,7 +72,7 @@ export class Store {
   readonly skillStoreDir: string;
   // Free space of the disk the data directory is on (#671); null for an in-memory store.
   readonly disk: DiskGuard | null;
-  private readonly authorizationGuard = new AsyncLocalStorage<{ check: () => void; principal?: string }>();
+  private readonly authorizationGuard = new AsyncLocalStorage<{ check: () => void; principal?: string; session?: string }>();
   private closed = false;
   private stopConfigurationListener?: () => Promise<void>;
   private drained: Promise<void> | undefined;
@@ -182,16 +182,32 @@ export class Store {
    * (it waits for them), and reloads the identity directory if the row is newer than the directory (another process
    * revoked, its notification not yet heard).
    */
-  withAuthorizationGuard<T>(guard: () => void, fn: () => T, principal?: string): T { return this.authorizationGuard.run({ check: guard, principal }, fn); }
+  withAuthorizationGuard<T>(guard: () => void, fn: () => T, principal?: string, session?: string): T {
+    return this.authorizationGuard.run({ check: guard, principal, session }, fn);
+  }
   withoutAuthorizationGuard<T>(fn: () => T): T { return this.authorizationGuard.exit(fn); }
   checkAuthorization(): void { this.authorizationGuard.getStore()?.check(); }
   private async fenceAuthorization(sql: TransactionSql): Promise<void> {
     const guard = this.authorizationGuard.getStore();
     if (!guard) return;
     if (guard.principal) {
-      const [row] = await sql`SELECT authorization_revision, active FROM principals WHERE id = ${guard.principal} FOR SHARE`;
-      const known = this.directory.principal(guard.principal);
-      if (!row || !known || Number(row.authorization_revision) !== known.authorization_revision || row.active !== known.active) await this.directory.refresh();
+      // A delegation becomes unusable when its grantor loses authority, even if the recipient did not change.
+      const principals = await sql`WITH RECURSIVE authority(id) AS (
+        SELECT ${guard.principal}::text UNION
+        SELECT g.grantor_id FROM scoped_grants g JOIN authority a ON g.principal_id=a.id
+        WHERE g.policy='project_delegation' AND g.revoked_at IS NULL AND g.grantor_id IS NOT NULL
+      ) SELECT p.id,p.authorization_revision,p.active,p.user_id FROM principals p JOIN authority a ON p.id=a.id ORDER BY p.id FOR SHARE OF p`;
+      const actor = principals.find(row => row.id === guard.principal);
+      if (!actor?.active) return fail(401, 'login_required');
+      if (guard.session) {
+        const [session] = await sql`SELECT tenant_id FROM sessions WHERE token_hash=${guard.session}
+          AND user_id=${actor.user_id} AND expires_at>clock_timestamp() FOR SHARE`;
+        if (!session || session.tenant_id !== this.directory.session(guard.session)?.tenant_id) return fail(401, 'login_required');
+      }
+      if (principals.some(row => {
+        const known = this.directory.principal(String(row.id));
+        return !known || Number(row.authorization_revision) !== known.authorization_revision || row.active !== known.active;
+      })) await this.directory.refresh();
     }
     guard.check();
   }

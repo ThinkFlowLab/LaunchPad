@@ -95,3 +95,21 @@ test('a task\'s timeline becomes visible in id order, so a reader following its 
   assert.ok(a < b);
   assert.deepEqual((await store.pg.sql`SELECT data FROM task_history WHERE task_id = 'timeline' AND type = 'note' ORDER BY id`).map(row => row.data), ['{"n":1}', '{"n":2}']);
 });
+
+test('owner acquisition can retry before running but cannot resume after losing its session', async () => {
+  const instance = engineInstance({}), events = [];
+  const db = { ownerSession(onclose) {
+    const initial = events.length === 0;
+    const session = async () => { if (initial) throw new Error('acquisition failed'); };
+    session.end = async () => { events.push('closed'); onclose(); };
+    db.disconnect = onclose;
+    return session;
+  } };
+  await assert.rejects(instance.start(db), /acquisition failed/);
+  assert.deepEqual(events, ['closed']);
+  await instance.start(db, () => events.push('lost'));
+  db.disconnect();
+  await assert.rejects(instance.start(db), /engine_owner_lock_lost/);
+  await instance.stop();
+  assert.deepEqual(events, ['closed', 'lost', 'closed']);
+});

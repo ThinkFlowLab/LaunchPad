@@ -55,7 +55,11 @@ const database = new Database(databaseConfigFromEnv('BOT'));
 await migrate(database.pool, loadMigrations(migrationsDir('control')), line => console.log(line));
 const store = await Store.open(databasePath, readFileSync(keyFile), { database });
 // The owner lock protects all open trajectory files, including those from assistants and dispatch.
-await engineInstance(store).start(database);
+await engineInstance(store).start(database, () => {
+  // Another process may already be recovering our work. Do not keep writing without the owner lock.
+  console.error('[engine] PostgreSQL owner connection lost, stopping');
+  process.exit(1);
+});
 // Safe shutdown (#1463): this process starts unpaused and reads pause requests from the deploy's CLI and the admin API.
 await safeShutdown.attach(store);
 const githubLogin = new GitHubLogin(store, {

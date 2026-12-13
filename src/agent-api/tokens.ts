@@ -128,7 +128,7 @@ async function recheckAuthenticated(store: Store): Promise<void> {
   const authenticated = idsOf(authenticatedTokens, store), revoked = revokedIds(store);
   const ids = [...authenticated].filter(id => !revoked.has(id));
   if (!ids.length) return;
-  const present = new Set((await store.pg.sql`SELECT id FROM agent_api_tokens WHERE id = ANY(${ids}::text[])`).map(row => String(row.id)));
+  const present = new Set((await store.pg.sql`SELECT id FROM agent_api_tokens WHERE id = ANY(${ids}::text[]) AND revoked_at IS NULL`).map(row => String(row.id)));
   for (const id of ids) if (!present.has(id)) { revoked.add(id); authenticated.delete(id); }
 }
 

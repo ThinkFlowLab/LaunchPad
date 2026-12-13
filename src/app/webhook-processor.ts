@@ -508,16 +508,12 @@ export class WebhookProcessor {
     this.wake();
   }
 
-  /**
-   * Requeues deliveries left in 'processing' after an unclean process stop so no accepted webhook is lost. The control
-   * plane is the inbox's only consumer, so at its start every claim belongs to a process that is gone; their leases
-   * would otherwise hold each queue until they expire.
-   */
+  /** Only abandoned or expired leases are recoverable. Another process may still be processing the head. */
   async recoverInterrupted(): Promise<number> {
     if (this.stopped) return 0;
     const own = [...this.activeItems.values()].map(({ item }) => String(item.lease));
     const recovered = (await this.store.pg.sql`UPDATE webhook_inbox SET state='pending', next_attempt_at=0, lease=NULL, lease_until=0, updated_at=${this.now()}
-      WHERE state='processing' AND (lease IS NULL OR lease <> ALL(${own}::text[]))`).count;
+      WHERE state='processing' AND (lease IS NULL OR (lease_until <= ${this.now()} AND lease <> ALL(${own}::text[])))`).count;
     if (recovered > 0) this.log(`recovered ${recovered} interrupted webhook delivery(s) to pending`);
     return recovered;
   }

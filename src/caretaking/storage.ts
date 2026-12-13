@@ -10,7 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
+  linkSync,
   rmdirSync,
   rmSync,
   writeSync,
@@ -166,7 +166,7 @@ function writeAll(fd: number, data: Buffer): void {
 
 /**
  * Atomically writes an immutable payload file once:
- * 0o600 temp file -> writeAll -> fdatasyncSync -> close -> atomic renameSync (refuses overwriting existing target).
+ * 0o600 temp file -> writeAll -> fdatasyncSync -> close -> atomic hard link (refuses overwriting an existing target).
  */
 function writeImmutableFile(target: string, data: Buffer): { bytes: number; sha256: string } {
   const sha256 = createHash('sha256').update(data).digest('hex');
@@ -184,14 +184,13 @@ function writeImmutableFile(target: string, data: Buffer): { bytes: number; sha2
   }
   closeSync(fd);
   try {
-    if (existsSync(target)) {
-      rmSync(temporary, { force: true });
-      return fail(409, 'caretaking_payload_exists');
-    }
-    renameSync(temporary, target);
+    // A rename can replace another writer's committed revision between existsSync and rename.
+    linkSync(temporary, target);
   } catch (error) {
-    rmSync(temporary, { force: true });
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return fail(409, 'caretaking_payload_exists');
     throw error;
+  } finally {
+    rmSync(temporary, { force: true });
   }
   return { bytes: data.length, sha256 };
 }
@@ -1280,7 +1279,11 @@ export async function updateCaretakingGoalDefinition(
     });
     return { goal, definition: written.sanitized };
   } catch (error) {
-    try { removeFileBestEffort(written.path); } catch { /* orphan sweep cleans it */ }
+    // The commit acknowledgement may have been lost. Never unlink a file the database still references.
+    try {
+      if (!(await store.pg.sql`SELECT 1 FROM project_caretaking_goals WHERE id=${goalId} AND payload_path=${written.relpath}`).length)
+        removeFileBestEffort(written.path);
+    } catch { /* orphan sweep cleans it */ }
     throw error;
   }
 }
@@ -1493,7 +1496,11 @@ export async function mutateCaretakingGoalLink(
     });
     return { goal, definition: written.sanitized, links: (await listGoalLinks(store, repositoryId, goalId)) };
   } catch (error) {
-    try { removeFileBestEffort(written.path); } catch { /* orphan sweep cleans it */ }
+    // The commit acknowledgement may have been lost. Never unlink a file the database still references.
+    try {
+      if (!(await store.pg.sql`SELECT 1 FROM project_caretaking_goals WHERE id=${goalId} AND payload_path=${written.relpath}`).length)
+        removeFileBestEffort(written.path);
+    } catch { /* orphan sweep cleans it */ }
     throw error;
   }
 }

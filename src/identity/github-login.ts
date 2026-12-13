@@ -61,11 +61,13 @@ function readStoredConfiguration(store: Store): { value: string; config: Configu
  * Sign-in steps in flight commit first; any that start later see the new configuration and fail (GitHubLogin.fence).
  */
 async function saveConfiguration(store: Store, config: Configuration, actor: string | null, credentialsChanged: boolean): Promise<void> {
-  const known = store.directory.allIdentities().filter(i => i.provider === 'github' && i.status !== 'revoked').map(i => i.principal_id);
-  await changeAuthority(store, known, async sql => {
+  await store.pg.transaction(async sql => {
     await sql`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
-    await store.settings.set(key, store.secrets.seal(config, key), actor);
-    await invalidateGithubLogins(store, sql, credentialsChanged);
+    const identities = await sql`SELECT DISTINCT principal_id FROM external_identities WHERE provider='github' AND status<>'revoked' ORDER BY principal_id`;
+    await changeAuthority(store, identities.map(row => String(row.principal_id)), async tx => {
+      await store.settings.set(key, store.secrets.seal(config, key), actor);
+      await invalidateGithubLogins(store, tx, credentialsChanged);
+    });
   });
 }
 

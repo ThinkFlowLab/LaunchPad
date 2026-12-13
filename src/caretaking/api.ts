@@ -607,7 +607,7 @@ export async function overviewApi(
       }
 
       if (hasStatus) {
-        goalRow = (await updateCaretakingGoalStatus(store, repoId, goalId, actorId, String(input.status) as CaretakingGoalStatus));
+        goalRow = (await updateCaretakingGoalStatus(store, repoId, goalId, actorId, String(input.status) as CaretakingGoalStatus, expectedRevision));
       }
       if (!definition) {
         definition = readGoalDefinitionPayload(store, goalRow.payload_path, goalRow.payload_sha256);

@@ -133,7 +133,10 @@ export async function touchRunToken(s: Store, id: string, ttlMs = 15 * 60_000, a
   const [found] = await s.pg.sql`SELECT revoked_at, expires_at FROM role_run_tokens WHERE id = ${id}`, row = found ? oldRow(found) : undefined;
   if (!row || row.revoked_at !== null || Number(row.expires_at) <= at) return false;
   if (at + ttlMs - Number(row.expires_at) < minExtendMs) return true;
-  return (await s.pg.sql`UPDATE role_run_tokens SET expires_at = ${new Date(at + ttlMs)} WHERE id = ${id} AND revoked_at IS NULL AND expires_at > ${new Date(at)}`).count > 0;
+  const touched = await s.pg.sql`UPDATE role_run_tokens SET expires_at = greatest(expires_at, ${new Date(at + ttlMs)})
+    WHERE id = ${id} AND revoked_at IS NULL AND expires_at > ${new Date(at)} RETURNING task_id`;
+  if (touched.length) await guardChanged(s, [String(touched[0]!.task_id)]);
+  return touched.count > 0;
 }
 export async function revokeRunTokens(s: Store, runId: string, reason: string, at = Date.now()) {
   const revoked = await s.pg.sql`UPDATE role_run_tokens SET revoked_at = ${new Date(at)}, revoke_reason = ${reason} WHERE run_id = ${runId} AND revoked_at IS NULL RETURNING task_id`;

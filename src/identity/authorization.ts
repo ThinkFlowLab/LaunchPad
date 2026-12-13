@@ -34,10 +34,10 @@ interface Trust {
  * Each successful check is remembered; once the principal's revision moves (it lost some authority), the next guard
  * replays them, so the request stops only if something it relied on is gone. Background actors keep the revision fence.
  */
-interface Reliance { revision: number; platform: boolean; checks: Map<string, () => void> }
+interface Reliance { directoryRevision: number; revision: number; platform: boolean; checks: Map<string, () => void> }
 const issued = new WeakMap<ActorContext, Trust>();
 // A derived console actor records its own checks; its parent's are replayed through `parent`.
-const derivedReliance = (trust: Trust): Pick<Trust, 'reliance'> => trust.reliance ? { reliance: { revision: trust.reliance.revision, platform: false, checks: new Map() } } : {};
+const derivedReliance = (trust: Trust): Pick<Trust, 'reliance'> => trust.reliance ? { reliance: { directoryRevision: trust.reliance.directoryRevision, revision: trust.reliance.revision, platform: false, checks: new Map() } } : {};
 /** Trusted background work can attenuate authority; this never creates or expands a grant. */
 export function narrowActor(actor: ActorContext, capabilities: string[]): ActorContext {
   assertCurrent(actor);
@@ -195,7 +195,7 @@ export function resolveActor(store: Store, sessionRef: string, options: { channe
   const actor: ActorContext = { principal_id: principal.id, tenant_id: tenant, ...(options.project_id ? { project_id: options.project_id } : {}),
     channel: options.channel || 'web', capabilities: [...new Set(scopes.flatMap(g => g.capabilities))], authorization_revision: revision(store, principal.id), request_id: randomId() };
   issued.set(actor, { store, session: digest(sessionRef),
-    reliance: { revision: actor.authorization_revision, platform: scopes.some(g => g.scope === 'platform'), checks: new Map() } });
+    reliance: { directoryRevision: directory.revision, revision: actor.authorization_revision, platform: scopes.some(g => g.scope === 'platform'), checks: new Map() } });
   return Object.freeze(actor);
 }
 export function assertCurrent(actor: ActorContext): void {
@@ -214,11 +214,12 @@ export function assertCurrent(actor: ActorContext): void {
   if (principal?.kind === 'service' && (!principal.maintenance || principal.project_id !== null && !inProject(store, principal.project_id, principal.tenant_id))) fail(403, 'service_paused');
   const session = trusted.session ? store.directory.session(trusted.session) : undefined;
   if (trusted.session && !(session && session.expires_at > Date.now())) fail(401, 'login_required');
-  if (reliance && reliance.revision !== current) {
+  if (reliance && (reliance.revision !== current || reliance.directoryRevision !== store.directory.revision)) {
     // Legacy console code branches on the role read when the request began, so losing the platform role ends the request.
     if (reliance.platform && !activeScopes(store, actor.principal_id).some(g => g.scope === 'platform')) fail(403, 'capability_forbidden');
     for (const check of reliance.checks.values()) check();
     reliance.revision = current;
+    reliance.directoryRevision = store.directory.revision;
   }
 }
 // Whether the project still belongs to the tenant (a project without a tenant belongs to none).

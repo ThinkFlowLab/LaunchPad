@@ -89,8 +89,13 @@ export async function identityApi(store: Store, user: Actor, token: string, meth
     if (tenant !== null && !scopes.some(s => s.state === 'active' && (s.scope === 'platform' || s.tenant_id === tenant))) return fail(403, 'tenant_forbidden');
     if (tenant && !store.directory.tenant(tenant)) return fail(404, 'tenant_not_found');
     store.checkAuthorization();
-    await store.pg.sql`UPDATE sessions SET tenant_id = ${tenant} WHERE token_hash = ${digest(token)}`;
-    await store.changes.changed('sessions');
+    await store.pg.transaction(async sql => {
+      if (tenant !== null && !listEffectiveScopes(store, context.principal_id).some(s => s.state === 'active' && (s.scope === 'platform' || s.tenant_id === tenant)))
+        return fail(403, 'tenant_forbidden');
+      if (!(await sql`UPDATE sessions SET tenant_id = ${tenant} WHERE token_hash = ${digest(token)} AND expires_at>clock_timestamp()`).count)
+        return fail(401, 'login_required');
+      await store.changes.changed('sessions');
+    });
     store.audit(user.id, 'tenant.selected', tenant || 'platform'); return { ok: true };
   }
   const unlink = /^\/api\/identity\/bindings\/([^/]+)$/.exec(path);

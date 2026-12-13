@@ -444,7 +444,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       try {
         const result = await githubIdentity.callback(browserToken(req), url.searchParams.get('state') || '', url.searchParams.get('code') || '', sessionToken(req));
         if (githubLogin.identity !== githubIdentity) return fail(409, 'github_login_configuration_changed');
-        const credentials = await createSession(store, result.principal_id, result.identity_id);
+        const credentials = await githubIdentity.issueSession(result.principal_id, result.identity_id);
         const channelBinding = await channels.bindings.githubAuthenticated(url.searchParams.get('state') || '', credentials.token);
         if (result.setup_state) await installationSetup.bindIdentity(result.setup_state, githubIdentity.sessionReference(credentials.token));
         res.setHeader('Set-Cookie', [cookie(req, credentials.token), browserCookie(req, '')]); res.writeHead(303, { Location: channelBinding ? '/?github_auth=1#/identity/feishu' : '/?github_auth=1#/identity' }); res.end();
@@ -508,7 +508,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       uploadGuard();
       req.setTimeout(0);
       res.setTimeout(0);
-      const uploaded = await store.withAuthorizationGuard(uploadGuard, () => projectTools.handleUpload(uploadActor, uploadRepoId, url, req), uploadContext.principal_id);
+      const uploaded = await store.withAuthorizationGuard(uploadGuard, () => projectTools.handleUpload(uploadActor, uploadRepoId, url, req), uploadContext.principal_id, digest(sessionToken(req)));
       void options.projects?.reconcile().catch(() => {});
       respond(res, 201, uploaded);
       return;
@@ -688,17 +688,21 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     // Writes are decided against the stored grants (#708): only a principal whose GitHub proof lapsed verifies, once, joining
     // a check already in flight. Everyone else's write sends nothing to GitHub.
     if (mutation && githubIdentity && await githubIdentity.renewIfLapsed(user.id)) user = actor(store, req);
-    const current = user, context = current.context!;
+    const current = user, context = current.context!, sessionHash = digest(sessionToken(req));
     if (path.startsWith('/api/channels/')) {
-      const result = await consolidationApi.channelApi(context, method, url, input) ?? await channelApi.api(context, method, url, input);
+      const result = await store.withAuthorizationGuard(() => assertCurrent(context), async () =>
+        await consolidationApi.channelApi(context, method, url, input) ?? await channelApi.api(context, method, url, input),
+        context.principal_id, sessionHash);
       if (mutation && options.channels?.longConnections !== false) await channelConnections.reconcile();
       respond(res, method === 'POST' ? 201 : 200, result); return;
     }
     if(path.startsWith('/api/management/')){
       if(method==='POST'&&path==='/api/management/commands'&&input.operation==='board.extension.run')res.setTimeout(960_000);
       const managementActor=resolveActor(store,sessionToken(req),{channel:path.includes('/conversations')?'web':'api'});
-      if(method==='GET'&&url.searchParams.get('stream')==='1')await managementApi.stream(managementActor,url,res);
-      else respond(res,method==='POST'?201:200,(await managementApi.api(managementActor,method,url,input))!);
+      await store.withAuthorizationGuard(() => assertCurrent(managementActor), async () => {
+        if(method==='GET'&&url.searchParams.get('stream')==='1')await managementApi.stream(managementActor,url,res);
+        else respond(res,method==='POST'?201:200,(await managementApi.api(managementActor,method,url,input))!);
+      }, managementActor.principal_id, sessionHash);
       return;
     }
     let resourceProject = /^\/api\/repositories\/([^/]+)/.exec(path)?.[1];
@@ -729,7 +733,8 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       boards: options.boards,
       onSwitched: (ids: string[]) => { for (const id of ids) githubLogin.identity?.scheduleRepositoryMemberSync(id); },
     };
-    const agentTokensRes = await agentTokensConsoleApi(store, current, method, url, input, agentApiOrigin(req));
+    const agentTokensRes = await store.withAuthorizationGuard(guard,
+      () => agentTokensConsoleApi(store, current, method, url, input, agentApiOrigin(req)), context.principal_id, sessionHash);
     if (agentTokensRes) {
       if (agentTokensRes.headers) {
         for (const [k, v] of Object.entries(agentTokensRes.headers)) res.setHeader(k, v);
@@ -798,7 +803,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
       ?? await models(store, user, method, url, input)
       ?? await taskChecksApi(store, user, method, url, options.githubUrl)
       ?? (method === 'GET' ? await costsApi(store, user, url) ?? await queriesAsync(store, user, url) : undefined),
-    context.principal_id);
+    context.principal_id, sessionHash);
     if (!result) return fail(404, 'not_found');
     // List visibility, board publication/configuration, account switching, skill library metadata and notes never change the desired state of a project computer.
     const consoleOnly = /^\/api\/installations\/[1-9]\d*(?:\/(?:restore|board))?$/.test(path) || /^\/api\/repositories\/[^/]+\/(?:account|board|overview|pr-metrics|ssh-targets|secrets|notes|knowledge-files|knowledge-directories|memory-consolidation|releases|skills|node|roles\/(?:resolve|probe-model))(?:\/.*)?$/.test(path);

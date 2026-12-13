@@ -269,3 +269,26 @@ test('two groups each run their own timers by their own assistant and answer in 
   assert.deepEqual([kept.cron, kept.revision], ['0 9 * * *', morning.revision]);
   await until(() => cards(f, second).find(c => c.includes('已改到 10:00')));
 });
+
+test('two writers cannot both update one schedule revision, and a live owner blocks a second run', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f);
+  const { id, revision } = (await timer(f.admin, chat)).value.schedule;
+  const path = '/api/channels/schedules/' + id;
+  const raced = await Promise.all([true, false].map(enabled => f.admin(path, 'PATCH', { expected_revision: revision, enabled })));
+  assert.deepEqual(raced.map(r => r.status).sort(), [200, 409]);
+  assert.equal(raced.find(r => r.status === 409).value.error, 'channel_schedule_revision_conflict');
+  const gate = Promise.withResolvers(), schedules = f.service.schedules;
+  const previous = schedules.execute;
+  schedules.execute = async (_row, run) => { await gate.promise; await schedules.finish(run, 'silent', null); };
+  try {
+    const results = await Promise.all([1, 2].map(() => f.admin(path + '/run', 'POST', {})));
+    assert.deepEqual(results.map(r => r.status).sort(), [201, 409]);
+    assert.equal(results.find(r => r.status === 409).value.error, 'channel_schedule_running');
+    await schedules.recover();
+    assert.deepEqual((await runs(f, id)).map(row => row.state), ['running']);
+  } finally {
+    gate.resolve();
+    await schedules.drain();
+    schedules.execute = previous;
+  }
+});

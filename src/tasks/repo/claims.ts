@@ -12,26 +12,47 @@ const lockKey = (id: string) => 'engine:' + id;
 
 export class EngineInstance {
   readonly id = randomId();
-  private session: Awaited<ReturnType<Database['pool']['reserve']>> | undefined;
-  private starting: Promise<void> | undefined;
+  private session?: Database['pool'];
+  private starting?: Promise<void>;
+  private lost = false;
+  private onLost?: () => void;
 
-  /** Takes the instance's lock; claims taken before it is held would look orphaned to other instances. */
-  start(db: Database): Promise<void> {
-    return this.starting ??= (async () => {
-      const session = await db.pool.reserve();
-      await session`SELECT pg_advisory_lock(hashtextextended(${lockKey(this.id)}, 0))`;
-      this.session = session;
-    })();
+  /** An owner cannot safely reacquire its lock: peers may already have interrupted its claims. */
+  start(db: Database, onLost?: () => void): Promise<void> {
+    if (this.lost) return Promise.reject(new Error('engine_owner_lock_lost'));
+    if (onLost) this.onLost = onLost;
+    return this.starting ??= this.acquire(db).catch(error => {
+      this.starting = undefined;
+      throw error;
+    });
   }
 
-  /** Lets the lock go: what this instance still claims is orphaned from now on. */
+  private async acquire(db: Database): Promise<void> {
+    let disconnected = false;
+    const session = db.ownerSession(() => {
+      disconnected = true;
+      if (this.session !== session) return;
+      this.lost = true;
+      this.onLost?.();
+    });
+    try {
+      await session`SELECT pg_advisory_lock(hashtextextended(${lockKey(this.id)}, 0))`;
+      if (disconnected) throw new Error('engine_owner_lock_lost');
+      this.session = session;
+    } catch (error) {
+      await session.end({ timeout: 1 }).catch(() => {});
+      throw error;
+    }
+  }
+
+  /** Closing the dedicated backend releases all session locks without returning it to a shared pool. */
   async stop(): Promise<void> {
     await this.starting?.catch(() => {});
     const session = this.session;
-    this.session = undefined; this.starting = undefined;
-    if (!session) return;
-    try { await session`SELECT pg_advisory_unlock_all()`; } catch { /* the connection is gone, and its lock with it */ }
-    session.release();
+    this.session = undefined;
+    this.starting = undefined;
+    this.onLost = undefined;
+    await session?.end({ timeout: 1 });
   }
 }
 

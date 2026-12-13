@@ -1,3 +1,4 @@
+import { engineInstance, orphanedOwners } from '../tasks/repo/claims.js';
 import { safeShutdown } from '../maintenance/safe-shutdown.js';
 import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
@@ -73,7 +74,10 @@ export class ChannelSchedules {
   }
   /** At start: a restarted process cannot resume a model turn, so the run is recorded as interrupted and never replayed. */
   async recover(): Promise<void> {
-    await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error='channel_schedule_interrupted',updated_at=? WHERE state='running'", this.clock());
+    const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_schedule_runs WHERE state='running' AND engine_owner IS NOT NULL`;
+    const dead = await orphanedOwners(this.store, claims.map(row => String(row.engine_owner)));
+    await this.store.pg.sql`UPDATE channel_schedule_runs SET state='failed',error='channel_schedule_interrupted',updated_at=${this.clock()}
+      WHERE state='running' AND (engine_owner IS NULL OR engine_owner=ANY(${dead}::text[]))`;
   }
   close(): void { this.stopped = true; }
   async drain(): Promise<void> { await Promise.allSettled([...this.running.values()]); }
@@ -185,11 +189,12 @@ export class ChannelSchedules {
     const spec = Object.keys(input).some(key => ['name', 'prompt', 'timezone', 'cron', 'interval_minutes'].includes(key)) ? this.spec(input) : undefined;
     // A new rhythm starts counting from this save; a resumed timer continues from now, never from missed occurrences.
     const row: Row = spec ? { ...old, ...spec, start_at: now } : old;
-    await channelRun(this.store, `UPDATE channel_schedules SET name=?,prompt=?,timezone=?,cron=?,interval_ms=?,start_at=?,state=?,reason=?,revision=revision+1,next_at=?,updated_at=? WHERE id=?`,
+    const updated = await channelRun(this.store, `UPDATE channel_schedules SET name=?,prompt=?,timezone=?,cron=?,interval_ms=?,start_at=?,state=?,reason=?,revision=revision+1,next_at=?,updated_at=? WHERE id=? AND revision=? AND state<>'deleted' RETURNING *`,
       row.name, spec ? this.store.secrets.seal({ prompt: spec.prompt }, 'channel-schedule:' + id) : old.prompt, row.timezone, row.cron ?? null, row.interval_ms ?? null, row.start_at,
-      enabled ? 'active' : 'paused', enabled ? null : old.state === 'active' ? 'user_paused' : old.reason, enabled ? this.next(row, now) : null, now, id);
+      enabled ? 'active' : 'paused', enabled ? null : old.state === 'active' ? 'user_paused' : old.reason, enabled ? this.next(row, now) : null, now, id, old.revision);
+    if (!updated.changes) return fail(409, 'channel_schedule_revision_conflict');
     this.store.audit(by, 'channel.schedule.' + (spec ? 'updated' : enabled ? 'resumed' : 'paused'), id, chat.id);
-    return this.schedule(id);
+    return updated.rows[0]!;
   }
   async remove(actor: ActorContext, id: string, input: Json): Promise<Json> {
     fields(input, ['expected_revision']);
@@ -199,7 +204,8 @@ export class ChannelSchedules {
     return { id, state: 'deleted' };
   }
   private async drop(old: Row, by: string): Promise<void> {
-    await channelRun(this.store, "UPDATE channel_schedules SET state='deleted',next_at=NULL,revision=revision+1,updated_at=? WHERE id=?", this.clock(), old.id);
+    const result = await channelRun(this.store, "UPDATE channel_schedules SET state='deleted',next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND state<>'deleted'", this.clock(), old.id, old.revision);
+    if (!result.changes) fail(409, 'channel_schedule_revision_conflict');
     this.store.audit(by, 'channel.schedule.deleted', old.id, old.chat_id);
   }
 
@@ -281,18 +287,28 @@ export class ChannelSchedules {
   async runNow(actor: ActorContext, id: string, input: Json): Promise<Json> {
     fields(input, []);
     const row = await this.schedule(id); await this.manage(actor, await this.host.employees.chat(row.chat_id));
-    if (this.running.has(id)) fail(409, 'channel_schedule_running');
-    const run = await this.claim(row, 'manual:' + randomId(), this.clock(), 'manual', actor.principal_id);
-    this.start(row, run!);
+    await engineInstance(this.store).start(this.store.pg);
+    const run = await channelTransaction(this.store, async () => {
+      const current = await channelGet(this.store, "SELECT revision FROM channel_schedules WHERE id=? AND state<>'deleted' FOR UPDATE", id);
+      if (current?.revision !== row.revision) fail(409, 'channel_schedule_revision_conflict');
+      if (await this.busy(id)) fail(409, 'channel_schedule_running');
+      return this.claim(row, 'manual:' + randomId(), this.clock(), 'manual', actor.principal_id);
+    });
+    if (!run) return fail(409, 'channel_schedule_running');
+    this.start(row, run);
     return { run: { id: run, state: 'running' }, schedule: await this.view(await this.schedule(id)) };
   }
 
   // --- Firing ----------------------------------------------------------------------------------------------------------
+  /** Check on the same connection after locking the schedule, including work owned by other instances. */
+  private async busy(id: string): Promise<boolean> {
+    return this.running.has(id) || !!await channelGet(this.store, "SELECT 1 FROM channel_schedule_runs WHERE schedule_id=? AND state='running' LIMIT 1", id);
+  }
   /** One run per logical occurrence: UNIQUE(schedule_id, logical_key) holds across restarts and concurrent workers. */
   private async claim(row: Row, key: string, at: number, trigger: 'timer' | 'manual', by: string | null, state = 'running', error: string | null = null): Promise<string | null> {
     const id = randomId(), now = this.clock();
-    const result = await channelRun(this.store, `INSERT OR IGNORE INTO channel_schedule_runs(id,schedule_id,logical_key,trigger,scheduled_at,state,error,schedule_revision,started_by,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, row.id, key, trigger, at, state, error, row.revision, by, now, now);
+    const result = await channelRun(this.store, `INSERT OR IGNORE INTO channel_schedule_runs(id,schedule_id,logical_key,trigger,scheduled_at,state,error,schedule_revision,started_by,created_at,updated_at,engine_owner)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, row.id, key, trigger, at, state, error, row.revision, by, now, now, state === 'running' ? engineInstance(this.store).id : null);
     return Number(result.changes) ? id : null;
   }
   async tick(): Promise<void> {
@@ -305,14 +321,17 @@ export class ChannelSchedules {
       if (!late && !previous && row.kind === 'group' && this.host.chatBusy(row.chat_id)) continue;
       // Safe shutdown (#1463): no timer starts while paused; the occurrence stays due for the new version (within the grace).
       if (!late && !previous && safeShutdown.pausing) continue;
+      await engineInstance(this.store).start(this.store.pg);
       const claimed = await channelTransaction(this.store, async () => {
         // The row lock makes one worker advance this occurrence; another one finds next_at moved on.
-        if ((await channelGet(this.store, 'SELECT next_at FROM channel_schedules WHERE id=? AND state=? FOR UPDATE', row.id, 'active'))?.next_at !== due) return null;
+        if ((await channelGet(this.store, 'SELECT next_at FROM channel_schedules WHERE id=? AND state=? AND revision=? FOR UPDATE', row.id, 'active', row.revision))?.next_at !== due) return null;
         await channelRun(this.store, 'UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', this.next(row, now), now, row.id);
-        return this.claim(row, 'timer:' + due, due, 'timer', null, late || previous ? 'skipped' : 'running',
-          late ? 'channel_schedule_missed' : previous ? 'channel_schedule_previous_run_active' : null);
+        const busy = await this.busy(row.id);
+        const run = await this.claim(row, 'timer:' + due, due, 'timer', null, late || busy ? 'skipped' : 'running',
+          late ? 'channel_schedule_missed' : busy ? 'channel_schedule_previous_run_active' : null);
+        return late || busy ? null : run;
       });
-      if (claimed && !late && !previous) this.start(row, claimed);
+      if (claimed) this.start(row, claimed);
     }
   }
   /** Retry a passing fault sooner than the timer's own rhythm, backing off per failed run: 1, 2, 4 … minutes up to 30. The
@@ -332,7 +351,7 @@ export class ChannelSchedules {
       // The failed run and a withdrawn timer's pause commit together: whoever sees the run failed sees the timer paused.
       await channelTransaction(this.store, async () => {
         await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error=?,updated_at=? WHERE id=? AND state='running'", reason, this.clock(), run);
-        if (withdrawn(error)) await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active'", reason, this.clock(), row.id);
+        if (withdrawn(error)) await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=?", reason, this.clock(), row.id, row.revision);
       });
       if (withdrawn(error)) return;
       // A passing fault fails only this run; the timer stays active. Only a timer run may move the plan: a manual run must not.
@@ -341,7 +360,8 @@ export class ChannelSchedules {
         if (failed?.trigger === 'timer') await this.retry(row, Number(failed.schedule_revision));
       }
       if (row.kind === 'group') await this.host.notifyGroupBackgroundFailure(String(row.chat_id), error, { source: 'schedule', sourceId: run, label: `定时任务「${row.name}」` });
-    }).finally(() => this.running.delete(row.id));
+    }).catch(error => console.error('[channel] schedule completion failed:', error))
+      .finally(() => { if (this.running.get(row.id) === work) this.running.delete(row.id); });
     this.running.set(row.id, work);
   }
   /** Before the run, every tool call and the send: the timer still exists unchanged and the chat's authority still holds. */

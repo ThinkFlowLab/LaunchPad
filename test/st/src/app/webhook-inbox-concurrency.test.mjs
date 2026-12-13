@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { harness, setup, account } from '../../../fixtures/helpers.mjs';
 import { storeDatabaseUrl } from '../../../fixtures/store.mjs';
 import { Database } from '../../../../dist/db/database.js';
-import { claimWebhookHead, enqueueWebhookInbox, processWebhookDelivery, readWebhookInbox, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
+import { WebhookProcessor, claimWebhookHead, enqueueWebhookInbox, processWebhookDelivery, readWebhookInbox, webhookQueueKey } from '../../../../dist/app/webhook-processor.js';
 import { terminalStatuses } from '../../../../dist/tasks/event-subscriptions.js';
 
 // The inbox in PostgreSQL (design/postgresql W5) with more than one connection at work: receivers deduplicate by their
@@ -90,4 +90,18 @@ test('the trigger that cancels an ended task\'s subscriptions knows the same end
   const [{ condition }] = await h.store.pg.sql`SELECT pg_get_triggerdef(oid) AS condition FROM pg_trigger WHERE tgname = 'event_subscriptions_task_ended'`;
   const listed = [...condition.matchAll(/'(\w+)'::text/g)].map(match => match[1]);
   assert.deepEqual(listed.sort(), [...terminalStatuses].sort());
+});
+
+test('a restarting consumer cannot reset another live webhook lease', async t => {
+  const h = await harness(t, undefined, { webhooks: { automatic: false } });
+  await enqueue(h, 'acc-1', ['held']);
+  const now = Date.now(), queue = webhookQueueKey(null, 'acc-1');
+  const head = await claimWebhookHead(await secondConnection(t, h), queue, now, 1_000);
+  let at = now;
+  const restarting = new WebhookProcessor(h.store, { now: () => at });
+  assert.equal(await restarting.recoverInterrupted(), 0);
+  assert.equal((await readWebhookInbox(h.store.pg.sql, 'held')).lease, head.lease);
+  at += 1_001;
+  assert.equal(await restarting.recoverInterrupted(), 1);
+  assert.equal((await readWebhookInbox(h.store.pg.sql, 'held')).state, 'pending');
 });

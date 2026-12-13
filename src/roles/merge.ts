@@ -66,7 +66,8 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
   const task=await scopedTask(s,user,match[1]!)?(await readTask(s,match[1]!)) as Row|undefined:undefined;if(!task)fail(404,'task_not_found');
   // The request row stays locked from the check to the change, so a merge recorded in between is never marked cancelling.
   const request=await s.pg.transaction(async sql=>{
-   const [row]=await sql`SELECT state FROM task_merge_requests WHERE task_id=${String(task!.id)} FOR UPDATE`;
+   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:'+task!.id},0))`;
+   const [row]=await sql`SELECT state,revision,expected_sha FROM task_merge_requests WHERE task_id=${String(task!.id)} FOR UPDATE`;
    if(row&&row.state!=='merged')await sql`UPDATE task_merge_requests SET state='cancelling',next_run_at='epoch' WHERE task_id=${String(task!.id)}`;
    return row;
   });
@@ -83,11 +84,17 @@ async function mergeRequest(s:Store,user:Actor,method:string,url:URL,input:Json,
     await new Publisher(s,github,task!,async()=>{}).effect('dequeue:'+generation,'dequeue',{pr:pr.number},()=>github.graphql('mutation($id:ID!){dequeuePullRequest(input:{pullRequestId:$id}){clientMutationId}}',{id:remote.repository.pullRequest.id}),async()=>null,true);
    }
   }
-  await s.pg.transaction(async sql=>{
-   await sql`UPDATE task_merge_requests SET state='cancelled',error=NULL,updated_at=now() WHERE task_id=${String(task!.id)}`;
+  return s.pg.transaction(async sql=>{
+   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${'task:'+task!.id},0))`;
+   const changed=await sql`UPDATE task_merge_requests SET state='cancelled',error=NULL,updated_at=now()
+    WHERE task_id=${String(task!.id)} AND state='cancelling' AND revision=${request.revision} AND expected_sha=${request.expected_sha}`;
+   if(!changed.count){
+    const [current]=await sql`SELECT state FROM task_merge_requests WHERE task_id=${String(task!.id)}`;
+    return {cancelled:!current||current.state==='cancelled',merged:current?.state==='merged'};
+   }
    await traceEvent(s,String(task!.id),'merge_cancelled',{actor:user.id},null,'user:'+user.id);
+   return {cancelled:true};
   });
-  return {cancelled:true};
  }
  fields(input,['expected_sha','merge_method']);if(typeof input.expected_sha!=='string'||!/^([a-f0-9]{40})$/.test(input.expected_sha)||!['merge','squash','rebase'].includes(String(input.merge_method)))fail(400,'invalid_merge_request');
  const head=String(input.expected_sha);

@@ -5,7 +5,7 @@ import { installationRef, numericId, type InstallationIdentity, type Installatio
 import type { Queryable, TransactionSql } from '../db/database.js';
 import { authorityHeld, changeAuthority, listEffectiveScopes, raiseIfLost, resolveActor, revision } from './authorization.js';
 import { currentRevision } from './records.js';
-import { createUser, usersChanged } from './users.js';
+import { createSession, createUser, usersChanged } from './users.js';
 import {
   markInstallationMemberCacheDirty,
   markRepositoryMemberCacheDirty,
@@ -259,6 +259,18 @@ export class GitHubIdentity implements InstallationIdentity {
     await sql`UPDATE external_identities SET credentials = ${this.store.secrets.seal(token, `identity:${id}`)},
       expires_at = ${positiveSeconds(token.expires_in)}, refresh_expires_at = ${positiveSeconds(token.refresh_token_expires_in)},
       status = 'active', verified_at = ${new Date(now)} WHERE id = ${id}`;
+  }
+
+  /** Recheck under the configuration lock: rotation can race the asynchronous work after primary sign-in. */
+  async issueSession(principal: string, identity: string) {
+    return this.store.pg.transaction(async sql => {
+      await this.assertConfiguration(sql);
+      const [active] = await sql`SELECT 1 FROM external_identities i JOIN users u ON u.id=i.principal_id
+        WHERE i.id=${identity} AND i.principal_id=${principal} AND i.provider='github' AND i.status<>'revoked'
+        AND i.credentials IS NOT NULL AND u.active FOR SHARE OF i,u`;
+      if (!active) return fail(409, 'github_login_configuration_changed');
+      return createSession(this.store, principal, identity);
+    });
   }
 
   /**
