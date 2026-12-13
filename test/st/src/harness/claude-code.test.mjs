@@ -25,9 +25,26 @@ test('Claude Code protocol fixture: seven RoleRun operations, container stdio MC
   const f = await claudeFixture(t);
   const prepared = await roleRuns.prepare(f.spec, 'dev', undefined, 'claude_code');
   assert.equal(copyGet(f.s, 'SELECT count(*) n FROM task_runs').n, 0, 'prepare never starts the agent');
+  // This fixture emits one MCP tool per response. Check the boundary before the guard flushes its
+  // queue: a correct final total alone can hide a tool dispatched before the usage was available.
+  const { onHarnessEvent, onExternalUsage, guard } = prepared.wrapped;
+  let responses = 0, reported = 0;
+  prepared.wrapped.onHarnessEvent = event => {
+    if (event.type === 'tool' && event.phase === 'started' && event.name.startsWith('mcp__bot__')) responses++;
+    onHarnessEvent(event);
+  };
+  prepared.wrapped.onExternalUsage = usage => {
+    reported = usage.model_requests;
+    onExternalUsage(usage);
+  };
+  prepared.wrapped.guard = async () => {
+    assert.equal(reported, responses, 'all model responses in the poll must be accounted for before its guard');
+    await guard();
+  };
   const handle = await roleRuns.start(prepared);
   assert.equal(await roleRuns.start(prepared), handle);
   const result = await roleRuns.collect(handle);
+  assert.equal(responses, 2);
   const state = f.state();
   assert.equal(result.result.summary, 'read through gateway');
   const page = await roleRuns.events(f.s, handle.run_id);

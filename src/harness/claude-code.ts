@@ -509,8 +509,8 @@ export async function runClaudeCode<T>(
       WHERE run_id=${String(ctx.run_id)} AND accounting_source NOT IN ('provider_requests','codex_events')`;
     return { count: Number(row?.n ?? 0), output: Number(row?.output ?? 0) };
   };
-  // Usage reports read PostgreSQL, so they run one after another off the stream callback; the run waits for them
-  // (usageReported) before it ends, and each report keeps the cursor of the message it is about.
+  // Parse frames synchronously but reconcile their usage in order. The poll awaits this chain before
+  // checking the budget or dispatching tools, so a failed lookup must propagate to the poll as well.
   let usageReported: Promise<void> = Promise.resolve();
 
   const reportProvisionalUsage = (messageId: string, final?: ClaudeUsage | null) => {
@@ -544,7 +544,7 @@ export async function runClaudeCode<T>(
         });
       }
       emit({ type: 'configuration', stage: 'usage', messageId, usage: snapshot, raw_cursor: at });
-    }).catch(error => console.error('[claude-code] usage report failed:', error));
+    });
   };
 
   let observedModel: string | null = prepared.model ?? null;
@@ -732,6 +732,7 @@ export async function runClaudeCode<T>(
         } catch (err) {
           interruptStream(err);
         }
+        return usageReported;
       },
       async session => {
         activeSession = session;

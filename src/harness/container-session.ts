@@ -368,7 +368,7 @@ export async function withContainerHarnessSession<T, R>(
   spec: AgentSpec<T>,
   launch: ContainerHarnessLaunch,
   signal: AbortSignal,
-  onStdoutChunk: (chunk: Buffer, rawCursor: number) => void,
+  onStdoutChunk: (chunk: Buffer, rawCursor: number) => void | Promise<void>,
   drive: (session: RunningContainerHarness<T>) => Promise<R>,
 ): Promise<R> {
   const runAccess = spec.runAccess;
@@ -743,7 +743,7 @@ export async function withContainerHarnessSession<T, R>(
     if (typeof polled.stdout_base64 === 'string' && polled.stdout_base64.length > 0) {
       const bytes = Buffer.from(polled.stdout_base64, 'base64');
       stdoutOffset = Number.isSafeInteger(polled.next_offset) ? polled.next_offset : stdoutOffset + bytes.length;
-      onStdoutChunk(bytes, stdoutOffset);
+      return onStdoutChunk(bytes, stdoutOffset);
     } else if (Number.isSafeInteger(polled.next_offset)) {
       stdoutOffset = polled.next_offset;
     }
@@ -802,7 +802,9 @@ export async function withContainerHarnessSession<T, R>(
         }
 
         const prevOffset = stdoutOffset;
-        drainStdoutFromPoll(polled);
+        // The guard flushes usage already queued by the driver. Do not let a tool from this poll
+        // overtake the PostgreSQL lookup that decides whether this chunk needs an external receipt.
+        await drainStdoutFromPoll(polled);
         const hadStdout = stdoutOffset > prevOffset;
 
         if (backgroundError !== null) throw backgroundError;

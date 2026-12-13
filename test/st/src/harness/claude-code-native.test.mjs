@@ -35,12 +35,16 @@ test('Claude Code rejects model/config drift during recovery and accounts metere
       enabled: true,
       roles: [{ role_id: 'dev', harness_ref: { id: 'claude_code' }, budget_policy_ref: { id: 'metered', max_model_requests: 3 } }],
     });
-    await runRole(f.spec, 'dev');
+    const first = await runRole(f.spec, 'dev');
+    const usage = () => instanceUsage(f.s, first.instance_id);
+    assert.equal((await usage()).model_requests, 2);
     await assert.rejects(runRole(f.spec, 'dev'), { code: 'role_budget_exhausted' });
-    assert.equal((await instanceUsage(f.s, copyGet(f.s, "SELECT id FROM role_instances WHERE role='dev'").id)).model_requests, 3);
-    const count = copyGet(f.s, 'SELECT count(*) n FROM task_runs').n;
+    assert.equal((await usage()).model_requests, 3);
+    const runs = async () => (await f.s.pg.sql`SELECT count(*) AS n FROM task_runs`)[0].n;
+    const count = await runs();
     await assert.rejects(runRole(f.spec, 'dev'), { code: 'role_budget_exhausted' });
-    assert.equal(copyGet(f.s, 'SELECT count(*) n FROM task_runs').n, count);
+    assert.equal(await runs(), count);
+    assert.equal((await usage()).model_requests, 3);
   });
   await t.test('unknown monetary ledger', async t => {
     const f = await claudeFixture(t);
