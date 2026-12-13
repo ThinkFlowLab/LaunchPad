@@ -1,6 +1,6 @@
+import { metrics, writeMetrics } from './repo.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import { fail } from '../core/security.js';
 import {
   DEFAULT_HIGH_RISK_RULES,
@@ -229,7 +229,7 @@ export function parseIncidentIssueSignals(title: string, body: string, labels: s
   return [...refs];
 }
 
-export function upsertOutcomeAttribution(
+export async function upsertOutcomeAttribution(
   store: Store,
   input: {
     repositoryId: string;
@@ -243,8 +243,8 @@ export function upsertOutcomeAttribution(
     reviewedBy?: string | null;
     reviewedAt?: string | null;
   },
-): { id: string; created: boolean } {
-  const existing = store.get(
+): Promise<{ id: string; created: boolean }> {
+  const existing = await metrics.get(store,
     `SELECT id, confidence FROM pr_outcome_attributions
      WHERE repository_id=? AND target_pr_number=? AND outcome_kind=? AND evidence_type=? AND evidence_ref=?`,
     input.repositoryId,
@@ -260,7 +260,7 @@ export function upsertOutcomeAttribution(
       && (input.confidence === 'deterministic' || input.confidence === 'inferred')) {
       return { id: String(existing.id), created: false };
     }
-    store.run(
+    await metrics.run(store,
       `UPDATE pr_outcome_attributions
        SET confidence=?, reason=?, reviewed_by=COALESCE(?, reviewed_by), reviewed_at=COALESCE(?, reviewed_at)
        WHERE id=?`,
@@ -270,12 +270,12 @@ export function upsertOutcomeAttribution(
       input.reviewedAt ?? null,
       existing.id,
     );
-    syncPrOutcomeSummary(store, input.repositoryId, input.targetPrNumber, input.detectedAt);
+    await syncPrOutcomeSummary(store, input.repositoryId, input.targetPrNumber, input.detectedAt);
     return { id: String(existing.id), created: false };
   }
 
   const id = `poa_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-  store.run(
+  await metrics.run(store,
     `INSERT INTO pr_outcome_attributions(
        id, repository_id, target_pr_number, outcome_kind, evidence_type, evidence_ref,
        confidence, reason, detected_at, reviewed_by, reviewed_at
@@ -292,15 +292,15 @@ export function upsertOutcomeAttribution(
     input.reviewedBy ?? null,
     input.reviewedAt ?? null,
   );
-  syncPrOutcomeSummary(store, input.repositoryId, input.targetPrNumber, input.detectedAt);
+  await syncPrOutcomeSummary(store, input.repositoryId, input.targetPrNumber, input.detectedAt);
   return { id, created: true };
 }
 
 /**
  * Recomputes cached outcome summary fields on `pr_lifecycle_metrics` from all non-dismissed attributions.
  */
-export function syncPrOutcomeSummary(store: Store, repositoryId: string, targetPrNumber: number, nowIso = new Date().toISOString()): void {
-  const rows = store.all(
+export async function syncPrOutcomeSummary(store: Store, repositoryId: string, targetPrNumber: number, nowIso = new Date().toISOString()): Promise<void> {
+  const rows = await metrics.all(store,
     `SELECT outcome_kind, evidence_type, evidence_ref, detected_at
      FROM pr_outcome_attributions
      WHERE repository_id=? AND target_pr_number=? AND confidence != 'manual_dismissed'
@@ -330,7 +330,7 @@ export function syncPrOutcomeSummary(store: Store, repositoryId: string, targetP
     }
   }
 
-  store.run(
+  await metrics.run(store,
     `UPDATE pr_lifecycle_metrics
      SET reverted_by_pr_number=?, reverted_at=?, fixed_forward_by_count=?, linked_incident_count=?, updated_at=?
      WHERE repository_id=? AND pr_number=?`,
@@ -348,7 +348,7 @@ export function syncPrOutcomeSummary(store: Store, repositoryId: string, targetP
  * Runs deterministic revert & inferred fix-forward attribution for a merged PR.
  * Returns number of newly created attributions.
  */
-export function attributeMergedPullRequest(
+export async function attributeMergedPullRequest(
   store: Store,
   input: {
     repositoryId: string;
@@ -360,7 +360,7 @@ export function attributeMergedPullRequest(
     mergedAt: string;
     targetIsDefaultBranch: boolean;
   },
-): { created: number; isRevert: boolean; revertsPrNumber: number | null; fixForwardOfPrNumber: number | null } {
+): Promise<{ created: number; isRevert: boolean; revertsPrNumber: number | null; fixForwardOfPrNumber: number | null }> {
   let created = 0;
   let revertsPrNumber: number | null = null;
   let fixForwardOfPrNumber: number | null = null;
@@ -372,7 +372,7 @@ export function attributeMergedPullRequest(
       if (num !== input.prNumber) targetNumbers.add(num);
     }
     for (const sha of revert.revertedCommitShas) {
-      const matched = store.get(
+      const matched = await metrics.get(store,
         `SELECT pr_number FROM pr_lifecycle_metrics
          WHERE repository_id=? AND merge_commit_sha IS NOT NULL AND lower(merge_commit_sha) LIKE ?
          LIMIT 1`,
@@ -385,7 +385,7 @@ export function attributeMergedPullRequest(
     }
     if (targetNumbers.size === 0 && revert.revertedTitle) {
       const strippedTitle = revert.revertedTitle.replace(/\s*\(#\d+\)\s*$/, '').trim();
-      const matched = store.get(
+      const matched = await metrics.get(store,
         `SELECT pr_number FROM pr_lifecycle_metrics
          WHERE repository_id=? AND state='merged' AND pr_number != ?
            AND (lower(title)=lower(?) OR lower(title)=lower(?))
@@ -400,7 +400,7 @@ export function attributeMergedPullRequest(
 
     for (const targetPr of targetNumbers) {
       if (revertsPrNumber === null) revertsPrNumber = targetPr;
-      const res = upsertOutcomeAttribution(store, {
+      const res = await upsertOutcomeAttribution(store, {
         repositoryId: input.repositoryId,
         targetPrNumber: targetPr,
         outcomeKind: 'revert',
@@ -413,7 +413,7 @@ export function attributeMergedPullRequest(
       if (res.created) created++;
     }
 
-    store.run(
+    await metrics.run(store,
       `UPDATE pr_lifecycle_metrics
        SET is_revert=1, reverts_pr_number=?, updated_at=?
        WHERE repository_id=? AND pr_number=?`,
@@ -430,7 +430,7 @@ export function attributeMergedPullRequest(
     const mergedMs = Date.parse(input.mergedAt);
     for (const targetPr of fixRefs) {
       if (targetPr === input.prNumber) continue;
-      const targetRow = store.get(
+      const targetRow = await metrics.get(store,
         `SELECT pr_number, merged_at, target_is_default_branch FROM pr_lifecycle_metrics
          WHERE repository_id=? AND pr_number=? AND state='merged'`,
         input.repositoryId,
@@ -440,7 +440,7 @@ export function attributeMergedPullRequest(
       const targetMergedMs = Date.parse(String(targetRow.merged_at || ''));
       if (Number.isFinite(mergedMs) && Number.isFinite(targetMergedMs) && targetMergedMs > mergedMs) continue;
       if (fixForwardOfPrNumber === null) fixForwardOfPrNumber = targetPr;
-      const res = upsertOutcomeAttribution(store, {
+      const res = await upsertOutcomeAttribution(store, {
         repositoryId: input.repositoryId,
         targetPrNumber: targetPr,
         outcomeKind: 'fix_forward',
@@ -453,7 +453,7 @@ export function attributeMergedPullRequest(
       if (res.created) created++;
     }
     if (fixForwardOfPrNumber !== null) {
-      store.run(
+      await metrics.run(store,
         `UPDATE pr_lifecycle_metrics SET fix_forward_of_pr_number=?, updated_at=? WHERE repository_id=? AND pr_number=?`,
         fixForwardOfPrNumber,
         input.mergedAt,
@@ -466,7 +466,7 @@ export function attributeMergedPullRequest(
   return { created, isRevert: revert.isRevert, revertsPrNumber, fixForwardOfPrNumber };
 }
 
-export function attributeIncidentIssue(
+export async function attributeIncidentIssue(
   store: Store,
   input: {
     repositoryId: string;
@@ -476,17 +476,17 @@ export function attributeIncidentIssue(
     labels: string[];
     occurredAt: string;
   },
-): number {
+): Promise<number> {
   const refs = parseIncidentIssueSignals(input.title, input.body, input.labels);
   let created = 0;
   for (const targetPr of refs) {
-    const targetRow = store.get(
+    const targetRow = await metrics.get(store,
       `SELECT pr_number FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=? AND state='merged'`,
       input.repositoryId,
       targetPr,
     );
     if (!targetRow) continue;
-    const res = upsertOutcomeAttribution(store, {
+    const res = await upsertOutcomeAttribution(store, {
       repositoryId: input.repositoryId,
       targetPrNumber: targetPr,
       outcomeKind: 'incident_issue',
@@ -501,13 +501,13 @@ export function attributeIncidentIssue(
   return created;
 }
 
-export function createManualAttribution(
+export async function createManualAttribution(
   store: Store,
   repositoryId: string,
   input: Record<string, unknown>,
   reviewer: string,
   nowIso = new Date().toISOString(),
-): PrOutcomeAttributionRow {
+): Promise<PrOutcomeAttributionRow> {
   const targetPr = Number(input.target_pr_number);
   if (!Number.isSafeInteger(targetPr) || targetPr < 1) fail(400, 'pr_metrics_invalid_target_pr', 'target_pr_number');
   const outcomeKind = String(input.outcome_kind || '') as PrOutcomeKind;
@@ -526,8 +526,8 @@ export function createManualAttribution(
     ? new Date(Date.parse(input.detected_at)).toISOString()
     : nowIso;
 
-  return store.transaction(() => {
-    const { id } = upsertOutcomeAttribution(store, {
+  return writeMetrics(store, repositoryId, async () => {
+    const { id } = await upsertOutcomeAttribution(store, {
       repositoryId,
       targetPrNumber: targetPr,
       outcomeKind,
@@ -539,20 +539,20 @@ export function createManualAttribution(
       reviewedBy: reviewer,
       reviewedAt: nowIso,
     });
-    const row = store.get('SELECT * FROM pr_outcome_attributions WHERE id=?', id);
+    const row = await metrics.get(store, 'SELECT * FROM pr_outcome_attributions WHERE id=?', id);
     return mapAttributionRow(row!);
   });
 }
 
-export function reviewAttribution(
+export async function reviewAttribution(
   store: Store,
   repositoryId: string,
   attrId: string,
   input: Record<string, unknown>,
   reviewer: string,
   nowIso = new Date().toISOString(),
-): PrOutcomeAttributionRow {
-  const existing = store.get(
+): Promise<PrOutcomeAttributionRow> {
+  const existing = await metrics.get(store,
     'SELECT * FROM pr_outcome_attributions WHERE id=? AND repository_id=?',
     attrId,
     repositoryId,
@@ -565,8 +565,8 @@ export function reviewAttribution(
   }
   const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 1000) : String(existing.reason || '');
 
-  return store.transaction(() => {
-    store.run(
+  return writeMetrics(store, repositoryId, async () => {
+    await metrics.run(store,
       `UPDATE pr_outcome_attributions
        SET confidence=?, reason=?, reviewed_by=?, reviewed_at=?
        WHERE id=? AND repository_id=?`,
@@ -577,18 +577,17 @@ export function reviewAttribution(
       attrId,
       repositoryId,
     );
-    syncPrOutcomeSummary(store, repositoryId, Number(existing.target_pr_number), nowIso);
-    const updated = store.get('SELECT * FROM pr_outcome_attributions WHERE id=?', attrId);
+    await syncPrOutcomeSummary(store, repositoryId, Number(existing.target_pr_number), nowIso);
+    const updated = await metrics.get(store, 'SELECT * FROM pr_outcome_attributions WHERE id=?', attrId);
     return mapAttributionRow(updated!);
   });
 }
 
-export function listRepositoryAttributions(
-  store: ReadStore,
+export async function listRepositoryAttributions(
+  store: Store,
   repositoryId: string,
   options: { confidence?: string; outcomeKind?: string; targetPr?: number; limit?: number; offset?: number } = {},
-): { attributions: PrOutcomeAttributionRow[]; total: number } {
-  if (!store.hasTable('pr_outcome_attributions')) return { attributions: [], total: 0 };
+): Promise<{ attributions: PrOutcomeAttributionRow[]; total: number }> {
   const clauses = ['repository_id=?'];
   const args: (string | number)[] = [repositoryId];
   if (options.confidence && (PR_OUTCOME_CONFIDENCES as readonly string[]).includes(options.confidence)) {
@@ -604,10 +603,10 @@ export function listRepositoryAttributions(
     args.push(options.targetPr);
   }
   const where = clauses.join(' AND ');
-  const totalRow = store.get(`SELECT count(*) AS total FROM pr_outcome_attributions WHERE ${where}`, ...args);
+  const totalRow = await metrics.get(store, `SELECT count(*) AS total FROM pr_outcome_attributions WHERE ${where}`, ...args);
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
-  const rows = store.all(
+  const rows = await metrics.all(store,
     `SELECT * FROM pr_outcome_attributions WHERE ${where} ORDER BY detected_at DESC, id DESC LIMIT ? OFFSET ?`,
     ...args,
     limit,
@@ -619,16 +618,16 @@ export function listRepositoryAttributions(
 /**
  * Finds default-branch PRs merged between a Nightly workflow's last green run and latest red run.
  */
-export function findNightlyRegressionCandidates(
-  store: ReadStore,
+export async function findNightlyRegressionCandidates(
+  store: Store,
   repositoryId: string,
   lastSuccessAt: string | null,
   lastRunAt: string | null,
   limit = 15,
-): Array<{ pr_number: number; title: string; merged_at: string; merge_commit_sha: string | null }> {
-  if (!lastRunAt || !store.hasTable('pr_lifecycle_metrics')) return [];
+): Promise<Array<{ pr_number: number; title: string; merged_at: string; merge_commit_sha: string | null }>> {
+  if (!lastRunAt) return [];
   const startIso = lastSuccessAt || new Date(Date.parse(lastRunAt) - 48 * 3600_000).toISOString();
-  const rows = store.all(
+  const rows = await metrics.all(store,
     `SELECT pr_number, title, merged_at, merge_commit_sha
      FROM pr_lifecycle_metrics
      WHERE repository_id=? AND state='merged' AND target_is_default_branch=1
@@ -648,14 +647,14 @@ export function findNightlyRegressionCandidates(
   }));
 }
 
-export function refreshPrHighRiskHeuristic(
+export async function refreshPrHighRiskHeuristic(
   store: Store,
   repositoryId: string,
   prNumber: number,
   input: { files?: string[]; labels?: string[]; title?: string },
   nowIso = new Date().toISOString(),
-): void {
-  const existing = store.get(
+): Promise<void> {
+  const existing = await metrics.get(store,
     'SELECT high_risk_source FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?',
     repositoryId,
     prNumber,
@@ -663,14 +662,14 @@ export function refreshPrHighRiskHeuristic(
   if (!existing) return;
   // Never downgrade AI classifier or hard_floor classifications once Stage 3 is active.
   if (existing.high_risk_source === 'ai_classifier' || existing.high_risk_source === 'hard_floor') return;
-  const health = readDeliveryHealthRow(store, repositoryId);
+  const health = await readDeliveryHealthRow(store, repositoryId);
   const result = classifyHighRiskHeuristic({
     files: input.files,
     labels: input.labels,
     title: input.title,
     customPatterns: health.high_risk_patterns,
   });
-  store.run(
+  await metrics.run(store,
     `UPDATE pr_lifecycle_metrics
      SET is_high_risk=?, high_risk_source=?, high_risk_reasons=?, updated_at=?
      WHERE repository_id=? AND pr_number=?`,

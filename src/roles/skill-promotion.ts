@@ -1,3 +1,5 @@
+import { lockProjectConfiguration } from '../projects/repo/configuration.js';
+import { oldSql } from '../db/old-sql.js';
 import type { Row, Store } from '../storage/database.js';
 import { fail, HttpError, type Json } from '../core/security.js';
 import { superAdmin, repository, type Actor } from '../app/auth.js';
@@ -140,45 +142,45 @@ export function skillPromotionGate(input: SkillPromotionGateInput): SkillPromoti
 }
 
 /** Recomputes one arm's validation-split evidence from the stored per-task rows and usage ledger. */
-function promotionArmEvidence(store: Store, evalId: string, arm: 'baseline' | 'candidate'): SkillPromotionArmEvidence {
-  const counters = store.get(
+async function promotionArmEvidence(store: Store, evalId: string, arm: 'baseline' | 'candidate'): Promise<SkillPromotionArmEvidence> {
+  const counters = (await oldSql(store.pg).get(
     `SELECT sum(CASE WHEN status='scored' THEN 1 ELSE 0 END) AS scored,
       sum(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed,
       sum(CASE WHEN status='skipped' THEN 1 ELSE 0 END) AS skipped,
       coalesce(sum(CASE WHEN status='scored' THEN score ELSE 0 END),0) AS score_sum
      FROM skill_candidate_eval_results WHERE eval_id=? AND arm=? AND split='validation'`,
     evalId, arm,
-  )!;
+  ))!;
   const scored = Number(counters.scored ?? 0);
   const failed = Number(counters.failed ?? 0);
   const skipped = Number(counters.skipped ?? 0);
   const scoreSum = Number(counters.score_sum ?? 0);
   const { valid } = evalRunAggregates({ total: scored + failed + skipped, scored, skipped, failed, scoreSum });
-  const usage = store.get(
+  const usage = (await oldSql(store.pg).get(
     `SELECT count(*) AS calls, sum(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) AS unknown_cost, sum(cost) AS cost
      FROM skill_candidate_eval_usage
      WHERE eval_id=? AND arm=?
        AND task_id IN (SELECT task_id FROM skill_candidate_eval_results WHERE eval_id=? AND arm=? AND split='validation')`,
     evalId, arm, evalId, arm,
-  )!;
+  ))!;
   const calls = Number(usage.calls ?? 0);
   const unknown = Number(usage.unknown_cost ?? 0);
   return { scored, failed, skipped, valid, cost: calls > 0 && unknown === 0 ? Number(usage.cost) : null };
 }
 
-function readPromotionEvidence(store: Store, evalId: string): SkillPromotionGateInput {
-  const row = store.get('SELECT status FROM skill_candidate_evals WHERE id=?', evalId)!;
+async function readPromotionEvidence(store: Store, evalId: string): Promise<SkillPromotionGateInput> {
+  const row = (await oldSql(store.pg).get('SELECT status FROM skill_candidate_evals WHERE id=?', evalId))!;
   return {
     pairing_status: String(row.status),
-    baseline: promotionArmEvidence(store, evalId, 'baseline'),
-    candidate: promotionArmEvidence(store, evalId, 'candidate'),
+    baseline: await promotionArmEvidence(store, evalId, 'baseline'),
+    candidate: await promotionArmEvidence(store, evalId, 'candidate'),
   };
 }
 
 const EVAL_ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
 
-function requireCandidateEval(store: Store, candidateId: string, evalId: string): Row {
-  const row = store.get('SELECT * FROM skill_candidate_evals WHERE id=? AND candidate_id=?', evalId, candidateId);
+async function requireCandidateEval(store: Store, candidateId: string, evalId: string): Promise<Row> {
+  const row = await oldSql(store.pg).get('SELECT * FROM skill_candidate_evals WHERE id=? AND candidate_id=?', evalId, candidateId);
   if (!row) fail(404, 'eval_pairing_not_found', 'eval_id');
   return row!;
 }
@@ -226,9 +228,9 @@ const nowIso = () => new Date().toISOString();
  * history, so a later candidate's promoted version is not necessarily `base_version + 1`. A trail
  * without a well-formed promoted version fails the rollback closed.
  */
-function promotedVersionFromTrail(store: Store, candidateId: string): number {
-  const row = store.get(
-    "SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='promoted' AND to_status='promoted' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+async function promotedVersionFromTrail(store: Store, candidateId: string): Promise<number> {
+  const row = await oldSql(store.pg).get(
+    "SELECT detail FROM skill_candidate_events WHERE candidate_id=? AND event='promoted' AND to_status='promoted' ORDER BY created_at DESC, seq DESC LIMIT 1",
     candidateId,
   );
   if (!row) fail(409, 'skill_rollback_conflict', 'latest_version');
@@ -240,8 +242,8 @@ function promotedVersionFromTrail(store: Store, candidateId: string): number {
 }
 
 /** Refuses any still-evaluating sibling: the baseline freeze lifts only when no pairing is in flight. */
-function refuseFrozenBaseline(store: Store, skillId: string, exemptCandidateId?: string): void {
-  const frozenBy = store.get(
+async function refuseFrozenBaseline(store: Store, skillId: string, exemptCandidateId?: string): Promise<void> {
+  const frozenBy = await oldSql(store.pg).get(
     `SELECT id FROM skill_candidates WHERE skill_id=? AND status='evaluating'${exemptCandidateId ? ' AND id<>?' : ''} ORDER BY created_at, id LIMIT 1`,
     ...(exemptCandidateId ? [skillId, exemptCandidateId] as const : [skillId] as const),
   );
@@ -255,27 +257,27 @@ function refuseFrozenBaseline(store: Store, skillId: string, exemptCandidateId?:
  * roll back together. The gate verdict rides the transition event, so the promotion's evidence is
  * traceable forever.
  */
-export function promoteSkillCandidate(
+export async function promoteSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   input: { eval_id?: unknown },
   actor: string,
-): Json {
+): Promise<Json> {
   if (typeof skillId !== 'string' || !SKILL_ID_PATTERN.test(skillId)) fail(400, 'invalid_skill_id', 'skill_id');
-  const candidate = getSkillCandidate(store, repositoryId, skillId, candidateId);
+  const candidate = await getSkillCandidate(store, repositoryId, skillId, candidateId);
   if (candidate.status !== 'evaluating') fail(409, 'skill_candidate_not_evaluating', 'status');
   const evalId = typeof input.eval_id === 'string' && EVAL_ID_PATTERN.test(input.eval_id) ? input.eval_id : fail(400, 'invalid_skill_candidate_eval_id', 'eval_id');
-  requireCandidateEval(store, candidateId, evalId);
+  await requireCandidateEval(store, candidateId, evalId);
 
-  const verdict = skillPromotionGate(readPromotionEvidence(store, evalId));
+  const verdict = skillPromotionGate(await readPromotionEvidence(store, evalId));
   if (verdict.verdict === 'reject') {
     fail(409, 'skill_promotion_gate_failed', 'eval_id', { eval_id: evalId, ...verdict });
   }
 
   const revalidated = revalidateStoredProposal(store, repositoryId, candidate, actor);
-  const { skill } = getSkill(store, repositoryId, skillId, { include_content: false });
+  const { skill } = await getSkill(store, repositoryId, skillId, { include_content: false });
   if (skill.origin !== 'console') {
     fail(409, 'skill_promotion_origin_readonly', 'origin', { origin: skill.origin });
   }
@@ -284,23 +286,25 @@ export function promoteSkillCandidate(
   }
   const versionValidated = libraryValidatedFiles(candidate.slug, revalidated);
 
-  return store.transaction(() => {
-    const current = store.get('SELECT status FROM skill_candidates WHERE id=?', candidateId);
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    await sql`SELECT id FROM skills WHERE id=${skillId} FOR UPDATE`;
+    const current = await oldSql(store.pg).get('SELECT status FROM skill_candidates WHERE id=? FOR UPDATE', candidateId);
     if (!current || String(current.status) !== 'evaluating') fail(409, 'skill_candidate_not_evaluating', 'status');
-    refuseFrozenBaseline(store, skillId, candidateId);
-    const bump = promoteSkillCandidateVersion(store, repositoryId, skillId, {
+    await refuseFrozenBaseline(store, skillId, candidateId);
+    const bump = await promoteSkillCandidateVersion(store, repositoryId, skillId, {
       validated: versionValidated,
       expectedVersion: candidate.base_version,
       sourceMeta: { origin: 'promotion', candidate_id: candidateId, eval_id: evalId },
       freezeExemptCandidateId: candidateId,
       actor,
     });
-    const moved = store.run(
+    const moved = await oldSql(store.pg).run(
       "UPDATE skill_candidates SET status='promoted', updated_at=?, updated_by=? WHERE id=? AND status='evaluating'",
       nowIso(), actor, candidateId,
     );
     if (!moved.changes) fail(409, 'skill_candidate_not_evaluating', 'status');
-    recordSkillCandidateTransition(store, candidateId, 'promoted', 'evaluating', 'promoted', {
+    await recordSkillCandidateTransition(store, candidateId, 'promoted', 'evaluating', 'promoted', {
       eval_id: evalId,
       version: bump.version.version,
       previous_version: candidate.base_version,
@@ -309,7 +313,7 @@ export function promoteSkillCandidate(
     }, actor);
     store.audit(actor, 'skill_candidate.promoted', candidateId, repositoryId);
     return {
-      candidate: getSkillCandidate(store, repositoryId, skillId, candidateId),
+      candidate: await getSkillCandidate(store, repositoryId, skillId, candidateId),
       promotion: {
         eval_id: evalId,
         version: bump.version.version,
@@ -326,30 +330,32 @@ export function promoteSkillCandidate(
  * evidence is not consulted — rejection is the super-admin's explicit verdict, recorded on the
  * trail with the reason and in the audit log.
  */
-export function rejectEvaluatingSkillCandidate(
+export async function rejectEvaluatingSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   input: { reason?: unknown },
   actor: string,
-): SkillCandidateDetail {
+): Promise<SkillCandidateDetail> {
   if (typeof skillId !== 'string' || !SKILL_ID_PATTERN.test(skillId)) fail(400, 'invalid_skill_id', 'skill_id');
-  getSkillCandidate(store, repositoryId, skillId, candidateId, { includeContent: false });
+  await getSkillCandidate(store, repositoryId, skillId, candidateId, { includeContent: false });
   const reason = input?.reason;
   if (typeof reason !== 'string' || !reason.trim() || reason.length > SKILL_CANDIDATE_REASON_MAX || reason.includes('\0')) {
     fail(400, 'invalid_skill_candidate_reason', 'reason');
   }
   const rejectionReason = (reason as string).trim();
-  return store.transaction(() => {
-    const moved = store.run(
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    await sql`SELECT id FROM skills WHERE id=${skillId} FOR UPDATE`;
+    const moved = await oldSql(store.pg).run(
       "UPDATE skill_candidates SET status='rejected', rejection_reason=?, updated_at=?, updated_by=? WHERE id=? AND status='evaluating'",
       rejectionReason, nowIso(), actor, candidateId,
     );
     if (!moved.changes) fail(409, 'skill_candidate_not_evaluating', 'status');
-    recordSkillCandidateTransition(store, candidateId, 'rejected', 'evaluating', 'rejected', { reason: rejectionReason }, actor);
+    await recordSkillCandidateTransition(store, candidateId, 'rejected', 'evaluating', 'rejected', { reason: rejectionReason }, actor);
     store.audit(actor, 'skill_candidate.rejected', candidateId, repositoryId);
-    return getSkillCandidate(store, repositoryId, skillId, candidateId);
+    return await getSkillCandidate(store, repositoryId, skillId, candidateId);
   });
 }
 
@@ -361,41 +367,43 @@ export function rejectEvaluatingSkillCandidate(
  * content, so a library that moved after the promotion can only be rewound deliberately, never
  * silently over later work.
  */
-export function rollbackPromotedSkillCandidate(
+export async function rollbackPromotedSkillCandidate(
   store: Store,
   repositoryId: string,
   skillId: string,
   candidateId: string,
   actor: string,
-): Json {
+): Promise<Json> {
   if (typeof skillId !== 'string' || !SKILL_ID_PATTERN.test(skillId)) fail(400, 'invalid_skill_id', 'skill_id');
-  const candidate = getSkillCandidate(store, repositoryId, skillId, candidateId);
+  const candidate = await getSkillCandidate(store, repositoryId, skillId, candidateId);
   if (candidate.status !== 'promoted') fail(409, 'skill_candidate_not_promoted', 'status');
   const revalidated = revalidateStoredProposal(store, repositoryId, candidate, actor);
-  const { skill } = getSkill(store, repositoryId, skillId, { include_content: false });
+  const { skill } = await getSkill(store, repositoryId, skillId, { include_content: false });
   if (skill.origin !== 'console') {
     fail(409, 'skill_promotion_origin_readonly', 'origin', { origin: skill.origin });
   }
   const latest = Number(skill.latest_version);
-  const promotedVersion = promotedVersionFromTrail(store, candidateId);
-  const latestHash = store.get('SELECT content_hash FROM skill_versions WHERE skill_id=? AND version=?', skillId, latest)?.content_hash;
+  const promotedVersion = await promotedVersionFromTrail(store, candidateId);
+  const latestHash = (await oldSql(store.pg).get('SELECT content_hash FROM skill_versions WHERE skill_id=? AND version=?', skillId, latest))?.content_hash;
   if (latest !== promotedVersion || typeof latestHash !== 'string' || latestHash !== libraryValidatedFiles(candidate.slug, revalidated).content_hash) {
     fail(409, 'skill_rollback_conflict', 'latest_version', { latest_version: latest, base_version: candidate.base_version });
   }
-  return store.transaction(() => {
-    refuseFrozenBaseline(store, skillId);
-    const moved = store.run(
+  return store.pg.transaction(async sql => {
+    await lockProjectConfiguration(sql, repositoryId);
+    await sql`SELECT id FROM skills WHERE id=${skillId} FOR UPDATE`;
+    await refuseFrozenBaseline(store, skillId);
+    const moved = await oldSql(store.pg).run(
       'UPDATE skills SET latest_version=?, updated_at=?, updated_by=? WHERE id=? AND latest_version=?',
       candidate.base_version, nowIso(), actor, skillId, latest,
     );
     if (!moved.changes) fail(409, 'skill_rollback_conflict', 'latest_version');
-    recordSkillCandidateEvent(store, candidateId, 'rolled_back', 'promoted', {
+    await recordSkillCandidateEvent(store, candidateId, 'rolled_back', 'promoted', {
       from_version: latest,
       to_version: candidate.base_version,
     }, actor);
     store.audit(actor, 'skill_candidate.rolled_back', candidateId, repositoryId);
     return {
-      candidate: getSkillCandidate(store, repositoryId, skillId, candidateId),
+      candidate: await getSkillCandidate(store, repositoryId, skillId, candidateId),
       rollback: { version: candidate.base_version, previous_version: latest },
     } as unknown as Json;
   });
@@ -414,7 +422,7 @@ const promotionRoute = /^\/api\/repositories\/([^/]+)\/skills\/([^/]+)\/candidat
  * feature), then the `eval.skill_promotion` switch, then the candidate switch — while either is
  * off every endpoint fails closed with 409, so an upgraded deployment behaves exactly as before.
  */
-export function skillPromotionApi(store: Store, user: Actor, method: string, url: URL, input: Json): Json | undefined {
+export async function skillPromotionApi(store: Store, user: Actor, method: string, url: URL, input: Json): Promise<Json | undefined> {
   const match = promotionRoute.exec(url.pathname);
   if (!match) return undefined;
   superAdmin(user);
@@ -433,11 +441,11 @@ export function skillPromotionApi(store: Store, user: Actor, method: string, url
   if (method !== 'POST') return fail(405, 'method_not_allowed');
   if (action === 'promote') {
     if (Object.keys(input).some(key => key !== 'eval_id')) fail(400, 'unknown_field');
-    return promoteSkillCandidate(store, repo, skillId, candidateId, { eval_id: input.eval_id }, user.id);
+    return await promoteSkillCandidate(store, repo, skillId, candidateId, { eval_id: input.eval_id }, user.id);
   }
   if (action === 'reject') {
     if (Object.keys(input).some(key => key !== 'reason')) fail(400, 'unknown_field');
-    return rejectEvaluatingSkillCandidate(store, repo, skillId, candidateId, { reason: input.reason }, user.id) as unknown as Json;
+    return await rejectEvaluatingSkillCandidate(store, repo, skillId, candidateId, { reason: input.reason }, user.id) as unknown as Json;
   }
-  return rollbackPromotedSkillCandidate(store, repo, skillId, candidateId, user.id);
+  return await rollbackPromotedSkillCandidate(store, repo, skillId, candidateId, user.id);
 }

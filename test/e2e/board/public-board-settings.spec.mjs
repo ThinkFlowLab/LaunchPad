@@ -332,4 +332,3 @@ test('project board settings customize title, branch lines, thresholds and tab v
     expect(errors).toEqual([]);
   } finally { for (const fn of cleanup.reverse()) await fn(); }
 });
-

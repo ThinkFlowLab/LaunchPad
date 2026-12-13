@@ -1022,7 +1022,7 @@ export class ChannelServiceBindings {
     // Feishu identity from a missing project authority, so the page can point at the step that is actually missing.
     const linked = await channelGet(this.store, `SELECT 1 FROM external_identities WHERE connector=? AND principal_id=? AND provider='feishu'
       AND host='open.feishu.cn' AND status='active' AND (expires_at IS NULL OR expires_at>?)`,
-      `${chat.connector_id}:${chat.app_id}`, actor.principal_id, Date.now());
+      `${chat.connector_id}:${chat.app_id}`, actor.principal_id, new Date().toISOString());
     fail(403, linked ? 'capability_forbidden' : 'external_binding_required');
   }
 }

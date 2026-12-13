@@ -643,10 +643,10 @@ export class PublicBoards {
           const skipPrevPaths = await this.computeSkipPrevPaths(String(repo.repository_id), prevDirectory, [], staging!);
           const publishedSlugs = await this.detectPublishedSlugs(String(repo.repository_id), prevDirectory, root);
           await this.writeMergedManifest(staging!, String(repo.repository_id), String(repo.full_name), prevDirectory, publishedSlugs);
-          if (this.store.hasTable('pr_lifecycle_metrics')) {
+          {
             try {
-              const deliverySnap = getRepositoryDeliverySnapshot(this.store, String(repo.repository_id), { window: '7d', nowMs: this.now() });
-              const deliveryTrend = getRepositoryDeliveryTimeseries(this.store, String(repo.repository_id), { window: '180d', nowMs: this.now() });
+              const deliverySnap = await getRepositoryDeliverySnapshot(this.store, String(repo.repository_id), { window: '7d', nowMs: this.now() });
+              const deliveryTrend = await getRepositoryDeliveryTimeseries(this.store, String(repo.repository_id), { window: '180d', nowMs: this.now() });
               const sanitizedDelivery = sanitizeDeliverySnapshotForPublicBoard(deliverySnap, deliveryTrend);
               await mkdir(join(staging!, 'board/data'), { recursive: true });
               await writeFile(join(staging!, 'board/data/delivery-health.json'), JSON.stringify(sanitizedDelivery));

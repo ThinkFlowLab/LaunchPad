@@ -14,7 +14,9 @@ import { deriveIssueRow, loadContextMaps } from './issues.js';
 import { derivePrRow, loadPrContextMaps } from './prs.js';
 import { clipDecisionText, synthesizeHumanDecision, type HumanDecisionCard } from './decision.js';
 import { getRepositoryDeliveryGuardrails } from '../pr-metrics/snapshot.js';
-import { readDeliveryHealthRow, safeJsonArray } from '../pr-metrics/storage.js';
+import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
+import { oldRows } from '../tasks/repo/shape.js';
+import { safeJsonArray } from '../pr-metrics/storage.js';
 
 const ACTIVE_STATUSES = ['running', 'preparing', 'implementing', 'validating', 'publishing', 'result_ready'] as const;
 const ACTIVE_SQL = "('running','preparing','implementing','validating','publishing','result_ready')";
@@ -643,17 +645,18 @@ async function collectDecisionsAndReviews(
   });
 
   // Enrich pending human-review PRs with delivery risk/conflict guardrails so high-risk stale & conflicted PRs surface at the top.
-  if (store.hasTable('pr_lifecycle_metrics') && (botPrReviews.length || humanPrReviews.length)) {
+  const cards = [...botPrReviews, ...humanPrReviews];
+  if (cards.length) {
     const nowMs = Date.now();
-    const slaCache = new Map<string, number>();
-    const enrichReviewCard = (card: any) => {
-      const rid = String(card.repository_id);
-      const metric = store.get(
-        `SELECT state, is_draft, is_high_risk, high_risk_reasons, mergeable_state, created_at, ready_for_review_at
-         FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?`,
-        rid,
-        Number(card.number),
-      );
+    const sql = store.pg.sql;
+    const rows = oldRows(await sql`SELECT m.repository_id, m.pr_number, m.state, m.is_draft, m.is_high_risk,
+      m.high_risk_reasons, m.mergeable_state, m.created_at, m.ready_for_review_at, h.high_risk_sla_hours
+      FROM unnest(${cards.map(c => String(c.repository_id))}::text[], ${cards.map(c => Number(c.number))}::integer[]) AS k(repository_id,pr_number)
+      JOIN pr_lifecycle_metrics m USING (repository_id,pr_number)
+      LEFT JOIN repository_delivery_health h USING (repository_id)`);
+    const byKey = new Map(rows.map(row => [`${row.repository_id}:${row.pr_number}`, row]));
+    for (const card of cards) {
+      const metric = byKey.get(`${card.repository_id}:${card.number}`);
       if (!metric) {
         card.is_high_risk = false;
         card.high_risk_stale = false;
@@ -661,13 +664,9 @@ async function collectDecisionsAndReviews(
         card.mergeable_state = 'unknown';
         card.has_conflict = false;
         card.age_hours = null;
-        return;
+        continue;
       }
-      let slaHours = slaCache.get(rid);
-      if (slaHours === undefined) {
-        slaHours = readDeliveryHealthRow(store, rid).high_risk_sla_hours;
-        slaCache.set(rid, slaHours);
-      }
+      const slaHours = Number(metric.high_risk_sla_hours ?? DEFAULT_HIGH_RISK_SLA_HOURS);
       const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
         ? metric.ready_for_review_at
         : String(metric.created_at || '');
@@ -683,9 +682,7 @@ async function collectDecisionsAndReviews(
       card.mergeable_state = mergeableState;
       card.has_conflict = isOpenNonDraft && mergeableState === 'dirty';
       card.age_hours = ageHours;
-    };
-    for (const c of botPrReviews) enrichReviewCard(c);
-    for (const c of humanPrReviews) enrichReviewCard(c);
+    }
   }
 
   // Sort Bot PRs: high-risk stale first, then conflicted, then CI passed (tier 0) -> CI unknown -> CI running -> CI failed;

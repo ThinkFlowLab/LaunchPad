@@ -1,4 +1,5 @@
-import type { ReadStore, Row } from '../storage/sql-telemetry.js';
+import { metrics } from './repo.js';
+import type { Store, Row } from '../storage/database.js';
 import {
   DEFAULT_NIGHTLY_CONSECUTIVE_FAILURES_THRESHOLD,
   DEFAULT_NIGHTLY_MIN_DAYS_7D,
@@ -109,15 +110,15 @@ function rowFormalApprovals(row: Row): { formal: boolean; human: boolean; ai: bo
 }
 
 /**
- * Lightweight real-time guardrails snapshot for Workbench and 5s status polls (`ReadStore`-compatible).
+ * Lightweight real-time guardrails snapshot for Workbench and 5s status polls (`Store`-compatible).
  */
-export function getRepositoryDeliveryGuardrails(
-  store: ReadStore,
+export async function getRepositoryDeliveryGuardrails(
+  store: Store,
   repositoryId: string,
   nowMs = Date.now(),
-): RepositoryDeliveryGuardrails {
+): Promise<RepositoryDeliveryGuardrails> {
   const sampledAt = new Date(nowMs).toISOString();
-  const health = readDeliveryHealthRow(store, repositoryId);
+  const health = await readDeliveryHealthRow(store, repositoryId);
 
   let redDurationHours = 0;
   if (health.main_ci_status === 'broken' && health.main_ci_broken_since) {
@@ -130,8 +131,8 @@ export function getRepositoryDeliveryGuardrails(
   const conflictedItems: ConflictedPrItem[] = [];
   let openNonDraftCount = 0;
 
-  if (store.hasTable('pr_lifecycle_metrics')) {
-    const openRows = store.all(
+  {
+    const openRows = await metrics.all(store,
       `SELECT pr_number, title, is_bot_pr, author_login, head_ref, mergeable_state,
               created_at, ready_for_review_at, is_high_risk, high_risk_source, high_risk_reasons
        FROM pr_lifecycle_metrics
@@ -219,19 +220,19 @@ export function getRepositoryDeliveryGuardrails(
  * Single source of truth for single-repository PR delivery & quality health metrics.
  * Consumed by Console Overview, Caretaking, ManagementService, Cross-Repo Snapshot, and Public Boards.
  */
-export function getRepositoryDeliverySnapshot(
-  store: ReadStore,
+export async function getRepositoryDeliverySnapshot(
+  store: Store,
   repositoryId: string,
   options: { window?: DeliveryWindow; nowMs?: number } = {},
-): RepositoryDeliverySnapshot {
+): Promise<RepositoryDeliverySnapshot> {
   const window = options.window ?? '7d';
   const nowMs = options.nowMs ?? Date.now();
   const sampledAt = new Date(nowMs).toISOString();
 
-  const repoRow = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
+  const repoRow = await metrics.get(store, 'SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
   const fullName = repoRow ? String(repoRow.full_name) : repositoryId;
-  const health = readDeliveryHealthRow(store, repositoryId);
-  const guardrails = getRepositoryDeliveryGuardrails(store, repositoryId, nowMs);
+  const health = await readDeliveryHealthRow(store, repositoryId);
+  const guardrails = await getRepositoryDeliveryGuardrails(store, repositoryId, nowMs);
 
   const cutoff7d = new Date(nowMs - 7 * 86_400_000).toISOString();
   const cutoff30d = new Date(nowMs - 30 * 86_400_000).toISOString();
@@ -239,8 +240,7 @@ export function getRepositoryDeliverySnapshot(
   const cutoffWindow = new Date(nowMs - windowToDays(window) * 86_400_000).toISOString();
 
   // Strictly default-branch merged PRs (target_is_default_branch = 1)
-  const merged180Rows: Row[] = store.hasTable('pr_lifecycle_metrics')
-    ? store.all(
+  const merged180Rows: Row[] = await metrics.all(store,
         `SELECT pr_number, created_at, ready_for_review_at, first_approved_at, merged_at,
                 review_rounds, human_approver_ids, bot_approver_ids, formal_non_author_approved,
                 reverted_by_pr_number, reverted_at, fixed_forward_by_count, linked_incident_count,
@@ -252,8 +252,7 @@ export function getRepositoryDeliverySnapshot(
         repositoryId,
         cutoff180d,
         sampledAt,
-      )
-    : [];
+      );
 
   const merged7dRows = merged180Rows.filter(r => String(r.merged_at) >= cutoff7d);
   const merged30dRows = merged180Rows.filter(r => String(r.merged_at) >= cutoff30d);
@@ -267,8 +266,8 @@ export function getRepositoryDeliverySnapshot(
   let fixForward30d = 0;
   let incident30d = 0;
 
-  if (store.hasTable('pr_outcome_attributions') && store.hasTable('pr_lifecycle_metrics')) {
-    const attrRows = store.all(
+  {
+    const attrRows = await metrics.all(store,
       `SELECT a.outcome_kind, a.target_pr_number, a.detected_at, m.merged_at
        FROM pr_outcome_attributions a
        INNER JOIN pr_lifecycle_metrics m
@@ -332,19 +331,15 @@ export function getRepositoryDeliverySnapshot(
   const velocityBreached = p90_7d !== null && p90_7d > health.merge_p90_target_hours;
 
   // Nightly workflows (all enabled workflows, ordered primary first)
-  const nightlyRows = store.hasTable('repository_nightly_health')
-    ? store
-        .all(
+  const nightlyRows = (await metrics.all(store,
           'SELECT * FROM repository_nightly_health WHERE repository_id=? AND enabled=1 ORDER BY is_primary DESC, workflow_name ASC',
           repositoryId,
-        )
-        .map(mapNightlyHealthRow)
-    : [];
+        )).map(mapNightlyHealthRow);
 
-  const nightlySnapshots: NightlyWorkflowSnapshot[] = nightlyRows.map(row => {
-    const live = evaluateNightlyHealthLive(store, row, nowMs);
+  const nightlySnapshots: NightlyWorkflowSnapshot[] = await Promise.all(nightlyRows.map(async row => {
+    const live = await evaluateNightlyHealthLive(store, row, nowMs);
     const candidates = live.consecutive_failures >= 1
-      ? findNightlyRegressionCandidates(store, repositoryId, live.last_success_at, live.last_run_at)
+      ? await findNightlyRegressionCandidates(store, repositoryId, live.last_success_at, live.last_run_at)
       : [];
     return {
       workflow_path: row.workflow_path,
@@ -354,7 +349,7 @@ export function getRepositoryDeliverySnapshot(
       ...live,
       regression_candidates: candidates,
     };
-  });
+  }));
   const primaryNightly = nightlySnapshots.find(w => w.is_primary) ?? nightlySnapshots[0] ?? null;
   const nightlyBreachedCount = nightlySnapshots.filter(w => w.breached).length;
 
@@ -407,9 +402,7 @@ export function getRepositoryDeliverySnapshot(
   const over200 = sizeLines.length > 0 ? round1((sizeLines.filter(l => l > 200).length / sizeLines.length) * 100) : null;
 
   // Backfill job status
-  const backfillRow = store.hasTable('pr_metrics_backfill_jobs')
-    ? store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId)
-    : undefined;
+  const backfillRow = await metrics.get(store, 'SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
   const backfillJob = backfillRow ? mapBackfillJobRow(backfillRow) : null;
 
   // Assemble structured breach & attention list
@@ -626,11 +619,11 @@ function weekStartIso(ms: number): string {
 /**
  * Weekly delivery trend timeseries for default-branch merged PRs.
  */
-export function getRepositoryDeliveryTimeseries(
-  store: ReadStore,
+export async function getRepositoryDeliveryTimeseries(
+  store: Store,
   repositoryId: string,
   options: { window?: DeliveryWindow; nowMs?: number } = {},
-): DeliveryTimeseriesPoint[] {
+): Promise<DeliveryTimeseriesPoint[]> {
   const window = options.window ?? '180d';
   const nowMs = options.nowMs ?? Date.now();
   const days = windowToDays(window);
@@ -650,8 +643,8 @@ export function getRepositoryDeliveryTimeseries(
     bucketMap.set(new Date(cur).toISOString().slice(0, 10), { merged: [], reverts: new Set(), fixForwards: 0 });
   }
 
-  if (store.hasTable('pr_lifecycle_metrics')) {
-    const rows = store.all(
+  {
+    const rows = await metrics.all(store,
       `SELECT pr_number, created_at, ready_for_review_at, merged_at,
               human_approver_ids, bot_approver_ids, formal_non_author_approved
        FROM pr_lifecycle_metrics
@@ -675,8 +668,8 @@ export function getRepositoryDeliveryTimeseries(
     }
   }
 
-  if (store.hasTable('pr_outcome_attributions') && store.hasTable('pr_lifecycle_metrics')) {
-    const attrs = store.all(
+  {
+    const attrs = await metrics.all(store,
       `SELECT a.outcome_kind, a.target_pr_number, a.detected_at
        FROM pr_outcome_attributions a
        INNER JOIN pr_lifecycle_metrics m
@@ -764,17 +757,16 @@ export interface PrMetricsListItem {
   deletions: number | null;
 }
 
-export function listRepositoryPrMetrics(
-  store: ReadStore,
+export async function listRepositoryPrMetrics(
+  store: Store,
   repositoryId: string,
   options: { filter?: string; limit?: number; offset?: number; nowMs?: number } = {},
-): { prs: PrMetricsListItem[]; total: number; limit: number; offset: number } {
+): Promise<{ prs: PrMetricsListItem[]; total: number; limit: number; offset: number }> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
   const offset = Math.max(0, Math.floor(options.offset ?? 0));
-  if (!store.hasTable('pr_lifecycle_metrics')) return { prs: [], total: 0, limit, offset };
 
   const nowMs = options.nowMs ?? Date.now();
-  const health = readDeliveryHealthRow(store, repositoryId);
+  const health = await readDeliveryHealthRow(store, repositoryId);
   const staleCutoffIso = new Date(nowMs - health.high_risk_sla_hours * 3_600_000).toISOString();
 
   const filter = options.filter || 'all';
@@ -793,8 +785,8 @@ export function listRepositoryPrMetrics(
   }
 
   const where = clauses.join(' AND ');
-  const totalRow = store.get(`SELECT count(*) AS total FROM pr_lifecycle_metrics WHERE ${where}`, ...args);
-  const rows = store.all(
+  const totalRow = await metrics.get(store, `SELECT count(*) AS total FROM pr_lifecycle_metrics WHERE ${where}`, ...args);
+  const rows = await metrics.all(store,
     `SELECT * FROM pr_lifecycle_metrics WHERE ${where}
      ORDER BY CASE WHEN state='open' THEN 0 ELSE 1 END ASC, COALESCE(merged_at, updated_at, created_at) DESC
      LIMIT ? OFFSET ?`,
@@ -857,11 +849,11 @@ export function listRepositoryPrMetrics(
 /**
  * Aggregates cross-repository daily delivery health snapshot across all authorized enabled repositories.
  */
-export function getCrossRepoDeliverySnapshot(
-  store: ReadStore,
+export async function getCrossRepoDeliverySnapshot(
+  store: Store,
   allowedRepoIds: string[] | null,
   options: { window?: DeliveryWindow; onlyBreached?: boolean; includeDisabled?: boolean; nowMs?: number } = {},
-): CrossRepoDeliverySnapshot {
+): Promise<CrossRepoDeliverySnapshot> {
   const window = options.window ?? '7d';
   const nowMs = options.nowMs ?? Date.now();
   const sampledAt = new Date(nowMs).toISOString();
@@ -869,7 +861,7 @@ export function getCrossRepoDeliverySnapshot(
   const enabledFilter = options.includeDisabled ? '' : 'AND COALESCE(p.enabled, 1) = 1';
   let repoRows: Row[];
   if (allowedRepoIds === null) {
-    repoRows = store.all(
+    repoRows = await metrics.all(store,
       `SELECT r.id, r.full_name
        FROM repositories r
        LEFT JOIN policies p ON p.repository_id = r.id
@@ -880,7 +872,7 @@ export function getCrossRepoDeliverySnapshot(
     repoRows = [];
   } else {
     const placeholders = allowedRepoIds.map(() => '?').join(',');
-    repoRows = store.all(
+    repoRows = await metrics.all(store,
       `SELECT r.id, r.full_name
        FROM repositories r
        LEFT JOIN policies p ON p.repository_id = r.id
@@ -908,7 +900,7 @@ export function getCrossRepoDeliverySnapshot(
   };
 
   for (const r of repoRows) {
-    const snap = getRepositoryDeliverySnapshot(store, String(r.id), { window, nowMs });
+    const snap = await getRepositoryDeliverySnapshot(store, String(r.id), { window, nowMs });
     const breachCount = snap.breaches.filter(b => b.severity === 'breach').length;
     const attentionCount = snap.breaches.filter(b => b.severity === 'attention').length;
     const row: CrossRepoDeliveryRow = {

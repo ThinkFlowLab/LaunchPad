@@ -1,5 +1,6 @@
+import { metrics, writeMetrics } from './repo.js';
 import type { Store } from '../storage/database.js';
-import type { ReadStore, Row } from '../storage/sql-telemetry.js';
+import type { Row } from '../storage/database.js';
 import { fail } from '../core/security.js';
 import {
   DEFAULT_CONFLICT_RATIO_TARGET_PCT,
@@ -13,188 +14,6 @@ import {
   type RepositoryDeliveryHealthRow,
   type RepositoryNightlyHealthRow,
 } from './types.js';
-
-export function prMetricsStorage(store: Store): void {
-  store.db.exec(`
-    CREATE TABLE IF NOT EXISTS pr_lifecycle_metrics (
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      pr_number INTEGER NOT NULL,
-      pr_node_id TEXT,
-      title TEXT NOT NULL DEFAULT '',
-      state TEXT NOT NULL CHECK(state IN ('open','closed','merged')),
-      is_draft INTEGER NOT NULL DEFAULT 0,
-      is_bot_pr INTEGER NOT NULL DEFAULT 0,
-      author_github_id TEXT,
-      author_login TEXT,
-      base_ref TEXT NOT NULL DEFAULT '',
-      target_is_default_branch INTEGER NOT NULL DEFAULT 1,
-      head_ref TEXT NOT NULL DEFAULT '',
-      head_sha TEXT,
-      merge_commit_sha TEXT,
-      mergeable_state TEXT NOT NULL DEFAULT 'unknown',
-      created_at TEXT NOT NULL,
-      ready_for_review_at TEXT,
-      first_push_at TEXT,
-      first_ai_review_at TEXT,
-      first_human_review_at TEXT,
-      first_approved_at TEXT,
-      merged_at TEXT,
-      closed_at TEXT,
-      deployed_at TEXT,
-      push_count INTEGER NOT NULL DEFAULT 0,
-      review_rounds INTEGER NOT NULL DEFAULT 0,
-      ai_review_rounds INTEGER NOT NULL DEFAULT 0,
-      human_approver_ids TEXT NOT NULL DEFAULT '[]',
-      bot_approver_ids TEXT NOT NULL DEFAULT '[]',
-      formal_non_author_approved INTEGER NOT NULL DEFAULT 0,
-      human_approvals_count INTEGER NOT NULL DEFAULT 0,
-      human_participants_tier TEXT CHECK(human_participants_tier IN ('zero','one','two_plus')),
-      is_high_risk INTEGER NOT NULL DEFAULT 0,
-      high_risk_source TEXT,
-      high_risk_reasons TEXT NOT NULL DEFAULT '[]',
-      latest_ai_review_verdict TEXT,
-      latest_security_verdict TEXT,
-      approval_policy_mode TEXT,
-      policy_required_humans INTEGER,
-      policy_risk_types TEXT NOT NULL DEFAULT '[]',
-      is_revert INTEGER NOT NULL DEFAULT 0,
-      reverts_pr_number INTEGER,
-      reverted_by_pr_number INTEGER,
-      reverted_at TEXT,
-      fix_forward_of_pr_number INTEGER,
-      fixed_forward_by_count INTEGER NOT NULL DEFAULT 0,
-      linked_incident_count INTEGER NOT NULL DEFAULT 0,
-      changed_files INTEGER,
-      additions INTEGER,
-      deletions INTEGER,
-      source TEXT NOT NULL DEFAULT 'webhook' CHECK(source IN ('webhook','backfill')),
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (repository_id, pr_number)
-    );
-    CREATE INDEX IF NOT EXISTS pr_metrics_repo_merged
-      ON pr_lifecycle_metrics(repository_id, target_is_default_branch, merged_at)
-      WHERE state = 'merged';
-    CREATE INDEX IF NOT EXISTS pr_metrics_repo_open
-      ON pr_lifecycle_metrics(repository_id, is_draft, is_high_risk, ready_for_review_at)
-      WHERE state = 'open';
-    CREATE INDEX IF NOT EXISTS pr_metrics_repo_merge_sha
-      ON pr_lifecycle_metrics(repository_id, merge_commit_sha)
-      WHERE merge_commit_sha IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS pr_metrics_repo_reverted
-      ON pr_lifecycle_metrics(repository_id, reverted_at)
-      WHERE reverted_by_pr_number IS NOT NULL;
-
-    CREATE TABLE IF NOT EXISTS pr_lifecycle_events (
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      pr_number INTEGER NOT NULL,
-      event_type TEXT NOT NULL CHECK(event_type IN (
-        'opened','ready_for_review','converted_to_draft','synchronize',
-        'ai_review_completed','bot_approved',
-        'human_review_commented','human_changes_requested','human_approved','review_dismissed',
-        'sticky_approval_preserved','merged','closed','reopened','deployed'
-      )),
-      actor_github_id TEXT,
-      actor_is_bot INTEGER NOT NULL DEFAULT 0,
-      head_sha TEXT,
-      external_ref TEXT NOT NULL,
-      meta TEXT NOT NULL DEFAULT '{}',
-      occurred_at TEXT NOT NULL,
-      UNIQUE(repository_id, pr_number, event_type, external_ref)
-    );
-    CREATE INDEX IF NOT EXISTS pr_events_repo_pr_time
-      ON pr_lifecycle_events(repository_id, pr_number, occurred_at);
-
-    CREATE TABLE IF NOT EXISTS pr_outcome_attributions (
-      id TEXT PRIMARY KEY,
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      target_pr_number INTEGER NOT NULL,
-      outcome_kind TEXT NOT NULL CHECK(outcome_kind IN ('revert','fix_forward','incident_issue','nightly_regression','release_block')),
-      evidence_type TEXT NOT NULL CHECK(evidence_type IN ('pr','issue','commit','workflow_run','release','manual')),
-      evidence_ref TEXT NOT NULL,
-      confidence TEXT NOT NULL CHECK(confidence IN ('deterministic','inferred','manual_confirmed','manual_dismissed')),
-      reason TEXT NOT NULL DEFAULT '',
-      detected_at TEXT NOT NULL,
-      reviewed_by TEXT,
-      reviewed_at TEXT,
-      UNIQUE(repository_id, target_pr_number, outcome_kind, evidence_type, evidence_ref)
-    );
-    CREATE INDEX IF NOT EXISTS pr_outcomes_repo_target
-      ON pr_outcome_attributions(repository_id, target_pr_number, confidence);
-    CREATE INDEX IF NOT EXISTS pr_outcomes_repo_detected
-      ON pr_outcome_attributions(repository_id, outcome_kind, detected_at);
-
-    CREATE TABLE IF NOT EXISTS repository_delivery_health (
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      default_branch TEXT NOT NULL DEFAULT 'main',
-      main_ci_status TEXT NOT NULL DEFAULT 'unknown' CHECK(main_ci_status IN ('healthy','broken','recovering','unknown')),
-      main_ci_broken_since TEXT,
-      main_ci_broken_sha TEXT,
-      main_ci_failing_workflows TEXT NOT NULL DEFAULT '[]',
-      main_ci_workflow_states TEXT NOT NULL DEFAULT '{}',
-      main_ci_last_green_at TEXT,
-      main_ci_last_green_sha TEXT,
-      release_cadence_days INTEGER,
-      next_planned_release_at TEXT,
-      last_release_tag TEXT,
-      last_release_at TEXT,
-      release_overdue_days REAL,
-      merge_p90_target_hours INTEGER NOT NULL DEFAULT ${DEFAULT_MERGE_P90_TARGET_HOURS},
-      conflict_ratio_target_pct INTEGER NOT NULL DEFAULT ${DEFAULT_CONFLICT_RATIO_TARGET_PCT},
-      high_risk_sla_hours INTEGER NOT NULL DEFAULT ${DEFAULT_HIGH_RISK_SLA_HOURS},
-      main_ci_red_sla_hours REAL NOT NULL DEFAULT ${DEFAULT_MAIN_CI_RED_SLA_HOURS},
-      high_risk_patterns TEXT NOT NULL DEFAULT '[]',
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS repository_nightly_health (
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      workflow_name TEXT NOT NULL,
-      is_primary INTEGER NOT NULL DEFAULT 0,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      runs_7d_total INTEGER NOT NULL DEFAULT 0,
-      runs_7d_passed INTEGER NOT NULL DEFAULT 0,
-      distinct_days_7d INTEGER NOT NULL DEFAULT 0,
-      consecutive_failures INTEGER NOT NULL DEFAULT 0,
-      last_run_id INTEGER,
-      last_run_conclusion TEXT,
-      last_run_at TEXT,
-      last_success_at TEXT,
-      last_success_sha TEXT,
-      updated_at TEXT NOT NULL,
-      PRIMARY KEY (repository_id, workflow_path)
-    );
-
-    CREATE TABLE IF NOT EXISTS repository_nightly_runs (
-      repository_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-      workflow_path TEXT NOT NULL,
-      run_id INTEGER NOT NULL,
-      event TEXT NOT NULL DEFAULT 'schedule',
-      head_branch TEXT NOT NULL DEFAULT '',
-      head_sha TEXT,
-      conclusion TEXT NOT NULL DEFAULT '',
-      occurred_at TEXT NOT NULL,
-      PRIMARY KEY (repository_id, workflow_path, run_id)
-    );
-    CREATE INDEX IF NOT EXISTS repo_nightly_runs_lookup
-      ON repository_nightly_runs(repository_id, workflow_path, occurred_at DESC);
-
-    CREATE TABLE IF NOT EXISTS pr_metrics_backfill_jobs (
-      repository_id TEXT PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
-      status TEXT NOT NULL CHECK(status IN ('pending','running','completed','paused','failed')),
-      lookback_days INTEGER NOT NULL DEFAULT 180,
-      cursor TEXT,
-      scanned_prs INTEGER NOT NULL DEFAULT 0,
-      attributed_outcomes INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT,
-      next_run_at INTEGER NOT NULL DEFAULT 0,
-      started_at TEXT,
-      finished_at TEXT,
-      updated_at TEXT NOT NULL
-    );
-  `);
-}
 
 export function safeJsonArray(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
@@ -216,19 +35,19 @@ export function safeJsonRecord<T = unknown>(raw: unknown): Record<string, T> {
   }
 }
 
-export function resolveRepositoryDefaultBranch(store: ReadStore, repositoryId: string, fallback = 'main'): string {
-  if (store.hasTable('repository_delivery_health')) {
-    const row = store.get('SELECT default_branch FROM repository_delivery_health WHERE repository_id=?', repositoryId);
+export async function resolveRepositoryDefaultBranch(store: Store, repositoryId: string, fallback = 'main'): Promise<string> {
+  {
+    const row = await metrics.get(store, 'SELECT default_branch FROM repository_delivery_health WHERE repository_id=?', repositoryId);
     const branch = typeof row?.default_branch === 'string' ? row.default_branch.trim() : '';
     if (branch) return branch;
   }
-  if (store.hasTable('policies')) {
-    const policy = store.get('SELECT base_branch FROM policies WHERE repository_id=?', repositoryId);
+  {
+    const policy = await metrics.get(store, 'SELECT base_branch FROM policies WHERE repository_id=?', repositoryId);
     const branch = typeof policy?.base_branch === 'string' ? policy.base_branch.trim() : '';
     if (branch) return branch;
   }
-  if (store.hasTable('actions_schedule_guard_state')) {
-    const guard = store.get('SELECT default_branch FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
+  {
+    const guard = await metrics.get(store, 'SELECT default_branch FROM actions_schedule_guard_state WHERE repository_id=?', repositoryId);
     const branch = typeof guard?.default_branch === 'string' ? guard.default_branch.trim() : '';
     if (branch) return branch;
   }
@@ -262,18 +81,17 @@ export function mapDeliveryHealthRow(row: Row | undefined, repositoryId: string,
   };
 }
 
-export function readDeliveryHealthRow(store: ReadStore, repositoryId: string): RepositoryDeliveryHealthRow {
-  const fallback = resolveRepositoryDefaultBranch(store, repositoryId);
-  if (!store.hasTable('repository_delivery_health')) return mapDeliveryHealthRow(undefined, repositoryId, fallback);
-  const row = store.get('SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
+export async function readDeliveryHealthRow(store: Store, repositoryId: string): Promise<RepositoryDeliveryHealthRow> {
+  const fallback = await resolveRepositoryDefaultBranch(store, repositoryId);
+  const row = await metrics.get(store, 'SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
   return mapDeliveryHealthRow(row, repositoryId, fallback);
 }
 
-export function ensureDeliveryHealthRow(store: Store, repositoryId: string, defaultBranch?: string, nowIso = new Date().toISOString()): RepositoryDeliveryHealthRow {
-  const resolved = (defaultBranch && defaultBranch.trim()) || resolveRepositoryDefaultBranch(store, repositoryId);
-  const existing = store.get('SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
+export async function ensureDeliveryHealthRow(store: Store, repositoryId: string, defaultBranch?: string, nowIso = new Date().toISOString()): Promise<RepositoryDeliveryHealthRow> {
+  const resolved = (defaultBranch && defaultBranch.trim()) || await resolveRepositoryDefaultBranch(store, repositoryId);
+  const existing = await metrics.get(store, 'SELECT * FROM repository_delivery_health WHERE repository_id=?', repositoryId);
   if (!existing) {
-    store.run(
+    await metrics.run(store,
       `INSERT OR IGNORE INTO repository_delivery_health(repository_id, default_branch, updated_at)
        VALUES(?, ?, ?)`,
       repositoryId,
@@ -281,14 +99,14 @@ export function ensureDeliveryHealthRow(store: Store, repositoryId: string, defa
       nowIso,
     );
   } else if (defaultBranch && defaultBranch.trim() && existing.default_branch !== defaultBranch.trim()) {
-    store.run(
+    await metrics.run(store,
       'UPDATE repository_delivery_health SET default_branch=?, updated_at=? WHERE repository_id=?',
       defaultBranch.trim(),
       nowIso,
       repositoryId,
     );
   }
-  return readDeliveryHealthRow(store, repositoryId);
+  return await readDeliveryHealthRow(store, repositoryId);
 }
 
 export function mapNightlyHealthRow(row: Row): RepositoryNightlyHealthRow {
@@ -439,14 +257,14 @@ export function validateDeliverySettingsPatch(input: Record<string, unknown>): D
   return out;
 }
 
-export function updateDeliveryMetricsSettings(
+export async function updateDeliveryMetricsSettings(
   store: Store,
   repositoryId: string,
   patch: DeliveryMetricsSettingsPatch,
   nowIso = new Date().toISOString(),
-): { health: RepositoryDeliveryHealthRow; nightly_workflows: RepositoryNightlyHealthRow[] } {
-  return store.transaction(() => {
-    const current = ensureDeliveryHealthRow(store, repositoryId, patch.default_branch, nowIso);
+): Promise<{ health: RepositoryDeliveryHealthRow; nightly_workflows: RepositoryNightlyHealthRow[] }> {
+  return writeMetrics(store, repositoryId, async () => {
+    const current = await ensureDeliveryHealthRow(store, repositoryId, patch.default_branch, nowIso);
     const nextDefaultBranch = patch.default_branch ?? current.default_branch;
     const nextCadence = patch.release_cadence_days !== undefined ? patch.release_cadence_days : current.release_cadence_days;
     const nextPlanned = patch.next_planned_release_at !== undefined ? patch.next_planned_release_at : current.next_planned_release_at;
@@ -456,7 +274,7 @@ export function updateDeliveryMetricsSettings(
     const nextMainRed = patch.main_ci_red_sla_hours ?? current.main_ci_red_sla_hours;
     const nextPatterns = patch.high_risk_patterns !== undefined ? patch.high_risk_patterns : current.high_risk_patterns;
 
-    store.run(
+    await metrics.run(store,
       `UPDATE repository_delivery_health
        SET default_branch=?, release_cadence_days=?, next_planned_release_at=?,
            merge_p90_target_hours=?, conflict_ratio_target_pct=?,
@@ -476,7 +294,7 @@ export function updateDeliveryMetricsSettings(
     );
 
     if (patch.default_branch && patch.default_branch !== current.default_branch) {
-      store.run(
+      await metrics.run(store,
         `UPDATE pr_lifecycle_metrics
          SET target_is_default_branch = CASE WHEN base_ref = ? THEN 1 ELSE 0 END,
              updated_at = ?
@@ -490,16 +308,16 @@ export function updateDeliveryMetricsSettings(
     if (patch.nightly_workflows !== undefined) {
       const hasPrimary = patch.nightly_workflows.some(w => w.is_primary === true && w.enabled !== false);
       if (hasPrimary) {
-        store.run('UPDATE repository_nightly_health SET is_primary=0 WHERE repository_id=?', repositoryId);
+        await metrics.run(store, 'UPDATE repository_nightly_health SET is_primary=0 WHERE repository_id=?', repositoryId);
       }
       for (const wf of patch.nightly_workflows) {
-        const existing = store.get(
+        const existing = await metrics.get(store,
           'SELECT workflow_name, is_primary, enabled FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
           repositoryId,
           wf.workflow_path,
         );
         if (existing) {
-          store.run(
+          await metrics.run(store,
             `UPDATE repository_nightly_health
              SET workflow_name=?, is_primary=?, enabled=?, updated_at=?
              WHERE repository_id=? AND workflow_path=?`,
@@ -511,7 +329,7 @@ export function updateDeliveryMetricsSettings(
             wf.workflow_path,
           );
         } else {
-          store.run(
+          await metrics.run(store,
             `INSERT INTO repository_nightly_health(
                repository_id, workflow_path, workflow_name, is_primary, enabled, updated_at
              ) VALUES(?, ?, ?, ?, ?, ?)`,
@@ -526,10 +344,8 @@ export function updateDeliveryMetricsSettings(
       }
     }
 
-    const health = readDeliveryHealthRow(store, repositoryId);
-    const nightlyRows = store
-      .all('SELECT * FROM repository_nightly_health WHERE repository_id=? ORDER BY is_primary DESC, workflow_name ASC', repositoryId)
-      .map(mapNightlyHealthRow);
+    const health = await readDeliveryHealthRow(store, repositoryId);
+    const nightlyRows = (await metrics.all(store, 'SELECT * FROM repository_nightly_health WHERE repository_id=? ORDER BY is_primary DESC, workflow_name ASC', repositoryId)).map(mapNightlyHealthRow);
     return { health, nightly_workflows: nightlyRows };
   });
 }

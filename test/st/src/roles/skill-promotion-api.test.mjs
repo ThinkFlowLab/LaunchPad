@@ -1,3 +1,5 @@
+import { seed } from '../../../fixtures/store.mjs';
+import { oldSql } from '../../../../dist/db/old-sql.js';
 // HTTP-surface tests for the skill promotion gate and rollback
 // (src/roles/skill-promotion.ts), driven in-process through skillPromotionApi exactly as
 // src/server.ts dispatches it, over real paired evaluations executed against a loopback model
@@ -57,7 +59,7 @@ function promotionRoutes(skillId, candidateId) {
 async function promotionFixture(t, { switches = 'both', promotion = true } = {}) {
   const fx = await pairingFixture(t, { switches });
   if (promotion) {
-    fx.store.run("INSERT INTO settings VALUES('eval.skill_promotion','1') ON CONFLICT(key) DO UPDATE SET value='1'");
+    await fx.store.settings.set('eval.skill_promotion', true, 'admin');
   }
   fx.callPromotionApi = async (method, path, input = {}, actor = superUser) =>
     skillPromotionApi(fx.store, actor, method, new URL('http://control-plane.test' + path), input);
@@ -119,8 +121,8 @@ test('default deployment: every promotion endpoint fails closed and nothing anyw
   const fx = await promotionFixture(t, { switches: 'none', promotion: false });
   // With the promotion switch off the whole surface is closed, so the candidate row is seeded
   // directly — the switch gate must still fire first, before any candidate lookup.
-  const candidate = createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
-  const latestBefore = getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version;
+  const candidate = await createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
+  const latestBefore = (await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version;
 
   for (const [method, path, input] of promotionRoutes(fx.skillId, candidate.id)) {
     const error = await promotionError(fx, method, path, input);
@@ -132,11 +134,12 @@ test('default deployment: every promotion endpoint fails closed and nothing anyw
   assert.equal(bogus.code, 'skill_promotion_disabled');
 
   // Zero behavior change: no moved candidate, no bumped version, no audit row, no upstream call.
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, latestBefore);
-  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'draft');
-  assert.equal(fx.store.get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'").n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId).n, 1);
-  assert.equal(fx.store.get("SELECT count(*) n FROM audit WHERE action GLOB 'skill_candidate.promoted' OR action GLOB 'skill_candidate.rejected' OR action GLOB 'skill_candidate.rolled_back' OR action GLOB 'skill_candidate_eval.*'").n, 0);
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, latestBefore);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'draft');
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM skill_candidates WHERE status='promoted'")).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId)).n, 1);
+  await fx.store.auditWritten();
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM audit WHERE action LIKE 'skill_candidate.promoted' OR action LIKE 'skill_candidate.rejected' OR action LIKE 'skill_candidate.rolled_back' OR action LIKE 'skill_candidate_eval.%'")).n, 0);
   assert.equal(fx.upstream.requests.length, 0);
 
   // The switch can only be flipped by the audited super-admin settings PATCH, and the global
@@ -146,9 +149,10 @@ test('default deployment: every promotion endpoint fails closed and nothing anyw
     /super_admin_required/,
   );
   await settingsApi(fx.store, fx.superUser, 'PATCH', '/api/settings', { eval_skill_promotion: true });
-  assert.equal(fx.store.get("SELECT value FROM settings WHERE key='eval.skill_promotion'")?.value, '1');
+  assert.equal(fx.store.settings.get('eval.skill_promotion'), true);
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_promotion'")
+    await (await oldSql(fx.store.pg).all("SELECT action, resource_id FROM audit WHERE action='settings.updated' AND resource_id='eval.skill_promotion'"))
       .map(row => [row.action, row.resource_id]),
     [['settings.updated', 'eval.skill_promotion']],
   );
@@ -158,7 +162,7 @@ test('default deployment: every promotion endpoint fails closed and nothing anyw
 
 test('the switches stay independent: promotion on but candidates off still fails closed, and vice versa', async t => {
   const fx = await promotionFixture(t, { switches: 'pairing-only' });
-  const candidate = createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
+  const candidate = await createSkillCandidate(fx.store, '101', fx.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
   for (const [method, path, input] of promotionRoutes(fx.skillId, candidate.id)) {
     const error = await promotionError(fx, method, path, input);
     assert.equal(error.code, 'skill_candidates_disabled', `${method} ${path} must report skill_candidates_disabled, got ${error.code}`);
@@ -167,7 +171,7 @@ test('the switches stay independent: promotion on but candidates off still fails
   // The promotion switch is its own gate: with the other two switches on but promotion off, the
   // whole surface still fails closed with skill_promotion_disabled.
   const promotionOff = await promotionFixture(t, { switches: 'both', promotion: false });
-  const seeded = createSkillCandidate(promotionOff.store, '101', promotionOff.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
+  const seeded = await createSkillCandidate(promotionOff.store, '101', promotionOff.skillId, { files: proposalFilesFor('Proposed v2.') }, 'admin');
   for (const [method, path, input] of promotionRoutes(promotionOff.skillId, seeded.id)) {
     const error = await promotionError(promotionOff, method, path, input);
     assert.equal(error.code, 'skill_promotion_disabled', `${method} ${path} must report skill_promotion_disabled, got ${error.code}`);
@@ -189,7 +193,7 @@ test('non-super-admins are rejected before the feature even admits to existing: 
     assert.equal(error.status, 403, `${method} ${path} must reject a project admin with 403, got ${error.status}`);
     assert.equal(error.code, 'super_admin_required');
   }
-  assert.equal(fx.store.get("SELECT count(*) n FROM skill_candidates WHERE status<>'draft'").n, 0);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT count(*) n FROM skill_candidates WHERE status<>'draft'")).n, 0);
 });
 
 test('a gate-passing promotion materializes the proposal as the next immutable version', async t => {
@@ -215,9 +219,9 @@ test('a gate-passing promotion materializes the proposal as the next immutable v
   assert.ok(near(promoted.promotion.gate.valid_delta, 0.5));
   assert.ok(near(promoted.promotion.gate.cost_ratio, 1290e-6 / 975e-6), `the cost ratio must come from the validation-split usage, got ${promoted.promotion.gate.cost_ratio}`);
 
-  const skill = getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill;
+  const skill = (await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill;
   assert.equal(skill.latest_version, 2, 'the library pointer moved exactly one version');
-  const versionRow = fx.store.get('SELECT files, source_meta FROM skill_versions WHERE skill_id=? AND version=2', fx.skillId);
+  const versionRow = await oldSql(fx.store.pg).get('SELECT files, source_meta FROM skill_versions WHERE skill_id=? AND version=2', fx.skillId);
   const files = JSON.parse(versionRow.files);
   assert.deepEqual(files.map(file => file.path), ['SKILL.md', 'references/runbook.md']);
   assert.ok(files[0].content.includes('Proposed v2.'), 'the promoted version carries the proposal content');
@@ -236,16 +240,17 @@ test('a gate-passing promotion materializes the proposal as the next immutable v
   assert.equal(transition.detail.version, 2);
   assert.equal(transition.detail.eval_id, pairing.id);
   assert.equal(transition.detail.gate.verdict, 'promote');
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action GLOB 'skill_candidate*' ORDER BY rowid").map(row => row.action),
+    await (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq")).map(row => row.action),
     ['skill_candidate.created', 'skill_candidate.evaluation_started', 'skill_candidate_eval.started', 'skill_candidate.promoted'],
   );
 
   // Isolation holds through promotion too: the task bank history and the production ledger stay empty.
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_runs').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_run_results').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM eval_run_usage').n, 0);
-  assert.equal(fx.store.get('SELECT count(*) n FROM model_requests').n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_runs')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_run_results')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM eval_run_usage')).n, 0);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM model_requests')).n, 0);
 
   // The resolution is terminal: no second promotion, no withdrawal.
   const again = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'promote'), { eval_id: pairing.id });
@@ -269,8 +274,8 @@ test('the gate rejects train-only evidence, ties and unmetered costs; summary co
   assert.equal(trainError.status, 409);
   assert.equal(trainError.code, 'skill_promotion_gate_failed');
   assert.equal(trainError.detail.reason, 'gate_not_grounded');
-  assert.equal(trainFx.store.get("SELECT status FROM skill_candidates WHERE id=?", trainCandidate.id).status, 'evaluating');
-  assert.equal(trainFx.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', trainFx.skillId).n, 1);
+  assert.equal((await oldSql(trainFx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", trainCandidate.id)).status, 'evaluating');
+  assert.equal((await oldSql(trainFx.store.pg).get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', trainFx.skillId)).n, 1);
 
   // A tie on the validation split is a rejection — equality never promotes.
   const tieFx = await promotionFixture(t);
@@ -284,7 +289,7 @@ test('the gate rejects train-only evidence, ties and unmetered costs; summary co
 
   // Tampering the pairing's summary columns to fake an improvement changes nothing: the verdict
   // is recomputed from the stored per-task rows.
-  tieFx.store.run('UPDATE skill_candidate_evals SET baseline_valid=0.0, candidate_valid=1.0 WHERE id=?', tiePairing.id);
+  await oldSql(tieFx.store.pg).run('UPDATE skill_candidate_evals SET baseline_valid=0.0, candidate_valid=1.0 WHERE id=?', tiePairing.id);
   const tampered = await promotionError(tieFx, 'POST', actionPath(tieFx.skillId, tieCandidate.id, 'promote'), { eval_id: tiePairing.id });
   assert.equal(tampered.code, 'skill_promotion_gate_failed');
   assert.equal(tampered.detail.reason, 'gate_no_improvement');
@@ -292,14 +297,14 @@ test('the gate rejects train-only evidence, ties and unmetered costs; summary co
   // Unmetered cost fails the gate closed: arms that scored but could not be priced never promote.
   const unpriced = await promotionFixture(t);
   const unpricedSet = await seedPromotionBank(unpriced);
-  unpriced.store.run('DELETE FROM model_pricing WHERE model_id=?', 'model-1');
+  await seed(unpriced.store, 'DELETE FROM model_pricing WHERE model_id=?', 'model-1');
   routePromotion(unpriced);
   const { candidate: unpricedCandidate, pairing: unpricedPairing } = await evaluatedCandidate(unpriced, { set: unpricedSet });
   assert.ok(near(unpricedPairing.candidate_valid, 1.0), 'the arms still scored without pricing');
   const costError = await promotionError(unpriced, 'POST', actionPath(unpriced.skillId, unpricedCandidate.id, 'promote'), { eval_id: unpricedPairing.id });
   assert.equal(costError.code, 'skill_promotion_gate_failed');
   assert.equal(costError.detail.reason, 'gate_cost_unknown');
-  assert.equal(unpriced.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', unpriced.skillId).n, 1);
+  assert.equal((await oldSql(unpriced.store.pg).get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', unpriced.skillId)).n, 1);
 
   // A cost ratio above the hardcoded ceiling of two rejects, and nothing in the request can relax it.
   const expensive = await promotionFixture(t);
@@ -318,7 +323,7 @@ test('the gate rejects train-only evidence, ties and unmetered costs; summary co
   const ratioError = await promotionError(expensive, 'POST', actionPath(expensive.skillId, expensiveCandidate.id, 'promote'), { eval_id: expensivePairing.id });
   assert.equal(ratioError.code, 'skill_promotion_gate_failed');
   assert.equal(ratioError.detail.reason, 'gate_cost_ratio');
-  assert.equal(expensive.store.get("SELECT status FROM skill_candidates WHERE id=?", expensiveCandidate.id).status, 'evaluating');
+  assert.equal((await oldSql(expensive.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", expensiveCandidate.id)).status, 'evaluating');
 });
 
 test('a contract-less validation task leaves the pairing ungrounded: skipped rows fail the gate closed', async t => {
@@ -333,7 +338,7 @@ test('a contract-less validation task leaves the pairing ungrounded: skipped row
   const { candidate, pairing } = await evaluatedCandidate(fx, { set });
   assert.equal(pairing.status, 'completed');
   assert.equal(
-    fx.store.get("SELECT count(*) n FROM skill_candidate_eval_results WHERE eval_id=? AND split='validation' AND status='skipped'", pairing.id).n,
+    (await oldSql(fx.store.pg).get("SELECT count(*) n FROM skill_candidate_eval_results WHERE eval_id=? AND split='validation' AND status='skipped'", pairing.id)).n,
     2, 'both arms stored exactly one skipped row for the contract-less validation task',
   );
   assert.equal(fx.upstream.requests.filter(request => request.body?.messages?.[0]?.content?.includes('Write the handover note')).length, 0,
@@ -343,11 +348,11 @@ test('a contract-less validation task leaves the pairing ungrounded: skipped row
   assert.equal(error.status, 409);
   assert.equal(error.code, 'skill_promotion_gate_failed');
   assert.equal(error.detail.reason, 'gate_not_grounded');
-  assert.equal(fx.store.get("SELECT status FROM skill_candidates WHERE id=?", candidate.id).status, 'evaluating');
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId).n, 1);
+  assert.equal((await oldSql(fx.store.pg).get("SELECT status FROM skill_candidates WHERE id=?", candidate.id)).status, 'evaluating');
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId)).n, 1);
 
   // The verdict stays recomputed from the rows: lying summary columns cannot ground it either.
-  fx.store.run('UPDATE skill_candidate_evals SET baseline_valid=0.0, candidate_valid=1.0 WHERE id=?', pairing.id);
+  await oldSql(fx.store.pg).run('UPDATE skill_candidate_evals SET baseline_valid=0.0, candidate_valid=1.0 WHERE id=?', pairing.id);
   const tampered = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'promote'), { eval_id: pairing.id });
   assert.equal(tampered.code, 'skill_promotion_gate_failed');
   assert.equal(tampered.detail.reason, 'gate_not_grounded');
@@ -370,11 +375,12 @@ test('rejection resolves an evaluating candidate without consulting the gate', a
   const transition = events.find(event => event.event === 'rejected');
   assert.equal(transition.from_status, 'evaluating');
   assert.equal(transition.to_status, 'rejected');
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action GLOB 'skill_candidate*' ORDER BY rowid").map(row => row.action),
+    await (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq")).map(row => row.action),
     ['skill_candidate.created', 'skill_candidate.evaluation_started', 'skill_candidate_eval.started', 'skill_candidate.rejected'],
   );
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, 1, 'rejection never moves the library');
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, 1, 'rejection never moves the library');
 
   const again = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'reject'), { reason: 'twice' });
   assert.equal(again.code, 'skill_candidate_not_evaluating');
@@ -386,21 +392,22 @@ test('rollback rewinds the pointer, keeps every trace and refuses anything that 
   routePromotion(fx);
   const { candidate, pairing } = await evaluatedCandidate(fx, { set });
   await fx.callPromotionApi('POST', actionPath(fx.skillId, candidate.id, 'promote'), { eval_id: pairing.id });
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, 2);
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, 2);
 
   const rolledBack = await fx.callPromotionApi('POST', actionPath(fx.skillId, candidate.id, 'rollback'), {});
   assert.equal(rolledBack.rollback.version, 1);
   assert.equal(rolledBack.rollback.previous_version, 2);
   assert.equal(rolledBack.candidate.status, 'promoted', 'the candidate keeps its promoted status');
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, 1);
-  assert.equal(fx.store.get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId).n, 2, 'no version row is deleted');
-  const retained = JSON.parse(fx.store.get('SELECT files FROM skill_versions WHERE skill_id=? AND version=2', fx.skillId).files);
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, 1);
+  assert.equal((await oldSql(fx.store.pg).get('SELECT count(*) n FROM skill_versions WHERE skill_id=?', fx.skillId)).n, 2, 'no version row is deleted');
+  const retained = JSON.parse((await oldSql(fx.store.pg).get('SELECT files FROM skill_versions WHERE skill_id=? AND version=2', fx.skillId)).files);
   assert.ok(retained[0].content.includes('Proposed v2.'), 'the promoted version stays in the history intact');
   const events = (await fx.callCandidateApi('GET', `${pairingPath(fx.skillId, candidate.id)}/events`)).events;
   const trail = events.find(event => event.event === 'rolled_back');
   assert.deepEqual(trail.detail, { from_version: 2, to_version: 1 });
+  await fx.store.auditWritten();
   assert.deepEqual(
-    fx.store.all("SELECT action FROM audit WHERE action GLOB 'skill_candidate*' ORDER BY rowid").map(row => row.action),
+    await (await oldSql(fx.store.pg).all("SELECT action FROM audit WHERE action LIKE 'skill_candidate%' ORDER BY seq")).map(row => row.action),
     ['skill_candidate.created', 'skill_candidate.evaluation_started', 'skill_candidate_eval.started', 'skill_candidate.promoted', 'skill_candidate.rolled_back'],
   );
 
@@ -409,9 +416,9 @@ test('rollback rewinds the pointer, keeps every trace and refuses anything that 
   assert.equal(twice.code, 'skill_rollback_conflict');
 
   // Version numbers are never reused: the next console write allocates above the retained history.
-  const bumped = updateConsoleSkill(fx.store, '101', fx.skillId, { expected_version: 1, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Console v3.') }] }, 'admin');
+  const bumped = await updateConsoleSkill(fx.store, '101', fx.skillId, { expected_version: 1, files: [{ path: 'SKILL.md', content: skillMd(SLUG, 'Console v3.') }] }, 'admin');
   assert.equal(bumped.version.version, 3);
-  assert.equal(getSkill(fx.store, '101', fx.skillId, { include_content: false }).skill.latest_version, 3);
+  assert.equal((await getSkill(fx.store, '101', fx.skillId, { include_content: false })).skill.latest_version, 3);
 
   // With the pointer moved forward the rollback refuses: it never rewinds over later work.
   const moved = await promotionError(fx, 'POST', actionPath(fx.skillId, candidate.id, 'rollback'), {});
@@ -444,7 +451,7 @@ test('route and input discipline: wrong verbs, unknown pairings and cross-scope 
   // A pairing of one candidate does not exist for another: a second evaluating candidate cannot
   // promote through the first one's pairing.
   const second = await createDraftCandidate(fx, 'Proposed v3.');
-  beginSkillCandidateEvaluation(fx.store, '101', fx.skillId, second.id, { eval_id: 'eval-second' }, 'admin');
+  await beginSkillCandidateEvaluation(fx.store, '101', fx.skillId, second.id, { eval_id: 'eval-second' }, 'admin');
   const cross = await promotionError(fx, 'POST', actionPath(fx.skillId, second.id, 'promote'), { eval_id: pairing.id });
   assert.equal(cross.code, 'eval_pairing_not_found');
 

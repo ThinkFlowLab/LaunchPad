@@ -66,7 +66,7 @@ export function evalSkillVariantsPairingEnabled(store: Store): boolean {
 // keeps its exact shape.
 export const EVAL_SKILL_PROMOTION_KEY = 'eval.skill_promotion';
 export function evalSkillPromotionEnabled(store: Store): boolean {
-  return store.get('SELECT value FROM settings WHERE key=?', EVAL_SKILL_PROMOTION_KEY)?.value === '1';
+  return store.settings.get(EVAL_SKILL_PROMOTION_KEY) === true;
 }
 // The default computer resources live in the manager, which applies them; computer_defaults is null while it cannot be read.
 // assistant_computers (#457): the manager keeps the container settings, the control plane the HOME settings; null when the
@@ -118,7 +118,7 @@ export async function settingsApi(store: Store, user: Actor, method: string, pat
       store.audit(user.id, 'settings.updated', EVAL_SKILL_VARIANTS_PAIRING_KEY);
     }
     if (input.eval_skill_promotion !== undefined) {
-      store.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', EVAL_SKILL_PROMOTION_KEY, input.eval_skill_promotion ? '1' : '0');
+      await store.settings.set(EVAL_SKILL_PROMOTION_KEY, input.eval_skill_promotion as boolean, user.id);
       store.audit(user.id, 'settings.updated', EVAL_SKILL_PROMOTION_KEY);
     }
     if (computer) store.audit(user.id, 'settings.updated', 'computer.defaults');

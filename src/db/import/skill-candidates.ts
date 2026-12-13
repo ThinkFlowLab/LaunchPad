@@ -36,7 +36,7 @@ export const skillCandidatesImport: ImportStep = {
       }
       const skipped: ImportedTable['skipped'] = [];
       function* batches() {
-        for (const row of source.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY id`).iterate()) {
+        for (const row of source.prepare(`SELECT ${columns.join(',')} FROM ${table} ORDER BY ${table === 'skill_candidate_events' ? 'rowid' : 'id'}`).iterate()) {
           let reason = skip?.(row);
           for (const column of ['created_at', 'updated_at']) {
             if (!(column in row) || reason) continue;

@@ -1,3 +1,4 @@
+import { metrics, writeMetrics } from './repo.js';
 import { randomUUID } from 'node:crypto';
 import type { Store } from '../storage/database.js';
 import type { Json } from '../core/security.js';
@@ -50,7 +51,7 @@ export function actorGithubId(user: unknown): string | null {
   return String(raw).trim();
 }
 
-export function recordPrLifecycleEvent(
+export async function recordPrLifecycleEvent(
   store: Store,
   input: {
     repositoryId: string;
@@ -63,9 +64,9 @@ export function recordPrLifecycleEvent(
     meta?: Record<string, unknown>;
     occurredAt: string;
   },
-): boolean {
+): Promise<boolean> {
   const id = `ple_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-  const res = store.run(
+  const res = await metrics.run(store,
     `INSERT OR IGNORE INTO pr_lifecycle_events(
        id, repository_id, pr_number, event_type, actor_github_id, actor_is_bot,
        head_sha, external_ref, meta, occurred_at
@@ -95,13 +96,13 @@ export function recordPrLifecycleEvent(
  *    strictly excludes reviews invalidated by `review_dismissed` or superseded by `human_changes_requested`.
  *    Splits active formal `APPROVED` into `human_approver_ids` and `bot_approver_ids`.
  */
-export function recomputePrLifecycleFromEvents(
+export async function recomputePrLifecycleFromEvents(
   store: Store,
   repositoryId: string,
   prNumber: number,
   nowIso = new Date().toISOString(),
-): void {
-  const prRow = store.get(
+): Promise<void> {
+  const prRow = await metrics.get(store,
     'SELECT author_github_id, author_login, ready_for_review_at, first_push_at, deployed_at FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?',
     repositoryId,
     prNumber,
@@ -111,11 +112,11 @@ export function recomputePrLifecycleFromEvents(
   const authorId = prRow.author_github_id ? String(prRow.author_github_id) : null;
   const authorLogin = prRow.author_login ? String(prRow.author_login).toLowerCase() : null;
 
-  const events = store.all(
-    `SELECT rowid, event_type, actor_github_id, actor_is_bot, meta, occurred_at
+  const events = await metrics.all(store,
+    `SELECT seq, event_type, actor_github_id, actor_is_bot, meta, occurred_at
      FROM pr_lifecycle_events
      WHERE repository_id=? AND pr_number=?
-     ORDER BY occurred_at ASC, rowid ASC`,
+     ORDER BY occurred_at ASC, seq ASC`,
     repositoryId,
     prNumber,
   );
@@ -242,7 +243,7 @@ export function recomputePrLifecycleFromEvents(
   const formalApproved = (humanApprovers.length + botApprovers.length) > 0 ? 1 : 0;
   const tier: HumanParticipantsTier = humanCount === 0 ? 'zero' : humanCount === 1 ? 'one' : 'two_plus';
 
-  store.run(
+  await metrics.run(store,
     `UPDATE pr_lifecycle_metrics
      SET push_count=?, review_rounds=?, ai_review_rounds=?,
          first_push_at=?, first_ai_review_at=?, first_human_review_at=?, first_approved_at=?, deployed_at=?,
@@ -302,12 +303,12 @@ export interface UpsertPrMetricInput {
   updatedAt: string;
 }
 
-export function upsertPrLifecycleMetric(store: Store, input: UpsertPrMetricInput): { attributed: number } {
-  const health = ensureDeliveryHealthRow(store, input.repositoryId, input.defaultBranch, input.updatedAt);
+export async function upsertPrLifecycleMetric(store: Store, input: UpsertPrMetricInput): Promise<{ attributed: number }> {
+  const health = await ensureDeliveryHealthRow(store, input.repositoryId, input.defaultBranch, input.updatedAt);
   const effectiveDefault = input.defaultBranch || health.default_branch;
   const targetIsDefault = input.baseRef === effectiveDefault ? 1 : 0;
 
-  const existing = store.get(
+  const existing = await metrics.get(store,
     `SELECT ready_for_review_at, mergeable_state, high_risk_source, is_high_risk, high_risk_reasons, is_bot_pr,
             changed_files, additions, deletions
      FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?`,
@@ -355,13 +356,13 @@ export function upsertPrLifecycleMetric(store: Store, input: UpsertPrMetricInput
     ? (input.isBotPr ? 1 : 0)
     : existing
       ? Number(existing.is_bot_pr || 0)
-      : (store.hasTable('bot_pull_requests') && !!store.get(
+      : (!!await metrics.get(store,
           'SELECT 1 FROM bot_pull_requests WHERE repository_id=? AND number=?',
           input.repositoryId,
           input.prNumber,
         ) ? 1 : 0);
 
-  store.run(
+  await metrics.run(store,
     `INSERT INTO pr_lifecycle_metrics(
        repository_id, pr_number, pr_node_id, title, state, is_draft, is_bot_pr,
        author_github_id, author_login, base_ref, target_is_default_branch,
@@ -426,7 +427,7 @@ export function upsertPrLifecycleMetric(store: Store, input: UpsertPrMetricInput
 
   let attributed = 0;
   if (input.state === 'merged' && input.mergedAt) {
-    const attrRes = attributeMergedPullRequest(store, {
+    const attrRes = await attributeMergedPullRequest(store, {
       repositoryId: input.repositoryId,
       prNumber: input.prNumber,
       title: input.title ?? '',
@@ -445,7 +446,7 @@ export function upsertPrLifecycleMetric(store: Store, input: UpsertPrMetricInput
 /**
  * Records an internal LaunchPad AI PR review completion event on `pr_lifecycle_metrics`.
  */
-export function recordAiReviewMetric(
+export async function recordAiReviewMetric(
   store: Store,
   input: {
     repositoryId: string;
@@ -456,59 +457,59 @@ export function recordAiReviewMetric(
     files?: string[];
     occurredAt?: string;
   },
-): void {
-  if (!store.hasTable('pr_lifecycle_metrics') || !store.hasTable('pr_lifecycle_events')) return;
-  const nowIso = input.occurredAt ?? new Date().toISOString();
-  const exists = store.get(
-    'SELECT pr_number, high_risk_source FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?',
-    input.repositoryId,
-    input.prNumber,
-  );
-  if (!exists) return;
+): Promise<void> {
+  await writeMetrics(store, input.repositoryId, async () => {
+    const nowIso = input.occurredAt ?? new Date().toISOString();
+    const exists = await metrics.get(store,
+      'SELECT pr_number, high_risk_source FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?',
+      input.repositoryId,
+      input.prNumber,
+    );
+    if (!exists) return;
 
-  recordPrLifecycleEvent(store, {
-    repositoryId: input.repositoryId,
-    prNumber: input.prNumber,
-    eventType: 'ai_review_completed',
-    actorGithubId: 'launchpad-ai',
-    actorIsBot: true,
-    headSha: input.headSha ?? null,
-    externalRef: `task:${input.taskId}`,
-    meta: { verdict: input.verdict },
-    occurredAt: nowIso,
-  });
+    await recordPrLifecycleEvent(store, {
+      repositoryId: input.repositoryId,
+      prNumber: input.prNumber,
+      eventType: 'ai_review_completed',
+      actorGithubId: 'launchpad-ai',
+      actorIsBot: true,
+      headSha: input.headSha ?? null,
+      externalRef: `task:${input.taskId}`,
+      meta: { verdict: input.verdict },
+      occurredAt: nowIso,
+    });
 
-  if (input.files?.length && exists.high_risk_source !== 'ai_classifier' && exists.high_risk_source !== 'hard_floor') {
-    const health = readDeliveryHealthRow(store, input.repositoryId);
-    const hr = classifyHighRiskHeuristic({ files: input.files, customPatterns: health.high_risk_patterns });
-    if (hr.isHighRisk) {
-      store.run(
-        `UPDATE pr_lifecycle_metrics
-         SET is_high_risk=1, high_risk_source='heuristic', high_risk_reasons=?, updated_at=?
-         WHERE repository_id=? AND pr_number=?`,
-        JSON.stringify(hr.reasons),
-        nowIso,
-        input.repositoryId,
-        input.prNumber,
-      );
+    if (input.files?.length && exists.high_risk_source !== 'ai_classifier' && exists.high_risk_source !== 'hard_floor') {
+      const health = await readDeliveryHealthRow(store, input.repositoryId);
+      const hr = classifyHighRiskHeuristic({ files: input.files, customPatterns: health.high_risk_patterns });
+      if (hr.isHighRisk) {
+        await metrics.run(store,
+          `UPDATE pr_lifecycle_metrics
+           SET is_high_risk=1, high_risk_source='heuristic', high_risk_reasons=?, updated_at=?
+           WHERE repository_id=? AND pr_number=?`,
+          JSON.stringify(hr.reasons),
+          nowIso,
+          input.repositoryId,
+          input.prNumber,
+        );
+      }
     }
-  }
 
-  recomputePrLifecycleFromEvents(store, input.repositoryId, input.prNumber, nowIso);
+    await recomputePrLifecycleFromEvents(store, input.repositoryId, input.prNumber, nowIso);
+  });
 }
 
 /**
  * Syncs open PR mergeable/draft state from GraphQL batch snapshots (e.g. BotPrWakeScanner).
  */
-export function syncOpenPrMergeableState(
+export async function syncOpenPrMergeableState(
   store: Store,
   repositoryId: string,
   prNumber: number,
   snapshot: { mergeable?: unknown; isDraft?: boolean; state?: string; headSha?: string | null },
   nowIso = new Date().toISOString(),
-): void {
-  if (!store.hasTable('pr_lifecycle_metrics')) return;
-  const existing = store.get(
+): Promise<void> {
+  const existing = await metrics.get(store,
     'SELECT state FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?',
     repositoryId,
     prNumber,
@@ -518,7 +519,7 @@ export function syncOpenPrMergeableState(
   const nextState = snapshot.state
     ? (snapshot.state.toLowerCase() === 'merged' ? 'merged' : snapshot.state.toLowerCase() === 'closed' ? 'closed' : 'open')
     : String(existing.state);
-  store.run(
+  await metrics.run(store,
     `UPDATE pr_lifecycle_metrics
      SET mergeable_state=CASE WHEN ? != 'unknown' THEN ? ELSE mergeable_state END,
          is_draft=COALESCE(?, is_draft),
@@ -541,63 +542,62 @@ export function syncOpenPrMergeableState(
  * Zero-blocking Phase B webhook telemetry collector.
  * Called inside `WebhookProcessor.processWebhookDelivery` transaction; fail-soft on unexpected payload shapes.
  */
-export function collectPrMetricsWebhook(
+export async function collectPrMetricsWebhook(
   store: Store,
   repositoryId: string,
   event: string,
   payload: Json,
   deliveryId: string,
   nowMs = Date.now(),
-): void {
-  if (!store.hasTable('pr_lifecycle_metrics')) return;
-  const nowIso = new Date(nowMs).toISOString();
-  const repoObj = payload.repository as Record<string, unknown> | undefined;
-  const defaultBranch = typeof repoObj?.default_branch === 'string' && repoObj.default_branch.trim()
-    ? repoObj.default_branch.trim()
-    : undefined;
-  if (defaultBranch) {
-    ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
-  }
-
+): Promise<void> {
   try {
-    switch (event) {
-      case 'pull_request':
-        handlePullRequestWebhook(store, repositoryId, payload, deliveryId, defaultBranch, nowIso);
-        break;
-      case 'pull_request_review':
-        handlePullRequestReviewWebhook(store, repositoryId, payload, deliveryId, defaultBranch, nowIso);
-        break;
-      case 'workflow_run':
-        handleWorkflowRunWebhook(store, repositoryId, payload, defaultBranch, nowMs);
-        break;
-      case 'check_suite':
-        handleCheckSuiteWebhook(store, repositoryId, payload, defaultBranch, nowMs);
-        break;
-      case 'release':
-        handleReleaseWebhook(store, repositoryId, payload, nowMs);
-        break;
-      case 'issues':
-        handleIssuesWebhook(store, repositoryId, payload, nowIso);
-        break;
-      case 'deployment_status':
-        handleDeploymentStatusWebhook(store, repositoryId, payload, deliveryId, nowIso);
-        break;
-      default:
-        break;
-    }
+    await writeMetrics(store, repositoryId, async () => {
+      const nowIso = new Date(nowMs).toISOString();
+      const repoObj = payload.repository as Record<string, unknown> | undefined;
+      const defaultBranch = typeof repoObj?.default_branch === 'string' && repoObj.default_branch.trim()
+        ? repoObj.default_branch.trim()
+        : undefined;
+      if (defaultBranch) await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
+
+      switch (event) {
+        case 'pull_request':
+          await handlePullRequestWebhook(store, repositoryId, payload, deliveryId, defaultBranch, nowIso);
+          break;
+        case 'pull_request_review':
+          await handlePullRequestReviewWebhook(store, repositoryId, payload, deliveryId, defaultBranch, nowIso);
+          break;
+        case 'workflow_run':
+          await handleWorkflowRunWebhook(store, repositoryId, payload, defaultBranch, nowMs);
+          break;
+        case 'check_suite':
+          await handleCheckSuiteWebhook(store, repositoryId, payload, defaultBranch, nowMs);
+          break;
+        case 'release':
+          await handleReleaseWebhook(store, repositoryId, payload, nowMs);
+          break;
+        case 'issues':
+          await handleIssuesWebhook(store, repositoryId, payload, nowIso);
+          break;
+        case 'deployment_status':
+          await handleDeploymentStatusWebhook(store, repositoryId, payload, deliveryId, nowIso);
+          break;
+        default:
+          break;
+      }
+    });
   } catch {
     // Fail-soft: telemetry must never block or fail core webhook delivery processing.
   }
 }
 
-function handlePullRequestWebhook(
+async function handlePullRequestWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   deliveryId: string,
   defaultBranch: string | undefined,
   nowIso: string,
-): void {
+): Promise<void> {
   const pr = payload.pull_request as Record<string, unknown> | undefined;
   if (!pr) return;
   const prNumber = Number(pr.number);
@@ -619,14 +619,14 @@ function handlePullRequestWebhook(
   const mergedAt = typeof pr.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at)) ? pr.merged_at : (merged ? updatedAt : null);
   const closedAt = typeof pr.closed_at === 'string' && Number.isFinite(Date.parse(pr.closed_at)) ? pr.closed_at : (state !== 'open' ? updatedAt : null);
 
-  const health = ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
+  const health = await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
   const readyForReviewAt = action === 'ready_for_review'
     ? updatedAt
     : (action === 'opened' && !isDraft)
       ? createdAt
       : undefined;
 
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId,
     prNumber,
     prNodeId: typeof pr.node_id === 'string' ? pr.node_id : null,
@@ -668,7 +668,7 @@ function handlePullRequestWebhook(
   if (action === 'closed') mapped = merged ? 'merged' : 'closed';
 
   if (mapped) {
-    recordPrLifecycleEvent(store, {
+    await recordPrLifecycleEvent(store, {
       repositoryId,
       prNumber,
       eventType: mapped,
@@ -679,18 +679,18 @@ function handlePullRequestWebhook(
       meta: { action, actor_login: typeof (sender ?? user)?.login === 'string' ? (sender ?? user)?.login : undefined },
       occurredAt: mapped === 'merged' && mergedAt ? mergedAt : updatedAt,
     });
-    recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
+    await recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
   }
 }
 
-function handlePullRequestReviewWebhook(
+async function handlePullRequestReviewWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   deliveryId: string,
   defaultBranch: string | undefined,
   nowIso: string,
-): void {
+): Promise<void> {
   const action = String(payload.action || '');
   if (action !== 'submitted' && action !== 'dismissed') return;
   const pr = payload.pull_request as Record<string, unknown> | undefined;
@@ -702,14 +702,14 @@ function handlePullRequestReviewWebhook(
   const base = pr.base as Record<string, unknown> | undefined;
   const head = pr.head as Record<string, unknown> | undefined;
   const prAuthor = pr.user as Record<string, unknown> | undefined;
-  const health = ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
+  const health = await ensureDeliveryHealthRow(store, repositoryId, defaultBranch, nowIso);
 
   // Ensure parent PR row exists even if PR was opened before LaunchPad was installed
-  const exists = store.get('SELECT 1 FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?', repositoryId, prNumber);
+  const exists = await metrics.get(store, 'SELECT 1 FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=?', repositoryId, prNumber);
   if (!exists) {
     const merged = pr.merged === true || (typeof pr.merged_at === 'string' && Number.isFinite(Date.parse(pr.merged_at)));
     const state: PrLifecycleState = merged ? 'merged' : String(pr.state || 'open').toLowerCase() === 'closed' ? 'closed' : 'open';
-    upsertPrLifecycleMetric(store, {
+    await upsertPrLifecycleMetric(store, {
       repositoryId,
       prNumber,
       prNodeId: typeof pr.node_id === 'string' ? pr.node_id : null,
@@ -758,7 +758,7 @@ function handlePullRequestReviewWebhook(
 
   if (!eventType) return;
   const hasBody = typeof review.body === 'string' && review.body.trim().length > 0;
-  recordPrLifecycleEvent(store, {
+  await recordPrLifecycleEvent(store, {
     repositoryId,
     prNumber,
     eventType,
@@ -774,16 +774,16 @@ function handlePullRequestReviewWebhook(
     },
     occurredAt,
   });
-  recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
+  await recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
 }
 
-function handleWorkflowRunWebhook(
+async function handleWorkflowRunWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   defaultBranch: string | undefined,
   nowMs: number,
-): void {
+): Promise<void> {
   if (String(payload.action || '') !== 'completed') return;
   const run = payload.workflow_run as Record<string, unknown> | undefined;
   if (!run) return;
@@ -800,7 +800,7 @@ function handleWorkflowRunWebhook(
     : new Date(nowMs).toISOString();
 
   if (workflowPath && Number.isSafeInteger(runId) && runId >= 1) {
-    recordNightlyWorkflowRun(
+    await recordNightlyWorkflowRun(
       store,
       repositoryId,
       {
@@ -817,7 +817,7 @@ function handleWorkflowRunWebhook(
     );
   }
 
-  recordMainBranchCiResult(
+  await recordMainBranchCiResult(
     store,
     repositoryId,
     {
@@ -834,13 +834,13 @@ function handleWorkflowRunWebhook(
   );
 }
 
-function handleCheckSuiteWebhook(
+async function handleCheckSuiteWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   defaultBranch: string | undefined,
   nowMs: number,
-): void {
+): Promise<void> {
   if (String(payload.action || '') !== 'completed') return;
   const suite = payload.check_suite as Record<string, unknown> | undefined;
   if (!suite) return;
@@ -856,7 +856,7 @@ function handleCheckSuiteWebhook(
     : new Date(nowMs).toISOString();
   const suiteKey = `check_suite:${slug || suite.id || 'default'}`;
 
-  recordMainBranchCiResult(
+  await recordMainBranchCiResult(
     store,
     repositoryId,
     {
@@ -873,12 +873,12 @@ function handleCheckSuiteWebhook(
   );
 }
 
-function handleReleaseWebhook(
+async function handleReleaseWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   nowMs: number,
-): void {
+): Promise<void> {
   const action = String(payload.action || '');
   if (action !== 'published' && action !== 'released') return;
   const release = payload.release as Record<string, unknown> | undefined;
@@ -887,7 +887,7 @@ function handleReleaseWebhook(
   const publishedAt = typeof release.published_at === 'string' && Number.isFinite(Date.parse(release.published_at))
     ? release.published_at
     : new Date(nowMs).toISOString();
-  recordReleasePublished(
+  await recordReleasePublished(
     store,
     repositoryId,
     {
@@ -900,12 +900,12 @@ function handleReleaseWebhook(
   );
 }
 
-function handleIssuesWebhook(
+async function handleIssuesWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   nowIso: string,
-): void {
+): Promise<void> {
   const action = String(payload.action || '');
   if (!['opened', 'edited', 'labeled'].includes(action)) return;
   const issue = payload.issue as Record<string, unknown> | undefined;
@@ -915,7 +915,7 @@ function handleIssuesWebhook(
   const labels = Array.isArray(issue.labels)
     ? issue.labels.map(l => (l && typeof l === 'object' ? String((l as Record<string, unknown>).name || '') : '')).filter(Boolean)
     : [];
-  attributeIncidentIssue(store, {
+  await attributeIncidentIssue(store, {
     repositoryId,
     issueNumber,
     title: typeof issue.title === 'string' ? issue.title : '',
@@ -925,20 +925,20 @@ function handleIssuesWebhook(
   });
 }
 
-function handleDeploymentStatusWebhook(
+async function handleDeploymentStatusWebhook(
   store: Store,
   repositoryId: string,
   payload: Json,
   deliveryId: string,
   nowIso: string,
-): void {
+): Promise<void> {
   const status = payload.deployment_status as Record<string, unknown> | undefined;
   const deployment = payload.deployment as Record<string, unknown> | undefined;
   if (!status || !deployment) return;
   if (String(status.state || '').toLowerCase() !== 'success') return;
   const sha = typeof deployment.sha === 'string' ? deployment.sha.trim() : '';
   if (!sha) return;
-  const pr = store.get(
+  const pr = await metrics.get(store,
     `SELECT pr_number FROM pr_lifecycle_metrics
      WHERE repository_id=? AND merge_commit_sha=?
      ORDER BY merged_at DESC LIMIT 1`,
@@ -948,7 +948,7 @@ function handleDeploymentStatusWebhook(
   if (!pr) return;
   const prNumber = Number(pr.pr_number);
   const occurredAt = typeof status.updated_at === 'string' ? status.updated_at : nowIso;
-  recordPrLifecycleEvent(store, {
+  await recordPrLifecycleEvent(store, {
     repositoryId,
     prNumber,
     eventType: 'deployed',
@@ -959,5 +959,5 @@ function handleDeploymentStatusWebhook(
     meta: { environment: deployment.environment ?? null },
     occurredAt,
   });
-  recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
+  await recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
 }

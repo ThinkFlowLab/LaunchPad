@@ -1,3 +1,4 @@
+import { oldSql } from '../../../dist/db/old-sql.js';
 import { test, expect } from '@playwright/test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -36,8 +37,8 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     const hoursAgo = (hrs) => new Date(nowMs - hrs * 3_600_000).toISOString();
     const daysAgo = (days) => new Date(nowMs - days * 86_400_000).toISOString();
 
-    h.store.transaction(() => {
-      updateDeliveryMetricsSettings(h.store, '101', {
+    await h.store.pg.transaction(async () => {
+      await updateDeliveryMetricsSettings(h.store, '101', {
         default_branch: 'main',
         release_cadence_days: 7,
         merge_p90_target_hours: 48,
@@ -45,8 +46,8 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
         conflict_ratio_target_pct: 20,
         main_ci_red_sla_hours: 2,
       });
-      recordReleasePublished(h.store, '101', { tagName: 'v1.5.0', publishedAt: daysAgo(11) }, nowMs);
-      recordMainBranchCiResult(h.store, '101', {
+      await recordReleasePublished(h.store, '101', { tagName: 'v1.5.0', publishedAt: daysAgo(11) }, nowMs);
+      await recordMainBranchCiResult(h.store, '101', {
         workflowKey: '.github/workflows/checks.yml',
         workflowName: 'Checks',
         event: 'push',
@@ -56,7 +57,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
         concludedAt: hoursAgo(3.5),
         defaultBranch: 'main',
       }, nowMs);
-      recordNightlyWorkflowRun(h.store, '101', {
+      await recordNightlyWorkflowRun(h.store, '101', {
         workflowPath: '.github/workflows/nightly.yml',
         workflowName: 'Nightly Core',
         runId: 5001,
@@ -66,7 +67,7 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
         conclusion: 'failure',
         occurredAt: hoursAgo(26),
       }, nowMs);
-      recordNightlyWorkflowRun(h.store, '101', {
+      await recordNightlyWorkflowRun(h.store, '101', {
         workflowPath: '.github/workflows/nightly.yml',
         workflowName: 'Nightly Core',
         runId: 5002,
@@ -77,28 +78,28 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
         occurredAt: hoursAgo(2),
       }, nowMs);
       // Merged PR + Revert + Open high-risk conflicted PR stale 30h
-      upsertPrLifecycleMetric(h.store, {
+      await upsertPrLifecycleMetric(h.store, {
         repositoryId: '101', prNumber: 10, title: 'feat: oauth login', state: 'merged', isDraft: false,
         baseRef: 'main', defaultBranch: 'main', headRef: 'feat/oauth', mergeCommitSha: 'aaaa1010bbbb',
         createdAt: hoursAgo(60), readyForReviewAt: hoursAgo(60), mergedAt: hoursAgo(40),
         changedFiles: 5, additions: 180, deletions: 30, source: 'webhook', updatedAt: hoursAgo(40),
       });
-      upsertPrLifecycleMetric(h.store, {
+      await upsertPrLifecycleMetric(h.store, {
         repositoryId: '101', prNumber: 11, title: 'Revert "feat: oauth login (#10)"', body: 'This reverts commit aaaa1010bbbb',
         state: 'merged', isDraft: false, baseRef: 'main', defaultBranch: 'main', headRef: 'revert-10',
         createdAt: hoursAgo(32), readyForReviewAt: hoursAgo(32), mergedAt: hoursAgo(30),
         changedFiles: 5, additions: 30, deletions: 180, source: 'webhook', updatedAt: hoursAgo(30),
       });
-      upsertPrLifecycleMetric(h.store, {
+      await upsertPrLifecycleMetric(h.store, {
         repositoryId: '101', prNumber: 42, title: 'ci: rotate release workflow', state: 'open', isDraft: false,
         authorLogin: 'dev-alice', baseRef: 'main', defaultBranch: 'main', headRef: 'ci/release',
         mergeableState: 'dirty', createdAt: hoursAgo(30), readyForReviewAt: hoursAgo(30),
         files: ['.github/workflows/release.yml'], source: 'webhook', updatedAt: hoursAgo(1),
       });
       // Seed board_objects for PR #42 so overview/prs displays it alongside delivery badges
-      h.store.run(
-        `INSERT OR REPLACE INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
-         VALUES('101','pr',42,'ci: rotate release workflow','open',0,?)`,
+      await oldSql(h.store.pg).run(
+        `INSERT INTO board_objects(repository_id,object_type,object_number,title,github_state,draft,last_seen)
+         VALUES('101','pr',42,'ci: rotate release workflow','open',0,?) ON CONFLICT(repository_id,object_type,object_number) DO UPDATE SET title=excluded.title,github_state=excluded.github_state,draft=excluded.draft,last_seen=excluded.last_seen`,
         hoursAgo(1),
       );
     });
@@ -225,17 +226,12 @@ test('PR delivery health metrics render across #/projects snapshot, single-proje
     }));
 
     const boardOrigin = h.admin.replace('127.0.0.1', 'localhost');
-    h.store.run(
-      "INSERT OR REPLACE INTO settings(key,value) VALUES('onboarding.public',?)",
-      JSON.stringify({ origin: h.admin }),
-    );
-    h.store.run(
-      "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-      JSON.stringify({ origin: boardOrigin, checked_at: hoursAgo(0.1) }),
-    );
-    h.store.run(
-      `INSERT OR REPLACE INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
-       VALUES(?,'101',1,1,?,0,0,?)`,
+    await h.store.settings.set('onboarding.public', { origin: h.admin });
+    await h.store.settings.set('public_board.origin', { origin: boardOrigin, checked_at: hoursAgo(0.1) });
+    await oldSql(h.store.pg).run(
+      `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
+       VALUES(?,'101',1,1,?,0,0,?) ON CONFLICT(account_id,repository_id) DO UPDATE SET
+       generation=1,collected_generation=1,active_path=excluded.active_path,attempts=0,next_attempt=0,last_collected_at=excluded.last_collected_at`,
       acc.id, snapDir, hoursAgo(0.1),
     );
 

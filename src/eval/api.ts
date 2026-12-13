@@ -99,7 +99,7 @@ export async function evalApi(store: Store, user: Actor, method: string, url: UR
 
   if (path === '/api/eval/outcome-mining/import') {
     if (method !== 'POST') return fail(405, 'method_not_allowed');
-    return mineOutcomeEvalTasks(store, input, user.id) as unknown as Json;
+    return await mineOutcomeEvalTasks(store, input, user.id) as unknown as Json;
   }
 
   const retire = taskRetireRoute.exec(path);

@@ -115,17 +115,17 @@ export async function servePublishedBoard(
   };
   if (path === '/dashboard/data/index.json') {
     const results = await Promise.all(available.map(async row => ({ row, loaded: await loadOptional<any>(row, 'summary.json') })));
-    const reposData = results.flatMap(item => {
+    const reposData = (await Promise.all(results.map(async item => {
       if (!item.loaded.ok) return [];
       let deliveryHealth = item.loaded.data?.deliveryHealth ?? null;
-      if (!deliveryHealth && store.hasTable('pr_lifecycle_metrics')) {
+      if (!deliveryHealth) {
         try {
-          const snap = getRepositoryDeliverySnapshot(store, String(item.row.repository_id), { window: '7d' });
+          const snap = await getRepositoryDeliverySnapshot(store, String(item.row.repository_id), { window: '7d' });
           deliveryHealth = sanitizeDeliverySnapshotForPublicBoard(snap);
         } catch {}
       }
       return [{ ...item.loaded.data, ...(deliveryHealth ? { deliveryHealth } : {}) }];
-    });
+    }))).flat();
     const unavailable = results.flatMap(item => item.loaded.ok ? [] : [{ repository: String(item.row.full_name), file: 'summary.json', reason: item.loaded.reason }]);
     return json({ generatedAt: new Date().toISOString(), repos: reposData, unavailable });
   }
@@ -259,9 +259,9 @@ export async function servePublishedBoard(
         if (ACTIVE_WEB_CONTENT_EXTENSIONS.has(extLower)) return fail(404, 'not_found');
         if (asset === 'data/manifest.json') isManifestAsset = true;
         if (!repo.active_path) return fail(503, 'board_collecting');
-        if (asset === 'data/delivery-health.json' && store.hasTable('pr_lifecycle_metrics')) {
-          const snap = getRepositoryDeliverySnapshot(store, String(repo.repository_id), { window: '7d' });
-          const trend = getRepositoryDeliveryTimeseries(store, String(repo.repository_id), { window: '180d' });
+        if (asset === 'data/delivery-health.json') {
+          const snap = await getRepositoryDeliverySnapshot(store, String(repo.repository_id), { window: '7d' });
+          const trend = await getRepositoryDeliveryTimeseries(store, String(repo.repository_id), { window: '180d' });
           const sanitized = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
           const redactor = boardRedactorForRepo(store, String(repo.repository_id));
           const body = Buffer.from(JSON.stringify(publicContent(sanitized, redactor)), 'utf8');

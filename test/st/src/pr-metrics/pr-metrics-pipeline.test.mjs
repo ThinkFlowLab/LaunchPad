@@ -1,3 +1,4 @@
+import { oldSql } from '../../../../dist/db/old-sql.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -264,13 +265,11 @@ test('PR metrics end-to-end: idempotent webhooks, REST RBAC, workbench/PR/careta
     owner: 'fixture', name: 'project-101', fullName: 'fixture/project-101',
     htmlUrl: 'https://github.com/fixture/project-101', description: null, defaultBranch: 'main',
   }));
-  h.store.run(
-    "INSERT OR REPLACE INTO settings(key,value) VALUES('public_board.origin',?)",
-    JSON.stringify({ origin: 'https://boards.example.test', checked_at: new Date().toISOString() }),
-  );
-  h.store.run(
-    `INSERT OR REPLACE INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
-     VALUES(?,'101',1,1,?,0,0,?)`,
+  await h.store.settings.set('public_board.origin', { origin: 'https://boards.example.test', checked_at: new Date().toISOString() });
+  await oldSql(h.store.pg).run(
+    `INSERT INTO public_board_jobs(account_id,repository_id,generation,collected_generation,active_path,attempts,next_attempt,last_collected_at)
+     VALUES(?,'101',1,1,?,0,0,?) ON CONFLICT(account_id,repository_id) DO UPDATE SET
+       generation=1,collected_generation=1,active_path=excluded.active_path,attempts=0,next_attempt=0,last_collected_at=excluded.last_collected_at`,
     acc.id, snapDir, new Date().toISOString(),
   );
 
@@ -409,7 +408,7 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
   });
 
   let clock = nowMs;
-  queueRepositoryBackfill(h.store, '101', { lookbackDays: 180, force: true, nowMs: clock });
+  await queueRepositoryBackfill(h.store, '101', { lookbackDays: 180, force: true, nowMs: clock });
   const worker = new PrMetricsBackfillWorker(h.store, {
     maxPagesPerTick: 4,
     now: () => clock,
@@ -429,26 +428,26 @@ test('PrMetricsBackfillWorker supports checkpointed cursor pagination, rate-limi
   const ticked = await worker.tick();
   assert.equal(ticked, true);
 
-  const done = h.store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
+  const done = await oldSql(h.store.pg).get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', '101');
   assert.equal(done.status, 'completed');
   assert.equal(done.scanned_prs, 2);
   assert.equal(graphqlCalls, 3);
 
   // Verify backfilled Nightly discovery, release, main CI, and formal approval distinction (PR 201 approved vs PR 200 COMMENTED-only)
-  const pr201 = h.store.get('SELECT formal_non_author_approved, is_revert FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=201', '101');
-  const pr200 = h.store.get('SELECT formal_non_author_approved FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=200', '101');
+  const pr201 = await oldSql(h.store.pg).get('SELECT formal_non_author_approved, is_revert FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=201', '101');
+  const pr200 = await oldSql(h.store.pg).get('SELECT formal_non_author_approved FROM pr_lifecycle_metrics WHERE repository_id=? AND pr_number=200', '101');
   assert.equal(Number(pr201.formal_non_author_approved), 1);
   assert.equal(Number(pr201.is_revert), 1);
   assert.equal(Number(pr200.formal_non_author_approved), 0);
 
-  const nightly = h.store.get('SELECT workflow_name, runs_7d_passed, distinct_days_7d, last_run_id, last_run_conclusion FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/nightly.yml');
+  const nightly = await oldSql(h.store.pg).get('SELECT workflow_name, runs_7d_passed, distinct_days_7d, last_run_id, last_run_conclusion FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/nightly.yml');
   assert.equal(nightly.workflow_name, 'Nightly');
   assert.equal(Number(nightly.runs_7d_passed), 2);
   assert.equal(Number(nightly.distinct_days_7d), 2);
   assert.equal(Number(nightly.last_run_id), 8804);
   assert.equal(nightly.last_run_conclusion, 'success');
   // Unregistered workflow_dispatch workflows must NOT be auto-registered as Nightly
-  const deployWf = h.store.get('SELECT * FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/deploy.yml');
+  const deployWf = await oldSql(h.store.pg).get('SELECT * FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?', '101', '.github/workflows/deploy.yml');
   assert.equal(deployWf, undefined);
 });
 
@@ -537,7 +536,7 @@ test('PrMetricsBackfillWorker merges required + optional read permissions for Gi
   const worker = new PrMetricsBackfillWorker(h.store, { apiUrl, log: () => {} });
 
   // 1. Normal GitHub App backfill must request BOTH required AND optional read permissions (needed for private repos!)
-  queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
+  await queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
   const okJob = await worker.processJob('101');
   assert.equal(okJob.status, 'completed');
   assert.equal(mintedRequests.length, 1);
@@ -552,12 +551,12 @@ test('PrMetricsBackfillWorker merges required + optional read permissions for Gi
 
   // 2. When GraphQL genuinely returns FORBIDDEN, last_error preserves TaskError.detail and snapshot reports pause_reason='permission'
   denyGraphql = true;
-  queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
+  await queueRepositoryBackfill(h.store, '101', { lookbackDays: 90, force: true });
   const permPaused = await worker.processJob('101');
   assert.equal(permPaused.status, 'paused');
   assert.match(permPaused.last_error, /^github_permission_graphql:/);
   assert.match(permPaused.last_error, /Resource not accessible by integration/);
-  const snap = getRepositoryDeliverySnapshot(h.store, '101');
+  const snap = await getRepositoryDeliverySnapshot(h.store, '101');
   assert.equal(snap.backfill.status, 'paused');
   assert.equal(snap.backfill.pause_reason, 'permission');
   assert.match(snap.backfill.last_error, /Resource not accessible by integration/);

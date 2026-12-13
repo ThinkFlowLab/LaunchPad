@@ -329,7 +329,7 @@ registerEventWork(CARETAKING_ADAPTER_ID, {
       last_run_id: row.last_run_id,
     }));
 
-    const deliverySnap = getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs });
+    const deliverySnap = await getRepositoryDeliverySnapshot(store, repositoryId, { window: '7d', nowMs });
     const objectiveSignals: CaretakingObjectiveSignals = {
       commits_since_last: commitsSinceLast,
       hotspots_30d: [],

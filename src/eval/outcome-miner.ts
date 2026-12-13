@@ -1,3 +1,4 @@
+import { oldSql } from '../db/old-sql.js';
 import type { Store } from '../storage/database.js';
 import { fail, randomId, type Json } from '../core/security.js';
 import {
@@ -198,14 +199,14 @@ function buildOutcomeEvalExpected(c: OutcomeMiningCandidate): Json {
  * - Benchmark-private `expected` is stored only in `eval_tasks.expected` and never returned in the summary response.
  * - Cross-split anti-leakage via strict `merged_at` chronological boundaries and `UNIQUE(set_id, task_key)`.
  */
-export function mineOutcomeEvalTasks(
+export async function mineOutcomeEvalTasks(
   store: Store,
   rawInput: Json,
   actorId: string | null,
-): OutcomeMiningImportResult {
+): Promise<OutcomeMiningImportResult> {
   const repositoryId = typeof rawInput.repository_id === 'string' ? rawInput.repository_id.trim() : '';
   if (!repositoryId) return fail(400, 'eval_invalid_repository', 'repository_id');
-  const repo = store.get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
+  const repo = await oldSql(store.pg).get('SELECT id, full_name FROM repositories WHERE id=?', repositoryId);
   if (!repo) return fail(404, 'repository_not_found');
   const repoFullName = String(repo.full_name);
 
@@ -240,14 +241,14 @@ export function mineOutcomeEvalTasks(
   // Resolve or create target eval_set
   let setId = typeof rawInput.set_id === 'string' ? rawInput.set_id.trim() : '';
   if (setId) {
-    const existingSet = store.get('SELECT id, repository_id FROM eval_sets WHERE id=?', setId);
+    const existingSet = await oldSql(store.pg).get('SELECT id, repository_id FROM eval_sets WHERE id=?', setId);
     if (!existingSet) return fail(404, 'eval_set_not_found');
     if (String(existingSet.repository_id) !== repositoryId) return fail(409, 'eval_repository_mismatch');
   } else if (!dryRun) {
     const setName = typeof rawInput.set_name === 'string' && rawInput.set_name.trim()
       ? rawInput.set_name.trim()
       : `${repoFullName} 历史真实结果评测集`;
-    const created = createEvalSet(
+    const created = await createEvalSet(
       store,
       {
         repository_id: repositoryId,
@@ -265,8 +266,7 @@ export function mineOutcomeEvalTasks(
   const escapeClause = source === 'outcome_escape'
     ? "AND m.latest_ai_review_verdict IN ('clean','suggestions_only')"
     : '';
-  const faultAttrRows = store.hasTable('pr_outcome_attributions') && store.hasTable('pr_lifecycle_metrics')
-    ? store.all(
+  const faultAttrRows = await oldSql(store.pg).all(
         `SELECT m.pr_number, m.title, m.base_ref, m.head_ref, m.head_sha, m.merge_commit_sha,
                 m.merged_at, m.changed_files, m.additions, m.deletions,
                 a.outcome_kind, a.confidence, a.evidence_type, a.evidence_ref, a.detected_at
@@ -282,8 +282,7 @@ export function mineOutcomeEvalTasks(
         repositoryId,
         lookbackCutoffIso,
         nowIso,
-      )
-    : [];
+      );
 
   const faultMap = new Map<number, OutcomeMiningCandidate>();
   for (const r of faultAttrRows) {
@@ -321,8 +320,8 @@ export function mineOutcomeEvalTasks(
 
   // 2. Query safe control PRs (positive samples): merged to default branch >= minSafeAgeDays ago, zero non-dismissed anomalies, not a revert
   let safeCandidates: OutcomeMiningCandidate[] = [];
-  if (includeSafeControls && faultCandidates.length > 0 && store.hasTable('pr_lifecycle_metrics')) {
-    const safeRows = store.all(
+  if (includeSafeControls && faultCandidates.length > 0) {
+    const safeRows = await oldSql(store.pg).all(
       `SELECT m.pr_number, m.title, m.base_ref, m.head_ref, m.head_sha, m.merge_commit_sha,
               m.merged_at, m.changed_files, m.additions, m.deletions
        FROM pr_lifecycle_metrics m
@@ -413,12 +412,14 @@ export function mineOutcomeEvalTasks(
   const importedTasks: EvalTaskSummary[] = [];
   let skippedExisting = 0;
 
-  store.transaction(() => {
+  await store.pg.transaction(async sql => {
+    // Serialize repeated imports before checking both task_key and source_ref.
+    await sql`SELECT id FROM eval_sets WHERE id=${setId} AND repository_id=${repositoryId} FOR UPDATE`;
     for (const { item, split } of assignments) {
       const prompt = buildOutcomeEvalPrompt(repoFullName, item);
       const taskKey = evalTaskKey(prompt);
       const sourceRef = `pr_outcome:${repositoryId}#${item.pr_number}`;
-      const existing = store.get(
+      const existing = await oldSql(store.pg).get(
         'SELECT id FROM eval_tasks WHERE set_id=? AND (task_key=? OR source_ref=?)',
         setId,
         taskKey,
@@ -443,7 +444,7 @@ export function mineOutcomeEvalTasks(
       const id = 'evaltask_' + randomId().slice(0, 24);
       const evalSource: EvalSource = source;
 
-      store.run(
+      await oldSql(store.pg).run(
         `INSERT INTO eval_tasks(
            id, set_id, repository_id, split, task_key, title, prompt, context, expected,
            source, source_ref, tags, status, created_at, created_by
@@ -463,7 +464,7 @@ export function mineOutcomeEvalTasks(
         nowIso,
         actorId,
       );
-      const inserted = store.get('SELECT * FROM eval_tasks WHERE id=?', id)!;
+      const inserted = (await oldSql(store.pg).get('SELECT * FROM eval_tasks WHERE id=?', id))!;
       // CRITICAL: toEvalTaskSummary strips `expected` to enforce private isolation invariant.
       importedTasks.push(toEvalTaskSummary(inserted));
     }

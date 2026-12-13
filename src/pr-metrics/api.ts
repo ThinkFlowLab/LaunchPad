@@ -1,3 +1,4 @@
+import { metrics } from './repo.js';
 import type { Store } from '../storage/database.js';
 import { repository, scope, type Actor } from '../app/auth.js';
 import { authorize } from '../identity/authorization.js';
@@ -29,14 +30,14 @@ function canCapability(user: Actor, repositoryId: string, capability: string): b
   }
 }
 
-export function prMetricsApi(
+export async function prMetricsApi(
   store: Store,
   user: Actor,
   method: string,
   url: URL,
   input: Json,
   backfill?: PrMetricsBackfillWorker,
-): Json | undefined {
+): Promise<Json | undefined> {
   const path = url.pathname;
 
   // Cross-repo daily delivery health snapshot (scoped to authorized repositories)
@@ -51,7 +52,7 @@ export function prMetricsApi(
       if (scoped.sql === '1=1') {
         allowedIds = null;
       } else {
-        const rows = store.all(`SELECT id FROM repositories WHERE ${scoped.sql}`, ...scoped.args);
+        const rows = await metrics.all(store, `SELECT id FROM repositories WHERE ${scoped.sql}`, ...scoped.args);
         allowedIds = rows.map(r => String(r.id));
       }
     } else {
@@ -65,7 +66,7 @@ export function prMetricsApi(
       });
     }
 
-    return getCrossRepoDeliverySnapshot(store, allowedIds, { window, onlyBreached, includeDisabled }) as unknown as Json;
+    return await getCrossRepoDeliverySnapshot(store, allowedIds, { window, onlyBreached, includeDisabled }) as unknown as Json;
   }
 
   const repoMatch = /^\/api\/repositories\/([^/]+)\/pr-metrics(?:\/(.*))?$/.exec(path);
@@ -78,13 +79,13 @@ export function prMetricsApi(
     repository(store, user, repoId);
     const window = parseDeliveryWindow(url.searchParams.get('window'), '7d');
     const includeTimeseries = url.searchParams.get('include_timeseries') === '1';
-    const snapshot = getRepositoryDeliverySnapshot(store, repoId, { window });
+    const snapshot = await getRepositoryDeliverySnapshot(store, repoId, { window });
     const permissions = {
       can_write_tasks: canCapability(user, repoId, 'tasks.write'),
       can_configure: canCapability(user, repoId, 'config.write'),
     };
     if (includeTimeseries) {
-      const timeseries = getRepositoryDeliveryTimeseries(store, repoId, { window: '180d' });
+      const timeseries = await getRepositoryDeliveryTimeseries(store, repoId, { window: '180d' });
       return { ...snapshot, timeseries, permissions } as unknown as Json;
     }
     return { ...snapshot, permissions } as unknown as Json;
@@ -95,7 +96,7 @@ export function prMetricsApi(
     const bucket = url.searchParams.get('bucket') || 'week';
     if (bucket !== 'week') fail(400, 'pr_metrics_invalid_bucket', 'bucket');
     const window = parseDeliveryWindow(url.searchParams.get('window'), '180d');
-    const points = getRepositoryDeliveryTimeseries(store, repoId, { window });
+    const points = await getRepositoryDeliveryTimeseries(store, repoId, { window });
     return { repository_id: repoId, bucket: 'week', window, points } as unknown as Json;
   }
 
@@ -107,7 +108,7 @@ export function prMetricsApi(
     }
     const limit = Number(url.searchParams.get('limit') || 50);
     const offset = Number(url.searchParams.get('offset') || 0);
-    return listRepositoryPrMetrics(store, repoId, {
+    return await listRepositoryPrMetrics(store, repoId, {
       filter,
       limit: Number.isFinite(limit) ? limit : 50,
       offset: Number.isFinite(offset) ? offset : 0,
@@ -122,7 +123,7 @@ export function prMetricsApi(
     const targetPr = targetPrRaw ? Number(targetPrRaw) : undefined;
     const limit = Number(url.searchParams.get('limit') || 50);
     const offset = Number(url.searchParams.get('offset') || 0);
-    return listRepositoryAttributions(store, repoId, {
+    return await listRepositoryAttributions(store, repoId, {
       confidence,
       outcomeKind,
       targetPr: targetPr && Number.isSafeInteger(targetPr) ? targetPr : undefined,
@@ -135,21 +136,21 @@ export function prMetricsApi(
     repository(store, user, repoId);
     if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
     const patch = validateDeliverySettingsPatch(input);
-    const updated = updateDeliveryMetricsSettings(store, repoId, patch);
+    const updated = await updateDeliveryMetricsSettings(store, repoId, patch);
     store.audit(user.username, 'pr_metrics.settings.updated', repoId, repoId);
     return {
       ok: true,
       repository_id: repoId,
       settings: updated.health,
       nightly_workflows: updated.nightly_workflows,
-      snapshot: getRepositoryDeliverySnapshot(store, repoId, { window: '7d' }),
+      snapshot: await getRepositoryDeliverySnapshot(store, repoId, { window: '7d' }),
     } as unknown as Json;
   }
 
   if (method === 'POST' && tail === 'attributions') {
     repository(store, user, repoId);
     if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-    const attribution = createManualAttribution(store, repoId, input, user.username);
+    const attribution = await createManualAttribution(store, repoId, input, user.username);
     store.audit(user.username, 'pr_metrics.attribution.created', `${repoId}:${attribution.id}`, repoId);
     return { attribution } as unknown as Json;
   }
@@ -158,7 +159,7 @@ export function prMetricsApi(
   if (method === 'PATCH' && attrMatch) {
     repository(store, user, repoId);
     if (user.context) authorize(user.context, 'config.write', { project_id: repoId });
-    const attribution = reviewAttribution(store, repoId, attrMatch[1]!, input, user.username);
+    const attribution = await reviewAttribution(store, repoId, attrMatch[1]!, input, user.username);
     store.audit(user.username, 'pr_metrics.attribution.reviewed', `${repoId}:${attribution.id}`, repoId);
     return { attribution } as unknown as Json;
   }
@@ -170,7 +171,7 @@ export function prMetricsApi(
     if (lookbackRaw !== undefined && (!Number.isInteger(lookbackRaw) || lookbackRaw < 7 || lookbackRaw > 365)) {
       fail(400, 'pr_metrics_invalid_lookback_days', 'lookback_days');
     }
-    const job = queueRepositoryBackfill(store, repoId, {
+    const job = await queueRepositoryBackfill(store, repoId, {
       lookbackDays: lookbackRaw,
       force: input.force !== false,
     });

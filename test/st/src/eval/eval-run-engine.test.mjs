@@ -240,7 +240,7 @@ test('the state machine refuses double starts, cancelled starts and terminal can
 test('cancelling a running run aborts the in-flight completion and keeps the metered attempt', async t => {
   const fx = await evalRunFixture(t);
   const { set, tasks } = await seedBank(fx);
-  const started = holdFirstCompletion(fx, tasks.t1, 2000);
+  const { started } = await holdFirstCompletion(fx, tasks.t1, 2000);
   const run = await fx.callApi('POST', '/api/eval/runs', { set_id: set.id, model_id: 'model-1' });
 
   const start = fx.callApi('POST', `/api/eval/runs/${run.id}/start`);

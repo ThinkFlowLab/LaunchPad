@@ -384,7 +384,7 @@ test('a join-card link resolves only its own pending group and names why it cann
     const event = envelope('', { header: { event_type: 'im.chat.member.bot.added_v1', app_id: app, tenant_key: tenant } });
     event.event = { chat_id: chatId };
     assert.equal((await post(h, id, event)).status, 200);
-    return h.store.get('SELECT id FROM channel_chats WHERE chat_id=?', chatId).id;
+    return (await channelGet(h.store, 'SELECT id FROM channel_chats WHERE chat_id=?', chatId)).id;
   };
   const linked = await join('oc_linked'), sibling = await join('oc_sibling');
   const candidates = '/api/channels/service-bindings/candidates';

@@ -1,11 +1,12 @@
 import type { Store, Row } from '../storage/database.js';
-import { type Actor, repository } from '../app/auth.js';
+import { type Actor, pgScope, repository } from '../app/auth.js';
 import { fail, type Json } from '../core/security.js';
 import { explainFailure } from '../agent/failures.js';
 import { boardDetailHistory, boardObject, boardObjects, checkSummaries, latestBoardTasks, latestDispatch, objectKeys, type CheckSummary } from './projection-reads.js';
 import { readDispatchThread } from '../dispatch/threads.js';
 import { synthesizeHumanDecision } from './decision.js';
-import { readDeliveryHealthRow, safeJsonArray } from '../pr-metrics/storage.js';
+import { DEFAULT_HIGH_RISK_SLA_HOURS } from '../pr-metrics/types.js';
+import { safeJsonArray } from '../pr-metrics/storage.js';
 import { oldRows } from '../tasks/repo/shape.js';
 
 export type PrProgressStatus =
@@ -489,8 +490,89 @@ export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise
   }
 
   const objects = await boardObjects(store, user, 'pr', { repoId, includeClosed, q });
+  // Backfilled PRs may predate the board projections. Apply the same visibility and search constraints to both.
+  const sql = store.pg.sql;
+  const numMatch = /^#?([1-9]\d*)$/.exec(q);
+  const pattern = '%' + q.replace(/[\\%_]/g, '\\$&') + '%';
+  const search = !q ? sql`true`
+    : numMatch && Number.isSafeInteger(Number(numMatch[1])) ? sql`(m.pr_number=${Number(numMatch[1])} OR m.title ILIKE ${pattern})`
+      : sql`m.title ILIKE ${pattern}`;
+  const metricRows = oldRows(await sql`SELECT m.repository_id, m.pr_number, m.title, m.state, m.is_draft, m.updated_at,
+    m.created_at, m.ready_for_review_at, m.merged_at, m.closed_at, m.is_high_risk, m.high_risk_reasons, m.mergeable_state,
+    m.target_is_default_branch, m.formal_non_author_approved, m.reverted_by_pr_number, h.high_risk_sla_hours, r.full_name
+    FROM pr_lifecycle_metrics m JOIN repositories r ON r.id=m.repository_id
+    LEFT JOIN repository_delivery_health h ON h.repository_id=m.repository_id
+    WHERE ${pgScope(sql, user, 'm.repository_id')} AND ${repoId ? sql`m.repository_id=${repoId}` : sql`true`}
+      AND ${includeClosed ? sql`true` : sql`m.state='open'`} AND ${search}`) as Row[];
+  const metricByKey = new Map<string, Row>();
+  const seenKeys = new Set(objects.map(o => `${o.repository_id}:${o.object_number}`));
+  for (const m of metricRows) {
+    const key = `${m.repository_id}:${m.pr_number}`;
+    metricByKey.set(key, m);
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      objects.push({
+        repository_id: m.repository_id,
+        object_number: m.pr_number,
+        title: m.title,
+        github_state: m.state === 'open' ? 'open' : 'closed',
+        draft: m.is_draft,
+        last_seen: m.updated_at || m.created_at,
+        full_name: m.full_name,
+      });
+    }
+  }
+
+  const nowMs = Date.now();
   const maps = await loadPrContextMaps(store, objects);
-  const allDerived = objects.map(obj => deriveWithMaps(obj, maps));
+  const allDerived = objects.map((obj): Json => {
+    const derived = deriveWithMaps(obj, maps);
+    const metric = metricByKey.get(`${obj.repository_id}:${obj.object_number}`);
+    if (metric) {
+      const slaHours = Number(metric.high_risk_sla_hours ?? DEFAULT_HIGH_RISK_SLA_HOURS);
+      const readyIso = (typeof metric.ready_for_review_at === 'string' && metric.ready_for_review_at)
+        ? metric.ready_for_review_at
+        : String(metric.created_at || '');
+      const readyMs = Date.parse(readyIso);
+      const endMs = String(metric.state) === 'open'
+        ? nowMs
+        : Date.parse(String(metric.merged_at || metric.closed_at || metric.updated_at || readyIso));
+      const ageHours = Number.isFinite(readyMs) && Number.isFinite(endMs)
+        ? Number(Math.max(0, (endMs - readyMs) / 3_600_000).toFixed(1))
+        : 0;
+      const isHighRisk = Number(metric.is_high_risk) === 1;
+      const isOpenNonDraft = String(metric.state) === 'open' && Number(metric.is_draft) === 0;
+      const mergeableState = String(metric.mergeable_state || 'unknown');
+      const hasConflict = isOpenNonDraft && mergeableState === 'dirty';
+      const highRiskStale = isOpenNonDraft && isHighRisk && ageHours > slaHours;
+      return {
+        ...derived,
+        is_high_risk: isHighRisk,
+        high_risk_stale: highRiskStale,
+        high_risk_sla_hours: slaHours,
+        high_risk_reasons: safeJsonArray(metric.high_risk_reasons),
+        age_hours: ageHours,
+        mergeable_state: mergeableState,
+        has_conflict: hasConflict,
+        target_is_default_branch: Number(metric.target_is_default_branch) === 1,
+        formal_non_author_approved: Number(metric.formal_non_author_approved) === 1,
+        reverted_by_pr_number: metric.reverted_by_pr_number == null ? null : Number(metric.reverted_by_pr_number),
+      };
+    }
+    return {
+      ...derived,
+      is_high_risk: false,
+      high_risk_stale: false,
+      high_risk_sla_hours: null,
+      high_risk_reasons: [],
+      age_hours: null,
+      mergeable_state: 'unknown',
+      has_conflict: false,
+      target_is_default_branch: true,
+      formal_non_author_approved: false,
+      reverted_by_pr_number: null,
+    };
+  });
 
   const botScoped = botOnly ? allDerived.filter(item => item.is_bot_pr === true) : allDerived;
   const counts: Record<string, number> = {
@@ -502,6 +584,8 @@ export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise
     reviewed: 0,
     draft: 0,
     pending: 0,
+    high_risk_stale: botScoped.filter(item => item.high_risk_stale === true).length,
+    conflicted: botScoped.filter(item => item.has_conflict === true).length,
     bot_pr: allDerived.filter(item => item.is_bot_pr === true).length,
   };
   for (const item of botScoped) {
@@ -511,7 +595,9 @@ export async function listBoardPrs(store: Store, user: Actor, url: URL): Promise
   }
 
   botScoped.sort((a, b) => String(b.last_activity || '').localeCompare(String(a.last_activity || '')) || Number(b.number) - Number(a.number));
-  const filtered = statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === statusFilter);
+  let filtered = statusFilter === 'all' ? botScoped : botScoped.filter(item => item.status === statusFilter);
+  if (highRiskStaleOnly) filtered = filtered.filter(item => item.high_risk_stale === true);
+  if (conflictedOnly) filtered = filtered.filter(item => item.has_conflict === true);
   const page = filtered.slice(offset, offset + limit);
 
   return {

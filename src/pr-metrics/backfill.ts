@@ -1,3 +1,4 @@
+import { metrics, writeMetrics } from './repo.js';
 import type { Row, Store } from '../storage/database.js';
 import { Redactor, TaskError } from '../agent/common.js';
 import { GitHub } from '../github/client.js';
@@ -117,21 +118,21 @@ export interface PrMetricsBackfillOptions {
   githubFactory?: (store: Store, repo: Row) => BackfillGithubClient;
 }
 
-export function queueRepositoryBackfill(
+export async function queueRepositoryBackfill(
   store: Store,
   repositoryId: string,
   options: { lookbackDays?: number; force?: boolean; nowMs?: number } = {},
-): BackfillJobRow {
+): Promise<BackfillJobRow> {
   const nowMs = options.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const lookbackDays = Math.max(7, Math.min(365, Math.floor(options.lookbackDays ?? DEFAULT_BACKFILL_LOOKBACK_DAYS)));
 
-  const existing = store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
+  const existing = await metrics.get(store, 'SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
   if (existing && !options.force) {
     return mapBackfillJobRow(existing);
   }
 
-  store.run(
+  await metrics.run(store,
     `INSERT INTO pr_metrics_backfill_jobs(
        repository_id, status, lookback_days, cursor, scanned_prs, attributed_outcomes,
        last_error, next_run_at, started_at, finished_at, updated_at
@@ -146,19 +147,20 @@ export function queueRepositoryBackfill(
        next_run_at=excluded.next_run_at,
        started_at=NULL,
        finished_at=NULL,
-       updated_at=excluded.updated_at`,
+       updated_at=excluded.updated_at
+     WHERE pr_metrics_backfill_jobs.status <> 'running' AND ? = 1`,
     repositoryId,
     lookbackDays,
     nowMs,
     nowIso,
+    options.force ? 1 : 0,
   );
-  return mapBackfillJobRow(store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId)!);
+  return mapBackfillJobRow((await metrics.get(store, 'SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId))!);
 }
 
-export function seedMissingBackfillJobs(store: Store, lookbackDays = DEFAULT_BACKFILL_LOOKBACK_DAYS, nowMs = Date.now()): number {
-  if (!store.hasTable('pr_metrics_backfill_jobs') || !store.hasTable('repositories')) return 0;
+export async function seedMissingBackfillJobs(store: Store, lookbackDays = DEFAULT_BACKFILL_LOOKBACK_DAYS, nowMs = Date.now()): Promise<number> {
   const nowIso = new Date(nowMs).toISOString();
-  const rows = store.all(
+  const rows = await metrics.all(store,
     `SELECT r.id
      FROM repositories r
      LEFT JOIN policies p ON p.repository_id = r.id
@@ -167,7 +169,7 @@ export function seedMissingBackfillJobs(store: Store, lookbackDays = DEFAULT_BAC
   );
   let seeded = 0;
   for (const r of rows) {
-    const res = store.run(
+    const res = await metrics.run(store,
       `INSERT OR IGNORE INTO pr_metrics_backfill_jobs(
          repository_id, status, lookback_days, cursor, scanned_prs, attributed_outcomes,
          last_error, next_run_at, updated_at
@@ -214,18 +216,18 @@ export class PrMetricsBackfillWorker {
     });
   }
 
-  start(): void {
+  async start(): Promise<void> {
     if (this.timer) return;
     this.stopped = false;
     // Recover any interrupted 'running' job from a previous restart
-    if (this.store.hasTable('pr_metrics_backfill_jobs')) {
+    {
       const nowMs = this.now();
-      this.store.run(
+      await metrics.run(this.store,
         "UPDATE pr_metrics_backfill_jobs SET status='paused', last_error=NULL, next_run_at=?, updated_at=? WHERE status='running'",
         nowMs,
         new Date(nowMs).toISOString(),
       );
-      seedMissingBackfillJobs(this.store, this.lookbackDays, nowMs);
+      await seedMissingBackfillJobs(this.store, this.lookbackDays, nowMs);
     }
     this.timer = setInterval(() => {
       if (this.stopped || this.inflight) return;
@@ -250,10 +252,10 @@ export class PrMetricsBackfillWorker {
   }
 
   async tick(): Promise<boolean> {
-    if (this.stopped || !this.store.hasTable('pr_metrics_backfill_jobs')) return false;
-    seedMissingBackfillJobs(this.store, this.lookbackDays, this.now());
+    if (this.stopped) return false;
+    await seedMissingBackfillJobs(this.store, this.lookbackDays, this.now());
     const nowMs = this.now();
-    const jobRow = this.store.get(
+    const jobRow = await metrics.get(this.store,
       `SELECT j.*
        FROM pr_metrics_backfill_jobs j
        INNER JOIN repositories r ON r.id = j.repository_id
@@ -275,32 +277,27 @@ export class PrMetricsBackfillWorker {
    * Exposed for deterministic integration testing and manual single-repo runs.
    */
   async processJob(repositoryId: string): Promise<BackfillJobRow | null> {
-    const jobRow = this.store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
-    const repoRow = this.store.get('SELECT * FROM repositories WHERE id=?', repositoryId);
-    if (!jobRow || !repoRow) return null;
-
-    const job = mapBackfillJobRow(jobRow);
+    const repoRow = await metrics.get(this.store, 'SELECT * FROM repositories WHERE id=?', repositoryId);
+    if (!repoRow) return null;
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
-    const startedAt = job.started_at ?? nowIso;
-
-    this.store.run(
-      `UPDATE pr_metrics_backfill_jobs
-       SET status='running', started_at=?, last_error=NULL, updated_at=?
-       WHERE repository_id=?`,
-      startedAt,
-      nowIso,
-      repositoryId,
+    // Manual triggers and the periodic tick can race. Only the claimant may fetch or advance a page.
+    const jobRow = await metrics.get(this.store,
+      `UPDATE pr_metrics_backfill_jobs SET status='running', started_at=COALESCE(started_at, ?), last_error=NULL, updated_at=?
+       WHERE repository_id=? AND status IN ('pending','paused') RETURNING *`,
+      nowIso, nowIso, repositoryId,
     );
+    if (!jobRow) return null;
+    const job = mapBackfillJobRow(jobRow);
 
     const [owner, name] = String(repoRow.full_name || '').split('/');
     if (!owner || !name) {
-      this.store.run(
+      await metrics.run(this.store,
         `UPDATE pr_metrics_backfill_jobs SET status='failed', last_error='invalid_repository_name', updated_at=? WHERE repository_id=?`,
         nowIso,
         repositoryId,
       );
-      return mapBackfillJobRow(this.store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId)!);
+      return mapBackfillJobRow((await metrics.get(this.store, 'SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId))!);
     }
 
     const github = this.githubFactory(this.store, repoRow);
@@ -320,7 +317,7 @@ export class PrMetricsBackfillWorker {
         false,
       );
       let defaultBranch = github.defaultBranch || 'main';
-      ensureDeliveryHealthRow(this.store, repositoryId, defaultBranch, nowIso);
+      await ensureDeliveryHealthRow(this.store, repositoryId, defaultBranch, nowIso);
 
       let pagesThisTick = 0;
       while (!this.stopped && hasMorePages && !reachedCutoff && pagesThisTick < this.maxPagesPerTick) {
@@ -333,13 +330,13 @@ export class PrMetricsBackfillWorker {
         const repoData = data?.repository;
         if (typeof repoData?.defaultBranchRef?.name === 'string' && repoData.defaultBranchRef.name.trim()) {
           defaultBranch = repoData.defaultBranchRef.name.trim();
-          ensureDeliveryHealthRow(this.store, repositoryId, defaultBranch, nowIso);
+          await ensureDeliveryHealthRow(this.store, repositoryId, defaultBranch, nowIso);
         }
         const pulls = repoData?.pullRequests;
         const nodes: any[] = Array.isArray(pulls?.nodes) ? pulls.nodes : [];
 
         // Ingest this page atomically and checkpoint the cursor
-        const pageRes = this.store.transaction(() => {
+        const pageRes = await writeMetrics(this.store, repositoryId, async () => {
           let pageScanned = 0;
           let pageAttributed = 0;
           let hitCutoff = false;
@@ -351,7 +348,7 @@ export class PrMetricsBackfillWorker {
               hitCutoff = true;
               continue;
             }
-            const res = ingestBackfillPrNode(this.store, repositoryId, defaultBranch, node, nowIso);
+            const res = await ingestBackfillPrNode(this.store, repositoryId, defaultBranch, node, nowIso);
             pageScanned++;
             pageAttributed += res.attributed;
           }
@@ -365,7 +362,7 @@ export class PrMetricsBackfillWorker {
         cursor = hasMorePages ? String(pulls.pageInfo.endCursor) : null;
         pagesThisTick++;
 
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET cursor=?, scanned_prs=?, attributed_outcomes=?, updated_at=?
            WHERE repository_id=?`,
@@ -381,7 +378,7 @@ export class PrMetricsBackfillWorker {
         // Lightweight Nightly discovery + default-branch CI + releases snapshot (fail-soft if optional perms absent)
         await this.syncNightlyMainCiAndReleases(github, repositoryId, defaultBranch);
         const doneIso = new Date(this.now()).toISOString();
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET status='completed', cursor=NULL, scanned_prs=?, attributed_outcomes=?,
                last_error=NULL, finished_at=?, updated_at=?
@@ -395,7 +392,7 @@ export class PrMetricsBackfillWorker {
       } else {
         // Yield between ticks so online tasks are never starved; resume from saved cursor cleanly.
         const nextRunAt = this.now() + this.pollIntervalMs;
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET status='paused', cursor=?, scanned_prs=?, attributed_outcomes=?,
                last_error=NULL, next_run_at=?, updated_at=?
@@ -415,7 +412,7 @@ export class PrMetricsBackfillWorker {
 
       if (error instanceof TaskError && (error.code === 'github_rate_limited' || error.state === 'retry_wait')) {
         const waitMs = Math.max(30_000, Math.min(3_600_000, error.retryAfterMs ?? 120_000));
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET status='paused', cursor=?, scanned_prs=?, attributed_outcomes=?,
                last_error=?, next_run_at=?, updated_at=?
@@ -429,7 +426,7 @@ export class PrMetricsBackfillWorker {
           repositoryId,
         );
       } else if (error instanceof TaskError && error.state === 'waiting_permission') {
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET status='paused', cursor=?, scanned_prs=?, attributed_outcomes=?,
                last_error=?, next_run_at=?, updated_at=?
@@ -443,7 +440,7 @@ export class PrMetricsBackfillWorker {
           repositoryId,
         );
       } else {
-        this.store.run(
+        await metrics.run(this.store,
           `UPDATE pr_metrics_backfill_jobs
            SET status='failed', cursor=?, scanned_prs=?, attributed_outcomes=?,
                last_error=?, next_run_at=?, updated_at=?
@@ -461,7 +458,7 @@ export class PrMetricsBackfillWorker {
       await github.revokeTokens('pr_metrics_backfill').catch(() => {});
     }
 
-    const finalRow = this.store.get('SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
+    const finalRow = await metrics.get(this.store, 'SELECT * FROM pr_metrics_backfill_jobs WHERE repository_id=?', repositoryId);
     return finalRow ? mapBackfillJobRow(finalRow) : null;
   }
 
@@ -494,7 +491,7 @@ export class PrMetricsBackfillWorker {
           }
         }
         if (discovered.length) {
-          this.store.transaction(() => registerDiscoveredNightlyWorkflows(this.store, repositoryId, discovered, nowIso));
+          await writeMetrics(this.store, repositoryId, async () => await registerDiscoveredNightlyWorkflows(this.store, repositoryId, discovered, nowIso));
         }
       }
     } catch (error) {
@@ -507,13 +504,13 @@ export class PrMetricsBackfillWorker {
       const runs = Array.isArray(res?.workflow_runs) ? res.workflow_runs : [];
       if (runs.length) {
         const cutoff = nowMs - 14 * 86_400_000;
-        this.store.transaction(() => {
+        await writeMetrics(this.store, repositoryId, async () => {
           for (const run of runs) {
             const occurredAt = String(run.updated_at || run.created_at || '');
             if (!occurredAt || Date.parse(occurredAt) < cutoff) continue;
             const wfPath = String(run.path || run.name || '').trim();
             if (!wfPath) continue;
-            recordNightlyWorkflowRun(
+            await recordNightlyWorkflowRun(
               this.store,
               repositoryId,
               {
@@ -537,7 +534,7 @@ export class PrMetricsBackfillWorker {
 
     // 2b. Backfill default-branch workflow_dispatch runs for registered scheduled workflows
     // (captures actions_schedule_guard fallback runs and manual re-runs when late schedule runs are cancelled).
-    const hasTrackedNightly = !!this.store.get(
+    const hasTrackedNightly = !!await metrics.get(this.store,
       'SELECT 1 FROM repository_nightly_health WHERE repository_id=? AND enabled=1 LIMIT 1',
       repositoryId,
     );
@@ -552,13 +549,13 @@ export class PrMetricsBackfillWorker {
         const runs = Array.isArray(res?.workflow_runs) ? res.workflow_runs : [];
         if (runs.length) {
           const cutoff = nowMs - 14 * 86_400_000;
-          this.store.transaction(() => {
+          await writeMetrics(this.store, repositoryId, async () => {
             for (const run of runs) {
               const occurredAt = String(run.updated_at || run.created_at || '');
               if (!occurredAt || Date.parse(occurredAt) < cutoff) continue;
               const wfPath = String(run.path || run.name || '').trim();
               if (!wfPath) continue;
-              recordNightlyWorkflowRun(
+              await recordNightlyWorkflowRun(
                 this.store,
                 repositoryId,
                 {
@@ -591,13 +588,13 @@ export class PrMetricsBackfillWorker {
       );
       const runs = Array.isArray(res?.workflow_runs) ? [...res.workflow_runs].reverse() : [];
       if (runs.length) {
-        this.store.transaction(() => {
+        await writeMetrics(this.store, repositoryId, async () => {
           for (const run of runs) {
             const event = String(run.event || '');
             if (event === 'schedule') continue;
             const wfPath = String(run.path || run.name || '').trim();
             if (!wfPath) continue;
-            recordMainBranchCiResult(
+            await recordMainBranchCiResult(
               this.store,
               repositoryId,
               {
@@ -623,10 +620,10 @@ export class PrMetricsBackfillWorker {
     try {
       const releases = await github.request('GET', github.path('/releases?per_page=10'), undefined, true);
       if (Array.isArray(releases)) {
-        this.store.transaction(() => {
+        await writeMetrics(this.store, repositoryId, async () => {
           for (const rel of releases) {
             if (!rel || typeof rel !== 'object') continue;
-            recordReleasePublished(
+            await recordReleasePublished(
               this.store,
               repositoryId,
               {
@@ -654,13 +651,13 @@ export function formatBackfillError(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 500);
 }
 
-export function ingestBackfillPrNode(
+export async function ingestBackfillPrNode(
   store: Store,
   repositoryId: string,
   defaultBranch: string,
   node: Record<string, any>,
   nowIso: string,
-): { attributed: number } {
+): Promise<{ attributed: number }> {
   const prNumber = Number(node.number);
   if (!Number.isSafeInteger(prNumber) || prNumber < 1) return { attributed: 0 };
 
@@ -686,7 +683,7 @@ export function ingestBackfillPrNode(
     }
   }
 
-  const upsertRes = upsertPrLifecycleMetric(store, {
+  const upsertRes = await upsertPrLifecycleMetric(store, {
     repositoryId,
     prNumber,
     prNodeId: typeof node.id === 'string' ? node.id : null,
@@ -729,7 +726,7 @@ export function ingestBackfillPrNode(
     const actorLogin = typeof rev.author?.login === 'string' ? rev.author.login : undefined;
 
     if (revState === 'APPROVED') {
-      recordPrLifecycleEvent(store, {
+      await recordPrLifecycleEvent(store, {
         repositoryId,
         prNumber,
         eventType: bot ? 'bot_approved' : 'human_approved',
@@ -740,7 +737,7 @@ export function ingestBackfillPrNode(
         occurredAt: submittedAt,
       });
     } else if (revState === 'CHANGES_REQUESTED') {
-      recordPrLifecycleEvent(store, {
+      await recordPrLifecycleEvent(store, {
         repositoryId,
         prNumber,
         eventType: 'human_changes_requested',
@@ -751,7 +748,7 @@ export function ingestBackfillPrNode(
         occurredAt: submittedAt,
       });
     } else if (revState === 'COMMENTED') {
-      recordPrLifecycleEvent(store, {
+      await recordPrLifecycleEvent(store, {
         repositoryId,
         prNumber,
         eventType: 'human_review_commented',
@@ -768,7 +765,7 @@ export function ingestBackfillPrNode(
       });
     } else if (revState === 'DISMISSED') {
       // GitHub returns current state='DISMISSED' for a dismissed review; record dismissal so it never counts as APPROVED.
-      recordPrLifecycleEvent(store, {
+      await recordPrLifecycleEvent(store, {
         repositoryId,
         prNumber,
         eventType: 'review_dismissed',
@@ -785,7 +782,7 @@ export function ingestBackfillPrNode(
     const item = timelineNodes[i];
     if (item?.__typename === 'ReviewDismissedEvent' && typeof item.createdAt === 'string') {
       const dismissedId = item.review?.databaseId != null ? String(item.review.databaseId) : `bf_tl_${i}`;
-      recordPrLifecycleEvent(store, {
+      await recordPrLifecycleEvent(store, {
         repositoryId,
         prNumber,
         eventType: 'review_dismissed',
@@ -798,6 +795,6 @@ export function ingestBackfillPrNode(
     }
   }
 
-  recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
+  await recomputePrLifecycleFromEvents(store, repositoryId, prNumber, nowIso);
   return upsertRes;
 }

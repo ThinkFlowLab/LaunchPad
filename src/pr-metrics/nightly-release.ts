@@ -1,6 +1,6 @@
+import { metrics } from './repo.js';
 import { parse as parseYaml } from 'yaml';
 import type { Store } from '../storage/database.js';
-import type { ReadStore } from '../storage/sql-telemetry.js';
 import {
   DEFAULT_NIGHTLY_CONSECUTIVE_FAILURES_THRESHOLD,
   DEFAULT_NIGHTLY_MIN_DAYS_7D,
@@ -74,21 +74,21 @@ export function normalizeWorkflowPath(raw: string): string {
   return trimmed || 'unknown-workflow';
 }
 
-export function registerDiscoveredNightlyWorkflows(
+export async function registerDiscoveredNightlyWorkflows(
   store: Store,
   repositoryId: string,
   workflows: DiscoveredScheduledWorkflow[],
   nowIso = new Date().toISOString(),
-): void {
+): Promise<void> {
   if (!workflows.length) return;
   for (const wf of workflows) {
-    const existing = store.get(
+    const existing = await metrics.get(store,
       'SELECT workflow_path FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
       repositoryId,
       wf.workflow_path,
     );
     if (existing) {
-      store.run(
+      await metrics.run(store,
         'UPDATE repository_nightly_health SET workflow_name=?, updated_at=? WHERE repository_id=? AND workflow_path=?',
         wf.workflow_name,
         nowIso,
@@ -96,7 +96,7 @@ export function registerDiscoveredNightlyWorkflows(
         wf.workflow_path,
       );
     } else {
-      store.run(
+      await metrics.run(store,
         `INSERT INTO repository_nightly_health(
            repository_id, workflow_path, workflow_name, is_primary, enabled, updated_at
          ) VALUES(?, ?, ?, 0, 1, ?)`,
@@ -107,13 +107,11 @@ export function registerDiscoveredNightlyWorkflows(
       );
     }
   }
-  ensurePrimaryNightlyWorkflow(store, repositoryId, nowIso);
+  await ensurePrimaryNightlyWorkflow(store, repositoryId, nowIso);
 }
 
-export function ensurePrimaryNightlyWorkflow(store: Store, repositoryId: string, nowIso = new Date().toISOString()): void {
-  const rows = store
-    .all('SELECT * FROM repository_nightly_health WHERE repository_id=? AND enabled=1', repositoryId)
-    .map(mapNightlyHealthRow);
+export async function ensurePrimaryNightlyWorkflow(store: Store, repositoryId: string, nowIso = new Date().toISOString()): Promise<void> {
+  const rows = (await metrics.all(store, 'SELECT * FROM repository_nightly_health WHERE repository_id=? AND enabled=1', repositoryId)).map(mapNightlyHealthRow);
   if (!rows.length) return;
   if (rows.some(r => r.is_primary)) return;
 
@@ -127,7 +125,7 @@ export function ensurePrimaryNightlyWorkflow(store: Store, repositoryId: string,
   });
   const chosen = sorted[0];
   if (chosen) {
-    store.run(
+    await metrics.run(store,
       'UPDATE repository_nightly_health SET is_primary=1, updated_at=? WHERE repository_id=? AND workflow_path=?',
       nowIso,
       repositoryId,
@@ -152,18 +150,18 @@ export interface NightlyRunInput {
  * - event === 'schedule' (auto-discovers new scheduled workflows), OR
  * - the workflow is already registered and enabled in `repository_nightly_health` and ran on the default branch.
  */
-export function recordNightlyWorkflowRun(
+export async function recordNightlyWorkflowRun(
   store: Store,
   repositoryId: string,
   run: NightlyRunInput,
   nowMs = Date.now(),
-): boolean {
+): Promise<boolean> {
   const wfPath = normalizeWorkflowPath(run.workflowPath);
   const conclusion = String(run.conclusion || '').toLowerCase();
   if (!conclusion || !Number.isSafeInteger(run.runId) || run.runId < 1) return false;
 
-  const health = ensureDeliveryHealthRow(store, repositoryId, undefined, new Date(nowMs).toISOString());
-  const existing = store.get(
+  const health = await ensureDeliveryHealthRow(store, repositoryId, undefined, new Date(nowMs).toISOString());
+  const existing = await metrics.get(store,
     'SELECT enabled, workflow_name FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
     repositoryId,
     wfPath,
@@ -180,7 +178,7 @@ export function recordNightlyWorkflowRun(
   const wfName = (run.workflowName || (existing ? String(existing.workflow_name) : '') || wfPath.split('/').pop() || wfPath).slice(0, 160);
 
   if (!existing) {
-    store.run(
+    await metrics.run(store,
       `INSERT OR IGNORE INTO repository_nightly_health(
          repository_id, workflow_path, workflow_name, is_primary, enabled, updated_at
        ) VALUES(?, ?, ?, 0, 1, ?)`,
@@ -190,7 +188,7 @@ export function recordNightlyWorkflowRun(
       nowIso,
     );
   } else if (wfName && wfName !== existing.workflow_name) {
-    store.run(
+    await metrics.run(store,
       'UPDATE repository_nightly_health SET workflow_name=?, updated_at=? WHERE repository_id=? AND workflow_path=?',
       wfName,
       nowIso,
@@ -199,7 +197,7 @@ export function recordNightlyWorkflowRun(
     );
   }
 
-  store.run(
+  await metrics.run(store,
     `INSERT INTO repository_nightly_runs(
        repository_id, workflow_path, run_id, event, head_branch, head_sha, conclusion, occurred_at
      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -219,32 +217,32 @@ export function recordNightlyWorkflowRun(
 
   // Retain 30 days of rolling nightly runs for accurate recomputation
   const pruneCutoff = new Date(nowMs - 30 * 86_400_000).toISOString();
-  store.run(
+  await metrics.run(store,
     'DELETE FROM repository_nightly_runs WHERE repository_id=? AND workflow_path=? AND occurred_at < ?',
     repositoryId,
     wfPath,
     pruneCutoff,
   );
 
-  recomputeNightlyWorkflowHealth(store, repositoryId, wfPath, nowMs);
-  ensurePrimaryNightlyWorkflow(store, repositoryId, nowIso);
+  await recomputeNightlyWorkflowHealth(store, repositoryId, wfPath, nowMs);
+  await ensurePrimaryNightlyWorkflow(store, repositoryId, nowIso);
   return true;
 }
 
-export function recomputeNightlyWorkflowHealth(
+export async function recomputeNightlyWorkflowHealth(
   store: Store,
   repositoryId: string,
   workflowPath: string,
   nowMs = Date.now(),
-): RepositoryNightlyHealthRow | null {
-  const existing = store.get(
+): Promise<RepositoryNightlyHealthRow | null> {
+  const existing = await metrics.get(store,
     'SELECT * FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
     repositoryId,
     workflowPath,
   );
   if (!existing) return null;
 
-  const runs = store.all(
+  const runs = await metrics.all(store,
     `SELECT run_id, conclusion, occurred_at, head_sha
      FROM repository_nightly_runs
      WHERE repository_id=? AND workflow_path=?
@@ -300,7 +298,7 @@ export function recomputeNightlyWorkflowHealth(
   }
 
   const nowIso = new Date(nowMs).toISOString();
-  store.run(
+  await metrics.run(store,
     `UPDATE repository_nightly_health
      SET runs_7d_total=?, runs_7d_passed=?, distinct_days_7d=?, consecutive_failures=?,
          last_run_id=?, last_run_conclusion=?, last_run_at=?, last_success_at=?, last_success_sha=?,
@@ -320,7 +318,7 @@ export function recomputeNightlyWorkflowHealth(
     workflowPath,
   );
 
-  const updated = store.get(
+  const updated = await metrics.get(store,
     'SELECT * FROM repository_nightly_health WHERE repository_id=? AND workflow_path=?',
     repositoryId,
     workflowPath,
@@ -329,14 +327,14 @@ export function recomputeNightlyWorkflowHealth(
 }
 
 /**
- * Computes fresh Nightly rolling metrics on read without mutating SQLite (ReadStore-safe).
+ * Computes fresh Nightly rolling metrics on read without mutating SQLite (Store-safe).
  * Uses `repository_nightly_runs` when available so aging beyond 7d updates immediately even without new webhooks!
  */
-export function evaluateNightlyHealthLive(
-  store: ReadStore,
+export async function evaluateNightlyHealthLive(
+  store: Store,
   row: RepositoryNightlyHealthRow,
   nowMs: number,
-): {
+): Promise<{
   runs_7d_total: number;
   runs_7d_passed: number;
   pass_rate_7d: number | null;
@@ -352,7 +350,7 @@ export function evaluateNightlyHealthLive(
   stale_gap_breached: boolean;
   under_run_7d_breached: boolean;
   breached: boolean;
-} {
+}> {
   let runs7dTotal = row.runs_7d_total;
   let runs7dPassed = row.runs_7d_passed;
   let distinctDays7d = row.distinct_days_7d;
@@ -363,8 +361,8 @@ export function evaluateNightlyHealthLive(
   let lastSuccessAt = row.last_success_at;
   let lastSuccessSha = row.last_success_sha;
 
-  if (store.hasTable('repository_nightly_runs')) {
-    const runs = store.all(
+  {
+    const runs = await metrics.all(store,
       `SELECT run_id, conclusion, occurred_at, head_sha
        FROM repository_nightly_runs
        WHERE repository_id=? AND workflow_path=?
@@ -459,14 +457,14 @@ export interface MainBranchCiInput {
  * Updates default-branch continuous red-light duration state machine.
  * Schedule-triggered Nightly runs are excluded here (they live in `repository_nightly_health`).
  */
-export function recordMainBranchCiResult(
+export async function recordMainBranchCiResult(
   store: Store,
   repositoryId: string,
   input: MainBranchCiInput,
   nowMs = Date.now(),
-): RepositoryDeliveryHealthRow | null {
+): Promise<RepositoryDeliveryHealthRow | null> {
   const nowIso = new Date(nowMs).toISOString();
-  const health = ensureDeliveryHealthRow(store, repositoryId, input.defaultBranch, nowIso);
+  const health = await ensureDeliveryHealthRow(store, repositoryId, input.defaultBranch, nowIso);
   if (!input.headBranch || input.headBranch !== health.default_branch) return null;
   if (input.event === 'schedule') return null;
 
@@ -523,7 +521,7 @@ export function recordMainBranchCiResult(
     }
   }
 
-  store.run(
+  await metrics.run(store,
     `UPDATE repository_delivery_health
      SET main_ci_status=?, main_ci_broken_since=?, main_ci_broken_sha=?,
          main_ci_failing_workflows=?, main_ci_workflow_states=?,
@@ -540,7 +538,7 @@ export function recordMainBranchCiResult(
     repositoryId,
   );
 
-  return readDeliveryHealthRow(store, repositoryId);
+  return await readDeliveryHealthRow(store, repositoryId);
 }
 
 export function computeReleaseOverdueDays(health: Pick<RepositoryDeliveryHealthRow, 'release_cadence_days' | 'next_planned_release_at' | 'last_release_at'>, nowMs: number): number | null {
@@ -560,16 +558,16 @@ export function computeReleaseOverdueDays(health: Pick<RepositoryDeliveryHealthR
   return null;
 }
 
-export function recordReleasePublished(
+export async function recordReleasePublished(
   store: Store,
   repositoryId: string,
   release: { tagName: string; publishedAt: string; draft?: boolean; prerelease?: boolean },
   nowMs = Date.now(),
-): void {
+): Promise<void> {
   if (release.draft || release.prerelease) return;
   if (!release.tagName || !Number.isFinite(Date.parse(release.publishedAt))) return;
   const nowIso = new Date(nowMs).toISOString();
-  const health = ensureDeliveryHealthRow(store, repositoryId, undefined, nowIso);
+  const health = await ensureDeliveryHealthRow(store, repositoryId, undefined, nowIso);
   const existingMs = health.last_release_at ? Date.parse(health.last_release_at) : -Infinity;
   const nextMs = Date.parse(release.publishedAt);
   if (nextMs < existingMs) return;
@@ -581,7 +579,7 @@ export function recordReleasePublished(
   };
   const overdue = computeReleaseOverdueDays(updatedHealth, nowMs);
 
-  store.run(
+  await metrics.run(store,
     `UPDATE repository_delivery_health
      SET last_release_tag=?, last_release_at=?, release_overdue_days=?, updated_at=?
      WHERE repository_id=?`,

@@ -244,6 +244,11 @@ export class ManagementService {
       (SELECT h.config FROM role_config_heads h WHERE h.repository_id=${id}) AS roles,
       (SELECT json_agg(json_build_array(k.id,k.latest_version) ORDER BY k.id) FROM skills k WHERE k.repository_id=${id}) AS skills,
       (SELECT json_agg(json_build_array(e.id,e.version) ORDER BY e.id) FROM project_secret_environments e WHERE e.repository_id=${id}) AS secrets,
+      (SELECT json_build_array(default_branch,release_cadence_days,next_planned_release_at,merge_p90_target_hours,
+        conflict_ratio_target_pct,high_risk_sla_hours,main_ci_red_sla_hours,high_risk_patterns)
+        FROM repository_delivery_health WHERE repository_id=${id}) AS pr_metrics_settings,
+      (SELECT json_agg(json_build_array(workflow_path,workflow_name,is_primary,enabled) ORDER BY workflow_path)
+        FROM repository_nightly_health WHERE repository_id=${id}) AS pr_metrics_nightly,
       (SELECT b.revision FROM public_board_settings b WHERE b.repository_id=${id}) AS board_settings,
       (SELECT json_agg(json_build_array(x.slug,x.revision) ORDER BY x.slug) FROM public_board_extensions x WHERE x.repository_id=${id}) AS board_extensions,
       (SELECT json_build_array(c.revision,c.goals_revision) FROM project_caretaking_settings c WHERE c.repository_id=${id}) AS caretaking_settings,
@@ -495,8 +500,8 @@ export class ManagementService {
       return traceClean(await runCaretakingManagementQuery(this.store,actor,operation,target.project_id,args,await this.revision({project_id:target.project_id})));
     }
     if(PR_METRICS_MANAGEMENT_QUERY_SET.has(operation)){
-      const rev = target.project_id && target.project_id !== 'platform' ? this.revision({ project_id: target.project_id }) : undefined;
-      return traceClean(runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
+      const rev = target.project_id && target.project_id !== 'platform' ? await this.revision({ project_id: target.project_id }) : undefined;
+      return traceClean(await runPrMetricsManagementQuery(this.store,actor,operation,target.project_id,ids,args,rev));
     }
     if(EVENT_TRIGGER_MANAGEMENT_QUERY_SET.has(operation)){
       if(!target.project_id||target.project_id==='platform')fail(400,'project_target_required');
@@ -702,20 +707,20 @@ export class ManagementService {
           await this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
         }
       }else if(PR_METRICS_MANAGEMENT_COMMAND_SET.has(command.operation)){
-        this.expectRevision(command.target,command.expected_revision);
-        this.store.run("UPDATE management_commands SET state='executing',updated_at=? WHERE id=?",now(),id);
+        await this.expectCurrent(command,checked);
+        await this.executing(id);
         const repoRedactor=configuredRedactor(this.store,command.target.project_id);
         try{
-          const result=executePrMetricsManagementCommand(
+          const result=await executePrMetricsManagementCommand(
             this.store,
             actor,
             command.operation,
             command.target.project_id,
             command.arguments,
           );
-          this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
+          await this.finish(id,'succeeded',repoRedactor.clean(result) as Json);
         }catch(error){
-          this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
+          await this.finish(id,'failed',repoRedactor.clean({error:error instanceof HttpError||error instanceof TaskError?error.code:'management_tool_failed',http_status:error instanceof HttpError?error.status:503,...(error instanceof HttpError&&error.field?{field:error.field}:{}),...(error instanceof HttpError&&error.detail?{detail:error.detail}:{})}) as Json);
         }
       }else if(EVENT_TRIGGER_MANAGEMENT_COMMAND_SET.has(command.operation)){
         await this.expectCurrent(command,checked);

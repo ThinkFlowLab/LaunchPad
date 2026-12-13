@@ -161,7 +161,7 @@ const integrations = new IntegrationChecker(store, process.env.BOT_GITHUB_API_UR
 const releases = new ReleaseService(store, process.env.BOT_GITHUB_API_URL); releases.start();
 const actionsFailures = new ActionsFailures(store, process.env.BOT_GITHUB_API_URL); actionsFailures.start();
 const actionsScheduleGuard = new ActionsScheduleGuard(store, { apiUrl: process.env.BOT_GITHUB_API_URL, gitCache }); actionsScheduleGuard.start();
-const prMetricsBackfill = new PrMetricsBackfillWorker(store, { apiUrl: process.env.BOT_GITHUB_API_URL }); prMetricsBackfill.start();
+const prMetricsBackfill = new PrMetricsBackfillWorker(store, { apiUrl: process.env.BOT_GITHUB_API_URL }); await prMetricsBackfill.start();
 // Logs a blocked event loop with the requests in flight, and slow requests (see core/stalls.ts).
 const stalls = new StallMonitor(); stalls.start();
 // Cleanup by days (#671): daily, from ten minutes after the start.

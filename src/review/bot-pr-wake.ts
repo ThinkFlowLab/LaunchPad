@@ -3498,7 +3498,7 @@ async function reconcileOpenBotPullRequestsForRepo(
         if (snapshot === null) continue;
         if (snapshot) {
           try {
-            syncOpenPrMergeableState(store, repositoryId, prNumber, {
+            await syncOpenPrMergeableState(store, repositoryId, prNumber, {
               mergeable: snapshot.mergeable,
               isDraft: snapshot.isDraft,
               state: snapshot.state ?? undefined,
@@ -3528,6 +3528,14 @@ async function reconcileOpenBotPullRequestsForRepo(
           return true;
         });
         if (!accepted) continue;
+        try {
+          await syncOpenPrMergeableState(store, repositoryId, prNumber, {
+            mergeable: pr.mergeable_state ?? pr.mergeable,
+            isDraft: pr.draft === true,
+            state: pr.merged ? 'merged' : pr.state,
+            headSha: pr.head?.sha ?? null,
+          }, nowIso);
+        } catch {}
         claim.version++;
         if (pr.state !== 'open' || pr.draft === true) continue;
         const verified = await verifiedOwnedOpenBotPr(store, repositoryId, prNumber, pr);

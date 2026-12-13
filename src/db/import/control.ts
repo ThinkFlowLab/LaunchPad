@@ -62,7 +62,9 @@ const resumeProjections: ImportStep = {
   },
 };
 
-export const controlImportSteps: ImportStep[] = [projections, settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport, resumeProjections];
+import { prMetricsImport } from './pr-metrics.js';
+
+export const controlImportSteps: ImportStep[] = [projections, settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, prMetricsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport, resumeProjections];
 export function importControl(sourcePath: string, db: Database, options: { steps?: ImportStep[]; migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {
   const steps = options.steps ?? [{
     name: 'assistant memory preflight',

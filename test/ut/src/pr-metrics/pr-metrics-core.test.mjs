@@ -1,10 +1,11 @@
+import { oldSql } from '../../../../dist/db/old-sql.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { Store } from '../../../../dist/storage/database.js';
+import { openStore, seed } from '../../../fixtures/store.mjs';
 import {
   classifyHighRiskHeuristic,
   parseFixForwardSignals,
@@ -33,18 +34,18 @@ import {
 } from '../../../../dist/pr-metrics/snapshot.js';
 import { updateDeliveryMetricsSettings } from '../../../../dist/pr-metrics/storage.js';
 
-function createTempStore(t) {
+async function createTempStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pr-metrics-ut-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new Store(join(dir, 'control.sqlite'), randomBytes(32));
-  t.after(() => store.close());
-  store.run(
+  const store = await openStore(join(dir, 'control.sqlite'), randomBytes(32));
+  t.after(() => store.closeAsync());
+  await seed(store,
     "INSERT INTO accounts(id,name,type,credentials,created_at) VALUES('acc1','Test','bot_account','{}','2026-01-01T00:00:00Z')",
   );
-  store.run(
+  await seed(store,
     "INSERT INTO repositories(id,full_name,owner_id,account_id) VALUES('101','acme/app','owner1','acc1')",
   );
-  store.run("INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
+  await seed(store, "INSERT INTO policies(repository_id,enabled) VALUES('101',1)");
   return store;
 }
 
@@ -102,13 +103,13 @@ test('pure parsers: revert, nested re-revert, fix-forward, incident issue, high-
   assert.equal(percentile([10, 20, 30, 40, 50], 90), 46);
 });
 
-test('default-branch filter, non-author formal approval rules (exclude self/COMMENTED/DISMISSED), review rounds, and velocity P50/P90', (t) => {
-  const store = createTempStore(t);
+test('default-branch filter, non-author formal approval rules (exclude self/COMMENTED/DISMISSED), review rounds, and velocity P50/P90', async (t) => {
+  const store = await createTempStore(t);
   const baseNow = Date.parse('2026-12-12T12:00:00.000Z');
   const h = (offsetHours) => new Date(baseNow - offsetHours * 3_600_000).toISOString();
 
   // PR #1: merged to default branch (main), 10h merge duration, author self-approve ignored, COMMENTED ignored, human APPROVED counted, 2 review rounds
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'opened',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -120,7 +121,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-open', Date.parse(h(20)));
 
   // Author self-approval (MUST be excluded)
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'submitted',
     repository: { default_branch: 'main' },
     pull_request: { number: 1, base: { ref: 'main' }, head: { ref: 'feat/core', sha: 'sha1a' }, user: { id: 1001, login: 'alice', type: 'User' } },
@@ -128,14 +129,14 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-self-appr', Date.parse(h(19)));
 
   // Non-author COMMENTED (MUST NOT count as formal approval; triggers round 1 when followed by synchronize)
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'submitted',
     repository: { default_branch: 'main' },
     pull_request: { number: 1, base: { ref: 'main' }, head: { ref: 'feat/core', sha: 'sha1a' }, user: { id: 1001, login: 'alice', type: 'User' } },
     review: { id: 5002, state: 'commented', submitted_at: h(18), user: { id: 1002, login: 'bob', type: 'User' }, body: 'please rename var' },
   }, 'del-1-comment', Date.parse(h(18)));
 
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'synchronize',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -147,8 +148,8 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-sync1', Date.parse(h(17)));
 
   // AI review must_fix -> synchronize = round 2
-  recordAiReviewMetric(store, { repositoryId: '101', prNumber: 1, taskId: 'task-rev-1', headSha: 'sha1b', verdict: 'must_fix', occurredAt: h(16) });
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await recordAiReviewMetric(store, { repositoryId: '101', prNumber: 1, taskId: 'task-rev-1', headSha: 'sha1b', verdict: 'must_fix', occurredAt: h(16) });
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'synchronize',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -160,7 +161,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-sync2', Date.parse(h(15)));
 
   // Non-author human APPROVED (wait for approval = 6h: h(20) -> h(14))
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'submitted',
     repository: { default_branch: 'main' },
     pull_request: { number: 1, base: { ref: 'main' }, head: { ref: 'feat/core', sha: 'sha1c' }, user: { id: 1001, login: 'alice', type: 'User' } },
@@ -168,7 +169,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-appr', Date.parse(h(14)));
 
   // Merged at h(10) -> merge duration = 10h
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'closed',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -180,7 +181,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-1-merge', Date.parse(h(10)));
 
   // PR #2: merged to default branch, ONLY bot formal APPROVED, 80h duration (pushes P90 > 72h!)
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'opened',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -190,13 +191,13 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
       created_at: h(90), updated_at: h(90), changed_files: 6, additions: 250, deletions: 50,
     },
   }, 'del-2-open', Date.parse(h(90)));
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'submitted',
     repository: { default_branch: 'main' },
     pull_request: { number: 2, base: { ref: 'main' }, head: { ref: 'chore/parser', sha: 'sha2a' }, user: { id: 1001, login: 'alice', type: 'User' } },
     review: { id: 5010, state: 'approved', submitted_at: h(80), user: { id: 9001, login: 'launchpad[bot]', type: 'Bot' }, body: 'Approved' },
   }, 'del-2-bot-appr', Date.parse(h(80)));
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'closed',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -208,7 +209,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-2-merge', Date.parse(h(10)));
 
   // PR #3: merged to default branch, APPROVED then DISMISSED (MUST NOT count as formal approved!)
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'opened',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -218,19 +219,19 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
       created_at: h(30), updated_at: h(30), changed_files: 1, additions: 10, deletions: 2,
     },
   }, 'del-3-open', Date.parse(h(30)));
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'submitted',
     repository: { default_branch: 'main' },
     pull_request: { number: 3, base: { ref: 'main' }, head: { ref: 'docs/readme', sha: 'sha3a' }, user: { id: 1001, login: 'alice', type: 'User' } },
     review: { id: 5020, state: 'approved', submitted_at: h(28), user: { id: 1003, login: 'carol', type: 'User' }, body: 'ok' },
   }, 'del-3-appr', Date.parse(h(28)));
-  collectPrMetricsWebhook(store, '101', 'pull_request_review', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request_review', {
     action: 'dismissed',
     repository: { default_branch: 'main' },
     pull_request: { number: 3, base: { ref: 'main' }, head: { ref: 'docs/readme', sha: 'sha3a' }, user: { id: 1001, login: 'alice', type: 'User' } },
     review: { id: 5020, state: 'dismissed', submitted_at: h(28), user: { id: 1003, login: 'carol', type: 'User' }, body: 'stale' },
   }, 'del-3-dismiss', Date.parse(h(26)));
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'closed',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -242,7 +243,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   }, 'del-3-merge', Date.parse(h(20)));
 
   // PR #4: merged to a NON-default feature/handoff branch (MUST be excluded from default-branch velocity & approval stats!)
-  collectPrMetricsWebhook(store, '101', 'pull_request', {
+  await collectPrMetricsWebhook(store, '101', 'pull_request', {
     action: 'closed',
     repository: { default_branch: 'main' },
     pull_request: {
@@ -253,7 +254,7 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
     },
   }, 'del-4-handoff', Date.parse(h(5)));
 
-  const snap = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs: baseNow });
+  const snap = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs: baseNow });
   // Only PRs #1, #2, #3 targeted main; PR #4 targeting handoff/sprint-1 excluded!
   assert.equal(snap.velocity.merged_7d_count, 3);
   assert.equal(snap.velocity.merge_time_p50_hours, 10); // sorted [10, 10, 80] -> median 10
@@ -261,8 +262,8 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   assert.equal(snap.velocity.breached, false);
 
   // Lower target P90 to 48h -> triggers breach!
-  updateDeliveryMetricsSettings(store, '101', { merge_p90_target_hours: 48 });
-  const snapTight = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs: baseNow });
+  await updateDeliveryMetricsSettings(store, '101', { merge_p90_target_hours: 48 });
+  const snapTight = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs: baseNow });
   assert.equal(snapTight.velocity.breached, true);
   assert.ok(snapTight.breaches.some(b => b.code === 'merge_p90_exceeded'));
 
@@ -280,25 +281,25 @@ test('default-branch filter, non-author formal approval rules (exclude self/COMM
   assert.equal(snap.formal_approval.formal_approved_7d_rate_pct, 66.7);
 });
 
-test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-run), release overdue >2d, main CI red >2h, guardrails & sanitization', (t) => {
-  const store = createTempStore(t);
+test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-run), release overdue >2d, main CI red >2h, guardrails & sanitization', async (t) => {
+  const store = await createTempStore(t);
   const nowMs = Date.parse('2026-12-12T12:00:00.000Z');
   const dayAgo = (days, extraHours = 0) => new Date(nowMs - (days * 24 + extraHours) * 3_600_000).toISOString();
 
   // Configure release cadence 7d, last release 10 days ago => 3d overdue (>2d breached!)
-  updateDeliveryMetricsSettings(store, '101', {
+  await updateDeliveryMetricsSettings(store, '101', {
     default_branch: 'main',
     release_cadence_days: 7,
     high_risk_sla_hours: 24,
     conflict_ratio_target_pct: 20,
     main_ci_red_sla_hours: 2,
   });
-  recordReleasePublished(store, '101', { tagName: 'v1.2.0', publishedAt: dayAgo(10) }, nowMs);
+  await recordReleasePublished(store, '101', { tagName: 'v1.2.0', publishedAt: dayAgo(10) }, nowMs);
   assert.equal(computeReleaseOverdueDays({ release_cadence_days: 7, next_planned_release_at: null, last_release_at: dayAgo(10) }, nowMs), 3);
 
   // Nightly 1 (primary): ran 6 days in last 7d, last 2 consecutive failures => consecutive_failures >= 2 breached!
   for (let d = 5; d >= 2; d--) {
-    recordNightlyWorkflowRun(store, '101', {
+    await recordNightlyWorkflowRun(store, '101', {
       workflowPath: '.github/workflows/nightly.yml',
       workflowName: 'Nightly Core',
       runId: 100 + d,
@@ -309,7 +310,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
       occurredAt: dayAgo(d, 2),
     }, nowMs);
   }
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/nightly.yml',
     workflowName: 'Nightly Core',
     runId: 201,
@@ -319,7 +320,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
     conclusion: 'failure',
     occurredAt: dayAgo(1, 2),
   }, nowMs);
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/nightly.yml',
     workflowName: 'Nightly Core',
     runId: 202,
@@ -331,7 +332,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   }, nowMs);
 
   // Nightly 2 (secondary): last run 40h ago and only 2 distinct days in 7d => stale_gap (>36h) AND under_run (<6d) breached!
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/nightly-e2e.yml',
     workflowName: 'Nightly E2E',
     runId: 301,
@@ -341,7 +342,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
     conclusion: 'success',
     occurredAt: dayAgo(4),
   }, nowMs);
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/nightly-e2e.yml',
     workflowName: 'Nightly E2E',
     runId: 302,
@@ -353,7 +354,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   }, nowMs);
 
   // Main CI red for 3.5 hours (> 2h breached!)
-  recordMainBranchCiResult(store, '101', {
+  await recordMainBranchCiResult(store, '101', {
     workflowKey: '.github/workflows/checks.yml',
     workflowName: 'Checks',
     event: 'push',
@@ -364,7 +365,7 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
     defaultBranch: 'main',
   }, nowMs);
   // Schedule event must NOT affect main CI clock
-  recordMainBranchCiResult(store, '101', {
+  await recordMainBranchCiResult(store, '101', {
     workflowKey: '.github/workflows/checks.yml',
     workflowName: 'Checks',
     event: 'schedule',
@@ -376,43 +377,43 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   }, nowMs);
 
   // Open non-draft PRs: 1 high-risk stale (30h) + conflicted, 1 normal clean => 50% conflict (>20% breached!)
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 50, title: 'ci: rotate workflow', state: 'open', isDraft: false,
     authorLogin: 'secret-internal-dev', baseRef: 'main', defaultBranch: 'main', headRef: 'ci/rot',
     mergeableState: 'dirty', createdAt: dayAgo(0, 30), readyForReviewAt: dayAgo(0, 30),
     files: ['.github/workflows/release.yml'], source: 'webhook', updatedAt: dayAgo(0, 1),
   });
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 51, title: 'docs: typo', state: 'open', isDraft: false,
     authorLogin: 'dev2', baseRef: 'main', defaultBranch: 'main', headRef: 'docs/t',
     mergeableState: 'clean', createdAt: dayAgo(0, 5), readyForReviewAt: dayAgo(0, 5),
     files: ['README.md'], source: 'webhook', updatedAt: dayAgo(0, 1),
   });
   // Draft PR must be excluded from open guardrails
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 52, title: 'wip: auth draft', state: 'open', isDraft: true,
     baseRef: 'main', defaultBranch: 'main', headRef: 'wip/auth',
     mergeableState: 'dirty', createdAt: dayAgo(3), files: ['src/auth/token.ts'], source: 'webhook', updatedAt: dayAgo(0, 1),
   });
 
   // Historical baseline + 7d revert & fix-forward + dismiss flow
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 10, title: 'feat: base pr', state: 'merged', isDraft: false,
     baseRef: 'main', defaultBranch: 'main', headRef: 'feat/base', mergeCommitSha: 'aaaa1111bbbb2222',
     createdAt: dayAgo(3, 5), mergedAt: dayAgo(3), source: 'webhook', updatedAt: dayAgo(3),
   });
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 11, title: 'Revert "feat: base pr (#10)"', body: 'This reverts commit aaaa1111bbbb2222',
     state: 'merged', isDraft: false, baseRef: 'main', defaultBranch: 'main', headRef: 'revert-10',
     createdAt: dayAgo(2, 2), mergedAt: dayAgo(2), source: 'webhook', updatedAt: dayAgo(2),
   });
-  upsertPrLifecycleMetric(store, {
+  await upsertPrLifecycleMetric(store, {
     repositoryId: '101', prNumber: 12, title: 'fix: regression from #10', state: 'merged', isDraft: false,
     baseRef: 'main', defaultBranch: 'main', headRef: 'fix-10',
     createdAt: dayAgo(1, 2), mergedAt: dayAgo(1), source: 'webhook', updatedAt: dayAgo(1),
   });
 
-  const snap = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
+  const snap = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
   assert.equal(snap.health_status, 'breached');
   assert.equal(snap.quality.reverts_7d_count, 1);
   assert.equal(snap.quality.fix_forward_30d_count, 1);
@@ -448,14 +449,14 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
   assert.equal(snap.guardrails.main_ci.breached, true);
 
   // Dismissing the fix_forward attribution heals fix_forward_30d_count immediately
-  const ffRow = store.get("SELECT id FROM pr_outcome_attributions WHERE repository_id='101' AND outcome_kind='fix_forward'");
+  const ffRow = await oldSql(store.pg).get("SELECT id FROM pr_outcome_attributions WHERE repository_id='101' AND outcome_kind='fix_forward'");
   assert.ok(ffRow);
-  reviewAttribution(store, '101', String(ffRow.id), { confidence: 'manual_dismissed', reason: 'false positive' }, 'admin');
-  const afterDismiss = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
+  await reviewAttribution(store, '101', String(ffRow.id), { confidence: 'manual_dismissed', reason: 'false positive' }, 'admin');
+  const afterDismiss = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
   assert.equal(afterDismiss.quality.fix_forward_30d_count, 0);
 
   // Recovery of Main CI resets red duration to 0
-  recordMainBranchCiResult(store, '101', {
+  await recordMainBranchCiResult(store, '101', {
     workflowKey: '.github/workflows/checks.yml',
     workflowName: 'Checks',
     event: 'push',
@@ -465,13 +466,13 @@ test('multi-nightly workflows (7d pass rate / streak>=2 / >36h gap / <6d under-r
     concludedAt: dayAgo(0, 0.5),
     defaultBranch: 'main',
   }, nowMs);
-  const afterGreen = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
+  const afterGreen = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
   assert.equal(afterGreen.guardrails.main_ci.status, 'healthy');
   assert.equal(afterGreen.guardrails.main_ci.red_duration_hours, 0);
   assert.equal(afterGreen.guardrails.main_ci.breached, false);
 
   // Public-board sanitization strips private author logins and internal details
-  const trend = getRepositoryDeliveryTimeseries(store, '101', { window: '30d', nowMs });
+  const trend = await getRepositoryDeliveryTimeseries(store, '101', { window: '30d', nowMs });
   const pub = sanitizeDeliverySnapshotForPublicBoard(snap, trend);
   const serialized = JSON.stringify(pub);
   assert.ok(!serialized.includes('secret-internal-dev'), 'public payload must not leak author logins');
@@ -494,13 +495,13 @@ test('inferBackfillPauseReason classifies yielding, rate_limited, permission, an
   assert.equal(inferBackfillPauseReason({ status: 'paused', last_error: 'github_unavailable: ETIMEDOUT' }), 'retry_wait');
 });
 
-test('nightly workflow health ignores cancelled schedule duplicates for last_run_at and counts workflow_dispatch fallback runs', (t) => {
-  const store = createTempStore(t);
+test('nightly workflow health ignores cancelled schedule duplicates for last_run_at and counts workflow_dispatch fallback runs', async (t) => {
+  const store = await createTempStore(t);
   const nowMs = Date.parse('2026-12-13T08:00:00.000Z');
   const hoursAgo = (h) => new Date(nowMs - h * 3_600_000).toISOString();
 
   // Case 1: workflow only saw cancelled schedule runs -> no scored run yet, stale_gap & under_run must breach
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/nightly-cancelled-only.yml',
     workflowName: 'Cancelled Only',
     runId: 5001,
@@ -512,7 +513,7 @@ test('nightly workflow health ignores cancelled schedule duplicates for last_run
   }, nowMs);
 
   // Case 2: registered workflow ran via workflow_dispatch (actions_schedule_guard fallback) and late schedule run was cancelled
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/ci-gates.yml',
     workflowName: 'CI gates',
     runId: 6001,
@@ -522,7 +523,7 @@ test('nightly workflow health ignores cancelled schedule duplicates for last_run
     conclusion: 'cancelled',
     occurredAt: hoursAgo(2),
   }, nowMs);
-  recordNightlyWorkflowRun(store, '101', {
+  await recordNightlyWorkflowRun(store, '101', {
     workflowPath: '.github/workflows/ci-gates.yml',
     workflowName: 'CI gates',
     runId: 6000,
@@ -533,7 +534,7 @@ test('nightly workflow health ignores cancelled schedule duplicates for last_run
     occurredAt: hoursAgo(16),
   }, nowMs);
 
-  const snap = getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
+  const snap = await getRepositoryDeliverySnapshot(store, '101', { window: '7d', nowMs });
   const cancelledOnly = snap.nightly.workflows.find(w => w.workflow_path === '.github/workflows/nightly-cancelled-only.yml');
   assert.ok(cancelledOnly);
   assert.equal(cancelledOnly.last_run_at, null);

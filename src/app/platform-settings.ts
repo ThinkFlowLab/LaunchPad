@@ -31,7 +31,7 @@ export const platformSettingKeys = ['tasks.concurrency', 'project_tools.quota_gb
   'workspace_records_recovered', 'rules.bot_imported', 'channel_service_binding_actions_write_migrated', 'channel_service_binding_models_migrated',
   // The daily disk scan's schedule and the footprint the last scan measured, whether the console shows the evaluation
   // task bank, and the audience the board's GitHub Actions OIDC ingest expects.
-  'storage_scan_schedule', 'storage_footprint', 'eval.task_bank_ui', 'eval.skill_candidates_ui', 'eval.skill_variants_pairing', 'board_ingest_audience',
+  'storage_scan_schedule', 'storage_footprint', 'eval.task_bank_ui', 'eval.skill_candidates_ui', 'eval.skill_variants_pairing', 'eval.skill_promotion', 'board_ingest_audience',
   // What the one-time import of a SQLite file (src/db/import/) brought: its source, when and how many rows.
   'sqlite_import'] as const;
 /**

@@ -48,11 +48,11 @@ export async function evalRunFixture(t) {
 // The unscored task would immediately persist a skipped result (one per arm).
 // Break created_at ties before the roster is built, then hold the first real fetch
 // open until the caller cancels it. A running row alone does not prove dispatch.
-export function holdFirstCompletion(fx, scoredTask, timeoutMs) {
-  fx.store.run('UPDATE eval_tasks SET created_at=? WHERE id=?', '2000-01-01T00:00:00.000Z', scoredTask.id);
+export async function holdFirstCompletion(fx, scoredTask, timeoutMs) {
+  await fx.store.pg.sql`UPDATE eval_tasks SET created_at='2000-01-01T00:00:00.000Z' WHERE id=${scoredTask.id}`;
   const upstream = new EventEmitter();
   fx.upstream.state.handler = () => { upstream.emit('request'); };
-  return once(upstream, 'request', { signal: AbortSignal.timeout(timeoutMs) });
+  return { started: once(upstream, 'request', { signal: AbortSignal.timeout(timeoutMs) }) };
 }
 
 export async function httpError(fx, method, path, input = {}) {

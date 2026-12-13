@@ -38,7 +38,7 @@ const moved: Record<string, (text: string) => SettingValue> = {
   'storage_scan_schedule': json(object),
   'storage_footprint': json(object),
   // The old table kept the flag as '1' or '0'.
-  ...Object.fromEntries(['eval.task_bank_ui', 'eval.skill_candidates_ui', 'eval.skill_variants_pairing'].map(key => [key,
+  ...Object.fromEntries(['eval.task_bank_ui', 'eval.skill_candidates_ui', 'eval.skill_variants_pairing', 'eval.skill_promotion'].map(key => [key,
     (text: string) => text === '1' ? true : text === '0' ? false : fail(400, 'invalid')])),
 };
 // Keys with an id after the prefix: the last probe of a model, the revision of a project's board scripts and board data,

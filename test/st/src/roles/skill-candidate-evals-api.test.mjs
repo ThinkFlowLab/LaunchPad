@@ -344,7 +344,7 @@ test('cancelling a pairing keeps what happened, measures nothing and freezes the
   const fx = await pairingFixture(t);
   const candidate = await createDraftCandidate(fx);
   const { set, tasks } = await seedBank(fx);
-  const started = holdFirstCompletion(fx, tasks.t1, 500);
+  const { started } = await holdFirstCompletion(fx, tasks.t1, 500);
   const pending = fx.callApi('POST', `${pairingPath(fx.skillId, candidate.id)}/evaluate`, { set_id: set.id, model_id: 'model-1' });
   await started;
   const evalId = (await oldSql(fx.store.pg).get('SELECT id FROM skill_candidate_evals'))?.id;
