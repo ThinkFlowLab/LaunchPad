@@ -39,12 +39,12 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 
 | 镜像 | 用途 | Compose 服务 |
 | --- | --- | --- |
-| `ghcr.io/digmate-org/bot-control-plane` | 控制面、密钥初始化、入口网关与预编译 5 平台 `bot-ssh-relay` 二进制分发 | `bot`、`key-init`、`webhook` |
+| `ghcr.io/digmate-org/bot-control-plane` | 控制面、密钥初始化、入口网关与预编译 5 平台 `bot-ssh-relay` 二进制分发 | `bot`、`key-init`、`db-init`、`webhook` |
 | `ghcr.io/digmate-org/bot-computer-manager` | 管理动态项目电脑与助手电脑（唯一挂载本地 Docker socket；亦作为远端计算节点 `node-agent` 镜像） | `manager` / `node-agent` |
 | `ghcr.io/digmate-org/bot-project-computer` | 项目电脑与助手电脑批准基础镜像（预装 OpenSSH 客户端、rsync、开发工具链、Chromium 与 X11 虚拟桌面） | `project-image` |
 | `ghcr.io/digmate-org/bot-cloudflare-tunnel` | 可选 Cloudflare Tunnel 连接器 | `tunnel` |
 
-另有两个第三方镜像，都在 `compose.yaml` 里固定到具体版本：`ghcr.io/searxng/searxng` 运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；`unclecode/crawl4ai` 运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
+另有三个第三方镜像，在 `compose.yaml` 里固定到具体版本。`postgres:18.7-alpine` 为中心和远端计算节点分别提供数据库服务。`ghcr.io/searxng/searxng` 运行助手联网搜索用的 `searxng` 服务，见下文[联网搜索（SearXNG）](#联网搜索searxng)；`unclecode/crawl4ai` 运行网页读取用的 `crawl4ai` 服务，见下文[网页读取（crawl4ai）](#网页读取crawl4ai)。
 
 ## 2. 端口与常用环境变量
 
@@ -90,6 +90,21 @@ BOT_BUILD_CONTEXT=. docker compose --project-directory . -f docker/compose.yaml 
 | `BOT_NOTES_RECLAIM_*` / `BOT_NOTES_ORPHAN_*` | 见源码默认 | 删除项目后孤儿笔记卷重试回收与 `/readyz` 告警阈值 |
 
 > 若从早期双端口（`8791` + `8792`）部署升级，将 `BOT_WEBHOOK_PORT` 改为 `BOT_PORT`、`BOT_ADMIN_ORIGIN` 改为 `BOT_PUBLIC_ORIGIN` 并删除 `BOT_ADMIN_PORT`，反向代理统一转发到 `8791`，并在 OAuth App 与仓库 GitHub App 同步更新回调地址。
+
+### 数据库参数
+
+中心实例通过 Compose 读取以下环境变量。调整连接数时为初始化、通知、锁会话和维护连接留出余量，内存参数按宿主机容量和并发查询数配置。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `BOT_POSTGRES_SHARED_BUFFERS` | `1GB` | PostgreSQL 共享缓冲区 |
+| `BOT_POSTGRES_EFFECTIVE_CACHE_SIZE` | `4GB` | 查询规划器对可用缓存的估计 |
+| `BOT_POSTGRES_WORK_MEM` | `16MB` | 单个排序或哈希操作的内存基准 |
+| `BOT_POSTGRES_MAINTENANCE_WORK_MEM` | `512MB` | 维护操作的内存上限 |
+| `BOT_POSTGRES_MAX_CONNECTIONS` | `100` | 数据库实例连接总数上限 |
+| `BOT_POSTGRES_LOG_MIN_DURATION` | `500ms` | 记录慢查询的时长门限 |
+
+控制面使用 `BOT_DATABASE_` 前缀，Manager 与远端节点使用 `MANAGER_DATABASE_` 前缀。服务的 `URL` 指向各自的数据库，`PASSWORD_FILE` 指向只读挂载的 `/run/database-keys/password`。不要把密码写进连接串或日志。`POOL_MAX` 默认 20，最小 2。`STATEMENT_TIMEOUT_MS` 和 `IDLE_IN_TRANSACTION_TIMEOUT_MS` 分别默认 120000、60000 毫秒。要改应用连接参数，在 Compose 覆盖文件中显式设置对应服务的 `environment`（例如 `BOT_DATABASE_POOL_MAX`），仅在 `.env` 中增加未被 Compose 引用的变量不会生效。
 
 ### 联网搜索（SearXNG）
 
@@ -159,7 +174,7 @@ docker compose up -d
 
 ### 从 SQLite 切换到 PostgreSQL
 
-标签自动部署会在替换 Compose、写入 `.env` 或请求停机前检查现有安装。旧 Compose 缺少 PostgreSQL 服务、业务容器不可检查、旧库文件仍在但对应库缺少 `sqlite_import` 时均会停止发布。首次切换必须由运维人员停写后执行。全新 PostgreSQL 安装没有旧库时不要求导入标记。
+标签自动部署会在替换 Compose、写入 `.env` 或请求停机前检查现有安装。业务容器停止时，用同一服务的镜像和卷运行一次性检查。旧 Compose 缺少 PostgreSQL 服务、无法完成检查或旧库文件仍在但对应库缺少 `sqlite_import` 时均会停止发布。首次切换必须由运维人员停写后执行。全新 PostgreSQL 安装没有旧库时不要求导入标记。
 
 先运行最后一个 SQLite 版本，确认历史正文已外置，旧助手记忆已搬到持久助手 HOME。安全停机并停止控制面与 manager 后，备份源库、对应的数据卷和加密密钥。使用切换版本的镜像和 Compose，在启动业务服务前运行导入。只执行仍持有 SQLite 源库的服务对应的命令。
 
@@ -207,7 +222,14 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
   docker compose -f docker/compose.node.yaml -p bot-node-worker-01 up -d
 ```
 
-- **节点的 manager 数据库**：`compose.node.yaml` 自带一个只在内部网络可达的 PostgreSQL 容器（数据库 `bot_manager`，`postgres-data` 卷，密码由一次性的 `database-key` 服务生成在 `database-keys` 卷），节点的项目电脑状态、运行调用账本与轨迹索引保存在其中；备份节点时一并导出该数据库。旧节点的 `/data/manager.sqlite` 按上文升级步骤在节点上以 `node-agent` 镜像导入。
+- **节点的 manager 数据库**：`compose.node.yaml` 自带一个只在内部网络可达的 PostgreSQL 容器（数据库 `bot_manager`，`postgres-data` 卷，密码由一次性的 `database-key` 服务生成在 `database-keys` 卷），节点的项目电脑状态、运行调用账本与轨迹索引保存在其中；备份节点时一并导出该数据库。旧节点切换前先停止派发并等待在途调用完成，停止旧 `node-agent`，备份节点数据卷与配置。以下命令在节点本机使用新版 Compose 和镜像，沿用原项目名、环境文件和数据卷（原先指定了 `-p` 或 `--env-file` 的每条命令都保留相同参数）。
+
+  ```sh
+  docker compose -f compose.node.yaml up -d --wait postgres
+  docker compose -f compose.node.yaml run --rm --no-deps node-agent node dist/db/import/manager-main.js /data/manager.sqlite
+  ```
+
+  确认导入成功、`sqlite_import` 已提交且各表行数与跳过原因符合预期后，才运行 `docker compose -f compose.node.yaml up -d node-agent` 并核对节点上线和运行账本。失败时保持停写，保留旧库和备份，不要清卷或反复向已有数据的库导入。
 - **身份与凭据**：首次配对成功后，`node-agent` 将自动生成的 Ed25519 密钥对持久化在 `data` 卷（`/data/node-identity.json`），一次性配对令牌立即失效，后续重启无需再提供 `BOT_NODE_PAIRING_TOKEN`；节点通过 Ed25519 签名断言换取绑定到自身 `node_id` 的短期会话（`bnsess_...`）及按范围授权的短期文件同步令牌（`bsync_...`）。
 - **网络连接与模型代理**：`node-agent` 主动反向连接控制面（优先 WebSocket `/cluster/nodes/ws`，反向代理不支持 Upgrade 或被阻断时自动降级为 `<=25s` HTTPS 长轮询 `/cluster/nodes/poll`，亦可通过 `BOT_NODE_TRANSPORT=long_poll` 显式指定）。容器模型请求经节点本地 UDS（`/run/model-gateway/gateway.sock`）持短期 `rrt_...` 运行令牌中转至控制面模型网关，模型长期 API Key 永不离开控制面。
 - **调度标签与能力边界**：`arch` 与 `gpu` 仅作为节点调度标签与容量展示字段，**不包含容器 GPU 设备直通（`DeviceRequests`）**；宿主机直跑驱动（`host`）仅预留接口占位（返回 `501 host_driver_not_implemented`），当前仅支持 Linux Docker（`docker`）节点。
@@ -240,7 +262,7 @@ BOT_NODE_LABELS=region=cn-east,arch=amd64 \
 **服务器超时前提与容错边界**：
 
 - 目标服务器必须安装 **GNU coreutils 的 `timeout`**（需支持 `15m`/`35m` 等时长后缀，缺失会以退出码 `127` 失败）。
-- 远端命令限时：`docker compose pull` 最多 **15 分钟**，安全停机最多 **18 分钟**（等待上限 15 分钟），`docker compose up -d --force-recreate` 最多 **35 分钟**（覆盖 manager 最长 30 分钟启动宽限），随后等待 `bot` 健康检查最多 **85 分钟**（包含启动时数据库压缩耗时），全部计入 Deploy 步骤的 165 分钟预算内（任务上限 170 分钟）。
+- 远端命令限时：`docker compose pull` 最多 **15 分钟**，安全停机最多 **18 分钟**（等待上限 15 分钟），`docker compose up -d` 按配置与镜像变化重建服务，最多 **35 分钟**（覆盖 manager 最长 30 分钟启动宽限），随后等待 `bot` 健康检查最多 **85 分钟**（包含应用启动和恢复时间），全部计入 Deploy 步骤的 165 分钟预算内（任务上限 170 分钟）。
 - 超时后先发 `SIGTERM`，30 秒宽限期未退出再发 `SIGKILL`：正常超时退出码为 **`124`**，触发宽限期强杀退出码为 **`137`**。核心常驻服务（`bot`、`manager`、`webhook`、`tunnel`）均启用 `init: true`，并在 `SIGTERM` 时主动清理空闲连接与限定排空时间，确保在 `stop_grace_period` 内自主退出而不触发 Docker `SIGKILL`。若某服务停止失败导致 `up -d --force-recreate` 中断，失败 `EXIT` trap 会在打印 `docker compose ps -a` 前兜底拉起处于 `created` 状态的规范入口容器（先 `webhook` 后 `tunnel`），避免公网进入 HTTP 530；部署中断或失败排查后，在 Actions 中对该 Release 运行直接 **Re-run failed jobs** 即可幂等恢复。
 - 可通过 Actions → Release → Run workflow 手动运行只读 SSH 连通性预检（不发版、不改容器）。
 

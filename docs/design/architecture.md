@@ -12,6 +12,10 @@ flowchart LR
   Edge --> Webhook["webhook gateway (edge + control net)"]
   Webhook --> Bot["bot control-plane :8791 (ClusterManager + ClusterHub)"]
   Bot --> BotData["bot-data: trajectories + blobs + git-cache"]
+  Bot --> Pg["PostgreSQL (database)"]
+  Init["db-init"] --> Pg
+  Manager --> Pg
+  NodeAgent --> NodePg["Node PostgreSQL (database)"]
   Bot --> Manager["local manager (local node, control net + Docker socket)"]
   Bot --> Searx["searxng (search net, outbound to search engines)"]
   Bot --> Crawl["crawl4ai (webread net, outbound to public pages)"]
@@ -24,6 +28,8 @@ flowchart LR
 | 服务 | 源码目录 | 核心职责 |
 | --- | --- | --- |
 | `bot`（控制面） | `src/`、`static/`、`public-board/`、`relay/` | 单一业务端口 `8791` 统一承接管理 API、控制台静态页、OAuth/App 回调、GitHub/飞书 Webhook、外部执行端、公开看板、文件同步网关（`/sync/*`）、静态 `bot-ssh-relay` 二进制下载（`/relay/download/*`、`/relay/checksums.txt`）与节点接入总线（`/cluster/nodes/*`）；承担全部认证授权、事件分派、任务调度、集群路由与助手租约、模型网关、GitHub 发布与存储持久化。 |
+| `postgres` | `docker/compose*.yaml` | 中心实例分别存放控制面和 Manager 数据库，远端节点使用各自独立的 Manager 数据库。 |
+| `db-init` | `src/db/` | 中心一次性初始化服务，准备应用角色与数据库，完成迁移，成功后允许应用启动。 |
 | `manager` / `node-agent` | `manager/` | **唯一挂载本地 Docker socket 的计算面服务**（永不暴露 Docker TCP）。单机部署运行 `manager/main.mjs` 作为内置 `local` 节点；分布式扩展节点复用同一镜像运行 `manager/node-agent.mjs`（`ComputeDriver` Linux Docker 实现，预留 `host` 返回 501），通过主动反向 WS / 长轮询接入控制面，保留本机 manager 数据库（PostgreSQL `bot_manager`，节点部署自带一个 PostgreSQL 容器）、容器与预编译镜像缓存。 |
 | `runner` | `runner/` | 预装在项目/助手电脑镜像内的常驻守护进程（`runner/daemon.mjs`），经每容器隔离挂载的 UDS（`/run/bot-runner/runner.sock`，带一次性 Bearer 令牌鉴权，容器间及非 `manager` 服务均不可见）提供统一 HTTP/1.1 + WebSocket 线协议，进程内直接执行命令（异步流式 + 心跳 + HTTP 长轮询降级）、文件/二进制流、Git、Harness 与 inotify 邮箱唤醒，并维护本地 journal；`runner/runner.mjs --stdin` 保留供本地开发与 `docker exec` 大载荷兼容回退使用。 |
 | `webhook`、`tunnel` | `webhook/`、`tunnel/` | 边界转发网关与可选 Cloudflare Tunnel；`tunnel` 仅位于 `edge` 网络，只能经 `webhook` 到达 `bot:8791`，无法触及 `manager`。`webhook` 除转发普通 HTTP 请求外，还按严格路径白名单转发 `Upgrade` 连接（`/cluster/nodes/ws` 对应 `Upgrade: websocket`、`/cluster/nodes/ssh-tunnel` 对应 `Upgrade: bot-ssh-tunnel`）到固定上游 `bot:8791`，拒绝任意其他升级路径。 |
@@ -51,6 +57,8 @@ flowchart LR
    - `/api/storage` 向超级管理员展示近 24 小时的事件循环阻塞与 PostgreSQL 慢 SQL。慢查询日志只记录耗时和脱敏 SQL 指纹。`runtime.database_queries` 按任务守卫、角色守卫和模型请求统计每次调用发出的 PostgreSQL 语句数。
 
 ## 3. 容器与网络隔离模型
+
+- **数据库网络（`database`）**。中心的 `postgres` 仅通过内部网络对 `db-init`、`bot` 和 `manager` 开放，不向宿主机发布端口。远端节点的内部网络只连接该节点的 `postgres` 和 `node-agent`。项目电脑、助手电脑和入口网关不加入数据库网络。
 
 - **项目电脑（每仓库一台长期容器）**：
   - 非特权用户 UID `10001`、只读根文件系统、`cap_drop: [ALL]`、`no-new-privileges`、`init` 回收僵尸进程、禁宿主 swap。

@@ -77,7 +77,7 @@ services:
   # Writes the database password once (kept across restarts): postgres (uid 70) reads it as "other", node-agent as owner.
   database-key:
     image: ghcr.io/digmate-org/bot-computer-manager:${BOT_IMAGE_TAG:-latest}
-    command: ["node", "-e", "const fs = require('node:fs'), file = '/database-keys/password'; try { fs.writeFileSync(file, require('node:crypto').randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o644 }); } catch (error) { if (error.code !== 'EEXIST') throw error; } fs.chmodSync(file, 0o644);"]
+    command: ["node", "-e", "const fs = require('node:fs'), file = '/database-keys/password'; try { fs.writeFileSync(file, require('node:crypto').randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o644 }); } catch (error) { if (error.code !== 'EEXIST') throw error; } if (!fs.readFileSync(file, 'utf8').trim()) throw new Error('Empty database password file'); fs.chmodSync(file, 0o644);"]
     network_mode: none
     read_only: true
     cap_drop: [ALL]
