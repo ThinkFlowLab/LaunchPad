@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { managementFixture, query, command } from '../../../fixtures/management-fixture.mjs';
 import { RuleService } from '../../../../dist/rules/service.js';
+import { listBuiltinSkillSlugs } from '../../../../dist/roles/builtin-skills.js';
 import { MAX_SKILL_BUNDLES } from '../../../../dist/roles/skill-library.js';
 import { seed } from '../../../fixtures/store.mjs';
 import { copyGet } from '../../../fixtures/identity-copies.mjs';
@@ -69,11 +70,11 @@ test('project skill library REST API enforces roles.edit, project isolation, >1 
     capabilities: ['tasks.read', 'knowledge.read'],
   })).status, 201);
 
-  // GET lists 6 built-in skills by default and rejects invalid query params cleanly
+  // GET lists the shipped built-in skills by default and rejects invalid query params cleanly.
   const initialList = await projectAdmin.client('/api/repositories/101/skills');
   assert.equal(initialList.status, 200);
   assert.equal(initialList.value.can_edit, true);
-  assert.equal(initialList.value.skills.filter(s => s.origin === 'builtin').length, 6);
+  assert.deepEqual(initialList.value.skills.filter(s => s.origin === 'builtin').map(s => s.slug).sort(), listBuiltinSkillSlugs());
   assert.equal((await projectAdmin.client('/api/repositories/101/skills?limit=0')).status, 400);
   assert.equal((await projectAdmin.client('/api/repositories/101/skills?include_builtin=maybe')).status, 400);
 
@@ -187,7 +188,7 @@ test('management assistant queries and commands manage the skill library and sup
   // list_skills query shows built-ins and discoverable trusted repository sources
   const listBefore = await query(admin, 'list_skills', project);
   assert.equal(listBefore.status, 201);
-  assert.equal(listBefore.value.skills.filter(s => s.origin === 'builtin').length, 6);
+  assert.deepEqual(listBefore.value.skills.filter(s => s.origin === 'builtin').map(s => s.slug).sort(), listBuiltinSkillSlugs());
   assert.equal(listBefore.value.repository_sources.commit, sha);
   assert.equal(listBefore.value.repository_sources.skills[0].slug, 'pr-checklist');
 

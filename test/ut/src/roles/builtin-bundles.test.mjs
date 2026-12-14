@@ -50,17 +50,19 @@ const adminActor = { id: 'admin', role: 'super_admin', repositoryIds: ['r'] };
 
 test('skills/bundles.json declares built-in quick-select presets and exact default direct skill bindings (#1359, #1541, #1555)', () => {
   const bundles = loadBuiltinBundles();
-  assert.deepEqual(bundles.map(b => b.id), ['planning', 'ci-gates', 'dev-practices', 'feishu-cards', 'public-board']);
-  assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), ['planning', 'ci-gates', 'dev-practices']);
-  assert.deepEqual(defaultProjectRoleBundleIds('manager'), ['planning', 'ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('manager'), ['roadmap-decomposition', 'layered-ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('dev'), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('reviewer'), ['layered-ci-gates']);
-  assert.deepEqual(defaultProjectRoleSkillSlugs('test'), ['test-driven-development', 'systematic-debugging']);
+  const legacyProject = ['planning', 'ci-gates', 'dev-practices'];
+  const repositoryPresets = ['repository-bootstrap', 'repository-development', 'repository-review'];
+  assert.deepEqual(bundles.map(b => b.id), [...legacyProject, 'feishu-cards', 'public-board', ...repositoryPresets]);
+  assert.deepEqual(projectBuiltinSkillPresets().map(p => p.id), [...legacyProject, ...repositoryPresets]);
+  assert.deepEqual(defaultProjectRoleBundleIds('manager'), ['planning', 'ci-gates', 'repository-bootstrap', 'repository-review']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('manager'), ['roadmap-decomposition', 'layered-ci-gates', 'repository-bootstrap', 'repository-review']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('dev'), ['layered-ci-gates', 'test-driven-development', 'systematic-debugging', 'repository-development']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('reviewer'), ['layered-ci-gates', 'repository-review']);
+  assert.deepEqual(defaultProjectRoleSkillSlugs('test'), ['test-driven-development', 'systematic-debugging', 'repository-development']);
   assert.deepEqual(defaultProjectRoleSkillSlugs('ux'), []);
   assert.deepEqual(defaultProjectRoleSkillSlugs('qa'), []);
-  assert.deepEqual(defaultServiceRoleBundleIds(managementAssistant), ['ci-gates', 'feishu-cards', 'public-board']);
-  assert.deepEqual(defaultServiceRoleSkillSlugs(managementAssistant), ['layered-ci-gates', 'feishu-cards', 'public-board-customization']);
+  assert.deepEqual(defaultServiceRoleBundleIds(managementAssistant), ['ci-gates', 'feishu-cards', 'public-board', 'repository-bootstrap']);
+  assert.deepEqual(defaultServiceRoleSkillSlugs(managementAssistant), ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'repository-bootstrap']);
   assert.deepEqual(defaultServiceRoleSkillSlugs(groupAssistant), ['feishu-cards']);
   assert.deepEqual(serviceBuiltinSkills().find(s => s.id === 'feishu-cards').channels, ['feishu']);
   assert.equal(serviceBuiltinSkills().find(s => s.id === 'public-board-customization').name, '公开看板定制');
@@ -202,12 +204,15 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
 
   const webDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'web');
-  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization']);
-  assert.deepEqual(webDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'public-board-customization']);
+  assert.deepEqual(webDefault.skillIds, ['layered-ci-gates', 'public-board-customization', 'repository-bootstrap']);
+  assert.deepEqual(webDefault.skills.map(sk => sk.slug), webDefault.skillIds);
+  assert.match(readSkill({ path: 'repository-bootstrap/scripts/scaffold.mjs' }, webDefault).content, /function main\(/);
+  assert.match(readSkill({ path: 'repository-bootstrap/references/bootstrap-blueprint.yaml' }, webDefault).content, /authorize_publish:/);
+  assert.match(readSkill({ path: 'repository-bootstrap/templates/node-ts/.github/workflows/checks.yml' }, webDefault).content, /merge_group/);
 
   const feishuDefault = resolveServiceRoleSkills(s, null, managementAssistant, 'feishu');
-  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization']);
-  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), ['layered-ci-gates', 'feishu-cards', 'public-board-customization']);
+  assert.deepEqual(feishuDefault.skillIds, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'repository-bootstrap']);
+  assert.deepEqual(feishuDefault.skills.map(sk => sk.slug), feishuDefault.skillIds);
   assert.match(readSkill({ path: 'feishu-cards/SKILL.md' }, feishuDefault).content, /feishu/i);
   assert.throws(() => readSkill({ path: 'feishu-cards/SKILL.md' }, webDefault), err => err.status === 400 && err.code === 'skill_file_not_found');
 
@@ -235,7 +240,7 @@ test('service roles configure direct skill_ids, accept legacy skill_bundle_ids, 
 
   const restored = await updateServiceRole(s, 'admin', managementAssistant, { expected_revision: viaLegacy.revision, skill_ids: null });
   assert.equal(restored.skill_ids, null);
-  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization']);
+  assert.deepEqual(restored.effective_skill_ids, ['layered-ci-gates', 'feishu-cards', 'public-board-customization', 'repository-bootstrap']);
 });
 
 test('legacy repository-assistant binding keeps default feishu-cards and conflicting inline bundle paths are rejected (#1359, #1555)', async t => {

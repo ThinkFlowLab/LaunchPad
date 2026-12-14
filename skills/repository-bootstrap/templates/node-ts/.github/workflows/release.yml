@@ -1,0 +1,64 @@
+name: Release artifact
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Verify release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node scripts/check-release.mjs
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+
+  validate:
+    needs: version
+    uses: ./.github/workflows/validate.yml
+    with:
+      compatibility: true
+
+  package:
+    name: Verify and upload the release archive
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Package and test the built CLI
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          archive="cli-$RELEASE_TAG.tar.gz"
+          extracted="$(mktemp -d)"
+          trap 'rm -rf "$extracted"' EXIT
+          tar -czf "$archive" dist package.json
+          tar -xzf "$archive" -C "$extracted"
+          test "$(node "$extracted/dist/cli.js" Ada)" = 'Hello, Ada!'
+          sha256sum "$archive" > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ github.ref_name }}
+          path: |
+            cli-${{ github.ref_name }}.tar.gz
+            SHA256SUMS
+          if-no-files-found: error

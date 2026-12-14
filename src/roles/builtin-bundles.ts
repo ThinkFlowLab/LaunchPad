@@ -202,7 +202,7 @@ export function loadBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
   return bundles;
 }
 
-/** Built-in bundles offered to project roles (`planning`, `ci-gates`, `dev-practices`). Excludes channel-scoped and service-role-only bundles. */
+/** Built-in bundles offered to project roles. Excludes channel-scoped and service-role-only bundles. */
 export function projectBuiltinBundles(root?: string | URL): BuiltinBundleSpec[] {
   return loadBuiltinBundles(root).filter(b => !b.channels?.length && (b.default_roles.length > 0 || !b.service_roles.length));
 }

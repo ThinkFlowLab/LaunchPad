@@ -70,6 +70,46 @@
       "service_roles": [
         "management-assistant"
       ]
+    },
+    {
+      "id": "repository-bootstrap",
+      "name": "建仓与基础配置",
+      "description": "初始化新仓或盘点已有仓，准备开发指引、文档、测试与 CI。",
+      "skills": [
+        "repository-bootstrap"
+      ],
+      "default_roles": [
+        "manager"
+      ],
+      "service_roles": [
+        "management-assistant"
+      ]
+    },
+    {
+      "id": "repository-development",
+      "name": "仓库开发与行为验证",
+      "description": "从仓库约定和行为出发完成开发，并交付回归测试和验证结果。",
+      "skills": [
+        "repository-development"
+      ],
+      "default_roles": [
+        "dev",
+        "test"
+      ],
+      "service_roles": []
+    },
+    {
+      "id": "repository-review",
+      "name": "仓库变更检视",
+      "description": "按实际运行路径检视变更，在明确的提交上核对行为和验证证据。",
+      "skills": [
+        "repository-review"
+      ],
+      "default_roles": [
+        "manager",
+        "reviewer"
+      ],
+      "service_roles": []
     }
   ]
 }

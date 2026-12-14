@@ -7,8 +7,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
  * Skills shipped with the bot under skills/<id>/.
  * - `readBuiltinSkillDirectory` reads the full directory (including `SKILL.md`, `SOURCES.json`, `LICENSE`, `references/**`,
  *   `scripts/**`, `assets/**`) for the immutable Skill Library and versioned project bundles.
- * - `builtinSkillFiles` (and service-role `read_skill`) expose `SKILL.md`, `SOURCES.json` and `references/*.md` while keeping
- *   top-level `LICENSE` out of the service-role file listing.
+ * - `builtinSkillFiles` exposes `SKILL.md`, `SOURCES.json` and Markdown or YAML reference files.
  */
 export interface BuiltinSkillFile { path:string; content:string; sha256:string; bytes:number }
 export interface BuiltinSkillDirectoryFile {
@@ -93,7 +92,7 @@ export function readBuiltinSkillDirectory(id:string,overrideDir?: string | URL):
 export function builtinSkillFiles(id:string):BuiltinSkillFile[]{
   if(!BUILTIN_SKILL_ID_PATTERN.test(id))throw new Error('invalid_builtin_skill_id');
   const dir=new URL(id+'/',builtinSkillsRoot()),references=new URL('references/',dir);
-  const names=['SKILL.md','SOURCES.json',...(existsSync(references)?readdirSync(references).filter(name=>name.endsWith('.md')).sort().map(name=>'references/'+name):[])];
+  const names=['SKILL.md','SOURCES.json',...(existsSync(references)?readdirSync(references).filter(name=>/\.(md|ya?ml)$/.test(name)).sort().map(name=>'references/'+name):[])];
   return names.map(path=>{const content=readFileSync(new URL(path,dir),'utf8');return {path,content,sha256:hash(content),bytes:Buffer.byteLength(content)};});
 }
 
