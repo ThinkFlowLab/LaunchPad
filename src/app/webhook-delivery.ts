@@ -1,0 +1,203 @@
+import { boardVisibility, boardWebhook } from '../public-board/state.js';
+import { boardExtensionWebhook } from '../public-board/extension-triggers.js';
+import { evaluateWebhookEventTriggers } from '../triggers/engine.js';
+import { recordWorkflowRunMetadata } from '../triggers/storage.js';
+import type { Row, Store } from '../storage/database.js';
+import type { Json } from '../core/security.js';
+import { Redactor } from '../agent/common.js';
+import { pullRequestNeeded, queueWebhook } from '../review/queue.js';
+import { botWakePreflightPlan, collectBotWakePreflight, type BotWakePreflight } from '../review/bot-pr-wake.js';
+import { GitHub, revokeInstallationToken } from '../github/client.js';
+import { enqueueForwards } from '../external/forward.js';
+import { actionsWebhook } from '../actions/storage.js';
+import { scheduleGuardWebhook } from '../actions/schedule-guard-storage.js';
+import { recordCheckWebhook } from '../tasks/external-links.js';
+import { collectPrMetricsWebhook } from '../pr-metrics/collector.js';
+import { covers, projectCeiling } from '../projects/ceiling.js';
+import { matchWebhookSubscriptions, shouldFallbackWebhookToManager } from '../tasks/event-subscriptions.js';
+import { queueSubscriptionFallbackEvent } from '../dispatch/store.js';
+import { readDeliveryBody } from '../storage/webhook-bodies.js';
+import { readDelivery } from '../storage/repo/event-intake.js';
+import type { Queryable } from '../db/database.js';
+import { readAccount, readRepository } from '../tasks/repo/reads.js';
+import { readPolicy } from '../projects/repo/configuration.js';
+import type { WebhookInboxRow } from './webhook-processor.js';
+
+export interface BranchCleanupTarget {
+  repositoryId: string;
+  prNumber: number;
+}
+
+export interface WebhookProcessResult {
+  processed: boolean;
+  response: Json | null;
+  branchCleanup: BranchCleanupTarget | null;
+  scheduleGuardWake?: boolean;
+}
+
+/**
+ * Process one accepted delivery. Read the payload and perform GitHub preflight outside the completion transaction.
+ * Downstream writes can commit independently, so retries reuse their event keys. The final transaction checks the
+ * lease again under a row lock before committing the response and marking the inbox row complete.
+ */
+export async function processWebhookDelivery(
+  store: Store,
+  item: WebhookInboxRow,
+  options: { githubUrl?: string; now?: () => number; lease?: string | null } = {},
+): Promise<WebhookProcessResult> {
+  const notProcessed = { processed: false, response: null, branchCleanup: null };
+  const delivery = await readDelivery(store.pg.sql, item.delivery_record_id);
+  if (!delivery) {
+    await store.pg.sql`DELETE FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`;
+    return notProcessed;
+  }
+  const bytes = await readDeliveryBody(store, delivery);
+  const parsed = JSON.parse(bytes.toString('utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SyntaxError('delivery payload must be a JSON object');
+  }
+  const payload = parsed as Json;
+  const repoId = item.repository_id || '';
+  // The project, while the delivery's account still owns it; read again before each later step, which may follow a move.
+  const project = async () => {
+    const row = repoId ? await readRepository(store, repoId) : undefined;
+    return row?.account_id === item.account_id ? row : undefined;
+  };
+  const owner = await project();
+
+  let currentPullRequest: Json | undefined;
+  let botWakePreflight: BotWakePreflight | undefined;
+  if (owner) {
+    // A PR conversation comment (a mention or an update, created or edited) is reviewed at the PR's current head, which the comment does not carry.
+    if (await pullRequestNeeded(store, repoId, item.event, payload)) {
+      const github = new GitHub(store, owner, new Redactor(), async () => {}, options.githubUrl);
+      await github.connect(false, { pull_requests: 'read' }, undefined, false);
+      try {
+        currentPullRequest = await github.object('review.pr', Number((payload.issue as Json).number));
+      } finally {
+        if (github.token && (await readAccount(store, String(owner.account_id)))?.type === 'github_app') {
+          await revokeInstallationToken(options.githubUrl || 'https://api.github.com', github.token).catch(() => false);
+        }
+      }
+    }
+    const wakePlan = await botWakePreflightPlan(store, repoId, item.event, payload);
+    if (wakePlan) {
+      botWakePreflight = await collectBotWakePreflight(store, owner, wakePlan, options.githubUrl, item.delivery_id);
+    }
+  }
+
+  // Kept in PostgreSQL, the visibility the event reports commits before this delivery's transaction.
+  const wasPrivate = await boardVisibility(store, item.account_id, item.event, payload);
+  const nowMs = Math.max(options.now?.() ?? Date.now(), Number(item.updated_at || 0));
+  // A processor's claim may have been taken over (its lease expired) while it worked; a direct caller holds none.
+  const unclaimed = (current: Row | undefined) => !current || (options.lease !== undefined && (current.state !== 'processing' || current.lease !== options.lease));
+  const inboxState = async (sql: Queryable, lock = false) => (await (lock
+    ? sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id} FOR UPDATE`
+    : sql`SELECT state, lease FROM webhook_inbox WHERE delivery_record_id=${item.delivery_record_id}`))[0] as Row | undefined;
+  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+  // The tasks the delivery wakes or creates live in PostgreSQL and commit before the delivery's own transaction. A retry
+  // after a failure in between finds them again by their unique and event keys.
+  const taskOwner = await project();
+  const tasks: Json = {};
+  let scheduleGuardWake = false;
+  if (taskOwner) {
+    const ownerId = String(taskOwner.id), policy = await readPolicy(store, ownerId);
+    await actionsWebhook(store, ownerId, item.event, payload);
+    // The schedule guard's and the workflow runs' records are keyed by run and cycle: a retry writes none twice.
+    scheduleGuardWake = (await scheduleGuardWebhook(store, ownerId, item.event, payload, nowMs)).wake;
+    await recordWorkflowRunMetadata(store, ownerId, item.event, payload, nowMs);
+    await collectPrMetricsWebhook(store, ownerId, item.event, payload, item.delivery_id, nowMs);
+    const subscriptionMatch = policy?.enabled
+      ? await matchWebhookSubscriptions(store, ownerId, item.event, payload, item.delivery_record_id)
+      : { matched: [], tasksWoken: [] };
+    if (subscriptionMatch.matched.length) {
+      Object.assign(tasks, {
+        subscriptions_matched: subscriptionMatch.matched.length,
+        tasks_woken: subscriptionMatch.tasksWoken.length,
+      });
+    }
+    tasks.tasks_created = await queueWebhook(store, ownerId, item.event, payload, item.delivery_record_id, currentPullRequest,
+      { botWakePreflight });
+    const eventTriggerMatch = policy?.enabled
+      ? await evaluateWebhookEventTriggers(store, ownerId, item.event, payload, item.delivery_record_id, { now: nowMs })
+      : { matched: 0, createdTaskIds: [], skipped: [] };
+    if (eventTriggerMatch.matched > 0) {
+      tasks.tasks_created = Number(tasks.tasks_created || 0) + eventTriggerMatch.createdTaskIds.length;
+      Object.assign(tasks, {
+        event_triggers_matched: eventTriggerMatch.matched,
+        event_trigger_tasks_created: eventTriggerMatch.createdTaskIds.length,
+      });
+    }
+    if (
+      policy?.enabled
+      && !subscriptionMatch.matched.length
+      && await shouldFallbackWebhookToManager(store, ownerId, item.event, payload)
+      && !(await store.pg.sql`SELECT 1 FROM dispatch_events WHERE repository_id=${ownerId} AND delivery_id=${item.delivery_record_id}
+        AND state='pending' LIMIT 1`).length
+    ) {
+      const fallbackQueued = await queueSubscriptionFallbackEvent(store, ownerId, item.event, payload, item.delivery_record_id);
+      if (fallbackQueued) Object.assign(tasks, { subscription_fallback_queued: fallbackQueued });
+    }
+  }
+  if (unclaimed(await inboxState(store.pg.sql))) return notProcessed;
+  // The public board's queue and the commit checks are written before the delivery's own transaction: a later attempt of
+  // a delivery whose transaction below failed queues and upserts them again harmlessly.
+  const freshOwner = await project();
+  await boardWebhook(store, item.account_id, item.event, payload, {}, wasPrivate);
+  await boardExtensionWebhook(store, item.account_id, item.event, payload, { now: nowMs });
+  if (freshOwner) await recordCheckWebhook(store, String(freshOwner.id), item.event, payload);
+  return store.pg.transaction(async sql => {
+    if (unclaimed(await inboxState(sql, true))) return notProcessed;
+    const response: Json = {
+      ok: true,
+      record_id: item.delivery_record_id,
+      duplicate: false,
+      accepted: true,
+      queued: false,
+      tasks_created: 0,
+    };
+    let branchCleanup: BranchCleanupTarget | null = null;
+    if (freshOwner) {
+      const ownerId = String(freshOwner.id);
+      if (['issues', 'pull_request'].includes(item.event)) {
+        await sql`DELETE FROM external_events WHERE received_at<=${new Date(nowMs - 86_400_000)}`;
+        // Cross-endpoint redeliveries must not restart the first delivery's 24-hour window.
+        await sql`INSERT INTO external_events (source_id, repository_id, delivery_id, received_at)
+          SELECT d.id, d.repository_id, d.delivery_id, d.received_at FROM deliveries d WHERE d.id=${item.delivery_record_id}
+            AND NOT EXISTS (SELECT 1 FROM deliveries first WHERE first.repository_id=d.repository_id AND first.delivery_id=d.delivery_id
+              AND first.status='accepted' AND first.seq<d.seq)
+          ON CONFLICT DO NOTHING`;
+      }
+      const policy = await readPolicy(store, ownerId);
+      const pr = payload.pull_request as Json | undefined;
+      // A disabled project archives everything, whatever its review switch says; the deliveries page says which one held it back.
+      Object.assign(response, {
+        review_outcome: pr?.draft === true
+          ? 'draft'
+          : policy && !policy.enabled
+            ? 'project_disabled'
+            : !covers(projectCeiling(store, ownerId, policy), 'comment')
+              ? 'review_disabled'
+              : 'not_trigger',
+      });
+      Object.assign(response, tasks);
+      Object.assign(response, { forwards_created: await enqueueForwards(store, ownerId, item.event, payload, item.delivery_record_id) });
+      if (item.event === 'pull_request' && item.action === 'closed') {
+        const closedPr = payload.pull_request as any;
+        const prNumber = Number(closedPr?.number);
+        const isMerged = closedPr?.merged === true
+          || (typeof closedPr?.merged_at === 'string' && Number.isFinite(Date.parse(closedPr.merged_at)));
+        if (isMerged && Number.isSafeInteger(prNumber) && prNumber >= 1) {
+          const [st] = await sql`SELECT state,merged,branch_cleanup_status FROM bot_pr_states WHERE repository_id=${ownerId} AND number=${prNumber}`;
+          if (st && String(st.state || '').toLowerCase() === 'closed' && Number(st.merged) === 1 && st.branch_cleanup_status === 'pending') {
+            branchCleanup = { repositoryId: ownerId, prNumber };
+          }
+        }
+      }
+    }
+    await sql`UPDATE deliveries SET response=${JSON.stringify(response)} WHERE id=${item.delivery_record_id}`;
+    await sql`UPDATE webhook_inbox SET state='completed', attempts=attempts+1, next_attempt_at=0, last_error=NULL, lease=NULL, lease_until=0,
+      updated_at=${nowMs} WHERE delivery_record_id=${item.delivery_record_id}`;
+    return { processed: true, response, branchCleanup, scheduleGuardWake };
+  });
+}

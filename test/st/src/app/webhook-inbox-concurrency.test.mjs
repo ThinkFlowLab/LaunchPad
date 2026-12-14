@@ -80,9 +80,17 @@ test('an expired lease is taken over, and the first holder can no longer complet
   assert.notEqual(second.lease, first.lease);
   assert.deepEqual(await processWebhookDelivery(h.store, first, { lease: first.lease }), { processed: false, response: null, branchCleanup: null });
   assert.equal((await readWebhookInbox(h.store.pg.sql, 'leased')).state, 'processing');
-  assert.equal((await processWebhookDelivery(h.store, second, { lease: second.lease })).processed, true);
+  const readResponse = async () => {
+    const [delivery] = await other.pg.sql`SELECT response FROM deliveries WHERE id=${item.delivery_record_id}`;
+    return JSON.parse(delivery.response);
+  };
+  assert.deepEqual(await readResponse(), {}, 'the stale holder did not publish a response');
+  const result = await processWebhookDelivery(h.store, second, { lease: second.lease });
+  assert.equal(result.processed, true);
+  assert.equal(result.response.record_id, 'leased');
+  assert.deepEqual(await readResponse(), result.response);
   const done = await readWebhookInbox(h.store.pg.sql, 'leased');
-  assert.deepEqual([done.state, done.lease, done.lease_until], ['completed', null, 0]);
+  assert.deepEqual([done.state, done.lease, done.lease_until, done.attempts], ['completed', null, 0, 1]);
 });
 
 test('the trigger that cancels an ended task\'s subscriptions knows the same ended statuses as the code', async t => {

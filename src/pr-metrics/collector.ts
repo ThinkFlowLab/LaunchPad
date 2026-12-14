@@ -540,7 +540,7 @@ export async function syncOpenPrMergeableState(
 
 /**
  * Zero-blocking Phase B webhook telemetry collector.
- * Called inside `WebhookProcessor.processWebhookDelivery` transaction; fail-soft on unexpected payload shapes.
+ * Called by `processWebhookDelivery` before the delivery completion transaction; fail-soft on unexpected payload shapes.
  */
 export async function collectPrMetricsWebhook(
   store: Store,
