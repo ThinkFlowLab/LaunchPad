@@ -107,6 +107,8 @@ for (const [name, act] of [
     await openRoleFormAdvanced(page);
     await act(page);
     await page.goto(list);
+    // The detail page has the same dirty status and discard button until the overview replaces it.
+    await openRoleAdvanced(page);
     await expect(status).toHaveText(`有未保存的更改`);
     await page.getByTestId('console-save-discard').click();
     await page.getByRole('dialog').getByRole('button', { name: '放弃更改', exact: true }).click();
