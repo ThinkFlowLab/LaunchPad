@@ -15,6 +15,7 @@ import { hasSourceTable, importOptionalTime, importTime, notTime } from './conve
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => SourceRow | string;
 
+const streamBatchSize = 2000;
 const nulColumn = (row: SourceRow) => Object.keys(row).find(column => typeof row[column] === 'string' && (row[column] as string).includes('\u0000'));
 
 export const projectConfigurationImport: ImportStep = {
@@ -56,7 +57,7 @@ export const projectConfigurationImport: ImportStep = {
       ? source.prepare("SELECT key,value FROM settings WHERE key LIKE 'rules:trusted\\_sha:%' ESCAPE '\\'").all() as SourceRow[] : [])
       .map(row => [String(row.key).slice('rules:trusted_sha:'.length), String(row.value)]));
 
-    const tables: [table: string, key: string[], select: string, convert: Convert][] = [
+    const tables: [table: string, key: string[], select: string, convert: Convert, streamCopy?: boolean][] = [
       // Historical memory bodies remain text, including malformed legacy JSON that the note migration reports.
       ['project_memories', ['id'], 'SELECT * FROM project_memories ORDER BY id', row => repository(row)
         ?? pick(row, ['id', 'repository_id', 'fact_key', 'revision', 'data', 'updated_at'])],
@@ -98,7 +99,7 @@ export const projectConfigurationImport: ImportStep = {
       ['repo_integrations', ['repository_id'], 'SELECT * FROM repo_integrations ORDER BY repository_id', row => times(row, ['checked_at'])
         ?? pick(row, ['repository_id', 'gate_state', 'gate_detail', 'dashboard_state', 'dashboard_detail', 'checked_at'])],
       ['commit_checks', ['repository_id', 'head_sha', 'check_key'], 'SELECT * FROM commit_checks ORDER BY repository_id, head_sha, check_key', row => repository(row)
-        ?? times(row, ['updated_at']) ?? pick(row, ['repository_id', 'head_sha', 'check_key', 'name', 'status', 'conclusion', 'details_url', 'updated_at'])],
+        ?? times(row, ['updated_at']) ?? pick(row, ['repository_id', 'head_sha', 'check_key', 'name', 'status', 'conclusion', 'details_url', 'updated_at']), true],
       ['board_objects', ['repository_id', 'object_type', 'object_number'], 'SELECT * FROM board_objects ORDER BY repository_id, object_type, object_number', row => repository(row)
         ?? times(row, ['last_seen'], ['title_at', 'state_at', 'draft_at'])
         ?? pick(row, ['repository_id', 'object_type', 'object_number', 'title', 'github_state', 'draft', 'title_at', 'state_at', 'draft_at', 'last_seen'])],
@@ -110,9 +111,25 @@ export const projectConfigurationImport: ImportStep = {
           'no_changes', 'summary', 'created_at', 'updated_at'], true)],
     ];
 
-    return tables.flatMap(([table, key, select, convert]): ImportedTable[] => {
+    return tables.flatMap(([table, key, select, convert, streamCopy]): ImportedTable[] => {
       if (!hasSourceTable(source, table)) return [];
-      const keys = written[table] = new Set<string>(), skipped: ImportedTable['skipped'] = [], rows: SourceRow[] = [];
+      const skipped: ImportedTable['skipped'] = [];
+      if (streamCopy) {
+        const sourceRows = Number((source.prepare(`SELECT count(*) AS n FROM "${table}"`).get() as { n: number }).n);
+        function* batches(): Iterable<SourceRow[]> {
+          let batch: SourceRow[] = [];
+          for (const row of source.prepare(select).iterate() as Iterable<SourceRow>) {
+            const id = key.map(column => String(row[column])).join('/'), nul = nulColumn(row);
+            const result = nul ? `${nul} holds a NUL character` : convert({ ...row });
+            if (typeof result === 'string') { skipped.push({ row: id, reason: result }); continue; }
+            batch.push(result);
+            if (batch.length === streamBatchSize) { yield batch; batch = []; }
+          }
+          if (batch.length) yield batch;
+        }
+        return [{ table, key, copy: true, sourceRows, rows: [], batches, skipped }];
+      }
+      const keys = written[table] = new Set<string>(), rows: SourceRow[] = [];
       const read = source.prepare(select).all() as SourceRow[];
       for (const row of read) {
         const id = key.map(column => String(row[column])).join('/'), nul = nulColumn(row);

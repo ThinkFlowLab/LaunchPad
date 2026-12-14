@@ -64,7 +64,7 @@ const resumeProjections: ImportStep = {
 };
 
 export const controlImportSteps: ImportStep[] = [projections, settingsImport, accountsImport, installationsImport, identityImport, memberCacheImport, tasksImport, trajectoriesImport, dispatchImport, reviewImport, deliveryImport, configurationImport, skillCandidatesImport, roleRuntimeImport, managementImport, eventIntakeImport, boardModelsImport, channelsImport, projectConfigurationImport, projectOperationsImport, prMetricsImport, schedulesImport, clusterEnvironmentsImport, automationImport, auditImport, resumeProjections];
-export function importControl(sourcePath: string, db: Database, options: { steps?: ImportStep[]; migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {
+export function importControl(sourcePath: string, db: Database, options: { steps?: ImportStep[]; migrations?: Migration[]; sample?: number; log?: (line: string) => void } = {}): Promise<ImportReport> {
   const steps = options.steps ?? [{
     name: 'assistant memory preflight',
     read(source) {
@@ -78,6 +78,7 @@ export function importControl(sourcePath: string, db: Database, options: { steps
     steps,
     migrations: options.migrations ?? loadMigrations(migrationsDir('control')),
     sample: options.sample,
+    log: options.log,
     finish: options.steps ? undefined : async (sql, report) => {
       // Diagnostic subsets may report rejected rows, but a cutover must not certify an incomplete task graph.
       const incomplete = report.tables.find(t => t.step === 'tasks' && t.written !== t.source_rows);

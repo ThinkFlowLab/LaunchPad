@@ -11,7 +11,7 @@ import { hasSourceTable, importOptionalTime, importTime, notTime } from './conve
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => SourceRow | string;
 
-const rowsPerBatch = 500, bytesPerBatch = 16 << 20;
+const rowsPerBatch = 2000, bytesPerBatch = 16 << 20;
 
 /** The first text column holding a NUL character, which PostgreSQL text refuses. */
 const nulColumn = (row: SourceRow) => Object.keys(row).find(column => typeof row[column] === 'string' && (row[column] as string).includes('\u0000'));
@@ -41,7 +41,7 @@ export const eventIntakeImport: ImportStep = {
         if (row.repository_id != null && repository(row.repository_id)) return repository(row.repository_id)!;
         row.payload = Buffer.from((row.payload ?? new Uint8Array()) as Uint8Array);
         return times(row, ['received_at'], ['payload_removed_at']) ?? row;
-      }, false],
+      }, true],
       ['processed_deliveries', ['account_id', 'endpoint_id', 'delivery_id'], 'SELECT * FROM processed_deliveries ORDER BY rowid', row => row, true],
       ['webhook_inbox', ['seq'], 'SELECT * FROM webhook_inbox ORDER BY seq', row => {
         if (!imported('deliveries', deliveryExists, row.delivery_record_id)) return `delivery ${String(row.delivery_record_id)} was not imported`;

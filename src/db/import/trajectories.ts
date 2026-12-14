@@ -9,7 +9,7 @@ import { hasSourceTable, importJson, importOptionalTime, importTime, notJson, no
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => Record<string, unknown> | string;
 
-const batchSize = 500;
+const batchSize = 2000;
 // The task importer checks the phases that ran over tables already moved in W2b.
 const payloadPhases: [phase: string, table: string][] = [
   ['deliveries', 'deliveries'], ['role_conversation_operations', 'role_conversation_operations'],
@@ -56,11 +56,11 @@ const results: Convert = row => {
     task_id: row.task_id ?? null, conversation_id: row.conversation_id ?? null, bytes: Number(row.bytes), ...at };
 };
 
-const tables: { table: string; key: string[]; json?: string[]; query: string; convert: Convert }[] = [
-  { table: 'trajectory_files', key: ['id'], json: ['counts'], query: 'SELECT * FROM trajectory_files ORDER BY rowid', convert: files },
-  { table: 'trajectory_blobs', key: ['repository_id', 'sha256'], query: 'SELECT * FROM trajectory_blobs ORDER BY rowid', convert: blobs },
+const tables: { table: string; key: string[]; json?: string[]; copy?: boolean; query: string; convert: Convert }[] = [
+  { table: 'trajectory_files', key: ['id'], json: ['counts'], copy: true, query: 'SELECT * FROM trajectory_files ORDER BY rowid', convert: files },
+  { table: 'trajectory_blobs', key: ['repository_id', 'sha256'], copy: true, query: 'SELECT * FROM trajectory_blobs ORDER BY rowid', convert: blobs },
   { table: 'trajectory_usage', key: ['repository_id', 'kind'], query: 'SELECT * FROM trajectory_usage ORDER BY repository_id, kind', convert: usage },
-  { table: 'tool_result_files', key: ['file'], query: 'SELECT * FROM tool_result_files ORDER BY rowid', convert: results },
+  { table: 'tool_result_files', key: ['file'], copy: true, query: 'SELECT * FROM tool_result_files ORDER BY rowid', convert: results },
 ];
 
 export const trajectoriesImport: ImportStep = {
@@ -81,7 +81,7 @@ export const trajectoriesImport: ImportStep = {
         }
         if (rows.length) yield rows;
       }
-      return { table: spec.table, key: spec.key, ...(spec.json ? { json: spec.json } : {}), sourceRows, rows: [], batches, skipped };
+      return { table: spec.table, key: spec.key, ...(spec.json ? { json: spec.json } : {}), ...(spec.copy ? { copy: true } : {}), sourceRows, rows: [], batches, skipped };
     });
   },
 };

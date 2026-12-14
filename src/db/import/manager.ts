@@ -12,7 +12,7 @@ import { hasSourceTable, importBool, importJson, importOptionalTime, importTime,
 type SourceRow = Record<string, unknown>;
 type Convert = (row: SourceRow) => Record<string, unknown> | string;
 
-const batchSize = 500;
+const batchSize = 2000;
 const projectStates = new Set(['provisioning', 'recovering', 'resetting', 'ready', 'busy', 'stopped', 'deleted', 'failed', 'reset_failed']);
 const desiredStates = new Set(['ready', 'stopped', 'deleted']);
 const actions = new Set(['start', 'stop', 'reset', 'delete', 'execute', 'configure', 'refresh']);
@@ -164,7 +164,7 @@ export const managerImport: ImportStep = {
   },
 };
 
-export function importManager(sourcePath: string, db: Database, options: { migrations?: Migration[]; sample?: number } = {}): Promise<ImportReport> {
-  return importDatabase(sourcePath, db, { steps: [managerImport], migrations: options.migrations ?? loadMigrations(migrationsDir('manager')), sample: options.sample,
+export function importManager(sourcePath: string, db: Database, options: { migrations?: Migration[]; sample?: number; log?: (line: string) => void } = {}): Promise<ImportReport> {
+  return importDatabase(sourcePath, db, { steps: [managerImport], migrations: options.migrations ?? loadMigrations(migrationsDir('manager')), sample: options.sample, log: options.log,
     finish: (sql, report) => recordImport(sql, report, ({ table }, { row }) => table === 'settings' && !managerSettings.includes(row)) });
 }

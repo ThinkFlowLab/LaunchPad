@@ -22,7 +22,7 @@ type Skips = ImportedTable['skipped'];
 /** A source row as the PostgreSQL row, or why it does not convert. */
 type Convert = (row: SourceRow) => Record<string, unknown> | string;
 
-const batchSize = 500;
+const batchSize = 2000;
 const priorities = new Set(['P0', 'P1', 'P2', 'P3']);
 /**
  * The phases of the last SQLite version's payload migration (src/storage/migration-phases.ts) over the task tables, with
@@ -41,6 +41,7 @@ interface Table {
   table: string;
   key: string[];
   json?: string[];
+  copy?: boolean;
   /** The source query, in the order rows are written. */
   query: string;
   /** Columns that name a task; a row whose task the import does not write is skipped. */
@@ -160,7 +161,7 @@ export const tasksImport: ImportStep = {
         convert: plain(['task_id', 'principal_id', 'tenant_id', 'project_id', 'capability']) },
       { table: 'task_write_grants', key: ['task_id'], json: ['writes'], query: 'SELECT * FROM task_write_grants ORDER BY task_id', tasks: ['task_id'],
         convert: rowOf({ plain: ['task_id', 'revision'], jsons: ['writes'], times: ['updated_at'] }) },
-      { table: 'task_runs', key: ['id'], query: 'SELECT * FROM task_runs ORDER BY rowid', tasks: ['task_id'],
+      { table: 'task_runs', key: ['id'], copy: true, query: 'SELECT * FROM task_runs ORDER BY rowid', tasks: ['task_id'],
         convert: rowOf({ plain: ['id', 'task_id', 'kind', 'attempt', 'revision', 'candidate_id', 'parent_run_id', 'previous_run_id', 'resume_from_run_id', 'status',
           'stop_reason', 'context_snapshot', 'config_snapshot', 'role_instance_id', 'role', 'role_version', 'harness', 'harness_version', 'cli_version', 'assignment_id',
           'recovery_mode', 'role_snapshot', 'lease_scope', 'lease_epoch', 'run_context', 'admission', 'protocol_recovery', 'operation_id'],
@@ -175,16 +176,16 @@ export const tasksImport: ImportStep = {
       { table: 'role_run_tokens', key: ['id'], json: ['capabilities'], query: 'SELECT * FROM role_run_tokens ORDER BY id', tasks: ['task_id'],
         convert: rowOf({ plain: ['id', 'token_hash', 'tenant_id', 'project_id', 'task_id', 'run_id', 'lease_epoch', 'role', 'revoke_reason'],
           jsons: ['capabilities'], times: ['issued_at', 'expires_at'], optional: ['revoked_at'] }) },
-      { table: 'role_run_events', key: ['run_id', 'seq'], query: 'SELECT * FROM role_run_events ORDER BY run_id, seq', tasks: ['task_id'],
+      { table: 'role_run_events', key: ['run_id', 'seq'], copy: true, query: 'SELECT * FROM role_run_events ORDER BY run_id, seq', tasks: ['task_id'],
         convert: rowOf({ plain: ['run_id', 'seq', 'task_id', 'lease_epoch', 'type', 'category', 'operation_id', 'source_version', 'digest', 'history_ref'], times: ['created_at'] }) },
-      { table: 'task_history', key: ['id'], json: ['caused_by'], query: 'SELECT * FROM task_history ORDER BY id', tasks: ['task_id'],
+      { table: 'task_history', key: ['id'], json: ['caused_by'], copy: true, query: 'SELECT * FROM task_history ORDER BY id', tasks: ['task_id'],
         convert: rowOf({ plain: ['id', 'task_id', 'run_id', 'type', 'actor', 'source_ref', 'data', 'schema_version'], jsons: ['caused_by'], times: ['created_at'] }) },
-      { table: 'task_logs', key: ['id'], query: 'SELECT * FROM task_logs ORDER BY rowid', tasks: ['task_id'],
+      { table: 'task_logs', key: ['id'], copy: true, query: 'SELECT * FROM task_logs ORDER BY rowid', tasks: ['task_id'],
         convert: rowOf({ plain: ['id', 'task_id', 'run_id', 'role', 'content', 'content_ref'], times: ['created_at'],
           keep: row => ({ repository_id: imported.get(String(row.task_id))!.repository }) }) },
-      { table: 'task_tools', key: ['id'], query: 'SELECT * FROM task_tools ORDER BY rowid', tasks: ['task_id'],
+      { table: 'task_tools', key: ['id'], copy: true, query: 'SELECT * FROM task_tools ORDER BY rowid', tasks: ['task_id'],
         convert: plain(['id', 'task_id', 'state', 'request', 'request_ref', 'request_sha256', 'result', 'result_ref']) },
-      { table: 'github_effects', key: ['id'], query: 'SELECT * FROM github_effects ORDER BY rowid', tasks: ['task_id'],
+      { table: 'github_effects', key: ['id'], copy: true, query: 'SELECT * FROM github_effects ORDER BY rowid', tasks: ['task_id'],
         convert: plain(['id', 'task_id', 'kind', 'request', 'state', 'response', 'marker']) },
       { table: 'task_children', key: ['child_id'], query: 'SELECT * FROM task_children ORDER BY rowid', tasks: ['child_id', 'parent_id'],
         convert: rowOf({ plain: ['child_id', 'parent_id'], times: ['created_at'] }) },
@@ -208,7 +209,7 @@ export const tasksImport: ImportStep = {
       { table: 'task_development_basis', key: ['task_id'], query: 'SELECT * FROM task_development_basis ORDER BY task_id', tasks: ['task_id'],
         convert: rowOf({ plain: ['task_id', 'kind', 'detail'], times: ['recorded_at'] }) },
       // Kept after a task is gone, for the workspace cleanup sweep.
-      { table: 'task_workspaces', key: ['repository_id', 'workspace_id', 'task_id'], query: 'SELECT * FROM task_workspaces ORDER BY rowid',
+      { table: 'task_workspaces', key: ['repository_id', 'workspace_id', 'task_id'], copy: true, query: 'SELECT * FROM task_workspaces ORDER BY rowid',
         convert: rowOf({ plain: ['repository_id', 'workspace_id', 'task_id', 'task_kind', 'object_number', 'kind', 'release_reason', 'freed_bytes'],
           times: ['created_at'], optional: ['released_at'] }) },
     ];
@@ -232,7 +233,7 @@ export const tasksImport: ImportStep = {
         }
         if (rows.length) yield rows;
       }
-      return { table: name, key: spec.key, json: spec.json, sourceRows, rows: [], batches, skipped };
+      return { table: name, key: spec.key, json: spec.json, ...(spec.copy ? { copy: true } : {}), sourceRows, rows: [], batches, skipped };
     });
   },
   // The trigger would give a ticket of 0 a new one and start a run time that never started.

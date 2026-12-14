@@ -11,8 +11,9 @@ if (!source) { console.error('usage: node dist/db/import/manager-main.js <manage
 const database = new Database({ ...databaseConfigFromEnv('MANAGER', process.env, 'bot-manager-import'), statementTimeoutMs: 0, idleInTransactionTimeoutMs: 0 });
 try {
   const migrations = loadMigrations(migrationsDir('manager'));
-  await migrate(database.pool, migrations, line => console.error(line));
-  console.log(JSON.stringify(await importManager(source, database, { migrations }), null, 2));
+  const log = (line: string) => console.error(line);
+  await migrate(database.pool, migrations, log);
+  console.log(JSON.stringify(await importManager(source, database, { migrations, log }), null, 2));
 } catch (error) {
   console.error('[import] failed, nothing written:', error instanceof Error ? error.message : error);
   process.exitCode = 1;

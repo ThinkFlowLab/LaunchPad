@@ -10,8 +10,9 @@ if (!source) { console.error('usage: node dist/db/import/main.js <control.sqlite
 const database = new Database({ ...databaseConfigFromEnv('BOT', process.env, 'bot-import'), statementTimeoutMs: 0, idleInTransactionTimeoutMs: 0 });
 try {
   const migrations = loadMigrations(migrationsDir('control'));
-  await migrate(database.pool, migrations, line => console.error(line));
-  console.log(JSON.stringify(await importControl(source, database, { migrations }), null, 2));
+  const log = (line: string) => console.error(line);
+  await migrate(database.pool, migrations, log);
+  console.log(JSON.stringify(await importControl(source, database, { migrations, log }), null, 2));
 } catch (error) {
   console.error('[import] failed, nothing written:', error instanceof Error ? error.message : error);
   process.exitCode = 1;

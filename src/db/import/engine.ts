@@ -80,13 +80,16 @@ function checkSourceText(source: DatabaseSync): void {
 /** Imports `sourcePath` with `steps` into the empty database `db`, which must be at the last of `migrations`. */
 export async function importDatabase(sourcePath: string, db: Database, options: {
   steps: ImportStep[]; migrations: Migration[]; sample?: number;
+  log?: (line: string) => void;
   finish?: (sql: TransactionSql, report: ImportReport) => Promise<void>;
 }): Promise<ImportReport> {
-  const { steps, migrations } = options, sample = options.sample ?? 20;
+  const { steps, migrations } = options, sample = options.sample ?? 20, log = options.log;
   const source = new DatabaseSync(sourcePath, { readOnly: true });
   try {
     source.exec('BEGIN');
+    const checkStart = Date.now();
     checkSourceText(source);
+    log?.(`[import] verified source text in ${((Date.now() - checkStart) / 1000).toFixed(1)}s`);
     const missing = steps.flatMap(step => (step.requires ?? []).filter(key => !source.prepare('SELECT 1 FROM settings WHERE key=?').get(key)));
     if (missing.length) throw new Error(`the source has not run every startup migration of the last SQLite version; missing markers: ${missing.join(', ')}`);
     const read: { step: ImportStep; tables: ImportedTable[] }[] = [];
@@ -111,7 +114,8 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
         for (const table of converted) {
           // Every stride-th written row is read back; a streamed table strides by the rows it read.
           const stride = Math.max(1, Math.ceil((table.batches ? table.sourceRows : table.rows.length) / sample)), picked: Record<string, unknown>[] = [];
-          let written = 0;
+          let written = 0, nextLog = 500_000;
+          const tableStart = Date.now();
           function* batches() {
             for (const rows of table.batches ? table.batches() : [table.rows]) {
               for (const row of rows) {
@@ -121,6 +125,10 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
                   if (jsonNul(row[key])) throw new Error(`invalid JSON in ${table.table}.${key}: decoded NUL character`);
                 }
                 if ((written++) % stride === 0 && picked.length < sample) picked.push(row);
+              }
+              if (log && written >= nextLog) {
+                log(`[import] ${table.table}: ${written}/${table.sourceRows} rows (${((Date.now() - tableStart) / 1000).toFixed(1)}s)`);
+                while (nextLog <= written) nextLog += 500_000;
               }
               if (rows.length) yield rows;
             }
@@ -134,8 +142,11 @@ export async function importDatabase(sourcePath: string, db: Database, options: 
               await sql`INSERT INTO ${sql(table.table)} ${sql(batch as never, Object.keys(batch[0]!))}`;
             }
           }
-          tables.push({ step: step.name, table: table.table, source_rows: table.sourceRows, written, skipped: table.skipped,
-            sampled: await compare(sql, table, picked) });
+          const sampled = await compare(sql, table, picked);
+          if (log && table.sourceRows > 0) {
+            log(`[import] ${table.table}: ${written}/${table.sourceRows} rows (${table.copy ? 'copy' : 'insert'}, ${((Date.now() - tableStart) / 1000).toFixed(1)}s)`);
+          }
+          tables.push({ step: step.name, table: table.table, source_rows: table.sourceRows, written, skipped: table.skipped, sampled });
         }
         await step.finish?.(sql, source);
       }
@@ -194,17 +205,18 @@ async function compare(sql: TransactionSql, table: ImportedTable, picked: Record
 }
 const comparable = (value: unknown) => value instanceof Date ? value.toISOString() : value;
 
-/** Streams the rows through COPY: text and numbers as they are, times as ISO text, booleans as t/f, jsonb columns as JSON. */
+/** Streams the rows through COPY: text and numbers as they are, times as ISO text, booleans as t/f, bytes as hex, jsonb columns as JSON. */
 async function copyTable(sql: TransactionSql, table: ImportedTable, batches: IterableIterator<Record<string, unknown>[]>): Promise<void> {
   const first = batches.next().value;
   if (!first) return;
   const columns = Object.keys(first[0]!);
   const text = (column: string, value: unknown) => {
     if (table.json?.includes(column)) return JSON.stringify(value);
-    if (typeof value === 'string' || typeof value === 'number') return String(value);
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint') return String(value);
     if (value instanceof Date) return value.toISOString();
     if (typeof value === 'boolean') return value ? 't' : 'f';
-    throw new Error(`COPY ${table.table}.${column}: expected text, a number, a time, a boolean or a jsonb value`);
+    if (value instanceof Uint8Array) return '\\x' + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('hex');
+    throw new Error(`COPY ${table.table}.${column}: expected text, a number, a time, a boolean, bytes or a jsonb value`);
   };
   function* encode() {
     function encodeRows(rows: Record<string, unknown>[]) {

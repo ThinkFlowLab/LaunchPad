@@ -1021,3 +1021,47 @@ test('cutover preserves delivery metrics, tied event order and resumable backfil
   assert.deepEqual((await db.sql`SELECT status, cursor, next_run_at FROM pr_metrics_backfill_jobs`)[0],
     { status: 'paused', cursor: 'continue-here', next_run_at: 1797152690926 });
 });
+
+test('high-volume tables stream through COPY preserving binary bytea, CSV metacharacters, empty strings and jsonb', async t => {
+  const { source, db } = await setup(t, { clean: true });
+  const sqlite = new DatabaseSync(source);
+  const binary = Buffer.from([0x00, 0x0a, 0x0d, 0x22, 0x2c, 0x5c, 0x7f, 0x80, 0xff]);
+  const tricky = 'line1,"quoted",\r\nline2\\N,';
+  try {
+    sqlite.exec(`
+      CREATE TABLE task_tools(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, request TEXT NOT NULL,
+        request_ref TEXT, request_sha256 TEXT, result TEXT, result_ref TEXT);
+    `);
+    sqlite.prepare('INSERT INTO task_history VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(99, 't-run', 'note', tricky, '2026-03-06T09:10:00.000Z', null, '', null, JSON.stringify([{ id: 10, note: tricky }]), 1);
+    sqlite.prepare('INSERT INTO task_logs VALUES(?,?,?,?,?,?,?)')
+      .run('log-tricky', 't-run', tricky, '2026-03-06T09:11:00.000Z', null, null, '');
+    sqlite.prepare('INSERT INTO task_tools VALUES(?,?,?,?,?,?,?,?)')
+      .run('tool-1', 't-run', 'completed', tricky, null, 'sha', '', null);
+    sqlite.prepare(`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate,
+      received_at, http_status, request_headers, payload, body_complete, response) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run('d-bin', 'app', 'hook-first', '101', 'gh-bin', 'push', 'app', 'accepted', 0,
+        '2026-12-06T08:05:00.000Z', 202, '{"x":"1"}', binary, 1, tricky);
+    sqlite.prepare(`INSERT INTO deliveries(id, account_id, endpoint_id, repository_id, delivery_id, event, route, status, duplicate,
+      received_at, http_status, request_headers, payload, body_complete, response) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run('d-empty', 'app', 'hook-first', '101', 'gh-empty', 'push', 'app', 'accepted', 0,
+        '2026-12-06T08:06:00.000Z', 202, '{}', Buffer.alloc(0), 1, '');
+    sqlite.prepare('INSERT INTO commit_checks VALUES(?,?,?,?,?,?,?,?)')
+      .run('101', 'a'.repeat(40), 'check:copy', tricky, 'completed', 'success', null, '2026-12-06T08:07:00.000Z');
+  } finally { sqlite.close(); }
+  const logs = [];
+  await importControl(source, db, { log: line => logs.push(line) });
+  assert.deepEqual([...await db.sql`SELECT data, actor, run_id, caused_by FROM task_history WHERE id = 99`],
+    [{ data: tricky, actor: '', run_id: null, caused_by: [{ id: 10, note: tricky }] }]);
+  assert.deepEqual([...await db.sql`SELECT content, role, run_id FROM task_logs WHERE id = 'log-tricky'`],
+    [{ content: tricky, role: '', run_id: null }]);
+  assert.deepEqual([...await db.sql`SELECT request, result, result_ref FROM task_tools WHERE id = 'tool-1'`],
+    [{ request: tricky, result: '', result_ref: null }]);
+  assert.deepEqual([...await db.sql`SELECT id, payload, response FROM deliveries ORDER BY id`],
+    [{ id: 'd-bin', payload: binary, response: tricky }, { id: 'd-empty', payload: Buffer.alloc(0), response: '' }]);
+  assert.deepEqual([...await db.sql`SELECT name, details_url FROM commit_checks WHERE check_key = 'check:copy'`],
+    [{ name: tricky, details_url: null }]);
+  for (const table of ['task_history', 'task_logs', 'task_tools', 'deliveries', 'commit_checks']) {
+    assert.ok(logs.some(line => line.includes(`[import] ${table}:`) && line.includes('(copy,')), `expected COPY progress log for ${table}`);
+  }
+});
