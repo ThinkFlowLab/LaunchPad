@@ -58,7 +58,7 @@ test('no console failure text interpolates the raw error message', () => {
     readFileSync(file, 'utf8').split('\n').forEach((line, index) => {
       if (HELPER_FILE.test(file) && HELPER_FALLBACK.test(line)) return;
       if (!/\b(?:err|error|e)\.message\b/.test(line)) return;
-      if (line.includes('readErrorText(')) return;
+      if (line.includes('readErrorText(') || line.includes('globalErrorText(')) return;
       const hit = DISPLAY.find(pattern => pattern.test(line));
       if (hit) offenders.push(`${relative(process.cwd(), file)}:${index + 1}: ${line.trim()}`);
     });

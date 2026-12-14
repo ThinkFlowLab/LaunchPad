@@ -15,7 +15,7 @@
   - 范围切换器是唯一项目切换入口。桌面与手机的切换按钮直接接收指针事件，登录后刷新按钮内的项目名称和数量时仍可完成正在进行的点击。切项目、失权或退出登录时同步清除旧项目头部、选中态与内存草稿，并丢弃迟到的异步响应。
 - **单源设计令牌与公共组件**：
   - 全部 `--color-*`、`--space-*`、`--radius-*`、`--font-size-*`、`--line-height-*`、`--control-min`、`--shadow-*` 变量**唯一声明在 `static/shell.css` 的 `:root`**（`test/ut/static/console-tokens.test.mjs` 强校验唯一性与 ≥ 4.5:1 对比度）。
-  - 公共原语：`consoleState`（统一空/加载/失败态）、`askConfirm`（危险操作二次确认）、统一顶部保存栏（角色/基本设置/模型/机器配置共用）以及唯一错误文案出口 `readErrorText(err)`（屏蔽浏览器原生网络报错差异）。
+  - 公共原语：`consoleState`（统一空/加载/失败态）、`askConfirm`（危险操作二次确认）、统一顶部保存栏（角色/基本设置/模型/机器配置共用）以及统一错误文案出口 `readErrorText(err)` / `globalErrorText(err)`（前者用于纯读取接口屏蔽浏览器原生网络报错差异，后者用于包含渲染期的页面与会话回放路径，避免将前端渲染 `TypeError` 误报为网络连接失败）；管理助手会话历史对单条 `tool_result` 的结构化预览做隔离容错，未知或畸形字段形状自动降级展示「原始事实与回执」JSON 而不阻断整段会话渲染。
   - 内置超级管理员专属设计样例页 `#/design` 用于令牌与组件视觉回归验证。
 - **人机协作看板与全局待我处理中心（`static/workbench.js`、`static/workbench.css`、`static/workspace.js`、`static/shell.js`、`static/views/delivery-snapshot.js`）**：
   - 工作台入口 `/workspace.js` 由服务端按 `static/workspace.js` 的 `@console-modules` 清单顺序拼接。`static/workspace/` 下的 `routes.js` 定义分组、状态和路由解析，`activity.js` 渲染角色与任务行并刷新相对时间，`objects.js` 渲染 Issue、PR 及共用的分派链路面板，`page.js` 在 `workspaceOverview` 内管理页签、请求和轮询。四个文件共享经典脚本作用域，不单独暴露 URL。

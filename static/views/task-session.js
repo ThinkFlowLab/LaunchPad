@@ -342,7 +342,7 @@ async function refreshTask() {
     }
   } catch (err) {
     if (!current()) return;
-    taskPollError = readErrorText(err);
+    taskPollError = globalErrorText(err);
     const poll = pollAfterError(err, taskRetryDelay);
     if (poll.terminal) {
       resetTaskRendering();
@@ -408,7 +408,7 @@ async function loadOlderTaskLogs(cache) {
       renderTimeline(cache.task, cache.logs, cache.roleRuns || []);
     });
     panel.scrollTop = top + panel.scrollHeight - height;
-  } catch (err) { if (taskLogState === cache) cache.error = readErrorText(err); }
+  } catch (err) { if (taskLogState === cache) cache.error = globalErrorText(err); }
   finally { cache.olderPending = false; if (taskLogState === cache) updateTaskLogControls(cache); }
 }
 

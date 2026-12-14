@@ -30,10 +30,22 @@ function renderManagementMarkdown(node, text) {
 }
 const managementOperationLabels = {
   list_projects: '查询项目', list_tasks: '查询任务', get_task: '读取任务状态', get_effective_config: '读取项目配置',
+  get_actions_schedule_guard: '查询定时工作流兜底', list_actions_schedule_guard_dispatches: '查询定时兜底记录',
   get_usage: '查询成本与预算', list_audit: '查询操作记录', 'task.create': '创建任务', 'task.pause': '暂停任务',
   'task.cancel': '取消任务', 'task.retry': '重试任务', 'task.instructions': '追加任务指令', 'task.contract': '修订任务目标',
   'task.adopt-config': '采用新执行配置', 'workflow.update': '更新工作配置', 'manager.update': '更新 Manager 配置',
-  'project.update': '更新项目配置', 'roles.update': '更新角色', 'rules.update': '更新规则', 'configuration.pr': '创建配置 PR'
+  'project.update': '更新项目配置', 'roles.update': '更新角色', 'rules.update': '更新规则', 'configuration.pr': '创建配置 PR',
+  'actions_schedule_guard.update': '更新定时工作流兜底配置', 'actions_schedule_guard.scan': '扫描定时工作流'
+};
+const managementScheduleGuardReadinessLabels = {
+  ready: '托管中',
+  excluded: '已排除',
+  missing_workflow_dispatch: '缺少 workflow_dispatch',
+  required_inputs_missing_default: '必填 inputs 缺默认值',
+  event_branch_mismatch: '事件分支不一致（已跳过）',
+  invalid_cron: 'Cron 无效',
+  invalid_yaml: 'YAML 异常',
+  blocked_by_project_preflight: '项目前置未就绪'
 };
 // A console write is shown before it is sent (#355): the preview is drawn only from the command this page builds — the
 // operation label above, its target, its arguments and the expected revision — so it never claims an effect the server

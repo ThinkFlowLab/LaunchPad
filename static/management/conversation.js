@@ -132,7 +132,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }
   const alive = generation => !disposed && panel.isConnected && me?.id === user && generation === scopeGeneration;
   const showStatus = (text = status.textContent) => { if (disposed) return; status.classList.remove('view-error'); status.setAttribute('role', 'status'); status.textContent = text; };
-  const showError = err => { if (!disposed) { status.textContent = readErrorText(err); status.classList.add('view-error'); status.setAttribute('role', 'alert'); } };
+  const showError = err => { if (!disposed) { status.textContent = globalErrorText(err); status.classList.add('view-error'); status.setAttribute('role', 'alert'); } };
   const showConversation = () => {
     accessSlot.hidden = true; accessSlot.replaceChildren();
     statusBar.hidden = false; sidebar.hidden = false; sessionToolbar.hidden = false; feedWrap.hidden = false; input.hidden = false;
@@ -179,11 +179,13 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       return;
     }
     if (olderError) {
-      const reason = readErrorText(olderError), key = 'error:' + reason;
+      const detail = olderError && typeof olderError === 'object' && 'err' in olderError ? olderError.err : olderError;
+      const prefix = olderError?.phase === 'render' ? '渲染更早记录失败：' : '加载更早记录失败：';
+      const reason = globalErrorText(detail), key = 'error:' + prefix + reason;
       if (historyBarKey === key) return;
       historyBarKey = key;
       historyBar.hidden = false; historyBar.dataset.state = 'error';
-      const msg = element('span', '加载更早记录失败：' + reason, 'management-history-text view-error');
+      const msg = element('span', prefix + reason, 'management-history-text view-error');
       const retry = button('重试', () => { void loadOlderHistory(); }, 'quiet management-history-action');
       historyBar.replaceChildren(msg, retry);
       return;
@@ -351,12 +353,18 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     if (step.native && (state === 'running' || step.native.result)) { step.status.textContent = managementNativeStatus(step.native.result, Date.now() - step.native.startedAt); return; }
     step.status.textContent = { running: '进行中', succeeded: '已完成', failed: '失败', rejected: '已拒绝', unknown: '待确认', executing: '执行中', interrupted: '结果未确认' }[state] ?? state;
   }
+  const isPlainRecord = value => !!value && typeof value === 'object' && !Array.isArray(value);
+  const safeJson = value => {
+    if (value === undefined) return 'null';
+    try { return JSON.stringify(value, null, 2) ?? String(value); }
+    catch { return String(value); }
+  };
   function toolStep(value, data, sequence) {
     const box = element('details', '', 'management-step'), summary = element('summary', '', 'management-step-summary');
     // The assistant's own independent tasks (#312) are named by their title; the inner queries and commands show as their own steps.
     const own = { start_own_task: '独立任务', continue_own_task: '继续独立任务', list_own_tasks: '查看独立任务' }[data.name];
     const toolLabel = { start_repository: '仓库启动与申请', start_requests: '处理启动申请', github_read: '读取仓库内容', github_search: '检索仓库内容', read_job_log: '读取 Actions 日志', github_write: '写入 GitHub', run_command: '在助手电脑运行命令', list_files: '列出助手电脑文件', read_file: '读取助手电脑文件', write_file: '写入助手电脑文件', delete_file: '删除助手电脑文件', read_skill: '读取技能', read_tool_result: '读取工具结果' }[data.name];
-    const args = data.arguments ?? {}, target = args.target ?? {}, operation = args.operation;
+    const args = isPlainRecord(data.arguments) ? data.arguments : {}, target = isPlainRecord(args.target) ? args.target : {}, operation = typeof args.operation === 'string' ? args.operation : undefined;
     const caption = own ?? managementOperationLabels[operation] ?? operation ?? toolLabel ?? (data.name === 'management_command' ? '执行操作' : '查询事实');
     const preview = [args.command, args.path, args.file, args.query, args.arguments?.query, args.title, args.job_id, args.task_id, target.task_id, target.workflow_id, args.repository, target.project_id]
       .find(value => (typeof value === 'string' && value.trim()) || typeof value === 'number');
@@ -368,8 +376,8 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       const snippet = element('span', line, 'management-step-preview'); snippet.title = line; summary.append(snippet);
     }
     summary.append(state); box.append(summary, detail); value.stepsBody.append(box);
-    if (data.arguments) {
-      const request = element('details', '', 'management-step-arguments'); request.append(element('summary', '查看请求参数'), element('pre', JSON.stringify(data.arguments, null, 2))); detail.append(request);
+    if (data.arguments !== undefined && data.arguments !== null) {
+      const request = element('details', '', 'management-step-arguments'); request.append(element('summary', '查看请求参数'), element('pre', safeJson(data.arguments))); detail.append(request);
     }
     const step = { id: data.call_id ?? 'legacy-' + sequence, box, detail, status: state, name: data.name, state: 'running' };
     value.steps.push(step); setStepState(step, 'running'); paintTurn(value); return step;
@@ -391,38 +399,43 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
   }
   function nativeResult(value, data, sequence, at) {
     const step = value.steps.find(item => item.native && item.id === data.call_id) ?? nativeStep(value, data, sequence, at);
-    const result = data.result ?? {};
+    const result = isPlainRecord(data.result) ? data.result : {};
     step.native.result = result; step.caption.textContent = managementNativeCaption(step.name, false);
-    if (result.tail) { const tail = element('details', '', 'management-step-arguments'); tail.append(element('summary', '输出末尾'), element('pre', result.tail)); step.detail.append(tail); }
+    if (result.tail) { const tail = element('details', '', 'management-step-arguments'); tail.append(element('summary', '输出末尾'), element('pre', String(result.tail))); step.detail.append(tail); }
     setStepState(step, result.state === 'failed' ? 'failed' : 'succeeded');
   }
   // The event log keeps a receipt as it stood when the call ran, so every rendered receipt re-reads its command before
   // telling the person what is true now; re-reading never repeats the command.
   function commandReceipt(parent, receipt, step, onState = () => {}) {
     const box = element('details', '', 'management-observation management-receipt'), summary = element('summary', ''), body = element('div', '', 'management-receipt-body');
-    box.open = true; box.append(summary, body); parent.append(box);
+    box.open = true; box.append(summary, body);
     const view = { box, step, receipt, busy: false };
     const repaint = next => {
-      if (next) view.receipt = { ...view.receipt, ...next };
+      if (isPlainRecord(next)) view.receipt = { ...view.receipt, ...next };
       const value = view.receipt;
       // A failed command carries its own server reason; name the one the console can explain instead of a bare failure.
       const shown = value.state === 'failed' && value.result?.error === 'command_operator_required' ? 'not_operator' : value.state;
       const [caption, explanation] = managementCommandState(shown);
       box.dataset.state = value.state;
       summary.replaceChildren(element('strong', '操作 ' + (managementOperationLabels[value.operation] ?? value.operation)), element('span', ' · ' + caption, 'management-receipt-state'));
-      const project = scopeProject('project:' + value.project_id) || pendingRepositories.find(row => String(row.id) === String(value.project_id));
-      const projectName = project?.full_name || value.project_id;
-      body.replaceChildren(element('p', explanation, 'management-receipt-note'), element('p', '发起人 ' + managementReceiptInitiator(value) + ' · 项目 ' + projectName + ' · 更新于 ' + timestamp(value.updated_at), 'management-receipt-meta'), element('p', managementReceiptChange(value), 'management-receipt-change'));
+      const project = value.project_id ? (scopeProject('project:' + value.project_id) || pendingRepositories.find(row => String(row.id) === String(value.project_id))) : null;
+      const projectName = project?.full_name || value.project_id || '未指定';
+      const updated = value.updated_at ? timestamp(value.updated_at) : '未知';
+      body.replaceChildren(element('p', explanation, 'management-receipt-note'), element('p', '发起人 ' + managementReceiptInitiator(value) + ' · 项目 ' + projectName + ' · 更新于 ' + updated, 'management-receipt-meta'), element('p', managementReceiptChange(value), 'management-receipt-change'));
       if (value.result?.notice) body.append(element('p', String(value.result.notice)));
       const version = managementReceiptVersion(value);
       if (version) body.append(note(version));
-      if (value.arguments) { const args = element('details', ''); args.append(element('summary', '查看请求参数'), element('pre', JSON.stringify(value.arguments, null, 2))); body.append(args); }
-      if (value.result?.diff) { const diff = element('details', ''); diff.append(element('summary', '查看配置差异'), element('pre', JSON.stringify(value.result.diff, null, 2))); body.append(diff); }
+      if (value.arguments !== undefined && value.arguments !== null) { const args = element('details', ''); args.append(element('summary', '查看请求参数'), element('pre', safeJson(value.arguments))); body.append(args); }
+      if (value.result?.diff) { const diff = element('details', ''); diff.append(element('summary', '查看配置差异'), element('pre', safeJson(value.result.diff))); body.append(diff); }
       if (value.result?.pr_url) body.append(link(value.result.pr_url, '查看配置 PR（待合入）'));
       // The card stays a summary; the structured, bookmarked view of the same receipt is the page behind this link.
-      const links = element('p', ''); links.append(managementReceiptLink('#/management/commands/' + value.id, '回执详情'), ' · ', managementReceiptLink('/api/management/commands/' + value.id, '原始回执（JSON）'));
-      if (value.project_id) links.append(' · ', link('#/projects/' + value.project_id + '/roles', '配置'), ' · ', link('#/projects/' + value.project_id + '/activity', '任务'));
-      body.append(links);
+      const links = element('p', '');
+      if (value.id) links.append(managementReceiptLink('#/management/commands/' + value.id, '回执详情'), ' · ', managementReceiptLink('/api/management/commands/' + value.id, '原始回执（JSON）'));
+      if (value.project_id) {
+        if (links.childElementCount) links.append(' · ');
+        links.append(link('#/projects/' + value.project_id + '/roles', '配置'), ' · ', link('#/projects/' + value.project_id + '/activity', '任务'));
+      }
+      if (links.childElementCount) body.append(links);
       const taskId = value.target?.task_id ?? (value.operation === 'task.create' ? value.result?.id : null);
       if (taskId) body.append(button('查看任务', () => openTask(taskId), 'quiet'));
       // A rollback writes too, so it takes the same preview→confirm path as every other console write (#355): the receipt
@@ -432,7 +445,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         body.append(button('按原值回滚', () => previewCommand(slot, value.result.rollback, { project: value.project_id }), 'quiet'), slot);
       }
       if (['unknown', 'executing'].includes(value.state)) body.append(button('对账并回读', reconcile, 'quiet'));
-      const details = element('details', ''); details.append(element('summary', '原始事实与回执'), element('pre', JSON.stringify(value, null, 2))); body.append(details);
+      const details = element('details', ''); details.append(element('summary', '原始事实与回执'), element('pre', safeJson(value))); body.append(details);
       onState(value);
     };
     view.paint = repaint;
@@ -448,35 +461,127 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       finally { view.busy = false; repaint(); }
     }
     repaint();
+    parent.append(box);
     if (!['succeeded', 'failed', 'rejected'].includes(view.receipt.state)) void refresh();
     return view;
   }
+  const scheduleGuardReadinessText = readiness => {
+    if (typeof readiness !== 'string' || !readiness) return null;
+    return (typeof asgReadinessLabels !== 'undefined' ? asgReadinessLabels[readiness]?.text : null)
+      ?? managementScheduleGuardReadinessLabels[readiness]
+      ?? readiness;
+  };
+  const appendStructuredOutput = (nodes, value) => {
+    if (isPlainRecord(value.task) && (typeof value.task.summary === 'string' || typeof value.task.status === 'string' || typeof value.task.id === 'string')) {
+      const task = value.task;
+      const summaryParts = [task.summary ?? task.id, task.status !== undefined ? (states[task.status]?.[0] ?? task.status) : null].filter(Boolean);
+      if (summaryParts.length) nodes.push(element('p', summaryParts.join(' · ')));
+      if (task.phase !== undefined && task.phase !== null && task.phase !== '') {
+        nodes.push(element('p', '当前阶段：' + (phaseLabels[task.phase] ?? task.phase)));
+      }
+      if (task.error_code) {
+        nodes.push(element('p', (task.error_cause?.label ?? '等待原因') + ' · ' + task.error_code));
+        const detail = task.error_detail ?? task.error_cause?.description ?? '';
+        if (detail) nodes.push(element('p', detail));
+      }
+      const actions = [];
+      if (task.id) actions.push(button('查看任务', () => openTask(task.id), 'quiet'));
+      if (value.logs_url) actions.push(link(value.logs_url, '原始日志'));
+      if (value.runs_url) actions.push(link(value.runs_url, '执行记录'));
+      actions.forEach((node, index) => { if (index > 0) nodes.push(' · '); nodes.push(node); });
+      if (Array.isArray(value.allowed_next_steps) && value.allowed_next_steps.length) {
+        nodes.push(note('允许的下一步：' + value.allowed_next_steps.map(op => ({ 'task.pause': '暂停', 'task.cancel': '取消', 'task.retry': '重试', 'task.instructions': '追加指令', 'task.contract': '修订目标与验收', 'task.adopt-config': '采用新配置' }[op] ?? String(op))).join('、')));
+      }
+      return true;
+    }
+    if (Array.isArray(value.projects)) {
+      for (const project of value.projects) {
+        if (!isPlainRecord(project)) continue;
+        const name = project.full_name || project.repository || project.id;
+        if (!name) continue;
+        const statusPart = typeof project.enabled === 'boolean' ? ' · ' + (project.enabled ? '已启用' : '已停用') : '';
+        const gaps = Array.isArray(project.configuration_gaps) ? project.configuration_gaps.filter(Boolean) : [];
+        nodes.push(element('p', name + statusPart + (gaps.length ? ' · 待补：' + gaps.join('、') : '')));
+      }
+      for (const repo of Array.isArray(value.pending_repositories) ? value.pending_repositories : []) {
+        if (!isPlainRecord(repo) || !repo.full_name) continue;
+        nodes.push(element('p', repo.full_name + ' · 待接入（未启动' + (repo.self_start ? '，可自行启动' : '，启动需超级管理员同意') + '）'));
+      }
+      return false;
+    }
+    if (isPlainRecord(value.repository) && value.repository.full_name && ['started', 'start_requested', 'withdrawn', 'already_started'].includes(value.state)) {
+      const startText = { started: '已启动（能力上限 ' + (value.capability_ceiling || 'issue') + '）', already_started: '已处于启动状态', start_requested: '已提交启动申请，等待超级管理员处理', withdrawn: '已撤回启动申请' }[value.state];
+      nodes.push(element('p', value.repository.full_name + ' · ' + startText));
+      return false;
+    }
+    if (Array.isArray(value.tasks)) {
+      for (const entry of value.tasks) {
+        if (!isPlainRecord(entry)) continue;
+        const task = isPlainRecord(entry.task) ? entry.task : entry;
+        const title = task.summary ?? task.title ?? task.id;
+        const rawStatus = task.status ?? task.state;
+        const parts = [title, rawStatus !== undefined ? (states[rawStatus]?.[0] ?? rawStatus) : null].filter(Boolean);
+        if (parts.length) nodes.push(element('p', parts.join(' · ')));
+      }
+      return false;
+    }
+    if (Array.isArray(value.workflows)) {
+      for (const workflow of value.workflows) {
+        if (typeof workflow === 'string') {
+          if (workflow.trim()) nodes.push(element('p', workflow));
+          continue;
+        }
+        if (!isPlainRecord(workflow)) continue;
+        if (isPlainRecord(workflow.prompt) && typeof workflow.prompt.version === 'string') {
+          const name = workflow.name || workflow.workflow_name || workflow.workflow_path || '未命名工作流';
+          const source = workflow.prompt.source;
+          const sourceLabel = (typeof layerNames !== 'undefined' && source != null ? layerNames[source] : null) ?? source ?? '未知来源';
+          nodes.push(element('p', name + ' · 生效来源：' + sourceLabel + ' · 版本 ' + workflow.prompt.version.slice(0, 12)));
+          continue;
+        }
+        if ('workflow_path' in workflow || 'readiness' in workflow) {
+          const wfName = typeof workflow.workflow_name === 'string' && workflow.workflow_name.trim() ? workflow.workflow_name.trim() : '';
+          const wfPath = typeof workflow.workflow_path === 'string' && workflow.workflow_path.trim() ? workflow.workflow_path.trim()
+            : (typeof workflow.workflow_basename === 'string' && workflow.workflow_basename.trim() ? workflow.workflow_basename.trim() : '');
+          const title = wfName && wfPath && wfName !== wfPath ? `${wfName}（${wfPath}）` : (wfName || wfPath || (typeof workflow.name === 'string' ? workflow.name.trim() : '') || '未命名工作流');
+          const readinessText = scheduleGuardReadinessText(workflow.readiness);
+          const reason = typeof workflow.readiness_reason === 'string' && workflow.readiness_reason.trim() ? workflow.readiness_reason.trim() : null;
+          const parts = [title, readinessText, reason].filter(Boolean);
+          if (parts.length) nodes.push(element('p', parts.join(' · ')));
+          continue;
+        }
+        const wfName = typeof workflow.name === 'string' && workflow.name.trim() ? workflow.name.trim() : '';
+        const wfPath = typeof workflow.path === 'string' && workflow.path.trim() ? workflow.path.trim() : '';
+        const title = wfName && wfPath && wfName !== wfPath ? `${wfName}（${wfPath}）` : (wfName || wfPath);
+        const wfState = typeof workflow.state === 'string' && workflow.state.trim() ? workflow.state.trim() : null;
+        const parts = [title, wfState].filter(Boolean);
+        if (parts.length) nodes.push(element('p', parts.join(' · ')));
+      }
+      return false;
+    }
+    return false;
+  };
   const output = (parent, label, value, receipt = false) => {
     const box = element(receipt ? 'details' : 'article', '', 'management-observation' + (receipt ? ' management-receipt' : ' management-answer'));
     box.append(element(receipt ? 'summary' : 'strong', label));
     if (typeof value === 'string') box.append(element('p', value));
     else {
-      if (value.task) {
-        box.open = true; const task = value.task;
-        box.append(element('p', task.summary + ' · ' + (states[task.status]?.[0] ?? task.status)), element('p', '当前阶段：' + (phaseLabels[task.phase] ?? task.phase)));
-        if (task.error_code) box.append(element('p', (task.error_cause?.label ?? '等待原因') + ' · ' + task.error_code), element('p', task.error_detail ?? task.error_cause?.description ?? ''));
-        box.append(button('查看任务', () => openTask(task.id), 'quiet'), ' · ', link(value.logs_url, '原始日志'), ' · ', link(value.runs_url, '执行记录'));
-        if (value.allowed_next_steps?.length) box.append(note('允许的下一步：' + value.allowed_next_steps.map(op => ({ 'task.pause': '暂停', 'task.cancel': '取消', 'task.retry': '重试', 'task.instructions': '追加指令', 'task.contract': '修订目标与验收', 'task.adopt-config': '采用新配置' }[op] ?? op)).join('、')));
-      } else if (value.projects) {
-        for (const project of value.projects) box.append(element('p', project.full_name + ' · ' + (project.enabled ? '已启用' : '已停用') + (project.configuration_gaps.length ? ' · 待补：' + project.configuration_gaps.join('、') : '')));
-        for (const repo of value.pending_repositories || []) box.append(element('p', repo.full_name + ' · 待接入（未启动' + (repo.self_start ? '，可自行启动' : '，启动需超级管理员同意') + '）'));
-      } else if (value.repository?.full_name && ['started', 'start_requested', 'withdrawn', 'already_started'].includes(value.state)) {
-        const startText = { started: '已启动（能力上限 ' + (value.capability_ceiling || 'issue') + '）', already_started: '已处于启动状态', start_requested: '已提交启动申请，等待超级管理员处理', withdrawn: '已撤回启动申请' }[value.state];
-        box.append(element('p', value.repository.full_name + ' · ' + startText));
+      if (isPlainRecord(value)) {
+        const nodes = [];
+        try {
+          const shouldOpen = appendStructuredOutput(nodes, value) === true;
+          if (shouldOpen) box.open = true;
+          if (nodes.length) box.append(...nodes);
+        } catch {
+          // Fall back to raw JSON below so an unexpected result shape never breaks the conversation.
+        }
       }
-      else if (value.tasks) for (const task of value.tasks) box.append(element('p', task.task.summary + ' · ' + (states[task.task.status]?.[0] ?? task.task.status)));
-      else if (value.workflows) for (const workflow of value.workflows) box.append(element('p', workflow.name + ' · 生效来源：' + (layerNames[workflow.prompt.source] ?? workflow.prompt.source) + ' · 版本 ' + workflow.prompt.version.slice(0, 12)));
-      const details = element('details', ''); details.append(element('summary', '原始事实与回执'), element('pre', JSON.stringify(value, null, 2))); box.append(details);
+      const details = element('details', ''); details.append(element('summary', '原始事实与回执'), element('pre', safeJson(value))); box.append(details);
     }
     parent.append(box); return box;
   };
   function applyEvent(row, { historical = false, batchMarkdown = null, container = turnsList } = {}) {
-    const data = row.data, currentTurn = turn(row.message_id, container), replies = currentTurn.replies, at = Date.parse(row.created_at);
+    const data = isPlainRecord(row?.data) ? row.data : {}, currentTurn = turn(row.message_id, container), replies = currentTurn.replies, at = Date.parse(row.created_at);
     const writeMarkdown = item => { if (historical && batchMarkdown) batchMarkdown.add(item); else queueMarkdown(item); };
     if (Number.isFinite(at) && !(at <= currentTurn.lastActivity)) currentTurn.lastActivity = at;
     if (row.type === 'running' || row.type === 'model_start') {
@@ -494,34 +599,47 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     } else if (row.type === 'tool_call') {
       finishAnswer(currentTurn);
       const step = toolStep(currentTurn, data, row.sequence);
-      currentTurn.stage = step.box.querySelector('.management-step-caption').textContent;
+      currentTurn.stage = step.box.querySelector('.management-step-caption')?.textContent || '执行中';
     } else if (row.type === 'tool_result') {
       const receipt = data.result;
+      const receiptRecord = isPlainRecord(receipt) ? receipt : null;
       const step = currentTurn.steps.find(item => data.call_id ? item.id === data.call_id : item.name === data.name && item.state === 'running') ?? toolStep(currentTurn, data, row.sequence);
       const ownStep = ['start_own_task', 'continue_own_task', 'list_own_tasks'].includes(step.name);
-      if (!historical && step.name === 'start_repository' && receipt?.state === 'started' && receipt.repository?.id) {
-        if (!projects.some(p => String(p.id) === String(receipt.repository.id))) projects.push({ id: String(receipt.repository.id), full_name: receipt.repository.full_name, enabled: true, configuration_gaps: [] });
-        const pendingIndex = pendingRepositories.findIndex(r => String(r.id) === String(receipt.repository.id));
+      if (!historical && step.name === 'start_repository' && receiptRecord?.state === 'started' && receiptRecord.repository?.id) {
+        if (!projects.some(p => String(p.id) === String(receiptRecord.repository.id))) projects.push({ id: String(receiptRecord.repository.id), full_name: receiptRecord.repository.full_name, enabled: true, configuration_gaps: [] });
+        const pendingIndex = pendingRepositories.findIndex(r => String(r.id) === String(receiptRecord.repository.id));
         if (pendingIndex >= 0) pendingRepositories.splice(pendingIndex, 1);
         syncRecommendations();
         api('/api/repositories').then(list => {
           if (me?.id === user && Array.isArray(list?.repositories)) { repositories = list.repositories; if (typeof syncScopePicker === 'function') syncScopePicker(); }
         }).catch(() => {});
       }
-      setStepState(step, receipt.operation ? receipt.state : (ownStep || step.name === 'start_repository') && receipt.error ? 'failed' : receipt.state === 'failed' ? 'failed' : 'succeeded');
-      if (receipt.operation) commandReceipt(replies, receipt, step, next => { setStepState(step, next.state); paintTurn(currentTurn); });
-      else output(step.detail, ownStep ? '独立任务结果' : '查询事实', receipt, true);
+      const isCommandReceipt = !!(receiptRecord && typeof receiptRecord.operation === 'string' && receiptRecord.operation && typeof receiptRecord.state === 'string' && receiptRecord.state && (step.name === 'management_command' || typeof receiptRecord.id === 'string'));
+      setStepState(step, isCommandReceipt
+        ? receiptRecord.state
+        : (ownStep || step.name === 'start_repository') && receiptRecord?.error ? 'failed'
+        : receiptRecord?.state === 'failed' ? 'failed' : 'succeeded');
+      try {
+        if (isCommandReceipt) commandReceipt(replies, receiptRecord, step, next => { setStepState(step, next.state); paintTurn(currentTurn); });
+        else output(step.detail, ownStep ? '独立任务结果' : '查询事实', receipt, true);
+      } catch {
+        const fallback = element('details', '', 'management-observation management-receipt');
+        fallback.append(element('summary', isCommandReceipt ? '操作回执' : ownStep ? '独立任务结果' : '查询事实'));
+        const details = element('details', ''); details.append(element('summary', '原始事实与回执'), element('pre', safeJson(receipt)));
+        fallback.append(details);
+        step.detail.append(fallback);
+      }
       currentTurn.stage = '正在整理结果';
       if (!historical) onActivity(!!active, true);
     } else if (row.type === 'reply') {
-      const item = answer(currentTurn); item.text = data.text; writeMarkdown(item); finishAnswer(currentTurn);
+      const item = answer(currentTurn); item.text = typeof data.text === 'string' ? data.text : String(data.text ?? ''); writeMarkdown(item); finishAnswer(currentTurn);
       if (!historical) onActivity(!!active, true);
     } else if (row.type === 'message') {
       // A progress message the assistant sent while working (#435): its own labelled entry, in order, before the final answer.
       finishAnswer(currentTurn);
       const item = answer(currentTurn); item.node.classList.add('management-progress-message');
-      item.node.prepend(element('span', '进展消息 ' + data.sequence, 'management-progress-label'));
-      item.text = data.text; writeMarkdown(item); finishAnswer(currentTurn);
+      item.node.prepend(element('span', '进展消息 ' + (data.sequence ?? ''), 'management-progress-label'));
+      item.text = typeof data.text === 'string' ? data.text : String(data.text ?? ''); writeMarkdown(item); finishAnswer(currentTurn);
       currentTurn.stage = '已发送进展'; if (!historical) onActivity(!!active, true);
     } else if (row.type === 'model_retry') {
       // The failed attempt's partial answer is not the answer: drop it, the retry writes a new one.
@@ -532,12 +650,12 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
       }
       currentTurn.stage = `模型暂时没有响应，正在重试（第 ${data.retry}/${data.retries} 次）`;
     } else if (row.type === 'text') {
-      const item = answer(currentTurn); item.text += data.delta ?? ''; writeMarkdown(item);
+      const item = answer(currentTurn); item.text += typeof data.delta === 'string' ? data.delta : ''; writeMarkdown(item);
       currentTurn.stage = '正在回复'; if (!historical) showStatus('助手正在回复…');
     } else if (row.type === 'tool_error') {
       const step = currentTurn.steps.find(item => data.call_id ? item.id === data.call_id : item.name === data.name && item.state === 'running') ?? toolStep(currentTurn, data, row.sequence);
       setStepState(step, currentTurn.state === 'stopped' ? 'interrupted' : 'failed');
-      step.detail.append(element('p', '操作未完成：' + data.error, 'management-run-notice'));
+      step.detail.append(element('p', '操作未完成：' + (data.error ?? '未知错误'), 'management-run-notice'));
     } else if (row.type === 'paused') { currentTurn.state = 'paused'; finishAnswer(currentTurn); }
     else if (row.type === 'done') finishTurn(currentTurn, data.state ?? 'completed', row.created_at);
     else if (row.type === 'error' || row.type === 'stopped') {
@@ -592,9 +710,11 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     loadingOlder = true; olderError = null; updateHistoryBar();
     const controller = new AbortController();
     olderController = controller;
+    let phase = 'fetch';
     try {
       const page = await api(endpoint + '/conversations/' + id + '/events?before=' + encodeURIComponent(before) + '&limit=' + HISTORY_PAGE_SIZE, 'GET', undefined, { signal: controller.signal });
       if (!alive(generation) || conversation !== id) return;
+      phase = 'render';
       updateConversationItem(page.conversation);
       const prevScrollHeight = feed.scrollHeight, prevScrollTop = feed.scrollTop;
       renderHistoryBatch(page.messages, page.events, { prepend: true });
@@ -608,7 +728,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     } catch (err) {
       if (!alive(generation) || conversation !== id) return;
       loadingOlder = false;
-      olderError = err;
+      olderError = { phase, err };
       updateHistoryBar();
     } finally {
       if (olderController === controller) olderController = null;
@@ -619,13 +739,16 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     showConversation(); reconnect.hidden = true; showStatus();
     const id = conversation, generation = scopeGeneration;
     const work = (async () => {
+      let phase = 'fetch';
       try {
         while (alive(generation) && conversation === id) {
           streamController = new AbortController();
           let pending = null, titlePending = false;
           if (!loadedInitial) {
+            phase = 'fetch';
             const page = await api(endpoint + '/conversations/' + id + '/events?limit=' + HISTORY_PAGE_SIZE, 'GET', undefined, { signal: streamController.signal });
             if (!alive(generation) || conversation !== id) return;
+            phase = 'render';
             updateConversationItem(page.conversation);
             renderHistoryBatch(page.messages, page.events, { prepend: false });
             const latestSeq = Number(page.latest_sequence ?? 0);
@@ -643,8 +766,10 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
             followOutput = true; unseenOutput = false; latest.hidden = true;
             setFeedScrollTop(feed.scrollHeight);
           } else {
+            phase = 'fetch';
             const page = await api(endpoint + '/conversations/' + id + '/events?after=' + cursor, 'GET', undefined, { signal: streamController.signal });
             if (!alive(generation) || conversation !== id) return;
+            phase = 'render';
             updateConversationItem(page.conversation);
             const pageMessages = page.messages || [];
             const eventMessageIds = new Set((page.events || []).filter(row => row.sequence > cursor).map(row => row.message_id));
@@ -669,17 +794,44 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
             if (atLatest) scrollOutput(true);
           }
           if (!pending && !titlePending) break;
+          phase = 'fetch';
           streamController = new AbortController();
           const response = await fetch(endpoint + '/conversations/' + id + '/events?stream=1&after=' + cursor, { signal: streamController.signal });
           if (!response.ok) throw new Error('读取运行流失败，请重新连接。');
           const reader = response.body.getReader(), decoder = new TextDecoder(); let text = '';
           for (;;) {
+            phase = 'fetch';
             const part = await reader.read(); if (!alive(generation) || conversation !== id) { await reader.cancel(); return; }
-            if (part.done) { if (text.trim()) event(JSON.parse(text)); break; } text += decoder.decode(part.value, { stream: true });
-            let at; while ((at = text.indexOf('\n')) >= 0) { const line = text.slice(0, at); text = text.slice(at + 1); if (line) event(JSON.parse(line)); }
+            if (part.done) {
+              if (text.trim()) {
+                const parsed = JSON.parse(text);
+                phase = 'render';
+                event(parsed);
+              }
+              break;
+            }
+            text += decoder.decode(part.value, { stream: true });
+            let at;
+            while ((at = text.indexOf('\n')) >= 0) {
+              const line = text.slice(0, at); text = text.slice(at + 1);
+              if (line) {
+                phase = 'fetch';
+                const parsed = JSON.parse(line);
+                phase = 'render';
+                event(parsed);
+              }
+            }
           }
         }
-      } catch (err) { if (alive(generation)) { reconnect.hidden = false; showError(new Error('连接已中断，已提交的操作会继续。点击重新连接以读取进展。' + readErrorText(err))); } }
+      } catch (err) {
+        if (alive(generation)) {
+          reconnect.hidden = false;
+          const reason = globalErrorText(err);
+          showError(new Error(phase === 'render'
+            ? '会话内容渲染失败，请刷新页面或重新连接。' + reason
+            : '连接已中断，已提交的操作会继续。点击重新连接以读取进展。' + reason));
+        }
+      }
     })();
     reading = work;
     try { await work; } finally { if (reading === work) reading = null; if (!disposed && generation !== scopeGeneration && conversation) void read(); }
@@ -692,7 +844,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
     const changed = previous.title !== item.title || previous.last_activity_at !== item.last_activity_at;
     sessionItems[at] = item;
     if (!changed) return;
-    sessionItems.sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at) || b.created_at.localeCompare(a.created_at));
+    sessionItems.sort((a, b) => String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || '')) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
     renderConversations(sessionItems);
   }
   function renderConversations(all) {
@@ -810,7 +962,7 @@ async function renderManagement(panel, projectId = null, onActivity = () => {}, 
         const resolved = result.conversation;
         conversation = resolved.id;
         const merged = [resolved, ...all.filter(item => item.id !== resolved.id)]
-          .sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at) || b.created_at.localeCompare(a.created_at));
+          .sort((a, b) => String(b.last_activity_at || '').localeCompare(String(a.last_activity_at || '')) || String(b.created_at || '').localeCompare(String(a.created_at || '')));
         renderConversations(merged); remember(conversationKey(), conversation);
         const prompt = topicRequest.queued.prompt || repositoryOnboardingPrompt({ id: topicRequest.queued.id, full_name: topicRequest.fullName, started: topicRequest.started });
         applyDraftToCurrentConversation(prompt, { hasMessages: Number(resolved.message_count ?? 0) > 0 });

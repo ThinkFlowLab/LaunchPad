@@ -111,10 +111,10 @@ function retryErrorText(err) {
 // keeps its own text, so a crash is never reported to the reader as a dropped connection.
 function globalErrorText(err) {
   const name = err && err.name;
-  const network = err instanceof TypeError || name === 'TypeError' || /failed to fetch|networkerror|network error|load failed|network request failed/i.test(err?.message || '');
-  if (!network) return readErrorText(err);
-  if (name === 'AbortError' || /failed to fetch|networkerror|network error|load failed|network request failed/i.test(err?.message || '')) return '网络连接失败，请稍后重试';
-  return (err && err.message) || '请求失败';
+  if (name === 'AbortError') return '请求已取消';
+  if (/failed to fetch|fetch failed|networkerror|network error|load failed|network request failed/i.test(err?.message || '')) return '网络连接失败，请稍后重试';
+  if (err instanceof TypeError || name === 'TypeError') return (err && err.message) || '请求失败';
+  return readErrorText(err);
 }
 function error(err) { if (sessionExpired && isSessionExpiry(err?.status, err?.code)) return; if (!$('message').childElementCount) notice('message', globalErrorText(err), '', 'alert'); if ($('editor').open) $('editor-error').textContent = globalErrorText(err); }
 function element(tag, text, className) { const el = document.createElement(tag); el.textContent = text; if (className) el.className = className; return el; }
