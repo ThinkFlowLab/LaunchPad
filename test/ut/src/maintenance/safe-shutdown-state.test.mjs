@@ -52,19 +52,24 @@ test('at the limit the waiting runs are cut, and what still works is reported as
   assert.equal(cuts, 2);
 });
 
-test('requests come through their own row; a cancel lifts the pause and wakes the listeners', async t => {
+test('requests come through their own row; a cancel lifts the pause and wakes the listeners', { timeout: 15_000 }, async t => {
   const store = await fixture(t), pause = new SafeShutdown(quiet); t.after(() => pause.reset());
   await pause.attach(store, 60_000);
-  pause.provide('engine', () => [{ kind: 'task', id: 'busy' }]);
+  // A notification may already own the poll. Wait for the pause and its cancellation whichever poll took them.
+  const started = Promise.withResolvers();
+  pause.provide('engine', () => { started.resolve(); return [{ kind: 'task', id: 'busy' }]; });
   let resumed = 0; pause.onResume(() => resumed++);
   const request = await requestPause(store, { action: 'pause', wait_ms: 120_000, by: 'cli' });
   await pause.poll();
+  await started.promise;
   const status = (await savedStatus(pause, store));
   assert.deepEqual([status.id, status.state, status.by, status.deadline - status.requested_at], [request.id, 'pausing', 'cli', 120_000]);
   // The same request is not taken twice; a second pause request while one is on keeps the first one's limit.
   await pause.poll(); assert.equal((await savedStatus(pause, store)).id, request.id);
+  const settled = pause.settled();
   const cancel = await requestPause(store, { action: 'cancel', by: 'cli' });
   await pause.poll();
+  assert.equal(await settled, 'cancelled');
   assert.equal(pause.pausing, false);
   assert.equal(resumed, 1);
   assert.deepEqual([(await savedStatus(pause, store)).state, (await savedStatus(pause, store)).cancel_request], ['cancelled', cancel.id]);
