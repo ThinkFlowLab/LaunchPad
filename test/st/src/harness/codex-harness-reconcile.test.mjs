@@ -219,6 +219,21 @@ test('Only the turn named by the start answer ends the start; a late turn id or 
 });
 
 test('A failure after the start answer named the turn keeps that turn for reconciliation', async t => {
+  // TAP only prints TaskError.code. Identify the interrupted turn without logging runner paths or payloads.
+  const runTurn = async (f, phase, backend) => {
+    try { return await runRole(f.spec, 'dev', undefined, backend); }
+    catch (error) {
+      if (error instanceof TaskError && error.code === 'execution_interrupted') {
+        const reason = [
+          'state:starting', 'state:failed', 'state:interrupted', 'state:configuring', 'state:completed',
+          'harness_exited_during_startup', 'harness_instance_superseded', 'local_runner_invalid_response',
+          'EAGAIN', 'EMFILE', 'ENOENT', 'EACCES', 'ENOMEM', 'ENOSPC', 'EADDRINUSE', 'local_runner_failed', 'startup_failed',
+        ].find(code => error.detail?.includes(code));
+        t.diagnostic(`Reconciliation interrupted during ${phase} (${reason ?? 'unclassified'})`);
+      }
+      throw error;
+    }
+  };
   // task_history lives in PostgreSQL: the injected failure is a trigger there.
   const failStarted = async f => {
     await f.s.pg.sql`CREATE OR REPLACE FUNCTION fail_started() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected started failure'; END $$`;
@@ -229,16 +244,16 @@ test('A failure after the start answer named the turn keeps that turn for reconc
   const resumed = async (f, c) => {
     await f.s.pg.sql`DROP TRIGGER fail_started ON task_history`;
     f.configure({});
-    await runRole(f.spec, 'dev');
+    await runTurn(f, 'reconciliation');
     assert.deepEqual(f.events().filter(e => e.type === 'session_bound').at(-1).reconciled, { turnId: c, recorded: 'inProgress', observed: 'interrupted' });
   };
   await t.test('B was the hint and has a terminal, then the answer names C', async t => {
     const f = await fixture(t);
-    await runRole(f.spec, 'dev', undefined, 'codex');
-    await runRole(f.spec, 'dev');
+    await runTurn(f, 'first turn', 'codex');
+    await runTurn(f, 'hint turn');
     await failStarted(f);
     f.configure({ FIXTURE_STALE_BEFORE: 'true', FIXTURE_WAIT: 'true' });
-    await assert.rejects(runRole(f.spec, 'dev'), { code: 'codex_execution_failed' });
+    await assert.rejects(runTurn(f, 'injected failure'), { code: 'codex_execution_failed' });
     const c = f.lines('prompts.jsonl')[2].turnId;
     assert.ok(f.events().some(e => e.anomaly === 'hint_not_started_turn'), 'B was the hint when the answer named C');
     assert.deepEqual(turns(f), [c, 'inProgress', c], 'C stays the unconfirmed turn, not B/completed');
