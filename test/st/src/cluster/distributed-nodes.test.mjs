@@ -753,15 +753,13 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
     sock.once('data', () => {
       // Start streaming only after the client has paused its socket and sent the 1-byte trigger.
       let extraRemaining = postResumeExtraBytes;
-      let waitingDrain = false;
       const writeMore = () => {
-        waitingDrain = false;
+        st.waitingDrain = false;
         if (st.phase === 'fill') {
           while (st.sent < maxBackpressureBytes) {
             st.sent += bulkChunk.length;
             if (!sock.write(bulkChunk)) {
-              st.backpressured = true;
-              waitingDrain = true;
+              st.waitingDrain = true;
               sock.once('drain', writeMore);
               return;
             }
@@ -774,14 +772,14 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
           extraRemaining -= piece.length;
           st.sent += piece.length;
           if (!sock.write(piece)) {
-            waitingDrain = true;
+            st.waitingDrain = true;
             sock.once('drain', writeMore);
             return;
           }
         }
         sock.end();
       };
-      st.kick = () => { if (!waitingDrain) writeMore(); };
+      st.kick = () => { if (!st.waitingDrain) writeMore(); };
       writeMore();
     });
   });
@@ -803,21 +801,22 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
   await once(bulkUploadSrv, 'listening');
   t.after(() => new Promise(r => bulkUploadSrv.close(r)));
 
-  const waitUntilSettled = async (readVal, isBackpressured) => {
-    const deadline = Date.now() + 5000;
-    let last = -1;
-    let stableSince = 0;
-    while (Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 40));
-      const cur = readVal();
-      if (isBackpressured() && cur > 0 && cur === last) {
-        if (Date.now() - stableSince >= 160) return cur;
-      } else {
-        last = cur;
-        stableSince = Date.now();
-      }
+  const waitUntilSettled = async (label, readSent, isWaitingDrain) => {
+    const deadline = performance.now() + 5000;
+    // A proxy can drain another batch after one quiet window. Require the same
+    // pending write across two windows before checking that the writer stays frozen.
+    let last = 0;
+    let quietWindows = 0;
+    while (performance.now() < deadline) {
+      const sent = readSent();
+      assert.ok(sent < maxBackpressureBytes, `${label} reached the fill limit (${sent} bytes)`);
+      const blocked = isWaitingDrain() && sent > 0;
+      quietWindows = blocked && sent === last ? quietWindows + 1 : 0;
+      if (quietWindows === 2) return sent;
+      last = blocked ? sent : 0;
+      await new Promise(r => setTimeout(r, blocked ? 160 : 40));
     }
-    return readVal();
+    assert.fail(`${label} did not sustain backpressure within 5s (sent ${readSent()}, waiting for drain: ${isWaitingDrain()})`);
   };
 
   const bulkDownId = 'e'.repeat(48);
@@ -836,14 +835,12 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
 
   for (const [label, gwSocketPath] of [['ws-node-a', join(nodeA.gwDir, 'gateway.sock')], ['http-node-b', join(nodeB.gwDir, 'gateway.sock')]]) {
     // Download direction (target -> container) with paused & slow container reader:
-    downState = { sent: 0, backpressured: false, phase: 'fill', kick: null };
+    downState = { sent: 0, waitingDrain: false, phase: 'fill', kick: null };
     const down = await upgradeViaUds(gwSocketPath, bulkDownId, bulkGrant.payload.grant);
     assert.equal(down.status, 101, `${label} bulk download upgrade failed`);
     down.socket.pause();
     down.socket.write('G');
-    const frozenDownSent = await waitUntilSettled(() => downState.sent, () => downState.backpressured);
-    assert.equal(downState.backpressured, true, `${label} slow container reader must exert backpressure on target writer`);
-    assert.ok(frozenDownSent < maxBackpressureBytes, `${label} target writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenDownSent})`);
+    const frozenDownSent = await waitUntilSettled(`${label} download`, () => downState.sent, () => downState.waitingDrain);
     await new Promise(r => setTimeout(r, 150));
     assert.equal(downState.sent, frozenDownSent, `${label} target writer must stay frozen while container reader stays paused`);
     if (label === 'ws-node-a') {
@@ -880,7 +877,6 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
     const up = await upgradeViaUds(gwSocketPath, bulkUpId, bulkGrant.payload.grant);
     assert.equal(up.status, 101, `${label} bulk upload upgrade failed`);
 
-    let uploadWriterBlocked = false;
     let uploadSent = 0;
     let uploadPhase = 'fill';
     let uploadWaitingDrain = false;
@@ -894,7 +890,6 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
           while (uploadSent < maxBackpressureBytes) {
             uploadSent += bulkChunk.length;
             if (!up.socket.write(bulkChunk)) {
-              uploadWriterBlocked = true;
               uploadWaitingDrain = true;
               up.socket.once('drain', pump);
               return;
@@ -922,9 +917,7 @@ test('assistant single-writer cross-node handoff (stop-old-before-start-new), UD
     });
     let frozenUploadSent;
     try {
-      frozenUploadSent = await waitUntilSettled(() => uploadSent, () => uploadWriterBlocked);
-      assert.equal(uploadWriterBlocked, true, `${label} slow target reader must exert backpressure on container writer`);
-      assert.ok(frozenUploadSent < maxBackpressureBytes, `${label} container writer must pause below ${maxBackpressureBytes} bytes (sent ${frozenUploadSent})`);
+      frozenUploadSent = await waitUntilSettled(`${label} upload`, () => uploadSent, () => uploadWaitingDrain);
       await new Promise(r => setTimeout(r, 150));
       assert.equal(uploadSent, frozenUploadSent, `${label} container writer must stay frozen while target reader stays paused`);
       if (label === 'ws-node-a') {
