@@ -900,12 +900,17 @@ export function grantedTaskWrite(
           }
         }, scope);
         const path = github.path(`/actions/runs/${runId}/rerun-failed-jobs`);
+        let sent = false;
         try {
           await publisher.effect(
             `rerun:${runId}`,
             'rerun',
             { run_id: runId, job_ids: args.job_ids, reason: args.reason.trim() },
-            () => github.request('POST', path, {}),
+            async () => {
+              const response = await github.request('POST', path, {});
+              sent = true;
+              return response;
+            },
             async () => null,
           );
         } catch (error) {
@@ -913,6 +918,8 @@ export function grantedTaskWrite(
           if (error instanceof TaskError && error.code === 'github_publication_unknown' && await alreadyRerun()) return spent();
           throw error;
         }
+        // A concurrent call can finish after our budget check. Reusing its receipt is not a second send.
+        if (!sent) return spent();
         store.audit('role:' + await taskActingRole(store, task), 'actions.rerun', String(runId), String(task.repository_id));
         return { ok: true, run_id: runId, rerun_requested: true };
       } finally {

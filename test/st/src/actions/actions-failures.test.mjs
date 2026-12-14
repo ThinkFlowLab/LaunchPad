@@ -1,4 +1,4 @@
-import { copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
+import { auditGet, copyAll, copyGet } from '../../../fixtures/identity-copies.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -17,6 +17,7 @@ import { grantedTaskWrite } from '../../../../dist/tasks/github-write.js';
 import { roleConfiguration, saveConfiguration, liveRoleConfiguration } from '../../../../dist/roles/definition.js';
 import { Redactor } from '../../../../dist/agent/common.js';
 import { appEvents } from '../../../../dist/github/client.js';
+import { Publisher } from '../../../../dist/github/publisher.js';
 import { emptyRepositoryFixture } from '../../../fixtures/empty-repository-helpers.mjs';
 import { seed } from '../../../fixtures/store.mjs';
 
@@ -207,6 +208,24 @@ test('the generic rerun uses the failed attempt and honors its one-run budget, i
   await f.restart();
   assert.equal((await f.write(task)('rerun_failed_run', args)).error, 'rerun_budget_exhausted');
   assert.equal(f.reruns().length, 1);
+});
+
+test('a rerun that finds a completed receipt after checking the budget cannot claim or audit the send', async t => {
+  const f = await fixture(t, { noAdvance: true });
+  await f.hook();
+  await f.tick();
+  const write = f.write();
+  const rerun = () => write('rerun_failed_run', { job_ids: [91], reason: 'Rate limited', evidence: ['HTTP 429'] });
+  // Let the other caller finish between the last budget check and the first receipt lookup.
+  const effect = Publisher.prototype.effect;
+  t.mock.method(Publisher.prototype, 'effect', async function (...args) {
+    assert.equal(args[1], 'rerun');
+    assert.equal((await rerun()).rerun_requested, true);
+    return effect.apply(this, args);
+  }, { times: 1 });
+  assert.equal((await rerun()).error, 'rerun_budget_exhausted');
+  assert.equal(f.reruns().length, 1);
+  assert.equal((await auditGet(f.h.store, "SELECT count(*) n FROM audit WHERE action='actions.rerun' AND resource_id='800'")).n, 1);
 });
 
 test('project and Manager permission changes fence delivery using standard grants', async t => {
