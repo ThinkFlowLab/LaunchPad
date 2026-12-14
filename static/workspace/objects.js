@@ -1,0 +1,259 @@
+
+function renderIssueChainPanel(detail, repoId, objectNumber) {
+  const panel = element('div', '', 'issue-chain-panel');
+  if (detail.pr) panel.dataset.prChain = String(objectNumber);
+  else panel.dataset.issueChain = String(objectNumber);
+  const issue = detail.issue || detail.pr || {};
+  if (issue.review?.recommendation || issue.review?.human_action) {
+    const summaryBox = element('div', '', 'issue-chain-block');
+    summaryBox.append(element('h3', '检视结论与建议', 'issue-chain-heading'));
+    if (issue.review.human_action) summaryBox.append(element('p', `需人工处理：${issue.review.human_action}`, 'issue-chain-highlight'));
+    if (issue.review.recommendation) summaryBox.append(element('p', issue.review.recommendation, 'muted issue-chain-text'));
+    panel.append(summaryBox);
+  }
+
+  const tasksBlock = element('div', '', 'issue-chain-block');
+  const tasksTotal = Number(detail.tasks_total ?? (detail.tasks || []).length);
+  const tasksHeading = detail.tasks_truncated
+    ? `关联任务（显示 ${(detail.tasks || []).length} / 共 ${tasksTotal} 条）`
+    : `关联任务（${tasksTotal}）`;
+  tasksBlock.append(element('h3', tasksHeading, 'issue-chain-heading'));
+  if (!detail.tasks?.length) {
+    tasksBlock.append(element('p', '暂无关联任务记录。', 'muted issue-chain-text'));
+  } else {
+    const list = element('div', '', 'issue-chain-list');
+    for (const item of detail.tasks) {
+      const row = element('div', '', 'issue-chain-item');
+      const roleCaption = item.role_kind === 'development' ? '开发' : item.role_kind === 'review' ? '检视' : '通用';
+      const open = button(item.summary || `任务 ${shortId(item.id)}`, () => openTask(item.id).catch(error), 'btn-text linkish issue-chain-link');
+      open.dataset.attentionTask = item.id;
+      const meta = element('div', '', 'issue-chain-meta');
+      meta.append(badge(roleCaption, item.role_kind === 'development' ? 'info' : ''), state(item.status));
+      if (item.updated_at) meta.append(element('span', timestamp(item.updated_at) || item.updated_at, 'muted issue-chain-time'));
+      row.append(meta, open);
+      if (item.error_cause?.label || item.error_cause?.action) {
+        row.append(element('p', [item.error_cause.label, item.error_cause.action].filter(Boolean).join('：'), 'muted issue-chain-text'));
+      }
+      list.append(row);
+    }
+    tasksBlock.append(list);
+    if (detail.tasks_truncated) {
+      tasksBlock.append(element('p', `仅展示最近 ${detail.tasks.length} 条任务记录（共 ${tasksTotal} 条）。`, 'muted issue-chain-text'));
+    }
+  }
+  panel.append(tasksBlock);
+
+  const dispatchBlock = element('div', '', 'issue-chain-block');
+  const allEvents = detail.dispatch_events || [];
+  const eventsTotal = Number(detail.dispatch_events_total ?? allEvents.length);
+  const dispatchHeading = detail.dispatch_events_truncated
+    ? `Manager 分派记录（显示 ${allEvents.length} / 共 ${eventsTotal} 条）`
+    : `Manager 分派记录（${eventsTotal}）`;
+  dispatchBlock.append(element('h3', dispatchHeading, 'issue-chain-heading'));
+  if (!allEvents.length) {
+    dispatchBlock.append(element('p', '暂无 Manager 分派决策记录。', 'muted issue-chain-text'));
+  } else {
+    const list = element('div', '', 'issue-chain-list');
+    const renderEventItem = ev => {
+      const row = element('div', '', 'issue-chain-item');
+      const meta = element('div', '', 'issue-chain-meta');
+      const [decLabel, decTone] = ev.state === 'filtered'
+        ? ['已过滤', '']
+        : (dispatchDecisionMeta[ev.decision] || [ev.state === 'pending' || ev.state === 'dispatching' ? '等待分派' : (ev.decision || ev.state), '']);
+      meta.append(badge(decLabel, decTone), element('span', ev.summary || ev.type, 'issue-chain-ev-title'));
+      if (ev.decided_at || ev.created_at) meta.append(element('span', timestamp(ev.decided_at || ev.created_at) || '', 'muted issue-chain-time'));
+      row.append(meta);
+      if (ev.reason) row.append(element('p', ev.reason, 'muted issue-chain-text'));
+      return row;
+    };
+    const initialCount = 8;
+    for (const ev of allEvents.slice(0, initialCount)) list.append(renderEventItem(ev));
+    dispatchBlock.append(list);
+    if (allEvents.length > initialCount) {
+      const rest = allEvents.slice(initialCount);
+      const moreBtn = button(`展开其余 ${rest.length} 条分派记录`, () => {
+        for (const ev of rest) list.append(renderEventItem(ev));
+        moreBtn.remove();
+      }, 'btn-text linkish issue-chain-link');
+      dispatchBlock.append(moreBtn);
+    }
+    if (detail.dispatch_events_truncated) {
+      dispatchBlock.append(element('p', `仅展示最近 ${allEvents.length} 条分派记录（共 ${eventsTotal} 条）。`, 'muted issue-chain-text'));
+    }
+  }
+  panel.append(dispatchBlock);
+  return panel;
+}
+
+function renderWorkbenchIssueRow(item, { expanded, detail, loading, err, onToggle }) {
+  const row = element('article', '', 'workbench-issue-row' + (expanded ? ' is-expanded' : ''));
+  row.dataset.issueNumber = String(item.number);
+  row.dataset.issueStatus = item.status;
+
+  // Col 1: Issue number, title, GitHub link
+  const infoCol = element('div', '', 'issue-col issue-col-info');
+  const headLine = element('div', '', 'issue-title-line');
+  const numSpan = element('strong', `#${item.number}`, 'issue-num-tag');
+  const titleSpan = element('span', item.title || `Issue #${item.number}`, 'issue-title-text');
+  titleSpan.title = item.title || `Issue #${item.number}`;
+  headLine.append(numSpan, titleSpan);
+  if (item.url) {
+    const gh = link(item.url, '↗', 'issue-gh-link');
+    gh.setAttribute('aria-label', `在 GitHub 打开 Issue #${item.number}`);
+    gh.title = '在 GitHub 打开';
+    headLine.append(gh);
+  }
+  infoCol.append(headLine);
+  const sub = element('div', '', 'issue-row-sub');
+  if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
+  if (item.pr) {
+    const prText = `→ PR #${item.pr.number}`;
+    const prNode = item.pr.url ? link(item.pr.url, prText, 'issue-pr-link') : element('span', prText, 'issue-pr-link');
+    sub.append(prNode);
+    if (item.pr.checks && item.pr.checks.total > 0) {
+      const c = item.pr.checks;
+      const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
+      const txt = c.failed > 0 ? `CI ${c.failed} 失败` : c.running > 0 ? 'CI 运行中' : `CI ${c.passed}/${c.total} ✓`;
+      sub.append(element('span', txt, `task-check-pill ${cls}`));
+    }
+  }
+  if (sub.childElementCount) infoCol.append(sub);
+
+  // Col 2: Auto-development status badge
+  const statusCol = element('div', '', 'issue-col issue-col-status');
+  const [stLabel, stTone] = issueStatusMeta[item.status] || [item.status, ''];
+  statusCol.append(badge(stLabel, stTone));
+
+  // Col 3: Outcome or reason why not developed + next step
+  const reasonCol = element('div', '', 'issue-col issue-col-reason');
+  reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
+  if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
+
+  // Col 4: Activity time & toggle detail chain
+  const actionCol = element('div', '', 'issue-col issue-col-actions');
+  const actIso = item.last_activity || '';
+  const rel = typeof waitedFor === 'function' ? waitedFor(actIso) : null;
+  const fullTime = timestamp(actIso) || '—';
+  const timeSpan = element('span', rel ? `${rel}前` : fullTime, 'muted task-updated-text');
+  if (actIso) timeSpan.dataset.updatedAt = actIso;
+  timeSpan.title = fullTime;
+  const toggleBtn = button(expanded ? '收起链路' : '查看链路', () => onToggle(item.number), 'quiet issue-chain-toggle');
+  toggleBtn.setAttribute('aria-expanded', String(!!expanded));
+  toggleBtn.setAttribute('aria-label', `${expanded ? '收起' : '查看'} Issue #${item.number} 的处理链路`);
+  toggleBtn.dataset.issueToggle = String(item.number);
+  actionCol.append(timeSpan, toggleBtn);
+
+  row.append(infoCol, statusCol, reasonCol, actionCol);
+
+  if (expanded) {
+    if (loading) {
+      const box = element('div', '', 'issue-chain-panel');
+      box.append(element('p', '正在读取该 Issue 的决策与任务链路…', 'muted'));
+      row.append(box);
+    } else if (err) {
+      const box = element('div', '', 'issue-chain-panel');
+      const alertP = element('p', `链路读取失败：${readErrorText(err)}`, 'view-error');
+      alertP.setAttribute('role', 'alert');
+      box.append(alertP);
+      row.append(box);
+    } else if (detail) {
+      row.append(renderIssueChainPanel(detail, item.repository_id, item.number));
+    }
+  }
+  return row;
+}
+
+function renderWorkbenchPrRow(item, { expanded, detail, loading, err, onToggle }) {
+  const row = element('article', '', 'workbench-issue-row workbench-pr-row' + (expanded ? ' is-expanded' : ''));
+  row.dataset.prNumber = String(item.number);
+  row.dataset.prStatus = item.status;
+
+  // Col 1: PR number, title, GitHub link, Bot PR / source Issue / CI badges
+  const infoCol = element('div', '', 'issue-col issue-col-info');
+  const headLine = element('div', '', 'issue-title-line');
+  const numSpan = element('strong', `#${item.number}`, 'issue-num-tag');
+  const titleSpan = element('span', item.title || `PR #${item.number}`, 'issue-title-text');
+  titleSpan.title = item.title || `PR #${item.number}`;
+  headLine.append(numSpan, titleSpan);
+  if (item.url) {
+    const gh = link(item.url, '↗', 'issue-gh-link');
+    gh.setAttribute('aria-label', `在 GitHub 打开 PR #${item.number}`);
+    gh.title = '在 GitHub 打开';
+    headLine.append(gh);
+  }
+  infoCol.append(headLine);
+  const sub = element('div', '', 'issue-row-sub');
+  if (item.high_risk_stale) {
+    const hrBadge = badge(`高风险滞留 >${item.high_risk_sla_hours || 24}h (${item.age_hours ?? ''}h)`, 'danger');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  } else if (item.is_high_risk) {
+    const hrBadge = badge('高风险', 'warning');
+    if (Array.isArray(item.high_risk_reasons) && item.high_risk_reasons.length) hrBadge.title = item.high_risk_reasons.join('；');
+    sub.append(hrBadge);
+  }
+  if (item.has_conflict) sub.append(badge('有合并冲突', 'danger'));
+  if (item.reverted_by_pr_number) sub.append(badge(`已被 #${item.reverted_by_pr_number} 回滚`, 'danger'));
+  if (item.is_bot_pr) sub.append(badge('Bot PR', 'info'));
+  if (item.workflows_touched) sub.append(badge('含 CI 改动', 'warning'));
+  if (Number.isSafeInteger(item.diff_files_count)) sub.append(badge(`改 ${item.diff_files_count} 文件`, ''));
+  if (item.bot_pr?.source_issue_number) {
+    const srcText = `← Issue #${item.bot_pr.source_issue_number}`;
+    const srcNode = item.bot_pr.source_issue_url ? link(item.bot_pr.source_issue_url, srcText, 'issue-pr-link') : element('span', srcText, 'issue-pr-link');
+    sub.append(srcNode);
+  }
+  if (item.draft) sub.append(badge('草稿', ''));
+  if (item.github_state === 'closed') sub.append(badge('已关闭', ''));
+  if (item.checks && item.checks.total > 0) {
+    const c = item.checks;
+    const cls = c.failed > 0 ? 'check-pill-fail' : c.running > 0 ? 'check-pill-running' : 'check-pill-pass';
+    const txt = c.failed > 0 ? `CI ${c.failed} 失败` : c.running > 0 ? 'CI 运行中' : `CI ${c.passed}/${c.total} ✓`;
+    const pill = element('span', txt, `task-check-pill ${cls}`);
+    if (c.failed > 0 && Array.isArray(c.failed_names) && c.failed_names.length) pill.title = `失败检查：${c.failed_names.join('、')}`;
+    sub.append(pill);
+  }
+  if (sub.childElementCount) infoCol.append(sub);
+
+  // Col 2: PR status badge
+  const statusCol = element('div', '', 'issue-col issue-col-status');
+  const [stLabel, stTone] = prStatusMeta[item.status] || [item.status, ''];
+  statusCol.append(badge(stLabel, stTone));
+
+  // Col 3: Reason + next step
+  const reasonCol = element('div', '', 'issue-col issue-col-reason');
+  reasonCol.append(element('p', item.reason || '—', 'issue-reason-text'));
+  if (item.next_step) reasonCol.append(element('p', `下一步：${item.next_step}`, 'muted issue-next-step'));
+
+  // Col 4: Activity time & toggle detail chain
+  const actionCol = element('div', '', 'issue-col issue-col-actions');
+  const actIso = item.last_activity || '';
+  const rel = typeof waitedFor === 'function' ? waitedFor(actIso) : null;
+  const fullTime = timestamp(actIso) || '—';
+  const timeSpan = element('span', rel ? `${rel}前` : fullTime, 'muted task-updated-text');
+  if (actIso) timeSpan.dataset.updatedAt = actIso;
+  timeSpan.title = fullTime;
+  const toggleBtn = button(expanded ? '收起链路' : '查看链路', () => onToggle(item.number), 'quiet issue-chain-toggle');
+  toggleBtn.setAttribute('aria-expanded', String(!!expanded));
+  toggleBtn.setAttribute('aria-label', `${expanded ? '收起' : '查看'} PR #${item.number} 的处理链路`);
+  toggleBtn.dataset.prToggle = String(item.number);
+  actionCol.append(timeSpan, toggleBtn);
+
+  row.append(infoCol, statusCol, reasonCol, actionCol);
+
+  if (expanded) {
+    if (loading) {
+      const box = element('div', '', 'issue-chain-panel');
+      box.append(element('p', '正在读取该 PR 的决策与任务链路…', 'muted'));
+      row.append(box);
+    } else if (err) {
+      const box = element('div', '', 'issue-chain-panel');
+      const alertP = element('p', `链路读取失败：${readErrorText(err)}`, 'view-error');
+      alertP.setAttribute('role', 'alert');
+      box.append(alertP);
+      row.append(box);
+    } else if (detail) {
+      row.append(renderIssueChainPanel(detail, item.repository_id, item.number));
+    }
+  }
+  return row;
+}

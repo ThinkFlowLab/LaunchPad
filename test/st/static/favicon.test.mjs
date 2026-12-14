@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync, readFileSync } from 'node:fs';
+import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 import { harness } from '../../fixtures/helpers.mjs';
 
 test('the console serves a favicon without a 404', async (t) => {
@@ -19,7 +20,7 @@ test('the console serves a favicon without a 404', async (t) => {
 });
 
 test('console eyebrows are complete Chinese phrases, not English labels', () => {
-  const sources = ['static/shell.js', 'static/workspace.js', 'static/task-create.js'].map(path => readFileSync(path, 'utf8')).join('\n');
+  const sources = ['static/shell.js', 'static/workspace.js', 'static/task-create.js'].map(readConsoleScriptSync).join('\n');
   const dictionary = readFileSync('static/i18n.js', 'utf8');
   for (const label of ['NEEDS ATTENTION', 'PROJECT OVERVIEW', 'NEW TASK']) assert.equal(sources.includes(label), false, label);
   assert.match(sources, /element\('p', '需要关注', 'eyebrow'\)/);

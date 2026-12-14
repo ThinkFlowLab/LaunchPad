@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { readConsoleScriptSync } from '../../../dist/console/modules.js';
 
-const workspaceSrc = readFileSync(new URL('../../../static/workspace.js', import.meta.url), 'utf8');
+const workspaceSrc = readConsoleScriptSync(fileURLToPath(new URL('../../../static/workspace.js', import.meta.url)));
 const workbenchSrc = readFileSync(new URL('../../../static/workbench.js', import.meta.url), 'utf8');
 const indexHtml = readFileSync(new URL('../../../static/index.html', import.meta.url), 'utf8');
 const assetsSrc = readFileSync(new URL('../../../src/console/assets.ts', import.meta.url), 'utf8');
