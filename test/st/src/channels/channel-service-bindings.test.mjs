@@ -376,7 +376,7 @@ test('group candidates use current Feishu membership without a message and do no
 test('a join-card link resolves only its own pending group and names why it cannot be configured (#21)', async t => {
   const f = await fixture(t), { h, wire } = f;
   const member = await f.member('linked-maintainer', { repository_ids: ['101'] });
-  bindFixture(h, f.id, member.id, 'ou_linked');
+  await bindFixture(h, f.id, member.id, 'ou_linked');
   // The maintainer is in the group, as a Feishu member read would report.
   wire.state.members.push({ member_id_type: 'open_id', member_id: 'ou_linked', tenant_key: 'actor-tenant' });
   // A bot join records the group before any message: the row has an id, not necessarily a name.
@@ -418,7 +418,7 @@ test('a join-card link resolves only its own pending group and names why it cann
   const stranger = await join('oc_stranger', 'cli_other', 'other-tenant', foreign);
   assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'external_binding_required' });
   // Bound identity but no config.write in that connector's organization: name the missing authority instead.
-  bindFixture(h, foreign, member.id, 'ou_linked', 'actor-tenant', 'cli_other');
+  await bindFixture(h, foreign, member.id, 'ou_linked', 'actor-tenant', 'cli_other');
   assert.deepEqual((await member.client(candidates + '?chat=' + stranger)).value, { error: 'capability_forbidden' });
   // The linked group still saves through the normal route once the reader qualifies.
   const saved = await member.client('/api/channels/chats/' + linked + '/service-binding', 'PUT', {
