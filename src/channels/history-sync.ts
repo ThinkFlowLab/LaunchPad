@@ -10,10 +10,13 @@ import { channelAll } from './repo.js';
 export class ChannelHistorySync {
   private busy = false;
   private stopped = false;
+  private lastRetentionCheckAt = -Infinity;
   /** `found` sees every message of a page in the page's transaction, so a message the live path lost is picked up (#1399). */
   constructor(readonly store: Store, readonly ledger: ChannelLedger, readonly adapter: (connector: Row, guard: () => void) => FeishuAdapter,
     readonly sourceGuard: (chat: Row) => void | Promise<void> = () => {}, readonly found: (chat: Row, message: StoredMessage) => void | Promise<void> = () => {}) {}
   close(): void { this.stopped = true; }
+  /** Forces the next tick to re-evaluate per-chat retention rules immediately (e.g. after retention_days changes). */
+  resetRetentionCheck(): void { this.lastRetentionCheckAt = -Infinity; }
   /** Claims a due job with an expiring lease: of two workers racing for one job, one gets it (UPDATE … RETURNING). */
   private async claim(id: string, now: number): Promise<Row | undefined> {
     return (await channelRun(this.store, `UPDATE channel_sync_jobs SET state='running',lease_token=?,lease_until=?,updated_at=?
@@ -23,11 +26,17 @@ export class ChannelHistorySync {
     if (this.busy || this.stopped) return;
     this.busy = true;
     try {
-      for (const chat of (await channelAll(this.store, 'SELECT * FROM channel_chats WHERE retention_days IS NOT NULL'))) {
-        const before = Math.floor(now / 86400000) * 86400000 - chat.retention_days * 86400000;
-        // Another control plane, or a change to the chat, may move its revision first: the next tick reads the chat again.
-        if (before > chat.retained_after) await this.ledger.cleanup(chat.id, before, chat.revision)
-          .catch(error => { if (!(error instanceof HttpError && error.code === 'channel_revision_conflict')) throw error; });
+      const retentionDue = !Number.isFinite(this.lastRetentionCheckAt)
+        || Math.abs(now - this.lastRetentionCheckAt) >= 60_000
+        || Math.floor(now / 86400000) !== Math.floor(this.lastRetentionCheckAt / 86400000);
+      if (retentionDue) {
+        this.lastRetentionCheckAt = now;
+        for (const chat of (await channelAll(this.store, 'SELECT * FROM channel_chats WHERE retention_days IS NOT NULL'))) {
+          const before = Math.floor(now / 86400000) * 86400000 - chat.retention_days * 86400000;
+          // Another control plane, or a change to the chat, may move its revision first: the next tick reads the chat again.
+          if (before > chat.retained_after) await this.ledger.cleanup(chat.id, before, chat.revision)
+            .catch(error => { if (!(error instanceof HttpError && error.code === 'channel_revision_conflict')) throw error; });
+        }
       }
       const jobs = (await channelAll(this.store, `SELECT j.id FROM channel_sync_jobs j JOIN channel_chats h ON h.id=j.chat_id
         JOIN channel_connectors c ON c.id=h.connector_id WHERE h.state='active' AND c.enabled=1 AND c.app_id=h.app_id

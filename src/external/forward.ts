@@ -22,17 +22,22 @@ export async function enqueueForwards(store:Store,repositoryId:string,event:stri
     count+=(await sql`INSERT INTO external_deliveries (id,subscription_id,repository_id,source_id,version,created_at)
       VALUES (${randomId()},${sub.id},${repositoryId},${sourceId},${sub.version},now()) ON CONFLICT DO NOTHING`).count;
   }
+  if(count>0)await store.notifications.notify('external_forward');
   return count;
 }
 export class Forwarder{
-  private timer?:ReturnType<typeof setInterval>;private active=new Map<string,Promise<void>>();private closing=false;
+  private timer?:ReturnType<typeof setInterval>;private retryTimer?:ReturnType<typeof setTimeout>;private unlisten?:()=>Promise<void>;
+  private active=new Map<string,Promise<void>>();private closing=false;
   private recovered:Promise<unknown>=Promise.resolve();private ticking:Promise<void>|null=null;
   constructor(readonly store:Store,readonly privateHosts:string[]=[],readonly sender=sendWebhook){}
   start(){
     // A forward left 'sending' by a stopped process is sent again.
     this.recovered=this.store.pg.sql`UPDATE external_deliveries SET state='retry',next_at=0 WHERE state='sending'`
       .catch(error=>console.error('[forward] recovery failed:',error));
-    this.timer=setInterval(()=>void this.tick(),1000);this.timer.unref?.();void this.tick();
+    void this.store.notifications.listen('external_forward',()=>void this.tick(),()=>void this.tick())
+      .then(unlisten=>{if(this.closing)void unlisten().catch(()=>{});else this.unlisten=unlisten;})
+      .catch(()=>{});
+    this.timer=setInterval(()=>void this.tick(),5000);this.timer.unref?.();void this.tick();
   }
   /** Starts the oldest due forward of each subscription that has none in flight; one tick at a time. */
   tick():Promise<void>{
@@ -51,17 +56,17 @@ export class Forwarder{
       }
     })().catch(error=>console.error('[forward] tick failed:',error)).finally(()=>{this.ticking=null;});
   }
-  async close(){this.closing=true;if(this.timer)clearInterval(this.timer);await this.ticking;await Promise.allSettled(this.active.values());}
+  async close(){this.closing=true;if(this.timer)clearInterval(this.timer);if(this.retryTimer)clearTimeout(this.retryTimer);const unlisten=this.unlisten;this.unlisten=undefined;if(unlisten)void unlisten().catch(()=>{});await this.ticking;await Promise.allSettled(this.active.values());}
   async deliver(row:Row){
     const sql=this.store.pg.sql;
     const [sub]=await sql`SELECT s.* FROM external_subscriptions s JOIN external_clients c ON c.id=s.client_id JOIN policies p ON p.repository_id=s.repository_id
       WHERE s.id=${row.subscription_id} AND s.enabled=1 AND c.enabled=1 AND p.enabled=1`;
-    if(!sub||sub.version!==Number(row.version)){await sql`UPDATE external_deliveries SET state='cancelled',error='subscription_changed' WHERE id=${row.id}`;return;}
+    if(!sub||sub.version!==Number(row.version)){await sql`UPDATE external_deliveries SET state='cancelled',error='subscription_changed' WHERE id=${row.id} AND state IN ('pending','retry')`;return;}
     const found=await readDelivery(sql,String(row.source_id)),source=found&&found.status==='accepted'&&!Number(found.duplicate)?found:undefined;
     // The body is read before the delivery is claimed: one whose file is gone or damaged is as unavailable as a missing
     // row; one that could not be read for want of descriptors stays unclaimed and is tried again on a later tick.
     let received:Buffer|null=null;if(source){try{received=deliveryBody(this.store,source);}catch(error){if(transientBodyError(error))return;if(!(error instanceof DeliveryBodyError))throw error;}}
-    if(!source||!received){await sql`UPDATE external_deliveries SET state='failed',error='source_unavailable' WHERE id=${row.id}`;return;}
+    if(!source||!received){await sql`UPDATE external_deliveries SET state='failed',error='source_unavailable' WHERE id=${row.id} AND state IN ('pending','retry')`;return;}
     const claimed=await sql`UPDATE external_deliveries SET state='sending',attempts=attempts+1 WHERE id=${row.id} AND state IN ('pending','retry')`;if(!claimed.count)return;
     // The subscriber receives the accepted body, which is the same body the console shows: a credential-named field is
     // replaced before it leaves the server, exactly as the console exit does, and no other field is touched (#238, #357).
@@ -71,7 +76,13 @@ export class Forwarder{
     let status=0,error:string|null=null,blocked=false;
     try{status=await this.sender(String(sub.url),body,{'Content-Type':'application/json','X-Bot-Delivery':String(row.id),'X-Bot-Event':String(source.event),'X-Bot-Signature-256':signature},this.privateHosts);}catch(cause){blocked=cause instanceof HttpError;error=blocked?(cause as HttpError).code:'forward_unavailable';}
     const attempts=Number(row.attempts)+1,success=status>=200&&status<300,retry=!success&&!blocked&&attempts<5&&(status===0||status===408||status===429||status>=500);
-    await sql`UPDATE external_deliveries SET state=${success?'succeeded':retry?'retry':'failed'},next_at=${Date.now()+Math.min(300000,1000*2**attempts)},
+    const retryDelay=Math.min(300000,1000*2**attempts);
+    await sql`UPDATE external_deliveries SET state=${success?'succeeded':retry?'retry':'failed'},next_at=${Date.now()+retryDelay},
       http_status=${status||null},error=${success?null:error||'receiver_http_'+status} WHERE id=${row.id}`;
+    if(retry&&!this.closing&&this.timer&&retryDelay<5000){
+      if(this.retryTimer)clearTimeout(this.retryTimer);
+      this.retryTimer=setTimeout(()=>{this.retryTimer=undefined;void this.tick();},retryDelay);
+      this.retryTimer.unref?.();
+    }
   }
 }

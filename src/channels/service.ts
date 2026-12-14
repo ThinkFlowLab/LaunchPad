@@ -39,7 +39,7 @@ import { chatProfile } from './profiles.js';
 import { isPaused, safeShutdown } from '../maintenance/safe-shutdown.js';
 import { buildServiceTaskCallbackRequest, formatTaskResultCardText, isNonRetryableAssistantError, MAX_SERVICE_TASK_CALLBACK_ATTEMPTS, type ServiceTaskSourceRef } from './task-results.js';
 import { credentialView } from '../core/credential-view.js';
-import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources } from './repo.js';
+import { channelAll, channelCredentialRows, channelGet, channelRun, channelSourcesChanged, channelTransaction, loadChannelCredentials, onChannelSources, onChannelSyncWork, onChannelWork } from './repo.js';
 
 const errorCode = (error: unknown) => error instanceof HttpError || error instanceof TaskError ? error.code : 'channel_processing_failed';
 const privateMessageText = (content: string) => content.length > 14000 ? content.slice(0, 14000)
@@ -125,6 +125,14 @@ export class ChannelService {
   private lastSyncTick = 0;
   private nextCatchUp = 0;
   private nextTopicSummaryScan = 0;
+  private nextHistorySyncTick = 0;
+  private nextEmployeeTick = 0;
+  private lastWorkAt = Date.now();
+  private lastSourcesProbeAt = 0;
+  private lastBusyReactionAt = 0;
+  private idleStep = 0;
+  private nextPollAt = 0;
+  private started = false;
   private busy = false;
   private stopped = false;
   // The guard view: every connection and the chats that are not active, for the synchronous source guards (`connector`,
@@ -137,6 +145,11 @@ export class ChannelService {
   private sourcesLoaded?: Promise<void>;
   private sourcesFollowing?: Promise<void>;
   private readonly unfollowSources: () => void;
+  private readonly unfollowWork: () => void;
+  private readonly unfollowSyncWork: () => void;
+  private unfollowResume?: () => void;
+  private unlistenWork?: () => Promise<void>;
+  private unlistenSources?: () => Promise<void>;
   constructor(readonly store: Store, readonly management: ManagementAgent, readonly options: ChannelOptions = {}) {
     this.clock = options.clock ?? (() => Date.now());
     // A write in this process that changes a connection or a chat's state reloads the guard view before the writer goes on.
@@ -145,6 +158,11 @@ export class ChannelService {
       await this.sources();
       const seen = String((await channelGet(this.store, `SELECT ${sourcesFingerprint} AS seen`))!.seen);
       if (seen !== this.sourcesSeen) await this.loadSources(seen);
+    });
+    this.unfollowWork = onChannelWork(store, () => this.wake());
+    this.unfollowSyncWork = onChannelSyncWork(store, () => {
+      this.historySync.resetRetentionCheck();
+      this.nextHistorySyncTick = 0;
     });
     this.bindings = new ChannelBindings(store, e => this.sourceNow(e));
     this.ledger = new ChannelLedger(store);
@@ -358,11 +376,37 @@ export class ChannelService {
       await this.ledger.resync(chat.id);
     }
     if (this.stopped) return;
-    this.timer = setInterval(() => { void this.tick(); }, 100); this.timer.unref();
+    this.started = true;
+    this.lastWorkAt = Date.now();
+    this.idleStep = 0;
+    this.nextPollAt = 0;
+    this.unfollowResume = safeShutdown.onResume(() => this.wake());
+    void this.store.notifications.listen('channel_work', () => this.wake(), () => this.wake()).then(unlisten => {
+      if (this.stopped) void unlisten().catch(() => {});
+      else this.unlistenWork = unlisten;
+    }).catch(() => {});
+    void this.store.notifications.listen('channel_sources', () => { void this.followSources().catch(() => {}); }, () => { void this.followSources().catch(() => {}); }).then(unlisten => {
+      if (this.stopped) void unlisten().catch(() => {});
+      else this.unlistenSources = unlisten;
+    }).catch(() => {});
+    this.timer = setInterval(() => this.onTimerTick(), 100); this.timer.unref();
     // The resync above covers start-up, so the first periodic catch-up is a full period away.
     this.lastSyncTick = Date.now(); this.nextCatchUp = this.lastSyncTick + catchUpEvery;
     this.nextTopicSummaryScan = this.lastSyncTick + topicSummaryScanEvery;
     this.syncTimer = setInterval(() => this.syncTick(), 1000); this.syncTimer.unref();
+  }
+  /** Checks whether the adaptive idle backoff window has elapsed before running a background database probe. */
+  private onTimerTick(): void {
+    if (this.stopped || !this.started) return;
+    if (Date.now() < this.nextPollAt) return;
+    void this.tick();
+  }
+  /** Resets idle backoff after a local or cross-process channel write so the next 100 ms interval probes immediately. */
+  wake(): void {
+    if (this.stopped || !this.started) return;
+    this.lastWorkAt = Date.now();
+    this.idleStep = 0;
+    this.nextPollAt = 0;
   }
   /** The one-second background work. A tick that runs late shows the event loop was blocked, and live events may be lost. */
   syncTick(now = Date.now()): void {
@@ -376,8 +420,14 @@ export class ChannelService {
       this.nextTopicSummaryScan = now + topicSummaryScanEvery;
       void this.topicSummaries.tick(now).catch(() => {});
     }
-    void this.historySync.tick().catch(() => {});
-    void this.employees.tick().catch(() => {});
+    if (now >= this.nextHistorySyncTick) {
+      this.nextHistorySyncTick = now + 5_000;
+      void this.historySync.tick().catch(() => {});
+    }
+    if (now >= this.nextEmployeeTick) {
+      this.nextEmployeeTick = now + 15_000;
+      void this.employees.tick().catch(() => {});
+    }
     void this.schedules.tick().catch(() => {});
     if (now - this.lastCardPrune > 3600_000) { this.lastCardPrune = now; void this.cards.prune().catch(() => {}); }
   }
@@ -420,7 +470,14 @@ export class ChannelService {
     }
     console.warn(`[channels] missed message ${message.message_id} in chat ${chat.id} recovered by history sync ${Math.round(age / 1000)} s after it was sent: ${fresh ? 'answering it late' : 'too old to answer'}`);
   }
-  close(): void { this.stopped = true; this.unfollowSources(); this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close(); clearInterval(this.timer); clearInterval(this.syncTimer); }
+  close(): void {
+    this.stopped = true;
+    this.unfollowSources(); this.unfollowWork(); this.unfollowSyncWork(); this.unfollowResume?.();
+    void this.unlistenWork?.().catch(() => {}); void this.unlistenSources?.().catch(() => {});
+    this.topicSummaries.close(); this.schedules.close(); this.reactions.close(); this.serviceSessions.stop(); this.historySync.close(); this.employees.close();
+    clearInterval(this.timer);
+    clearInterval(this.syncTimer);
+  }
   async drain():Promise<void>{await Promise.allSettled([...this.business.values(),...this.taskResultRuns.values(),this.resultHistoryWrites,this.topicSummaries.drain(),this.reactions.drain(),this.schedules.drain()]);}
   /** Console readers of a chat's local history: platform managers, its binding's managers, the personal owner or a legacy maintainer. */
   async authorizeHistory(actor:ActorContext,id:string):Promise<void>{
@@ -1691,21 +1748,36 @@ export class ChannelService {
   }
   async tick(): Promise<void> {
     if (this.stopped) return;
-    // Reactions check their messages' sources against the guard view: the first tick reads it before they run.
-    void this.sources().then(() => this.reactions.tick()).catch(() => {});
-    if (this.busy) { void this.followSources().catch(() => {}); return; }
+    if (this.busy) {
+      const now = Date.now();
+      if (now - this.lastBusyReactionAt >= 250) {
+        this.lastBusyReactionAt = now;
+        void this.sources().then(() => this.reactions.tick()).catch(() => {});
+      }
+      if (!this.started || now - this.lastSourcesProbeAt >= 5000) {
+        this.lastSourcesProbeAt = now;
+        void this.followSources().catch(() => {});
+      }
+      return;
+    }
     this.busy = true;
     try {
       await this.sources();
-      // One round trip finds the tick's work: the next waiting events, whether a message is due to be sent, whether a task
-      // result is unsettled, and whether the guard view changed. An idle tick reads nothing else.
+      const now = Date.now();
+      // Local writes reload via onChannelSources and cross-process writes notify channel_sources; periodic hashing is a 5 s safety net.
+      const checkSources = !this.started || !this.sourcesSeen || now - this.lastSourcesProbeAt >= 5000;
+      if (checkSources) this.lastSourcesProbeAt = now;
+      // One round trip finds the tick's work: waiting inbox events, due outbox messages, due reactions, unsettled task
+      // results, and (periodically) whether the guard view changed. An idle tick reads nothing else.
       const [probe] = await this.store.pg.sql.unsafe(`SELECT
         (SELECT coalesce(json_agg(i ORDER BY i.created_at, i.seq), '[]') FROM (SELECT * FROM channel_inbox
           WHERE state IN ('queued','submitted') ORDER BY created_at, seq LIMIT 50) i) AS inbox,
         EXISTS(SELECT 1 FROM channel_outbox WHERE state IN ('queued','retry','sending') AND next_attempt<=$1) AS outbox,
+        EXISTS(SELECT 1 FROM channel_reactions WHERE state IN ('pending','adding','active','removing') AND next_attempt<=$1) AS reactions,
         coalesce((SELECT max(id) FROM channel_task_results)>(SELECT sequence FROM channel_result_cursor WHERE id=1), false) AS results,
-        ${sourcesFingerprint} AS sources`, [Date.now()] as never) as unknown as { inbox: Row[] | string; outbox: boolean; results: boolean; sources: string }[];
-      if (probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
+        ${checkSources ? sourcesFingerprint : 'NULL::text'} AS sources`, [now] as never) as unknown as { inbox: Row[] | string; outbox: boolean; reactions: boolean; results: boolean; sources: string | null }[];
+      if (checkSources && probe!.sources !== null && probe!.sources !== this.sourcesSeen) await this.loadSources(probe!.sources);
+      if (probe!.reactions) void this.reactions.tick().catch(() => {});
       const inbox = (typeof probe!.inbox === 'string' ? JSON.parse(probe!.inbox) as Row[] : probe!.inbox).map(({ seq: _, ...row }) => row as Row);
       let handled = false;
       for (const row of inbox) {
@@ -1775,11 +1847,30 @@ export class ChannelService {
       if (this.stopped) return;
       // A tick that handled events reads the cursor again; an idle one has the probe's answer.
       if (handled) await this.processTaskResults(); else if (probe!.results) await this.processTaskResults(true);
+      if (handled && !probe!.reactions) void this.reactions.tick().catch(() => {});
       await this.resultHistoryWrites;
+      const active = inbox.length > 0 || probe!.outbox || probe!.reactions || probe!.results || handled
+        || this.business.size > 0 || this.taskResultRuns.size > 0 || this.reactions.hasActive();
+      if (active) {
+        this.lastWorkAt = Date.now();
+        this.idleStep = 0;
+        this.nextPollAt = 0;
+      } else if (this.started && !this.stopped) {
+        const idleDelays = [100, 250, 500, 1000, 2000];
+        if (Date.now() - this.lastWorkAt < 3000) {
+          this.idleStep = 0;
+          this.nextPollAt = 0;
+        } else {
+          this.idleStep = Math.min(this.idleStep + 1, idleDelays.length - 1);
+          this.nextPollAt = Date.now() + idleDelays[this.idleStep]!;
+        }
+      }
     } catch (error) {
       // A tick that a close overtook between its awaits finds the store closed: nothing is left to do.
       if (!this.stopped) throw error;
-    } finally { this.busy = false; }
+    } finally {
+      this.busy = false;
+    }
   }
   /**
    * Takes one due outbox row for sending, or undefined when another sender has it. The row's next_attempt is its lease

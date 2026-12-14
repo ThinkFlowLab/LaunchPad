@@ -19,6 +19,29 @@ export const channelTables = ['channel_credentials', 'channel_connectors', 'chan
 const known = new Set(channelTables);
 
 const writeTarget = /^\s*(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+([A-Za-z_]+)/i;
+const insertWrite = /^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+/i;
+const workTables = new Set(['channel_inbox', 'channel_outbox', 'channel_reactions', 'channel_task_results']);
+const workListeners = new WeakMap<Store, Set<() => void>>();
+const syncWorkListeners = new WeakMap<Store, Set<() => void>>();
+export function onChannelWork(store: Store, listener: () => void): () => void {
+  let listeners = workListeners.get(store);
+  if (!listeners) workListeners.set(store, listeners = new Set());
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+export function onChannelSyncWork(store: Store, listener: () => void): () => void {
+  let listeners = syncWorkListeners.get(store);
+  if (!listeners) syncWorkListeners.set(store, listeners = new Set());
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function notifyListeners(store: Store, registry: WeakMap<Store, Set<() => void>>): Promise<void> {
+  const listeners = registry.get(store);
+  if (!listeners?.size) return Promise.resolve();
+  return store.pg.afterCommitGather(listeners, () => null, () => {}, () => {
+    for (const listener of [...listeners]) try { listener(); } catch {}
+  });
+}
 const values = (params: readonly unknown[]) => params.map(value => value === undefined ? null : typeof value === 'bigint' ? value.toString() : value);
 /** Rows in the SQLite shape, without the arrival order (`seq`) that only orders reads, or a joined table's row version. */
 function shaped(rows: readonly Record<string, unknown>[]): Row[] {
@@ -33,6 +56,23 @@ export async function channelRun(store: Store, text: string, ...params: unknown[
   if (!table || !known.has(table)) throw new Error(`not a channel table write: ${text.slice(0, 80)}`);
   const result = await store.pg.sql.unsafe(pgText(text), values(params) as never);
   if (table === 'channel_credentials' && result.count) await loadChannelCredentials(store);
+  if (result.count) {
+    const isInsert = insertWrite.test(text);
+    const queuesWork = workTables.has(table) && (
+      isInsert
+      || (table === 'channel_inbox' && /state\s*=\s*(?:'queued'|'submitted'|\?)/i.test(text))
+      || (table === 'channel_task_results' && /state\s*=\s*'pending'/i.test(text))
+    );
+    if (queuesWork) {
+      await store.notifications.notify('channel_work');
+      await notifyListeners(store, workListeners);
+    }
+    const queuesSync = (table === 'channel_sync_jobs' && (isInsert || /state\s*=\s*(?:'pending'|'retry'|\?)/i.test(text)))
+      || (table === 'channel_chats' && /\bretention_days\s*=/i.test(text));
+    if (queuesSync) {
+      await notifyListeners(store, syncWorkListeners);
+    }
+  }
   return { changes: result.count, rows: shaped(result) };
 }
 /** Runs several writes; each statement is one `channelRun`. */
@@ -68,6 +108,7 @@ export function onChannelSources(store: Store, listener: () => Promise<void>): (
 }
 /** Called by a write that changes a connection or a chat's state; one notice per transaction, after it commits. */
 export async function channelSourcesChanged(store: Store): Promise<void> {
+  await store.notifications.notify('channel_sources');
   const listeners = sourceListeners.get(store);
   if (!listeners?.size) return;
   await store.pg.afterCommitGather(listeners, () => null, () => {}, () => Promise.all([...listeners].map(listener => listener())));

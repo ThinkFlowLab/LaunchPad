@@ -36,27 +36,47 @@ export class Scheduler {
     this.active = this.work().finally(() => { this.active = undefined; }); return this.active;
   }
   private async work(): Promise<void> {
-    await this.produce(); await this.fanout();
-    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimOccurrence(); if (!claim) break; await this.dispatch(claim); }
-    for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimNotification(); if (!claim) break; await this.send(claim); }
+    const now = this.service.clock();
+    // Single non-transactional probe avoids 4 empty BEGIN/COMMIT transactions and advisory locks per idle second.
+    const [probe] = await this.store.pg.sql<{
+      active_runs: boolean; active_schedules: boolean; active_subs: boolean; due_occ: boolean; due_notif: boolean;
+    }[]>`SELECT
+      EXISTS(SELECT 1 FROM schedule_business_runs WHERE state NOT IN ${this.store.pg.sql.unsafe(terminalRunStates)}) AS active_runs,
+      EXISTS(SELECT 1 FROM schedules WHERE state='active') AS active_schedules,
+      EXISTS(SELECT 1 FROM notification_subscriptions WHERE state='active') AS active_subs,
+      EXISTS(SELECT 1 FROM schedule_occurrences WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='running' AND lease_until<=${now})) AS due_occ,
+      EXISTS(SELECT 1 FROM notification_outbox WHERE (state IN ('pending','retry') AND next_attempt<=${now}) OR (state='sending' AND lease_until<=${now})) AS due_notif`;
+    const activeRuns = !!probe?.active_runs, activeSchedules = !!probe?.active_schedules, activeSubs = !!probe?.active_subs;
+    if (activeRuns || activeSchedules) await this.produce(activeRuns, activeSchedules);
+    if (activeSubs) await this.fanout();
+    let dispatched = false;
+    if (probe?.due_occ || activeSchedules) {
+      for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimOccurrence(); if (!claim) break; dispatched = true; await this.dispatch(claim); }
+    }
+    if (probe?.due_notif || activeSubs || activeRuns || activeSchedules || dispatched) {
+      for (let i = 0; i < 20 && !this.stopped; i++) { const claim = await this.claimNotification(); if (!claim) break; await this.send(claim); }
+    }
   }
   /**
    * Ends business runs past their runtime budget, then makes the due occurrence of each active plan and moves its due
    * time. A plan another control plane is producing (its row locked) is left to that one; the occurrence's logical key is
    * unique besides, so a replayed tick never makes a second one.
    */
-  async produce(): Promise<void> {
+  async produce(checkRuns = true, checkSchedules = true): Promise<void> {
     const now = this.service.clock();
-    await this.store.pg.transaction(async sql => {
-      for (const row of await sql`SELECT o.* FROM schedule_occurrences o JOIN schedule_business_runs b ON b.occurrence_id=o.id
-          WHERE b.state NOT IN ${sql.unsafe(terminalRunStates)} FOR UPDATE OF o SKIP LOCKED`) {
-        const plan = JSON.parse(row.snapshot).plan as Plan;
-        if (now - row.started_at >= Math.min(...(await budgetScopes(sql, row, plan)).map(s => s.limits.runtime_ms))) {
-          await sql`UPDATE schedule_business_runs SET state='budget_exhausted' WHERE occurrence_id=${row.id}`;
-          await this.finishOccurrence(sql, row, 'budget_exhausted', 'runtime_budget_exhausted');
+    if (checkRuns) {
+      await this.store.pg.transaction(async sql => {
+        for (const row of await sql`SELECT o.* FROM schedule_occurrences o JOIN schedule_business_runs b ON b.occurrence_id=o.id
+            WHERE b.state NOT IN ${sql.unsafe(terminalRunStates)} FOR UPDATE OF o SKIP LOCKED`) {
+          const plan = JSON.parse(row.snapshot).plan as Plan;
+          if (now - row.started_at >= Math.min(...(await budgetScopes(sql, row, plan)).map(s => s.limits.runtime_ms))) {
+            await sql`UPDATE schedule_business_runs SET state='budget_exhausted' WHERE occurrence_id=${row.id}`;
+            await this.finishOccurrence(sql, row, 'budget_exhausted', 'runtime_budget_exhausted');
+          }
         }
-      }
-    });
+      });
+    }
+    if (!checkSchedules) return;
     // Check active plans even before their next due time so revocation is observable promptly; one plan per transaction.
     // What each plan's project allows is read once for all of them; a plan's own transaction then holds its row.
     const active = await this.store.pg.sql`SELECT id,project_id FROM schedules WHERE state='active' ORDER BY next_at,id`;

@@ -57,7 +57,7 @@ import { defaultConcurrency } from '../app/settings.js';
 import { continueFinishedReview, resumeFinishedReviews } from '../review/continuation.js';
 import { type GitCache } from './git-cache.js';
 import { covers, projectCeiling, stopAboveCeiling, taskRequiredCeiling } from '../projects/ceiling.js';
-import { resumePermissionWaits } from '../tasks/grants.js';
+import { permissionWaitCode, resumePermissionWaits } from '../tasks/grants.js';
 import { eventAdapterId, eventWork } from '../tasks/event-adapters.js';
 import { Dispatcher } from '../dispatch/worker.js';
 import { managerDecision } from '../dispatch/manager.js';
@@ -239,33 +239,65 @@ export class TaskEngine {
     // started (an embedding that drives tick() itself) has nothing to recover.
     await this.started;
     if (this.closing) return;
-    await resumeParentTasks(this.store, id => this.active.has(id));
-    await resumeCoordinatedTasks(this.store, id => this.active.has(id));
-    await resumeExpiredEventSubscriptions(this.store, id => this.active.has(id));
-    await resumeInstallationWaits(this.store, id => this.active.has(id));
+    const tickNowMs = Date.now(), tickNowDate = new Date(tickNowMs);
+    // One round trip checks every idle task queue and wake condition; only matching branches query further.
+    const [probe] = await this.store.pg.sql<{
+      parent_waits: boolean; coord_waits: boolean; event_waits: boolean; install_waits: boolean;
+      perm_waits: boolean; merges: boolean; replans: boolean; progress: boolean; due_tasks: boolean;
+    }[]>`SELECT
+      EXISTS(SELECT 1 FROM tasks t JOIN task_child_waits w ON w.parent_id=t.id
+        WHERE t.status='waiting_coordination' AND t.error_code='task_children_pending'
+          AND EXISTS(SELECT 1 FROM task_child_events e WHERE e.parent_id=t.id AND e.id>w.after_event_id)) AS parent_waits,
+      EXISTS(SELECT 1 FROM tasks WHERE status='waiting_coordination' AND coalesce(error_code,'')<>'task_children_pending') AS coord_waits,
+      (EXISTS(SELECT 1 FROM event_subscriptions WHERE state='active' AND timeout_at<=${tickNowMs})
+        OR EXISTS(SELECT 1 FROM tasks t WHERE t.status='waiting_event'
+          AND NOT EXISTS(SELECT 1 FROM event_subscriptions s WHERE s.task_id=t.id AND s.state='active'))) AS event_waits,
+      EXISTS(SELECT 1 FROM tasks WHERE kind=ANY(${engineKindList}) AND status='waiting_permission' AND error_code=${installationWait}) AS install_waits,
+      EXISTS(SELECT 1 FROM task_permission_waits w JOIN tasks t ON t.id=w.task_id
+        WHERE w.resumed_at IS NULL AND t.status='waiting_permission' AND t.error_code=${permissionWaitCode}) AS perm_waits,
+      EXISTS(SELECT 1 FROM task_merge_requests m JOIN tasks t ON t.id=m.task_id
+        WHERE m.state IN ('waiting','queued','cancelling') AND m.next_run_at<=now()
+          AND (m.state='cancelling' OR t.status IN ('pr_opened','completed'))) AS merges,
+      EXISTS(SELECT 1 FROM tasks WHERE kind=ANY(${engineKindList}) AND status='needs_replan'
+        AND error_code NOT IN ('development_not_approved','actions_development_not_approved')) AS replans,
+      EXISTS(SELECT 1 FROM issue_development_progress p JOIN tasks t ON t.id=p.task_id
+        WHERE p.final=0 AND p.next_at<=${tickNowMs} AND (p.pending=1 OR p.settled_status IS NULL OR p.settled_status<>t.status)) AS progress,
+      EXISTS(SELECT 1 FROM tasks WHERE kind=ANY(${engineKindList})
+        AND status IN ('queued','retry_wait','waiting_configuration','waiting_environment','waiting_pr_head')
+        AND next_run_at<=${tickNowDate}) AS due_tasks`;
+    let wokeAny = false;
+    if (probe?.parent_waits) { await resumeParentTasks(this.store, id => this.active.has(id)); wokeAny = true; }
+    if (probe?.coord_waits) { await resumeCoordinatedTasks(this.store, id => this.active.has(id)); wokeAny = true; }
+    if (probe?.event_waits) { await resumeExpiredEventSubscriptions(this.store, id => this.active.has(id)); wokeAny = true; }
+    if (probe?.install_waits) { await resumeInstallationWaits(this.store, id => this.active.has(id)); wokeAny = true; }
     // Deliveries waiting for a write (#1540) go on once it is held again: no retry needed.
-    await resumePermissionWaits(this.store, id => this.active.has(id));
-    for (const request of oldRows(await this.store.pg.sql`SELECT m.* FROM task_merge_requests m JOIN tasks t ON t.id=m.task_id WHERE m.state IN ('waiting','queued','cancelling')
-      AND m.next_run_at<=now() AND (m.state='cancelling' OR t.status IN ('pr_opened','completed'))`)) {
-      const taskId = String(request.task_id);
-      if (this.active.has(taskId) || this.merging.has(taskId)) continue;
-      await this.store.pg.sql`UPDATE task_merge_requests SET next_run_at=${new Date(Date.now() + 15000)} WHERE task_id=${taskId}`;
-      const work = this.continueMerge(request).finally(() => this.merging.delete(taskId));
-      this.merging.set(taskId, work);
+    if (probe?.perm_waits) { await resumePermissionWaits(this.store, id => this.active.has(id)); wokeAny = true; }
+    if (probe?.merges) {
+      for (const request of oldRows(await this.store.pg.sql`SELECT m.* FROM task_merge_requests m JOIN tasks t ON t.id=m.task_id WHERE m.state IN ('waiting','queued','cancelling')
+        AND m.next_run_at<=now() AND (m.state='cancelling' OR t.status IN ('pr_opened','completed'))`)) {
+        const taskId = String(request.task_id);
+        if (this.active.has(taskId) || this.merging.has(taskId)) continue;
+        await this.store.pg.sql`UPDATE task_merge_requests SET next_run_at=${new Date(Date.now() + 15000)} WHERE task_id=${taskId}`;
+        const work = this.continueMerge(request).finally(() => this.merging.delete(taskId));
+        this.merging.set(taskId, work);
+      }
     }
     // Recoverable parked tasks return facts to the Manager for replanning.
-    for (const parked of oldRows(await this.store.pg.sql`SELECT * FROM tasks WHERE kind=ANY(${engineKindList}) AND status='needs_replan'
-      AND error_code NOT IN ('development_not_approved','actions_development_not_approved')`) as Row[]) {
-      if (this.active.has(parked.id)) continue;
-      const input = taskInput(this.store, parked.input);
-      await this.store.pg.transaction(async () => {
-        if (!await updateTask(this.store, parked.id, { status: 'queued', phase: 'prepare', next_run_at: 0,
-          input: await storedInput(this.store, { ...input, manager_feedback: { code: parked.error_code, detail: 'Legacy parked task: review original records before deciding how to continue. Existing candidates and effects are retained.' } }, parked.repository_id) },
-          sql => sql`status='needs_replan'`)) return;
-        await traceEvent(this.store, parked.id, 'manager_recovery_queued', { previous_status: 'needs_replan', code: parked.error_code }, null, 'framework');
-      });
+    if (probe?.replans) {
+      wokeAny = true;
+      for (const parked of oldRows(await this.store.pg.sql`SELECT * FROM tasks WHERE kind=ANY(${engineKindList}) AND status='needs_replan'
+        AND error_code NOT IN ('development_not_approved','actions_development_not_approved')`) as Row[]) {
+        if (this.active.has(parked.id)) continue;
+        const input = taskInput(this.store, parked.input);
+        await this.store.pg.transaction(async () => {
+          if (!await updateTask(this.store, parked.id, { status: 'queued', phase: 'prepare', next_run_at: 0,
+            input: await storedInput(this.store, { ...input, manager_feedback: { code: parked.error_code, detail: 'Legacy parked task: review original records before deciding how to continue. Existing candidates and effects are retained.' } }, parked.repository_id) },
+            sql => sql`status='needs_replan'`)) return;
+          await traceEvent(this.store, parked.id, 'manager_recovery_queued', { previous_status: 'needs_replan', code: parked.error_code }, null, 'framework');
+        });
+      }
     }
-    this.sweepProgress();
+    if (probe?.progress) this.sweepProgress();
     // Readers add the running interval since active_since themselves (withTaskMetrics, the statistics), so this checkpoint
     // only bounds what a restart loses: the start drops running intervals. It runs every 30 s, and writes only while some
     // task's clock runs.
@@ -282,6 +314,7 @@ export class TaskEngine {
       this.orphanCheckAt = checkpointAt;
       await this.recoverClaims(false);
     }
+    if (!probe?.due_tasks && !wokeAny) return;
     // The due tasks (only their project: claimQueuedTask reads and claims the row itself), then each of their projects'
     // limit in one read: two PostgreSQL reads per tick, whatever the number of projects.
     const tasks = await this.store.pg.sql`SELECT id,repository_id FROM tasks WHERE kind=ANY(${engineKindList}) AND

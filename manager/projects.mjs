@@ -20,7 +20,7 @@ import { FileTree } from './file-tree.mjs';
 import { validNoteId } from '../runner/note-catalog.mjs';
 import { Trajectories, TrajectoryExpiry, inputHeader } from './trajectories.mjs';
 import { DiskGuard } from './disk.mjs';
-import { readSetting, updateSetting, writeSetting } from './settings.mjs';
+import { readSetting, readSettings, updateSetting, writeSetting } from './settings.mjs';
 import { isCleanupCall, validateCall } from './project-runner-calls.mjs';
 import { sanitizeTrajectoryInput, sanitizeTrajectoryResult } from './trajectory-redaction.mjs';
 import { MAX_CLI_CONFIG_BYTES } from '../runner/cli-config.mjs';
@@ -109,6 +109,8 @@ export class Projects {
     this.lastHost = null; this.lastFallback = null;
     // chains: writes that must land in the order they were asked for, one chain per key (serial()).
     this.chains = new Map();
+    // Monotonic counter bumped on local project state/generation mutations so idle check() passes avoid per-project re-reads.
+    this.projectStateVersion = 0;
     mkdirSync(data, { recursive: true, mode: 0o700 });
     this.db = db; this.data = data; this.docker = docker; this.deployment = deployment; this.image = image;
     this.images = new PrecompiledImageBuilder({ docker, db, deployment, logFailure });
@@ -146,20 +148,30 @@ export class Projects {
   async own(repo) { return ownOf(await this.get(repo)); }
   // The resource defaults now in force: the built-in values with the ones saved in the global settings.
   async resourceDefaults() { return { ...builtin, ...(await readSetting(this.db, 'resource_defaults') ?? {}) }; }
-  // The unified global environment defaults shared by project computers and assistant computers.
-  async globalEnvironmentDefaults() {
-    const parsed = await readSetting(this.db, 'computer_defaults_env') ?? {};
+  privateGlobalEnv(parsed) {
+    const raw = parsed && typeof parsed === 'object' ? parsed : {};
     return {
-      egress: typeof parsed.egress === 'boolean' ? parsed.egress : this.egress,
-      packages: normalizePackages(parsed.packages || []),
-      setup_script: typeof parsed.setup_script === 'string' ? parsed.setup_script : '',
-      env: parsed.env && typeof parsed.env === 'object' ? parsed.env : {},
+      egress: typeof raw.egress === 'boolean' ? raw.egress : this.egress,
+      packages: normalizePackages(raw.packages || []),
+      setup_script: typeof raw.setup_script === 'string' ? raw.setup_script : '',
+      env: raw.env && typeof raw.env === 'object' ? raw.env : {},
     };
   }
-  async globalDefaults() { return { ...await this.resourceDefaults(), ...await this.globalEnvironmentDefaults() }; }
+  // The unified global environment defaults shared by project computers and assistant computers.
+  async globalEnvironmentDefaults() {
+    return this.privateGlobalEnv(await readSetting(this.db, 'computer_defaults_env'));
+  }
+  async readDefaultsPair() {
+    const map = await readSettings(this.db, ['resource_defaults', 'computer_defaults_env']);
+    return [
+      { ...builtin, ...(map.resource_defaults ?? {}) },
+      this.privateGlobalEnv(map.computer_defaults_env),
+    ];
+  }
+  async globalDefaults() { const [res, environment] = await this.readDefaultsPair(); return { ...res, ...environment }; }
   /** The effective spec of a project, read now. */
   async spec(repo) {
-    const [project, res, environment] = await Promise.all([this.get(repo), this.resourceDefaults(), this.globalEnvironmentDefaults()]);
+    const [project, [res, environment]] = await Promise.all([this.get(repo), this.readDefaultsPair()]);
     return specOf(ownOf(project), res, environment);
   }
   async currentGlobalImage() { await this.written('global_precompiled_image'); return readSetting(this.db, 'global_precompiled_image'); }
@@ -199,8 +211,10 @@ export class Projects {
     const approved = await this.docker.request('GET', `/images/${encodeURIComponent(this.image)}/json`).catch(() => null);
     if (!approved?.Id) return;
     this.approvedImageId = approved.Id;
-    const stored = await this.currentGlobalImage();
-    const envDefaults = await this.globalEnvironmentDefaults();
+    await this.written('global_precompiled_image');
+    const savedSettings = await readSettings(this.db, ['global_precompiled_image', 'computer_defaults_env']);
+    const stored = savedSettings.global_precompiled_image ?? null;
+    const envDefaults = this.privateGlobalEnv(savedSettings.computer_defaults_env);
     const wantsGlobal = envDefaults.packages.length > 0 || !!normalizeScript(envDefaults.setup_script);
     const targetKey = wantsGlobal
       ? computeImageKey({
@@ -314,13 +328,8 @@ export class Projects {
     }
     return total;
   }
-  async describe(repo) {
-    await this.written('build:' + repo);
-    const project = await this.get(repo); if (!project) return null;
-    const [[resource], [{ n: generations }], res, environment] = await Promise.all([
-      this.db.sql`SELECT image FROM resources WHERE repository_id = ${repo} AND generation = ${project.generation}`,
-      this.db.sql`SELECT count(*) AS n FROM resources WHERE repository_id = ${repo}`,
-      this.resourceDefaults(), this.globalEnvironmentDefaults()]);
+  formatDescribe(project, image, generations, res, environment) {
+    const repo = String(project.repository_id);
     const { spec: _saved, build, setup, applied, spec_revision: specRevision, configured_keys: configuredKeys, ...state } = project, own = ownOf(project), rawSpec = specOf(own, res, environment);
     const host = this.effectiveHost();
     const hostCapMb = host?.memory_mb ? hostMemoryCap(host.memory_mb) : (host?.fallback_cap_mb ?? null);
@@ -332,7 +341,7 @@ export class Projects {
     const wantsPrecompiled = spec.packages.length > 0 || !!normalizeScript(globalDefaults.setup_script) || !!normalizeScript(own.setup_script);
     const isDeferredBuild = buildInfo?.deferred === true;
     const buildInFlight = ['queued', 'building', 'cancelling'].includes(String(buildInfo?.state || ''));
-    const imagePending = !!(buildInfo?.state === 'ready' && buildInfo?.image_id && resource?.image && resource.image !== buildInfo.image_id);
+    const imagePending = !!(buildInfo?.state === 'ready' && buildInfo?.image_id && image && image !== buildInfo.image_id);
     // Gate task claims while a deferred recovery build is queued/building (on either bare base or matching-base
     // previous image) or waiting for idle image_pending switch. On terminal failure/cancel, clear toolchain_pending
     // and expose display-only toolchain_missing so the project is never permanently starved.
@@ -342,11 +351,11 @@ export class Projects {
     );
     const toolchainMissing = wantsPrecompiled && !toolchainPending && !buildInFlight && (
       (isDeferredBuild && ['failed', 'cancelled'].includes(String(buildInfo?.state || '')))
-      || (!!this.approvedImageId && resource?.image === this.approvedImageId)
+      || (!!this.approvedImageId && image === this.approvedImageId)
     );
     const effectiveDefaults = this.effectiveSpec(res, host);
     // inherited: the resources that follow the default; resources_pending: the container still has other resources.
-    return { ...state, computer: { ...this.names(repo, project.generation), image: resource?.image || null, user: '10001:10001', workdir: '/workspace',
+    return { ...state, computer: { ...this.names(repo, project.generation), image: image || null, user: '10001:10001', workdir: '/workspace',
       root_filesystem: 'read-only', network_policy: spec.egress ? 'internet egress' : 'internal, no egress', init: true,
       ...spec, configured_memory_mb: rawSpec.memory_mb, host_clamped: spec.memory_mb !== rawSpec.memory_mb,
       host_memory_cap_mb: hostCapMb, host_cpus: hostCpusCap, host_memory_mb: host?.memory_mb ?? null,
@@ -373,6 +382,36 @@ export class Projects {
       image_pending: imagePending,
       toolchain_pending: toolchainPending,
       toolchain_missing: toolchainMissing } };
+  }
+  async describe(repo) {
+    await this.written('build:' + repo);
+    const project = await this.get(repo); if (!project) return null;
+    const [[resource], [{ n: generations }], [res, environment]] = await Promise.all([
+      this.db.sql`SELECT image FROM resources WHERE repository_id = ${repo} AND generation = ${project.generation}`,
+      this.db.sql`SELECT count(*) AS n FROM resources WHERE repository_id = ${repo}`,
+      this.readDefaultsPair()]);
+    return this.formatDescribe(project, resource?.image || null, generations, res, environment);
+  }
+  /** Describes every registered project in three queries instead of O(N) per-project lookups. */
+  async describeAll() {
+    const buildWrites = [...this.chains.entries()].filter(([key]) => key.startsWith('build:')).map(([, work]) => work);
+    if (buildWrites.length) await Promise.all(buildWrites);
+    const [projects, resourceRows, [res, environment]] = await Promise.all([
+      this.list(),
+      this.db.sql`SELECT repository_id, generation, image FROM resources`,
+      this.readDefaultsPair(),
+    ]);
+    const imageByKey = new Map();
+    const countByRepo = new Map();
+    for (const row of resourceRows) {
+      const repo = String(row.repository_id);
+      countByRepo.set(repo, (countByRepo.get(repo) ?? 0) + 1);
+      imageByKey.set(`${repo}:${Number(row.generation)}`, row.image || null);
+    }
+    return projects.map(project => {
+      const repo = String(project.repository_id);
+      return this.formatDescribe(project, imageByKey.get(`${repo}:${Number(project.generation)}`) ?? null, countByRepo.get(repo) ?? 0, res, environment);
+    });
   }
   async hostInfo() {
     const fallback = () => {
@@ -658,6 +697,7 @@ export class Projects {
     if (await this.get(repo)) {
       const [{ n: remainingResources }] = await this.db.sql`SELECT count(*) AS n FROM resources WHERE repository_id = ${repo}`;
       if (clearOrphanProject && stopped.length > 0 && remainingResources === 0 && totalRepoContainers === stopped.length) {
+        this.projectStateVersion++;
         await this.db.sql`UPDATE projects SET state = 'deleted', desired = 'deleted', error = NULL, notes_purge = false WHERE repository_id = ${repo}`;
       } else {
         await this.db.sql`UPDATE projects SET notes_purge = false WHERE repository_id = ${repo}`;
@@ -704,6 +744,7 @@ export class Projects {
   }
   /** Registers only the stopped metadata of a project whose notes are used before its first boot. */
   ensureRow(repo) {
+    this.projectStateVersion++;
     return this.db.sql`INSERT INTO projects (repository_id, generation, state, desired) VALUES (${repo}, 1, 'stopped', 'stopped') ON CONFLICT (repository_id) DO NOTHING`;
   }
   async notes(repo, method, name, input = {}) {
@@ -1048,8 +1089,8 @@ export class Projects {
     if (!info?.isDirectory()) throw new ManagerError('tool_result_directory_missing', 503);
     return [{ Type: 'volume', Source: name, Target: '/results', ReadOnly: true, VolumeOptions: { NoCopy: true, Subpath: owner } }];
   }
-  async inspect(repo, generation, kind) {
-    if (!(await this.db.sql`SELECT 1 FROM resources WHERE repository_id = ${repo} AND generation = ${generation}`).length) throw new ManagerError('unregistered_resource');
+  async inspect(repo, generation, kind, verified = false) {
+    if (!verified && !(await this.db.sql`SELECT 1 FROM resources WHERE repository_id = ${repo} AND generation = ${generation}`).length) throw new ManagerError('unregistered_resource');
     const name = this.names(repo, generation)[kind];
     const resource = await this.docker.request('GET', `/${kind === 'container' ? 'containers' : kind === 'volume' ? 'volumes' : 'networks'}/${name}${kind === 'container' ? '/json' : ''}`);
     if (resource) {
@@ -1060,6 +1101,7 @@ export class Projects {
   }
   // A project's state writes land in the order they were asked for: one chain per project.
   update(repo, state, desired, error = null, started = null) {
+    this.projectStateVersion++;
     return this.serial('state:' + repo, () => this.db.sql`UPDATE projects SET state = ${state}, desired = ${desired}, error = ${error}, started_at = ${started}, revision = revision + 1 WHERE repository_id = ${repo}`);
   }
   /**
@@ -1067,6 +1109,7 @@ export class Projects {
    * when the write runs, so a call that arrives while the last one leaves never ends up on a computer marked ready.
    */
   settleBusy(repo) {
+    this.projectStateVersion++;
     return this.serial('state:' + repo, () => {
       const want = this.running(repo) ? 'busy' : 'ready';
       return this.db.sql`UPDATE projects SET state = ${want}, revision = revision + 1 WHERE repository_id = ${repo} AND state IN ('ready', 'busy') AND state <> ${want}`;
@@ -1219,7 +1262,7 @@ export class Projects {
   // and outside the project lock (it only reads). Newly provisioned/reset computers scan once immediately to build a
   // baseline; periodic rescans only run inside the daily window, preferring idle (`ready`) computers and deferring
   // `busy` computers until idle or until they have missed a full prior daily cycle.
-  scanStorage(now = Date.now()) {
+  scanStorage(now = Date.now(), prefetchedProjects = null) {
     if (this.scanning) return;
     // Held while the due computer is chosen too, so two checks never start two scans.
     this.scanning = true; this.scanInvalidated = false;
@@ -1228,7 +1271,10 @@ export class Projects {
       ON CONFLICT (repository_id) DO UPDATE SET generation = excluded.generation, scanned_at = excluded.scanned_at, result = excluded.result`;
     return (async () => {
       await this.loadScanState();
-      const [last, projects] = await Promise.all([this.db.sql`SELECT repository_id, generation, scanned_at FROM computer_storage`, this.list()]);
+      const [last, projects] = await Promise.all([
+        this.db.sql`SELECT repository_id, generation, scanned_at FROM computer_storage`,
+        prefetchedProjects ? Promise.resolve(prefetchedProjects) : this.list(),
+      ]);
       const scanned = new Map(last.map(row => [row.repository_id, row]));
       const candidates = projects.filter(p => ['ready', 'busy'].includes(p.state));
       const schedule = this.getScanSchedule();
@@ -1532,6 +1578,7 @@ export class Projects {
       if (existing && existing.desired !== 'deleted') return existing;
       // A deletion that committed but could not remove its notes volume still owes that cleanup (#774).
       await this.reclaimStaleNotes(repo);
+      this.projectStateVersion++;
       await this.db.transaction(async sql => {
         if (existing) {
           // The project was deleted but its row stayed: connecting the repository again starts a new project, not the old one.
@@ -1799,7 +1846,7 @@ export class Projects {
           if (['start', 'reset'].includes(action)) await this.reclaimStaleNotes(repo);
           await this.update(repo, action === 'reset' ? 'resetting' : 'recovering', action === 'stop' ? 'stopped' : action === 'delete' ? 'deleted' : 'ready');
           await this.stopAll(repo);
-          if (action === 'reset') await this.db.sql`UPDATE projects SET generation = generation + 1 WHERE repository_id = ${repo}`;
+          if (action === 'reset') { this.projectStateVersion++; await this.db.sql`UPDATE projects SET generation = generation + 1 WHERE repository_id = ${repo}`; }
           if (action === 'start' || action === 'reset') result = await this.provision(repo);
           else {
             if (action === 'delete') {
@@ -1931,7 +1978,12 @@ export class Projects {
   }
   // Liveness check of idle computers only: one with runner calls in flight is skipped rather than queued behind them.
   async check(assistantImages = []) {
-    const projects = await this.list();
+    const versionBefore = this.projectStateVersion;
+    const [projects, resourceRows] = await Promise.all([
+      this.list(),
+      this.db.sql`SELECT repository_id, generation FROM resources`,
+    ]);
+    const registeredResources = new Set(resourceRows.map(row => `${row.repository_id}:${Number(row.generation)}`));
     for (const row of projects) if (['ready', 'busy'].includes(row.state)) this.prune(row.repository_id, row.generation);
     const track = work => {
       if (!work) return;
@@ -1939,16 +1991,19 @@ export class Projects {
       this.pending.add(settled);
       void settled.finally(() => this.pending.delete(settled));
     };
-    track(this.scanStorage()); track(this.readDockerUsage()); track(this.refreshFootprint());
+    track(this.scanStorage(Date.now(), projects)); track(this.readDockerUsage()); track(this.refreshFootprint());
     track(this.reconcileGlobalImage());
     if (Date.now() - this.lastPruneAt >= 30 * 60_000) {
       this.lastPruneAt = Date.now();
       track(this.prunePrecompiledImages(assistantImages, { force: false }));
     }
     await Promise.all(projects.filter(p => p.state === 'ready' && !this.gates.has(p.repository_id)).map(row => this.lock(row.repository_id, async () => {
-      const current = await this.get(row.repository_id); if (current?.state !== 'ready') return;
+      const unchanged = this.projectStateVersion === versionBefore;
+      const current = unchanged ? row : await this.get(row.repository_id);
+      if (current?.state !== 'ready') return;
       try {
-        const container = await this.inspect(row.repository_id, current.generation, 'container');
+        const verified = unchanged && registeredResources.has(`${current.repository_id}:${Number(current.generation)}`);
+        const container = await this.inspect(row.repository_id, current.generation, 'container', verified);
         if (!container?.State.Running || container.State.StartedAt !== current.started_at) {
           await this.update(row.repository_id, 'recovering', 'ready'); await this.stopAll(row.repository_id); await this.provision(row.repository_id);
         }

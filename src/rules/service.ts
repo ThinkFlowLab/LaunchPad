@@ -131,11 +131,12 @@ async function clearSatisfiedImportedComputer(store: Store, id: string, liveOwn:
  * packages/env keys/absent scalars are preserved) so neither unapplied `.bot/computer.yaml` imports nor already-applied
  * project extras are ever silently dropped, and clears `rule_imports.computer` per satisfied package/key.
  */
-export async function syncConsoleComputer(store: Store, id: string, live: any): Promise<void> {
+export async function syncConsoleComputer(store: Store, id: string, live: any, knownSpecRevision?: number): Promise<void> {
   if (!live || typeof live !== 'object' || !live.own || typeof live.spec_revision !== 'number') return;
   if (['queued', 'building', 'cancelling'].includes(String(live.build?.state || ''))) return;
   // A cheap read first: most reads find the spec up to date and take no lock.
-  if (live.spec_revision <= Number((await savedConsoleSpec(store.pg.sql, id))?.spec_revision ?? 0)) return;
+  const currentRev = knownSpecRevision ?? Number((await savedConsoleSpec(store.pg.sql, id))?.spec_revision ?? 0);
+  if (live.spec_revision <= currentRev) return;
   // The spec row is locked while the manager's revision is merged, so two reconciles of one project run one after the other.
   await store.pg.transaction(async sql => {
   const row = await savedConsoleSpec(sql, id, true);

@@ -78,6 +78,7 @@ import { ConfigurationPR } from './management/configuration-pr.js';
 import { ChannelService, type ChannelOptions } from './channels/service.js';
 import { ChannelApi } from './channels/api.js';
 import { ChannelConnections } from './channels/connections.js';
+import { onChannelSources } from './channels/repo.js';
 import { applicationConsole } from './channels/applications.js';
 import { ScheduleService } from './schedules/service.js';
 import { Scheduler } from './schedules/worker.js';
@@ -823,6 +824,7 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (!cluster.hub.handleUpgrade(req, socket, head)) socket.destroy();
   });
   let connectionTimer: ReturnType<typeof setInterval>;
+  let unfollowConnections: (() => void) | undefined;
   let closing = false, channelsStarted = Promise.resolve();
   server.once('listening', () => {
     cluster.start();
@@ -842,14 +844,17 @@ export function createControlPlane(options: Options, security: { trustedProxies?
     if (options.consolidation?.automatic !== false) consolidation.start();
     if (options.webhooks?.automatic !== false) void webhooks.start().catch(error => console.error('[webhook-inbox] start failed:', error));
     if (options.channels?.longConnections !== false) {
-      void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error));
-      connectionTimer = setInterval(() => { void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error)); }, 1000); connectionTimer.unref();
+      const reconcileConnections = () => { void channelConnections.reconcile().catch(error => console.error("[channels] connection reconcile failed:", error)); };
+      reconcileConnections();
+      unfollowConnections = onChannelSources(store, async () => { if (!closing) reconcileConnections(); });
+      connectionTimer = setInterval(reconcileConnections, 5000); connectionTimer.unref();
     }
   });
   let drained:Promise<unknown>=Promise.resolve();
   server.once('close', () => {
     closing = true;
     clearInterval(connectionTimer);
+    unfollowConnections?.();
     unbindStoreClusterHub(store, cluster.hub);
     channels.close();
     channelConnections.close();

@@ -304,6 +304,15 @@ export async function claimDueExtensionTriggers(
   } = {},
 ): Promise<ClaimedExtensionTrigger[]> {
   if (!independentBoardOrigin(store)) return [];
+  // Skip the multi-table publishedRepositories/executionDenials lookup and transaction when no extension is due.
+  const [hasDue] = await store.pg.sql<{ due: boolean }[]>`SELECT EXISTS(
+    SELECT 1 FROM public_board_extensions
+    WHERE enabled=1 AND (
+      (next_scheduled_at IS NOT NULL AND next_scheduled_at <= ${nowMs})
+      OR (pending_trigger_at IS NOT NULL AND pending_trigger_at <= ${nowMs})
+    )
+  ) AS due`;
+  if (!hasDue?.due) return [];
   const activeExtIds = options.activeExtensionIds ?? new Set<string>();
   const activeCounts = new Map<string, number>(options.activeCountsByRepo ?? []);
   const maxPerRepo = Math.max(1, options.maxPerRepo ?? 2);

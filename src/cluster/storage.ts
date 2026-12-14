@@ -205,6 +205,48 @@ export async function isRepositoryNodeClaimable(store: Store, repositoryId: stri
   return String(binding.node_status) === 'online';
 }
 
+/** Batched claimability lookup for reconciliation: one query for all repositories instead of 2 per repository. */
+export async function repositoryNodesClaimable(store: Store, repositoryIds: readonly string[]): Promise<Map<string, boolean>> {
+  const ids = [...new Set(repositoryIds)];
+  const result = new Map<string, boolean>();
+  if (!ids.length) return result;
+  const rows = await store.pg.sql<{ id: string; binding_state: string | null; node_status: string | null; local_status: string | null }[]>`
+    SELECT r.id, b.state AS binding_state, n.status AS node_status,
+      (SELECT status FROM compute_nodes WHERE id = ${LOCAL_NODE_ID}) AS local_status
+    FROM unnest(${ids}::text[]) AS r(id)
+    LEFT JOIN repository_node_bindings b ON b.repository_id = r.id
+    LEFT JOIN compute_nodes n ON n.id = b.node_id`;
+  for (const row of rows) {
+    const id = String(row.id);
+    if (row.binding_state == null) {
+      result.set(id, row.local_status == null || String(row.local_status) === 'online');
+    } else if (['draining', 'rebinding', 'offline'].includes(String(row.binding_state))) {
+      result.set(id, false);
+    } else {
+      result.set(id, String(row.node_status) === 'online');
+    }
+  }
+  return result;
+}
+
+const NODE_VOLUME_CACHE_TTL_MS = 5 * 60_000;
+const confirmedNodeVolumes = new WeakMap<Store, Map<string, number>>();
+const volumeCacheKey = (repositoryId: string, nodeId: string, kind: string) => `${repositoryId}\0${nodeId}\0${kind}`;
+
+/** Drops cached ensureNodeVolumes entries after volume deletion or project removal. */
+export function invalidateNodeVolumeCache(store: Store, repositoryId: string, nodeId?: string, volumeKind?: 'notes' | 'workspace'): void {
+  const cache = confirmedNodeVolumes.get(store);
+  if (!cache) return;
+  if (nodeId && volumeKind) {
+    cache.delete(volumeCacheKey(repositoryId, nodeId, volumeKind));
+    return;
+  }
+  const prefix = nodeId ? `${repositoryId}\0${nodeId}\0` : `${repositoryId}\0`;
+  for (const key of [...cache.keys()]) {
+    if (key.startsWith(prefix)) cache.delete(key);
+  }
+}
+
 /** Records which node and binding epoch an environment operation was queued against; in the caller's transaction. */
 export async function recordOperationNodeBinding(store: Store, operationId: string, repositoryId: string): Promise<{ node_id: string; binding_epoch: number }> {
   const binding = await clusterSql.get(store, 'SELECT node_id, binding_epoch FROM repository_node_bindings WHERE repository_id=?', repositoryId);
@@ -1147,12 +1189,22 @@ export class ClusterStore {
     nodeId: string,
     volumes: readonly (readonly [volumeKind: 'notes' | 'workspace', fallbackVolumeName: string])[],
   ): Promise<void> {
+    const now = this.now();
+    let cache = confirmedNodeVolumes.get(this.store);
+    if (cache && volumes.every(([kind]) => (cache!.get(volumeCacheKey(repositoryId, nodeId, kind)) ?? 0) > now)) {
+      return;
+    }
     const present = new Set((await clusterSql.all(this.store,
       'SELECT volume_kind FROM repository_node_volumes WHERE repository_id=? AND node_id=?', repositoryId, nodeId))
       .map(row => String(row.volume_kind)));
     const missing = volumes.filter(([kind]) => !present.has(kind));
-    if (!missing.length) return;
-    const nowIso = new Date(this.now()).toISOString();
+    if (!missing.length) {
+      if (!cache) confirmedNodeVolumes.set(this.store, cache = new Map());
+      for (const [kind] of volumes) cache.set(volumeCacheKey(repositoryId, nodeId, kind), now + NODE_VOLUME_CACHE_TTL_MS);
+      return;
+    }
+    const nowIso = new Date(now).toISOString();
+    let recorded = false;
     await this.store.pg.transaction(async sql => {
       // A probe sent before the project was removed may answer after: a row written for a project not registered or being
       // removed (the removal fence, src/projects/registry.ts) would outlive the project.
@@ -1162,7 +1214,12 @@ export class ClusterStore {
           `INSERT OR IGNORE INTO repository_node_volumes(repository_id,node_id,volume_kind,volume_name,created_at,reclaim_pending,updated_at)
            VALUES(?,?,?,?,NULL,0,?)`, repositoryId, nodeId, kind, name, nowIso);
       }
+      recorded = true;
     });
+    if (recorded) {
+      if (!cache) confirmedNodeVolumes.set(this.store, cache = new Map());
+      for (const [kind] of volumes) cache.set(volumeCacheKey(repositoryId, nodeId, kind), now + NODE_VOLUME_CACHE_TTL_MS);
+    }
   }
 
   async recordNodeVolume(
@@ -1235,6 +1292,7 @@ export class ClusterStore {
   }
 
   async clearNodeVolume(repositoryId: string, nodeId: string, volumeKind?: 'notes' | 'workspace'): Promise<void> {
+    invalidateNodeVolumeCache(this.store, repositoryId, nodeId, volumeKind);
     if (volumeKind) {
       (await clusterSql.run(this.store,
         'DELETE FROM repository_node_volumes WHERE repository_id=? AND node_id=? AND volume_kind=?',

@@ -11,6 +11,7 @@ export class ChannelReactions {
   constructor(private readonly store: Store, private readonly adapter: (c: Row, guard: () => void | Promise<void>) => FeishuAdapter,
     private readonly source: (e: ChannelEvent) => Row) {}
   close(): void { this.stopped = true; }
+  hasActive(): boolean { return this.work.size > 0; }
   async drain(): Promise<void> { await Promise.allSettled([...this.work.values()]); }
   async tick(): Promise<void> {
     if (this.stopped) return;

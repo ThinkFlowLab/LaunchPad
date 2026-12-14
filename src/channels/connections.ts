@@ -39,7 +39,8 @@ export class ChannelConnections {
     // A socket the SDK already gave up on is rebuilt on a later tick, after one tick that keeps `failed` visible.
     const retry = new Set<string>();
     for (const [id, socket] of this.sockets) {
-      if (!rows.some(r => r.id === id && r.revision === socket.revision)) {
+      const row = rows.find(r => r.id === id && r.revision === socket.revision);
+      if (!row) {
         socket.client.close({ force: true }); this.sockets.delete(id);
         // A disabled connector or a new credential revision starts over with a clean retry schedule.
         this.rebuilds.delete(id);
@@ -65,7 +66,9 @@ export class ChannelConnections {
           }
         }
         socket.state = state;
-        await channelRun(store, 'UPDATE channel_connectors SET connection_state=? WHERE id=? AND connection_state<>?', state, id, state);
+        if (row.connection_state !== state) {
+          await channelRun(store, 'UPDATE channel_connectors SET connection_state=? WHERE id=? AND connection_state<>?', state, id, state);
+        }
       }
     }
     for (const c of rows) {

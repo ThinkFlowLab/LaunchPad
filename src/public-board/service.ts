@@ -188,13 +188,24 @@ export class PublicBoards {
   /** Resolves once the first tick recovered interrupted runs and seeded new boards. */
   start(): Promise<void> {
     this.closed = false;
-    // Each tick recovers (until that succeeded once), seeds, then drains; a tick still running when the next is due is skipped.
-    let recovered = false, ticking: Promise<void> | undefined;
+    // Each tick recovers (until that succeeded once), periodically seeds, then probes before draining; a tick still running when the next is due is skipped.
+    let recovered = false, lastSeedAt = -Infinity, ticking: Promise<void> | undefined;
     const tick = () => ticking ??= (async () => {
       if (!recovered) { await this.recoverInterruptedExtensionRuns(); recovered = true; }
-      await this.seed();
-      void this.drain().catch(() => {});
-      void this.drainExtensions().catch(() => {});
+      const nowMs = this.now();
+      if (!Number.isFinite(lastSeedAt) || Math.abs(nowMs - lastSeedAt) >= 30_000) {
+        lastSeedAt = nowMs;
+        await this.seed();
+      }
+      if (!independentBoardOrigin(this.store)) return;
+      const [probe] = await this.store.pg.sql<{ boards: boolean; extensions: boolean }[]>`SELECT
+        EXISTS(SELECT 1 FROM public_board_jobs WHERE generation > collected_generation AND next_attempt <= ${nowMs}) AS boards,
+        ${this.options.manager ? this.store.pg.sql`EXISTS(SELECT 1 FROM public_board_extensions WHERE enabled=1 AND (
+          (next_scheduled_at IS NOT NULL AND next_scheduled_at <= ${nowMs})
+          OR (pending_trigger_at IS NOT NULL AND pending_trigger_at <= ${nowMs})
+        ))` : this.store.pg.sql`false`} AS extensions`;
+      if (probe?.boards) void this.drain().catch(() => {});
+      if (probe?.extensions) void this.drainExtensions().catch(() => {});
     })().catch(() => {}).finally(() => { ticking = undefined; });
     this.timer = setInterval(tick, 1000);
     this.timer.unref();

@@ -252,7 +252,7 @@ export class DockerComputeDriver {
     const output = /^\/v1\/projects\/([1-9]\d{0,19})\/output\/([a-f0-9]{48})$/.exec(path);
     const asyncCmd = /^\/v1\/projects\/([1-9]\d{0,19})\/commands(?:\/([a-f0-9]{48})(?:\/(wait|cancel))?)?$/.exec(path);
 
-    if (method === 'GET' && path === '/v1/projects') return projects.list();
+    if (method === 'GET' && path === '/v1/projects') return url.searchParams.get('detail') === '1' ? projects.describeAll() : projects.list();
     if (method === 'GET' && path === '/v1/notes-volumes') return await projects.notesVolumes();
     if (method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/notes\/reclaim$/.test(path)) {
       return await projects.reclaimNotes(path.split('/')[3]);

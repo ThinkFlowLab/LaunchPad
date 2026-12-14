@@ -35,7 +35,7 @@ export function createManagerServer({ projects, token, assistants = null }) {
       const output = /^\/v1\/projects\/([1-9]\d{0,19})\/output\/([a-f0-9]{48})$/.exec(path);
       const asyncCmd = /^\/v1\/projects\/([1-9]\d{0,19})\/commands(?:\/([a-f0-9]{48})(?:\/(wait|cancel))?)?$/.exec(path);
       let result;
-      if (req.method === 'GET' && path === '/v1/projects') result = await projects.list();
+      if (req.method === 'GET' && path === '/v1/projects') result = url.searchParams.get('detail') === '1' ? await projects.describeAll() : await projects.list();
       else if (req.method === 'GET' && path === '/v1/defaults') result = await projects.defaultsView();
       else if (req.method === 'GET' && path === '/v1/notes-volumes') result = await projects.notesVolumes();
       else if (req.method === 'POST' && /^\/v1\/projects\/[1-9]\d{0,19}\/notes\/reclaim$/.test(path)) result = await projects.reclaimNotes(path.split('/')[3]);

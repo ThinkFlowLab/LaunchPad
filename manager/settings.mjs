@@ -7,6 +7,14 @@ export async function readSetting(db, key) {
   return (await db.sql`SELECT value FROM settings WHERE key = ${key}`)[0]?.value ?? null;
 }
 
+/** Several saved values in one round trip; missing keys are omitted. */
+export async function readSettings(db, keys) {
+  const list = [...new Set(keys)];
+  if (!list.length) return {};
+  const rows = await db.sql`SELECT key, value FROM settings WHERE key = ANY(${list}::text[])`;
+  return Object.fromEntries(rows.map(row => [String(row.key), row.value]));
+}
+
 /** Saves `value` under `key`; null removes the key. */
 export async function writeSetting(db, key, value) {
   if (value === null || value === undefined) await db.sql`DELETE FROM settings WHERE key = ${key}`;

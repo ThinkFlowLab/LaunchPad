@@ -19,6 +19,7 @@ import {
   type ParsedScheduledWorkflow,
 } from './schedule-guard-parser.js';
 import {
+  ACTIONS_SCHEDULE_GUARD_DEFAULTS,
   ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING,
   ensureScheduleGuardState,
   getActionsScheduleGuardSettings,
@@ -29,6 +30,7 @@ import {
   type ActionsScheduleGuardStateRow,
   type GuardCancelDecision,
 } from './schedule-guard-storage.js';
+import { oldRows } from '../tasks/repo/shape.js';
 
 export const DEFAULT_SCHEDULE_GUARD_TICK_MS = 15_000;
 export const DEFAULT_SCHEDULE_GUARD_SCAN_INTERVAL_MS = 30 * 60_000;
@@ -217,26 +219,78 @@ export class ActionsScheduleGuard {
       if (!enabledIds.has(id)) await this.drop(id);
     }
 
+    const activeRepos = repos.filter(repo => !denied.has(`${repo.account_id}\n${repo.id}`));
     for (const repo of repos) {
+      if (denied.has(`${repo.account_id}\n${repo.id}`)) await this.drop(String(repo.id));
+    }
+    if (!activeRepos.length) return;
+    const activeIds = activeRepos.map(r => String(r.id));
+    const batchNowMs = this.now();
+    const cutoff = batchNowMs - this.lateCheckIntervalMs;
+    const minDispatched = batchNowMs - 6 * 3600_000;
+    // Batch the per-repository readiness reads into 6 O(1) queries instead of 6 * N queries every tick.
+    const [stateRows, settingsRows, pendingCancelRows, policyRows, workflowRows, latePollRows] = await Promise.all([
+      this.store.pg.sql`SELECT * FROM actions_schedule_guard_state WHERE repository_id = ANY(${activeIds}::text[])`,
+      this.store.pg.sql`SELECT * FROM actions_schedule_guard_settings WHERE repository_id = ANY(${activeIds}::text[])`,
+      this.store.pg.sql<{ repository_id: string }[]>`SELECT DISTINCT repository_id FROM actions_schedule_guard_cancels
+        WHERE repository_id = ANY(${activeIds}::text[]) AND decision='pending'`,
+      this.store.pg.sql`SELECT * FROM policies WHERE repository_id = ANY(${activeIds}::text[])`,
+      this.store.pg.sql`SELECT repository_id, workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json,
+        event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms
+        FROM actions_schedule_guard_workflows WHERE repository_id = ANY(${activeIds}::text[])`,
+      this.store.pg.sql<{ repository_id: string }[]>`SELECT DISTINCT repository_id FROM actions_schedule_guard_dispatches
+        WHERE repository_id = ANY(${activeIds}::text[])
+          AND state='dispatched'
+          AND next_cycle_at_ms > ${batchNowMs}
+          AND dispatched_at_ms >= ${minDispatched}
+          AND last_late_check_at_ms <= ${cutoff}`,
+    ]);
+    const stateByRepo = new Map<string, ActionsScheduleGuardStateRow>(
+      oldRows(stateRows).map(row => [String(row.repository_id), row as unknown as ActionsScheduleGuardStateRow]),
+    );
+    const settingsByRepo = new Map<string, ActionsScheduleGuardSettings>(
+      oldRows(settingsRows).map(row => [String(row.repository_id), {
+        repository_id: String(row.repository_id),
+        enabled: Boolean(row.enabled),
+        grace_minutes: Number(row.grace_minutes),
+        cancel_late_duplicate: Boolean(row.cancel_late_duplicate),
+        excluded_workflows: parseJsonStringArray(row.excluded_workflows),
+        revision: Number(row.revision || 0),
+        updated_by: row.updated_by ? String(row.updated_by) : null,
+        updated_at: row.updated_at ? String(row.updated_at) : null,
+      }]),
+    );
+    const pendingCancelRepos = new Set(pendingCancelRows.map(row => String(row.repository_id)));
+    const policyByRepo = new Map<string, Row>(oldRows(policyRows).map(row => [String(row.repository_id), row]));
+    const workflowsByRepo = new Map<string, Row[]>();
+    for (const row of oldRows(workflowRows)) {
+      const id = String(row.repository_id);
+      let list = workflowsByRepo.get(id);
+      if (!list) workflowsByRepo.set(id, list = []);
+      list.push(row);
+    }
+    const latePollRepos = new Set(latePollRows.map(row => String(row.repository_id)));
+
+    for (const repo of activeRepos) {
       if (this.closing) break;
       const repoId = String(repo.id);
-      if (denied.has(`${repo.account_id}\n${repoId}`)) {
-        await this.drop(repoId);
-        continue;
-      }
       const nowMs = this.now();
-      const state = await ensureScheduleGuardState(this.store, repoId, nowMs);
-      const settings = await getActionsScheduleGuardSettings(this.store, repoId);
+      const state = stateByRepo.get(repoId) ?? await ensureScheduleGuardState(this.store, repoId, nowMs);
+      const settings: ActionsScheduleGuardSettings = settingsByRepo.get(repoId) ?? {
+        repository_id: repoId,
+        enabled: ACTIONS_SCHEDULE_GUARD_DEFAULTS.enabled,
+        grace_minutes: ACTIONS_SCHEDULE_GUARD_DEFAULTS.grace_minutes,
+        cancel_late_duplicate: ACTIONS_SCHEDULE_GUARD_DEFAULTS.cancel_late_duplicate,
+        excluded_workflows: [],
+        revision: 0,
+        updated_by: null,
+        updated_at: null,
+      };
 
       const needsScan = Boolean(state.scan_needed) || (settings.enabled && Number(state.next_scan_at_ms) <= nowMs);
-      const hasPendingCancel = Boolean(
-        await this.db.get(
-          "SELECT 1 FROM actions_schedule_guard_cancels WHERE repository_id=? AND decision='pending' LIMIT 1",
-          repoId,
-        ),
-      );
-      const hasDueDispatch = settings.enabled && await this.hasLocalDueCandidate(repoId, settings, state, nowMs);
-      const hasLateFallbackPoll = settings.enabled && settings.cancel_late_duplicate && await this.hasActiveDispatchForLatePoll(repoId, nowMs);
+      const hasPendingCancel = pendingCancelRepos.has(repoId);
+      const hasDueDispatch = settings.enabled && await this.hasLocalDueCandidate(repoId, settings, state, nowMs, policyByRepo.get(repoId), workflowsByRepo.get(repoId) ?? []);
+      const hasLateFallbackPoll = settings.enabled && settings.cancel_late_duplicate && latePollRepos.has(repoId);
 
       if (!needsScan && !hasPendingCancel && !hasDueDispatch && !hasLateFallbackPoll) continue;
 
@@ -270,14 +324,16 @@ export class ActionsScheduleGuard {
     settings: ActionsScheduleGuardSettings,
     state: ActionsScheduleGuardStateRow,
     nowMs: number,
+    prefetchedPolicy?: Row,
+    prefetchedWorkflows?: Row[],
   ): Promise<boolean> {
-    const policy = await readPolicy(this.store, repoId);
+    const policy = prefetchedPolicy !== undefined ? prefetchedPolicy : await readPolicy(this.store, repoId);
     if (!policy?.enabled || !covers(projectCeiling(this.store, repoId, policy), ACTIONS_SCHEDULE_GUARD_REQUIRED_CEILING)) {
       return false;
     }
     if (state.actions_permission && !['write', 'admin'].includes(state.actions_permission)) return false;
 
-    const rows = await this.db.all(
+    const rows = prefetchedWorkflows ?? await this.db.all(
       'SELECT workflow_path, crons_json, has_workflow_dispatch, required_inputs_missing_default_json, event_branch_mismatch_jobs_json, parse_error, first_seen_at_ms FROM actions_schedule_guard_workflows WHERE repository_id=?',
       repoId,
     );
@@ -323,26 +379,6 @@ export class ActionsScheduleGuard {
       wfPath,
       recentAfterMs,
     ));
-  }
-
-  private async hasActiveDispatchForLatePoll(repoId: string, nowMs: number): Promise<boolean> {
-    const cutoff = nowMs - this.lateCheckIntervalMs;
-    const minDispatched = nowMs - 6 * 3600_000;
-    return Boolean(
-      await this.db.get(
-        `SELECT 1 FROM actions_schedule_guard_dispatches
-         WHERE repository_id=?
-           AND state='dispatched'
-           AND next_cycle_at_ms > ?
-           AND dispatched_at_ms >= ?
-           AND last_late_check_at_ms <= ?
-         LIMIT 1`,
-        repoId,
-        nowMs,
-        minDispatched,
-        cutoff,
-      ),
-    );
   }
 
   private async client(repo: Row, lease: string, refresh = false): Promise<Connected> {

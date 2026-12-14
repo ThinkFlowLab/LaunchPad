@@ -202,6 +202,7 @@
   "identity-repos": 0.193,
   "identity-repositories-refresh": 0.247,
   "identity-verification-backoff": 0.169,
+  "idle-polling": 13.0,
   "image-budget": 0.23,
   "image-chromium": 0.105,
   "import-control": 86.1,

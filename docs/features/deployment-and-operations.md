@@ -194,7 +194,7 @@ docker compose up -d
 
 安全停机让正在运行的工作在安全点暂停并保存，新版本启动后从暂停处自动继续，而不是像直接重建容器那样被中断后重跑。
 
-- **触发方式**：在运行中的 `bot` 容器里执行 `node dist/safe-shutdown.js`（部署脚本用法），或由超级管理员调用 `POST /api/maintenance/safe-shutdown`（`{"wait_seconds": 900}`）。两者是同一个暂停：CLI 在另一个进程里运行，把请求写进 PostgreSQL 的 `settings`，运行中的控制面每秒读取并把进度写回；管理 API 就在控制面进程里，直接发起或解除。
+- **触发方式**：在运行中的 `bot` 容器里执行 `node dist/safe-shutdown.js`（部署脚本用法），或由超级管理员调用 `POST /api/maintenance/safe-shutdown`（`{"wait_seconds": 900}`）。两者是同一个暂停：CLI 在另一个进程里运行，把请求写进 PostgreSQL 的 `settings` 并通过 PostgreSQL `NOTIFY` 即时通知运行中的控制面（附带 5 秒兜底轮询，暂停进行中每秒把进度写回）；管理 API 就在控制面进程里，直接发起或解除。
   - `--wait <时长>`：等待上限，默认 15 分钟（默认的单条命令上限 10 分钟加上前后的模型请求）。
   - `--annotate`：把没能暂停的工作打印成 GitHub Actions 警告。
   - `--cancel`：解除暂停，已暂停和排队的工作在当前进程里继续；`--status` 打印当前状态。

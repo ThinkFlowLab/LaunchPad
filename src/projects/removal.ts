@@ -23,6 +23,7 @@ import { clearConsolidationModels, deleteConsolidationScope, releaseConsolidatio
 import { deleteProjectSyncData, sweepUnreferencedSyncBlobs } from '../sync/storage.js';
 import { removeProjectCaretakingFiles } from '../caretaking/storage.js';
 import { sshAccess } from './ssh-access.js';
+import { invalidateNodeVolumeCache } from '../cluster/storage.js';
 import { updateTasks } from '../tasks/repo/tasks.js';
 import { secretAccess } from './secret-access.js';
 import { clusterSql } from '../cluster/repo.js';
@@ -125,6 +126,7 @@ async function releaseRepository(store: Store, id: string, audit?: () => void): 
       'DELETE FROM ssh_target_projects WHERE repository_id=? OR target_id IN (SELECT id FROM ssh_targets WHERE owner_project=?)',
       'DELETE FROM ssh_targets WHERE owner_project=?',
     ]) await clusterSql.run(store, statement, ...Array<string>((statement.match(/\?/g) ?? []).length).fill(id));
+    invalidateNodeVolumeCache(store, id);
     const tasks = (await sql`DELETE FROM tasks WHERE repository_id=${id} RETURNING id`).map(row => String(row.id));
     await sql`DELETE FROM task_workspaces WHERE repository_id=${id}`;
     // Configuration, trigger, evaluation and board data keyed by the registration cascade from it.

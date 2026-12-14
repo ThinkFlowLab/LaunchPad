@@ -150,6 +150,7 @@ export async function enqueueWebhookInbox(
       VALUES (${entry.deliveryRecordId}, ${queueKey}, ${entry.accountId}, ${entry.endpointId}, ${entry.repositoryId}, ${entry.deliveryId},
         ${entry.event}, ${entry.action}, 'pending', ${now}, ${now})
       RETURNING ${sql.unsafe(inboxColumns)}`;
+    await sql`SELECT pg_notify('webhook_inbox', ${queueKey})`;
     return inboxRow(row!);
   });
 }
@@ -466,6 +467,8 @@ export class WebhookProcessor {
   private readonly itemWaiters = new Map<string, Set<() => void>>();
   private readonly idleWaiters = new Set<() => void>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private unlisten: (() => Promise<void>) | undefined;
   private wakeScheduled = false;
   private pumping: Promise<number> | null = null;
   private repump = false;
@@ -477,7 +480,7 @@ export class WebhookProcessor {
 
   constructor(private readonly store: Store, private readonly options: WebhookProcessorOptions = {}) {
     this.concurrency = Math.max(1, Math.min(16, Math.floor(options.concurrency ?? 4)));
-    this.pollIntervalMs = Math.max(50, Math.floor(options.pollIntervalMs ?? 1000));
+    this.pollIntervalMs = Math.max(50, Math.floor(options.pollIntervalMs ?? 5000));
     this.retryBaseMs = Math.max(1, Math.floor(options.retryBaseMs ?? 2000));
     this.retryMaxMs = Math.max(this.retryBaseMs, Math.floor(options.retryMaxMs ?? 15 * 60_000));
     this.retryAfterMaxMs = Math.max(this.retryMaxMs, Math.floor(options.retryAfterMaxMs ?? 24 * 60 * 60_000));
@@ -503,6 +506,12 @@ export class WebhookProcessor {
       })),
     );
     this.unresume = safeShutdown.onResume(() => this.wake());
+    void this.store.notifications.listen('webhook_inbox', () => this.wake(), () => this.wake())
+      .then(unlisten => {
+        if (this.stopped) void unlisten().catch(() => {});
+        else this.unlisten = unlisten;
+      })
+      .catch(() => {});
     this.pollTimer = setInterval(() => this.wake(), this.pollIntervalMs);
     this.pollTimer.unref?.();
     this.wake();
@@ -628,6 +637,11 @@ export class WebhookProcessor {
     this.stopped = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = undefined;
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    const unlisten = this.unlisten;
+    this.unlisten = undefined;
+    if (unlisten) void unlisten().catch(() => {});
     this.unprovide?.();
     this.unprovide = undefined;
     this.unresume?.();
@@ -648,8 +662,22 @@ export class WebhookProcessor {
   private async findReadyHeads(now: number): Promise<WebhookInboxRow[]> {
     const heads = (await this.store.pg.sql`SELECT DISTINCT ON (queue_key) ${this.store.pg.sql.unsafe(inboxColumns)} FROM webhook_inbox
       WHERE state IN ('pending', 'processing') ORDER BY queue_key, seq`).map(inboxRow);
-    const ready = heads.filter(head => !this.activeRepos.has(head.queue_key) && !this.activeItems.has(head.delivery_record_id)
-      && (head.state === 'pending' ? head.next_attempt_at : head.lease_until) <= now);
+    const ready: WebhookInboxRow[] = [];
+    let soonestDeferred = Infinity;
+    for (const head of heads) {
+      if (this.activeRepos.has(head.queue_key) || this.activeItems.has(head.delivery_record_id)) continue;
+      const dueAt = head.state === 'pending' ? head.next_attempt_at : head.lease_until;
+      if (dueAt <= now) ready.push(head);
+      else if (dueAt < soonestDeferred) soonestDeferred = dueAt;
+    }
+    if (Number.isFinite(soonestDeferred) && !this.stopped && this.started) {
+      const delay = Math.max(10, soonestDeferred - now);
+      if (delay < this.pollIntervalMs) {
+        if (this.retryTimer) clearTimeout(this.retryTimer);
+        this.retryTimer = setTimeout(() => { this.retryTimer = undefined; this.wake(); }, delay);
+        this.retryTimer.unref?.();
+      }
+    }
     ready.sort((a, b) => (a.next_attempt_at - b.next_attempt_at) || (a.seq - b.seq));
     return ready;
   }

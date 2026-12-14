@@ -533,6 +533,7 @@ export class ClusterManager implements Manager {
     }
 
     if (action === 'projects_list') {
+      const detailed = new URL(path, 'http://manager').searchParams.get('detail') === '1';
       const all: any[] = [];
       const nodes: string[] = [...(this.hasLocalManager() ? [LOCAL_NODE_ID] : []), ...this.onlineRemoteNodes().map(n => n.id)];
       if (!nodes.length) fail(503, 'manager_unavailable');
@@ -540,10 +541,30 @@ export class ClusterManager implements Manager {
       await Promise.all(
         nodes.map(async nodeId => {
           try {
-            const list = await this.callSpecificNode(nodeId, 'GET', '/v1/projects', undefined, Math.min(timeoutMs, 15_000));
+            const list = await this.callSpecificNode(nodeId, 'GET', path, undefined, Math.min(timeoutMs, 15_000));
             if (Array.isArray(list)) {
               succeeded++;
-              for (const row of list) all.push({ ...row, node_id: nodeId });
+              for (const row of list) {
+                if (!detailed) {
+                  all.push({ ...row, node_id: nodeId });
+                  continue;
+                }
+                const repoId = String(row?.repository_id ?? '');
+                if (!repoId) continue;
+                const binding = this.clusterStore.getRepositoryBinding(repoId);
+                if (binding.node_id !== nodeId) continue;
+                if (row.state === 'ready' || row.state === 'busy') {
+                  await this.clusterStore.markBindingActive(repoId, nodeId);
+                  await this.clusterStore.ensureNodeVolumes(repoId, nodeId, [['workspace', `dbot-${nodeId}-${repoId}-ws`],
+                    ...nodeId === LOCAL_NODE_ID ? [['notes', `dbot-${nodeId}-${repoId}-notes`] as const] : []]);
+                }
+                all.push({
+                  ...row,
+                  node_id: nodeId,
+                  binding_state: this.clusterStore.getRepositoryBinding(repoId).state,
+                  binding_epoch: binding.binding_epoch,
+                });
+              }
             }
           } catch { /* partial node outage still returns healthy nodes */ }
         }),

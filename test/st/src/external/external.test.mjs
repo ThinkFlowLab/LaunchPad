@@ -151,6 +151,7 @@ test('restart recovers an unacknowledged delivery and cancellation prevents queu
  await h.restart();h.external.forwarder.start();
  const end=Date.now()+5000;while(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',row.id).state!=='succeeded'&&Date.now()<end)await new Promise(resolve=>setTimeout(resolve,20));
  assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',row.id).state,'succeeded');assert.deepEqual(seen,[row.id]);
+ await h.external.forwarder.close();
  await h.hook(h.a.path,h.a.secret,'cancel',payload(),{'X-GitHub-Event':'pull_request'});await h.admin('/api/external/subscriptions/'+sub.subscription.id,'PATCH',{enabled:false});
  const cancelled=copyGet(h.store, "SELECT * FROM external_deliveries WHERE source_id<>(SELECT source_id FROM external_deliveries WHERE id=?)",row.id);await h.external.forwarder.deliver(cancelled);assert.equal(copyGet(h.store, 'SELECT state FROM external_deliveries WHERE id=?',cancelled.id).state,'cancelled');assert.equal(seen.length,1);
 });

@@ -50,6 +50,9 @@ export async function readPauseRow<T>(sql: Sql, key: typeof statusKey | typeof r
 export async function writePauseRow(sql: Sql, key: typeof statusKey | typeof requestKey, value: PauseStatus | PauseRequest): Promise<void> {
   await sql`INSERT INTO settings (key, value, updated_by) VALUES (${key}, ${sql.json(value as never)}, 'safe-shutdown')
     ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = now(), updated_by = excluded.updated_by`;
+  if (key === requestKey) {
+    await sql`SELECT pg_notify('safe_shutdown', ${value.id})`;
+  }
 }
 export const readPauseStatus = (store: Store) => readPauseRow<PauseStatus>(store.pg.pool, statusKey);
 export const readPauseRequest = (store: Store) => readPauseRow<PauseRequest>(store.pg.pool, requestKey);
@@ -66,6 +69,8 @@ export class SafeShutdown {
   private handled: string | null = null;
   private startedAt = Date.now();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private activeTimer: ReturnType<typeof setInterval> | undefined;
+  private unlisten: (() => Promise<void>) | undefined;
   private written = '';
   // Status writes run one after the other, in the order the state changed; `ready` is the start-up's reads.
   private writes: Promise<void> = Promise.resolve();
@@ -88,7 +93,11 @@ export class SafeShutdown {
    * is closed and logged (before any status of this process is written), and a request written before this process
    * started is ignored. Resolves once those reads are done; it never rejects.
    */
-  attach(store: Store, intervalMs = 1000): Promise<void> {
+  attach(store: Store, intervalMs = 5000): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    if (this.activeTimer) clearInterval(this.activeTimer);
+    void this.unlisten?.().catch(() => {});
+    this.unlisten = undefined;
     const db = this.db = store.pg;
     this.startedAt = Date.now();
     this.ready = this.writes = (async () => {
@@ -100,11 +109,27 @@ export class SafeShutdown {
       const request = await readPauseRow<PauseRequest>(db.pool, requestKey);
       if (this.db === db) this.handled ??= request?.id ?? null;
     })().catch(error => this.log(`reading the previous pause failed: ${(error as Error)?.message}`));
+    // CLI writes notify `safe_shutdown` for immediate pickup; periodic poll is a 5 s safety net.
+    void store.notifications.listen('safe_shutdown', () => { if (this.db === db) void this.poll(); }, () => { if (this.db === db) void this.poll(); })
+      .then(unlisten => {
+        if (this.db !== db) void unlisten().catch(() => {});
+        else this.unlisten = unlisten;
+      })
+      .catch(() => {});
     this.timer = setInterval(() => void this.poll(), intervalMs); this.timer.unref?.();
     return this.ready;
   }
   /** Stops watching; resolves when the status writes already asked for are done. */
-  close(): Promise<void> { if (this.timer) clearInterval(this.timer); this.timer = undefined; return this.writes; }
+  close(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    if (this.activeTimer) clearInterval(this.activeTimer);
+    this.activeTimer = undefined;
+    const unlisten = this.unlisten;
+    this.unlisten = undefined;
+    if (unlisten) void unlisten().catch(() => {});
+    return this.writes;
+  }
   /** Resolves when the status writes asked for so far are done (they never reject). */
   saved(): Promise<void> { return this.writes; }
 
@@ -131,6 +156,13 @@ export class SafeShutdown {
     this.cutAt = 0;
     this.status = { id: input.id ?? randomId(), state: 'pausing', by: input.by, requested_at: now, deadline: now + waitMs, finished_at: null, paused: [], working: [], pid: process.pid, updated_at: now };
     this.log(`pausing for maintenance (by ${input.by}, limit ${Math.round(waitMs / 1000)} s)`);
+    if (!this.activeTimer) {
+      this.activeTimer = setInterval(() => {
+        if (!this.pausing) { clearInterval(this.activeTimer); this.activeTimer = undefined; return; }
+        this.tick();
+      }, 1000);
+      this.activeTimer.unref?.();
+    }
     this.tick();
     return this.current!;
   }
@@ -139,6 +171,7 @@ export class SafeShutdown {
     if (!this.status || !this.pausing) return this.current;
     this.status = { ...this.status, state: 'cancelled', reason: `${reason} by ${by}`, finished_at: this.status.finished_at ?? Date.now(), ...(request ? { cancel_request: request } : {}) };
     this.cutAt = 0;
+    if (this.activeTimer) { clearInterval(this.activeTimer); this.activeTimer = undefined; }
     this.log(`pause ${this.status.id} lifted (${reason} by ${by})`);
     this.save(true); this.settle('cancelled');
     for (const listener of this.listeners) try { listener(); } catch {}

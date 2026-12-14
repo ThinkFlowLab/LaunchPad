@@ -131,7 +131,13 @@ const external=new ExternalService(store,{githubUrl:process.env.BOT_GITHUB_API_U
 // Fail closed on saved project_environments before starting TaskEngine immediately, then reconcile in the background
 // so slow pending operations never delay engine startup and manager_not_ready never clears the startup gate.
 await startProjectRuntime(projects, engine, undefined, { background: true });
-const timer = setInterval(() => { void projects.reconcile().catch(error => console.error('[projects] reconciliation failed:', error)); }, 5000);
+let reconcileSkips = 0;
+const timer = setInterval(() => {
+  // Steady deployments reconcile every 15 s instead of 5 s; transitions, failures and API mutations keep 5 s / immediate passes.
+  if (projects.isSteady() && ++reconcileSkips < 3) return;
+  reconcileSkips = 0;
+  void projects.reconcile().catch(error => console.error('[projects] reconciliation failed:', error));
+}, 5000);
 // A deletion that could not delete its notes volume is retried with backoff; what stays behind fails `/readyz` (#771).
 const reclaimer = new NotesReclaimer(store, projects, {
   maxAttempts: count('BOT_NOTES_RECLAIM_ATTEMPTS', 6),
