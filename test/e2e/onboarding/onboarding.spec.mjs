@@ -28,7 +28,7 @@ test('接入向导验证地址、准备 manifest、跳过安装、保存模型�
   await page.getByRole('button',{name:'7. 完成',exact:true}).click();
   await expect(page.locator('#onboarding-panel')).toContainText('自动开发默认关闭，在对应项目的「基本与自动化」把能力上限设为「可开 PR」或更高');
   await captureWizardStep(page,'wizard-complete');
-  const a=await account(admin);await repository(admin,a.id,'101');const rules=new RuleService(h.store);rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.agents/skills/demo/SKILL.md':'Demo skill'});
+  const a=await account(admin);await repository(admin,a.id,'101');const rules=new RuleService(h.store);await rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.agents/skills/demo/SKILL.md':'Demo skill'});
   await page.goto(h.admin+'/#/projects/101/workflows/rules.files');await expect(page).toHaveURL(/#\/projects\/101\/roles\?tab=manager$/);await expect(page.getByRole('table',{name:'仓库 skill',exact:true})).toContainText('.agents/skills/demo/SKILL.md');await expect(page.locator('[data-retired-rules]')).toContainText('.bot/guide.md');await expect(page.getByRole('dialog')).toHaveCount(0);
   // A skill is read-only here: it is changed in the repository. The console override editor is gone (#935).
   await page.locator('[data-rule-file=".agents/skills/demo/SKILL.md"]').getByRole('button',{name:'查看内容',exact:true}).click();const skill=page.locator('[data-rule-path=".agents/skills/demo/SKILL.md"]');await expect(skill).toContainText('Demo skill');

@@ -13,7 +13,7 @@ async function fixture() {
     if(state.offline)throw new Error('manager_unavailable');if(state.recovering)fail(503,'manager_not_ready');if(state.responseError)fail(403,'private_response_detail');if(state.absent)return null;
     return {repository_id:id,generation:1,state:state.liveState,desired:'ready',revision:1,computer:{...structuredClone(state.computer),...(id==='202'?{cpus:8}: {})}};}};
   const h=await harness(undefined,manager),{admin,password}=await setup(h),a=await account(admin);await repository(admin,a.id,'101');await repository(admin,a.id,'202');
-  for(const id of ['101','202'])new RuleService(h.store).cache(id,'a'.repeat(40),{});
+  for(const id of ['101','202'])await new RuleService(h.store).cache(id,'a'.repeat(40),{});
   for(const [id,status] of [['active','running'],['queued-old','queued'],['queued-new','queued']])await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary) VALUES(?,'101','task.request',?,?)",id,status,id);
   await seed(h.store, "INSERT INTO task_claims VALUES('active','101','fixture-claim',?)",new Date().toISOString());
   return {h,admin,password,state,close:async()=>{await h.stop();rmSync(h.directory,{recursive:true,force:true});}};

@@ -142,13 +142,13 @@ export class Store {
     // Group bindings left on Native move to Pi at every start (#1257).
     await pinGroupBindingsToPi(this);
     await repairLegacySchedules(this);
+    // The built-in compute node is there from the start (inserted before clusterView starts listening so startup does not echo a self-notification).
+    await ensureLocalComputeNode(this);
     // What the node hub, the SSH grants, the redactor and the management assistant read synchronously (W11e3), loaded
     // before the steps below write what they follow.
     await clusterView(this).follow(this.notifications);
     await sshTargetView(this).follow(this.notifications);
     await serviceRoleDirectory(this).follow(this.notifications);
-    // The built-in compute node is there from the start.
-    await ensureLocalComputeNode(this);
     await migrateLegacyServiceBindings(this);
     await syncBuiltinSkills(this, { strict: false });
     await settleManagementState(this);

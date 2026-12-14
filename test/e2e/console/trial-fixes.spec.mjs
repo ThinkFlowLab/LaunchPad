@@ -18,7 +18,7 @@ test('项目保存、规则刷新、未启动仓库、任务过程及390px导航
   const current=await readManagerPrompt(h.store,'101');await saveManager(h.store,'101',{expected_revision:current.revision,prompt:current.content+'\n\nConsole-only directive'},null,'test');
   await seed(h.store, "UPDATE policies SET rule_overrides=? WHERE repository_id='101'",JSON.stringify({'.bot/rules/issue-review.md':'Console-only directive'}));
   await admin('/api/repositories/101/policy','PATCH',{review_label:'console-label'});
-  const rules=new RuleService(h.store,manager);rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.bot/rules/pr-review.md':'','.bot/computer.yaml':''});
+  const rules=new RuleService(h.store,manager);await rules.cache('101','a'.repeat(40),{'.bot/guide.md':'','.bot/rules/pr-review.md':'','.bot/computer.yaml':''});
   await onboard.save('public',{origin:'https://hooks.invalid'});await onboard.save('app',{slug:'fixture-app',account_id:a.id,installations:1});await onboard.save('model',model.id);
   await seed(h.store, "INSERT INTO tasks(id,repository_id,kind,status,summary,object_number,phase,head_sha) VALUES('timeline','101','review.pr','succeeded','Review',7,'done',?)",'a'.repeat(40));
   for(const [i,event]of [{type:'model',step:1,content:'Inspected code'},{type:'model',content:'Ready to finish'},{type:'tool',name:'create_pull_request',arguments:{summary:'Fixed the requested behavior',test_command:'npm test'},result:{finished:true}}].entries())await seed(h.store, 'INSERT INTO task_logs(id,task_id,content,created_at) VALUES(?,?,?,?)','log'+i,'timeline',JSON.stringify(event),new Date().toISOString());

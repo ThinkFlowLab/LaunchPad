@@ -39,6 +39,29 @@ test('a write is in its own snapshot when it returns and reaches another process
   await assert.rejects(a.settings.set('unknown.key', 1), /unknown platform setting/);
 });
 
+test('a self-write does not echo a redundant refresh through LISTEN while another process still refreshes', async t => {
+  const { url, drop } = await testDatabase(null);
+  const seenA = [], seenB = [];
+  const dbA = new Database({ url, applicationName: 'settings-self-a', log: () => {}, onStatement: sql => seenA.push(sql) });
+  const dbB = new Database({ url, applicationName: 'settings-self-b', log: () => {}, onStatement: sql => seenB.push(sql) });
+  const a = new PlatformSettings(dbA, new Notifications(dbA));
+  const b = new PlatformSettings(dbB, new Notifications(dbB));
+  t.after(async () => { await a.stop(); await b.stop(); await dbA.close(); await dbB.close(); await drop(); });
+  await a.start(); await b.start();
+  seenA.length = 0; seenB.length = 0;
+  await a.set('tasks.concurrency', 5);
+  await eventually(() => b.get('tasks.concurrency'), 5);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(seenA.filter(sql => /SELECT key, value FROM settings/.test(sql)).length, 1);
+  assert.ok(seenB.some(sql => /SELECT key, value FROM settings/.test(sql)));
+  // setIfAbsent on an existing key emits neither a notify nor a refresh.
+  seenA.length = 0; seenB.length = 0;
+  assert.equal(await a.setIfAbsent('tasks.concurrency', 9), false);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(seenA.filter(sql => /SELECT key, value FROM settings/.test(sql)).length, 0);
+  assert.equal(seenB.filter(sql => /SELECT key, value FROM settings/.test(sql)).length, 0);
+});
+
 test('a write rolled back with its transaction changes no snapshot', async t => {
   const [a, b] = await processes(t);
   await a.settings.start(); await b.settings.start();

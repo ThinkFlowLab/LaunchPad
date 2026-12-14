@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { RefreshQueue } from '../db/refresh.js';
 import type { Database, TransactionSql } from '../db/database.js';
 import type { Notifications } from '../db/notify.js';
@@ -47,6 +48,7 @@ const channel = 'settings';
 export class PlatformSettings {
   private values = new Map<string, SettingValue>();
   private loaded = false;
+  private readonly origin = randomBytes(6).toString('hex');
   private readonly refreshes = new RefreshQueue('settings', () => this.read());
   private unlisten: (() => Promise<void>) | undefined;
 
@@ -55,7 +57,11 @@ export class PlatformSettings {
   /** Loads the snapshot and starts following changes; resolves once the snapshot is loaded. */
   async start(): Promise<void> {
     this.refreshes.start();
-    this.unlisten ??= await this.notifications.listen(channel, () => void this.refresh().catch(logRefreshFailure), () => void this.refresh().catch(logRefreshFailure));
+    // Self-writes refresh in `afterCommit`; ignoring our own notification echo avoids a duplicate SELECT after commit.
+    this.unlisten ??= await this.notifications.listen(channel, payload => {
+      if (payload.startsWith(`${this.origin}:`)) return;
+      void this.refresh().catch(logRefreshFailure);
+    }, () => void this.refresh().catch(logRefreshFailure));
     await this.refresh();
   }
 
@@ -80,7 +86,14 @@ export class PlatformSettings {
 
   /** Saves a value only if the key has none (a marker, a start time); says whether it saved it. */
   async setIfAbsent(key: PlatformSettingKey, value: SettingValue): Promise<boolean> {
-    return this.write(key, async sql => (await sql`INSERT INTO settings (key, value) VALUES (${key}, ${sql.json(value)}) ON CONFLICT (key) DO NOTHING`).count > 0);
+    if (!isPlatformSettingKey(key)) throw new Error(`unknown platform setting ${key}`);
+    return this.db.transaction(async sql => {
+      const inserted = (await sql`INSERT INTO settings (key, value) VALUES (${key}, ${sql.json(value)}) ON CONFLICT (key) DO NOTHING`).count > 0;
+      if (!inserted) return false;
+      await this.notifications.notify(channel, `${this.origin}:${key}`);
+      await this.db.afterCommit(() => this.refresh());
+      return true;
+    });
   }
 
   /** Adds `delta` to a number (0 when unset) in one statement, so writers in several processes never lose a count; returns the sum. */
@@ -103,7 +116,7 @@ export class PlatformSettings {
     if (!isPlatformSettingKey(key)) throw new Error(`unknown platform setting ${key}`);
     return this.db.transaction(async sql => {
       const result = await change(sql);
-      await this.notifications.notify(channel, key);
+      await this.notifications.notify(channel, `${this.origin}:${key}`);
       await this.db.afterCommit(() => this.refresh());
       return result;
     });
@@ -122,7 +135,7 @@ export class PlatformSettings {
       const [row] = await sql<{ value: SettingValue }[]>`SELECT value FROM settings WHERE key = ${key} FOR UPDATE`;
       if (!row || (matches && !matches(row.value))) return false;
       await sql`DELETE FROM settings WHERE key = ${key}`;
-      await this.notifications.notify(channel, key);
+      await this.notifications.notify(channel, `${this.origin}:${key}`);
       await this.db.afterCommit(() => this.refresh());
       return true;
     });

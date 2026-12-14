@@ -25,11 +25,15 @@ export async function openRoleFromList(page, name) {
 export async function openRoleFormAdvanced(page) {
   const fold = page.getByTestId('role-form-advanced');
   await fold.waitFor({ state: 'attached', timeout: 15000 });
-  if (!(await fold.evaluate(el => el.open))) {
-    await fold.locator('summary').first().click();
-  }
-  await fold.evaluate(el => { el.open = true; el.setAttribute('open', ''); });
-  await expect.poll(async () => fold.evaluate(el => el.open)).toBe(true);
+  await expect.poll(async () => {
+    if (!(await fold.count())) return false;
+    const isOpen = await fold.evaluate(el => el.open).catch(() => false);
+    if (!isOpen) {
+      await fold.locator('summary').first().click().catch(() => {});
+      await fold.evaluate(el => { el.open = true; el.setAttribute('open', ''); }).catch(() => {});
+    }
+    return fold.evaluate(el => el.open).catch(() => false);
+  }, { timeout: 15000 }).toBe(true);
   // Permissions equal to the role's defaults are folded under 「与默认相同」 (#850); tests edit those too.
   const defaults = fold.getByTestId('role-permission-defaults');
   if (await defaults.count()) await defaults.evaluate(el => { el.open = true; });
@@ -53,7 +57,10 @@ export async function goRolePage(page, { role, view, tab } = {}) {
     : role ? `#/projects/${project}/roles/${id}`
     : `#/projects/${project}/roles`;
   await page.evaluate(h => { location.hash = h; }, next);
-  if (role) await expect(page.getByTestId('role-form')).toBeVisible({ timeout: 15000 });
+  if (role) {
+    await expect(page.getByTestId('role-form')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator(`[id="role-${id}-basic"]`)).toBeVisible({ timeout: 15000 });
+  }
   else if (!activeTab) {
     await expect(page.getByRole('heading', { name: '角色概览', exact: true }).or(page.getByRole('heading', { name: 'Roles', exact: true }))).toBeVisible({ timeout: 15000 });
   }

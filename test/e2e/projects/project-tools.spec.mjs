@@ -77,7 +77,7 @@ async function createFixture() {
   const { admin, password } = await setup(h);
   const acc = await account(admin);
   await repository(admin, acc.id, '101');
-  new RuleService(h.store).cache('101', 'a'.repeat(40), {});
+  await new RuleService(h.store).cache('101', 'a'.repeat(40), {});
   return {
     h, admin, password, ptRoot, state,
     close: async () => { await h.stop(); rmSync(h.directory, { recursive: true, force: true }); rmSync(ptRoot, { recursive: true, force: true }); },

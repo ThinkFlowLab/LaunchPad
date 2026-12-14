@@ -99,7 +99,7 @@ test('a file is opened and closed with one write each; appending a record never 
   const scope = runScope('101', 't', 'run-1');
   let first;
   const opened = await pgStatements(store, async () => { first = store.trajectories.append(scope, 'log', 'l1', { text: 'one' }); await store.trajectories.indexed(first); });
-  assert.equal(opened.seen.length, 1, 'opening inserts the entry');
+  assert.equal(opened.seen.length, 1, `opening inserts the entry (got: ${JSON.stringify(opened.seen)})`);
   const appended = await pgStatements(store, async () => {
     for (let i = 0; i < 20; i++) store.trajectories.append(scope, i % 2 ? 'tool_call' : 'tool_result', 'op' + i, { i, body: 'x'.repeat(100) });
     await store.trajectories.settle();

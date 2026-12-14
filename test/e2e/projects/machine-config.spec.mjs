@@ -22,7 +22,7 @@ async function fixture() {
     });
     expect(saved.status).toBe(201);
     // The default branch still has a .bot/computer.yaml; since #935 it is only a name and changes nothing here.
-    new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
+    await new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
     return { h, password, manager, close };
   } catch (err) { await close(); throw err; }
 }

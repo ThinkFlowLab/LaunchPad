@@ -116,11 +116,11 @@ test.describe('computer-defaults', () => {
       return projects.operate(repo, action, input);
     };
     const manager = { call: (method, path, input) => route(method, path, input).catch(error => error instanceof ManagerError ? fail(error.status, error.message) : Promise.reject(error)) };
-    const host = () => docker.containers.get(projects.names('101', 1).container).HostConfig;
+    const host = () => docker.containers.get(projects.names('101', 1).container)?.HostConfig;
     const h = await harness(undefined, manager), errors = []; page.on('pageerror', e => errors.push(e.message));
     try {
       const { admin, password } = await setup(h), a = await account(admin); await repository(admin, a.id, '101');
-      new RuleService(h.store).cache('101', 'a'.repeat(40), {});
+      await new RuleService(h.store).cache('101', 'a'.repeat(40), {});
       for (let i = 0; i < 2; i++) await h.projects.reconcile();
       await page.goto(h.admin + '/#/settings/work-computers'); await page.getByLabel('用户名', { exact: true }).fill('administrator');
       await page.getByLabel('密码', { exact: true }).fill(password); await page.getByRole('button', { name: '登录', exact: true }).click();
@@ -135,7 +135,7 @@ test.describe('computer-defaults', () => {
       await expect(defaults).toContainText('已保存：新建的虚拟电脑立即使用，已有的在空闲时重建');
       expect(await projects.resourceDefaults()).toEqual({ cpus: 4, memory_mb: 8192, pids: 1024, tmp_mb: 4096 });
       // Saving reconciles at once; no task runs on 101, so it is rebuilt with the new defaults.
-      await expect.poll(() => [host().NanoCpus, host().Memory]).toEqual([4e9, 8192 * mib]);
+      await expect.poll(() => [host()?.NanoCpus, host()?.Memory]).toEqual([4e9, 8192 * mib]);
       expect((await projects.describe('101')).computer.resources_pending).toBe(false);
 
       // The project resource override form leaves resources that follow the default empty; a value of its own stays when the default changes.
@@ -144,11 +144,11 @@ test.describe('computer-defaults', () => {
       await expect(cores).toHaveValue(''); await expect(cores).toHaveAttribute('placeholder', '留空使用全局默认（4）');
       await cores.fill('3'); await consoleSave(page).click();
       await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-      await expect.poll(async () => [(await projects.own('101')).cpus, host().NanoCpus]).toEqual([3, 3e9]);
+      await expect.poll(async () => [(await projects.own('101')).cpus, host()?.NanoCpus]).toEqual([3, 3e9]);
       await expect(cores).toHaveValue('3');
       await cores.fill(''); await consoleSave(page).click();
       await expect(page.locator('#project-page')).toContainText('已保存，虚拟电脑已按新配置重建');
-      await expect.poll(async () => [(await projects.own('101')).cpus, host().NanoCpus]).toEqual([undefined, 4e9]);
+      await expect.poll(async () => [(await projects.own('101')).cpus, host()?.NanoCpus]).toEqual([undefined, 4e9]);
 
       await page.setViewportSize({ width: 390, height: 844 }); await page.goto(h.admin + '/#/settings/work-computers'); await expect(defaults).toContainText('8 CPU');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

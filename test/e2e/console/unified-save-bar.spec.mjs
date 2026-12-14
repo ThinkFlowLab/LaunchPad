@@ -106,7 +106,7 @@ test('超管资源覆写把「重新读取」直接放进保存栏，有草稿�
       operation_id: randomBytes(24).toString('hex'), generation: 1, spec: { cpus: 3 }
     });
     expect(saved.status).toBe(201);
-    new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
+    await new RuleService(h.store).cache('101', 'a'.repeat(40), { '.bot/computer.yaml': '' });
     await page.setViewportSize({ width: 1440, height: 900 });
     await login(page, h.admin + '/#/projects/101/machine', password);
     await expect(page.getByTestId('machine-resource-overrides')).toBeVisible();
