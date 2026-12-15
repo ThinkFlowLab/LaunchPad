@@ -31,9 +31,12 @@ async function fixture(t, input, summary = 'implement feature') {
     const body = JSON.parse(raw);
     requests.push(body);
     const names = body.tools.map(t => t.function.name), seen = body.messages.filter(m => m.role === 'tool');
-    const message = names.includes('read_skill') && !seen.length
-      ? call('read_skill', { path: 'defaults/layered-ci-gates/SKILL.md' }, 'read')
-      : call('finish', { summary: 'done' }, 'finish');
+    const skillReads = [
+      call('read_skill', {}, 'list'),
+      call('read_skill', { path: 'defaults/layered-ci-gates/SKILL.md' }, 'read'),
+    ];
+    const message = (names.includes('read_skill') ? skillReads[seen.length] : undefined)
+      ?? call('finish', { summary: 'done' }, 'finish');
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ choices: [{ message }] }));
   });
@@ -57,9 +60,11 @@ test('Dev and Reviewer read layered-ci-gates from explicit ci-gates bundle; unbi
   const first = ci.requests[0], context = JSON.parse(first.messages.at(-1).content).role_context;
   assert.ok(first.tools.some(t => t.function.name === 'read_skill'));
   assert.equal(context.skills.bundle, '@role-skills/dev');
-  assert.ok(context.skills.files.some(f => f.path === 'defaults/layered-ci-gates/references/github-setup.md'));
-  assert.ok(context.skills.files.some(f => f.path === 'defaults/test-driven-development/SKILL.md'));
-  const result = JSON.parse(ci.requests[1].messages.find(m => m.role === 'tool').content);
+  assert.ok(context.skills.summaries.some(f => f.path === 'defaults/test-driven-development/SKILL.md'));
+  assert.ok(context.skills.summaries.every(f => f.support_files === undefined));
+  assert.equal(context.skills.files, undefined);
+  const [listing, result] = ci.requests[2].messages.filter(m => m.role === 'tool').map(m => JSON.parse(m.content));
+  assert.ok(listing.files.some(f => f.path === 'defaults/layered-ci-gates/references/github-setup.md'));
   assert.equal(result.path, 'defaults/layered-ci-gates/SKILL.md');
   assert.match(result.content, /# Layered CI gates/);
   assert.ok(copyGet(ci.s, "SELECT 1 FROM task_history WHERE type='skill_read' AND json_extract(data,'$.path')='defaults/layered-ci-gates/SKILL.md'"));
