@@ -230,7 +230,9 @@ export class ChannelService {
     // Start requests (#933): super administrators, then the requester, are told in their Feishu private chat.
     management.onboarding.apply.requests.notify=(principals,text,about)=>this.onboardingNotice(principals,text,about);
     management.conversationSchedules=async(actor,conversation)=>{
-      const chat=await personalChat(conversation);if(!chat||chat.chat_type!=='p2p')return;
+      const chat=await personalChat(conversation)
+        ?? await channelGet(store, "SELECT h.* FROM channel_schedules s JOIN channel_chats h ON h.id=s.chat_id WHERE s.conversation_id=? AND s.kind='personal' AND s.owner_id=? LIMIT 1", conversation, actor.principal_id);
+      if(!chat||chat.chat_type!=='p2p')return;
       return args=>this.schedules.conversation(chat.id,{actor},args);
     };
     // The timers of bound groups (#1362), for a person who may manage at least one of them, in any of their conversations.

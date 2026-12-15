@@ -55,7 +55,7 @@ const columns: Record<string, string> = {
   channel_service_tasks: 'task_id binding_id chat_id source_message command_id created_at',
   channel_service_turn_messages: 'turn_id sequence payload outbox_id created_at',
   channel_turn_inputs: 'turn_id source_event chat_id needs_reply state created_at injected_at outbox_id',
-  channel_schedules: 'id chat_id kind owner_id created_by name prompt timezone cron interval_ms start_at state reason revision conversation_id next_at created_at updated_at',
+  channel_schedules: 'id chat_id kind owner_id created_by name prompt timezone cron interval_ms run_at start_at state reason revision conversation_id next_at created_at updated_at',
   channel_schedule_runs: 'id schedule_id logical_key trigger scheduled_at state error schedule_revision message_id turn_id outbox_id started_by created_at updated_at',
   channel_task_results: 'id task_id state attempts next_attempt last_error outbox_id turn_id snapshot_key',
 };

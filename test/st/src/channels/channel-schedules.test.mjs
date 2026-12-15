@@ -292,3 +292,289 @@ test('two writers cannot both update one schedule revision, and a live owner blo
     schedules.execute = previous;
   }
 });
+
+test('one-shot (run_at) timers validate future times, fire once, complete on success/silence/misfire, and reactivate when re-edited', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  const group = await boundGroup(f, ['101']);
+  const now = { value: Date.UTC(2026, 11, 15, 6, 0, 0) }; // 2026-12-15 14:00:00 Asia/Shanghai
+  f.service.schedules.clock = () => now.value;
+
+  // Validation: past, invalid, and mutually exclusive combinations are refused with clear codes.
+  assert.equal((await timer(f.admin, group, { cron: undefined, run_at: now.value - 60000 })).value.error, 'channel_schedule_run_at_past');
+  assert.equal((await timer(f.admin, group, { cron: undefined, run_at: '2026-12-15T14:00:00+08:00' })).value.error, 'channel_schedule_run_at_past');
+  assert.equal((await timer(f.admin, group, { cron: undefined, run_at: 'not-a-timestamp' })).value.error, 'channel_schedule_run_at_invalid');
+  assert.equal((await timer(f.admin, group, { cron: '0 9 * * *', run_at: now.value + 3600_000 })).value.error, 'channel_schedule_recurrence_required');
+  assert.equal((await timer(f.admin, group, { cron: undefined, interval_minutes: 10, run_at: now.value + 3600_000 })).value.error, 'channel_schedule_recurrence_required');
+
+  // Preview accepts naive wall-clock in timezone and returns the single planned epoch ms.
+  const expectedAt = Date.UTC(2026, 11, 15, 7, 30, 0); // 15:30 Asia/Shanghai
+  const preview = await f.admin('/api/channels/schedules/preview', 'POST', { timezone: 'Asia/Shanghai', run_at: '2026-12-15T15:30' });
+  assert.equal(preview.status, 201, JSON.stringify(preview.value));
+  assert.deepEqual(preview.value.future, [expectedAt]);
+
+  // Create via API with naive wall-clock string; check rendered fields.
+  const created = await timer(f.admin, group, { name: '发版复查', prompt: '检查发版是否稳定并汇报。', cron: undefined, run_at: '2026-12-15T15:30' });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+  const s = created.value.schedule;
+  assert.deepEqual({ cron: s.cron, interval: s.interval_minutes, run_at: s.run_at, next_at: s.next_at, future: s.future, state: s.state },
+    { cron: null, interval: null, run_at: expectedAt, next_at: expectedAt, future: [expectedAt], state: 'active' });
+
+  // Manual runNow before the scheduled time runs once without completing or clearing next_at.
+  scriptedModel(f, ['手动预检：一切正常。']);
+  assert.equal((await f.admin('/api/channels/schedules/' + s.id + '/run', 'POST', {})).status, 201);
+  assert.equal((await settled(f, s.id)).state, 'completed');
+  const afterManual = await channelGet(f.h.store, 'SELECT state,next_at,run_at FROM channel_schedules WHERE id=?', s.id);
+  assert.deepEqual({ ...afterManual }, { state: 'active', next_at: expectedAt, run_at: expectedAt });
+
+  // Concurrent ticks at run_at claim only one timer run, clear next_at atomically, deliver final reply, and complete the schedule.
+  scriptedModel(f, ['一次性发版复查：全部服务健康。']);
+  now.value = expectedAt + 1000;
+  await Promise.all([f.service.schedules.tick(), f.service.schedules.tick()]);
+  await f.service.schedules.drain();
+  const timerRuns = (await runs(f, s.id)).filter(r => r.trigger === 'timer');
+  assert.equal(timerRuns.length, 1);
+  assert.equal(timerRuns[0].state, 'completed', timerRuns[0].error);
+  await until(() => cards(f, group).find(c => c.includes('一次性发版复查：全部服务健康')));
+  const completedRow = await channelGet(f.h.store, 'SELECT state,reason,next_at,run_at FROM channel_schedules WHERE id=?', s.id);
+  assert.deepEqual({ ...completedRow }, { state: 'completed', reason: null, next_at: null, run_at: expectedAt });
+  // Subsequent ticks never fire again.
+  now.value += 60_000;
+  await f.service.schedules.tick();
+  assert.equal((await runs(f, s.id)).filter(r => r.trigger === 'timer').length, 1);
+
+  // Pause/resume on a completed one-shot timer is refused cleanly; manual runNow still works and preserves completed state.
+  const revCompleted = (await channelGet(f.h.store, 'SELECT revision FROM channel_schedules WHERE id=?', s.id)).revision;
+  assert.equal((await f.admin('/api/channels/schedules/' + s.id, 'PATCH', { expected_revision: revCompleted, enabled: true })).value.error, 'channel_schedule_completed');
+  assert.equal((await f.admin('/api/channels/schedules/' + s.id, 'PATCH', { expected_revision: revCompleted, enabled: false })).value.error, 'channel_schedule_completed');
+  scriptedModel(f, ['再次手动运行完成。']);
+  assert.equal((await f.admin('/api/channels/schedules/' + s.id + '/run', 'POST', {})).status, 201);
+  await f.service.schedules.drain();
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_schedules WHERE id=?', s.id)).state, 'completed');
+
+  // Re-editing a completed one-shot timer with a new future run_at reactivates it; switching to cron also works.
+  const nextRunAt = now.value + 3600_000;
+  const reactivated = await f.admin('/api/channels/schedules/' + s.id, 'PATCH', {
+    expected_revision: revCompleted, name: '发版复查', prompt: '检查发版是否稳定并汇报。', timezone: 'Asia/Shanghai', run_at: nextRunAt,
+  });
+  assert.equal(reactivated.status, 200, JSON.stringify(reactivated.value));
+  assert.equal(reactivated.value.schedule.state, 'active');
+  assert.equal(reactivated.value.schedule.next_at, nextRunAt);
+  // Silent one-shot completion also transitions to completed.
+  scriptedModel(f, ['']);
+  now.value = nextRunAt + 1000;
+  await f.service.schedules.tick();
+  await f.service.schedules.drain();
+  assert.equal((await runs(f, s.id)).at(-1).state, 'silent');
+  assert.equal((await channelGet(f.h.store, 'SELECT state,reason,next_at FROM channel_schedules WHERE id=?', s.id)).state, 'completed');
+
+  // Missed one-shot timer (past 10-minute grace window) skips and transitions to completed with reason=channel_schedule_missed.
+  const missedAt = now.value + 60_000;
+  const missedCreated = await timer(f.admin, group, { name: '错过的一次性检查', prompt: '检查日志。', cron: undefined, run_at: missedAt });
+  assert.equal(missedCreated.status, 201);
+  const mId = missedCreated.value.schedule.id;
+  now.value = missedAt + 20 * 60_000;
+  await f.service.schedules.tick();
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT state,error FROM channel_schedule_runs WHERE schedule_id=?', mId)) },
+    { state: 'skipped', error: 'channel_schedule_missed' });
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT state,reason,next_at FROM channel_schedules WHERE id=?', mId)) },
+    { state: 'completed', reason: 'channel_schedule_missed', next_at: null });
+
+  // Editing the missed/completed timer via conversation_schedules (switching to cron without explicit enabled) reactivates it and clears reason.
+  const binding = await channelGet(f.h.store, 'SELECT id FROM channel_service_bindings WHERE chat_id=?', group.id);
+  const switched = await f.service.schedules.conversation(group.id, { binding: binding.id }, { action: 'update', id: mId, cron: '0 10 * * *' });
+  assert.equal(switched.schedule.state, 'active');
+  assert.equal(switched.schedule.reason, null);
+  assert.equal(switched.schedule.cron, '0 10 * * *');
+  assert.equal(switched.schedule.run_at, null);
+  assert.ok(switched.schedule.next_at > now.value);
+
+  // Pausing a one-shot timer before its run_at, letting run_at pass, then trying to resume refuses with channel_schedule_run_at_past.
+  const pausedAt = now.value + 60_000;
+  const pausedCreated = (await timer(f.admin, group, { name: '待暂停一次性', prompt: '检查。', cron: undefined, run_at: pausedAt })).value.schedule;
+  const pausedRes = (await f.admin('/api/channels/schedules/' + pausedCreated.id, 'PATCH', { expected_revision: pausedCreated.revision, enabled: false })).value.schedule;
+  assert.equal(pausedRes.state, 'paused');
+  now.value = pausedAt + 5000;
+  assert.equal((await f.admin('/api/channels/schedules/' + pausedCreated.id, 'PATCH', { expected_revision: pausedRes.revision, enabled: true })).value.error, 'channel_schedule_run_at_past');
+});
+
+test('conversation_schedules and group_schedules expose native run_at guidance and create one-shot timers', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  const chat = await privateChat(f);
+  const group = await boundGroup(f, ['101']);
+  const futureIso = new Date(Date.now() + 2 * 3600_000).toISOString();
+
+  // Group chat: assistant creates a one-shot timer with run_at via conversation_schedules.
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'create', name: '14点复查', prompt: '检查 PR 状态并汇报。', run_at: futureIso }],
+    done => `已设置一次性复查，计划时间 ${new Date(done[0].schedule.run_at).toISOString()}`,
+  ]);
+  const groupRow = await finished(f.h, (await post(f.h, f.id, inGroup('两小时后帮我检查一次 PR 状态', 'ou_alice'))).value.operation_id);
+  assert.equal(groupRow.state, 'completed', groupRow.error);
+  const groupTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'conversation_schedules');
+  assert.ok(groupTool.function.parameters.properties.run_at, 'conversation_schedules exposes run_at parameter');
+  assert.match(groupTool.function.description, /run_at.*one-shot/i);
+  assert.match(groupTool.function.description, /never simulate a one-shot timer with a yearly cron/i);
+  assert.match(f.requests.at(-1).messages[0].content, /always use run_at directly rather than a yearly cron/i);
+
+  // Private chat: management assistant creates a one-shot private timer via conversation_schedules and a group one-shot via group_schedules.
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'create', name: '私聊提醒', prompt: '提醒我看 CI。', run_at: futureIso }],
+    ['group_schedules', { action: 'create', group_id: group.id, name: '群一次性提醒', prompt: '群里提醒发版检查。', run_at: futureIso }],
+    done => `私聊与群一次性定时均已创建（${done[0].schedule.id} / ${done[1].schedule.id}）`,
+  ]);
+  const dmRow = await finished(f.h, (await post(f.h, f.id, envelope('两小时后私聊和群里各提醒一次'))).value.operation_id);
+  assert.equal(dmRow.state, 'completed', dmRow.error);
+  const groupSchedulesTool = f.requests.at(-1).tools.find(tool => tool.function.name === 'group_schedules');
+  assert.ok(groupSchedulesTool.function.parameters.properties.run_at, 'group_schedules exposes run_at parameter');
+  assert.match(groupSchedulesTool.function.description, /never fake a one-shot timer with a yearly cron/i);
+  assert.match(f.requests.at(-1).messages[0].content, /one-shot future run_at/i);
+  const dmTimers = (await f.admin('/api/channels/chats/' + chat.id + '/schedules')).value.schedules;
+  assert.equal(dmTimers.length, 1);
+  assert.equal(dmTimers[0].run_at, Date.parse(futureIso));
+  const groupTimers = (await f.admin('/api/channels/chats/' + group.id + '/schedules')).value.schedules;
+  assert.equal(groupTimers.length, 2);
+  assert.ok(groupTimers.every(item => item.run_at === Date.parse(futureIso)));
+});
+
+test('in-flight schedule runs survive self-delete, self-pause and self-update and deliver final results without alerting maintainers', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  const dm = await privateChat(f);
+  const group = await boundGroup(f, ['101']);
+
+  // 1. Group recurring timer deletes itself during its own run: run completes, message delivers, zero maintainer alerts.
+  const selfDelete = (await timer(f.admin, group, { name: '巡检自删', prompt: '发现目标已完成后删除本定时任务并汇报。', cron: '0 9 * * *' })).value.schedule;
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'delete', id: selfDelete.id }],
+    '目标已完成，我已自动删除本巡检任务。',
+  ]);
+  const at1 = Date.now() - 1000; await due(f, selfDelete.id, at1);
+  await f.service.schedules.tick();
+  const run1 = await settled(f, selfDelete.id, 'timer:' + at1);
+  assert.equal(run1.state, 'completed', run1.error);
+  assert.equal(run1.error, null);
+  await until(() => cards(f, group).find(c => c.includes('目标已完成，我已自动删除本巡检任务')));
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_schedules WHERE id=?', selfDelete.id)).state, 'deleted');
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 0);
+  assert.ok(!cards(f, dm).some(c => c.includes('群聊助手异常告警')));
+
+  // 2. Group recurring timer pauses itself during its own run: run completes and delivers final report cleanly.
+  const selfPause = (await timer(f.admin, group, { name: '巡检自停', prompt: '完成后暂停本定时任务并汇报。', cron: '0 10 * * *' })).value.schedule;
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'pause', id: selfPause.id }],
+    '本轮达标，已暂停后续巡检。',
+  ]);
+  const at2 = Date.now() - 1000; await due(f, selfPause.id, at2);
+  await f.service.schedules.tick();
+  const run2 = await settled(f, selfPause.id, 'timer:' + at2);
+  assert.equal(run2.state, 'completed', run2.error);
+  await until(() => cards(f, group).find(c => c.includes('本轮达标，已暂停后续巡检')));
+  assert.equal((await channelGet(f.h.store, 'SELECT state,reason FROM channel_schedules WHERE id=?', selfPause.id)).state, 'paused');
+
+  // 3. Group one-shot timer reschedules itself to a new future run_at mid-run: finish() must NOT clobber it to completed!
+  const rescheduleTarget = Date.now() + 3 * 3600_000;
+  const selfReschedule = (await timer(f.admin, group, { name: '一次延期', prompt: '若未就绪则改到 3 小时后再查。', cron: undefined, run_at: Date.now() + 60_000 })).value.schedule;
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'update', id: selfReschedule.id, run_at: rescheduleTarget }],
+    'PR 尚未合入，已改期至 3 小时后再次检查。',
+  ]);
+  const at3 = Date.now() - 1000; await due(f, selfReschedule.id, at3);
+  await f.service.schedules.tick();
+  const run3 = await settled(f, selfReschedule.id, 'timer:' + at3);
+  assert.equal(run3.state, 'completed', run3.error);
+  await until(() => cards(f, group).find(c => c.includes('PR 尚未合入，已改期至 3 小时后再次检查')));
+  const rescheduledRow = await channelGet(f.h.store, 'SELECT state,run_at,next_at FROM channel_schedules WHERE id=?', selfReschedule.id);
+  assert.deepEqual({ ...rescheduledRow }, { state: 'active', run_at: rescheduleTarget, next_at: rescheduleTarget });
+
+  // 4. Private chat timer deletes itself via conversation_schedules during its own run and still delivers its final reply.
+  const dmSelfDelete = (await timer(f.admin, dm, { name: '私聊巡检自删', prompt: '完成后删除自己并汇报。', cron: '0 11 * * *' })).value.schedule;
+  scriptedModel(f, [
+    ['conversation_schedules', { action: 'delete', id: dmSelfDelete.id }],
+    '私聊检查已完成并清理定时任务。',
+  ]);
+  const at4 = Date.now() - 1000; await due(f, dmSelfDelete.id, at4);
+  await f.service.schedules.tick();
+  const run4 = await settled(f, dmSelfDelete.id, 'timer:' + at4);
+  assert.equal(run4.state, 'completed', run4.error);
+  await until(() => cards(f, dm).find(c => c.includes('私聊检查已完成并清理定时任务')));
+  assert.equal((await channelGet(f.h.store, 'SELECT state FROM channel_schedules WHERE id=?', dmSelfDelete.id)).state, 'deleted');
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 0);
+});
+
+test('authority revocation, binding changes and manual console stop still strictly abort schedule runs and delivery without false alerts', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  const dm = await privateChat(f);
+  const group = await boundGroup(f, ['101']);
+
+  // 1. Mid-run group binding edit (scope/prompt change -> binding_revision/fence moves) aborts the run cleanly and sends no alert.
+  const s1 = (await timer(f.admin, group, { name: '边界变更测试', prompt: '检查仓库状态。', cron: '0 9 * * *' })).value.schedule;
+  let holdBinding = Promise.withResolvers();
+  const origListProjects = f.service.serviceBindings.reach.bind(f.service.serviceBindings);
+  let calls = 0;
+  f.modelState.respond = async (body, res) => {
+    calls++;
+    if (calls === 1) {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'list_projects', arguments: '{}' } }] } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      return;
+    }
+    await holdBinding.promise;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '不应送达的旧范围报告' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  };
+  const beforeSent = cards(f, group).length;
+  assert.equal((await f.admin('/api/channels/schedules/' + s1.id + '/run', 'POST', {})).status, 201);
+  await until(() => calls === 2);
+  const binding = await channelGet(f.h.store, 'SELECT * FROM channel_service_bindings WHERE chat_id=?', group.id);
+  assert.equal((await f.admin('/api/channels/chats/' + group.id + '/service-binding', 'PUT', {
+    scope: { kind: 'repositories', repositories: ['101'] }, prompt: '更新后的提示词', enabled: true, expected_revision: binding.revision,
+  })).status, 200);
+  holdBinding.resolve();
+  const failed1 = await settled(f, s1.id);
+  assert.equal(failed1.state, 'failed');
+  assert.equal(failed1.error, 'conversation_source_changed');
+  await f.service.tick();
+  assert.equal(cards(f, group).length, beforeSent);
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 0);
+  f.service.serviceBindings.reach = origListProjects;
+
+  // 2. Manual console stop on a running group schedule turn aborts delivery and triggers no maintainer alert.
+  const s2 = (await timer(f.admin, group, { name: '手动停止测试', prompt: '长时间巡检。', cron: '0 10 * * *' })).value.schedule;
+  let stopGate = Promise.withResolvers();
+  let stoppedModelCalled = false;
+  f.modelState.respond = async (_body, res) => {
+    stoppedModelCalled = true;
+    await stopGate.promise;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '不应发出的已停止结果' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+  };
+  t.after(() => stopGate.resolve());
+  const beforeStopSent = cards(f, group).length;
+  assert.equal((await f.admin('/api/channels/schedules/' + s2.id + '/run', 'POST', {})).status, 201);
+  await until(() => stoppedModelCalled);
+  const runningTurn = await until(async () => channelGet(f.h.store, "SELECT * FROM channel_service_turns WHERE chat_id=? AND state='running'", group.id));
+  const stopRes = await f.admin(`/api/channels/chats/${group.id}/service-turns/${runningTurn.id}/stop`, 'POST', {});
+  assert.equal(stopRes.status, 201, JSON.stringify(stopRes.value));
+  stopGate.resolve();
+  const stoppedRun = await settled(f, s2.id);
+  assert.equal(stoppedRun.state, 'failed');
+  assert.equal(stoppedRun.error, 'conversation_stopped');
+  await f.service.tick();
+  assert.equal(cards(f, group).length, beforeStopSent);
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 0);
+
+  // 3. guardDelivery still rejects delivery if authorization_revision changes before send (private chat) or binding changes (group).
+  const dmSched = (await timer(f.admin, dm, { name: '投递校验', prompt: '私聊汇报。', cron: '0 11 * * *' })).value.schedule;
+  clearInterval(f.service.timer);
+  scriptedModel(f, ['不应送达的旧权限私聊报告']);
+  const dmSentBefore = cards(f, dm).length;
+  assert.equal((await f.admin('/api/channels/schedules/' + dmSched.id + '/run', 'POST', {})).status, 201);
+  const dmRun = await settled(f, dmSched.id);
+  assert.equal(dmRun.state, 'completed');
+  // Bump the owner's authorization_revision before outbox delivery runs.
+  await seed(f.h.store, 'UPDATE principals SET authorization_revision=authorization_revision+1 WHERE id=?', f.principal);
+  await f.service.tick();
+  assert.equal(cards(f, dm).length, dmSentBefore);
+  const blockedOutbox = await channelGet(f.h.store, 'SELECT state,last_error FROM channel_outbox WHERE id=?', dmRun.outbox_id);
+  assert.equal(blockedOutbox.state, 'failed');
+  assert.equal(blockedOutbox.last_error, 'authorization_changed');
+});

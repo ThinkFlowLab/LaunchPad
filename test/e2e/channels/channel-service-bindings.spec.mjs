@@ -166,6 +166,34 @@ for (const width of [1440, 390]) test(`maintainer binds a group to the repositor
     await timer.getByRole('button', { name: '暂停', exact: true }).click();
     await expect(page.getByRole('article', { name: '定时任务 工作日巡检' }).getByText('已暂停 · 工作日巡检', { exact: true })).toBeVisible();
     expect((await channelGet(h.store, 'SELECT reason FROM channel_schedules')).reason).toBe('user_paused');
+    // One-shot (run_at) schedule: create via datetime-local in the chosen timezone, show completed state, and reactivate via edit.
+    await schedulesPanel.getByLabel('定时任务名称', { exact: true }).fill('发版后一次复查');
+    await schedulesPanel.getByLabel('任务提示词', { exact: true }).fill('检查本群仓库发版后的构建与告警状态，无异常简短汇报。');
+    await schedulesPanel.getByLabel('触发方式', { exact: true }).selectOption('once');
+    await schedulesPanel.getByLabel('触发时间（按上方时区）', { exact: true }).fill('2027-06-15T14:30');
+    await schedulesPanel.getByRole('button', { name: '预览触发时间', exact: true }).click();
+    await expect(schedulesPanel.getByRole('status')).toHaveText('接下来：2027-06-15 14:30:00');
+    await schedulesPanel.getByRole('button', { name: '保存定时任务', exact: true }).click();
+    const oneshot = page.getByRole('article', { name: '定时任务 发版后一次复查' });
+    await expect(oneshot.getByText('生效中 · 发版后一次复查', { exact: true })).toBeVisible();
+    await expect(oneshot.getByText('一次性 2027-06-15 14:30:00（Asia/Shanghai）', { exact: true })).toBeVisible();
+    const oneshotRow = await channelGet(h.store, 'SELECT id,state,cron,run_at,next_at FROM channel_schedules WHERE name=?', '发版后一次复查');
+    expect({ state: oneshotRow.state, cron: oneshotRow.cron, run_at: oneshotRow.run_at, next_at: oneshotRow.next_at }).toEqual({
+      state: 'active', cron: null, run_at: Date.UTC(2027, 5, 15, 6, 30, 0), next_at: Date.UTC(2027, 5, 15, 6, 30, 0),
+    });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await seed(h.store, "UPDATE channel_schedules SET state='completed',next_at=NULL WHERE id=?", oneshotRow.id);
+    await page.reload();
+    const completedOneshot = page.getByRole('article', { name: '定时任务 发版后一次复查' });
+    await expect(completedOneshot.getByText('已完成 · 发版后一次复查', { exact: true })).toBeVisible();
+    await expect(completedOneshot.getByRole('button', { name: '暂停', exact: true })).toHaveCount(0);
+    await expect(completedOneshot.getByRole('button', { name: '恢复', exact: true })).toHaveCount(0);
+    await completedOneshot.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(schedulesPanel.getByLabel('触发方式', { exact: true })).toHaveValue('once');
+    await expect(schedulesPanel.getByLabel('保存后立即生效', { exact: true })).toBeChecked();
+    await schedulesPanel.getByLabel('触发时间（按上方时区）', { exact: true }).fill('2027-06-16T09:00');
+    await schedulesPanel.getByRole('button', { name: '保存定时任务', exact: true }).click();
+    await expect(page.getByRole('article', { name: '定时任务 发版后一次复查' }).getByText('生效中 · 发版后一次复查', { exact: true })).toBeVisible();
     await page.getByRole('link', { name: '返回飞书绑定', exact: true }).click();
     await expect(page).toHaveURL(/#\/identity\/feishu$/);
     // Clicking the group binding row opens its chat history directly, with local search and a return link.

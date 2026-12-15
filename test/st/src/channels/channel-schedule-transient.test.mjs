@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HttpError } from '../../../../dist/core/security.js';
 import { TaskError } from '../../../../dist/agent/common.js';
-import { channelFixture, privateChat, scriptedModel } from '../../../fixtures/channel-fixture.mjs';
+import { channelFixture, privateChat, boundGroup, repositoryAssistant, scriptedModel } from '../../../fixtures/channel-fixture.mjs';
 import { channelAll, channelGet } from '../../../../dist/channels/repo.js';
+import { auditAll } from '../../../fixtures/identity-copies.mjs';
+import { seed } from '../../../fixtures/store.mjs';
 
 // A scheduled timer must not become permanently paused because of one passing fault (#533 §5.3). The run fails, the timer
 // stays active and retries with backoff; only a withdrawn authority or unusable configuration pauses it.
@@ -121,4 +123,102 @@ test('only withdrawal pauses and only passing faults retry, by code not by HTTP 
   for (const error of withdrawnErrors) assert.deepEqual([transient(error), withdrawn(error)], [false, true], error.code);
   for (const error of [new HttpError(409, 'channel_schedule_changed'), new HttpError(404, 'channel_schedule_not_found'), new Error('boom')])
     assert.deepEqual([transient(error), withdrawn(error)], [false, false], error.code ?? error.message);
+});
+
+test('a one-shot (run_at) timer retries transient faults with backoff and completes once it succeeds; edits mid-run are never clobbered', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f), now = { value: Date.UTC(2026, 11, 15, 6, 0, 0) };
+  f.service.schedules.clock = () => now.value;
+  const runAt = now.value + 5 * 60_000;
+  const created = await timer(f.admin, chat, { interval_minutes: undefined, run_at: runAt });
+  assert.equal(created.status, 201, JSON.stringify(created.value));
+  const schedule = created.value.schedule;
+
+  // 1st attempt fails with a transient fault -> stays active and schedules 1-minute retry.
+  failWith(f, new HttpError(502, 'github_unavailable'));
+  await fire(f, now, runAt);
+  let current = await row(f, schedule.id);
+  assert.equal(current.state, 'active');
+  assert.equal(current.next_at, now.value + 60_000);
+
+  // 2nd attempt fails with transient TaskError -> backs off to 2 minutes.
+  failWith(f, new TaskError('model_configuration_changed', 'waiting_configuration', '模型配置更新中'));
+  await fire(f, now, current.next_at);
+  current = await row(f, schedule.id);
+  assert.equal(current.state, 'active');
+  assert.equal(current.next_at, now.value + 120_000);
+
+  // 3rd attempt succeeds -> automatically transitions one-shot schedule to completed!
+  realExecute(f);
+  scriptedModel(f, ['重试后成功送达的一次性检查。']);
+  await fire(f, now, current.next_at);
+  current = await row(f, schedule.id);
+  assert.equal(current.state, 'completed');
+  assert.equal(current.reason, null);
+  assert.equal(current.next_at, null);
+  assert.equal((await runs(f, schedule.id)).at(-1).state, 'completed');
+
+  // If a one-shot timer is edited while its run is in flight and that run throws a transient fault, retry() does not clobber the new plan.
+  const nextRunAt = now.value + 60_000;
+  const s2 = (await timer(f.admin, chat, { name: '并发编辑保护', interval_minutes: undefined, run_at: nextRunAt })).value.schedule;
+  const editedTarget = now.value + 3600_000;
+  f.service.schedules.execute = async () => {
+    await f.admin('/api/channels/schedules/' + s2.id, 'PATCH', {
+      expected_revision: s2.revision, name: '并发编辑保护', prompt: '改期后的提示词', timezone: 'Asia/Shanghai', run_at: editedTarget, enabled: true,
+    });
+    throw new HttpError(502, 'github_unavailable');
+  };
+  await fire(f, now, nextRunAt);
+  const afterEdit = await row(f, s2.id);
+  assert.equal(afterEdit.state, 'active');
+  assert.equal(afterEdit.next_at, editedTarget, 'retry() must leave the edited revision untouched');
+});
+
+test('a one-shot timer pauses cleanly on non-transient fatal failure or crash recovery instead of staying active with null next_at', async t => {
+  const f = await channelFixture(t), chat = await privateChat(f), now = { value: Date.UTC(2026, 11, 15, 6, 0, 0) };
+  f.service.schedules.clock = () => now.value;
+
+  // Non-transient unexpected error -> schedule moves to paused with reason instead of zombie active + null next_at.
+  const at1 = now.value + 60_000;
+  const s1 = (await timer(f.admin, chat, { name: '致命失败一次性', interval_minutes: undefined, run_at: at1 })).value.schedule;
+  failWith(f, new Error('boom'));
+  await fire(f, now, at1);
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT state,reason,next_at FROM channel_schedules WHERE id=?', s1.id)) },
+    { state: 'paused', reason: 'channel_schedule_failed', next_at: null });
+
+  // Crash recovery (recover()) interrupts orphaned running one-shot run and pauses its schedule cleanly.
+  const at2 = now.value + 120_000;
+  const s2 = (await timer(f.admin, chat, { name: '重启中断一次性', interval_minutes: undefined, run_at: at2 })).value.schedule;
+  await seed(f.h.store, 'UPDATE channel_schedules SET next_at=NULL WHERE id=?', s2.id);
+  await seed(f.h.store, `INSERT INTO channel_schedule_runs(id,schedule_id,logical_key,trigger,scheduled_at,state,error,schedule_revision,started_by,created_at,updated_at,engine_owner)
+    VALUES(?,?,?,?,?,'running',NULL,?,NULL,?,?,NULL)`, 'orphan-run-1', s2.id, 'timer:' + at2, 'timer', at2, s2.revision, at2, at2);
+  await f.service.schedules.recover();
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT state,error FROM channel_schedule_runs WHERE id=?', 'orphan-run-1')) },
+    { state: 'failed', error: 'channel_schedule_interrupted' });
+  assert.deepEqual({ ...(await channelGet(f.h.store, 'SELECT state,reason,next_at FROM channel_schedules WHERE id=?', s2.id)) },
+    { state: 'paused', reason: 'channel_schedule_interrupted', next_at: null });
+});
+
+test('group schedule background failure suppresses alerts for control-state faults and still alerts on real system/model faults', async t => {
+  const f = await channelFixture(t); await repositoryAssistant(f);
+  await privateChat(f);
+  const group = await boundGroup(f, ['101']);
+  const now = { value: Date.UTC(2026, 11, 15, 6, 0, 0) };
+  f.service.schedules.clock = () => now.value;
+  const s = (await timer(f.admin, group, { name: '群告警分类测试' })).value.schedule;
+
+  // Control-state faults must NOT trigger maintainer alerts.
+  for (const err of [
+    new HttpError(409, 'channel_schedule_changed'),
+    new HttpError(409, 'channel_schedule_run_inactive'),
+    new HttpError(409, 'channel_stopped'),
+  ]) {
+    failWith(f, err);
+    await fire(f, now, (await row(f, s.id)).next_at);
+  }
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 0);
+
+  // A genuine model/system fault DOES trigger a maintainer alert.
+  failWith(f, new HttpError(502, 'model_http_502'));
+  await fire(f, now, (await row(f, s.id)).next_at);
+  assert.equal((await auditAll(f.h.store, "SELECT action FROM audit WHERE action='channel.group_failure_alert.queued'")).length, 1);
 });

@@ -4,7 +4,7 @@ import type { Store, Row } from '../storage/database.js';
 import { fail, fields, HttpError, randomId, text, type Json } from '../core/security.js';
 import { TaskError } from '../agent/common.js';
 import { assertCurrent, authorize, restrictActor, revision, type ActorContext } from '../identity/authorization.js';
-import { localParts, nextTime, parseCron, previewTimes } from '../schedules/time.js';
+import { localParts, nextTime, parseCron, parseOneShotTime, previewTimes } from '../schedules/time.js';
 import type { ChannelService } from './service.js';
 import type { StagedFeishuCard } from './cards.js';
 import { chatProfiles } from './profiles.js';
@@ -38,12 +38,16 @@ export const withdrawn = (error: unknown): boolean =>
 export const conversationScheduleName = 'conversation_schedules';
 export const conversationScheduleTool = { type: 'function', function: { name: conversationScheduleName,
   description: 'Timers of this conversation. Each timer runs its prompt here as a new turn of this assistant at its times and posts only a single complete final result here (no mid-turn progress messages); a run with nothing to report may stay silent. '
-    + 'action list: the timers. create {name, prompt, cron (5 fields, in timezone) or interval_minutes (at least 5), timezone (IANA, default Asia/Shanghai)}. '
-    + 'update {id, and only what changes}; pause, resume or delete {id}. Write the prompt as the complete task to do at each run, including when to stay silent. '
-    + 'After creating or changing a timer, tell the person its next run time (next_at and future are epoch milliseconds).',
+    + 'action list: the timers (including completed one-shot timers). '
+    + 'create {name, prompt, and exactly one of: run_at (one-shot future timestamp: ISO 8601 with offset/Z, local "YYYY-MM-DDTHH:MM[:SS]" in timezone, or epoch ms), cron (5 fields, in timezone), or interval_minutes (at least 5); timezone (IANA, default Asia/Shanghai)}. '
+    + 'For a one-time check, reminder or follow-up, always use run_at directly—it runs once and marks itself completed automatically; never simulate a one-shot timer with a yearly cron expression or manual self-deletion. '
+    + 'update {id, and only what changes; passing a new run_at/cron/interval_minutes switches the schedule type and reactivates a completed one-shot timer}; pause, resume or delete {id}. '
+    + 'Editing, pausing or deleting a timer only affects future triggers and never cancels an already-running turn. Write the prompt as the complete task to do at each run, including when to stay silent. '
+    + 'After creating or changing a timer, tell the person its next run time in the timer\'s timezone (next_at, run_at and future are epoch milliseconds; never show raw numbers).',
   parameters: { type: 'object', properties: {
     action: { type: 'string', enum: ['list', 'create', 'update', 'pause', 'resume', 'delete'] }, id: { type: 'string' },
     name: { type: 'string', maxLength: 100 }, prompt: { type: 'string', maxLength: 8000 }, timezone: { type: 'string', maxLength: 64 },
+    run_at: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'integer', minimum: 1 }] },
     cron: { type: 'string', maxLength: 120 }, interval_minutes: { type: 'integer', minimum: 5, maximum: 44640 } }, required: ['action'], additionalProperties: false } } };
 
 /**
@@ -56,16 +60,23 @@ export const groupScheduleTool = { type: 'function', function: { name: groupSche
     + 'with the group\'s projects and permissions, and posts the answer in the group; a run with nothing to report may stay silent. This is how to post into a group on a schedule: '
     + 'project scheduled tasks (schedule.register) never post to Feishu. A private chat\'s own timers are conversation_schedules, not this tool. '
     + 'action groups: the groups you may manage (group_id, name, chat_id; name is the group\'s Feishu name, null when not known yet, then say so instead of guessing). '
-    + 'list {group_id}: its timers. create {group_id, name, prompt, cron (5 fields, in timezone) or interval_minutes (at least 5), timezone (IANA, default Asia/Shanghai)}. '
-    + 'update {id, and only what changes}; pause, resume or delete {id}. Write the prompt as the task the group\'s assistant does at each run, including when to stay silent. '
-    + 'After creating or changing a timer, tell the person its group and next run time as a date and time in the timer\'s time zone (next_at and future are epoch milliseconds; never show the raw number).',
+    + 'list {group_id}: its timers (including completed one-shot timers). '
+    + 'create {group_id, name, prompt, and exactly one of: run_at (one-shot future timestamp: ISO 8601 with offset/Z, local "YYYY-MM-DDTHH:MM[:SS]" in timezone, or epoch ms), cron (5 fields, in timezone), or interval_minutes (at least 5); timezone (IANA, default Asia/Shanghai)}. '
+    + 'For a one-time check, reminder or follow-up in a group, always use run_at directly—it runs once and marks itself completed automatically; never fake a one-shot timer with a yearly cron expression or manual self-deletion. '
+    + 'update {id, and only what changes; passing a new run_at/cron/interval_minutes switches the schedule type and reactivates a completed one-shot timer}; pause, resume or delete {id}. '
+    + 'Write the prompt as the task the group\'s assistant does at each run, including when to stay silent. '
+    + 'After creating or changing a timer, tell the person its group and next run time as a date and time in the timer\'s time zone (next_at, run_at and future are epoch milliseconds; never show the raw number).',
   parameters: { type: 'object', properties: {
     action: { type: 'string', enum: ['groups', 'list', 'create', 'update', 'pause', 'resume', 'delete'] }, group_id: { type: 'string', maxLength: 64 }, id: { type: 'string', maxLength: 64 },
     name: { type: 'string', maxLength: 100 }, prompt: { type: 'string', maxLength: 8000 }, timezone: { type: 'string', maxLength: 64 },
+    run_at: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'integer', minimum: 1 }] },
     cron: { type: 'string', maxLength: 120 }, interval_minutes: { type: 'integer', minimum: 5, maximum: 44640 } }, required: ['action'], additionalProperties: false } } };
 
-interface Timing { timezone: string; cron?: string; interval_ms?: number; start_at: number }
-const timing = (row: Row): Timing => ({ timezone: row.timezone, start_at: row.start_at, ...(row.cron ? { cron: row.cron } : { interval_ms: row.interval_ms }) });
+interface Timing { timezone: string; cron?: string; interval_ms?: number; run_at?: number; start_at: number }
+const timing = (row: Row): Timing => ({
+  timezone: row.timezone, start_at: row.start_at,
+  ...(row.cron ? { cron: row.cron } : row.run_at != null ? { run_at: Number(row.run_at) } : { interval_ms: Number(row.interval_ms) }),
+});
 
 export class ChannelSchedules {
   private readonly running = new Map<string, Promise<void>>();
@@ -76,8 +87,16 @@ export class ChannelSchedules {
   async recover(): Promise<void> {
     const claims = await this.store.pg.sql`SELECT DISTINCT engine_owner FROM channel_schedule_runs WHERE state='running' AND engine_owner IS NOT NULL`;
     const dead = await orphanedOwners(this.store, claims.map(row => String(row.engine_owner)));
-    await this.store.pg.sql`UPDATE channel_schedule_runs SET state='failed',error='channel_schedule_interrupted',updated_at=${this.clock()}
-      WHERE state='running' AND (engine_owner IS NULL OR engine_owner=ANY(${dead}::text[]))`;
+    const now = this.clock();
+    await this.store.pg.sql`WITH interrupted AS (
+        UPDATE channel_schedule_runs SET state='failed',error='channel_schedule_interrupted',updated_at=${now}
+        WHERE state='running' AND (engine_owner IS NULL OR engine_owner=ANY(${dead}::text[]))
+        RETURNING schedule_id,schedule_revision,trigger
+      )
+      UPDATE channel_schedules s
+      SET state='paused',reason='channel_schedule_interrupted',next_at=NULL,revision=revision+1,updated_at=${now}
+      FROM interrupted i
+      WHERE s.id=i.schedule_id AND i.trigger='timer' AND s.state='active' AND s.revision=i.schedule_revision AND s.run_at IS NOT NULL AND s.next_at IS NULL`;
   }
   close(): void { this.stopped = true; }
   async drain(): Promise<void> { await Promise.allSettled([...this.running.values()]); }
@@ -117,18 +136,27 @@ export class ChannelSchedules {
   }
 
   // --- Configuration ---------------------------------------------------------------------------------------------------
-  private spec(input: Json): { name: string; prompt: string; timezone: string; cron: string | null; interval_ms: number | null } {
-    const name = text(input.name, 100), prompt = text(input.prompt, 8000), timezone = text(input.timezone, 64);
-    localParts(this.clock(), timezone);
+  private spec(input: Json): { name: string; prompt: string; timezone: string; cron: string | null; interval_ms: number | null; run_at: number | null } {
+    const name = text(input.name, 100), prompt = text(input.prompt, 8000), timezone = text(input.timezone, 64), now = this.clock();
+    localParts(now, timezone);
     const cron = input.cron === undefined || input.cron === null || input.cron === '' ? null : text(input.cron, 120);
-    const minutes = input.interval_minutes === undefined || input.interval_minutes === null ? null : Number(input.interval_minutes);
-    if ((cron === null) === (minutes === null)) fail(400, 'channel_schedule_recurrence_required');
+    const minutes = input.interval_minutes === undefined || input.interval_minutes === null || input.interval_minutes === '' ? null : Number(input.interval_minutes);
+    const rawRunAt = input.run_at === undefined || input.run_at === null || input.run_at === '' ? null : input.run_at;
+    const specified = Number(cron !== null) + Number(minutes !== null) + Number(rawRunAt !== null);
+    if (specified !== 1) fail(400, 'channel_schedule_recurrence_required');
     if (cron !== null) parseCron(cron);
     // At least five minutes apart: every run is a billable model conversation.
     if (minutes !== null && (!Number.isSafeInteger(minutes) || minutes < 5 || minutes > 31 * 24 * 60)) fail(400, 'channel_schedule_interval_invalid');
-    return { name, prompt, timezone, cron, interval_ms: minutes === null ? null : minutes * minute };
+    const runAt = rawRunAt === null ? null : parseOneShotTime(rawRunAt, timezone, now);
+    return { name, prompt, timezone, cron, interval_ms: minutes === null ? null : minutes * minute, run_at: runAt };
   }
-  private next(row: Row, after: number): number | null { return nextTime(timing(row), after); }
+  private next(row: Row, after: number): number | null {
+    if (row.run_at != null) {
+      const at = Number(row.run_at);
+      return at > after ? at : null;
+    }
+    return nextTime(timing(row), after);
+  }
   private prompt(row: Row): string { return String((this.store.secrets.open(row.prompt, 'channel-schedule:' + row.id) as Json).prompt); }
   async view(row: Row, manageable = true): Promise<Json> { return (await this.views([row], manageable))[0]!; }
   /** Views of several timers, with the last five runs of each read in one query. */
@@ -140,9 +168,11 @@ export class ChannelSchedules {
     return rows.map(row => this.render(row, recent.get(String(row.id)) ?? [], manageable));
   }
   private render(row: Row, runs: Row[], manageable: boolean): Json {
+    const runAt = row.run_at == null ? null : Number(row.run_at);
     return { id: row.id, chat_id: row.chat_id, kind: row.kind, name: row.name, prompt: this.prompt(row), timezone: row.timezone, cron: row.cron,
-      interval_minutes: row.interval_ms ? row.interval_ms / minute : null, state: row.state, reason: row.reason, revision: row.revision,
-      next_at: row.state === 'active' ? row.next_at : null, future: row.state === 'active' ? previewTimes(timing(row), this.clock(), 3) : [],
+      interval_minutes: row.interval_ms ? row.interval_ms / minute : null, run_at: runAt, state: row.state, reason: row.reason, revision: row.revision,
+      next_at: row.state === 'active' ? row.next_at : null,
+      future: row.state === 'active' ? (runAt !== null ? (row.next_at != null ? [Number(row.next_at)] : []) : previewTimes(timing(row), this.clock(), 3)) : [],
       runs: runs.map(r => ({ id: r.id, trigger: r.trigger, scheduled_at: r.scheduled_at, state: r.state, error: r.error, created_at: r.created_at, updated_at: r.updated_at })),
       can_manage: manageable, created_at: row.created_at, updated_at: row.updated_at };
   }
@@ -151,12 +181,13 @@ export class ChannelSchedules {
     return { can_manage: manageable, schedules: await this.views(await channelAll(this.store, "SELECT * FROM channel_schedules WHERE chat_id=? AND state<>'deleted' ORDER BY created_at,seq", chat.id), manageable) };
   }
   preview(input: Json): Json {
-    fields(input, ['name', 'prompt', 'timezone', 'cron', 'interval_minutes']);
+    fields(input, ['name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at']);
     const spec = this.spec({ name: 'preview', prompt: 'preview', ...input });
+    if (spec.run_at !== null) return { future: [spec.run_at] };
     return { future: previewTimes({ timezone: spec.timezone, start_at: this.clock(), ...(spec.cron ? { cron: spec.cron } : { interval_ms: spec.interval_ms! }) }, this.clock(), 5) };
   }
   async create(actor: ActorContext, chatId: string, input: Json): Promise<Json> {
-    fields(input, ['name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'enabled']);
+    fields(input, ['name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at', 'enabled']);
     const chat = await this.host.employees.chat(chatId); await this.manage(actor, chat);
     return { schedule: await this.view(await this.insert(chat, actor.principal_id, input)) };
   }
@@ -167,15 +198,15 @@ export class ChannelSchedules {
   private async insert(chat: Row, by: string, input: Json, action = 'channel.schedule.created', id = randomId()): Promise<Row> {
     const spec = this.spec(input), now = this.clock(), enabled = input.enabled !== false;
     const row = { ...spec, start_at: now };
-    const inserted = (await channelRun(this.store, `INSERT INTO channel_schedules(id,chat_id,kind,owner_id,created_by,name,prompt,timezone,cron,interval_ms,start_at,state,reason,revision,next_at,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,1,?,?,?) ON CONFLICT(id) DO NOTHING`, id, chat.id, chat.chat_type === 'p2p' ? 'personal' : 'group', chat.chat_type === 'p2p' ? by : null,
-      by, spec.name, this.store.secrets.seal({ prompt: spec.prompt }, 'channel-schedule:' + id), spec.timezone, spec.cron, spec.interval_ms, now,
+    const inserted = (await channelRun(this.store, `INSERT INTO channel_schedules(id,chat_id,kind,owner_id,created_by,name,prompt,timezone,cron,interval_ms,run_at,start_at,state,reason,revision,next_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,1,?,?,?) ON CONFLICT(id) DO NOTHING`, id, chat.id, chat.chat_type === 'p2p' ? 'personal' : 'group', chat.chat_type === 'p2p' ? by : null,
+      by, spec.name, this.store.secrets.seal({ prompt: spec.prompt }, 'channel-schedule:' + id), spec.timezone, spec.cron, spec.interval_ms, spec.run_at, now,
       enabled ? 'active' : 'paused', enabled ? this.next(row, now) : null, now, now)).changes;
     if (inserted) this.store.audit(by, action, id, chat.id);
     return this.schedule(id);
   }
   async update(actor: ActorContext, id: string, input: Json): Promise<Json> {
-    fields(input, ['expected_revision', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'enabled']);
+    fields(input, ['expected_revision', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at', 'enabled']);
     const old = await this.schedule(id), chat = await this.host.employees.chat(old.chat_id);
     if (input.expected_revision !== old.revision) fail(409, 'channel_schedule_revision_conflict');
     // Pausing is the one change a platform manager may make to someone else's timer.
@@ -183,15 +214,21 @@ export class ChannelSchedules {
     if (!(pauseOnly && this.platform(actor))) await this.manage(actor, chat);
     return { schedule: await this.view(await this.change(old, chat, actor.principal_id, input)) };
   }
-  /** Changes a timer: a new spec (all of name, prompt, timezone and one recurrence), or only whether it runs. */
+  /** Changes a timer: a new spec (all of name, prompt, timezone and one timing mode), or only whether it runs. */
   private async change(old: Row, chat: Row, by: string, input: Json): Promise<Row> {
-    const id = old.id, now = this.clock(), enabled = input.enabled === undefined ? old.state === 'active' : input.enabled === true;
-    const spec = Object.keys(input).some(key => ['name', 'prompt', 'timezone', 'cron', 'interval_minutes'].includes(key)) ? this.spec(input) : undefined;
+    const id = old.id, now = this.clock();
+    const hasSpec = Object.keys(input).some(key => ['name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at'].includes(key));
+    if (!hasSpec && old.state === 'completed') fail(409, 'channel_schedule_completed');
+    const spec = hasSpec ? this.spec(input) : undefined;
+    // Editing a completed one-shot timer with a new future run_at or recurring schedule reactivates it unless enabled=false.
+    const enabled = input.enabled === undefined ? (old.state === 'active' || (old.state === 'completed' && !!spec)) : input.enabled === true;
     // A new rhythm starts counting from this save; a resumed timer continues from now, never from missed occurrences.
     const row: Row = spec ? { ...old, ...spec, start_at: now } : old;
-    const updated = await channelRun(this.store, `UPDATE channel_schedules SET name=?,prompt=?,timezone=?,cron=?,interval_ms=?,start_at=?,state=?,reason=?,revision=revision+1,next_at=?,updated_at=? WHERE id=? AND revision=? AND state<>'deleted' RETURNING *`,
-      row.name, spec ? this.store.secrets.seal({ prompt: spec.prompt }, 'channel-schedule:' + id) : old.prompt, row.timezone, row.cron ?? null, row.interval_ms ?? null, row.start_at,
-      enabled ? 'active' : 'paused', enabled ? null : old.state === 'active' ? 'user_paused' : old.reason, enabled ? this.next(row, now) : null, now, id, old.revision);
+    const nextAt = enabled ? this.next(row, now) : null;
+    if (enabled && row.run_at != null && nextAt === null) fail(400, 'channel_schedule_run_at_past');
+    const updated = await channelRun(this.store, `UPDATE channel_schedules SET name=?,prompt=?,timezone=?,cron=?,interval_ms=?,run_at=?,start_at=?,state=?,reason=?,revision=revision+1,next_at=?,updated_at=? WHERE id=? AND revision=? AND state<>'deleted' RETURNING *`,
+      row.name, spec ? this.store.secrets.seal({ prompt: spec.prompt }, 'channel-schedule:' + id) : old.prompt, row.timezone, row.cron ?? null, row.interval_ms ?? null, row.run_at ?? null, row.start_at,
+      enabled ? 'active' : 'paused', enabled ? null : old.state === 'paused' ? old.reason : 'user_paused', nextAt, now, id, old.revision);
     if (!updated.changes) return fail(409, 'channel_schedule_revision_conflict');
     this.store.audit(by, 'channel.schedule.' + (spec ? 'updated' : enabled ? 'resumed' : 'paused'), id, chat.id);
     return updated.rows[0]!;
@@ -217,7 +254,7 @@ export class ChannelSchedules {
    * the binding's principal is recorded as the author. Actions: list, create, update, pause, resume, delete.
    */
   async conversation(chatId: string, caller: { actor: ActorContext } | { binding: string }, input: Json): Promise<Json> {
-    fields(input, ['action', 'id', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes']);
+    fields(input, ['action', 'id', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at']);
     const chat = await this.host.employees.chat(chatId);
     let by: string;
     if ('actor' in caller) {
@@ -238,10 +275,10 @@ export class ChannelSchedules {
     if (old.chat_id !== chat.id) fail(404, 'channel_schedule_not_found');
     if (action === 'delete') { await this.drop(old, by); return { id: old.id, state: 'deleted' }; }
     if (action !== 'update') return { schedule: await this.view(await this.change(old, chat, by, { enabled: action === 'resume' })) };
-    // An update names only what changes; the rest is the timer's current spec, and a new recurrence replaces the old one.
-    const current = this.render(old, [], true), recurrence = spec.cron !== undefined || spec.interval_minutes !== undefined;
+    // An update names only what changes; the rest is the timer's current spec, and a new timing mode replaces the old one.
+    const current = this.render(old, [], true), timingChanged = spec.cron !== undefined || spec.interval_minutes !== undefined || spec.run_at !== undefined;
     return { schedule: await this.view(await this.change(old, chat, by, { name: current.name, prompt: current.prompt, timezone: current.timezone,
-      ...(recurrence ? {} : current.cron ? { cron: current.cron } : { interval_minutes: current.interval_minutes }), ...spec })) };
+      ...(timingChanged ? {} : current.cron ? { cron: current.cron } : current.run_at != null ? { run_at: current.run_at } : { interval_minutes: current.interval_minutes }), ...spec })) };
   }
 
   // --- From the management assistant (#1362) ---------------------------------------------------------------------------
@@ -260,7 +297,7 @@ export class ChannelSchedules {
    * timers are left to conversation_schedules. An update names only what changes and the timer's current revision is read here.
    */
   async managed(actor: ActorContext, input: Json): Promise<Json> {
-    fields(input, ['action', 'group_id', 'id', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes']);
+    fields(input, ['action', 'group_id', 'id', 'name', 'prompt', 'timezone', 'cron', 'interval_minutes', 'run_at']);
     const { action, group_id: group, id, ...spec } = input;
     if (action === 'groups') {
       const groups = await this.groups(actor), profiles = await chatProfiles(this.store, groups.map(chat => String(chat.id)));
@@ -278,10 +315,10 @@ export class ChannelSchedules {
     if (old.kind !== 'group') fail(404, 'channel_schedule_not_found');
     if (action === 'delete') return this.remove(actor, old.id, { expected_revision: old.revision });
     if (action !== 'update') return this.update(actor, old.id, { expected_revision: old.revision, enabled: action === 'resume' });
-    // As in a conversation: the rest is the timer's current spec, and a new recurrence replaces the old one.
-    const current = this.render(old, [], true), recurrence = spec.cron !== undefined || spec.interval_minutes !== undefined;
+    // As in a conversation: the rest is the timer's current spec, and a new timing mode replaces the old one.
+    const current = this.render(old, [], true), timingChanged = spec.cron !== undefined || spec.interval_minutes !== undefined || spec.run_at !== undefined;
     return this.update(actor, old.id, { expected_revision: old.revision, name: current.name, prompt: current.prompt, timezone: current.timezone,
-      ...(recurrence ? {} : current.cron ? { cron: current.cron } : { interval_minutes: current.interval_minutes }), ...spec });
+      ...(timingChanged ? {} : current.cron ? { cron: current.cron } : current.run_at != null ? { run_at: current.run_at } : { interval_minutes: current.interval_minutes }), ...spec });
   }
   /** Run once now, whatever the timer's rhythm; one run of a timer at a time. */
   async runNow(actor: ActorContext, id: string, input: Json): Promise<Json> {
@@ -316,17 +353,25 @@ export class ChannelSchedules {
     const now = this.clock();
     for (const row of (await channelAll(this.store, "SELECT * FROM channel_schedules WHERE state='active' AND next_at IS NOT NULL AND next_at<=? ORDER BY next_at LIMIT 20", now))) {
       if (this.stopped) return;
-      const due = row.next_at, late = now - due > grace, previous = this.running.has(row.id);
+      const due = row.next_at, late = now - due > grace, previous = this.running.has(row.id), oneshot = row.run_at != null;
       // A group's live answer finishes first; the occurrence stays due until then (within the grace period).
       if (!late && !previous && row.kind === 'group' && this.host.chatBusy(row.chat_id)) continue;
       // Safe shutdown (#1463): no timer starts while paused; the occurrence stays due for the new version (within the grace).
       if (!late && !previous && safeShutdown.pausing) continue;
+      // A manual run of a one-shot timer finishes first; keep the one-shot occurrence due within the grace period.
+      if (oneshot && !late && previous) continue;
       await engineInstance(this.store).start(this.store.pg);
       const claimed = await channelTransaction(this.store, async () => {
         // The row lock makes one worker advance this occurrence; another one finds next_at moved on.
         if ((await channelGet(this.store, 'SELECT next_at FROM channel_schedules WHERE id=? AND state=? AND revision=? FOR UPDATE', row.id, 'active', row.revision))?.next_at !== due) return null;
-        await channelRun(this.store, 'UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', this.next(row, now), now, row.id);
         const busy = await this.busy(row.id);
+        if (oneshot && late) {
+          await channelRun(this.store, "UPDATE channel_schedules SET state='completed',reason='channel_schedule_missed',next_at=NULL,revision=revision+1,updated_at=? WHERE id=?", now, row.id);
+          await this.claim(row, 'timer:' + due, due, 'timer', null, 'skipped', 'channel_schedule_missed');
+          return null;
+        }
+        if (oneshot && busy) return null;
+        await channelRun(this.store, 'UPDATE channel_schedules SET next_at=?,updated_at=? WHERE id=?', oneshot ? null : this.next(row, now), now, row.id);
         const run = await this.claim(row, 'timer:' + due, due, 'timer', null, late || busy ? 'skipped' : 'running',
           late ? 'channel_schedule_missed' : busy ? 'channel_schedule_previous_run_active' : null);
         return late || busy ? null : run;
@@ -347,31 +392,35 @@ export class ChannelSchedules {
   private start(row: Row, run: string): void {
     const work = this.execute(row, run).catch(async error => {
       if (this.stopped) return; // Shutdown: restart records the run as interrupted.
-      const reason = code(error);
-      // The failed run and a withdrawn timer's pause commit together: whoever sees the run failed sees the timer paused.
-      await channelTransaction(this.store, async () => {
-        await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error=?,updated_at=? WHERE id=? AND state='running'", reason, this.clock(), run);
-        if (withdrawn(error)) await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=?", reason, this.clock(), row.id, row.revision);
+      const reason = code(error), isWithdrawn = withdrawn(error), isTransient = transient(error);
+      // The failed run and a withdrawn or non-retryable one-shot schedule transition commit together.
+      const failed = await channelTransaction(this.store, async () => {
+        const now = this.clock();
+        const updated = await channelRun(this.store, "UPDATE channel_schedule_runs SET state='failed',error=?,updated_at=? WHERE id=? AND state='running' RETURNING trigger,schedule_revision", reason, now, run);
+        const done = updated.rows[0];
+        if (isWithdrawn) {
+          await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=?", reason, now, row.id, row.revision);
+        } else if (!isTransient && done?.trigger === 'timer' && row.run_at != null) {
+          await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=? AND run_at IS NOT NULL AND next_at IS NULL", reason, now, row.id, Number(done.schedule_revision));
+        }
+        return done;
       });
-      if (withdrawn(error)) return;
+      if (isWithdrawn) return;
       // A passing fault fails only this run; the timer stays active. Only a timer run may move the plan: a manual run must not.
-      if (transient(error)) {
-        const failed = (await channelGet(this.store, 'SELECT trigger,schedule_revision FROM channel_schedule_runs WHERE id=?', run));
-        if (failed?.trigger === 'timer') await this.retry(row, Number(failed.schedule_revision));
-      }
+      if (isTransient && failed?.trigger === 'timer') await this.retry(row, Number(failed.schedule_revision));
       if (row.kind === 'group') await this.host.notifyGroupBackgroundFailure(String(row.chat_id), error, { source: 'schedule', sourceId: run, label: `定时任务「${row.name}」` });
     }).catch(error => console.error('[channel] schedule completion failed:', error))
       .finally(() => { if (this.running.get(row.id) === work) this.running.delete(row.id); });
     this.running.set(row.id, work);
   }
-  /** Before the run, every tool call and the send: the timer still exists unchanged and the chat's authority still holds. */
+  /** Before the run, every tool call and the send: this run is still active and the chat's authority still holds.
+   * Schedule edits, pauses or deletions affect only future triggers and never terminate an in-flight run. */
   private async guard(id: string, run: string): Promise<void> {
     if (this.stopped) fail(409, 'channel_stopped');
-    // The timer and the run in one query.
-    const row = await channelGet(this.store, `SELECT s.*,r.id AS run_id,r.schedule_revision AS run_revision,r.state AS run_state
-      FROM channel_schedules s LEFT JOIN channel_schedule_runs r ON r.id=? WHERE s.id=?`, run, id);
-    if (!row || row.state === 'deleted' || row.run_id === null || row.run_revision !== row.revision) fail(409, 'channel_schedule_changed');
-    if (row!.run_state !== 'running') fail(409, 'channel_schedule_run_inactive');
+    // The schedule metadata and the run in one query.
+    const row = await channelGet(this.store, `SELECT s.chat_id,s.kind,s.owner_id,r.id AS run_id,r.state AS run_state
+      FROM channel_schedules s LEFT JOIN channel_schedule_runs r ON r.id=? AND r.schedule_id=s.id WHERE s.id=?`, run, id);
+    if (!row || row.run_id === null || row.run_state !== 'running') fail(409, 'channel_schedule_run_inactive');
     const chat = await this.host.employees.chat(row!.chat_id);
     if (row!.kind === 'personal') { await this.owner(chat, row!.owner_id); return; }
     const binding = await this.host.serviceBindings.active(chat.id);
@@ -379,7 +428,18 @@ export class ChannelSchedules {
     await this.host.serviceBindings.assertUsable(binding!);
   }
   private async finish(run: string, state: 'completed' | 'silent' | 'failed', error: string | null, outbox?: string): Promise<void> {
-    await channelRun(this.store, 'UPDATE channel_schedule_runs SET state=?,error=?,outbox_id=?,updated_at=? WHERE id=? AND state=?', state, error, outbox ?? null, this.clock(), run, 'running');
+    const now = this.clock();
+    const updated = await channelRun(this.store, 'UPDATE channel_schedule_runs SET state=?,error=?,outbox_id=?,updated_at=? WHERE id=? AND state=? RETURNING schedule_id,trigger,schedule_revision',
+      state, error, outbox ?? null, now, run, 'running');
+    const done = updated.rows[0];
+    if (!done || done.trigger !== 'timer') return;
+    if (state === 'completed' || state === 'silent') {
+      await channelRun(this.store, "UPDATE channel_schedules SET state='completed',reason=NULL,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=? AND run_at IS NOT NULL",
+        now, done.schedule_id, done.schedule_revision);
+    } else if (state === 'failed') {
+      await channelRun(this.store, "UPDATE channel_schedules SET state='paused',reason=?,next_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND state='active' AND revision=? AND run_at IS NOT NULL AND next_at IS NULL",
+        error || 'channel_schedule_failed', now, done.schedule_id, done.schedule_revision);
+    }
   }
   /**
    * `check` reads the timer, the run and the chat's authority (before the run, before each group tool call and before
@@ -420,7 +480,9 @@ export class ChannelSchedules {
     const refresh = setInterval(() => { void check().catch(() => {}); }, 1000); refresh.unref();
     try { await management.active.get(String(sent.id))?.work; } finally { clearInterval(refresh); }
     await check();
+    assertCurrent(actor);
     const message = (await readMessage(this.store, String(sent.id)))!;
+    if (message.state === 'stopped') fail(409, 'conversation_stopped');
     const answer = await lastEvent(this.store, String(message.id), 'reply'), cardEvent = await lastEvent(this.store, String(message.id), 'feishu_card');
     const [counts] = await this.store.pg.sql`SELECT count(*)::int AS operations, (count(*) FILTER (WHERE state<>'succeeded'))::int AS "failedOps"
       FROM management_commands WHERE source_conversation=${conversation} AND source_message=${String(message.source_message)}`;
@@ -431,11 +493,14 @@ export class ChannelSchedules {
     const error = await lastEvent(this.store, String(message.id), 'error');
     const replyText = stagedCard && !reply.silent ? '' : await this.host.personalReply(actor, message);
     const protection = { kind: 'channel_schedule', schedule_id: row.id, run_id: run, chat_id: chat.id, principal_id: actor.principal_id, authorization_revision: actor.authorization_revision };
-    const outbox = stagedCard && !reply.silent
-      ? await this.host.postCard(chat, stagedCard, 'channel-schedule:' + run, 'schedule:' + run, protection,
-          { kind: 'personal', id: actor.principal_id, fence: await this.host.personalCardFence(chat, actor.principal_id) }, { footerNote: `定时任务「${row.name}」` })
-      : await this.host.post(chat, `定时任务「${row.name}」\n\n${replyText}`, 'channel-schedule:' + run, 'schedule:' + run, protection);
-    await this.finish(run, message.state === 'completed' ? 'completed' : 'failed', message.state === 'completed' ? null : error ? JSON.parse(String(error.data)).error : message.state, outbox);
+    const cardFence = stagedCard && !reply.silent ? this.host.personalCardFence(chat, actor.principal_id) : undefined;
+    await channelTransaction(this.store, async () => {
+      const outbox = stagedCard && !reply.silent
+        ? await this.host.postCard(chat, stagedCard, 'channel-schedule:' + run, 'schedule:' + run, protection,
+            { kind: 'personal', id: actor.principal_id, fence: cardFence! }, { footerNote: `定时任务「${row.name}」` })
+        : await this.host.post(chat, `定时任务「${row.name}」\n\n${replyText}`, 'channel-schedule:' + run, 'schedule:' + run, protection);
+      await this.finish(run, message.state === 'completed' ? 'completed' : 'failed', message.state === 'completed' ? null : error ? JSON.parse(String(error.data)).error : message.state, outbox);
+    });
   }
   /** One turn of the group's bound service role, with the group's scope and permissions; the group's live answers wait. */
   private async group(row: Row, chat: Row, run: string, prompt: string, guard: () => Promise<void>): Promise<void> {
@@ -455,6 +520,8 @@ export class ChannelSchedules {
     this.host.clearGroupFailureCooldown(String(chat.id));
     try {
       await guard();
+      await this.host.serviceBindings.assertUsable(binding);
+      if (await this.host.serviceBindings.fence(chat.id) !== result.fence) fail(409, 'conversation_source_changed');
       await channelTransaction(this.store, async () => {
         let outbox: string | undefined;
         if (result.silent || (!result.message.trim() && !result.card)) { await this.finish(run, 'silent', null); }
@@ -473,19 +540,24 @@ export class ChannelSchedules {
   }
 
   // --- Checks for other paths ------------------------------------------------------------------------------------------
-  /** Sending a timer's result: the timer still exists and the chat's authority is unchanged since the run. */
+  /** Sending a timer's result: the run and its chat still match and the chat's authority is unchanged since the run.
+   * Schedule edits, pauses or deletions affect only future triggers and never block an in-flight or finished run's delivery. */
   async guardDelivery(protection: Json): Promise<void> {
-    const row = (await channelGet(this.store, 'SELECT * FROM channel_schedules WHERE id=?', String(protection.schedule_id)));
-    if (!row || row.state === 'deleted') fail(409, 'channel_schedule_changed');
+    const row = await channelGet(this.store, `SELECT s.chat_id,s.kind,r.id AS run_id,r.state AS run_state
+      FROM channel_schedules s LEFT JOIN channel_schedule_runs r ON r.id=? AND r.schedule_id=s.id WHERE s.id=?`,
+      String(protection.run_id ?? ''), String(protection.schedule_id));
+    if (!row || row.run_id === null) fail(409, 'channel_schedule_run_inactive');
     const chat = await this.host.employees.chat(String(protection.chat_id));
-    if (row!.chat_id !== chat.id) fail(409, 'channel_schedule_changed');
+    if (row!.chat_id !== chat.id) fail(409, 'channel_schedule_run_inactive');
     if (row!.kind === 'personal') {
+      if (!['running', 'completed', 'failed'].includes(String(row!.run_state))) fail(409, 'channel_schedule_run_inactive');
       await this.owner(chat, String(protection.principal_id));
       if (revision(this.store, String(protection.principal_id)) !== protection.authorization_revision) fail(409, 'authorization_changed');
       // Keep turn-state validation for any pre-upgrade legacy stage row still draining from channel_outbox.
       if (protection.stage) await this.host.managementTurnLive(String(protection.management_message));
       return;
     }
+    if (!['running', 'completed'].includes(String(row!.run_state))) fail(409, 'channel_schedule_run_inactive');
     const binding = await this.host.serviceBindings.get(chat.id);
     if (!binding || binding.id !== protection.binding_id || binding.revision !== protection.binding_revision) fail(409, 'conversation_source_changed');
     await this.host.serviceBindings.assertUsable(binding!);

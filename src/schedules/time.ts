@@ -13,6 +13,59 @@ export function localParts(at: number, timezone: string): number[] {
   return [Number(p.year), Number(p.month), Number(p.day), Number(p.hour), Number(p.minute)];
 }
 const wall = (p: number[]) => Date.UTC(p[0]!, p[1]! - 1, p[2]!, p[3]!, p[4]!);
+const oneShotPattern = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?$/i;
+const maxOneShotHorizonMs = 10 * 366 * 86400000;
+/**
+ * Parse a one-shot trigger timestamp into UTC epoch milliseconds. Accepts positive integer epoch ms,
+ * ISO 8601 strings with explicit UTC/numeric offset, or naive local wall-clock strings ("YYYY-MM-DD[T ]HH:MM[:SS[.mmm]]")
+ * resolved in `timezone` with the same DST gap rejection and earliest-fold selection as `nextTime`.
+ */
+export function parseOneShotTime(value: unknown, timezone: string, now: number): number {
+  localParts(now, timezone);
+  let at: number;
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) return fail(400, 'channel_schedule_run_at_invalid');
+    at = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    const match = oneShotPattern.exec(trimmed);
+    if (!match) return fail(400, 'channel_schedule_run_at_invalid');
+    const y = Number(match[1]), mo = Number(match[2]), d = Number(match[3]), h = Number(match[4]), min = Number(match[5]);
+    const sec = match[6] === undefined ? 0 : Number(match[6]);
+    const ms = match[7] === undefined ? 0 : Number(match[7].padEnd(3, '0'));
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || min > 59 || sec > 59) return fail(400, 'channel_schedule_run_at_invalid');
+    const utcWall = Date.UTC(y, mo - 1, d, h, min, sec, ms);
+    const check = new Date(utcWall);
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return fail(400, 'channel_schedule_run_at_invalid');
+    const zone = match[8];
+    if (zone) {
+      if (zone.toUpperCase() === 'Z') {
+        at = utcWall;
+      } else {
+        const sign = zone[0] === '+' ? 1 : -1;
+        const digits = zone.slice(1).replace(':', '');
+        const oh = Number(digits.slice(0, 2)), om = Number(digits.slice(2, 4));
+        if (oh > 23 || om > 59) return fail(400, 'channel_schedule_run_at_invalid');
+        at = utcWall - sign * (oh * 60 + om) * 60000;
+      }
+    } else {
+      const localMinute = Date.UTC(y, mo - 1, d, h, min);
+      const offsets = new Set<number>();
+      for (const delta of [-36, -12, 0, 12, 36]) {
+        const probe = localMinute + delta * 3600000;
+        offsets.add(wall(localParts(probe, timezone)) - probe);
+      }
+      const candidates = [...offsets].map(offset => localMinute - offset).filter(candidate => wall(localParts(candidate, timezone)) === localMinute);
+      if (!candidates.length) return fail(400, 'channel_schedule_run_at_invalid');
+      at = Math.min(...candidates) + sec * 1000 + ms;
+    }
+  } else {
+    return fail(400, 'channel_schedule_run_at_invalid');
+  }
+  if (!Number.isSafeInteger(at) || at > now + maxOneShotHorizonMs) return fail(400, 'channel_schedule_run_at_invalid');
+  if (at <= now) return fail(400, 'channel_schedule_run_at_past');
+  return at;
+}
 function field(value: string, min: number, max: number): Set<number> {
   const values = new Set<number>();
   for (const part of value.split(',')) {

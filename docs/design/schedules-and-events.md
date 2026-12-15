@@ -21,11 +21,15 @@
 
 ## 3. 会话定时任务（`src/channels/schedules.ts`）
 
-- 与项目定时任务解耦，挂在飞书私聊或已绑定群上，以 `(schedule_id, logical_key)` 持久化去重在 `channel_schedule_runs` 中。
-- 触发时、每次工具调用前和发送前均复核计划存在性、绑定有效性与群围栏/个人授权版本；私聊解绑或群停用即暂停计划，普通瞬时故障不永久停摆（群定时支持 1–30 分钟退避重试，私聊定时等待下一周期）。
+- 与项目定时任务解耦，挂在飞书私聊或已绑定群上，以 `(schedule_id, logical_key)` 持久化去重在 `channel_schedule_runs` 中。`channel_schedules` 支持 `cron`、`interval_ms` 与可空 `run_at`（epoch ms）三选一互斥，`state` 包含 `active`、`paused`、`completed`、`deleted`。
+- **一次性定时（`run_at`）生命周期**：
+  - `parseOneShotTime`（`src/schedules/time.ts`）统一解析正整数毫秒时间戳、显式带偏移 ISO 8601 或按任务 `timezone` 解析的本地时刻字符串（沿用与 `nextTime` 一致的 DST 缺口拒绝与折叠取首次语义），拒绝过去或非法时间（`channel_schedule_run_at_past` / `channel_schedule_run_at_invalid`）。
+  - `tick()` 在 `FOR UPDATE` 事务内认领一次性定时触发时立即将 `next_at` 置为 `NULL`（防多实例重复触发）；超出 10 分钟宽限期则同事务记 `skipped / channel_schedule_missed` 并将计划置为 `completed`。
+  - 定时运行正常结束（`completed` / `silent`）时，仅当计划仍为 `active` 且 `revision` 未变、`trigger='timer'` 时原子将计划转入 `completed`（若运行中助手改期/暂停/删除了计划则不覆写）；手动 `runNow` 不推进计划状态；遭遇 `transient` 临时故障且计划未被改写时沿用 1–30 分钟指数退避重试直至成功完结；非临时故障或重启 `recover()` 恢复中断时将原 `next_at IS NULL` 的未改写一次性计划转入 `paused` 并记录原因，避免残留无触发时间的 `active` 僵尸行。对 `completed` 计划不可直接暂停/恢复（`409 channel_schedule_completed`），编辑设置新的未来 `run_at` 或切换为循环节奏时自动重新激活。
+- **计划变更与在途运行守卫解耦**：`guard()` 与 `guardDelivery()` 仅校验本次运行本身有效（`run_id` 与 `chat_id` 匹配、执行期 `run_state='running'`、投递前校验 `turn` 状态）以及当前聊天权限边界未变化（私聊校验 `chat`、`owner` 与 `authorization_revision`，群聊校验 `chat`、绑定启用/可用、`binding_revision` 与 `fence`），不再因 `schedule.revision` 递增或计划被修改/暂停/删除而强杀已在途的本次运行或阻断其最终结果投递；`retry()` 与自动完成均带 `state='active' AND revision=?` 条件，绝不篡改已变更的新计划。同时 `src/management/presentation.ts` 将 `channel_schedule_changed`、`channel_schedule_run_inactive`、`channel_stopped` 纳入 `turnControlFault`（`serviceFailureCategory` 返回 `null`），避免控制态中断触发 `system` 级「群聊助手异常告警」。
 - 群定时运行启动即占住该群会话并补核验授权人权限，期间到达的群消息按回合消息并入机制自然衔接，不另起冲突回合。
 - 无论群聊还是私聊定时任务，执行回合均禁用 `send_message` 并解除助手电脑排队提示与中途 `stage` 投递通道，确保单次定时运行仅向飞书发送一条完整最终结果（文本或单张卡片），或在允许且无异常时经 `stay_silent` 静默结束。
-- 三个入口共用同一套群定时记录与运行路径：控制台 API（`list/create/update/remove`）、群聊助手的 `conversation_schedules`（以绑定主体为作者），以及管理助手的 `group_schedules`（`ChannelSchedules.managed`）。`group_schedules` 只是控制台 API 的对话封装：`groups` 列出当前用户可管理的已启用群（与控制台同一 `manage` 判定，带群名），其余动作直接调用控制台方法并由工具读取当前 revision；私聊定时器不经此工具。仅当当前用户至少能管理一个已绑定群时才提供该工具。
+- 三个入口共用同一套群定时记录与运行路径：控制台 API（`list/create/update/remove`）、会话助手的 `conversation_schedules`（私聊与群聊均可直接管理本会话定时，含私聊定时回合自身；群定时以绑定主体为作者），以及管理助手的 `group_schedules`（`ChannelSchedules.managed`）。`group_schedules` 只是控制台 API 的对话封装：`groups` 列出当前用户可管理的已启用群（与控制台同一 `manage` 判定，带群名），其余动作直接调用控制台方法并由工具读取当前 revision；私聊定时器不经此工具。仅当当前用户至少能管理一个已绑定群时才提供该工具。工具契约与提示词均明确引导一次性检查/提醒优先使用原生 `run_at`。
 
 ## 4. 事件订阅与通知 Outbox
 
