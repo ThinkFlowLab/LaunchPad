@@ -719,7 +719,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   f.wire.state.resources.set('file_bug_video', { data: mp4, mime: 'application/octet-stream' });
   f.wire.state.resources.set('img_secret_shot', { data: secretPng, mime: 'image/png' });
 
-  let groupWriteResult, missingMediaResult, wrongSyntaxResult, foreignResourceResult, secretResult;
+  let groupWriteResult, misplacedBodyMediaResult, missingMediaResult, wrongSyntaxResult, foreignResourceResult, secretResult;
   f.modelState.respond = async (body, res) => {
     const obs = results(body);
     if (!obs.length) return call(res, 'list_message_resources', {});
@@ -728,14 +728,22 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
     const vidId = resources.find(r => r.name.endsWith('.mp4')).resource_id;
     const secretId = resources.find(r => r.name.includes('secret')).resource_id;
     if (obs.length === 1) {
+      // Invalid: nesting media inside body.media must be strictly rejected with misplacement diagnosis and top-level example.
+      return call(res, 'github_write', {
+        repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
+        body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})`, media: [`resource:${shotId}`] },
+      });
+    }
+    if (obs.length === 2) {
+      misplacedBodyMediaResult = obs[1];
       // Invalid: omitting top-level media while referencing resource:<id> must return actionable self-correction detail.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
         body: { title: 'UI Bug', body: `Screenshot:\n![Bug](resource:${shotId})` },
       });
     }
-    if (obs.length === 2) {
-      missingMediaResult = obs[1];
+    if (obs.length === 3) {
+      missingMediaResult = obs[2];
       // Valid: PNG via ![...](resource:...) and MP4 via [...](resource:...) without assistant computer.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues', key: 'file-bug-with-media',
@@ -743,8 +751,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${shotId}`, `resource:${vidId}`],
       });
     }
-    if (obs.length === 3) {
-      groupWriteResult = obs[2];
+    if (obs.length === 4) {
+      groupWriteResult = obs[3];
       // Invalid: using image syntax ![...]() for an MP4 attachment must be refused before publishing.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'wrong-syntax',
@@ -752,8 +760,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${vidId}`],
       });
     }
-    if (obs.length === 4) {
-      wrongSyntaxResult = obs[3];
+    if (obs.length === 5) {
+      wrongSyntaxResult = obs[4];
       // Invalid: unknown/unauthorized resource_id.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'foreign-res',
@@ -761,8 +769,8 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: ['resource:nonexistent_res_99'],
       });
     }
-    if (obs.length === 5) {
-      foreignResourceResult = obs[4];
+    if (obs.length === 6) {
+      foreignResourceResult = obs[5];
       // Invalid: image containing a secret is blocked by assertMediaRedacted.
       return call(res, 'github_write', {
         repository: 'agent-test-zone/admin-fixture-101', method: 'POST', path: '/issues/88/comments', key: 'secret-img',
@@ -770,7 +778,7 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
         media: [`resource:${secretId}`],
       });
     }
-    secretResult = obs[5];
+    secretResult = obs[6];
     return say(res, '已创建带截图和视频的 Issue #88。');
   };
 
@@ -790,9 +798,13 @@ test('detectedMime identifies MP4/WebM (excluding AVIF/HEIC/MOV/M4A/3GP) and Fei
   });
   const groupReceipt = await post(f.h, f.id, groupPost);
   assert.equal((await finished(f.h, groupReceipt.value.operation_id)).state, 'completed');
+  assert.equal(misplacedBodyMediaResult?.result?.error, 'pull_request_media_invalid');
+  assert.match(String(misplacedBodyMediaResult?.result?.detail), /body\.media/);
+  assert.match(String(misplacedBodyMediaResult?.result?.detail), /"repository":"owner\/repo"/);
   assert.equal(missingMediaResult?.result?.error, 'pull_request_media_invalid');
   assert.match(String(missingMediaResult?.result?.detail), /top-level media array parameter/);
   assert.match(String(missingMediaResult?.result?.detail), /media: \["resource:/);
+  assert.match(String(missingMediaResult?.result?.detail), /Example top-level call shape: \{"repository":"owner\/repo"/);
   assert.equal(groupWriteResult?.result?.status, 201);
   assert.equal(wrongSyntaxResult?.result?.error, 'pull_request_media_invalid');
   assert.equal(foreignResourceResult?.result?.error, 'pull_request_media_invalid');

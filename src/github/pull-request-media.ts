@@ -31,12 +31,12 @@ export const pullRequestMediaSchema = {
 
 export const commentMediaSchema = {
   type: 'array', maxItems: maxFiles, uniqueItems: true, items: { type: 'string' },
-  description: 'Optional repository-relative workspace paths (for example .tmp/result.png or .tmp/demo.webm) explicitly selected to attach in Markdown body text (Issue/PR comments, reviews, Issues or PR descriptions). Use ![Screenshot](workspace:path) for PNG, JPEG, GIF or WebP and [Recording](workspace:path) for MP4 or WebM. Percent-encode spaces and parentheses in the link. Select only media safe to share with anyone who receives the link and inspect each file for credentials first.',
+  description: 'Optional top-level media array parameter (sibling to body/summary, never nested inside body as body.media) listing repository-relative workspace paths (for example .tmp/result.png or .tmp/demo.webm) explicitly selected to attach in Markdown body text (Issue/PR comments, reviews, Issues or PR descriptions). Use ![Screenshot](workspace:path) for PNG, JPEG, GIF or WebP and [Recording](workspace:path) for MP4 or WebM. Percent-encode spaces and parentheses in the link. Select only media safe to share with anyone who receives the link and inspect each file for credentials first.',
 };
 
 export const assistantCommentMediaSchema = {
   type: 'array', maxItems: maxFiles, uniqueItems: true, items: { type: 'string' },
-  description: 'Optional media sources explicitly selected to attach in Markdown body text (Issues, pull requests, comments, and reviews): authorized Feishu attachments as "resource:<resource_id>" (from list_message_resources) and/or assistant computer files as "workspace:<path>" (relative to your session working directory under /workspace, or an explicit /workspace/..., /tmp/..., or ~/... path, for example ffmpeg keyframes or resized screenshots). Reference images (PNG, JPEG, GIF, WebP; up to 5 MiB each) with ![Description](resource:<id>) or ![Description](workspace:<path>), and videos (MP4, WebM; up to 20 MiB each; 30 MiB total across up to 8 files) with [Description](resource:<id>) or [Description](workspace:<path>). Percent-encode spaces and parentheses in the link. Inspect files for secrets before publishing.',
+  description: 'Optional top-level media array parameter (sibling to repository, method, path, key, and body—never nested inside body as body.media) listing media sources explicitly selected to attach in Markdown body text (Issues, pull requests, comments, and reviews): authorized Feishu attachments as "resource:<resource_id>" (from list_message_resources) and/or assistant computer files as "workspace:<path>" (relative to your session working directory under /workspace, or an explicit /workspace/..., /tmp/..., or ~/... path, for example ffmpeg keyframes or resized screenshots). Reference images (PNG, JPEG, GIF, WebP; up to 5 MiB each) with ![Description](resource:<id>) or ![Description](workspace:<path>), and videos (MP4, WebM; up to 20 MiB each; 30 MiB total across up to 8 files) with [Description](resource:<id>) or [Description](workspace:<path>). Example top-level call shape: {"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](resource:<id>)"},"media":["resource:<id>"]}. Percent-encode spaces and parentheses in the link. Inspect files for secrets before publishing.',
 };
 
 const format = (path: string) => extname(path).slice(1).toLowerCase().replace(/^jpeg$/, 'jpg');
@@ -165,7 +165,11 @@ function knownSourceFormat(source: string, mode: MediaPlanMode): string | null {
 }
 
 /** Keep the source Markdown, including code and ordinary destinations. Ambiguous repeated source spans are refused. */
-export function planMarkdownMedia(texts: string[], value: unknown, options: { mode?: MediaPlanMode; baseDir?: string } = {}) {
+export function planMarkdownMedia(
+  texts: string[],
+  value: unknown,
+  options: { mode?: MediaPlanMode; baseDir?: string; exampleCall?: (path: string, kind: 'image' | 'link') => string } = {},
+) {
   const mode: MediaPlanMode = options.mode ?? 'task_workspace';
   if (!Array.isArray(texts) || texts.some(text => typeof text !== 'string'))
     throw new MediaInputError('Use Markdown strings for media references.');
@@ -212,11 +216,12 @@ export function planMarkdownMedia(texts: string[], value: unknown, options: { mo
         if (!paths.includes(path)) {
           if (!explicit) return;
           const hint = paths.length
-            ? `Add ${JSON.stringify(path)} to the top-level media array parameter`
-            : `Pass it in the top-level media array parameter (for example media: [${JSON.stringify(path)}])`;
+            ? `Add ${JSON.stringify(path)} to the top-level media array parameter (sibling to body/summary, never nested inside body)`
+            : `Pass it in the top-level media array parameter (sibling to body/summary, never nested inside body; for example media: [${JSON.stringify(path)}])`;
+          const callExample = options.exampleCall ? ` Example top-level call shape: ${options.exampleCall(path, token.type)}` : '';
           throw new MediaInputError(
             `The ${explicitResource ? 'resource' : 'workspace'} link for ${JSON.stringify(path)} must name a selected media file. `
-            + `${hint}, or remove the link if you do not intend to publish it.`,
+            + `${hint}, or remove the link if you do not intend to publish it.${callExample}`,
           );
         }
         const known = knownSourceFormat(path, mode);

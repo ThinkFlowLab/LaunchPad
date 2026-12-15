@@ -151,8 +151,8 @@ export const routeTier = (entry: Route, body: unknown): WriteTier => typeof entr
 export const projectOnlyRoute = (entry: Route, body: unknown): boolean => typeof entry.projectOnly === 'function' ? entry.projectOnly(bodyOf(body)) : !!entry.projectOnly;
 
 const fn = (name: string, description: string, properties: any, required: string[]) => ({ type: 'function', function: { name, description, parameters: { type: 'object', properties, required, additionalProperties: false } } });
-const taskMediaGuidance = 'By default, attach workspace screenshots or recordings via platform-hosted media: pass media with repository-relative paths and reference them in body with ![Screenshot](workspace:path) or [Recording](workspace:path). If a maintainer explicitly requests storing media elsewhere (such as inside the repository or another location), follow their request; if reviewers disagree, weigh repository conventions and explain clearly.';
-const assistantMediaGuidance = 'By default, attach screenshots or recordings via platform-hosted media: pass media with authorized Feishu attachments ("resource:<resource_id>") and/or assistant computer files ("workspace:<path>" under /workspace, /tmp or ~/) and reference them in body with ![Screenshot](resource:<id>) / ![Screenshot](workspace:<path>) for images (PNG/JPEG/GIF/WebP, up to 5 MiB) or [Recording](resource:<id>) / [Recording](workspace:<path>) for videos (MP4/WebM, up to 20 MiB; 30 MiB total, up to 8 files). If a maintainer explicitly requests another storage location, follow their request.';
+const taskMediaGuidance = 'By default, attach workspace screenshots or recordings via platform-hosted media: pass the top-level media array parameter (sibling to body, never body.media) with repository-relative paths and reference them in body.body with ![Screenshot](workspace:path) or [Recording](workspace:path), for example {"method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:.tmp/shot.png)"},"media":[".tmp/shot.png"]}. If a maintainer explicitly requests storing media elsewhere (such as inside the repository or another location), follow their request; if reviewers disagree, weigh repository conventions and explain clearly.';
+const assistantMediaGuidance = 'By default, attach screenshots or recordings via platform-hosted media: pass the top-level media array parameter (sibling to repository and body, never body.media) with authorized Feishu attachments ("resource:<resource_id>") and/or assistant computer files ("workspace:<path>" under /workspace, /tmp or ~/) and reference them in body.body with ![Screenshot](resource:<id>) / ![Screenshot](workspace:<path>) for images (PNG/JPEG/GIF/WebP, up to 5 MiB) or [Recording](resource:<id>) / [Recording](workspace:<path>) for videos (MP4/WebM, up to 20 MiB; 30 MiB total, up to 8 files), for example {"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](resource:<id>)"},"media":["resource:<id>"]}. If a maintainer explicitly requests another storage location, follow their request.';
 const ownBodyMaintenanceGuidance = 'For any PR or Issue created by the bot itself, always keep its body updated to the latest complete state (current goal/approach, conclusions, verification evidence, latest screenshots/media, and status) via PATCH /pulls/{n} or PATCH /issues/{n} whenever progress brings meaningful changes worth preserving, while using comments below for stage updates and discussion replies. Never edit another author\'s Issue or PR body unless its author or a maintainer explicitly asks in that GitHub thread.';
 const unpushedShaGuidance = ' Never cite unpushed local commit SHAs in PR bodies, comments, captions, or links; push via push_bot_branch first and cite only the confirmed remote SHA.';
 /** The route tiers (#1540), the same for every holder; whose tier counts is said by the holder's variant. */
@@ -181,9 +181,13 @@ const writeDescription = (repoNote: string, mediaGuidance: string, holder: Holde
   + `Text is sent as written: an @mention notifies that person, so mention someone only when the task asks for it; secrets are removed. ${mediaGuidance} ${ownBodyMaintenanceGuidance}${holder === 'assistant' ? '' : unpushedShaGuidance} key: a short stable name for this write (for example "triage-comment"); calling again with the same key returns the earlier result instead of writing twice, so keep it when retrying and use a new key for a different write. `
   + 'Use github_read to check state before writing; write only what your task needs.';
 const description = writeDescription('(/repos/{owner}/{repo} is implied)', taskMediaGuidance, 'role');
+const githubWriteMediaSchema = {
+  ...commentMediaSchema,
+  description: `${commentMediaSchema.description} For github_write, always place media at the top level alongside method, path, key, and body (never body.media), for example {"method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:.tmp/shot.png)"},"media":[".tmp/shot.png"]}.`,
+};
 const properties = { method: { type: 'string', enum: [...writeMethods] }, path: { type: 'string', description: 'Repository-relative REST path, such as /issues/12/comments. No query string.' },
-  body: { type: 'object', description: 'The REST request body. Omit when the route takes none.' }, key: { type: 'string', maxLength: 120 },
-  media: commentMediaSchema,
+  body: { type: 'object', description: 'The raw GitHub REST API JSON request body for this route (for example {"body":"..."} for a comment or {"title":"...","body":"..."} for an Issue). Omit when the route takes none. Never place top-level github_write parameters such as media, key, or merge_request inside body.' }, key: { type: 'string', maxLength: 120 },
+  media: githubWriteMediaSchema,
   merge_request: { type: 'string', maxLength: 500, description: 'Only with PUT /pulls/{n}/merge or a write that moves the default branch, when the auto-merge policy needs a maintainer\'s explicit request for it: the link to their comment, review or review comment on this pull request (for a default-branch write, on the Issue or pull request where they asked), or "current_message" when the message you are answering in a Feishu or management conversation asks for it. The control plane checks that the person has write access to the repository.' } };
 /** What an agent is told about github_write in one project; it applies only where the tool is among its tools. */
 export const githubWriteInstructions = (policy: AutoMergePolicy) => ' If github_write is among your tools, your role may write to this repository on GitHub through the control plane, shaped like the GitHub REST API. Use it only for what this task and its prompt ask for (for example opening/updating a bot PR after push_bot_branch, a comment, a label or a follow-up Issue; an assignee on a person\'s request or a rule in an instruction you follow that determines it), read the current state with github_read first, keep one stable key per intended write and never use it to approve a pull request unless the task explicitly asks for that. For any PR or Issue created by the bot itself, always keep its body updated to the latest complete state via PATCH whenever progress brings meaningful changes worth preserving, while using comments for stage updates and replies; never edit another author\'s body without an explicit request from its author or a maintainer in that GitHub thread. Never cite unpushed local commit SHAs; push via push_bot_branch first and cite only the confirmed remote SHA. Never push to another author\'s branch or to the default branch unless a person explicitly asked for that push (in a GitHub comment, in Feishu or in the task they created); then cite that request where you report the write. '
@@ -292,6 +296,20 @@ const urlOf = (value: any): string | null => {
   return typeof url === 'string' && /^https:\/\//.test(url) ? url : null;
 };
 
+function githubWriteMediaExample(mediaMode: MediaPlanMode, scoped: boolean, samplePath?: string, kind: 'image' | 'link' = 'image'): string {
+  const mediaEntry = samplePath ?? (mediaMode === 'assistant' ? 'resource:<id>' : '.tmp/shot.png');
+  const markdownTarget = mediaMode === 'assistant' ? mediaEntry : `workspace:${mediaEntry}`;
+  const markdownRef = kind === 'link' ? `[Recording](${markdownTarget})` : `![Screenshot](${markdownTarget})`;
+  return JSON.stringify({
+    ...(scoped ? { repository: 'owner/repo' } : {}),
+    method: 'POST',
+    path: '/issues/12/comments',
+    key: '...',
+    body: { body: markdownRef },
+    media: [mediaEntry],
+  });
+}
+
 function extractHumanMediaTexts(entry: Route, body: unknown): string[] {
   if (!entry.human || !body || typeof body !== 'object' || Array.isArray(body)) return [];
   const obj = body as Record<string, unknown>;
@@ -378,11 +396,36 @@ export async function githubWrite(context: WriteContext, args: unknown): Promise
   const mediaMode: MediaPlanMode = (context.actor.kind === 'service' || context.actor.kind === 'management') && context.mediaMode === 'assistant'
     ? 'assistant'
     : 'task_workspace';
+  const scoped = context.actor.kind === 'service' || context.actor.kind === 'management';
   const mediaTexts = extractHumanMediaTexts(entry, input.body);
+  const bodyObj = bodyOf(input.body);
+  if (entry.human && Object.prototype.hasOwnProperty.call(bodyObj, 'media')) {
+    const sample = mediaMode === 'assistant' && mediaTexts.some(text => text.includes('workspace:')) && !mediaTexts.some(text => text.includes('resource:'))
+      ? 'workspace:<path>'
+      : undefined;
+    const siblings = scoped ? 'repository, method, path, key, and body' : 'method, path, key, and body';
+    return refuse(
+      'pull_request_media_invalid',
+      `Invalid placement: "media" was passed inside "body" (body.media), which is not a GitHub REST API field. `
+      + `Remove "media" from "body" and pass it only as a top-level github_write parameter alongside ${siblings} (never nested inside body). `
+      + `Example top-level call shape: ${githubWriteMediaExample(mediaMode, scoped, sample)}`,
+    );
+  }
   let mediaPlan: ReturnType<typeof planMarkdownMedia> | null = null;
   if (input.media !== undefined || mediaTexts.some(text => text.includes('workspace:') || (mediaMode === 'assistant' && text.includes('resource:')))) {
     if (!entry.human) return refuse('github_write_media_unsupported_route', 'media can only be attached to routes with Markdown body text (Issues, pull requests, comments, and reviews).');
-    try { mediaPlan = planMarkdownMedia(mediaTexts, input.media, { mode: mediaMode, baseDir: context.mediaBaseDir }); }
+    try {
+      mediaPlan = planMarkdownMedia(mediaTexts, input.media, {
+        mode: mediaMode,
+        baseDir: context.mediaBaseDir,
+        exampleCall: (samplePath, kind) => githubWriteMediaExample(
+          mediaMode,
+          scoped,
+          publicText(samplePath, redactor) === samplePath ? samplePath : undefined,
+          kind,
+        ),
+      });
+    }
     catch (error) {
       if (error instanceof TaskError) return refuse(error.code, error.detail);
       throw error;

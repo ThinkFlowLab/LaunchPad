@@ -10,7 +10,7 @@ import { blobSha, Redactor, sha } from '../../../../dist/agent/common.js';
 import { assertMediaOutsideCode, bytesMatch, collectPullRequestMedia, detectHostedMediaFormat, normalizeAssistantMediaPath, planMarkdownMedia, planPullRequestMedia, publishHostedMedia, preparePullRequestMedia, pullRequestSummaryForProgress } from '../../../../dist/github/pull-request-media.js';
 import { Publisher } from '../../../../dist/github/publisher.js';
 import { hostedMediaUrl } from '../../../../dist/github/hosted-pr-media.js';
-import { githubWrite, githubWriteTool, scopedGithubWriteTool } from '../../../../dist/github/write.js';
+import { githubWrite, githubWriteTool, grantedGithubWriteTool, scopedGithubWriteTool } from '../../../../dist/github/write.js';
 import { publishReviewDelivery, validateReviewDelivery } from '../../../../dist/tasks/github-write.js';
 import { harness } from '../../../fixtures/helpers.mjs';
 import { openStore, seed } from '../../../fixtures/store.mjs';
@@ -419,6 +419,27 @@ test('F1 caller isolation keeps task workspaces strictly repo-relative while ass
   assert.match(scopedGithubWriteTool.function.description, /resource:<resource_id>/);
   assert.match(scopedGithubWriteTool.function.description, /workspace:<path>/);
   assert.doesNotMatch(githubWriteTool.function.description, /resource:/);
+  assert.doesNotMatch(grantedGithubWriteTool.function.description, /resource:/);
+  for (const [label, tool, isScoped] of [
+    ['githubWriteTool', githubWriteTool, false],
+    ['grantedGithubWriteTool', grantedGithubWriteTool, false],
+    ['scopedGithubWriteTool', scopedGithubWriteTool, true],
+  ]) {
+    const bodyDesc = tool.function.parameters.properties.body.description;
+    const mediaDesc = tool.function.parameters.properties.media.description;
+    assert.match(bodyDesc, /GitHub REST API JSON request body/i, `${label}.body`);
+    assert.match(bodyDesc, /media, key, or merge_request/, `${label}.body`);
+    assert.match(tool.function.description, /top-level media array parameter.*never body\.media/i, `${label}.description`);
+    assert.match(mediaDesc, /top-level media array parameter/i, `${label}.media`);
+    assert.match(mediaDesc, /never.*body\.media/i, `${label}.media`);
+    assert.match(mediaDesc, /"media":\[/, `${label}.media example`);
+    if (isScoped) {
+      assert.match(tool.function.description, /"repository":"owner\/repo"/, `${label}.description example`);
+      assert.match(mediaDesc, /"repository":"owner\/repo"/, `${label}.media example`);
+    } else {
+      assert.doesNotMatch(mediaDesc, /"repository":/, `${label}.media example`);
+    }
+  }
 
   // 6. Actionable error hints for omitted/incomplete top-level media and unreferenced media entries, plus session baseDir normalization.
   assert.throws(
@@ -456,4 +477,169 @@ test('F1 caller isolation keeps task workspaces strictly repo-relative while ass
     { mode: 'assistant', baseDir: '/workspace/sessions/sess-1' },
   );
   assert.deepEqual(scopedPlan.paths, ['workspace:/workspace/sessions/sess-1/frames/crop.png']);
+});
+
+test('github_write strictly rejects body.media (never auto-extracting) with actionable top-level call examples in both task and assistant modes', async t => {
+  const h = await harness(t);
+  const { store } = h;
+  await seed(store, "INSERT INTO accounts(id,name,type,app_id,credentials,created_at) VALUES('a','fixture','bot_account',NULL,?,'now')", store.secrets.seal({ token: 'fixture-bot-token' }, 'account:a'));
+  await seed(store, "INSERT INTO repositories VALUES('r','fixture/r','10','a')");
+  await seed(store, "INSERT INTO policies(repository_id,enabled,review_enabled,development_enabled,capability_ceiling) VALUES('r',1,1,0,'comment')");
+  await store.settings.set('onboarding.public', { origin: 'https://files.example.test' });
+  const repository = copyGet(store, "SELECT * FROM repositories WHERE id='r'");
+
+  const requests = [];
+  const github = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const reqPath = new URL(req.url, 'http://fixture').pathname;
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null;
+      requests.push({ method: req.method, path: reqPath, body });
+      res.setHeader('content-type', 'application/json');
+      if (reqPath === '/user') return res.end(JSON.stringify({ id: 99, login: 'fixture-bot' }));
+      if (reqPath === '/repositories/r') return res.end(JSON.stringify({ id: 'r', owner: { id: '10' }, full_name: 'fixture/r', default_branch: 'main' }));
+      if (req.method === 'GET' && reqPath === '/repos/fixture/r/issues/12') return res.end(JSON.stringify({ number: 12, state: 'open' }));
+      if (req.method === 'POST' && reqPath === '/repos/fixture/r/issues/12/comments') {
+        res.statusCode = 201;
+        return res.end(JSON.stringify({ id: 901, html_url: 'https://github.com/fixture/r/issues/12#issuecomment-901', body: body.body }));
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  github.listen(0, '127.0.0.1');
+  await once(github, 'listening');
+  t.after(() => new Promise(resolve => { github.close(resolve); github.closeAllConnections(); }));
+  const apiUrl = `http://127.0.0.1:${github.address().port}`;
+
+  let collectCalls = 0;
+  const makeStoredMedia = async source => {
+    collectCalls++;
+    const content = await store.trajectories.putBlob(png.toString('base64'), 'r');
+    return [{ source, path: `${sha(png)}.png`, blob: blobSha(png), content }];
+  };
+
+  const taskWrite = args => githubWrite({
+    store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl,
+    scope: 'task:misplaced-media', actor: { kind: 'task', role: 'dev', task_id: 't-misplaced' },
+    tier: () => 'comment',
+    collectMedia: async paths => makeStoredMedia(paths[0]),
+  }, args);
+
+  const assistantWrite = (kind, args) => githubWrite({
+    store, repository, redactor: new Redactor(), guard: async () => {}, apiUrl,
+    scope: `${kind}:misplaced-media`, actor: { kind, service_role_id: 'svc-1', conversation_id: 'chat-1', source_message: 'msg-1' },
+    tier: () => 'comment',
+    mediaMode: 'assistant',
+    collectMedia: async paths => makeStoredMedia(paths[0]),
+  }, args);
+
+  // 1. Task mode: nested body.media (without top-level media) is strictly refused without contacting GitHub.
+  const taskNested = await taskWrite({
+    method: 'POST', path: '/issues/12/comments', key: 'task-nested',
+    body: { body: '![Shot](workspace:.tmp/shot.png)', media: ['.tmp/shot.png'] },
+  });
+  assert.equal(taskNested.error, 'pull_request_media_invalid');
+  assert.match(taskNested.detail, /body\.media/);
+  assert.match(taskNested.detail, /not a GitHub REST API field/);
+  assert.match(taskNested.detail, /alongside method, path, key, and body/);
+  assert.ok(taskNested.detail.includes('{"method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:.tmp/shot.png)"},"media":[".tmp/shot.png"]}'));
+  assert.equal(requests.length, 0);
+  assert.equal(collectCalls, 0);
+
+  // 2. Task mode: passing BOTH top-level media AND body.media is also strictly refused so body.media never leaks to GitHub.
+  const taskBoth = await taskWrite({
+    method: 'POST', path: '/issues/12/comments', key: 'task-both',
+    body: { body: '![Shot](workspace:.tmp/shot.png)', media: ['.tmp/shot.png'] },
+    media: ['.tmp/shot.png'],
+  });
+  assert.equal(taskBoth.error, 'pull_request_media_invalid');
+  assert.match(taskBoth.detail, /body\.media/);
+  assert.equal(requests.length, 0);
+  assert.equal(collectCalls, 0);
+
+  // 3. Task mode: omitting top-level media while referencing workspace: shows full top-level call shape.
+  const taskOmitted = await taskWrite({
+    method: 'POST', path: '/issues/12/comments', key: 'task-omitted',
+    body: { body: '![Shot](workspace:.tmp/shot.png)' },
+  });
+  assert.equal(taskOmitted.error, 'pull_request_media_invalid');
+  assert.match(taskOmitted.detail, /top-level media array parameter/);
+  assert.ok(taskOmitted.detail.includes('Example top-level call shape: {"method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:.tmp/shot.png)"},"media":[".tmp/shot.png"]}'));
+  assert.equal(requests.length, 0);
+
+  // 4. Task mode: fixing the call to top-level media with the same key succeeds cleanly without body.media in the outgoing payload.
+  const taskOk = await taskWrite({
+    method: 'POST', path: '/issues/12/comments', key: 'task-both',
+    body: { body: '![Shot](workspace:.tmp/shot.png)' },
+    media: ['.tmp/shot.png'],
+  });
+  assert.equal(taskOk.status, 201);
+  assert.equal(collectCalls, 1);
+  const postedTask = requests.find(r => r.method === 'POST' && r.path === '/repos/fixture/r/issues/12/comments');
+  assert.ok(postedTask);
+  assert.equal(Object.prototype.hasOwnProperty.call(postedTask.body, 'media'), false);
+  assert.match(postedTask.body.body, /https:\/\/files\.example\.test\/pr-media\/[a-f0-9]{64}/);
+
+  // 5. Assistant mode (service & management): nested body.media with resource: and workspace: is strictly refused.
+  const reqCountAfterTask = requests.length;
+  for (const kind of ['service', 'management']) {
+    const asstResNested = await assistantWrite(kind, {
+      method: 'POST', path: '/issues/12/comments', key: `asst-res-${kind}`,
+      body: { body: '![Bug](resource:res_img_1)', media: ['resource:res_img_1'] },
+    });
+    assert.equal(asstResNested.error, 'pull_request_media_invalid');
+    assert.match(asstResNested.detail, /body\.media/);
+    assert.match(asstResNested.detail, /alongside repository, method, path, key, and body/);
+    assert.ok(asstResNested.detail.includes('{"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](resource:<id>)"},"media":["resource:<id>"]}'));
+
+    const asstWsNested = await assistantWrite(kind, {
+      method: 'POST', path: '/issues/12/comments', key: `asst-ws-${kind}`,
+      body: { body: '![Frame](workspace:/tmp/frame.png)', media: ['workspace:/tmp/frame.png'] },
+    });
+    assert.equal(asstWsNested.error, 'pull_request_media_invalid');
+    assert.match(asstWsNested.detail, /body\.media/);
+    assert.ok(asstWsNested.detail.includes('{"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](workspace:<path>)"},"media":["workspace:<path>"]}'));
+
+    // Both top-level media and body.media passed together must also be refused.
+    const asstBoth = await assistantWrite(kind, {
+      method: 'POST', path: '/issues/12/comments', key: `asst-both-${kind}`,
+      body: { body: '![Bug](resource:res_img_1)', media: ['resource:res_img_1'] },
+      media: ['resource:res_img_1'],
+    });
+    assert.equal(asstBoth.error, 'pull_request_media_invalid');
+    assert.match(asstBoth.detail, /body\.media/);
+  }
+  assert.equal(requests.length, reqCountAfterTask);
+  assert.equal(collectCalls, 1);
+
+  // 6. Assistant mode: missing top-level media shows full scoped call shape (for both image and video links).
+  const asstOmittedImg = await assistantWrite('service', {
+    method: 'POST', path: '/issues/12/comments', key: 'asst-omitted-img',
+    body: { body: '![Bug](resource:res_img_1)' },
+  });
+  assert.equal(asstOmittedImg.error, 'pull_request_media_invalid');
+  assert.ok(asstOmittedImg.detail.includes('Example top-level call shape: {"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"![Screenshot](resource:res_img_1)"},"media":["resource:res_img_1"]}'));
+
+  const asstOmittedVid = await assistantWrite('service', {
+    method: 'POST', path: '/issues/12/comments', key: 'asst-omitted-vid',
+    body: { body: '[Repro](resource:res_vid_1)' },
+  });
+  assert.equal(asstOmittedVid.error, 'pull_request_media_invalid');
+  assert.ok(asstOmittedVid.detail.includes('Example top-level call shape: {"repository":"owner/repo","method":"POST","path":"/issues/12/comments","key":"...","body":{"body":"[Recording](resource:res_vid_1)"},"media":["resource:res_vid_1"]}'));
+  assert.equal(requests.length, reqCountAfterTask);
+
+  // 7. Assistant mode: normal top-level media succeeds and sends clean GitHub REST body.
+  const asstOk = await assistantWrite('service', {
+    method: 'POST', path: '/issues/12/comments', key: 'asst-both-service',
+    body: { body: '![Bug](resource:res_img_1)' },
+    media: ['resource:res_img_1'],
+  });
+  assert.equal(asstOk.status, 201);
+  assert.equal(collectCalls, 2);
+  const postedAsst = requests.filter(r => r.method === 'POST' && r.path === '/repos/fixture/r/issues/12/comments').at(-1);
+  assert.ok(postedAsst);
+  assert.equal(Object.prototype.hasOwnProperty.call(postedAsst.body, 'media'), false);
+  assert.match(postedAsst.body.body, /https:\/\/files\.example\.test\/pr-media\/[a-f0-9]{64}/);
 });
